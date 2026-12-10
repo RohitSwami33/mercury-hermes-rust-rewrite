@@ -76,7 +76,7 @@ The pinned stock Hermes v0.23.5 OpenRPC describes **265** regular methods and **
 | clipboard | — | `clipboard.paste` |
 | command | `command.resolve` | `command.dispatch` |
 | commands | `commands.catalog` | — |
-| complete | `complete.path` | `complete.slash` |
+| complete | `complete.path`, `complete.slash` | — |
 | config | `config.get`, `config.set`, `config.show` | — |
 | connection | — | `connection.respond` |
 | connectors | — | `connectors.accounts`, `connectors.accounts.remove`, `connectors.accounts.rename`, `connectors.catalog`, `connectors.connect`, `connectors.list`, `connectors.operation.status`, `connectors.operation.wake`, `connectors.policy.get`, `connectors.policy.set`, `connectors.tools` |
@@ -110,7 +110,7 @@ The pinned stock Hermes v0.23.5 OpenRPC describes **265** regular methods and **
 | profiles | `profiles.create`, `profiles.describe`, `profiles.list` | `profiles.configure`, `profiles.get_asset`, `profiles.set_asset` |
 | project | — | `project.facts` |
 | projects | `projects.create`, `projects.for_cwd`, `projects.get`, `projects.list`, `projects.set_active`, `projects.update` | `projects.add_folder`, `projects.archive`, `projects.delete`, `projects.discover_repos`, `projects.project_sessions`, `projects.record_repos`, `projects.remove_folder`, `projects.set_primary`, `projects.tree` |
-| prompt | `prompt.submit` | `prompt.background`, `prompt.btw` |
+| prompt | `prompt.background`, `prompt.submit` | `prompt.btw` |
 | reload | `reload.mcp` | `reload.env` |
 | request | — | `request.answer` |
 | rollback | `rollback.diff`, `rollback.list`, `rollback.restore` | — |
