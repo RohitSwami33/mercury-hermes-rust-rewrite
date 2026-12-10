@@ -133,6 +133,8 @@ pub const METHODS: &[&str] = &[
     "session.info",
     "session.status",
     "session.export",
+    "session.transcript",
+    "session.stats",
     "session.events.since",
     "session.interrupt",
     "session.close",
@@ -1824,6 +1826,29 @@ impl Shared {
                 let filename = export_filename(&sid, format);
                 Ok(json!({"session_id":sid,"format":format.normalized(),"filename":filename,
                     "content":content,"message_count":document["message_count"]}))
+            }
+            "session.transcript" => {
+                let session = self.resolve(params).await?;
+                let sid = lock(&session.summary).id.clone();
+                let messages = {
+                    let view = lock(&session.view);
+                    transcript(&sid, &view.history, Some(&view.authority))
+                };
+                stored_transcript_page(&sid, params, messages)
+            }
+            "session.stats" => {
+                let session = self.resolve(params).await?;
+                let info = self.info(&session);
+                let sid = lock(&session.summary).id.clone();
+                let (messages, turn_count, compression_count) = {
+                    let view = lock(&session.view);
+                    (
+                        transcript(&sid, &view.history, Some(&view.authority)),
+                        view.history.turns.len(),
+                        view.history.active_summary().map_or(0, |summary| summary.compressions),
+                    )
+                };
+                Ok(session_stats_document(&sid, &info, messages, turn_count, compression_count))
             }
             "session.events.since" => self.replay(params, peer).await,
             "file.attach" => self.attach_file(params,peer).await,
@@ -3951,6 +3976,133 @@ fn export_filename(session_id: &str, format: ExportFormat) -> String {
 fn session_export_document(session_id: &str, info: &Value, messages: Vec<Value>) -> Value {
     json!({"id":session_id,"title":info["title"],"source":info["source"],"model":info["model"],
         "started_at":info["started_at"],"message_count":messages.len(),"messages":messages})
+}
+
+/// One page of the live transcript in the upstream `StoredTranscriptResult` shape.
+/// Mercury pages its in-memory transcript by decimal-offset cursor (upstream cursors are
+/// opaque lineage cursors); `reset` stays false because this live view has no rotated
+/// segment. A `subagent_id` names a child this verb does not read here, so it answers
+/// `available: false` with no rows, as upstream does for a foreign child.
+fn stored_transcript_page(
+    session_id: &str,
+    params: &Value,
+    messages: Vec<Value>,
+) -> std::result::Result<Value, RpcError> {
+    let limit = match params.get("limit") {
+        None | Some(Value::Null) => 100usize,
+        Some(value) => {
+            let limit = value
+                .as_u64()
+                .ok_or_else(|| RpcError::invalid("limit must be an integer"))?;
+            usize::try_from(limit)
+                .ok()
+                .filter(|limit| (1..=500).contains(limit))
+                .ok_or_else(|| RpcError::invalid("limit must be between 1 and 500"))?
+        }
+    };
+    let order = match params.get("order") {
+        None | Some(Value::Null) => "oldest",
+        Some(value) => match value.as_str() {
+            Some(order @ ("oldest" | "latest")) => order,
+            _ => return Err(RpcError::invalid("order must be oldest or latest")),
+        },
+    };
+    if let Some(inline) = params.get("inline_images")
+        && !inline.is_null()
+        && !inline.is_boolean()
+    {
+        return Err(RpcError::invalid("inline_images must be a boolean"));
+    }
+    if let Some(subagent_id) = optional_string(params, "subagent_id")? {
+        return Ok(json!({"session_id":session_id,"rows":[],"messages":[],"count":0,
+            "next_cursor":null,"reset":false,"subagent_id":subagent_id,"available":false}));
+    }
+    let offset = match optional_string(params, "cursor")? {
+        None => 0usize,
+        Some(cursor) => cursor
+            .parse::<usize>()
+            .map_err(|_| RpcError::invalid("cursor was not issued by this read"))?,
+    };
+    if offset > messages.len() {
+        return Err(RpcError::invalid("cursor was not issued by this read"));
+    }
+    let mut ordered = messages;
+    if order == "latest" {
+        ordered.reverse();
+    }
+    let end = offset.saturating_add(limit).min(ordered.len());
+    let rows: Vec<Value> = ordered[offset..end]
+        .iter()
+        .map(|message| {
+            let mut row = message.clone();
+            row["row_kind"] = json!("message");
+            row
+        })
+        .collect();
+    let next_cursor = (end < ordered.len()).then(|| end.to_string());
+    let count = rows.len();
+    Ok(json!({"session_id":session_id,"rows":rows.clone(),"messages":rows,"count":count,
+        "next_cursor":next_cursor,"reset":false}))
+}
+
+/// Session counters derived only from the live transcript and `session.info`.
+/// Token counters stay zero: the gateway records no provider usage per session
+/// (upstream also answers zeros before an agent has run).
+fn session_stats_document(
+    session_id: &str,
+    info: &Value,
+    messages: Vec<Value>,
+    turn_count: usize,
+    compression_count: u32,
+) -> Value {
+    let mut counts_by_role: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    let mut tool_call_count = 0usize;
+    let mut first_timestamp: Option<f64> = None;
+    let mut last_timestamp: Option<f64> = None;
+    for message in &messages {
+        if let Some(role) = message["role"].as_str() {
+            *counts_by_role.entry(role).or_default() += 1;
+        }
+        if let Some(calls) = message["tool_calls"].as_array() {
+            tool_call_count += calls.len();
+        }
+        if let Some(timestamp) = message["timestamp"].as_f64().filter(|value| value.is_finite()) {
+            first_timestamp = Some(first_timestamp.map_or(timestamp, |first| first.min(timestamp)));
+            last_timestamp = Some(last_timestamp.map_or(timestamp, |last| last.max(timestamp)));
+        }
+    }
+    json!({
+        "session_id": session_id,
+        "message_count": messages.len(),
+        "counts_by_role": counts_by_role,
+        "turn_count": turn_count,
+        "tool_call_count": tool_call_count,
+        "first_timestamp": first_timestamp,
+        "last_timestamp": last_timestamp,
+        "started_at": info["started_at"],
+        "model": info["model"],
+        "provider": info["provider"],
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "reasoning_tokens": 0,
+        "api_calls": 0,
+        "last_prompt_tokens": 0,
+        "context_tokens": 0,
+        "context_length": null,
+        "config_context_length": null,
+        "context_source": null,
+        "compression_count": compression_count,
+        "avg_latency_s": null,
+        "tokens_per_s": null,
+        "last_turn_tokens": 0,
+        "rate_limit": null,
+        "active_subagents": 0,
+    })
 }
 
 fn export_heading_text(value: &str) -> String {

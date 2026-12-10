@@ -29,6 +29,7 @@ pub(super) fn starts_operation(method: &str, action: Option<&str>) -> bool {
         | "session.compress"
         | "rollback.restore"
         | "profiles.create"
+        | "profiles.set_asset"
         | "projects.create"
         | "projects.delete"
         | "projects.update"

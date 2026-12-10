@@ -540,7 +540,7 @@ impl Shared {
                 return Ok(());
             }
             Target::Profile => {
-                if method == "profiles.describe"
+                if matches!(method, "profiles.describe" | "profiles.get_asset")
                     && optional_string(params, "name")?
                         .is_some_and(|name| name != self.profile_name)
                 {
@@ -1013,6 +1013,7 @@ fn member_profile_read(method: &str) -> bool {
         method,
         "profiles.describe"
             | "profiles.list"
+            | "profiles.get_asset"
             | "model.options"
             | "setup.status"
             | "setup.runtime_check"
@@ -1039,6 +1040,8 @@ fn member_session_effect(method: &str, params: &Value) -> bool {
         | "session.info"
         | "session.status"
         | "session.export"
+        | "session.transcript"
+        | "session.stats"
         | "session.events.since"
         | "session.context_breakdown"
         | "session.usage"
@@ -1080,7 +1083,11 @@ mod tests {
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 155);
+        assert_eq!(methods.len(), 160);
+        assert!(member_profile_read("profiles.get_asset"));
+        assert!(!member_profile_read("profiles.set_asset"));
+        assert!(!member_profile_read("profiles.create"));
+        assert_eq!(actions::classify("reload.env", &json!({})).unwrap(), actions::Operation { target: Target::Profile, actions: &["reload_env"] });
         assert_eq!(actions::classify("session.context.refresh", &json!({})).unwrap().target, Target::UnscopedProfile);
         for method in methods {
             let params = match method {

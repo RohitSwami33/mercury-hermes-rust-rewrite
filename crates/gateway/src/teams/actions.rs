@@ -60,6 +60,8 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         | "session.info"
         | "session.status"
         | "session.export"
+        | "session.transcript"
+        | "session.stats"
         | "session.events.since"
         | "session.context_breakdown"
         | "session.usage"
@@ -96,8 +98,9 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "session.compress" => on(Session, &["compress_session"]),
         "session.rewind.preview" => on(UnscopedProfile, &[]),
         "session.context.refresh" => on(UnscopedProfile, &[]),
-        "profiles.describe" | "profiles.list" => on(Profile, &["view_profile"]),
+        "profiles.describe" | "profiles.list" | "profiles.get_asset" => on(Profile, &["view_profile"]),
         "profiles.create" => on(Profile, &["create_profile"]),
+        "profiles.set_asset" => on(Profile, &["edit_profile"]),
         "projects.for_cwd" => on(ProjectPath, &["view_project"]),
         "projects.get" => on(Project, &["view_project"]),
         "projects.project_sessions" => on(Project, &["view_project"]),
@@ -183,6 +186,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "plugins.list" => on(Profile, &["discover_plugins"]),
         "mcp.servers.list" => on(Profile, &["discover_mcp_servers"]),
         "memory.providers" => on(Profile, &["discover_memory_providers"]),
+        "reload.env" => on(Profile, &["reload_env"]),
         "reload.mcp" => on(Profile, &["reload_mcp"]),
         "skills.reload" => on(Profile, &["reload_skills"]),
         "memory.provider.set" => on(Profile, &["set_memory_provider"]),
@@ -281,9 +285,21 @@ mod tests {
             classify("cron.manage", &json!({"action":false})),
             Err(ClassificationError::UnknownAction)
         );
+        let asset_read = classify("profiles.get_asset", &json!({"name":"work"})).unwrap();
+        assert_eq!(asset_read.target, Target::Profile);
+        assert_eq!(asset_read.actions, &["view_profile"]);
+        let asset_write = classify("profiles.set_asset", &json!({"name":"work"})).unwrap();
+        assert_eq!(asset_write.target, Target::Profile);
+        assert_eq!(asset_write.actions, &["edit_profile"]);
+        assert!(!asset_write.actions.contains(&"view_profile"));
         let export = classify("session.export", &json!({"session_id":"session-1"})).unwrap();
         assert_eq!(export.target, Target::Session);
         assert_eq!(export.actions, &["view_session"]);
+        for method in ["session.transcript", "session.stats"] {
+            let classified = classify(method, &json!({"session_id":"session-1"})).unwrap();
+            assert_eq!(classified.target, Target::Session, "{method}");
+            assert_eq!(classified.actions, &["view_session"], "{method}");
+        }
         assert_eq!(
             classify("unknown.operation", &json!({})),
             Err(ClassificationError::UnknownMethod)

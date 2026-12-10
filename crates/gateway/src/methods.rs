@@ -33,7 +33,9 @@ pub(super) const METHODS: &[&str] = &[
     "plugins.list",
     "profiles.create",
     "profiles.describe",
+    "profiles.get_asset",
     "profiles.list",
+    "profiles.set_asset",
     "projects.create",
     "projects.delete",
     "projects.for_cwd",
@@ -42,6 +44,7 @@ pub(super) const METHODS: &[&str] = &[
     "projects.project_sessions",
     "projects.set_active",
     "projects.update",
+    "reload.env",
     "reload.mcp",
     "rollback.diff",
     "rollback.list",
@@ -82,7 +85,7 @@ pub(super) const METHODS: &[&str] = &[
 /// Methods reserved for the private profile client.
 const PRIVATE: &[&str] = &[
     "session.search.rebuild",
-    "profiles.create", "projects.create", "projects.delete", "projects.set_active", "projects.update", "rollback.restore",
+    "profiles.create", "profiles.set_asset", "projects.create", "projects.delete", "projects.set_active", "projects.update", "rollback.restore",
     "session.archive", "session.context.refresh", "session.delete", "llm.oneshot", "complete.path", "rollback.diff", "config.set", "tools.configure",
     "skill.curator.configure", "skill.curator.consolidate", "skill.curator.pause", "skill.curator.pin", "skill.curator.restore",
     "skill.curator.resume", "skill.curator.status", "skill.learning.graph",
@@ -133,6 +136,17 @@ const LANGUAGES: &[(&str, &str)] = &[("en", "English")];
 impl Shared {
     fn desktop(&self) -> bot_desktop::Desktop { bot_desktop::Desktop::new(self.library.root(), self.profile_name.clone()) }
 
+    /// The profile an asset call names, and whether this authority serves only its own.
+    /// A hosted authority answers for its own profile only, as `profiles.describe` does.
+    fn profile_asset_scope(&self, params: &Value) -> std::result::Result<(String, bool), RpcError> {
+        let requested = profile_asset_name(params)?;
+        let hosted = !self.mount.is_empty();
+        if hosted && requested != self.profile_name && requested != self.profile_id && requested != "current" {
+            return Err(RpcError::new(4403, "permission_denied", "This authority serves only its own profile"));
+        }
+        Ok((requested, hosted))
+    }
+
     /// What the free tier needs to know about this profile: a Nous sign-in, or another provider.
     fn free_tier_install(&self) -> free_tier::Install {
         let provider = self.provider();
@@ -163,6 +177,23 @@ fn thumbnail(_: &bot_desktop::Desktop) -> Result<Option<Vec<u8>>> { Ok(None) }
 
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> std::result::Result<T, RpcError> {
     tokio::task::spawn_blocking(work).await.map_err(RpcError::internal)?.map_err(RpcError::internal)
+}
+
+/// Re-read the profile `.env` into the process environment, as upstream
+/// `reload_env` does, returning how many values changed. Keys removed from
+/// `.env` are left in place: Mercury keeps no registry of previously loaded
+/// keys to drop them from, and built agents keep their pool until `/new`.
+fn reload_dotenv(root: &Path) -> usize {
+    let mut updated = 0;
+    for (key, value) in hermes_engine::shell::dotenv_values(root) {
+        if value.contains('\0') || std::env::var(&key).is_ok_and(|current| current == value) {
+            continue;
+        }
+        // SAFETY: the parser yields valid variable names and this skips NUL-bearing values.
+        unsafe { std::env::set_var(&key, &value) };
+        updated += 1;
+    }
+    updated
 }
 
 fn plugin_records(root: &Path) -> Result<Vec<(plugins::Installed, plugins::ProvenanceStatus)>> {
@@ -246,6 +277,99 @@ fn usage_bars_model(sessions: usize, messages: usize) -> Value {
         "has_topup":false,
         "plan_bar":usage_bar("plan", sessions, "session", "sessions"),
         "topup_bar":usage_bar("topup", messages, "message", "messages")})
+}
+
+/// Profile asset extensions and their media types, in upstream lookup order.
+/// The declared type is never trusted: uploads are sniffed by magic bytes.
+const PROFILE_ASSET_EXTS: &[(&str, &str)] = &[("png", "image/png"), ("jpg", "image/jpeg"), ("webp", "image/webp")];
+const PROFILE_ASSET_MAX: usize = 2_000_000;
+
+/// The profile an asset call names. Upstream resolves it from `name` alone;
+/// `profile` is the dispatch routing label, already checked against this gateway.
+fn profile_asset_name(params: &Value) -> std::result::Result<String, RpcError> {
+    let requested = optional_string(params, "name")?;
+    let requested = requested.map(str::trim).filter(|name| !name.is_empty())
+        .ok_or_else(|| RpcError::invalid("name required"))?;
+    Ok(requested.to_owned())
+}
+
+/// The only supported asset. Anything else, traversal included, names no file.
+fn profile_asset(params: &Value) -> std::result::Result<String, RpcError> {
+    let asset = optional_string(params, "asset")?
+        .map(|asset| asset.trim().to_lowercase()).filter(|asset| !asset.is_empty())
+        .unwrap_or_else(|| "avatar".to_owned());
+    if asset != "avatar" {
+        return Err(RpcError::invalid(format!("unknown asset '{asset}' (supported: avatar)")));
+    }
+    Ok(asset)
+}
+
+/// Upstream's truthy coercion for `clear`: a boolean, a truthy string, or a nonzero number.
+fn profile_asset_clear(params: &Value) -> bool {
+    match params.get("clear") {
+        Some(Value::Bool(value)) => *value,
+        Some(Value::String(value)) => matches!(value.trim().to_lowercase().as_str(), "1" | "true" | "yes" | "on"),
+        Some(Value::Number(value)) => value.as_f64().is_some_and(|number| number != 0.0),
+        _ => false,
+    }
+}
+
+/// The stored extension for image bytes, sniffed the way upstream sniffs them.
+fn sniff_profile_asset(blob: &[u8]) -> Option<&'static str> {
+    if blob.len() >= 8 && blob[..8] == [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a] {
+        Some("png")
+    } else if blob.len() >= 3 && blob[..3] == [0xff, 0xd8, 0xff] {
+        Some("jpg")
+    } else if blob.len() >= 12 && blob[..4] == *b"RIFF" && blob[8..12] == *b"WEBP" {
+        Some("webp")
+    } else {
+        None
+    }
+}
+
+/// Decode a `set_asset` payload: a PNG/JPEG/WebP data URL or bare base64, at most 2MB.
+fn profile_asset_blob(params: &Value) -> std::result::Result<(Vec<u8>, &'static str), RpcError> {
+    let data = optional_string(params, "data")?.filter(|data| !data.is_empty())
+        .ok_or_else(|| RpcError::invalid("data required (data URL or base64)"))?;
+    let payload = match data.strip_prefix("data:") {
+        Some(rest) => match rest.split_once(',') {
+            Some((header, payload)) if matches!(header, "image/png;base64" | "image/jpeg;base64" | "image/webp;base64") => payload,
+            _ => data,
+        },
+        None => data,
+    };
+    let blob = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, payload)
+        .map_err(|_| RpcError::invalid("data is not valid base64"))?;
+    if blob.len() > PROFILE_ASSET_MAX {
+        return Err(RpcError::invalid(format!("asset too large ({} bytes; max 2MB)", blob.len())));
+    }
+    let ext = sniff_profile_asset(&blob)
+        .ok_or_else(|| RpcError::invalid("unsupported image format (PNG/JPEG/WebP only)"))?;
+    Ok((blob, ext))
+}
+
+/// The home a profile asset lives in. A hosted authority serves only its own profile.
+fn profile_asset_home(library: &Library, hosted: bool, requested: &str) -> Result<PathBuf> {
+    if hosted {
+        return Ok(library.root().to_owned());
+    }
+    let registry = library.registry()?;
+    let home = registry.profile_path(requested)?;
+    ensure!(home.is_dir(), "No such profile");
+    Ok(home)
+}
+
+/// Delete every stored file for an asset; one canonical file per asset. Returns how many existed.
+fn unlink_profile_assets(dir: &Path, asset: &str) -> Result<usize> {
+    let mut removed = 0;
+    for (ext, _) in PROFILE_ASSET_EXTS {
+        let target = dir.join(format!("{asset}.{ext}"));
+        if target.is_file() {
+            fs::remove_file(&target)?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 impl Shared {
@@ -552,6 +676,41 @@ impl Shared {
                     Ok(json!({"name":name,"soul":soul,"model":{"default":model},
                         "skills":skills.installed.iter().map(|id| json!({"name":id,"enabled":!skills.disabled.contains(id)})).collect::<Vec<_>>(),
                         "toolsets":toolsets(&settings)}))
+                }).await
+            }
+            "profiles.get_asset" => {
+                let asset = profile_asset(params)?;
+                let (requested, hosted) = self.profile_asset_scope(params)?;
+                blocking(move || {
+                    let home = profile_asset_home(&library, hosted, &requested)?;
+                    for (ext, mime) in PROFILE_ASSET_EXTS {
+                        let target = home.join("assets").join(format!("{asset}.{ext}"));
+                        if target.is_file() {
+                            let blob = fs::read(&target)?;
+                            let data = format!("data:{mime};base64,{}", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &blob));
+                            return Ok(json!({"found":true,"mime":mime,"size":blob.len(),"data":data}));
+                        }
+                    }
+                    Ok(json!({"found":false}))
+                }).await
+            }
+            "profiles.set_asset" => {
+                let asset = profile_asset(params)?;
+                let (requested, hosted) = self.profile_asset_scope(params)?;
+                let stored = if profile_asset_clear(params) { None } else { Some(profile_asset_blob(params)?) };
+                blocking(move || {
+                    let home = profile_asset_home(&library, hosted, &requested)?;
+                    let dir = home.join("assets");
+                    let Some((blob, ext)) = stored else {
+                        let removed = unlink_profile_assets(&dir, &asset)?;
+                        return Ok(json!({"ok":true,"asset":asset,"size":0,"removed":removed}));
+                    };
+                    fs::create_dir_all(&dir)?;
+                    unlink_profile_assets(&dir, &asset)?;
+                    let tmp = dir.join(format!("{asset}.{ext}.tmp"));
+                    fs::write(&tmp, &blob)?;
+                    fs::rename(&tmp, dir.join(format!("{asset}.{ext}")))?;
+                    Ok(json!({"ok":true,"asset":asset,"size":blob.len()}))
                 }).await
             }
             "projects.list" => {
@@ -981,6 +1140,18 @@ impl Shared {
                 // Skills are read for every turn, so there is nothing cached to drop.
                 Ok(json!({"output":format!("{} skills installed", status.installed.len()),"result":{"added":[],"removed":[],"total":status.installed.len()}}))
             }
+            "reload.env" => {
+                // Contract ReloadEnvParams: only session_id/profile, both optional.
+                // This gateway serves one profile, so both simply scope the call.
+                if params.as_object().is_none_or(|object| object.keys().any(|key| !matches!(key.as_str(), "session_id" | "profile"))) {
+                    return Err(RpcError::invalid("reload.env accepts only session_id and profile"));
+                }
+                let _session_id = optional_string(params, "session_id")?;
+                let _profile = optional_string(params, "profile")?;
+                let root = library.root().to_owned();
+                let updated = blocking(move || Ok(reload_dotenv(&root))).await?;
+                Ok(json!({"updated":updated}))
+            }
             "reload.mcp" => Ok(json!({"status":"reloaded","message":"MCP servers are connected for each turn"})),
             "agents.list" => {
                 let live: Vec<_> = self.sessions.lock().await.values().cloned().collect();
@@ -1369,6 +1540,135 @@ mod tests {
         assert!(call("usage.bars", json!({"profile":5})).await.is_err());
         let defaulted = call("usage.bars", json!({"days":"x","profile":shared.profile_name.clone()})).await.unwrap();
         assert_eq!(defaulted["plan_bar"]["total_display"], "1 session");
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn profile_assets_roundtrip_clear_and_reject_bad_input() {
+        use base64::Engine;
+        let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+        let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+        let shared = &gateway.shared;
+        let local = peer(true);
+        let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+        call("profiles.create", json!({"name":"work","soul":"Be brief."})).await.unwrap();
+        let home = dir.path().join("profiles/work");
+
+        // Absent is found:false, not an error.
+        assert_eq!(call("profiles.get_asset", json!({"name":"work"})).await.unwrap(), json!({"found":false}));
+
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        png.extend_from_slice(b"fixture-png");
+        let png_url = format!("data:image/png;base64,{}", encode(&png));
+        let stored = call("profiles.set_asset", json!({"name":"work","data":png_url.as_str()})).await.unwrap();
+        assert_eq!(stored, json!({"ok":true,"asset":"avatar","size":png.len()}));
+        assert_eq!(fs::read(home.join("assets/avatar.png")).unwrap(), png);
+        let read = call("profiles.get_asset", json!({"name":"work"})).await.unwrap();
+        assert_eq!(read, json!({"found":true,"mime":"image/png","size":png.len(),"data":png_url.as_str()}));
+        // The contract's `profile` routing label may name this gateway itself.
+        let routed = call("profiles.get_asset", json!({"profile":"default","name":"work"})).await.unwrap();
+        assert_eq!(routed["found"], true);
+
+        // Bare base64 is sniffed too, and one canonical file replaces the last format.
+        let mut jpg = vec![0xff, 0xd8, 0xff];
+        jpg.extend_from_slice(b"fixture-jpg");
+        call("profiles.set_asset", json!({"name":"work","data":encode(&jpg)})).await.unwrap();
+        assert_eq!(fs::read(home.join("assets/avatar.jpg")).unwrap(), jpg);
+        assert!(!home.join("assets/avatar.png").exists());
+        let read = call("profiles.get_asset", json!({"name":"work"})).await.unwrap();
+        assert_eq!(read["mime"], "image/jpeg");
+        assert_eq!(read["data"], format!("data:image/jpeg;base64,{}", encode(&jpg)));
+
+        let mut webp = b"RIFF".to_vec();
+        webp.extend_from_slice(&[0, 0, 0, 0]);
+        webp.extend_from_slice(b"WEBPfixture-webp");
+        let webp_url = format!("data:image/webp;base64,{}", encode(&webp));
+        call("profiles.set_asset", json!({"name":"work","asset":"avatar","data":webp_url})).await.unwrap();
+        assert_eq!(fs::read(home.join("assets/avatar.webp")).unwrap(), webp);
+        assert!(!home.join("assets/avatar.jpg").exists());
+        assert_eq!(call("profiles.get_asset", json!({"name":"work"})).await.unwrap()["mime"], "image/webp");
+
+        // The write needs the private client, exactly as profiles.create does; the read does not.
+        let other = peer(false);
+        assert!(shared.dispatch("profiles.create", &json!({"name":"x"}), &other).await.is_err());
+        assert!(shared.dispatch("profiles.set_asset", &json!({"name":"work","data":png_url.as_str()}), &other).await.is_err());
+        assert_eq!(shared.dispatch("profiles.get_asset", &json!({"name":"work"}), &other).await.unwrap()["found"], true);
+        assert_eq!(fs::read(home.join("assets/avatar.webp")).unwrap(), webp);
+
+        let cleared = call("profiles.set_asset", json!({"name":"work","clear":true})).await.unwrap();
+        assert_eq!(cleared, json!({"ok":true,"asset":"avatar","size":0,"removed":1}));
+        assert_eq!(call("profiles.get_asset", json!({"name":"work"})).await.unwrap(), json!({"found":false}));
+        call("profiles.set_asset", json!({"name":"work","data":png_url.as_str()})).await.unwrap();
+        let cleared = call("profiles.set_asset", json!({"name":"work","clear":"yes"})).await.unwrap();
+        assert_eq!(cleared["removed"], 1);
+
+        for (method, params) in [
+            ("profiles.set_asset", json!({"name":"work","asset":"banner","data":png_url.as_str()})),
+            ("profiles.get_asset", json!({"name":"work","asset":"banner"})),
+            ("profiles.set_asset", json!({"name":"work","asset":"../SOUL","data":png_url.as_str()})),
+            ("profiles.get_asset", json!({"name":"work","asset":"../../SOUL"})),
+            ("profiles.set_asset", json!({"name":"work","asset":"avatar/../SOUL","data":png_url.as_str()})),
+            ("profiles.set_asset", json!({"name":"work","data":encode(b"not an image at all")})),
+            ("profiles.set_asset", json!({"name":"work","data":"!!not-base64!!"})),
+            ("profiles.set_asset", json!({"name":"work"})),
+            ("profiles.set_asset", json!({"name":"work","clear":false})),
+            ("profiles.get_asset", json!({})),
+            ("profiles.set_asset", json!({"data":png_url.as_str()})),
+            ("profiles.get_asset", json!({"name":"ghost"})),
+            ("profiles.set_asset", json!({"name":"ghost","data":png_url.as_str()})),
+        ] {
+            assert!(call(method, params.clone()).await.is_err(), "{method} {params}");
+        }
+        let mut oversized = png.clone();
+        oversized.resize(2_000_001, 0);
+        assert!(call("profiles.set_asset", json!({"name":"work","data":encode(&oversized)})).await.is_err());
+        // No rejected call touched the profile's own files.
+        assert_eq!(fs::read_to_string(home.join("SOUL.md")).unwrap(), "Be brief.");
+        assert!(!home.join("assets/avatar.png").exists());
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reload_env_rereads_the_profile_dotenv_into_the_environment() {
+        const FIRST: &str = "MERCURY_RELOAD_ENV_FIXTURE_FIRST";
+        const SECOND: &str = "MERCURY_RELOAD_ENV_FIXTURE_SECOND";
+        // SAFETY: the fixture keys are unique to this test and removed below.
+        unsafe { std::env::remove_var(FIRST) };
+        unsafe { std::env::remove_var(SECOND) };
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+        let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+        let shared = &gateway.shared;
+        let local = peer(true);
+        let call = async |method: &str, params: Value, peer: &Peer| shared.dispatch(method, &params, peer).await;
+
+        // A missing .env reloads nothing, and an unknown param is rejected.
+        assert_eq!(call("reload.env", json!({}), &local).await.unwrap(), json!({"updated":0}));
+        let error = call("reload.env", json!({"bogus":true}), &local).await.unwrap_err();
+        assert!(error.message.contains("session_id"), "{}", error.message);
+        assert!(call("reload.env", json!({"session_id":5}), &local).await.is_err());
+
+        fs::write(dir.path().join(".env"), format!("{FIRST}=first-value\n")).unwrap();
+        assert_eq!(call("reload.env", json!({"session_id":null,"profile":null}), &local).await.unwrap(), json!({"updated":1}));
+        // The per-turn accessor (the process environment) sees the new value.
+        assert_eq!(std::env::var(FIRST).unwrap(), "first-value");
+
+        fs::write(dir.path().join(".env"), format!("{FIRST}='second value'\n{SECOND}=added\n")).unwrap();
+        // Not PRIVATE-gated, like its sibling reload.mcp: a non-local peer may call it.
+        assert_eq!(call("reload.env", json!({}), &peer(false)).await.unwrap(), json!({"updated":2}));
+        assert_eq!(std::env::var(FIRST).unwrap(), "second value");
+        assert_eq!(std::env::var(SECOND).unwrap(), "added");
+
+        // Unchanged values are not counted again, and no value leaks in the result.
+        let again = call("reload.env", json!({"profile":shared.profile_name.clone()}), &local).await.unwrap();
+        assert_eq!(again, json!({"updated":0}));
+        assert!(!again.to_string().contains("second"));
+
+        // SAFETY: see above; the keys are unique to this test.
+        unsafe { std::env::remove_var(FIRST) };
+        unsafe { std::env::remove_var(SECOND) };
         gateway.shutdown().await.unwrap();
     }
 
@@ -1843,7 +2143,7 @@ mod tests {
         ];
         let exercised_with_arguments = [
             "config.get", "config.set", "tools.configure",
-            "profiles.create", "projects.create", "projects.delete", "projects.project_sessions", "projects.update", "projects.get",
+            "profiles.create", "profiles.get_asset", "profiles.set_asset", "projects.create", "projects.delete", "projects.project_sessions", "projects.update", "projects.get",
             "skill.curator.configure", "skill.curator.pin", "skill.curator.restore",
             "skill.protect", "skill.review.get", "skill.review.approve", "skill.review.reject",
         ];

@@ -3643,3 +3643,108 @@ async fn session_export_renders_jsonl_json_and_markdown_and_refuses_unknown_sess
     assert_eq!(unknown["error"]["data"]["reason"], "not_found", "{unknown}");
     gateway.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn session_transcript_and_stats_match_history_and_refuse_unknown_sessions() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let library = hermes_library::Library::open(root.path()).unwrap();
+    let chat = library.create_session(None, Some("Transcript fixture")).unwrap();
+    let history = json!({"version":1,"turns":[{"prompt":"Transcript prompt text","model":"fixture-model","attachments":[],"entries":[
+        {"role":"assistant","text":"Transcript answer text","calls":[]},
+        {"role":"tool","id":"call-transcript","name":"fixture_tool","approved":true,"result":"tool output text"}
+    ],"status":{"state":"complete"}}]});
+    hermes_engine::restore_conversation(&chat.directory, history).unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::native(&gateway).await;
+    let discovered = client.ok("rpc.discover", json!({})).await;
+    for method in ["session.transcript", "session.stats"] {
+        assert!(
+            discovered["methods"].as_array().unwrap().iter().any(|name| name == method),
+            "{method} not discovered: {discovered}"
+        );
+    }
+    let history = client.ok("session.history", json!({"session_id":chat.id})).await;
+    assert_eq!(history["count"], 3, "{history}");
+    let transcript = client.ok("session.transcript", json!({"session_id":chat.id})).await;
+    assert_eq!(transcript["session_id"], chat.id, "{transcript}");
+    assert_eq!(transcript["count"], 3, "{transcript}");
+    assert_eq!(transcript["reset"], false, "{transcript}");
+    assert!(transcript["next_cursor"].is_null(), "{transcript}");
+    let rows = transcript["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{transcript}");
+    assert_eq!(rows[0]["text"], "Transcript prompt text");
+    assert_eq!(rows[0]["row_kind"], "message");
+    assert_eq!(rows[1]["text"], "Transcript answer text");
+    assert_eq!(rows[2]["role"], "tool");
+    assert_eq!(transcript["messages"], transcript["rows"], "{transcript}");
+    for (row, message) in rows.iter().zip(history["messages"].as_array().unwrap()) {
+        assert_eq!(row["role"], message["role"], "{transcript} vs {history}");
+        assert_eq!(row["text"], message["text"], "{transcript} vs {history}");
+        assert_eq!(row["row_id"], message["row_id"], "{transcript} vs {history}");
+    }
+    let page = client
+        .ok("session.transcript", json!({"session_id":chat.id,"limit":2}))
+        .await;
+    assert_eq!(page["rows"].as_array().unwrap().len(), 2, "{page}");
+    assert_eq!(page["next_cursor"], "2", "{page}");
+    let rest = client
+        .ok("session.transcript", json!({"session_id":chat.id,"limit":2,"cursor":"2"}))
+        .await;
+    assert_eq!(rest["rows"].as_array().unwrap().len(), 1, "{rest}");
+    assert_eq!(rest["rows"][0]["role"], "tool", "{rest}");
+    assert!(rest["next_cursor"].is_null(), "{rest}");
+    let latest = client
+        .ok("session.transcript", json!({"session_id":chat.id,"limit":1,"order":"latest"}))
+        .await;
+    assert_eq!(latest["rows"][0]["role"], "tool", "{latest}");
+    for params in [
+        json!({"session_id":chat.id,"limit":0}),
+        json!({"session_id":chat.id,"limit":501}),
+        json!({"session_id":chat.id,"cursor":"bogus"}),
+        json!({"session_id":chat.id,"order":"sideways"}),
+    ] {
+        let refused = client.call("session.transcript", params.clone()).await;
+        assert_eq!(refused["error"]["code"], -32602, "{params}: {refused}");
+        assert_eq!(refused["error"]["data"]["reason"], "invalid_params", "{refused}");
+    }
+    let child = client
+        .ok("session.transcript", json!({"session_id":chat.id,"subagent_id":"child-1"}))
+        .await;
+    assert_eq!(child["available"], false, "{child}");
+    assert_eq!(child["subagent_id"], "child-1", "{child}");
+    assert_eq!(child["rows"].as_array().unwrap().len(), 0, "{child}");
+    let info = client.ok("session.info", json!({"session_id":chat.id})).await;
+    let stats = client.ok("session.stats", json!({"session_id":chat.id})).await;
+    assert_eq!(stats["session_id"], chat.id, "{stats}");
+    assert_eq!(stats["message_count"], history["count"], "{stats}");
+    assert_eq!(stats["counts_by_role"]["user"], 1, "{stats}");
+    assert_eq!(stats["counts_by_role"]["assistant"], 1, "{stats}");
+    assert_eq!(stats["counts_by_role"]["tool"], 1, "{stats}");
+    assert_eq!(stats["turn_count"], 1, "{stats}");
+    assert_eq!(stats["tool_call_count"], 0, "{stats}");
+    assert_eq!(stats["compression_count"], 0, "{stats}");
+    assert_eq!(
+        stats["first_timestamp"].is_null(),
+        stats["last_timestamp"].is_null(),
+        "{stats}"
+    );
+    if let (Some(first), Some(last)) =
+        (stats["first_timestamp"].as_f64(), stats["last_timestamp"].as_f64())
+    {
+        assert!(first <= last, "{stats}");
+    }
+    assert_eq!(stats["model"], info["model"], "{stats} vs {info}");
+    assert_eq!(stats["provider"], info["provider"], "{stats} vs {info}");
+    assert_eq!(stats["started_at"], info["started_at"], "{stats} vs {info}");
+    assert_eq!(stats["input_tokens"], 0, "{stats}");
+    assert_eq!(stats["total_tokens"], 0, "{stats}");
+    for method in ["session.transcript", "session.stats"] {
+        let unknown = client
+            .call(method, json!({"session_id":"session-transcript-missing"}))
+            .await;
+        assert_eq!(unknown["error"]["code"], 4004, "{method}: {unknown}");
+        assert_eq!(unknown["error"]["data"]["reason"], "not_found", "{method}: {unknown}");
+    }
+    gateway.shutdown().await.unwrap();
+}
