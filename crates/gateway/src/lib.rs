@@ -136,6 +136,7 @@ pub const METHODS: &[&str] = &[
     "session.transcript",
     "session.stats",
     "session.events.since",
+    "session.events.stats",
     "session.interrupt",
     "session.close",
     "session.title",
@@ -1851,6 +1852,7 @@ impl Shared {
                 Ok(session_stats_document(&sid, &info, messages, turn_count, compression_count))
             }
             "session.events.since" => self.replay(params, peer).await,
+            "session.events.stats" => self.events_stats().await,
             "file.attach" => self.attach_file(params,peer).await,
             "prompt.submit" => self.submit(params, peer).await,
             "prompt.background" => self.submit_background_rpc(params, peer).await,
@@ -2680,6 +2682,25 @@ impl Shared {
             self.authorize_member_session(&actor, summary, &["view_approvals"]).is_ok()
         })
     }
+    async fn events_stats(&self) -> RpcResult {
+        // Stock ``event_replay.replay_stats``: process-wide replay-buffer
+        // occupancy. Mercury has no separate process cap; the process bound
+        // is the per-session cap times the session cap.
+        let sessions: Vec<_> = self.sessions.lock().await.values().cloned().collect();
+        let (mut counted, mut events, mut bytes) = (0usize, 0usize, 0usize);
+        for session in &sessions {
+            let view = lock(&session.view);
+            if view.sequence > 0 {
+                counted += 1;
+            }
+            events += view.replay.len();
+            bytes += view.replay_bytes;
+        }
+        Ok(json!({"sessions":counted,"events":events,"bytes":bytes,
+            "max_per_session":MAX_REPLAY_EVENTS,"max_bytes_per_session":MAX_REPLAY_BYTES,
+            "max_bytes_process":MAX_SESSIONS * MAX_REPLAY_BYTES}))
+    }
+
     async fn replay(&self, params: &Value, peer: &Peer) -> RpcResult {
         // Like the upstream shared client, reconnect replay can precede resume.
         let session = self.resolve(params).await?;

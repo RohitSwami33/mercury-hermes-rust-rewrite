@@ -31,6 +31,7 @@ pub(super) const METHODS: &[&str] = &[
     "model.options",
     "onboarding.state",
     "plugins.list",
+    "profiles.configure",
     "profiles.create",
     "profiles.describe",
     "profiles.get_asset",
@@ -74,6 +75,9 @@ pub(super) const METHODS: &[&str] = &[
     "skill.review.list",
     "skill.review.reject",
     "skills.reload",
+    "spawn_tree.list",
+    "spawn_tree.load",
+    "spawn_tree.save",
     "system.battery",
     "tools.configure",
     "tools.list",
@@ -85,7 +89,7 @@ pub(super) const METHODS: &[&str] = &[
 /// Methods reserved for the private profile client.
 const PRIVATE: &[&str] = &[
     "session.search.rebuild",
-    "profiles.create", "profiles.set_asset", "projects.create", "projects.delete", "projects.set_active", "projects.update", "rollback.restore",
+    "profiles.configure", "profiles.create", "profiles.set_asset", "projects.create", "projects.delete", "projects.set_active", "projects.update", "rollback.restore", "spawn_tree.save",
     "session.archive", "session.context.refresh", "session.delete", "llm.oneshot", "complete.path", "rollback.diff", "config.set", "tools.configure",
     "skill.curator.configure", "skill.curator.consolidate", "skill.curator.pause", "skill.curator.pin", "skill.curator.restore",
     "skill.curator.resume", "skill.curator.status", "skill.learning.graph",
@@ -348,6 +352,260 @@ fn profile_asset_blob(params: &Value) -> std::result::Result<(Vec<u8>, &'static 
     Ok((blob, ext))
 }
 
+/// Spawn-tree snapshot index file, appended one JSON entry per save as upstream does.
+const SPAWN_TREE_INDEX: &str = "_index.jsonl";
+
+/// The per-session snapshot directory name: upstream keeps alphanumerics, `-` and
+/// `_` and replaces everything else, so a session id can never escape the root.
+fn spawn_tree_session_dir(session_id: &str) -> String {
+    let effective = if session_id.is_empty() { "default" } else { session_id };
+    let sanitized: String = effective
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    if sanitized.is_empty() { "unknown".to_owned() } else { sanitized }
+}
+
+/// A spawn-tree numeric parameter. Upstream coerces with `float()`, so a numeric
+/// string counts; anything else names no number.
+fn spawn_tree_number(params: &Value, name: &str) -> std::result::Result<Option<f64>, RpcError> {
+    match params.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => number
+            .as_f64()
+            .filter(|value| value.is_finite())
+            .map(Some)
+            .ok_or_else(|| RpcError::invalid(format!("{name} must be a number"))),
+        Some(Value::String(text)) => text
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite())
+            .map(Some)
+            .ok_or_else(|| RpcError::invalid(format!("{name} must be a number"))),
+        Some(_) => Err(RpcError::invalid(format!("{name} must be a number"))),
+    }
+}
+
+/// Upstream slices with `int(params.get("limit") or 50)`: missing, null and zero
+/// all mean 50, and a fractional limit truncates.
+fn spawn_tree_limit(params: &Value) -> std::result::Result<usize, RpcError> {
+    match spawn_tree_number(params, "limit")? {
+        None => Ok(50),
+        Some(value) if value == 0.0 => Ok(50),
+        Some(value) if value > 0.0 => Ok(value as usize),
+        Some(_) => Err(RpcError::invalid("limit must be a positive integer")),
+    }
+}
+
+/// Append one index row. The index is only a cache, so upstream never lets a
+/// failed append block the save itself.
+fn append_spawn_tree_index(dir: &Path, entry: &Value) {
+    let _ = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(SPAWN_TREE_INDEX))
+        .and_then(|mut file| writeln!(file, "{entry}"));
+}
+
+fn read_spawn_tree_index(dir: &Path) -> Vec<Value> {
+    let Ok(text) = fs::read_to_string(dir.join(SPAWN_TREE_INDEX)) else {
+        return Vec::new();
+    };
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            (!line.is_empty())
+                .then(|| serde_json::from_str::<Value>(line).ok())
+                .flatten()
+                .filter(|value| value.is_object())
+        })
+        .collect()
+}
+
+/// One index-shaped row for a snapshot written before indexes existed. A file
+/// that is not a JSON object degrades to the stat-based fallback upstream adds.
+fn legacy_spawn_tree_entry(path: &Path, session_dir_name: &str) -> Option<Value> {
+    let modified = fs::metadata(path).ok()?.modified().ok()?;
+    let mtime = modified
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .map(|duration| duration.as_secs_f64())
+        .unwrap_or(0.0);
+    let raw = fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .filter(|value| value.is_object())
+        .unwrap_or_else(|| json!({}));
+    Some(json!({
+        "path": path.display().to_string(),
+        "session_id": raw["session_id"].as_str().filter(|id| !id.is_empty()).unwrap_or(session_dir_name),
+        "finished_at": raw["finished_at"].as_f64().filter(|value| *value != 0.0).unwrap_or(mtime),
+        "started_at": raw["started_at"].as_f64(),
+        "label": raw["label"].as_str().unwrap_or_default(),
+        "count": raw["subagents"].as_array().map_or(0, Vec::len),
+    }))
+}
+
+fn legacy_spawn_tree_entries(dir: &Path) -> Vec<Value> {
+    let Ok(read) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let dir_name = dir
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut files: Vec<PathBuf> = read
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path.extension().is_some_and(|ext| ext == "json")
+                && path.file_name().is_some_and(|name| name != SPAWN_TREE_INDEX)
+        })
+        .collect();
+    files.sort();
+    files
+        .iter()
+        .filter_map(|path| legacy_spawn_tree_entry(path, &dir_name))
+        .collect()
+}
+
+/// Index rows whose snapshot still exists, or a legacy scan when no index was
+/// ever written for the session, mirroring upstream `spawn_tree.list`.
+fn spawn_tree_entries(dir: &Path) -> Vec<Value> {
+    let indexed = read_spawn_tree_index(dir);
+    if indexed.is_empty() {
+        return legacy_spawn_tree_entries(dir);
+    }
+    indexed
+        .into_iter()
+        .filter(|entry| {
+            entry["path"]
+                .as_str()
+                .is_some_and(|path| Path::new(path).exists())
+        })
+        .collect()
+}
+
+fn list_spawn_trees(
+    root: &Path,
+    session_id: &str,
+    cross_session: bool,
+    limit: usize,
+) -> Value {
+    let mut dirs = Vec::new();
+    if cross_session {
+        if let Ok(read) = fs::read_dir(root) {
+            dirs.extend(
+                read.filter_map(|entry| entry.ok())
+                    .map(|entry| entry.path())
+                    .filter(|path| path.is_dir()),
+            );
+            dirs.sort();
+        }
+    } else {
+        dirs.push(root.join(spawn_tree_session_dir(session_id)));
+    }
+    let mut entries: Vec<Value> = dirs.iter().flat_map(|dir| spawn_tree_entries(dir)).collect();
+    let finished = |entry: &Value| entry["finished_at"].as_f64().unwrap_or(0.0);
+    entries.sort_by(|left, right| {
+        finished(right)
+            .partial_cmp(&finished(left))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    entries.truncate(limit);
+    json!({"entries": entries})
+}
+
+fn save_spawn_tree(
+    root: &Path,
+    session_id: &str,
+    subagents: Value,
+    started_at: Option<f64>,
+    finished_at: f64,
+    label: &str,
+) -> Result<Value> {
+    let attempt = || -> Result<Value> {
+        let count = subagents.as_array().map_or(0, Vec::len);
+        let dir = root.join(spawn_tree_session_dir(session_id));
+        fs::create_dir_all(&dir)?;
+        let stamp = chrono::DateTime::from_timestamp(finished_at as i64, 0)
+            .ok_or_else(|| anyhow::anyhow!("finished_at out of range"))?
+            .format("%Y%m%dT%H%M%S")
+            .to_string();
+        let path = dir.join(format!("{stamp}.json"));
+        let snapshot = json!({
+            "session_id": session_id,
+            "started_at": started_at,
+            "finished_at": finished_at,
+            "label": label,
+            "subagents": subagents,
+        });
+        let tmp = dir.join(format!("{stamp}.json.tmp"));
+        fs::write(&tmp, serde_json::to_string(&snapshot)?)?;
+        fs::rename(&tmp, &path)?;
+        append_spawn_tree_index(
+            &dir,
+            &json!({
+                "path": path.display().to_string(),
+                "session_id": session_id,
+                "started_at": started_at,
+                "finished_at": finished_at,
+                "label": label,
+                "count": count,
+            }),
+        );
+        Ok(json!({"path": path.display().to_string(), "session_id": session_id}))
+    };
+    attempt().map_err(|error| anyhow::anyhow!("spawn_tree.save failed: {error:#}"))
+}
+
+fn load_spawn_tree(root: &Path, raw_path: &str) -> std::result::Result<Value, RpcError> {
+    let failed = |error: String| RpcError::internal(format!("spawn_tree.load failed: {error}"));
+    fs::create_dir_all(root).map_err(|error| failed(error.to_string()))?;
+    let root = fs::canonicalize(root).map_err(|error| failed(error.to_string()))?;
+    let outside = || {
+        RpcError::new(
+            4030,
+            "path_outside_spawn_trees_root",
+            format!("path outside spawn-trees root: {raw_path}"),
+        )
+    };
+    let candidate = if Path::new(raw_path).is_absolute() {
+        PathBuf::from(raw_path)
+    } else {
+        std::env::current_dir()
+            .map_err(|error| failed(error.to_string()))?
+            .join(raw_path)
+    };
+    let resolved = match fs::canonicalize(&candidate) {
+        Ok(resolved) => {
+            if !resolved.starts_with(&root) {
+                return Err(outside());
+            }
+            resolved
+        }
+        Err(_) => {
+            // A missing file cannot leak through a symlink, so the lexical
+            // check decides here and the read below reports the miss.
+            let absolute = std::path::absolute(&candidate)
+                .map_err(|error| failed(error.to_string()))?;
+            if !absolute.starts_with(&root) {
+                return Err(outside());
+            }
+            candidate
+        }
+    };
+    let text = fs::read_to_string(&resolved).map_err(|error| failed(error.to_string()))?;
+    let payload: Value =
+        serde_json::from_str(&text).map_err(|error| failed(error.to_string()))?;
+    if !payload.is_object() {
+        return Err(failed("snapshot is not a JSON object".to_owned()));
+    }
+    Ok(payload)
+}
+
 /// The home a profile asset lives in. A hosted authority serves only its own profile.
 fn profile_asset_home(library: &Library, hosted: bool, requested: &str) -> Result<PathBuf> {
     if hosted {
@@ -357,6 +615,22 @@ fn profile_asset_home(library: &Library, hosted: bool, requested: &str) -> Resul
     let home = registry.profile_path(requested)?;
     ensure!(home.is_dir(), "No such profile");
     Ok(home)
+}
+
+/// Pin a profile's model where `profiles.list` and `profiles.describe` read it back:
+/// the `model` key of its `desktop-preferences.json`, other keys preserved.
+fn pin_profile_model(home: &Path, model: &str) -> Result<()> {
+    use std::io::Write as _;
+    let path = home.join("desktop-preferences.json");
+    let mut prefs: Value = fs::read(&path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_else(|| json!({}));
+    let fields = prefs.as_object_mut().ok_or_else(|| anyhow::anyhow!("Invalid desktop preferences"))?;
+    fields.insert("model".to_owned(), json!(model));
+    let mut file = tempfile::NamedTempFile::new_in(home)?;
+    serde_json::to_writer_pretty(file.as_file(), &prefs)?;
+    file.write_all(b"\n")?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(())
 }
 
 /// Delete every stored file for an asset; one canonical file per asset. Returns how many existed.
@@ -711,6 +985,88 @@ impl Shared {
                     fs::write(&tmp, &blob)?;
                     fs::rename(&tmp, dir.join(format!("{asset}.{ext}")))?;
                     Ok(json!({"ok":true,"asset":asset,"size":blob.len()}))
+                }).await
+            }
+            // Editor save (upstream tui_gateway/methods_profiles.py `profiles.configure`):
+            // `name` plus any subset of sections; sections are independent, `applied`
+            // reports each one, and `ok` is their conjunction (true when none carried).
+            "profiles.configure" => {
+                let (requested, hosted) = self.profile_asset_scope(params)?;
+                let soul = params.get("soul").and_then(Value::as_str).map(str::to_owned);
+                let pin_model = params.get("model").and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty())
+                    .filter(|_| params.get("provider").and_then(Value::as_str).is_some_and(|text| !text.trim().is_empty()))
+                    .map(str::to_owned);
+                let cleaned = |key: &str| params.get(key).and_then(Value::as_array)
+                    .map(|values| values.iter().filter_map(Value::as_str).map(str::trim).filter(|text| !text.is_empty())
+                        .map(str::to_owned).collect::<std::collections::BTreeSet<_>>());
+                let (has_ui_meta, has_description) = (params.get("ui_meta").and_then(Value::as_object).is_some(),
+                    params.get("description").and_then(Value::as_str).is_some());
+                let (disabled_skills, enabled_toolsets, enabled_mcp_servers) =
+                    (cleaned("disabled_skills"), cleaned("enabled_toolsets"), cleaned("enabled_mcp_servers"));
+                blocking(move || {
+                    let home = profile_asset_home(&library, hosted, &requested)?;
+                    let mut applied = serde_json::Map::new();
+                    // No local ui_meta or description store serves a reader, so those
+                    // sections report not applied instead of landing in an unread file.
+                    if has_ui_meta { applied.insert("ui_meta".to_owned(), json!(false)); }
+                    if let Some(text) = &soul {
+                        let saved = if hosted {
+                            library.set_profile_soul("default", text, None)
+                        } else {
+                            library.registry().and_then(|registry| registry.set_profile_soul(&requested, text, None))
+                        };
+                        applied.insert("soul".to_owned(), json!(saved.is_ok()));
+                    }
+                    if has_description { applied.insert("description".to_owned(), json!(false)); }
+                    if let Some(model) = &pin_model {
+                        // No provider-name pin or expensive-model guard exists locally, so a
+                        // pin writes the model alone and never asks for confirmation.
+                        applied.insert("model".to_owned(), json!(pin_profile_model(&home, model).is_ok()));
+                    }
+                    if let Some(wanted) = &disabled_skills {
+                        let landed = (|| -> Result<bool> {
+                            for id in skill_catalog::status(&home)?.installed {
+                                skill_catalog::enable(&home, &id, !wanted.contains(&id))?;
+                            }
+                            let now = skill_catalog::status(&home)?;
+                            Ok(now.disabled.iter().filter(|id| now.installed.contains(*id)).collect::<std::collections::BTreeSet<_>>()
+                                == wanted.iter().filter(|id| now.installed.contains(*id)).collect::<std::collections::BTreeSet<_>>())
+                        })();
+                        applied.insert("skills".to_owned(), json!(landed.unwrap_or(false)));
+                    }
+                    if let Some(wanted) = &enabled_toolsets {
+                        let saved = (|| -> Result<()> {
+                            let mut keys = std::collections::BTreeSet::new();
+                            for name in wanted {
+                                keys.insert(tool_setting_key(name)
+                                    .ok_or_else(|| anyhow::anyhow!("Unknown toolset: {name}"))?);
+                            }
+                            let mut changes = serde_json::Map::new();
+                            for key in ["file_tools", "terminal_tools", "skill_tools", "memory_tool", "clock_tools"] {
+                                changes.insert(key.to_owned(), json!(keys.contains(key)));
+                            }
+                            ProfileSettings::update(&home, &changes)?;
+                            Ok(())
+                        })();
+                        applied.insert("toolsets".to_owned(), json!(saved.is_ok()));
+                    }
+                    if let Some(wanted) = &enabled_mcp_servers {
+                        let saved = (|| -> Result<()> {
+                            // The local granularity is the profile-wide mcp_tools flag, as in
+                            // tools.configure; a server this profile does not have applies nothing.
+                            let mut known: std::collections::BTreeSet<String> = plugin_records(&home)?.iter()
+                                .flat_map(|(plugin, _)| plugin.servers.iter().filter(|kind| *kind != "python").cloned()).collect();
+                            if hermes_engine::connector::summary(&home)?.url != "" { known.insert("mcp".to_owned()); }
+                            ensure!(wanted.iter().all(|name| known.contains(name)), "Unknown MCP server");
+                            let mut changes = serde_json::Map::new();
+                            changes.insert("mcp_tools".to_owned(), json!(!wanted.is_empty()));
+                            ProfileSettings::update(&home, &changes)?;
+                            Ok(())
+                        })();
+                        applied.insert("mcp_servers".to_owned(), json!(saved.is_ok()));
+                    }
+                    let ok = applied.values().all(|value| value.as_bool().unwrap_or(false));
+                    Ok(json!({"ok":ok,"applied":applied}))
                 }).await
             }
             "projects.list" => {
@@ -1153,6 +1509,52 @@ impl Shared {
                 Ok(json!({"updated":updated}))
             }
             "reload.mcp" => Ok(json!({"status":"reloaded","message":"MCP servers are connected for each turn"})),
+            "spawn_tree.save" => {
+                // Contract SpawnTreeSaveParams: a nonempty subagents list plus
+                // optional session metadata, persisted exactly as upstream writes it.
+                let _profile = optional_string(params, "profile")?;
+                let session_id = optional_string(params, "session_id")?
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_owned();
+                let subagents = match params.get("subagents") {
+                    Some(value @ Value::Array(items)) if !items.is_empty() => value.clone(),
+                    _ => return Err(RpcError::invalid("subagents list required")),
+                };
+                let started_at = spawn_tree_number(params, "started_at")?.filter(|value| *value != 0.0);
+                let finished_at = spawn_tree_number(params, "finished_at")?
+                    .filter(|value| *value != 0.0)
+                    .unwrap_or_else(|| chrono::Utc::now().timestamp_millis() as f64 / 1000.0);
+                let label = optional_string(params, "label")?.unwrap_or_default().to_owned();
+                let root = library.root().join("spawn-trees");
+                blocking(move || {
+                    save_spawn_tree(&root, &session_id, subagents, started_at, finished_at, &label)
+                })
+                .await
+            }
+            "spawn_tree.list" => {
+                let _profile = optional_string(params, "profile")?;
+                let session_id = optional_string(params, "session_id")?
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_owned();
+                let cross_session = params["cross_session"].as_bool().unwrap_or(false);
+                let limit = spawn_tree_limit(params)?;
+                let root = library.root().join("spawn-trees");
+                blocking(move || Ok(list_spawn_trees(&root, &session_id, cross_session, limit))).await
+            }
+            "spawn_tree.load" => {
+                let _profile = optional_string(params, "profile")?;
+                let path = optional_string(params, "path")?
+                    .map(str::trim)
+                    .filter(|path| !path.is_empty())
+                    .ok_or_else(|| RpcError::invalid("path required"))?
+                    .to_owned();
+                let root = library.root().join("spawn-trees");
+                tokio::task::spawn_blocking(move || load_spawn_tree(&root, &path))
+                    .await
+                    .map_err(|_| RpcError::internal("spawn_tree.load failed"))?
+            }
             "agents.list" => {
                 let live: Vec<_> = self.sessions.lock().await.values().cloned().collect();
                 let mut rows = Vec::new();
@@ -1631,6 +2033,255 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn profiles_configure_applies_sections_and_gates_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+        let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+        let shared = &gateway.shared;
+        let local = peer(true);
+        let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+        call("profiles.create", json!({"name":"work","soul":"Be brief."})).await.unwrap();
+        let home = dir.path().join("profiles/work");
+
+        // No sections carried: upstream answers ok with an empty applied map.
+        assert_eq!(call("profiles.configure", json!({"name":"work"})).await.unwrap(), json!({"ok":true,"applied":{}}));
+
+        let saved = call("profiles.configure", json!({"name":"work","soul":"Be terse.","model":"other-model","provider":"nous",
+            "disabled_skills":[],"enabled_toolsets":["file","terminal"],"enabled_mcp_servers":[]})).await.unwrap();
+        assert_eq!(saved, json!({"ok":true,"applied":{"soul":true,"model":true,"skills":true,"toolsets":true,"mcp_servers":true}}));
+        // The editor snapshot reads the save back: soul, model pin, skills and toolsets.
+        let described = call("profiles.describe", json!({"name":"work"})).await.unwrap();
+        assert_eq!(described["soul"], "Be terse.");
+        assert_eq!(described["model"]["default"], "other-model");
+        assert!(described["skills"].as_array().unwrap().iter().all(|skill| skill["enabled"] == true));
+        let enabled: Vec<_> = described["toolsets"].as_array().unwrap().iter()
+            .filter(|toolset| toolset["enabled"] == true).map(|toolset| toolset["name"].as_str().unwrap()).collect();
+        assert_eq!(enabled, ["file", "terminal"]);
+        assert_eq!(fs::read_to_string(home.join("SOUL.md")).unwrap(), "Be terse.");
+
+        // Sections are independent: an unknown toolset fails its section, not the save.
+        let partial = call("profiles.configure", json!({"name":"work","soul":"Be short.","enabled_toolsets":["web"],
+            "enabled_mcp_servers":["no_such_server"],"description":"hi","ui_meta":{"a":1}})).await.unwrap();
+        assert_eq!(partial, json!({"ok":false,"applied":{"ui_meta":false,"soul":true,"description":false,"toolsets":false,"mcp_servers":false}}));
+        assert_eq!(call("profiles.describe", json!({"name":"work"})).await.unwrap()["soul"], "Be short.");
+
+        // Model without a provider pins nothing, as upstream.
+        let unpinned = call("profiles.configure", json!({"name":"work","model":"sneaky"})).await.unwrap();
+        assert_eq!(unpinned, json!({"ok":true,"applied":{}}));
+        assert_eq!(call("profiles.describe", json!({"name":"work"})).await.unwrap()["model"]["default"], "other-model");
+
+        for params in [json!({"soul":"x"}), json!({"name":"ghost","soul":"x"}), json!({"name":"../SOUL","soul":"x"})] {
+            assert!(call("profiles.configure", params.clone()).await.is_err(), "{params}");
+        }
+        // The write needs the private client, exactly as profiles.create does.
+        let other = peer(false);
+        assert!(shared.dispatch("profiles.configure", &json!({"name":"work","soul":"x"}), &other).await.is_err());
+        assert_eq!(fs::read_to_string(home.join("SOUL.md")).unwrap(), "Be short.");
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn spawn_tree_snapshots_roundtrip_list_load_and_reject_bad_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+        let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+        let shared = &gateway.shared;
+        let local = peer(true);
+        let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+        let root = fs::canonicalize(dir.path()).unwrap().join("spawn-trees");
+
+        // Nothing saved yet is an empty list for the default and a named session alike.
+        assert_eq!(call("spawn_tree.list", json!({})).await.unwrap(), json!({"entries": []}));
+        assert_eq!(
+            call("spawn_tree.list", json!({"session_id": "sess-x"})).await.unwrap(),
+            json!({"entries": []})
+        );
+
+        let subagents = json!([{"id": "a", "goal": "one"}, {"id": "b", "goal": "two", "extra": {"x": 1}}]);
+        let saved = call("spawn_tree.save", json!({
+            "session_id": "sess-x",
+            "started_at": 1700000000.5,
+            "finished_at": 1700000100.25,
+            "label": "evening run",
+            "subagents": subagents,
+        })).await.unwrap();
+        let first_path = saved["path"].as_str().unwrap().to_owned();
+        assert_eq!(saved["session_id"], "sess-x");
+        assert!(first_path.ends_with("20231114T221500.json"), "{first_path}");
+        let snapshot = json!({
+            "session_id": "sess-x",
+            "started_at": 1700000000.5,
+            "finished_at": 1700000100.25,
+            "label": "evening run",
+            "subagents": subagents,
+        });
+        assert_eq!(
+            serde_json::from_str::<Value>(&fs::read_to_string(&first_path).unwrap()).unwrap(),
+            snapshot.clone()
+        );
+
+        let later = call("spawn_tree.save", json!({
+            "session_id": "sess-x",
+            "finished_at": 1700000200.0,
+            "label": "later run",
+            "subagents": [{"id": "c"}],
+        })).await.unwrap();
+        let listed = call("spawn_tree.list", json!({"session_id": "sess-x"})).await.unwrap();
+        let entries = listed["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["path"], later["path"]);
+        assert_eq!(entries[0]["label"], "later run");
+        assert_eq!(entries[0]["count"], 1);
+        assert_eq!(entries[1]["path"], first_path.as_str());
+        assert_eq!(entries[1]["label"], "evening run");
+        assert_eq!(entries[1]["count"], 2);
+        assert_eq!(entries[1]["started_at"], 1700000000.5);
+
+        // Load returns the snapshot file exactly as saved; a newer save in another
+        // session is visible cross-session, newest first, and limit truncates.
+        assert_eq!(call("spawn_tree.load", json!({"path": first_path.clone()})).await.unwrap(), snapshot.clone());
+        call("spawn_tree.save", json!({
+            "session_id": "sess-other",
+            "finished_at": 1700000300.0,
+            "label": "other run",
+            "subagents": [{"id": "d"}],
+        })).await.unwrap();
+        let cross = call("spawn_tree.list", json!({"cross_session": true})).await.unwrap();
+        assert_eq!(cross["entries"].as_array().unwrap().len(), 3);
+        assert_eq!(cross["entries"][0]["label"], "other run");
+        let limited = call("spawn_tree.list", json!({"session_id": "sess-x", "limit": 1})).await.unwrap();
+        assert_eq!(limited["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(limited["entries"][0]["label"], "later run");
+        // A zero limit means the upstream default of 50, not an empty page.
+        let zero = call("spawn_tree.list", json!({"session_id": "sess-x", "limit": 0})).await.unwrap();
+        assert_eq!(zero["entries"].as_array().unwrap().len(), 2);
+
+        // No session id saves under `default` and reports the empty id upstream
+        // returns; a started_at of zero is no start time, as upstream treats it.
+        let defaulted = call("spawn_tree.save", json!({
+            "started_at": 0,
+            "finished_at": 1700000400.0,
+            "subagents": [{"id": "e"}],
+        })).await.unwrap();
+        assert_eq!(defaulted["session_id"], "");
+        let default_path = Path::new(defaulted["path"].as_str().unwrap());
+        assert_eq!(default_path.parent().unwrap(), root.join("default").as_path());
+        let loaded_default = call("spawn_tree.load", json!({"path": defaulted["path"]})).await.unwrap();
+        assert_eq!(loaded_default["started_at"], json!(null));
+        assert_eq!(loaded_default["label"], "");
+
+        // A finished_at of zero means now, again as upstream treats it.
+        let now_saved = call("spawn_tree.save", json!({
+            "session_id": "sess-now",
+            "finished_at": 0,
+            "subagents": [{"id": "f"}],
+        })).await.unwrap();
+        let loaded_now = call("spawn_tree.load", json!({"path": now_saved["path"]})).await.unwrap();
+        assert!(loaded_now["finished_at"].as_f64().unwrap() > 1_700_000_000.0);
+
+        // A session id cannot traverse out of the root: separators sanitize away.
+        let escaped = call("spawn_tree.save", json!({
+            "session_id": "../../evil",
+            "finished_at": 1700000500.0,
+            "subagents": [{"id": "g"}],
+        })).await.unwrap();
+        let escaped_path = Path::new(escaped["path"].as_str().unwrap());
+        assert_eq!(escaped_path.parent().unwrap().parent().unwrap(), root.as_path());
+
+        // The write needs the private client, exactly as profiles.set_asset does;
+        // the reads do not.
+        let other = peer(false);
+        assert!(shared.dispatch("spawn_tree.save", &json!({"subagents": [{"id": "h"}]}), &other).await.is_err());
+        assert!(shared.dispatch("spawn_tree.list", &json!({"session_id": "sess-x"}), &other).await.is_ok());
+        assert_eq!(
+            shared.dispatch("spawn_tree.load", &json!({"path": first_path.clone()}), &other).await.unwrap(),
+            snapshot.clone()
+        );
+
+        // The contract's `profile` routing label may name this gateway itself,
+        // and no other profile.
+        assert!(call("spawn_tree.list", json!({"profile": shared.profile_name.clone()})).await.is_ok());
+        assert!(call("spawn_tree.list", json!({"profile": "someone-else"})).await.is_err());
+
+        // Index rows whose snapshot was deleted drop out of the list.
+        fs::remove_file(&first_path).unwrap();
+        let after_delete = call("spawn_tree.list", json!({"session_id": "sess-x"})).await.unwrap();
+        assert_eq!(after_delete["entries"].as_array().unwrap().len(), 1);
+        assert!(call("spawn_tree.load", json!({"path": first_path.clone()})).await.is_err());
+
+        // Unknown trees error instead of inventing empty snapshots, and a path
+        // outside the root is refused whether it exists or not.
+        let outside_file = dir.path().join("outside.json");
+        fs::write(&outside_file, "{}").unwrap();
+        for params in [
+            json!({"path": root.join("sess-x/nope.json")}),
+            json!({"path": outside_file.clone()}),
+            json!({"path": root.join("sess-missing/nope.json")}),
+            json!({"path": "../../outside.json"}),
+            json!({"path": root.join("sess-x/../../outside.json")}),
+        ] {
+            assert!(call("spawn_tree.load", params.clone()).await.is_err(), "{params}");
+        }
+        let outside_error = call("spawn_tree.load", json!({"path": outside_file.clone()})).await.unwrap_err();
+        assert_eq!(outside_error.code, 4030, "{}", outside_error.message);
+        #[cfg(unix)]
+        {
+            let link = root.join("sess-x/link.json");
+            std::os::unix::fs::symlink(&outside_file, &link).unwrap();
+            assert!(call("spawn_tree.load", json!({"path": link})).await.is_err());
+        }
+
+        // A non-object snapshot cannot satisfy the load contract, and a legacy
+        // directory without an index still lists, degrading the bad file to a
+        // fallback row, as upstream's records tests require.
+        let legacy = root.join("sess-y");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("bad.json"), "\"not a snapshot\"").unwrap();
+        fs::write(
+            legacy.join("good.json"),
+            serde_json::to_string(&json!({"session_id": "sess-y", "label": "ok", "subagents": [{}]})).unwrap(),
+        ).unwrap();
+        let bad_path = legacy.join("bad.json");
+        let bad_error = call("spawn_tree.load", json!({"path": bad_path})).await.unwrap_err();
+        assert!(bad_error.message.contains("not a JSON object"), "{}", bad_error.message);
+        let legacy_listed = call("spawn_tree.list", json!({"session_id": "sess-y"})).await.unwrap();
+        let legacy_entries = legacy_listed["entries"].as_array().unwrap();
+        assert_eq!(legacy_entries.len(), 2);
+        assert!(legacy_entries.iter().any(|entry| entry["label"] == "ok"));
+        assert!(legacy_entries.iter().any(|entry| entry["label"] == "" && entry["count"] == 0));
+
+        // Invalid saves and loads are rejected and touch nothing.
+        for params in [
+            json!({}),
+            json!({"subagents": []}),
+            json!({"subagents": {}}),
+            json!({"subagents": null}),
+            json!({"session_id": 5, "subagents": [{"id": "a"}]}),
+            json!({"session_id": "sess-x", "subagents": [{"id": "a"}], "started_at": "abc"}),
+            json!({"session_id": "sess-x", "subagents": [{"id": "a"}], "finished_at": true}),
+            json!({"session_id": "sess-x", "subagents": [{"id": "a"}], "label": 5}),
+            json!({"profile": 5, "subagents": [{"id": "a"}]}),
+        ] {
+            assert!(call("spawn_tree.save", params.clone()).await.is_err(), "{params}");
+        }
+        for params in [
+            json!({}),
+            json!({"path": ""}),
+            json!({"path": "   "}),
+            json!({"path": 5}),
+            json!({"path": null}),
+            json!({"profile": 5, "path": first_path.clone()}),
+        ] {
+            assert!(call("spawn_tree.load", params.clone()).await.is_err(), "{params}");
+        }
+        assert!(call("spawn_tree.list", json!({"limit": "abc"})).await.is_err());
+        assert!(call("spawn_tree.list", json!({"limit": true})).await.is_err());
+        let listed_after = call("spawn_tree.list", json!({"session_id": "sess-x"})).await.unwrap();
+        assert_eq!(listed_after["entries"].as_array().unwrap().len(), 1);
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn reload_env_rereads_the_profile_dotenv_into_the_environment() {
         const FIRST: &str = "MERCURY_RELOAD_ENV_FIXTURE_FIRST";
         const SECOND: &str = "MERCURY_RELOAD_ENV_FIXTURE_SECOND";
@@ -2060,6 +2711,14 @@ mod tests {
         assert_eq!(call("config.get", json!({"key":"approval_mode"})).await.unwrap()["value"], "smart");
         assert_eq!(call("config.set", json!({"key":"approval_mode","value":"smart"})).await.unwrap()["value"], "smart");
 
+        // Spawn-tree snapshots: list answers {} in the loop below, but save and
+        // load need their arguments exercised here.
+        let tree = call("spawn_tree.save", json!({"session_id":"shape","finished_at":1700000100.0,"label":"shape run","subagents":[{"id":"a"}]})).await.unwrap();
+        assert_eq!(call("spawn_tree.load", json!({"path":tree["path"].clone()})).await.unwrap()["label"], "shape run");
+        let trees = call("spawn_tree.list", json!({"session_id":"shape"})).await.unwrap();
+        assert_eq!(trees["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(trees["entries"][0]["path"], tree["path"]);
+
         let job = call("cron.manage", json!({"action":"create","name":"daily","prompt":"report","schedule":"0 9 * * *"})).await.unwrap();
         assert_eq!(job["jobs"][0]["name"], "daily");
         assert_eq!(call("cron.manage", json!({"action":"pause","name":"daily"})).await.unwrap()["jobs"][0]["enabled"], false);
@@ -2143,9 +2802,10 @@ mod tests {
         ];
         let exercised_with_arguments = [
             "config.get", "config.set", "tools.configure",
-            "profiles.create", "profiles.get_asset", "profiles.set_asset", "projects.create", "projects.delete", "projects.project_sessions", "projects.update", "projects.get",
+            "profiles.configure", "profiles.create", "profiles.get_asset", "profiles.set_asset", "projects.create", "projects.delete", "projects.project_sessions", "projects.update", "projects.get",
             "skill.curator.configure", "skill.curator.pin", "skill.curator.restore",
             "skill.protect", "skill.review.get", "skill.review.approve", "skill.review.reject",
+            "spawn_tree.load", "spawn_tree.save",
         ];
         for method in METHODS.iter().filter(|name| !name.starts_with("session.") && !name.starts_with("rollback.") && !unanswered.contains(name)
             && !exercised_with_arguments.contains(name))
@@ -2162,6 +2822,36 @@ mod tests {
         assert!(shared.dispatch("skill.learning.graph", &json!({}), &other).await.is_err());
         assert!(shared.dispatch("skill.curator.status", &json!({}), &other).await.is_err());
         assert_eq!(METHODS.len(), METHODS.iter().collect::<std::collections::BTreeSet<_>>().len());
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn events_stats_counts_replay_buffers() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let gateway = Gateway::start(GatewayConfig::new(dir.path().join("data"), config)).await.unwrap();
+        let shared = &gateway.shared;
+        let local = peer(true);
+        let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+
+        let empty = call("session.events.stats", json!({})).await.unwrap();
+        assert_eq!(empty["sessions"], 0);
+        assert_eq!(empty["events"], 0);
+        assert_eq!(empty["bytes"], 0);
+        assert_eq!(empty["max_per_session"], 512);
+        assert_eq!(empty["max_bytes_per_session"], 524_288);
+        assert_eq!(empty["max_bytes_process"], 33_554_432);
+
+        let id = call("session.create", json!({"title":"Stats"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+        let session = shared.session(&id).await.unwrap();
+        shared.emit(&session, "message.delta", json!({"text":"hi"}));
+        shared.emit(&session, "message.done", json!({"text":"done"}));
+
+        let stats = call("session.events.stats", json!({"profile":null})).await.unwrap();
+        let replayed = call("session.events.since", json!({"session_id":id})).await.unwrap();
+        assert_eq!(stats["sessions"], 1);
+        assert_eq!(stats["events"], replayed["count"]);
+        assert!(stats["bytes"].as_u64().unwrap() > 0);
         gateway.shutdown().await.unwrap();
     }
 

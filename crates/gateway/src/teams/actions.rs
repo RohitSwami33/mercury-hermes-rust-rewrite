@@ -63,6 +63,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         | "session.transcript"
         | "session.stats"
         | "session.events.since"
+        | "session.events.stats"
         | "session.context_breakdown"
         | "session.usage"
         | "prompt.receipt" => on(Session, &["view_session"]),
@@ -100,7 +101,9 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "session.context.refresh" => on(UnscopedProfile, &[]),
         "profiles.describe" | "profiles.list" | "profiles.get_asset" => on(Profile, &["view_profile"]),
         "profiles.create" => on(Profile, &["create_profile"]),
-        "profiles.set_asset" => on(Profile, &["edit_profile"]),
+        "profiles.configure" | "profiles.set_asset" => on(Profile, &["edit_profile"]),
+        "spawn_tree.list" | "spawn_tree.load" => on(Profile, &["view_profile"]),
+        "spawn_tree.save" => on(Profile, &["edit_profile"]),
         "projects.for_cwd" => on(ProjectPath, &["view_project"]),
         "projects.get" => on(Project, &["view_project"]),
         "projects.project_sessions" => on(Project, &["view_project"]),
@@ -292,10 +295,17 @@ mod tests {
         assert_eq!(asset_write.target, Target::Profile);
         assert_eq!(asset_write.actions, &["edit_profile"]);
         assert!(!asset_write.actions.contains(&"view_profile"));
+        let tree_read = classify("spawn_tree.load", &json!({"path":"snapshots/one.json"})).unwrap();
+        assert_eq!(tree_read.target, Target::Profile);
+        assert_eq!(tree_read.actions, &["view_profile"]);
+        let tree_write = classify("spawn_tree.save", &json!({"subagents":[{}]})).unwrap();
+        assert_eq!(tree_write.target, Target::Profile);
+        assert_eq!(tree_write.actions, &["edit_profile"]);
+        assert!(!tree_write.actions.contains(&"view_profile"));
         let export = classify("session.export", &json!({"session_id":"session-1"})).unwrap();
         assert_eq!(export.target, Target::Session);
         assert_eq!(export.actions, &["view_session"]);
-        for method in ["session.transcript", "session.stats"] {
+        for method in ["session.transcript", "session.stats", "session.events.stats"] {
             let classified = classify(method, &json!({"session_id":"session-1"})).unwrap();
             assert_eq!(classified.target, Target::Session, "{method}");
             assert_eq!(classified.actions, &["view_session"], "{method}");

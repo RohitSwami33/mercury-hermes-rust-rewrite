@@ -1014,6 +1014,8 @@ fn member_profile_read(method: &str) -> bool {
         "profiles.describe"
             | "profiles.list"
             | "profiles.get_asset"
+            | "spawn_tree.list"
+            | "spawn_tree.load"
             | "model.options"
             | "setup.status"
             | "setup.runtime_check"
@@ -1043,6 +1045,7 @@ fn member_session_effect(method: &str, params: &Value) -> bool {
         | "session.transcript"
         | "session.stats"
         | "session.events.since"
+        | "session.events.stats"
         | "session.context_breakdown"
         | "session.usage"
         | "session.close"
@@ -1083,7 +1086,11 @@ mod tests {
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 160);
+        assert_eq!(methods.len(), 165);
+        assert!(!member_profile_read("profiles.configure"));
+        assert!(member_profile_read("spawn_tree.list"));
+        assert!(member_profile_read("spawn_tree.load"));
+        assert!(!member_profile_read("spawn_tree.save"));
         assert!(member_profile_read("profiles.get_asset"));
         assert!(!member_profile_read("profiles.set_asset"));
         assert!(!member_profile_read("profiles.create"));

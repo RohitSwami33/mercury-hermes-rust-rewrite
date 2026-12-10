@@ -60,7 +60,7 @@ pub(crate) fn operation(method: &str) -> Option<SessionOperation> {
     Some(match method {
         "rpc.discover" | "runtime.describe" | "session.list" | "session.active_list" => Discover,
         "session.resume" | "session.activate" | "session.close" | "session.history" | "session.info" | "session.status" | "session.export" | "session.transcript" | "session.stats" |
-        "session.events.since" | "prompt.receipt" | "approval.pending" | "approval.received" => Read,
+        "session.events.since" | "session.events.stats" | "prompt.receipt" | "approval.pending" | "approval.received" => Read,
         "prompt.submit" => Submit,
         "prompt.background" => Submit,
         "session.interrupt" | "prompt.cancel" | "prompt.replace_queued" | "session.steer" |
