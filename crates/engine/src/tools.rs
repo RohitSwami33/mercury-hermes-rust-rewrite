@@ -245,6 +245,8 @@ pub fn builtin_tool_specs() -> Vec<Value> {
     let mut specs = tool_specs();
     specs.extend(crate::processes::specs());
     specs.push(crate::memory::MemoryStore::builtin_tool_spec());
+    specs.push(crate::subagents::spec());
+    specs.push(crate::channel_attachments::spec());
     specs
 }
 

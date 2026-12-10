@@ -1181,6 +1181,7 @@ mod tests {
         assert_eq!(call("config.set", json!({"key":"memory_embedding","value":{"endpoint_id":"fixture","dimensions":1536}})).await.unwrap()["key"], "memory_embedding");
         assert!(call("config.set", json!({"key":"memory_embedding.typo","value":null})).await.is_err());
         assert!(call("config.set", json!({"key":"memory_embedding.typo","value":"x"})).await.is_err());
+        assert!(call("config.set", json!({"key":"memory_embedding","value":{"endpoint_id":"fixture","dimensions":1536,"typo":1}})).await.is_err());
         // Clearing a supported field saves and is acknowledged with null,
         // and reading the cleared field back is null rather than unknown.
         assert_eq!(call("config.set", json!({"key":"fallback_providers","value":null})).await.unwrap(),
@@ -1211,8 +1212,8 @@ mod tests {
         let local = peer(true);
         let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
         let shown = call("tools.show", json!({})).await.unwrap();
-        assert_eq!(shown["total"], 11);
-        for advertised in ["terminal", "process_manage", "memory"] {
+        assert_eq!(shown["total"], 13);
+        for advertised in ["terminal", "process_manage", "memory", "delegate_task", "read_channel_attachment"] {
             assert!(shown["sections"].as_array().unwrap().iter()
                 .flat_map(|s| s["tools"].as_array().into_iter().flatten())
                 .any(|t| t["name"] == advertised), "{advertised} missing from tools.show listing");

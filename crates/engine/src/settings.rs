@@ -271,6 +271,7 @@ impl ProfileSettings {
             let top=segments.next().unwrap_or_default();
             ensure!(!matches!(top,"memory_provider_revision"|"settings_version"),"Unknown config key {key}");
             let path:Vec<&str>=segments.collect();
+            let expected=value.clone();
             if path.is_empty() {
                 ensure!(fields.contains_key(top) || matches!(top,"fallback_providers"|"delegation_fallback_providers"),"Unknown config key {key}");
                 fields.insert(top.to_owned(),value);
@@ -292,6 +293,21 @@ impl ProfileSettings {
             if next.memory_provider != previous.memory_provider {
                 next.advance_memory_provider_revision()?;
             }
+            // Lax nested structs silently drop unknown fields on deserialize;
+            // verify the requested leaf (or every requested top-level key)
+            // actually survived the round-trip instead of reporting success.
+            let serialized_next=serde_json::to_value(&next)?;
+            let mut found=serialized_next.get(top);
+            for segment in &path {
+                found=found.and_then(serde_json::Value::as_object).and_then(|fields| fields.get(*segment));
+            }
+            let valid=match (&expected,found) {
+                (serde_json::Value::Object(want),Some(serde_json::Value::Object(got))) if path.is_empty() =>
+                    want.keys().all(|field| got.contains_key(field)),
+                (_,Some(actual)) => actual==&expected,
+                _=>false,
+            };
+            ensure!(valid,"Unknown config key {key}");
             Ok(next)
         })
     }
