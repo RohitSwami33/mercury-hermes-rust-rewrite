@@ -3998,6 +3998,37 @@ fn skip_key_tail(bytes: &[u8], mut probe: usize) -> usize {
     probe
 }
 
+/// Content end and closer-quote index for a quoted value starting just past
+/// its opener. Plain openers close at the next unescaped quote, so an
+/// interior `\"` stays content. Escaped openers (`\"v\"`, JSON embedded in
+/// text) close at an escaped quote followed by a non-word byte (delimiter
+/// or end), so an interior `\"bravo` stays content without eating the text
+/// after the real closer; absent such a closer, the first escaped quote is
+/// the fallback so following text still survives.
+fn scan_quoted_value(bytes: &[u8], mut value: usize, quote: u8, escaped_opener: bool) -> (usize, Option<usize>) {
+    let mut fallback: Option<usize> = None;
+    while value < bytes.len() {
+        if bytes[value] == b'\\' {
+            if escaped_opener && bytes.get(value + 1) == Some(&quote) {
+                let after = bytes.get(value + 2);
+                if after.is_none_or(|byte| !byte.is_ascii_alphanumeric() && *byte != b'_') {
+                    return (value, Some(value + 1));
+                }
+                if fallback.is_none() { fallback = Some(value); }
+            }
+            value += 2;
+        } else if bytes[value] == quote {
+            return (value, Some(value));
+        } else {
+            value += 1;
+        }
+    }
+    match fallback {
+        Some(at) => (at, Some(at + 1)),
+        None => (bytes.len(), None),
+    }
+}
+
 fn scrub_secret_assignments(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -4025,26 +4056,22 @@ fn scrub_secret_assignments(text: &str) -> String {
         if quote.is_some() { value += if escaped { 2 } else { 1 }; }
         let start = value;
         if let Some(quote) = quote {
-            // Quoted values may contain spaces: scan to the matching
-            // unescaped quote. An escaped quote is content, not the closer,
-            // so `password="alpha\"bravo secret"` cannot leak its tail.
-            while value < bytes.len() {
-                if bytes[value] == b'\\' { value += 2; }
-                else if bytes[value] == quote { break; }
-                else { value += 1; }
-            }
-            let closing = bytes.get(value).copied() == Some(quote);
-            if closing || value > start {
+            // Quoted values may contain spaces: scan to the matching closer
+            // (see scan_quoted_value), so `password="alpha\"bravo secret"`
+            // cannot leak its tail and following text survives.
+            let (content_end, closer) = scan_quoted_value(bytes, value, quote, escaped);
+            value = content_end;
+            if closer.is_some() || value > start {
                 if escaped { out.push('\\'); }
                 out.push(quote as char);
             }
             if value > start {
                 out.push_str("***");
             }
-            if closing {
+            if let Some(quote_at) = closer {
                 if escaped { out.push('\\'); }
                 out.push(quote as char);
-                value += 1;
+                value = quote_at + 1;
             }
         } else {
             while value < bytes.len() && !bytes[value].is_ascii_whitespace() && !matches!(bytes[value], b'"' | b'\'' | b',' | b'}' | b']') {
@@ -4129,15 +4156,14 @@ fn scrub_secret_keyword_values(text: &str) -> String {
         };
         if quote.is_some() { probe += if escaped { 2 } else { 1 }; }
         let value_start = probe;
+        let mut closer: Option<usize> = None;
         if let Some(quote) = quote {
-            // Quoted values may contain spaces: scan to the matching
-            // unescaped quote. An escaped quote is content, not the closer,
-            // so `{"password":"alpha\"bravo secret"}` cannot leak its tail.
-            while probe < bytes.len() {
-                if bytes[probe] == b'\\' { probe += 2; }
-                else if bytes[probe] == quote { break; }
-                else { probe += 1; }
-            }
+            // Quoted values may contain spaces: scan to the matching closer
+            // (see scan_quoted_value), so `{"password":"alpha\"bravo
+            // secret"}` cannot leak its tail and following text survives.
+            let (content_end, found) = scan_quoted_value(bytes, probe, quote, escaped);
+            probe = content_end;
+            closer = found;
         } else {
             while probe < bytes.len() && !bytes[probe].is_ascii_whitespace() && !matches!(bytes[probe], b'"' | b'\'' | b',' | b'}' | b']') {
                 probe += 1;
@@ -4150,10 +4176,12 @@ fn scrub_secret_keyword_values(text: &str) -> String {
         }
         out.push_str(&text[cursor..value_start]);
         out.push_str("***");
-        if quote.is_some() && bytes.get(probe).copied() == quote {
+        if let Some(quote) = quote
+            && let Some(quote_at) = closer
+        {
             if escaped { out.push('\\'); }
-            out.push(quote.unwrap() as char);
-            probe += 1;
+            out.push(quote as char);
+            probe = quote_at + 1;
         }
         cursor = probe.min(bytes.len());
     }
@@ -4275,6 +4303,13 @@ fn redact_export_text_covers_compound_quoted_and_whitespace_forms() {
         assert!(!out.contains(secret), "{input} -> {out}");
         assert!(out.contains("***"), "{input} -> {out}");
     }
+    // Text after an escaped-JSON password must survive the scrub.
+    let preserved = redact_export_text("{\\\"password\\\":\\\"hunter2secret\\\"} keep this tail text");
+    assert!(!preserved.contains("hunter2secret"), "{preserved}");
+    assert!(preserved.contains("keep this tail text"), "{preserved}");
+    let preserved = redact_export_text("{\"password\":\"alpha\\\"bravotail secret\"} and schema note");
+    assert!(!preserved.contains("bravotail"), "{preserved}");
+    assert!(preserved.contains("and schema note"), "{preserved}");
     let mut document = json!({"token": 123456789012u64, "cookie": "session=cookvalue123",
         "nested": {"password_hash": "$2b$10$abcdefvalue"}});
     redact_export_document(&mut document);
