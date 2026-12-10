@@ -731,7 +731,7 @@ impl Shared {
                     Some(value) => value,
                     // Clearing a supported field saves while omitting it from the
                     // serialized settings; acknowledge the clear with null.
-                    None if cleared => Value::Null,
+                    None if cleared && matches!(key.as_str(), "fallback_providers" | "delegation_fallback_providers") => Value::Null,
                     None => return Err(RpcError::internal("Updated config value is missing")),
                 };
                 Ok(json!({"key":key,"value":resolved}))
@@ -1167,6 +1167,11 @@ mod tests {
         assert_eq!(call("config.get", json!({"key":"fallback_providers"})).await.unwrap()["value"], fallbacks);
         let delegation = json!([{"provider":"chat","model":"fixture-model-2"}]);
         assert_eq!(call("config.set", json!({"key":"delegation_fallback_providers","value":delegation})).await.unwrap()["value"], delegation);
+        // Clearing an unknown nested key is an error, never a silent success:
+        // serde drops unknown fields, so the ack must not generalize.
+        assert_eq!(call("config.set", json!({"key":"memory_embedding","value":{"endpoint_id":"fixture","dimensions":1536}})).await.unwrap()["key"], "memory_embedding");
+        assert!(call("config.set", json!({"key":"memory_embedding.typo","value":null})).await.is_err());
+        assert!(call("config.set", json!({"key":"memory_embedding.typo","value":"x"})).await.is_err());
         // Clearing a supported field saves and is acknowledged with null,
         // and reading the cleared field back is null rather than unknown.
         assert_eq!(call("config.set", json!({"key":"fallback_providers","value":null})).await.unwrap(),

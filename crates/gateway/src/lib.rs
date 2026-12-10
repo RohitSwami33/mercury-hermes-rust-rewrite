@@ -3999,24 +3999,36 @@ fn scrub_secret_assignments(text: &str) -> String {
         let quote = bytes.get(value).copied().filter(|byte| matches!(byte, b'"' | b'\''));
         if quote.is_some() { value += 1; }
         let start = value;
-        while value < bytes.len() && !bytes[value].is_ascii_whitespace() && !matches!(bytes[value], b'"' | b'\'' | b',' | b'}' | b']') {
-            value += 1;
-        }
-        if value > start {
-            out.push_str("***");
-            if quote.is_some() && bytes.get(value).copied() == quote {
-                out.push(quote.unwrap() as char);
+        if let Some(quote) = quote {
+            // Quoted values may contain spaces: scan to the matching quote.
+            while value < bytes.len() {
+                if bytes[value] == b'\\' { value += 2; }
+                else if bytes[value] == quote { break; }
+                else { value += 1; }
+            }
+            if value > start {
+                out.push_str("***");
+            }
+            if bytes.get(value).copied() == Some(quote) {
+                out.push(quote as char);
                 value += 1;
             }
+        } else {
+            while value < bytes.len() && !bytes[value].is_ascii_whitespace() && !matches!(bytes[value], b'"' | b'\'' | b',' | b'}' | b']') {
+                value += 1;
+            }
+            if value > start {
+                out.push_str("***");
+            }
         }
-        cursor = value;
+        cursor = value.min(bytes.len());
     }
     out.push_str(&text[cursor..]);
     out
 }
 
 fn scrub_secret_keyword_values(text: &str) -> String {
-    const KEYWORDS: [&str; 8] = ["password", "passwd", "api_key", "api-key", "apikey", "access_token", "auth_token", "secret"];
+    const KEYWORDS: [&str; 9] = ["password", "passwd", "token", "api_key", "api-key", "apikey", "access_token", "auth_token", "secret"];
     let lower = text.to_ascii_lowercase();
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -4031,7 +4043,10 @@ fn scrub_secret_keyword_values(text: &str) -> String {
                 let after = start + keyword.len();
                 let after_ok = bytes.get(after).is_none_or(|byte| !byte.is_ascii_alphanumeric() && *byte != b'_');
                 // A bare keyword (no value separator) is prose, not a credential.
+                // A JSON key adds its closing quote before the colon.
                 let mut probe = after;
+                while probe < bytes.len() && bytes[probe] == b' ' { probe += 1; }
+                if bytes.get(probe) == Some(&b'"') { probe += 1; }
                 while probe < bytes.len() && bytes[probe] == b' ' { probe += 1; }
                 let has_separator = bytes.get(probe).is_some_and(|byte| matches!(byte, b':' | b'='))
                     || lower[probe..].starts_with("is")
@@ -4048,6 +4063,8 @@ fn scrub_secret_keyword_values(text: &str) -> String {
         let Some((_start, after)) = matched else { break };
         let mut probe = after;
         while probe < bytes.len() && bytes[probe] == b' ' { probe += 1; }
+        if bytes.get(probe) == Some(&b'"') { probe += 1; }
+        while probe < bytes.len() && bytes[probe] == b' ' { probe += 1; }
         if lower[probe..].starts_with("is") {
             probe += 2;
             while probe < bytes.len() && bytes[probe] == b' ' { probe += 1; }
@@ -4059,8 +4076,17 @@ fn scrub_secret_keyword_values(text: &str) -> String {
         let quote = bytes.get(probe).copied().filter(|byte| matches!(byte, b'"' | b'\''));
         if quote.is_some() { probe += 1; }
         let value_start = probe;
-        while probe < bytes.len() && !bytes[probe].is_ascii_whitespace() && !matches!(bytes[probe], b'"' | b'\'' | b',' | b'}' | b']') {
-            probe += 1;
+        if let Some(quote) = quote {
+            // Quoted values may contain spaces: scan to the matching quote.
+            while probe < bytes.len() {
+                if bytes[probe] == b'\\' { probe += 2; }
+                else if bytes[probe] == quote { break; }
+                else { probe += 1; }
+            }
+        } else {
+            while probe < bytes.len() && !bytes[probe].is_ascii_whitespace() && !matches!(bytes[probe], b'"' | b'\'' | b',' | b'}' | b']') {
+                probe += 1;
+            }
         }
         if probe == value_start {
             out.push_str(&text[cursor..after]);
@@ -4073,7 +4099,7 @@ fn scrub_secret_keyword_values(text: &str) -> String {
             out.push(quote.unwrap() as char);
             probe += 1;
         }
-        cursor = probe;
+        cursor = probe.min(bytes.len());
     }
     out.push_str(&text[cursor..]);
     scrub_bearer_and_known_tokens(&out)

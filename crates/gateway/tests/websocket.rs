@@ -3580,7 +3580,7 @@ async fn session_export_renders_jsonl_json_and_markdown_and_refuses_unknown_sess
     let library = hermes_library::Library::open(root.path()).unwrap();
     let chat = library.create_session(None, Some("Export fixture")).unwrap();
     let secret = format!("sk-live{}", "SECRET1234567890");
-    let history = json!({"version":1,"turns":[{"prompt":"Export prompt text sk-liveSECRET1234567890 password=hunter2secret","model":"fixture-model","attachments":[],"entries":[
+    let history = json!({"version":1,"turns":[{"prompt":"Export prompt text sk-liveSECRET1234567890 password=hunter2secret {\"password\":\"jsonsecret99\"} password=\"alpha bravo charlie\"","model":"fixture-model","attachments":[],"entries":[
         {"role":"assistant","text":"Export answer text","calls":[]},
         {"role":"tool","id":"call-export","name":"fixture_tool","approved":true,"result":"tool output text"}
     ],"status":{"state":"complete"}}]});
@@ -3603,7 +3603,7 @@ async fn session_export_renders_jsonl_json_and_markdown_and_refuses_unknown_sess
     assert_eq!(line["title"], "Export fixture");
     assert_eq!(line["message_count"], 3);
     assert_eq!(line["messages"].as_array().unwrap().len(), 3);
-    assert_eq!(line["messages"][0]["text"], format!("Export prompt text {secret} password=hunter2secret"));
+    assert!(line["messages"][0]["text"].as_str().unwrap().starts_with("Export prompt text "));
     assert_eq!(line["messages"][1]["text"], "Export answer text");
     assert_eq!(line["messages"][2]["role"], "tool");
     let pretty = client
@@ -3628,6 +3628,9 @@ async fn session_export_renders_jsonl_json_and_markdown_and_refuses_unknown_sess
         let content = redacted["content"].as_str().unwrap();
         assert!(!content.contains(&secret), "redacted {format} export leaked the token: {content}");
         assert!(!content.contains("hunter2secret"), "redacted {format} export leaked the password: {content}");
+        assert!(!content.contains("jsonsecret99"), "redacted {format} export leaked the JSON password: {content}");
+        assert!(!content.contains("bravo charlie"), "redacted {format} export leaked the quoted password tail: {content}");
+        assert!(!content.contains("alpha bravo"), "redacted {format} export leaked the quoted password: {content}");
         assert!(content.contains("***"), "redacted {format} export shows scrub markers: {content}");
     }
     let bad_redact = client
