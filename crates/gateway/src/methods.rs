@@ -8,6 +8,7 @@ pub(super) const METHODS: &[&str] = &[
     "command.complete",
     "command.resolve",
     "complete.path",
+    "complete.slash",
     "config.get",
     "config.set",
     "config.show",
@@ -791,6 +792,7 @@ impl Shared {
                 Ok(json!({"items":items}))
             }
             "command.complete" => self.command_complete(params, peer).await,
+            "complete.slash" => self.complete_slash(params, peer).await,
             "command.resolve" => self.command_resolve(params, peer).await,
             "skill.curator.consolidate" => self.consolidate_skills(params).await,
             "skill.protect" | "skill.review.approve" | "skill.review.get" | "skill.review.list" | "skill.review.reject"

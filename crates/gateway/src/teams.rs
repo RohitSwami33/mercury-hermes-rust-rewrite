@@ -1015,6 +1015,7 @@ fn member_profile_read(method: &str) -> bool {
             | "commands.catalog"
             | "command.resolve"
             | "command.complete"
+            | "complete.slash"
             | "tools.list"
             | "tools.show"
             | "toolsets.list"
@@ -1040,6 +1041,7 @@ fn member_session_effect(method: &str, params: &Value) -> bool {
         | "plugins.memory.source_read"
         | "plugins.memory.archive_search"
         | "prompt.submit"
+        | "prompt.background"
         | "prompt.cancel"
         | "prompt.resolve_unknown"
         | "prompt.resume_parked"
@@ -1072,7 +1074,7 @@ mod tests {
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 149);
+        assert_eq!(methods.len(), 151);
         assert_eq!(actions::classify("session.context.refresh", &json!({})).unwrap().target, Target::UnscopedProfile);
         for method in methods {
             let params = match method {

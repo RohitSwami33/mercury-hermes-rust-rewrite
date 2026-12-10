@@ -142,6 +142,7 @@ pub const METHODS: &[&str] = &[
     "cron.chat",
     "cron.trigger",
     "prompt.submit",
+    "prompt.background",
     "prompt.receipt",
     "prompt.cancel",
     "prompt.replace_queued",
@@ -1827,6 +1828,7 @@ impl Shared {
             "session.events.since" => self.replay(params, peer).await,
             "file.attach" => self.attach_file(params,peer).await,
             "prompt.submit" => self.submit(params, peer).await,
+            "prompt.background" => self.submit_background_rpc(params, peer).await,
             "prompt.resume_parked" => self.resume_parked(params, peer).await,
             "prompt.resolve_unknown" => self.resolve_unknown(params, peer).await,
             "prompt.replace_queued" | "session.steer" | "session.redirect" | "clarify.respond" => {

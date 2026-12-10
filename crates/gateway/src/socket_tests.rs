@@ -422,3 +422,116 @@ async fn a_backed_up_subscription_gets_a_recoverable_gap_while_its_sibling_conti
     client.close();
     gateway.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn prompt_background_admits_a_background_receipt() {
+    use super::client::{ClientError, ClientOptions, GatewayClient};
+    use super::lock;
+
+    let profile = tempfile::tempdir().unwrap();
+    let gateway = Gateway::start(GatewayConfig::new(
+        profile.path(),
+        Config {
+            kind: Default::default(),
+            commandcode_env_zdr: None,
+            cliproxyapi: None,
+            base_url: "http://127.0.0.1:1/v1".into(),
+            model: "fixture".into(),
+            api_key: String::new(),
+        },
+    ))
+    .await
+    .unwrap();
+    let client = GatewayClient::new(ClientOptions {
+        heartbeat_interval: Duration::ZERO,
+        heartbeat_deadline: Duration::ZERO,
+        ..ClientOptions::default()
+    });
+    let ticket = gateway.shared.issue_ticket().unwrap();
+    client.connect_local_grant(&gateway.http_url(), &ticket).await.unwrap();
+    let created = client.request("session.create", json!({"title":"Background target"})).await.unwrap();
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+
+    let receipt = client
+        .request(
+            "prompt.background",
+            json!({"session_id":sid,"submission_id":"bg-test-1","text":"run in background"}),
+        )
+        .await
+        .unwrap();
+    let admission_id = receipt["admission_id"].as_str().unwrap().to_owned();
+    assert!(!admission_id.is_empty());
+    assert_eq!(receipt["task_id"], "bg-test-1");
+    assert_eq!(receipt["ref"]["session_id"], sid);
+
+    // The admission carries the Background origin marker (a pinned-route flag
+    // the Chat origin leaves unset) rather than a foreground chat admission.
+    let live = gateway.shared.session(&sid).await.unwrap();
+    {
+        let view = lock(&live.view);
+        let stored = view
+            .authority
+            .receipts
+            .iter()
+            .find(|receipt| receipt.input_id.as_deref() == Some("bg-test-1"))
+            .expect("background admission is retained");
+        assert_eq!(stored.id, admission_id);
+        assert_eq!(stored.text, "run in background");
+        assert_eq!(stored.model_route_pinned, Some(false));
+        assert!(!stored.unattended);
+    }
+
+    // Retrying the same submission identity returns the same receipt.
+    let retry = client
+        .request(
+            "prompt.background",
+            json!({"session_id":sid,"submission_id":"bg-test-1","text":"run in background"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry["admission_id"], admission_id);
+
+    // Without a caller identity the gateway mints a bg_ task id (upstream shape).
+    let generated = client
+        .request(
+            "prompt.background",
+            json!({"session_id":sid,"text":"second background task"}),
+        )
+        .await
+        .unwrap();
+    let task_id = generated["task_id"].as_str().unwrap();
+    assert!(task_id.starts_with("bg_"), "{generated}");
+    {
+        let view = lock(&live.view);
+        assert!(view
+            .authority
+            .receipts
+            .iter()
+            .any(|receipt| receipt.input_id.as_deref() == Some(task_id)));
+    }
+
+    for params in [
+        json!({"session_id":sid}),
+        json!({"session_id":sid,"text":"  "}),
+        json!({"session_id":sid,"text":"ok","submission_id":"x".repeat(257)}),
+    ] {
+        let error = client.request("prompt.background", params).await.unwrap_err();
+        assert!(
+            matches!(&error, ClientError::Rpc { code: Some(-32602), data, .. } if data["reason"] == "invalid_params"),
+            "expected invalid_params like prompt.submit, got {error:?}"
+        );
+    }
+
+    // prompt.submit keeps its own error shape for the same bad text.
+    let error = client
+        .request("prompt.submit", json!({"session_id":sid,"text":""}))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, ClientError::Rpc { code: Some(-32602), data, .. } if data["reason"] == "invalid_params"),
+        "expected invalid_params from prompt.submit, got {error:?}"
+    );
+
+    client.close();
+    gateway.shutdown().await.unwrap();
+}

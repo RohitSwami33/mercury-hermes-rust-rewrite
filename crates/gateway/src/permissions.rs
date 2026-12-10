@@ -62,6 +62,7 @@ pub(crate) fn operation(method: &str) -> Option<SessionOperation> {
         "session.resume" | "session.activate" | "session.close" | "session.history" | "session.info" | "session.status" | "session.export" |
         "session.events.since" | "prompt.receipt" | "approval.pending" | "approval.received" => Read,
         "prompt.submit" => Submit,
+        "prompt.background" => Submit,
         "session.interrupt" | "prompt.cancel" | "prompt.replace_queued" | "session.steer" |
         "session.redirect" | "clarify.respond" | "approval.respond" | "prompt.resolve_unknown" |
         "prompt.resume_parked" => Control,

@@ -66,6 +66,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         | "prompt.receipt" => on(Session, &["view_session"]),
         "session.close" => on(Session, &["view_session"]),
         "prompt.submit" => on(Session, &["use_session"]),
+        "prompt.background" => on(Session, &["use_session"]),
         "prompt.cancel" => on(Session, &["cancel_turn"]),
         "session.interrupt" => on(Session, &["interrupt_turn"]),
         "prompt.replace_queued" => on(Session, &["edit_queued_input"]),
@@ -172,7 +173,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "setup.status" => on(Profile, &["view_setup"]),
         "setup.runtime_check" => on(Profile, &["check_runtime"]),
         "system.battery" => on(Profile, &["view_system_status"]),
-        "commands.catalog" | "command.resolve" | "command.complete" => {
+        "commands.catalog" | "command.resolve" | "command.complete" | "complete.slash" => {
             on(Profile, &["discover_commands"])
         }
         "tools.list" | "tools.show" | "toolsets.list" => on(Profile, &["discover_tools"]),
