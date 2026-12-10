@@ -266,12 +266,22 @@ impl ProfileSettings {
     pub fn update_dotted(root:&Path, key:&str, value:serde_json::Value)->Result<Self>{
         Self::update_locked(root, |previous| {
             let mut current=serde_json::to_value(previous)?;
-            let fields=current.as_object_mut().context("Invalid profile settings")?;
             let mut segments=key.split('.');
             let top=segments.next().unwrap_or_default();
             ensure!(!matches!(top,"memory_provider_revision"|"settings_version"),"Unknown config key {key}");
             let path:Vec<&str>=segments.collect();
             let expected=value.clone();
+            // A clear of a saved leaf whose type omits it when unset (e.g.
+            // FallbackProvider::provider_group) round-trips to absent, not
+            // null. Support is proven by the leaf existing before the clear.
+            let prior_present={
+                let mut node=current.get(top);
+                for segment in &path {
+                    node=node.and_then(serde_json::Value::as_object).and_then(|fields| fields.get(*segment));
+                }
+                node.is_some()
+            };
+            let fields=current.as_object_mut().context("Invalid profile settings")?;
             if path.is_empty() {
                 ensure!(fields.contains_key(top) || matches!(top,"fallback_providers"|"delegation_fallback_providers"),"Unknown config key {key}");
                 fields.insert(top.to_owned(),value);
@@ -305,6 +315,7 @@ impl ProfileSettings {
                 (serde_json::Value::Object(want),Some(serde_json::Value::Object(got))) if path.is_empty() =>
                     want.keys().all(|field| got.contains_key(field)),
                 (_,Some(actual)) => actual==&expected,
+                (serde_json::Value::Null,None) => prior_present,
                 _=>false,
             };
             ensure!(valid,"Unknown config key {key}");
@@ -681,6 +692,13 @@ mod memory_provider_tests {
         assert_eq!(json!(ProfileSettings::load(&root).unwrap().delegation_fallback_providers), delegation);
         assert!(ProfileSettings::update_dotted(&root, "nope", json!(1)).is_err());
         assert!(ProfileSettings::update_dotted(&root, "settings_version", json!(9)).is_err());
+
+        // Clearing a saved skip-serialized leaf succeeds and saves; clearing
+        // an unknown leaf under the same parent still errors.
+        ProfileSettings::update_dotted(&root, "delegation", json!({"routes":{"backup":{"provider":"chat","model":"fixture-model","provider_group":"team"}}})).unwrap();
+        ProfileSettings::update_dotted(&root, "delegation.routes.backup.provider_group", serde_json::Value::Null).unwrap();
+        assert_eq!(ProfileSettings::load(&root).unwrap().delegation.routes["backup"].provider_group, None);
+        assert!(ProfileSettings::update_dotted(&root, "delegation.routes.backup.typo", serde_json::Value::Null).is_err());
     }
 
     #[test]

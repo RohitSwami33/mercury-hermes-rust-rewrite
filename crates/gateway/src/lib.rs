@@ -4025,10 +4025,10 @@ fn scrub_secret_assignments(text: &str) -> String {
         if quote.is_some() { value += if escaped { 2 } else { 1 }; }
         let start = value;
         if let Some(quote) = quote {
-            // Quoted values may contain spaces: scan to the matching quote,
-            // treating an escaped quote as the closer, not as content.
+            // Quoted values may contain spaces: scan to the matching
+            // unescaped quote. An escaped quote is content, not the closer,
+            // so `password="alpha\"bravo secret"` cannot leak its tail.
             while value < bytes.len() {
-                if bytes[value] == b'\\' && bytes.get(value + 1) == Some(&quote) { value += 1; break; }
                 if bytes[value] == b'\\' { value += 2; }
                 else if bytes[value] == quote { break; }
                 else { value += 1; }
@@ -4130,10 +4130,10 @@ fn scrub_secret_keyword_values(text: &str) -> String {
         if quote.is_some() { probe += if escaped { 2 } else { 1 }; }
         let value_start = probe;
         if let Some(quote) = quote {
-            // Quoted values may contain spaces: scan to the matching quote,
-            // treating an escaped quote as the closer, not as content.
+            // Quoted values may contain spaces: scan to the matching
+            // unescaped quote. An escaped quote is content, not the closer,
+            // so `{"password":"alpha\"bravo secret"}` cannot leak its tail.
             while probe < bytes.len() {
-                if bytes[probe] == b'\\' && bytes.get(probe + 1) == Some(&quote) { probe += 1; break; }
                 if bytes[probe] == b'\\' { probe += 2; }
                 else if bytes[probe] == quote { break; }
                 else { probe += 1; }
@@ -4266,6 +4266,9 @@ fn redact_export_text_covers_compound_quoted_and_whitespace_forms() {
         ("Bearer  abcdefgh12345678", "abcdefgh12345678"),
         ("Bearer\tabcdefgh12345678", "abcdefgh12345678"),
         ("Bearer: abcdefgh12345678", "abcdefgh12345678"),
+        ("{\"password\":\"alpha\\\"bravotail secret\"}", "bravotail secret"),
+        ("password=\"alpha\\\"bravotail secret\"", "bravotail secret"),
+        ("{\\\"password\\\":\\\"alpha\\\"bravotail secret\\\"}", "bravotail secret"),
     ];
     for (input, secret) in cases {
         let out = redact_export_text(input);

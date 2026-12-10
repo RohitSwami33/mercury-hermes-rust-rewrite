@@ -729,9 +729,11 @@ impl Shared {
                 let serialized = serde_json::to_value(updated).map_err(RpcError::internal)?;
                 let resolved = match config_value(&serialized, &key).cloned() {
                     Some(value) => value,
-                    // Clearing a supported field saves while omitting it from the
-                    // serialized settings; acknowledge the clear with null.
-                    None if cleared && matches!(key.as_str(), "fallback_providers" | "delegation_fallback_providers") => Value::Null,
+                    // Clearing a supported field saves while omitting it from
+                    // the serialized settings (top-level fallbacks and nested
+                    // skip-serialized leaves alike); update_dotted has already
+                    // proven support, so acknowledge the clear with null.
+                    None if cleared => Value::Null,
                     None => return Err(RpcError::internal("Updated config value is missing")),
                 };
                 Ok(json!({"key":key,"value":resolved}))
