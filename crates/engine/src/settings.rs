@@ -1,6 +1,6 @@
 //! Profile-scoped controls used by native sessions, including sessions opened
 //! through the gateway. The field names correspond to the desktop settings.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, fs, io::Write, path::{Path,PathBuf}, sync::LazyLock, collections::BTreeMap};
 
@@ -230,8 +230,45 @@ impl ProfileSettings {
             let mut current=serde_json::to_value(previous)?;
             let fields=current.as_object_mut().context("Invalid profile settings")?;
             for (key,value) in changes {
-                ensure!(!matches!(key.as_str(),"memory_provider_revision"|"settings_version") && (key == "fallback_providers" || fields.contains_key(key)),"Unknown profile setting {key}");
+                ensure!(!matches!(key.as_str(),"memory_provider_revision"|"settings_version") && (matches!(key.as_str(),"fallback_providers"|"delegation_fallback_providers") || fields.contains_key(key)),"Unknown profile setting {key}");
                 fields.insert(key.clone(),value.clone());
+            }
+            let mut next:Self=serde_json::from_value(current)?;
+            if next.memory_provider != previous.memory_provider {
+                next.advance_memory_provider_revision()?;
+            }
+            Ok(next)
+        })
+    }
+
+    /// Set one dotted key against the settings re-read inside the file lock, so
+    /// sibling edits made concurrently are never overwritten by a stale copy.
+    /// Supported fields omitted from the serialized settings while unset
+    /// (`fallback_providers`, `delegation_fallback_providers`) may be set first.
+    pub fn update_dotted(root:&Path, key:&str, value:serde_json::Value)->Result<Self>{
+        Self::update_locked(root, |previous| {
+            let mut current=serde_json::to_value(previous)?;
+            let fields=current.as_object_mut().context("Invalid profile settings")?;
+            let mut segments=key.split('.');
+            let top=segments.next().unwrap_or_default();
+            ensure!(!matches!(top,"memory_provider_revision"|"settings_version"),"Unknown config key {key}");
+            let path:Vec<&str>=segments.collect();
+            if path.is_empty() {
+                ensure!(fields.contains_key(top) || matches!(top,"fallback_providers"|"delegation_fallback_providers"),"Unknown config key {key}");
+                fields.insert(top.to_owned(),value);
+            } else {
+                if !fields.contains_key(top) { bail!("Unknown config key {key}"); }
+                let mut node=fields.get_mut(top).expect("checked above");
+                for segment in &path[..path.len()-1] {
+                    node=match node {
+                        serde_json::Value::Object(fields)=>fields.get_mut(*segment).ok_or_else(|| anyhow::anyhow!("Unknown config key {key}"))?,
+                        _=>bail!("Unknown config key {key}"),
+                    };
+                }
+                match (path.last(),node) {
+                    (Some(leaf),serde_json::Value::Object(fields))=>{ fields.insert((*leaf).to_owned(),value); }
+                    _=>bail!("Unknown config key {key}"),
+                }
             }
             let mut next:Self=serde_json::from_value(current)?;
             if next.memory_provider != previous.memory_provider {
@@ -567,6 +604,33 @@ mod memory_provider_tests {
         let unknown = json!({"memory_provider": "typo"});
         assert!(ProfileSettings::update(profile.path(), unknown.as_object().unwrap()).is_err());
         assert_eq!(ProfileSettings::load(profile.path()).unwrap().memory_provider, MemoryProvider::Notes);
+    }
+
+    #[test]
+    fn dotted_updates_keep_sibling_keys_under_concurrency_and_set_unset_fallbacks() {
+        let profile = tempfile::tempdir().unwrap();
+        let root = profile.path().to_owned();
+        let mut handles = vec![];
+        for worker in 0..8 {
+            let root = root.clone();
+            handles.push(std::thread::spawn(move || {
+                for round in 0..5 {
+                    ProfileSettings::update_dotted(&root, &format!("memory_shared_project_rels.t{worker}_{round}"), json!(round.to_string())).unwrap();
+                }
+            }));
+        }
+        for handle in handles { handle.join().unwrap(); }
+        let saved = ProfileSettings::load(&root).unwrap();
+        assert_eq!(saved.memory_shared_project_rels.len(), 40);
+
+        let fallbacks = json!([{"provider": "chat", "model": "fixture-model"}]);
+        ProfileSettings::update_dotted(&root, "fallback_providers", fallbacks.clone()).unwrap();
+        assert_eq!(json!(ProfileSettings::load(&root).unwrap().fallback_providers), fallbacks);
+        let delegation = json!([{"provider": "chat", "model": "fixture-model-2"}]);
+        ProfileSettings::update_dotted(&root, "delegation_fallback_providers", delegation.clone()).unwrap();
+        assert_eq!(json!(ProfileSettings::load(&root).unwrap().delegation_fallback_providers), delegation);
+        assert!(ProfileSettings::update_dotted(&root, "nope", json!(1)).is_err());
+        assert!(ProfileSettings::update_dotted(&root, "settings_version", json!(9)).is_err());
     }
 
     #[test]

@@ -712,38 +712,12 @@ impl Shared {
                 }
                 let value = params.get("value").cloned()
                     .ok_or_else(|| RpcError::invalid("value is required"))?;
-                let segments: Vec<&str> = key.split('.').collect();
-                let (top, path) = segments.split_first().expect("config_key rejects empty keys");
+                // Edit inside the settings lock against freshly loaded values:
+                // writing back a stale whole-map copy would drop sibling keys
+                // another client saved in the meantime.
                 let root = library.root().to_owned();
-                let settings = blocking(move || ProfileSettings::load(&root)).await?;
-                let mut serialized = serde_json::to_value(settings).map_err(RpcError::internal)?;
-                let unknown = || RpcError::invalid(format!("Unknown config key {key}"));
-                {
-                    let fields = serialized.as_object_mut().ok_or_else(|| RpcError::internal("Invalid profile settings"))?;
-                    if !fields.contains_key(*top) {
-                        return Err(unknown());
-                    }
-                    if path.is_empty() {
-                        fields.insert((*top).to_owned(), value.clone());
-                    } else {
-                        let mut node = fields.get_mut(*top).expect("checked above");
-                        for segment in &path[..path.len() - 1] {
-                            node = match node {
-                                Value::Object(fields) => fields.get_mut(*segment).ok_or_else(unknown)?,
-                                _ => return Err(unknown()),
-                            };
-                        }
-                        match (path.last(), node) {
-                            (Some(leaf), Value::Object(fields)) => { fields.insert((*leaf).to_owned(), value.clone()); }
-                            _ => return Err(unknown()),
-                        }
-                    }
-                }
-                let top_value = serialized.get(*top).cloned().ok_or_else(unknown)?;
-                let mut changes = serde_json::Map::new();
-                changes.insert((*top).to_owned(), top_value);
-                let root = library.root().to_owned();
-                let updated = tokio::task::spawn_blocking(move || ProfileSettings::update(&root, &changes))
+                let key_for_update = key.clone();
+                let updated = tokio::task::spawn_blocking(move || ProfileSettings::update_dotted(&root, &key_for_update, value))
                     .await.map_err(|_| RpcError::internal("Config update failed"))?
                     .map_err(|error| RpcError::invalid(error.to_string()))?;
                 let serialized = serde_json::to_value(updated).map_err(RpcError::internal)?;
@@ -1018,13 +992,13 @@ fn tool_show(settings: &ProfileSettings, wanted: Option<&str>) -> std::result::R
     let mut sections: std::collections::BTreeMap<String, Vec<Value>> = std::collections::BTreeMap::new();
     let mut total = 0;
     if let Some(name) = wanted {
-        let Some(function) = tools::tool_spec(name) else {
+        let Some(function) = tools::builtin_tool_spec(name) else {
             return Err(RpcError::new(4004, "not_found", format!("Unknown tool: {name}")));
         };
         sections.entry(section(name)).or_default().push(row(&function));
         total = 1;
     } else {
-        for spec in tools::tool_specs() {
+        for spec in tools::builtin_tool_specs() {
             let function = &spec["function"];
             let name = function["name"].as_str().unwrap_or_default();
             sections.entry(section(name)).or_default().push(row(function));
@@ -1161,6 +1135,28 @@ mod tests {
         assert_eq!(call("config.set", json!({"key":"memory_shared_project_rels.ws1","value":"/tmp/ws"})).await.unwrap()["value"], "/tmp/ws");
         assert_eq!(call("config.get", json!({"key":"memory_shared_project_rels.ws1"})).await.unwrap()["value"], "/tmp/ws");
 
+        // Sibling keys in the same map survive concurrent writes: the edit
+        // happens against settings re-read inside the settings lock.
+        for round in 0..10 {
+            let params_a = json!({"key":format!("memory_shared_project_rels.race_a{round}"),"value":"a"});
+            let params_b = json!({"key":format!("memory_shared_project_rels.race_b{round}"),"value":"b"});
+            let a = shared.dispatch("config.set", &params_a, &local);
+            let b = shared.dispatch("config.set", &params_b, &local);
+            let (a, b) = tokio::join!(a, b);
+            a.unwrap();
+            b.unwrap();
+            assert_eq!(call("config.get", json!({"key":format!("memory_shared_project_rels.race_a{round}")})).await.unwrap()["value"], "a");
+            assert_eq!(call("config.get", json!({"key":format!("memory_shared_project_rels.race_b{round}")})).await.unwrap()["value"], "b");
+        }
+        assert_eq!(call("config.get", json!({"key":"memory_shared_project_rels.ws1"})).await.unwrap()["value"], "/tmp/ws");
+
+        // A supported field omitted while unset can still be saved first.
+        let fallbacks = json!([{"provider":"chat","model":"fixture-model"}]);
+        assert_eq!(call("config.set", json!({"key":"fallback_providers","value":fallbacks})).await.unwrap()["value"], fallbacks);
+        assert_eq!(call("config.get", json!({"key":"fallback_providers"})).await.unwrap()["value"], fallbacks);
+        let delegation = json!([{"provider":"chat","model":"fixture-model-2"}]);
+        assert_eq!(call("config.set", json!({"key":"delegation_fallback_providers","value":delegation})).await.unwrap()["value"], delegation);
+
         // Unknown, reserved, read-only, and invalid values are rejected unchanged.
         assert!(call("config.set", json!({"key":"terminal.backend","value":"docker"})).await.is_err());
         assert!(call("config.set", json!({"key":"settings_version","value":9})).await.is_err());
@@ -1184,7 +1180,17 @@ mod tests {
         let local = peer(true);
         let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
         let shown = call("tools.show", json!({})).await.unwrap();
-        assert_eq!(shown["total"], 8);
+        assert_eq!(shown["total"], 11);
+        for advertised in ["terminal", "process_manage", "memory"] {
+            assert!(shown["sections"].as_array().unwrap().iter()
+                .flat_map(|s| s["tools"].as_array().into_iter().flatten())
+                .any(|t| t["name"] == advertised), "{advertised} missing from tools.show listing");
+            let one = call("tools.show", json!({"name": advertised})).await.unwrap();
+            assert_eq!(one["total"], 1, "{advertised}");
+            assert_eq!(one["sections"][0]["tools"][0]["name"], advertised);
+            assert_eq!(one["sections"][0]["tools"][0]["parameters"]["type"], "object", "{advertised}");
+            assert_eq!(one["sections"][0]["tools"][0]["enabled"], true, "{advertised}");
+        }
         let file = shown["sections"].as_array().unwrap().iter().find(|s| s["name"] == "file").unwrap();
         let read = file["tools"].as_array().unwrap().iter().find(|t| t["name"] == "read_file").unwrap();
         assert_eq!(read["description"], "Read a UTF-8 text file inside the workspace with line numbers and pagination.");

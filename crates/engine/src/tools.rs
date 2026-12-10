@@ -230,6 +230,25 @@ pub fn tool_specs() -> Vec<Value> {
     specs
 }
 
+/// Every built-in tool schema: the file/skill subset in [`tool_specs`]
+/// plus the process and memory tools the engine registers separately.
+/// Listing surfaces (`tools.show`) must use this so advertised tools
+/// never appear missing.
+pub fn builtin_tool_specs() -> Vec<Value> {
+    let mut specs = tool_specs();
+    specs.extend(crate::processes::specs());
+    specs.push(crate::memory::MemoryStore::builtin_tool_spec());
+    specs
+}
+
+/// One built-in tool's function schema by name, across all built-in sources.
+pub fn builtin_tool_spec(name: &str) -> Option<Value> {
+    builtin_tool_specs()
+        .into_iter()
+        .find(|spec| spec["function"]["name"].as_str() == Some(name))
+        .map(|spec| spec["function"].clone())
+}
+
 /// One registered tool's function schema (`name`, `description`, `parameters`),
 /// looked up by the name a caller passes. `None` when no registered tool matches.
 pub fn tool_spec(name: &str) -> Option<Value> {
