@@ -1799,12 +1799,12 @@ impl Shared {
             }
             "session.export" => {
                 let format = export_format(params)?;
-                if let Some(redact) = params.get("redact")
-                    && !redact.is_null()
-                    && !redact.is_boolean()
-                {
-                    return Err(RpcError::invalid("redact must be a boolean"));
-                }
+                let redact = match params.get("redact") {
+                    None | Some(Value::Null) => false,
+                    Some(value) => value
+                        .as_bool()
+                        .ok_or_else(|| RpcError::invalid("redact must be a boolean"))?,
+                };
                 let session = self.resolve(params).await?;
                 let info = self.info(&session);
                 let sid = lock(&session.summary).id.clone();
@@ -1812,7 +1812,10 @@ impl Shared {
                     let view = lock(&session.view);
                     transcript(&sid, &view.history, Some(&view.authority))
                 };
-                let document = session_export_document(&sid, &info, messages);
+                let mut document = session_export_document(&sid, &info, messages);
+                if redact {
+                    redact_export_document(&mut document);
+                }
                 let content = match format {
                     ExportFormat::Jsonl => {
                         format!("{}\n", serde_json::to_string(&document).unwrap_or_default())
@@ -3920,13 +3923,13 @@ impl ExportFormat {
 
 fn export_format(params: &Value) -> std::result::Result<ExportFormat, RpcError> {
     match params.get("format") {
-        None | Some(Value::Null) => Ok(ExportFormat::Jsonl),
+        None | Some(Value::Null) => Ok(ExportFormat::Json),
         Some(value) => {
             let raw = value
                 .as_str()
                 .ok_or_else(|| RpcError::invalid("format must be a string"))?;
             match raw.trim().to_ascii_lowercase().as_str() {
-                "" | "jsonl" => Ok(ExportFormat::Jsonl),
+                "" | "jsonl" => Ok(if raw.trim().is_empty() { ExportFormat::Json } else { ExportFormat::Jsonl }),
                 "json" | "snapshot" => Ok(ExportFormat::Json),
                 "md" | "markdown" => Ok(ExportFormat::Markdown),
                 token => Err(RpcError::invalid(format!(
@@ -3949,6 +3952,210 @@ fn export_filename(session_id: &str, format: ExportFormat) -> String {
 fn session_export_document(session_id: &str, info: &Value, messages: Vec<Value>) -> Value {
     json!({"id":session_id,"title":info["title"],"source":info["source"],"model":info["model"],
         "started_at":info["started_at"],"message_count":messages.len(),"messages":messages})
+}
+
+/// Whether a settings/object key names a credential, so its string value
+/// is scrubbed wholesale in a redacted export.
+fn secret_named_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    ["password", "passwd", "secret", "token", "api_key", "apikey", "api-key",
+        "access_key", "private_key", "authorization", "credential"]
+        .iter().any(|word| key.contains(word))
+}
+
+fn is_export_token_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
+}
+
+/// Scrub common credential shapes from one export string: secret-named
+/// `key=value` assignments, `<secret keyword> is <value>` prose, Bearer
+/// tokens, and known token prefixes (`sk-`, `ghp_`, `AKIA…`). This is a
+/// subset of upstream `agent.redact` force mode, applied only when the
+/// caller asked for `redact: true`.
+fn redact_export_text(text: &str) -> String {
+    scrub_secret_keyword_values(&scrub_secret_assignments(text))
+}
+
+fn scrub_secret_assignments(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while let Some(eq_rel) = text[cursor..].find('=') {
+        let eq = cursor + eq_rel;
+        let mut key_end = eq;
+        while key_end > cursor && bytes[key_end - 1] == b' ' { key_end -= 1; }
+        let mut key_start = key_end;
+        while key_start > cursor && (bytes[key_start - 1].is_ascii_alphanumeric() || matches!(bytes[key_start - 1], b'_' | b'-' | b'.')) {
+            key_start -= 1;
+        }
+        if !secret_named_key(&text[key_start..key_end]) {
+            out.push_str(&text[cursor..=eq]);
+            cursor = eq + 1;
+            continue;
+        }
+        out.push_str(&text[cursor..=eq]);
+        let mut value = eq + 1;
+        while value < bytes.len() && bytes[value] == b' ' { value += 1; }
+        let quote = bytes.get(value).copied().filter(|byte| matches!(byte, b'"' | b'\''));
+        if quote.is_some() { value += 1; }
+        let start = value;
+        while value < bytes.len() && !bytes[value].is_ascii_whitespace() && !matches!(bytes[value], b'"' | b'\'' | b',' | b'}' | b']') {
+            value += 1;
+        }
+        if value > start {
+            out.push_str("***");
+            if quote.is_some() && bytes.get(value).copied() == quote {
+                out.push(quote.unwrap() as char);
+                value += 1;
+            }
+        }
+        cursor = value;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+fn scrub_secret_keyword_values(text: &str) -> String {
+    const KEYWORDS: [&str; 8] = ["password", "passwd", "api_key", "api-key", "apikey", "access_token", "auth_token", "secret"];
+    let lower = text.to_ascii_lowercase();
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        let mut matched: Option<(usize, usize)> = None;
+        for keyword in KEYWORDS {
+            let mut search = cursor;
+            while let Some(rel) = lower[search..].find(keyword) {
+                let start = search + rel;
+                let before_ok = start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+                let after = start + keyword.len();
+                let after_ok = bytes.get(after).is_none_or(|byte| !byte.is_ascii_alphanumeric() && *byte != b'_');
+                // A bare keyword (no value separator) is prose, not a credential.
+                let mut probe = after;
+                while probe < bytes.len() && bytes[probe] == b' ' { probe += 1; }
+                let has_separator = bytes.get(probe).is_some_and(|byte| matches!(byte, b':' | b'='))
+                    || lower[probe..].starts_with("is")
+                        && bytes.get(probe + 2).is_none_or(|byte| !byte.is_ascii_alphanumeric());
+                if before_ok && after_ok && has_separator {
+                    if matched.is_none_or(|(best, _)| start < best) {
+                        matched = Some((start, after));
+                    }
+                    break;
+                }
+                search = start + keyword.len();
+            }
+        }
+        let Some((_start, after)) = matched else { break };
+        let mut probe = after;
+        while probe < bytes.len() && bytes[probe] == b' ' { probe += 1; }
+        if lower[probe..].starts_with("is") {
+            probe += 2;
+            while probe < bytes.len() && bytes[probe] == b' ' { probe += 1; }
+        }
+        if matches!(bytes.get(probe), Some(b':' | b'=')) {
+            probe += 1;
+            while probe < bytes.len() && bytes[probe] == b' ' { probe += 1; }
+        }
+        let quote = bytes.get(probe).copied().filter(|byte| matches!(byte, b'"' | b'\''));
+        if quote.is_some() { probe += 1; }
+        let value_start = probe;
+        while probe < bytes.len() && !bytes[probe].is_ascii_whitespace() && !matches!(bytes[probe], b'"' | b'\'' | b',' | b'}' | b']') {
+            probe += 1;
+        }
+        if probe == value_start {
+            out.push_str(&text[cursor..after]);
+            cursor = after;
+            continue;
+        }
+        out.push_str(&text[cursor..value_start]);
+        out.push_str("***");
+        if quote.is_some() && bytes.get(probe).copied() == quote {
+            out.push(quote.unwrap() as char);
+            probe += 1;
+        }
+        cursor = probe;
+    }
+    out.push_str(&text[cursor..]);
+    scrub_bearer_and_known_tokens(&out)
+}
+
+fn scrub_bearer_and_known_tokens(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        // Bearer tokens first: keep the scheme word, replace the credential.
+        if lower[cursor..].starts_with("bearer ")
+            && (cursor == 0 || !(bytes[cursor - 1].is_ascii_alphanumeric() || bytes[cursor - 1] == b'_'))
+        {
+            let mut value = cursor + "bearer ".len();
+            let start = value;
+            while value < bytes.len() && (bytes[value].is_ascii_alphanumeric() || matches!(bytes[value], b'_' | b'-' | b'.' | b'~' | b'+' | b'/' | b'=')) {
+                value += 1;
+            }
+            if value >= start + 8 {
+                out.push_str(&text[cursor..start]);
+                out.push_str("***");
+                cursor = value;
+                continue;
+            }
+        }
+        if is_export_token_char(bytes[cursor]) {
+            let mut end = cursor;
+            while end < bytes.len() && is_export_token_char(bytes[end]) { end += 1; }
+            let run = &text[cursor..end];
+            let known = run.len() >= 16 && (run.starts_with("sk-") || run.starts_with("sk-proj-")
+                || run.starts_with("ghp_") || run.starts_with("gho_") || run.starts_with("github_pat_")
+                || run.starts_with("xoxb-") || run.starts_with("xoxp-") || run.starts_with("xoxa-")
+                || run.starts_with("xoxr-") || run.starts_with("AKIA") || run.starts_with("AIza"));
+            if known {
+                out.push_str("***");
+            } else {
+                out.push_str(run);
+            }
+            cursor = end;
+            continue;
+        }
+        let next = text[cursor..].chars().next().unwrap_or_default();
+        out.push(next);
+        cursor += next.len_utf8();
+    }
+    out
+}
+
+/// Scrub every string (and object key) in an export document, mirroring
+/// upstream `redact_session_data`: secret-named string values are replaced
+/// wholesale, keys that mask to the same text gain a numeric suffix.
+fn redact_export_document(document: &mut Value) {
+    match document {
+        Value::String(text) => *text = redact_export_text(text),
+        Value::Array(items) => {
+            for item in items {
+                redact_export_document(item);
+            }
+        }
+        Value::Object(fields) => {
+            let mut cleaned = serde_json::Map::new();
+            for (key, mut value) in std::mem::take(fields) {
+                if secret_named_key(&key) && value.is_string() {
+                    value = json!("***");
+                } else {
+                    redact_export_document(&mut value);
+                }
+                let base = redact_export_text(&key);
+                let mut unique = base.clone();
+                let mut suffix = 2;
+                while cleaned.contains_key(&unique) {
+                    unique = format!("{base}#{suffix}");
+                    suffix += 1;
+                }
+                cleaned.insert(unique, value);
+            }
+            *fields = cleaned;
+        }
+        _ => {}
+    }
 }
 
 fn export_heading_text(value: &str) -> String {

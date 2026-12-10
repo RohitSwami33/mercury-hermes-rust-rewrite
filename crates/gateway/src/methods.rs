@@ -701,8 +701,13 @@ impl Shared {
                 if member && !MEMBER_CONFIG_KEYS.contains(&top) {
                     return Err(RpcError::new(4403, "permission_denied", "This needs the private profile client"));
                 }
-                let resolved = config_value(&value, &key).cloned()
-                    .ok_or_else(|| RpcError::invalid(format!("Unknown config key {key}")))?;
+                let resolved = match config_value(&value, &key).cloned() {
+                    // Supported but unset fields are omitted from the serialized
+                    // settings; their value is null, not an unknown key.
+                    Some(value) => value,
+                    None if !key.contains('.') && matches!(key.as_str(), "fallback_providers" | "delegation_fallback_providers") => Value::Null,
+                    None => return Err(RpcError::invalid(format!("Unknown config key {key}"))),
+                };
                 Ok(json!({"key":key,"value":resolved}))
             }
             "config.set" => {
@@ -715,14 +720,20 @@ impl Shared {
                 // Edit inside the settings lock against freshly loaded values:
                 // writing back a stale whole-map copy would drop sibling keys
                 // another client saved in the meantime.
+                let cleared = value.is_null();
                 let root = library.root().to_owned();
                 let key_for_update = key.clone();
                 let updated = tokio::task::spawn_blocking(move || ProfileSettings::update_dotted(&root, &key_for_update, value))
                     .await.map_err(|_| RpcError::internal("Config update failed"))?
                     .map_err(|error| RpcError::invalid(error.to_string()))?;
                 let serialized = serde_json::to_value(updated).map_err(RpcError::internal)?;
-                let resolved = config_value(&serialized, &key).cloned()
-                    .ok_or_else(|| RpcError::internal("Updated config value is missing"))?;
+                let resolved = match config_value(&serialized, &key).cloned() {
+                    Some(value) => value,
+                    // Clearing a supported field saves while omitting it from the
+                    // serialized settings; acknowledge the clear with null.
+                    None if cleared => Value::Null,
+                    None => return Err(RpcError::internal("Updated config value is missing")),
+                };
                 Ok(json!({"key":key,"value":resolved}))
             }
             "config.show" => {
@@ -1156,6 +1167,12 @@ mod tests {
         assert_eq!(call("config.get", json!({"key":"fallback_providers"})).await.unwrap()["value"], fallbacks);
         let delegation = json!([{"provider":"chat","model":"fixture-model-2"}]);
         assert_eq!(call("config.set", json!({"key":"delegation_fallback_providers","value":delegation})).await.unwrap()["value"], delegation);
+        // Clearing a supported field saves and is acknowledged with null,
+        // and reading the cleared field back is null rather than unknown.
+        assert_eq!(call("config.set", json!({"key":"fallback_providers","value":null})).await.unwrap(),
+            json!({"key":"fallback_providers","value":null}));
+        assert_eq!(call("config.get", json!({"key":"fallback_providers"})).await.unwrap()["value"], Value::Null);
+        assert_eq!(call("config.get", json!({"key":"delegation_fallback_providers"})).await.unwrap()["value"], json!([{"provider":"chat","model":"fixture-model-2"}]));
 
         // Unknown, reserved, read-only, and invalid values are rejected unchanged.
         assert!(call("config.set", json!({"key":"terminal.backend","value":"docker"})).await.is_err());

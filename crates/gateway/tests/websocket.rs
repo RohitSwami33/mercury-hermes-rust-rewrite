@@ -3579,7 +3579,8 @@ async fn session_export_renders_jsonl_json_and_markdown_and_refuses_unknown_sess
     let root = TempDir::new().unwrap();
     let library = hermes_library::Library::open(root.path()).unwrap();
     let chat = library.create_session(None, Some("Export fixture")).unwrap();
-    let history = json!({"version":1,"turns":[{"prompt":"Export prompt text","model":"fixture-model","attachments":[],"entries":[
+    let secret = format!("sk-live{}", "SECRET1234567890");
+    let history = json!({"version":1,"turns":[{"prompt":"Export prompt text sk-liveSECRET1234567890 password=hunter2secret","model":"fixture-model","attachments":[],"entries":[
         {"role":"assistant","text":"Export answer text","calls":[]},
         {"role":"tool","id":"call-export","name":"fixture_tool","approved":true,"result":"tool output text"}
     ],"status":{"state":"complete"}}]});
@@ -3593,16 +3594,16 @@ async fn session_export_renders_jsonl_json_and_markdown_and_refuses_unknown_sess
     );
     let export = client.ok("session.export", json!({"session_id":chat.id})).await;
     assert_eq!(export["session_id"], chat.id);
-    assert_eq!(export["format"], "jsonl");
+    assert_eq!(export["format"], "json");
     assert_eq!(export["message_count"], 3);
-    assert!(export["filename"].as_str().unwrap().ends_with(".jsonl"), "{export}");
+    assert!(export["filename"].as_str().unwrap().ends_with(".json"), "{export}");
     assert!(export["filename"].as_str().unwrap().contains(&chat.id), "{export}");
     let line: Value = serde_json::from_str(export["content"].as_str().unwrap().trim()).unwrap();
     assert_eq!(line["id"], chat.id);
     assert_eq!(line["title"], "Export fixture");
     assert_eq!(line["message_count"], 3);
     assert_eq!(line["messages"].as_array().unwrap().len(), 3);
-    assert_eq!(line["messages"][0]["text"], "Export prompt text");
+    assert_eq!(line["messages"][0]["text"], format!("Export prompt text {secret} password=hunter2secret"));
     assert_eq!(line["messages"][1]["text"], "Export answer text");
     assert_eq!(line["messages"][2]["role"], "tool");
     let pretty = client
@@ -3613,6 +3614,27 @@ async fn session_export_renders_jsonl_json_and_markdown_and_refuses_unknown_sess
     let document: Value = serde_json::from_str(pretty["content"].as_str().unwrap()).unwrap();
     assert_eq!(document["id"], chat.id);
     assert_eq!(document["messages"].as_array().unwrap().len(), 3);
+    assert!(pretty["content"].as_str().unwrap().contains(&secret), "unredacted export keeps the fixture secret");
+    let lines = client
+        .ok("session.export", json!({"session_id":chat.id,"format":"jsonl"}))
+        .await;
+    assert_eq!(lines["format"], "jsonl");
+    assert!(lines["filename"].as_str().unwrap().ends_with(".jsonl"), "{lines}");
+    assert_eq!(lines["content"].as_str().unwrap().trim().lines().count(), 1);
+    for format in ["json", "md"] {
+        let redacted = client
+            .ok("session.export", json!({"session_id":chat.id,"format":format,"redact":true}))
+            .await;
+        let content = redacted["content"].as_str().unwrap();
+        assert!(!content.contains(&secret), "redacted {format} export leaked the token: {content}");
+        assert!(!content.contains("hunter2secret"), "redacted {format} export leaked the password: {content}");
+        assert!(content.contains("***"), "redacted {format} export shows scrub markers: {content}");
+    }
+    let bad_redact = client
+        .call("session.export", json!({"session_id":chat.id,"redact":"yes"}))
+        .await;
+    assert_eq!(bad_redact["error"]["code"], -32602, "{bad_redact}");
+    assert_eq!(bad_redact["error"]["data"]["reason"], "invalid_params", "{bad_redact}");
     let markdown = client
         .ok("session.export", json!({"session_id":chat.id,"format":"md"}))
         .await;
