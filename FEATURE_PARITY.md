@@ -67,8 +67,8 @@ The pinned stock Hermes v0.23.5 OpenRPC describes **265** regular methods and **
 | agents | `agents.list` | — |
 | approval | `approval.pending`, `approval.received`, `approval.respond` | — |
 | billing | — | `billing.auto_reload`, `billing.charge`, `billing.charge_status`, `billing.keep_going_on_credits`, `billing.state`, `billing.step_up` |
-| bot_delivery | — | `bot_delivery.list` |
-| bot_relay | — | `bot_relay.deliver`, `bot_relay.outbox.drain`, `bot_relay.reply`, `bot_relay.roster.sync` |
+| bot_delivery | `bot_delivery.list` | — |
+| bot_relay | `bot_relay.deliver`, `bot_relay.outbox.drain`, `bot_relay.reply`, `bot_relay.roster.sync` | — |
 | browser | — | `browser.manage` |
 | clarify | — | `clarify.lock` |
 | cli | — | `cli.exec` |
@@ -114,7 +114,7 @@ The pinned stock Hermes v0.23.5 OpenRPC describes **265** regular methods and **
 | reload | `reload.env`, `reload.mcp` | — |
 | request | — | `request.answer` |
 | rollback | `rollback.diff`, `rollback.list`, `rollback.restore` | — |
-| session | `session.activate`, `session.active_list`, `session.archive`, `session.branch`, `session.branch_whole`, `session.close`, `session.compress`, `session.context_breakdown`, `session.create`, `session.delete`, `session.events.since`, `session.events.stats`, `session.export`, `session.history`, `session.interrupt`, `session.list`, `session.most_recent`, `session.redirect`, `session.resume`, `session.status`, `session.steer`, `session.title`, `session.usage` | `session.branch_stored`, `session.control`, `session.control.read`, `session.cwd.set`, `session.foreign.import`, `session.foreign.list`, `session.foreign.preview`, `session.save`, `session.set_hidden`, `session.undo`, `session.workspace.move` |
+| session | `session.activate`, `session.active_list`, `session.archive`, `session.branch`, `session.branch_whole`, `session.close`, `session.compress`, `session.context_breakdown`, `session.control`, `session.control.read`, `session.create`, `session.cwd.set`, `session.delete`, `session.events.since`, `session.events.stats`, `session.export`, `session.history`, `session.interrupt`, `session.list`, `session.most_recent`, `session.redirect`, `session.resume`, `session.status`, `session.steer`, `session.title`, `session.usage` | `session.branch_stored`, `session.foreign.import`, `session.foreign.list`, `session.foreign.preview`, `session.save`, `session.set_hidden`, `session.undo`, `session.workspace.move` |
 | setup | `setup.runtime_check`, `setup.status` | — |
 | shared_metrics | — | `shared_metrics.desktop_daily`, `shared_metrics.desktop_dislike`, `shared_metrics.desktop_feature_use`, `shared_metrics.desktop_friction`, `shared_metrics.desktop_long_frames`, `shared_metrics.desktop_onboarding`, `shared_metrics.set`, `shared_metrics.slash_command`, `shared_metrics.startup_latency`, `shared_metrics.status`, `shared_metrics.update_run` |
 | shell | `shell.exec` | — |
@@ -129,7 +129,7 @@ The pinned stock Hermes v0.23.5 OpenRPC describes **265** regular methods and **
 | toolsets | `toolsets.list` | — |
 | usage | `usage.bars` | — |
 | vault | — | `vault.add`, `vault.list`, `vault.lock`, `vault.preview.fill`, `vault.remove`, `vault.source.set`, `vault.sources`, `vault.unlock` |
-| verification | — | `verification.status` |
+| verification | `verification.status` | — |
 | voice | — | `voice.record`, `voice.toggle`, `voice.tts` |
 | wake | — | `wake.feed`, `wake.pause`, `wake.resume`, `wake.start`, `wake.status`, `wake.stop` |
 
