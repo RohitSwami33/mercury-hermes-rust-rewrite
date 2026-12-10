@@ -8,6 +8,8 @@ pub(super) const METHODS: &[&str] = &[
     "command.complete",
     "command.resolve",
     "complete.path",
+    "config.get",
+    "config.set",
     "config.show",
     "cron.manage",
     "display.install",
@@ -68,6 +70,7 @@ pub(super) const METHODS: &[&str] = &[
     "skills.reload",
     "system.battery",
     "tools.list",
+    "tools.show",
     "toolsets.list",
 ];
 
@@ -75,13 +78,40 @@ pub(super) const METHODS: &[&str] = &[
 const PRIVATE: &[&str] = &[
     "session.search.rebuild",
     "profiles.create", "projects.create", "projects.set_active", "projects.update", "rollback.restore",
-    "session.archive", "session.context.refresh", "session.delete", "llm.oneshot", "complete.path", "rollback.diff",
+    "session.archive", "session.context.refresh", "session.delete", "llm.oneshot", "complete.path", "rollback.diff", "config.set",
     "skill.curator.configure", "skill.curator.consolidate", "skill.curator.pause", "skill.curator.pin", "skill.curator.restore",
     "skill.curator.resume", "skill.curator.status", "skill.learning.graph",
     "free_tier.provision", "free_tier.ack_notice", "free_tier.challenge_result",
     "display.install", "display.lease.acquire", "display.lease.release", "display.start", "display.stop", "display.thumbnail",
     "skill.protect", "skill.review.approve", "skill.review.get", "skill.review.list", "skill.review.reject",
 ];
+
+/// Settings keys a member peer may read, mirroring the `config.show` member filter.
+const MEMBER_CONFIG_KEYS: &[&str] = &[
+    "memory_provider", "checkpoints_enabled", "redact_secrets", "auto_archive", "auto_archive_days",
+];
+
+fn config_key(params: &Value) -> std::result::Result<String, RpcError> {
+    let key = optional_string(params, "key")?.or(optional_string(params, "path")?);
+    let key = key.map(str::trim).filter(|key| !key.is_empty())
+        .ok_or_else(|| RpcError::invalid("key is required"))?;
+    if key.split('.').any(|segment| segment.trim().is_empty()) {
+        return Err(RpcError::invalid(format!("Invalid config key {key}")));
+    }
+    Ok(key.to_owned())
+}
+
+fn config_value<'a>(root: &'a Value, key: &str) -> Option<&'a Value> {
+    let mut current = root;
+    for segment in key.split('.') {
+        current = match current {
+            Value::Object(fields) => fields.get(segment)?,
+            Value::Array(items) => items.get(segment.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(current)
+}
 
 fn require_idle_context(view: &View) -> std::result::Result<(), RpcError> {
     if view.running || view.authority.receipts.iter().any(|receipt| receipt.status != "terminal") {
@@ -516,6 +546,14 @@ impl Shared {
                 let settings = blocking(move || ProfileSettings::load(library.root())).await?;
                 Ok(json!({"toolsets":toolsets(&settings)}))
             }
+            "tools.show" => {
+                let mut wanted = optional_string(params, "name")?;
+                if wanted.is_none() { wanted = optional_string(params, "tool")?; }
+                if wanted.is_none() { wanted = optional_string(params, "id")?; }
+                let wanted = wanted.map(str::to_owned);
+                let settings = blocking(move || ProfileSettings::load(library.root())).await?;
+                tool_show(&settings, wanted.as_deref())
+            }
             "plugins.list" => {
                 let installed = blocking(move || plugin_records(library.root())).await?;
                 let inventory = self.plugins.inventory().await;
@@ -639,6 +677,80 @@ impl Shared {
                     Err(error) => json!({"ok":false,"error":error.to_string(),"error_code":"provider_unconfigured","profile":self.profile_name}),
                 })
             },
+            "config.get" => {
+                let key = config_key(params)?;
+                let member = peer.member.is_some();
+                if key == "model" {
+                    if member {
+                        return Err(RpcError::new(4403, "permission_denied", "This needs the private profile client"));
+                    }
+                    return Ok(json!({"key":key,"value":self.provider().model}));
+                }
+                let root = library.root().to_owned();
+                let settings = blocking(move || ProfileSettings::load(&root)).await?;
+                let mut value = serde_json::to_value(settings).map_err(RpcError::internal)?;
+                if key == "full" {
+                    if member {
+                        value = Value::Object(value.as_object().into_iter().flatten()
+                            .filter(|(name, _)| MEMBER_CONFIG_KEYS.contains(&name.as_str()))
+                            .map(|(name, field)| (name.clone(), field.clone())).collect());
+                    }
+                    return Ok(json!({"key":key,"value":value.clone(),"config":value}));
+                }
+                let top = key.split('.').next().unwrap_or_default();
+                if member && !MEMBER_CONFIG_KEYS.contains(&top) {
+                    return Err(RpcError::new(4403, "permission_denied", "This needs the private profile client"));
+                }
+                let resolved = config_value(&value, &key).cloned()
+                    .ok_or_else(|| RpcError::invalid(format!("Unknown config key {key}")))?;
+                Ok(json!({"key":key,"value":resolved}))
+            }
+            "config.set" => {
+                let key = config_key(params)?;
+                if key == "model" || key == "full" {
+                    return Err(RpcError::invalid(format!("{key} cannot be set as a profile setting")));
+                }
+                let value = params.get("value").cloned()
+                    .ok_or_else(|| RpcError::invalid("value is required"))?;
+                let segments: Vec<&str> = key.split('.').collect();
+                let (top, path) = segments.split_first().expect("config_key rejects empty keys");
+                let root = library.root().to_owned();
+                let settings = blocking(move || ProfileSettings::load(&root)).await?;
+                let mut serialized = serde_json::to_value(settings).map_err(RpcError::internal)?;
+                let unknown = || RpcError::invalid(format!("Unknown config key {key}"));
+                {
+                    let fields = serialized.as_object_mut().ok_or_else(|| RpcError::internal("Invalid profile settings"))?;
+                    if !fields.contains_key(*top) {
+                        return Err(unknown());
+                    }
+                    if path.is_empty() {
+                        fields.insert((*top).to_owned(), value.clone());
+                    } else {
+                        let mut node = fields.get_mut(*top).expect("checked above");
+                        for segment in &path[..path.len() - 1] {
+                            node = match node {
+                                Value::Object(fields) => fields.get_mut(*segment).ok_or_else(unknown)?,
+                                _ => return Err(unknown()),
+                            };
+                        }
+                        match (path.last(), node) {
+                            (Some(leaf), Value::Object(fields)) => { fields.insert((*leaf).to_owned(), value.clone()); }
+                            _ => return Err(unknown()),
+                        }
+                    }
+                }
+                let top_value = serialized.get(*top).cloned().ok_or_else(unknown)?;
+                let mut changes = serde_json::Map::new();
+                changes.insert((*top).to_owned(), top_value);
+                let root = library.root().to_owned();
+                let updated = tokio::task::spawn_blocking(move || ProfileSettings::update(&root, &changes))
+                    .await.map_err(|_| RpcError::internal("Config update failed"))?
+                    .map_err(|error| RpcError::invalid(error.to_string()))?;
+                let serialized = serde_json::to_value(updated).map_err(RpcError::internal)?;
+                let resolved = config_value(&serialized, &key).cloned()
+                    .ok_or_else(|| RpcError::internal("Updated config value is missing"))?;
+                Ok(json!({"key":key,"value":resolved}))
+            }
             "config.show" => {
                 let settings = blocking(move || ProfileSettings::load(library.root())).await?;
                 let value = serde_json::to_value(settings).map_err(RpcError::internal)?;
@@ -876,6 +988,55 @@ fn toolsets(settings: &ProfileSettings) -> Vec<Value> {
         "enabled":settings.tool_enabled(names[0]),"tools":names})).collect()
 }
 
+/// Upstream `tools.show` shortens each description to its first sentence.
+fn shown_description(description: &str) -> String {
+    let line = description.lines().next().unwrap_or_default();
+    match line.find(". ") {
+        Some(end) => line[..=end].to_owned(),
+        None => line.to_owned(),
+    }
+}
+
+/// The `/tools` listing grouped by toolset, with each tool's parameters and
+/// profile-enabled flag. A wanted name narrows the listing to that one tool.
+fn tool_show(settings: &ProfileSettings, wanted: Option<&str>) -> std::result::Result<Value, RpcError> {
+    let mut section_of: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for toolset in toolsets(settings) {
+        let section = toolset["name"].as_str().unwrap_or_default().to_owned();
+        for name in toolset["tools"].as_array().into_iter().flatten() {
+            if let Some(name) = name.as_str() {
+                section_of.insert(name.to_owned(), section.clone());
+            }
+        }
+    }
+    let row = |function: &Value| {
+        let name = function["name"].as_str().unwrap_or_default();
+        json!({"name":name,"description":shown_description(function["description"].as_str().unwrap_or_default()),
+            "parameters":function["parameters"],"enabled":settings.tool_enabled(name)})
+    };
+    let section = |name: &str| section_of.get(name).cloned().unwrap_or_else(|| "unknown".to_owned());
+    let mut sections: std::collections::BTreeMap<String, Vec<Value>> = std::collections::BTreeMap::new();
+    let mut total = 0;
+    if let Some(name) = wanted {
+        let Some(function) = tools::tool_spec(name) else {
+            return Err(RpcError::new(4004, "not_found", format!("Unknown tool: {name}")));
+        };
+        sections.entry(section(name)).or_default().push(row(&function));
+        total = 1;
+    } else {
+        for spec in tools::tool_specs() {
+            let function = &spec["function"];
+            let name = function["name"].as_str().unwrap_or_default();
+            sections.entry(section(name)).or_default().push(row(function));
+            total += 1;
+        }
+        for rows in sections.values_mut() {
+            rows.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        }
+    }
+    Ok(json!({"sections":sections.into_iter().map(|(name, tools)| json!({"name":name,"tools":tools})).collect::<Vec<_>>(),"total":total}))
+}
+
 /// When each turn was sent, in seconds, from the gateway state saved with a conversation.
 fn turn_times(authority: Option<&Value>) -> std::collections::HashMap<usize, f64> {
     authority.and_then(|authority| authority["receipts"].as_array()).into_iter().flatten()
@@ -971,6 +1132,74 @@ mod tests {
         let usage=call("session.usage",json!({"session_id":s.id})).await.unwrap();
         assert_eq!(usage["calls"],3);
         assert_eq!(usage["compressions"],3);
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn config_get_and_set_roundtrip_settings_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+        let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+        let shared = &gateway.shared;
+        let local = peer(true);
+        let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+
+        // Existing keys, including the provider model and a dotted path.
+        assert_eq!(call("config.get", json!({"key":"model"})).await.unwrap(), json!({"key":"model","value":"fixture"}));
+        assert_eq!(call("config.get", json!({"key":"approval_mode"})).await.unwrap()["value"], "smart");
+        assert_eq!(call("config.get", json!({"key":"delegation.default_role"})).await.unwrap()["value"], "default");
+        assert_eq!(call("config.get", json!({"path":"personality"})).await.unwrap()["value"], "default");
+        // Missing and malformed keys are invalid, never a guessed default.
+        assert!(call("config.get", json!({"key":"terminal.backend"})).await.is_err());
+        assert!(call("config.get", json!({"key":"nope"})).await.is_err());
+        assert!(call("config.get", json!({})).await.is_err());
+
+        // Set persists through the settings update and reads back, flat and dotted.
+        assert_eq!(call("config.set", json!({"key":"approval_mode","value":"off"})).await.unwrap(),
+            json!({"key":"approval_mode","value":"off"}));
+        assert_eq!(call("config.get", json!({"key":"approval_mode"})).await.unwrap()["value"], "off");
+        assert_eq!(call("config.set", json!({"key":"memory_shared_project_rels.ws1","value":"/tmp/ws"})).await.unwrap()["value"], "/tmp/ws");
+        assert_eq!(call("config.get", json!({"key":"memory_shared_project_rels.ws1"})).await.unwrap()["value"], "/tmp/ws");
+
+        // Unknown, reserved, read-only, and invalid values are rejected unchanged.
+        assert!(call("config.set", json!({"key":"terminal.backend","value":"docker"})).await.is_err());
+        assert!(call("config.set", json!({"key":"settings_version","value":9})).await.is_err());
+        assert!(call("config.set", json!({"key":"model","value":"other"})).await.is_err());
+        assert!(call("config.set", json!({"key":"approval_mode","value":"bogus"})).await.is_err());
+        assert_eq!(call("config.get", json!({"key":"approval_mode"})).await.unwrap()["value"], "off");
+
+        // Writes need the private local client; reads do not.
+        let remote = peer(false);
+        assert!(shared.dispatch("config.set", &json!({"key":"approval_mode","value":"smart"}), &remote).await.is_err());
+        assert!(shared.dispatch("config.get", &json!({"key":"approval_mode"}), &remote).await.is_ok());
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tools_show_lists_registered_tools_with_their_settings_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+        let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+        let shared = &gateway.shared;
+        let local = peer(true);
+        let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+        let shown = call("tools.show", json!({})).await.unwrap();
+        assert_eq!(shown["total"], 8);
+        let file = shown["sections"].as_array().unwrap().iter().find(|s| s["name"] == "file").unwrap();
+        let read = file["tools"].as_array().unwrap().iter().find(|t| t["name"] == "read_file").unwrap();
+        assert_eq!(read["description"], "Read a UTF-8 text file inside the workspace with line numbers and pagination.");
+        assert_eq!(read["parameters"]["type"], "object");
+        assert_eq!(read["enabled"], true);
+        let one = call("tools.show", json!({"name": "read_file"})).await.unwrap();
+        assert_eq!(one["total"], 1);
+        assert_eq!(one["sections"][0]["name"], "file");
+        assert_eq!(one["sections"][0]["tools"][0]["name"], "read_file");
+        let error = call("tools.show", json!({"id": "no_such_tool"})).await.unwrap_err();
+        assert_eq!(error.code, 4004);
+        assert_eq!(error.data["reason"], "not_found");
+        fs::write(shared.library.root().join("agent-settings.json"), json!({"file_tools": false}).to_string()).unwrap();
+        let one = call("tools.show", json!({"tool": "read_file"})).await.unwrap();
+        assert_eq!(one["sections"][0]["tools"][0]["enabled"], false);
         gateway.shutdown().await.unwrap();
     }
 
@@ -1202,6 +1431,8 @@ mod tests {
         assert!(call("profiles.create", json!({"name":"work","soul":"Be brief."})).await.unwrap()["soul_written"] == true);
         assert_eq!(call("profiles.describe", json!({"name":"work"})).await.unwrap()["soul"], "Be brief.");
         assert!(call("profiles.list", json!({})).await.unwrap()["profiles"].as_array().unwrap().iter().any(|p| p["name"] == "work"));
+        assert_eq!(call("config.get", json!({"key":"approval_mode"})).await.unwrap()["value"], "smart");
+        assert_eq!(call("config.set", json!({"key":"approval_mode","value":"smart"})).await.unwrap()["value"], "smart");
 
         let job = call("cron.manage", json!({"action":"create","name":"daily","prompt":"report","schedule":"0 9 * * *"})).await.unwrap();
         assert_eq!(job["jobs"][0]["name"], "daily");
@@ -1285,6 +1516,7 @@ mod tests {
             "free_tier.challenge_result", "display.start", "display.lease.acquire",
         ];
         let exercised_with_arguments = [
+            "config.get", "config.set",
             "profiles.create", "projects.create", "projects.update", "projects.get",
             "skill.curator.configure", "skill.curator.pin", "skill.curator.restore",
             "skill.protect", "skill.review.get", "skill.review.approve", "skill.review.reject",

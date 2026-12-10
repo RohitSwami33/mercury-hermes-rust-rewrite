@@ -3572,3 +3572,74 @@ async fn hermes_import_rewind_removes_superseded_copies_from_history_and_provide
     client.socket.close(None).await.unwrap();
     gateway.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn session_export_renders_jsonl_json_and_markdown_and_refuses_unknown_sessions() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let library = hermes_library::Library::open(root.path()).unwrap();
+    let chat = library.create_session(None, Some("Export fixture")).unwrap();
+    let history = json!({"version":1,"turns":[{"prompt":"Export prompt text","model":"fixture-model","attachments":[],"entries":[
+        {"role":"assistant","text":"Export answer text","calls":[]},
+        {"role":"tool","id":"call-export","name":"fixture_tool","approved":true,"result":"tool output text"}
+    ],"status":{"state":"complete"}}]});
+    hermes_engine::restore_conversation(&chat.directory, history).unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::native(&gateway).await;
+    let discovered = client.ok("rpc.discover", json!({})).await;
+    assert!(
+        discovered["methods"].as_array().unwrap().iter().any(|method| method == "session.export"),
+        "{discovered}"
+    );
+    let export = client.ok("session.export", json!({"session_id":chat.id})).await;
+    assert_eq!(export["session_id"], chat.id);
+    assert_eq!(export["format"], "jsonl");
+    assert_eq!(export["message_count"], 3);
+    assert!(export["filename"].as_str().unwrap().ends_with(".jsonl"), "{export}");
+    assert!(export["filename"].as_str().unwrap().contains(&chat.id), "{export}");
+    let line: Value = serde_json::from_str(export["content"].as_str().unwrap().trim()).unwrap();
+    assert_eq!(line["id"], chat.id);
+    assert_eq!(line["title"], "Export fixture");
+    assert_eq!(line["message_count"], 3);
+    assert_eq!(line["messages"].as_array().unwrap().len(), 3);
+    assert_eq!(line["messages"][0]["text"], "Export prompt text");
+    assert_eq!(line["messages"][1]["text"], "Export answer text");
+    assert_eq!(line["messages"][2]["role"], "tool");
+    let pretty = client
+        .ok("session.export", json!({"session_id":chat.id,"format":"json"}))
+        .await;
+    assert_eq!(pretty["format"], "json");
+    assert!(pretty["filename"].as_str().unwrap().ends_with(".json"), "{pretty}");
+    let document: Value = serde_json::from_str(pretty["content"].as_str().unwrap()).unwrap();
+    assert_eq!(document["id"], chat.id);
+    assert_eq!(document["messages"].as_array().unwrap().len(), 3);
+    let markdown = client
+        .ok("session.export", json!({"session_id":chat.id,"format":"md"}))
+        .await;
+    assert_eq!(markdown["format"], "md");
+    assert_eq!(markdown["message_count"], 3);
+    assert!(markdown["filename"].as_str().unwrap().ends_with(".md"), "{markdown}");
+    let md = markdown["content"].as_str().unwrap();
+    assert!(md.starts_with("# Session: Export fixture"), "{md}");
+    assert!(md.contains(&format!("- Session ID: `{}`", chat.id)), "{md}");
+    assert!(md.contains("- Title: Export fixture"), "{md}");
+    assert!(md.contains("- Messages: 3"), "{md}");
+    assert!(md.contains("## User"), "{md}");
+    assert!(md.contains("Export prompt text"), "{md}");
+    assert!(md.contains("## Assistant"), "{md}");
+    assert!(md.contains("Export answer text"), "{md}");
+    assert!(md.contains("## Tool: fixture_tool"), "{md}");
+    assert!(md.contains("<details><summary>fixture_tool</summary>"), "{md}");
+    assert!(md.contains("tool output text"), "{md}");
+    let bad_format = client
+        .call("session.export", json!({"session_id":chat.id,"format":"yaml"}))
+        .await;
+    assert_eq!(bad_format["error"]["code"], -32602, "{bad_format}");
+    assert_eq!(bad_format["error"]["data"]["reason"], "invalid_params", "{bad_format}");
+    let unknown = client
+        .call("session.export", json!({"session_id":"session-export-missing"}))
+        .await;
+    assert_eq!(unknown["error"]["code"], 4004, "{unknown}");
+    assert_eq!(unknown["error"]["data"]["reason"], "not_found", "{unknown}");
+    gateway.shutdown().await.unwrap();
+}

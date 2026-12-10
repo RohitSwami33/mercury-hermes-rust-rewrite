@@ -132,6 +132,7 @@ pub const METHODS: &[&str] = &[
     "session.history",
     "session.info",
     "session.status",
+    "session.export",
     "session.events.since",
     "session.interrupt",
     "session.close",
@@ -1795,6 +1796,33 @@ impl Shared {
                 let session = self.resolve(params).await?;
                 let view = lock(&session.view);
                 Ok(json!({"output":if view.running {"Running"} else {"Idle"}}))
+            }
+            "session.export" => {
+                let format = export_format(params)?;
+                if let Some(redact) = params.get("redact")
+                    && !redact.is_null()
+                    && !redact.is_boolean()
+                {
+                    return Err(RpcError::invalid("redact must be a boolean"));
+                }
+                let session = self.resolve(params).await?;
+                let info = self.info(&session);
+                let sid = lock(&session.summary).id.clone();
+                let messages = {
+                    let view = lock(&session.view);
+                    transcript(&sid, &view.history, Some(&view.authority))
+                };
+                let document = session_export_document(&sid, &info, messages);
+                let content = match format {
+                    ExportFormat::Jsonl => {
+                        format!("{}\n", serde_json::to_string(&document).unwrap_or_default())
+                    }
+                    ExportFormat::Json => serde_json::to_string_pretty(&document).unwrap_or_default(),
+                    ExportFormat::Markdown => render_session_export_markdown(&document),
+                };
+                let filename = export_filename(&sid, format);
+                Ok(json!({"session_id":sid,"format":format.normalized(),"filename":filename,
+                    "content":content,"message_count":document["message_count"]}))
             }
             "session.events.since" => self.replay(params, peer).await,
             "file.attach" => self.attach_file(params,peer).await,
@@ -3871,6 +3899,208 @@ fn turn_transcript(
         message["compacted"] = json!(compacted);
     }
     messages
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExportFormat {
+    Jsonl,
+    Json,
+    Markdown,
+}
+
+impl ExportFormat {
+    fn normalized(self) -> &'static str {
+        match self {
+            Self::Jsonl => "jsonl",
+            Self::Json => "json",
+            Self::Markdown => "md",
+        }
+    }
+}
+
+fn export_format(params: &Value) -> std::result::Result<ExportFormat, RpcError> {
+    match params.get("format") {
+        None | Some(Value::Null) => Ok(ExportFormat::Jsonl),
+        Some(value) => {
+            let raw = value
+                .as_str()
+                .ok_or_else(|| RpcError::invalid("format must be a string"))?;
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "" | "jsonl" => Ok(ExportFormat::Jsonl),
+                "json" | "snapshot" => Ok(ExportFormat::Json),
+                "md" | "markdown" => Ok(ExportFormat::Markdown),
+                token => Err(RpcError::invalid(format!(
+                    "Unknown format '{token}' - expected one of: jsonl, json, md"
+                ))),
+            }
+        }
+    }
+}
+
+fn export_filename(session_id: &str, format: ExportFormat) -> String {
+    let safe: String = session_id
+        .chars()
+        .filter(|ch| ch.is_alphanumeric() || *ch == '-' || *ch == '_')
+        .collect();
+    let safe = if safe.is_empty() { "session".to_owned() } else { safe };
+    format!("hermes_session_{safe}.{}", format.normalized())
+}
+
+fn session_export_document(session_id: &str, info: &Value, messages: Vec<Value>) -> Value {
+    json!({"id":session_id,"title":info["title"],"source":info["source"],"model":info["model"],
+        "started_at":info["started_at"],"message_count":messages.len(),"messages":messages})
+}
+
+fn export_heading_text(value: &str) -> String {
+    let text = value.lines().collect::<Vec<_>>().join(" ").trim().to_owned();
+    if text.is_empty() { "unknown".to_owned() } else { text }
+}
+
+fn export_html_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#x27;")
+}
+
+fn export_fenced_text(text: &str) -> String {
+    let mut fence = "```".to_owned();
+    while text.contains(&fence) {
+        fence.push('`');
+    }
+    format!("{fence}text\n{text}\n{fence}")
+}
+
+fn export_epoch_text(seconds: f64) -> Option<String> {
+    chrono::DateTime::from_timestamp(seconds.floor() as i64, 0)
+        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+}
+
+fn export_value_timestamp(value: &Value) -> Option<String> {
+    if let Some(seconds) = value.as_f64() {
+        export_epoch_text(seconds)
+    } else {
+        value.as_str().filter(|text| !text.is_empty()).map(str::to_owned)
+    }
+}
+
+fn export_message_text(message: &Value) -> String {
+    if let Some(parts) = message["content"].as_array() {
+        return parts
+            .iter()
+            .filter_map(|part| {
+                part.as_str()
+                    .or_else(|| part["text"].as_str())
+                    .or_else(|| part["content"].as_str())
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_owned)
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    if let Some(text) = message["content"].as_str().or_else(|| message["text"].as_str()) {
+        return text.to_owned();
+    }
+    match message.get("content") {
+        Some(value) if !value.is_null() => serde_json::to_string(value).unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+fn export_role_label(role: &str) -> String {
+    match role {
+        "user" => "User".to_owned(),
+        "assistant" => "Assistant".to_owned(),
+        _ => {
+            let mut chars = role.chars();
+            match chars.next() {
+                Some(first) => {
+                    first.to_uppercase().collect::<String>() + &chars.as_str().to_ascii_lowercase()
+                }
+                None => "Unknown".to_owned(),
+            }
+        }
+    }
+}
+
+fn render_session_export_markdown(session: &Value) -> String {
+    let session_id = session["id"].as_str().filter(|id| !id.is_empty()).unwrap_or("unknown");
+    let title = session["title"]
+        .as_str()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .unwrap_or(session_id);
+    let mut lines = vec![format!("# Session: {}", export_heading_text(title))];
+    lines.push(format!("- Session ID: `{session_id}`"));
+    for (key, label) in [("source", "Source"), ("model", "Model")] {
+        if let Some(value) = session[key].as_str().filter(|value| !value.is_empty()) {
+            lines.push(format!("- {label}: `{value}`"));
+        }
+    }
+    if let Some(title) = session["title"]
+        .as_str()
+        .map(|title| title.lines().collect::<Vec<_>>().join(" ").trim().to_owned())
+        .filter(|title| !title.is_empty())
+    {
+        lines.push(format!("- Title: {title}"));
+    }
+    if let Some(started) = session["started_at"]
+        .as_f64()
+        .filter(|seconds| *seconds > 0.0)
+        .and_then(export_epoch_text)
+    {
+        lines.push(format!("- Started: {started}"));
+    }
+    if let Some(count) = session["message_count"].as_u64() {
+        lines.push(format!("- Messages: {count}"));
+    }
+    lines.push(String::new());
+    let visible: Vec<&Value> = session["messages"]
+        .as_array()
+        .map(|messages| {
+            messages
+                .iter()
+                .filter(|message| message["role"].as_str() != Some("system"))
+                .collect()
+        })
+        .unwrap_or_default();
+    if visible.is_empty() {
+        lines.push("_No messages found._".to_owned());
+        lines.push(String::new());
+    }
+    for message in visible {
+        let role = message["role"].as_str().unwrap_or("unknown");
+        let suffix = export_value_timestamp(&message["timestamp"])
+            .map(|timestamp| format!(" - {timestamp}"))
+            .unwrap_or_default();
+        let text = export_message_text(message);
+        if role == "tool" {
+            let tool_name = message["tool_name"]
+                .as_str()
+                .or_else(|| message["name"].as_str())
+                .filter(|name| !name.is_empty())
+                .unwrap_or("tool");
+            lines.push(format!("## Tool: {}{suffix}", export_heading_text(tool_name)));
+            lines.push(String::new());
+            lines.push(format!("<details><summary>{}</summary>", export_html_escape(tool_name)));
+            lines.push(String::new());
+            lines.push(export_fenced_text(&text));
+            lines.push(String::new());
+            lines.push("</details>".to_owned());
+            lines.push(String::new());
+        } else {
+            lines.push(format!("## {}{suffix}", export_role_label(role)));
+            lines.push(String::new());
+            lines.push(text);
+            lines.push(String::new());
+        }
+    }
+    while lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n") + "\n"
 }
 
 // HTTP/upgrade auth. No proxy or forwarded headers can widen the local authority.

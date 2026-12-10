@@ -230,6 +230,15 @@ pub fn tool_specs() -> Vec<Value> {
     specs
 }
 
+/// One registered tool's function schema (`name`, `description`, `parameters`),
+/// looked up by the name a caller passes. `None` when no registered tool matches.
+pub fn tool_spec(name: &str) -> Option<Value> {
+    tool_specs()
+        .into_iter()
+        .find(|spec| spec["function"]["name"].as_str() == Some(name))
+        .map(|spec| spec["function"].clone())
+}
+
 fn spec(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
     json!({"type":"function","function":{
         "name":name,"description":description,
@@ -1588,6 +1597,16 @@ mod tests {
         ] {
             assert!(specs.iter().any(|spec| spec["function"]["name"] == name));
         }
+    }
+
+    #[test]
+    fn tool_spec_looks_up_one_registered_tool() {
+        let spec = tool_spec("read_file").unwrap();
+        assert_eq!(spec["name"], "read_file");
+        assert!(spec["description"].as_str().is_some_and(|d| d.contains("UTF-8")));
+        assert_eq!(spec["parameters"]["properties"]["path"]["type"], "string");
+        assert_eq!(spec["parameters"]["required"], json!(["path"]));
+        assert!(tool_spec("no_such_tool").is_none());
     }
 
     #[test]
