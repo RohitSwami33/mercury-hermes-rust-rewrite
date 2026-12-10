@@ -5,9 +5,11 @@ edition.workspace = true
 publish = false
 
 [features]
+warlock = ["dep:hermes-warlock-tools"]
 embedded-herdr = ["dep:herdr-core"]
 
 [dependencies]
+hermes-warlock-tools = { path = "../support/warlock", optional = true }
 herdr-core = { git = "https://github.com/herdrdev/herdr-core", rev = "6e2984629fcd600b0165f69b2e5b0bda5985ec1c", optional = true }
 anyhow.workspace = true
 mercury-native-speech = { path = "../native-speech" }
@@ -46,6 +48,8 @@ keyring = { version = "3.6", default-features = false, features = ["windows-nati
 windows = { version = "0.62.2", features = ["Win32_System_Threading", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_Security"] }
 
 [dev-dependencies]
+# Exercise the optional Warlock path in tests and mutation checks.
+hermes-engine = { path = ".", features = ["warlock"] }
 axum = "0.8"
 axum-server = { version = "0.9", features = ["tls-rustls-ring"] }
 hermes-cliproxyapi-plugin = { path = "../providers/cliproxyapi" }

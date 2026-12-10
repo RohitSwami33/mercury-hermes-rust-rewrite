@@ -969,8 +969,17 @@ fn toolsets(settings: &ProfileSettings) -> Vec<Value> {
         ("skills", "Read skills and propose managed changes", &["skills_list", "skill_view", "skill_manage"]),
         ("memory", "Remember across conversations", &["memory"]),
     ];
-    groups.iter().map(|(name, description, names)| json!({"name":name,"description":description,"tool_count":names.len(),
-        "enabled":settings.tool_enabled(names[0]),"tools":names})).collect()
+    let groups = groups.iter().map(|(name, description, names)| json!({"name":name,"description":description,"tool_count":names.len(),
+        "enabled":settings.tool_enabled(names[0]),"tools":names}));
+    #[cfg(feature = "warlock")]
+    let groups = groups.chain(std::iter::once({
+        let names = hermes_engine::warlock_tool_specs()
+            .filter_map(|spec| spec["function"]["name"].as_str().map(str::to_owned))
+            .collect::<Vec<_>>();
+        json!({"name":"warlock","description":"Index and investigate the project with Warlock",
+            "tool_count":names.len(),"enabled":settings.warlock_available(),"tools":names})
+    }));
+    groups.collect()
 }
 
 /// Upstream `tools.show` shortens each description to its first sentence.

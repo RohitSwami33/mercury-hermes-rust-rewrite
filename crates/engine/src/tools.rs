@@ -123,6 +123,13 @@ impl Context {
         next.checkpoints = if enabled { Some(crate::checkpoint::Store::open(profile_root, max_snapshots)?) } else { None };
         Ok(next)
     }
+    #[cfg(feature = "warlock")]
+    pub(crate) fn verify_workspace(&self) -> Result<()> {
+        let current = Dir::open_ambient_dir(&self.root, ambient_authority()).context("Workspace is unavailable")?;
+        ensure!(same_directory(&self.dir, &current)?, "The original workspace was replaced");
+        Ok(())
+    }
+
     pub fn workspace_root(&self) -> &Path {
         &self.root
     }
@@ -671,7 +678,7 @@ fn relative_path(context: &Context, raw: &str) -> Result<PathBuf> {
     local_path(&relative.to_string_lossy())
 }
 
-fn local_path(raw: &str) -> Result<PathBuf> {
+pub(super) fn local_path(raw: &str) -> Result<PathBuf> {
     ensure!(
         !raw.is_empty() && raw.len() <= MAX_PATH_BYTES && !raw.chars().any(char::is_control),
         "Invalid relative path"

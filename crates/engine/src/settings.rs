@@ -113,6 +113,8 @@ pub struct ProfileSettings {
     pub skill_tools: bool,
     pub memory_tool: bool,
     pub mcp_tools: bool,
+    /// Enables the linked Warlock plugin for this profile when present.
+    pub warlock: Option<WarlockSettings>,
     /// Tool-call scheduling by canonical MCP endpoint URL in this profile.
     pub mcp_server_settings: BTreeMap<String, McpServerSettings>,
     pub personality: String,
@@ -150,6 +152,17 @@ pub struct MemoryEmbedding {
     pub dimensions: u32,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WarlockSettings {
+    pub enabled: bool,
+    pub use_mcp: bool,
+    pub mcp_executable: Option<PathBuf>,
+    pub bundle: Option<PathBuf>,
+    pub consumer_presets: Option<PathBuf>,
+    pub embedding_endpoint: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct McpServerSettings {
@@ -173,6 +186,7 @@ impl Default for McpCallbackSettings {
 impl Default for ProfileSettings {
     fn default()->Self {Self {fallback_providers: None, delegation_fallback_providers: None, memory_provider: MemoryProvider::Auto, memory_provider_revision: 0, external_memory_connector: false, memory_embedding: None, memory_phy_perception_enabled: false, memory_ego_enabled: false, memory_persistent_agent: false, memory_shared_phylactery: None, memory_shared_project_rels: BTreeMap::new(), memory_context_enabled: true, checkpoints_enabled:false,checkpoint_max_snapshots:20,redact_secrets:true,clock_tools:true,terminal_tools:true,file_tools:true,skill_tools:true,memory_tool:true,mcp_tools:true, personality:"default".into(), timezone:String::new(), default_directory:None,
         mcp_server_settings: BTreeMap::new(),
+        warlock: None,
         memory_enabled:true,user_profile_enabled:true,memory_char_limit:crate::memory::DEFAULT_MEMORY_CHAR_LIMIT,
         user_char_limit:crate::memory::DEFAULT_USER_CHAR_LIMIT, approval_timeout:300, approval_mode:"smart".into(), max_turns:DEFAULT_MAX_TURNS, settings_version:SETTINGS_VERSION,
         file_read_max_chars:100_000,tool_output_bytes:50000,tool_output_lines:2000,tool_output_line_length:2000,
@@ -206,6 +220,10 @@ impl ProfileSettings {
             crate::fallback::validate(routes)?;
         }
         self.delegation.validate()?;
+        if let Some(warlock) = &self.warlock {
+            ensure!(warlock.bundle.iter().chain(&warlock.consumer_presets).chain(&warlock.mcp_executable).all(|path| path.is_absolute()),
+                "Warlock bundle, consumer preset and MCP executable paths must be absolute");
+        }
         ensure!((1..=100).contains(&self.checkpoint_max_snapshots),"Checkpoint retention must be between 1 and 100 snapshots");
         ensure!(self.personality=="default" || PERSONALITIES.contains_key(&self.personality),"Unknown assistant personality");
         ensure!(self.timezone.is_empty() || self.timezone.parse::<chrono_tz::Tz>().is_ok(),"Enter an IANA timezone, for example Australia/Sydney");
@@ -278,6 +296,16 @@ impl ProfileSettings {
         })
     }
 
+    /// Apply a Warlock control to the current settings under the profile settings lock.
+    #[cfg(feature = "warlock")]
+    pub fn update_warlock(root: &Path, edit: impl FnOnce(&mut WarlockSettings)) -> Result<Self> {
+        Self::update_locked(root, |previous| {
+            let mut next = previous.clone();
+            edit(next.warlock.get_or_insert_with(WarlockSettings::default));
+            Ok(next)
+        })
+    }
+
     /// Retain the saved choice while invalidating deliveries admitted under a removed activation.
     pub fn invalidate_plugin_memory(root: &Path, plugin_id: &str) -> Result<Self> {
         Self::update_locked(root, |previous| {
@@ -329,9 +357,15 @@ impl ProfileSettings {
             "skills_list"|"skill_view"|"skill_manage"=>self.skill_tools,
             "memory"|"memory_query"|"refine_query"|"traverse_graph"|"archive_search"|"archive_read"|"echo_read"|"create_memory"|"memory_context_retrieval"|"memory_read"|"memory_traverse"|"list_pins"|"pin_anchor"|"modify_anchor"|"delete_anchor"=>self.memory_tool,
             "delegate_task"=>true,
+            name if name.starts_with("warlock_") && self.warlock_available() => true,
             _=>self.mcp_tools,
         }
     }
+    pub fn warlock_available(&self) -> bool {
+        cfg!(feature = "warlock") && self.file_tools
+            && self.warlock.as_ref().is_some_and(|warlock| warlock.enabled)
+    }
+
     pub(crate) fn connect_profile_mcp(&self) -> bool {
         self.mcp_tools && (!self.external_memory_connector
             || (self.memory_provider == MemoryProvider::External && self.memory_tool))

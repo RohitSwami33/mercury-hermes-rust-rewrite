@@ -9,6 +9,8 @@
 
 - [Use local voice](native-voice.md) with local Rust transcription and a custom wake phrase.
 
+- [Use Warlock](warlock.md) to index a project, trace a refactor, and review architecture policy.
+
 ## References
 
 - [Gateway API and headless operations](../crates/gateway/README.md)

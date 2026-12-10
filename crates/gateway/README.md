@@ -511,6 +511,8 @@ On a Linux profile host, `display.status` reports whether the bot desktop is ins
 
 The private profile client can start or stop the screen, fetch a thumbnail, and acquire or release its input lease. Stopping a screen returns control to the agent. Use `display.install` to get the package command for the host. [Bot desktop runtime](../engine/src/bot_desktop.rs)
 
+A build with the `warlock` feature adds the Warlock capability inventory and `/warlock help` for the bundled manual. Each profile can select the matching stdio server through its Warlock configuration. [Warlock profile configuration](../../docs/warlock.md)
+
 ## Verification
 
 The launcher integration test allows a discovery probe to time out while the local owner starts. Subsequent probes share the original startup deadline. A permanent discovery error ends the test immediately. [Launcher integration tests](../providers/cliproxyapi-launcher/tests/gateway.rs)

@@ -12,6 +12,7 @@ name = "status_report_environment"
 harness = false
 
 [features]
+warlock = ["hermes-gateway-core/warlock"]
 default = ["reliquary"]
 reliquary = ["hermes-gateway-core/reliquary", "dep:hermes-reliquary-plugin"]
 
