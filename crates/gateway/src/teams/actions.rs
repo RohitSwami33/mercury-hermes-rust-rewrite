@@ -51,6 +51,9 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
             on(Admission, &[])
         }
         "session.create" => on(SessionCreate, &["create_session", "view_session"]),
+        "session.branch" | "session.branch_whole" => {
+            on(SessionCreate, &["create_session", "view_session"])
+        }
         "session.list" | "session.active_list" | "session.most_recent" => {
             on(SessionCollection, &["view_session"])
         }
@@ -112,6 +115,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
             on(Profile, &["create_project", "select_project"])
         }
         "projects.create" => on(Profile, &["create_project"]),
+        "projects.archive" => on(Project, &["archive_project"]),
         "projects.delete" => on(Project, &["delete_project"]),
         "projects.update" => on(Project, &["edit_project"]),
         "projects.set_active" => on(Project, &["select_project"]),
@@ -302,6 +306,11 @@ mod tests {
         assert_eq!(tree_write.target, Target::Profile);
         assert_eq!(tree_write.actions, &["edit_profile"]);
         assert!(!tree_write.actions.contains(&"view_profile"));
+        for method in ["session.branch", "session.branch_whole"] {
+            let branched = classify(method, &json!({"session_id":"session-1"})).unwrap();
+            assert_eq!(branched.target, Target::SessionCreate, "{method}");
+            assert_eq!(branched.actions, &["create_session", "view_session"], "{method}");
+        }
         let export = classify("session.export", &json!({"session_id":"session-1"})).unwrap();
         assert_eq!(export.target, Target::Session);
         assert_eq!(export.actions, &["view_session"]);

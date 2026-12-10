@@ -127,6 +127,8 @@ pub const METHODS: &[&str] = &[
     "peer.result",
     "session.resume",
     "session.activate",
+    "session.branch",
+    "session.branch_whole",
     "session.list",
     "session.active_list",
     "session.history",
@@ -1785,6 +1787,8 @@ impl Shared {
                     .await
             }
             "session.resume" | "session.activate" => self.resume(params, peer).await,
+            "session.branch" => self.branch(params, peer, false).await,
+            "session.branch_whole" => self.branch(params, peer, true).await,
             "session.history" => {
                 let session = self.resolve(params).await?;
                 let sid = lock(&session.summary).id.clone();
@@ -2516,6 +2520,98 @@ impl Shared {
         let snapshot = self.snapshot(&session, peer, false);
         drop(sessions);
         Ok(snapshot)
+    }
+
+    /// `session.branch` (and `session.branch_whole` with `omit_messages`):
+    /// fork a live session into a stored child that shares the parent's
+    /// transcript so far. The result is the child's snapshot plus the
+    /// upstream `title` and `parent` (the source session id) fields.
+    async fn branch(self: &Arc<Self>, params: &Value, peer: &Peer, omit_messages: bool) -> RpcResult {
+        let source_id = required_string(params, "session_id")?;
+        let name = optional_string(params, "name")?.filter(|s| !s.trim().is_empty());
+        if name.is_some_and(|name| name.chars().count() > 200) {
+            return Err(RpcError::invalid("name is limited to 200 characters"));
+        }
+        // Upstream counts visible history rows; Mercury's transcript unit is
+        // the turn, so `count` keeps the first `count` turns. A count of 0
+        // copies the whole history, exactly as upstream treats it.
+        let count = if omit_messages {
+            None
+        } else {
+            match params.get("count") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(
+                    value
+                        .as_u64()
+                        .ok_or_else(|| RpcError::invalid("count must be a positive integer"))?,
+                ),
+            }
+        };
+        let key = optional_string(params, "idempotency_key")?.map(str::to_owned);
+        if matches!(&key, Some(k) if k.is_empty() || k.len() > 256) {
+            return Err(RpcError::invalid(
+                "request identity must contain 1-256 bytes",
+            ));
+        }
+        let source = self.resolve(params).await?;
+        if let Some(actor) = peer.member {
+            let summary = lock(&source.summary).clone();
+            self.authorize_member_session(&actor, &summary, &["view_session"])?;
+        }
+        if lock(&source.view).history.turns.is_empty() {
+            return Err(RpcError::new(
+                4008,
+                "nothing_to_branch",
+                "nothing to branch — send a message first",
+            ));
+        }
+        if !Self::has_session_capacity(&mut *self.sessions.lock().await) {
+            return Err(RpcError::new(
+                4001,
+                "session_limit",
+                "Close an idle session before creating another",
+            ));
+        }
+        let key = peer.member.zip(key.as_deref()).map_or(key.clone(), |(actor, key)| {
+            Some(format!("teams:{}:{key}", actor.member()))
+        });
+        let summary = self
+            .library
+            .branch_session(
+                source_id,
+                name,
+                count.map(|count| count as usize),
+                key.as_deref(),
+            )
+            .map_err(RpcError::internal)?;
+        if !summary.directory.join("gateway.json").exists() {
+            // The child inherits the parent's route and workspace; its
+            // creation identity and memory binding stay its own.
+            let mut settings = lock(&source.settings).clone();
+            settings.creation_key = None;
+            settings.creation_fingerprint = None;
+            settings.memory_binding = None;
+            settings.governed_memory = None;
+            settings.metadata_revision = 0;
+            settings.execution_generation = 0;
+            settings.save(&summary.directory).map_err(RpcError::internal)?;
+        }
+        let session = self.session(&summary.id).await?;
+        // Keep registry membership through the first subscription, as create does.
+        let sessions = self.sessions.lock().await;
+        if !sessions.get(&summary.id).is_some_and(|live| Arc::ptr_eq(live, &session)) {
+            return Err(RpcError::new(4004, "not_found", "The conversation was removed while opening it"));
+        }
+        if let Some(actor) = peer.member {
+            let child = lock(&session.summary).clone();
+            self.authorize_member_session(&actor, &child, &["view_session"])?;
+        }
+        peer.subscribe(&session, &summary.id);
+        let mut result = self.snapshot(&session, peer, omit_messages);
+        drop(sessions);
+        result["title"] = json!(summary.title);
+        result["parent"] = json!(source_id);
+        Ok(result)
     }
 
     async fn list(self: &Arc<Self>, params: &Value, peer: &Peer, active: bool) -> RpcResult {

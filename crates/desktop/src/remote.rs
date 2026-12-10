@@ -961,6 +961,7 @@ pub fn remote_summary(
         source: hermes_library::SessionSource::Native,
         archived: row["archived"].as_bool().unwrap_or(false),
         pinned: row["pinned"].as_bool().unwrap_or(false),
+        parent_id: row["parent_id"].as_str().map(Into::into),
         member_readable: None,
         roster_audience: row.get("roster_audience").and_then(|value|serde_json::from_value(value.clone()).ok()),
     })

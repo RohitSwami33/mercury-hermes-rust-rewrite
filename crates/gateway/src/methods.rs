@@ -37,6 +37,7 @@ pub(super) const METHODS: &[&str] = &[
     "profiles.get_asset",
     "profiles.list",
     "profiles.set_asset",
+    "projects.archive",
     "projects.create",
     "projects.delete",
     "projects.for_cwd",
@@ -89,7 +90,7 @@ pub(super) const METHODS: &[&str] = &[
 /// Methods reserved for the private profile client.
 const PRIVATE: &[&str] = &[
     "session.search.rebuild",
-    "profiles.configure", "profiles.create", "profiles.set_asset", "projects.create", "projects.delete", "projects.set_active", "projects.update", "rollback.restore", "spawn_tree.save",
+    "profiles.configure", "profiles.create", "profiles.set_asset", "projects.archive", "projects.create", "projects.delete", "projects.set_active", "projects.update", "rollback.restore", "spawn_tree.save",
     "session.archive", "session.context.refresh", "session.delete", "llm.oneshot", "complete.path", "rollback.diff", "config.set", "tools.configure",
     "skill.curator.configure", "skill.curator.consolidate", "skill.curator.pause", "skill.curator.pin", "skill.curator.restore",
     "skill.curator.resume", "skill.curator.status", "skill.learning.graph",
@@ -224,7 +225,7 @@ fn epoch(stamp: &str) -> f64 {
 
 fn project(value: &hermes_library::Project) -> Value {
     let slug: String = value.name.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
-    json!({"id":value.id, "slug":slug, "name":value.name, "primary_path":value.path, "archived":false, "created_at":0,
+    json!({"id":value.id, "slug":slug, "name":value.name, "primary_path":value.path, "archived":value.archived, "created_at":0,
         "folders":[{"path":value.path}]})
 }
 
@@ -1111,6 +1112,23 @@ impl Shared {
                     Ok(library.projects()?.into_iter().filter(|p| folder.starts_with(&p.path)).max_by_key(|p| p.path.as_os_str().len()))
                 }).await?;
                 Ok(json!({"project":found.as_ref().map(project),"cwd":cwd}))
+            }
+            "projects.archive" => {
+                let id = required_string(params, "id")?.to_owned();
+                let restore = params["restore"].as_bool().unwrap_or(false);
+                let known = blocking({ let library = library.clone(); move || library.projects() }).await?.iter().any(|p| p.id == id);
+                if !known {
+                    return Err(RpcError::new(4004, "not_found", "Project not found"));
+                }
+                let (mut projects, mut active) = blocking(move || {
+                    let listed = library.set_project_archived(&id, !restore)?;
+                    Ok((listed, library.selected_project()?))
+                }).await?;
+                if let Some(actor) = peer.member {
+                    projects.retain(|project| self.member_views_project(&actor, &project.id));
+                    active = active.filter(|project| projects.iter().any(|shown| shown.id == project.id));
+                }
+                Ok(json!({"projects":projects.iter().map(project).collect::<Vec<_>>(),"active_id":active.map(|p| p.id)}))
             }
             "projects.delete" => {
                 let id = required_string(params, "id")?.to_owned();
@@ -2358,6 +2376,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn projects_archive_and_restore_match_the_stored_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+        let gateway = Gateway::start(GatewayConfig::new(dir.path().join("data"), config)).await.unwrap();
+        let shared = &gateway.shared;
+        let local = peer(true);
+        let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+        let folder = dir.path().join("Design");
+        fs::create_dir(&folder).unwrap();
+        let made = call("projects.create", json!({"name":"Design work","folders":[folder],"use":true})).await.unwrap();
+        let id = made["project"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(made["project"]["archived"], json!(false));
+        let chat = shared.library.create_session(Some(&id), Some("Project chat")).unwrap();
+
+        let archived = call("projects.archive", json!({"id":id})).await.unwrap();
+        assert_eq!(archived["projects"].as_array().unwrap().len(), 1);
+        assert_eq!(archived["projects"][0]["id"], id);
+        assert_eq!(archived["projects"][0]["archived"], json!(true));
+        assert_eq!(archived["active_id"], id);
+        assert_eq!(call("projects.get", json!({"id":id})).await.unwrap()["project"]["archived"], json!(true));
+        // The chat stays linked to the archived project, unlike a deletion.
+        assert_eq!(shared.library.session(&chat.id).unwrap().project_id, Some(id.clone()));
+        assert_eq!(call("projects.project_sessions", json!({"project_id":id})).await.unwrap()["project"]["sessionCount"], json!(1));
+
+        let restored = call("projects.archive", json!({"id":id,"restore":true})).await.unwrap();
+        assert_eq!(restored["projects"][0]["archived"], json!(false));
+        assert_eq!(call("projects.get", json!({"id":id})).await.unwrap()["project"]["archived"], json!(false));
+
+        let missing = call("projects.archive", json!({"id":"project-missing"})).await.unwrap_err();
+        assert_eq!(missing.code, 4004);
+        assert!(call("projects.archive", json!({})).await.is_err());
+        // A non-local peer may look, and may not archive.
+        let other = peer(false);
+        assert!(shared.dispatch("projects.archive", &json!({"id":id}), &other).await.is_err());
+        assert!(shared.dispatch("projects.list", &json!({}), &other).await.is_ok());
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn config_get_and_set_roundtrip_settings_keys() {
         let dir = tempfile::tempdir().unwrap();
         let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
@@ -2802,7 +2859,7 @@ mod tests {
         ];
         let exercised_with_arguments = [
             "config.get", "config.set", "tools.configure",
-            "profiles.configure", "profiles.create", "profiles.get_asset", "profiles.set_asset", "projects.create", "projects.delete", "projects.project_sessions", "projects.update", "projects.get",
+            "profiles.configure", "profiles.create", "profiles.get_asset", "profiles.set_asset", "projects.archive", "projects.create", "projects.delete", "projects.project_sessions", "projects.update", "projects.get",
             "skill.curator.configure", "skill.curator.pin", "skill.curator.restore",
             "skill.protect", "skill.review.get", "skill.review.approve", "skill.review.reject",
             "spawn_tree.load", "spawn_tree.save",
@@ -2852,6 +2909,77 @@ mod tests {
         assert_eq!(stats["sessions"], 1);
         assert_eq!(stats["events"], replayed["count"]);
         assert!(stats["bytes"].as_u64().unwrap() > 0);
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_branch_forks_a_live_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let root = dir.path().join("data");
+        // Seed a stored parent with two turns before the gateway opens it.
+        let library = Library::open(&root).unwrap();
+        let parent = library.create_session(None, Some("Parent chat")).unwrap();
+        let mut history = hermes_engine::History::default();
+        for prompt in ["first question", "second question"] {
+            history.turns.push(hermes_engine::Turn {
+                message_times: vec![],
+                context: String::new(),
+                attachments: vec![],
+                prompt: prompt.to_owned(),
+                model: "fixture".to_owned(),
+                entries: vec![hermes_engine::Entry::Assistant {
+                    text: "answer".to_owned(),
+                    calls: vec![],
+                    continuation: None,
+                }],
+                status: hermes_engine::Status::Complete,
+            });
+        }
+        hermes_engine::restore_conversation(&parent.directory, serde_json::to_value(&history).unwrap()).unwrap();
+        drop(library);
+
+        let gateway = Gateway::start(GatewayConfig::new(&root, config)).await.unwrap();
+        let shared = &gateway.shared;
+        let local = peer(true);
+        let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+
+        // Shape probe: no session_id is invalid params, not a crash.
+        let probe = call("session.branch", json!({})).await.unwrap_err();
+        assert_eq!(probe.code, -32602);
+
+        call("session.resume", json!({"session_id": parent.id})).await.unwrap();
+        let branched = call("session.branch", json!({"session_id": parent.id})).await.unwrap();
+        let child = branched["session_id"].as_str().unwrap().to_owned();
+        assert_ne!(child, parent.id);
+        assert_eq!(branched["stored_session_id"], child);
+        assert_eq!(branched["parent"], parent.id);
+        assert_eq!(branched["title"], "Parent chat #2");
+        assert_eq!(branched["info"]["title"], "Parent chat #2");
+        assert!(branched["message_count"].as_u64().unwrap() >= 2);
+        assert!(branched["messages"].to_string().contains("first question"));
+
+        // Unknown source is 4004; a source with no turns is 4008.
+        let missing = call("session.branch", json!({"session_id": "missing-session"})).await.unwrap_err();
+        assert_eq!(missing.code, 4004);
+        let empty = call("session.create", json!({"title": "Empty"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+        let nothing = call("session.branch", json!({"session_id": empty})).await.unwrap_err();
+        assert_eq!(nothing.code, 4008);
+
+        // name + count + idempotency_key mirror the upstream contract.
+        let fork = json!({"session_id": parent.id, "name": "Fork", "count": 1, "idempotency_key": "retry-1"});
+        let first = call("session.branch", fork.clone()).await.unwrap();
+        let retry = call("session.branch", fork).await.unwrap();
+        assert_eq!(first["title"], "Fork");
+        assert_eq!(first["session_id"], retry["session_id"]);
+        assert!(first["message_count"].as_u64().unwrap() < branched["message_count"].as_u64().unwrap());
+        assert!(!first["messages"].to_string().contains("second question"));
+
+        // branch_whole is the same fork without the echoed transcript.
+        let whole = call("session.branch_whole", json!({"session_id": parent.id})).await.unwrap();
+        assert_eq!(whole["parent"], parent.id);
+        assert_eq!(whole["messages"], json!([]));
+        assert_eq!(whole["messages_omitted"], true);
         gateway.shutdown().await.unwrap();
     }
 
