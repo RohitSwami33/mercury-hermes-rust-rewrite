@@ -463,6 +463,10 @@ async fn model(
         event(json!({"tool_calls":[{"index":0,"id":"background_fixture","function":{
             "name":"terminal","arguments":json!({"command":"printf 'background-ready'; read -r line","background":true}).to_string()
         }}]}),Some("tool_calls"))
+    } else if last["content"] == "run verification fixture" {
+        event(json!({"tool_calls":[{"index":0,"id":"verification_fixture","function":{
+            "name":"terminal","arguments":json!({"command":"python3 -m unittest discover -q"}).to_string()
+        }}]}),Some("tool_calls"))
     } else if last["content"] == "run pipe fixture" {
         assert!(request["tools"].as_array().unwrap().iter().any(|s|s["function"]["name"]=="terminal"));
         event(json!({"tool_calls":[{"index":0,"id":"fixture_terminal_call","function":{
@@ -2285,6 +2289,40 @@ async fn local_agent_process_runs_only_after_gateway_approval() {
     let history=client.ok("session.history",json!({"session_id":sid})).await;
     assert!(history["messages"].as_array().unwrap().iter().any(|m|m["role"]=="tool" &&
         m["content"].as_str().is_some_and(|s|s.contains("pipe-probe"))));
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn verification_status_reads_the_live_transcript_after_a_real_terminal_run() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let workspace = TempDir::new().unwrap();
+    std::fs::write(workspace.path().join("pyproject.toml"), "[project]\nname = \"fixture\"\n").unwrap();
+    std::fs::write(
+        workspace.path().join("test_ok.py"),
+        "import unittest\n\n\nclass Ok(unittest.TestCase):\n    def test_ok(self):\n        self.assertEqual(1, 1)\n",
+    )
+    .unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::native(&gateway).await;
+    // A bare probe before any workspace is identified reports not applicable.
+    let probe = client.ok("verification.status", json!({})).await;
+    assert_eq!(probe, json!({"verification": {"status": "not_applicable", "evidence": null}}));
+    let sid = client.ok("session.create", json!({"cwd": workspace.path()})).await["session_id"].clone();
+    client.ok("prompt.submit", json!({"session_id": sid, "text": "run verification fixture"})).await;
+    let pending = client.event("approval.request").await;
+    client.ok("approval.respond", json!({"session_id": sid, "prompt_id": pending["payload"]["prompt_id"],
+        "execution_generation": pending["execution_generation"], "choice": "once"})).await;
+    client.event("message.complete").await;
+    let status = client.ok("verification.status", json!({"session_id": sid, "cwd": workspace.path()})).await["verification"].clone();
+    assert_eq!(status["status"], "passed");
+    assert_eq!(status["session_id"], sid);
+    assert_eq!(status["root"], json!(std::fs::canonicalize(workspace.path()).unwrap().display().to_string()));
+    assert_eq!(status["evidence"]["status"], "passed");
+    assert_eq!(status["evidence"]["kind"], "test");
+    assert_eq!(status["evidence"]["exit_code"], 0);
+    assert_eq!(status["evidence"]["command"], "python3 -m unittest discover -q");
+    assert_eq!(status["changed_paths"], Value::Null);
     gateway.shutdown().await.unwrap();
 }
 

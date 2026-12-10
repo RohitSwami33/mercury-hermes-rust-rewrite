@@ -143,6 +143,7 @@ pub const METHODS: &[&str] = &[
     "session.close",
     "session.title",
     "session.mutate",
+    "session.cwd.set",
     "session.rewind.preview",
     "cron.chat",
     "cron.trigger",
@@ -154,6 +155,8 @@ pub const METHODS: &[&str] = &[
     "session.steer",
     "session.redirect",
     "clarify.respond",
+    "session.control",
+    "session.control.read",
     "catalog.session.set",
     "catalog.session.move_pin",
     "catalog.session.delete",
@@ -869,6 +872,10 @@ struct Settings {
     model_endpoint: Option<provider_catalog::ModelEndpoint>,
     #[serde(default)]
     cwd: Option<PathBuf>,
+    /// A deliberate `session.cwd.set` choice. On reopen it wins over the
+    /// project workspace, matching upstream's pinned session cwd.
+    #[serde(default)]
+    cwd_explicit: bool,
     #[serde(default)]
     creation_key: Option<String>,
     #[serde(default)]
@@ -1352,8 +1359,17 @@ impl Shared {
         }
         // A scheduled job names its own working directory; a project the chat belongs to must not
         // move its tools somewhere else.
-        let workspace = match settings.cwd.clone().filter(|_| settings.source == "scheduled") {
-            Some(cwd) => Some(cwd),
+        let workspace = match settings.cwd.clone().filter(|_| settings.source == "scheduled" || settings.cwd_explicit) {
+            // Heal a deleted explicit cwd to its nearest existing ancestor so
+            // resume never bricks; recreating the directory restores it.
+            // Scheduled sessions are exempt: their uncertain-admission
+            // recovery must keep failing to open on a missing workdir rather
+            // than resubmit against the wrong directory.
+            Some(cwd) => Some(if settings.source == "scheduled" {
+                cwd
+            } else {
+                cwd.ancestors().find(|a| a.is_dir()).map(std::path::Path::to_path_buf).unwrap_or(cwd)
+            }),
             None => self.library.workspace_for_session(id).map_err(RpcError::internal)?.or_else(|| settings.cwd.clone()),
         };
         let actual_workspace = workspace.clone().unwrap_or_else(|| dir.join("workspace"));
@@ -1703,8 +1719,13 @@ impl Shared {
         let label = optional_string(params, "profile")?;
         let explicit = optional_string(params, "profile_id")?;
         let nested = optional_string(&params["ref"], "profile_id")?;
-        if label.is_some_and(|p| p != self.profile_name && p != self.profile_id)
-            || [explicit, nested].into_iter().flatten().any(|p| p != self.profile_id)
+        // bot_relay.deliver names its target profile and bot_delivery.list its
+        // sender profile; neither is this gateway's routing label, so the label
+        // check would refuse every cross-profile relay call before its handler
+        // resolves the name (unknown names still answer 4092 there).
+        if !matches!(method, "bot_relay.deliver" | "bot_delivery.list")
+            && (label.is_some_and(|p| p != self.profile_name && p != self.profile_id)
+                || [explicit, nested].into_iter().flatten().any(|p| p != self.profile_id))
         {
             return Err(RpcError::new(4001, "unsupported_profile", "This gateway serves a different profile"));
         }
@@ -1865,6 +1886,8 @@ impl Shared {
             "prompt.replace_queued" | "session.steer" | "session.redirect" | "clarify.respond" => {
                 self.native_turn_control(method, params, peer).await
             }
+            "session.control" => self.session_control(params, peer).await,
+            "session.control.read" => self.session_control_read(params, peer).await,
             "prompt.receipt" => {
                 let session = self.attached(params, peer).await?;
                 let id = required_string(params, "admission_id")?;
@@ -2131,6 +2154,7 @@ impl Shared {
             "session.title" | "session.mutate" => {
                 self.mutate(params, peer, method == "session.mutate").await
             }
+            "session.cwd.set" => self.set_session_cwd(params, peer).await,
             "session.rewind.preview" => {
                 require_recovery_owner(peer)?;
                 let session = self.attached(params, peer).await?;
@@ -2460,7 +2484,7 @@ impl Shared {
             }
             let model = model.or_else(|| provider.endpoint.as_ref().map(|_| provider.config.model));
             let mut prepared = Settings {
-                source: source.into(), channel_route: None, model, model_endpoint: provider.endpoint, cwd, creation_key: key.clone(),
+                source: source.into(), channel_route: None, model, model_endpoint: provider.endpoint, cwd, cwd_explicit: false, creation_key: key.clone(),
                 creation_fingerprint: Some(fingerprint.clone()), metadata_revision: 0,
                 execution_generation: 0, generation_options: options, memory_binding: None, governed_memory: None, shell_policy: None,
             };
@@ -3219,6 +3243,104 @@ impl Shared {
         self.emit(&session, "session.updated", receipt.clone());
         self.emit(&session, "session.info", self.info(&session));
         Ok(receipt)
+    }
+
+    /// `session.cwd.set`: re-root an idle session's file tools at a new
+    /// directory. The live engine (and cached member variants) move first,
+    /// then the persisted settings, so tools never run from a directory the
+    /// saved session does not name. Refresh the `session.info` view after.
+    async fn set_session_cwd(&self, params: &Value, peer: &Peer) -> RpcResult {
+        let raw = required_string(params, "cwd")?;
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return Err(RpcError::invalid("cwd required"));
+        }
+        let expanded = if raw == "~" {
+            std::env::var_os("HOME").map(std::path::PathBuf::from)
+        } else if let Some(rest) = raw.strip_prefix("~/") {
+            std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(rest))
+        } else {
+            Some(std::path::PathBuf::from(raw))
+        };
+        let Some(candidate) = expanded else {
+            return Err(RpcError::invalid("cwd home directory is not available"));
+        };
+        if !candidate.is_absolute() {
+            return Err(RpcError::invalid("cwd must be an absolute path"));
+        }
+        let target = fs::canonicalize(&candidate)
+            .map_err(|error| RpcError::invalid(format!("cwd cannot be opened: {error}")))?;
+        if !target.is_dir() {
+            return Err(RpcError::invalid("cwd must be an existing directory"));
+        }
+        let session = self.attached(params, peer).await?;
+        self.require_admission()?;
+        {
+            let view = lock(&session.view);
+            if view.running {
+                return Err(RpcError::fenced(
+                    "session_busy",
+                    "Change the working directory after the turn finishes",
+                    &view,
+                ));
+            }
+        }
+        let previous = lock(&session.settings).cwd.clone();
+        {
+            // Lock order matches run_turn: engine, then member engines, then
+            // view. A turn admitted in the gap is refused here, before tools
+            // move, instead of running from the old root.
+            let mut engine = session.engine.lock().await;
+            {
+                let view = lock(&session.view);
+                if view.running {
+                    return Err(RpcError::fenced(
+                        "session_busy",
+                        "Change the working directory after the turn finishes",
+                        &view,
+                    ));
+                }
+            }
+            engine.set_workspace_root(&target).map_err(RpcError::internal)?;
+            let mut members = session.member_engines.lock().await;
+            for variant in members.values_mut() {
+                variant.set_workspace_root(&target).map_err(RpcError::internal)?;
+            }
+        }
+        // The lock order is shared with info(): summary, settings, config, view.
+        let save_result = {
+            let _summary = lock(&session.summary);
+            let mut settings = lock(&session.settings);
+            let _config = lock(&session.config);
+            let mut view = lock(&session.view);
+            let mut saved = settings.clone();
+            saved.cwd = Some(target.clone());
+            saved.cwd_explicit = true;
+            saved.metadata_revision += 1;
+            if let Some(policy) = &mut saved.shell_policy {
+                policy.cwd = target.clone();
+            }
+            let result = saved.save(&session.dir);
+            if result.is_ok() {
+                *settings = saved;
+                view.revision += 1;
+            }
+            result
+        };
+        if let Err(error) = save_result {
+            if let Some(previous) = previous {
+                let mut engine = session.engine.lock().await;
+                let _ = engine.set_workspace_root(&previous);
+                let mut members = session.member_engines.lock().await;
+                for variant in members.values_mut() {
+                    let _ = variant.set_workspace_root(&previous);
+                }
+            }
+            return Err(RpcError::internal(error));
+        }
+        let info = self.info(&session);
+        self.emit(&session, "session.info", info.clone());
+        Ok(info)
     }
 
     fn hold_hosted_turn_unknown(

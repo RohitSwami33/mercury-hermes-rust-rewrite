@@ -1019,6 +1019,7 @@ fn member_profile_read(method: &str) -> bool {
             | "model.options"
             | "setup.status"
             | "setup.runtime_check"
+            | "verification.status"
             | "system.battery"
             | "llm.oneshot"
             | "commands.catalog"
@@ -1050,6 +1051,7 @@ fn member_session_effect(method: &str, params: &Value) -> bool {
         | "session.usage"
         | "session.close"
         | "prompt.receipt"
+        | "session.control.read"
         | "plugins.memory.source_read"
         | "plugins.memory.archive_search"
         | "prompt.submit"
@@ -1067,6 +1069,7 @@ fn member_session_effect(method: &str, params: &Value) -> bool {
         | "catalog.session.delete"
         | "session.delete" => true,
         "session.title" => true,
+        "session.cwd.set" => true,
         "session.mutate" => matches!(
             params["operation"].as_str(),
             Some("rename" | "model" | "rewind")
@@ -1086,7 +1089,7 @@ mod tests {
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 168);
+        assert_eq!(methods.len(), 177);
         assert!(!member_profile_read("profiles.configure"));
         assert!(member_profile_read("spawn_tree.list"));
         assert!(member_profile_read("spawn_tree.load"));
@@ -1114,6 +1117,18 @@ mod tests {
                 actions::classify(method, &json!({})).map(|operation| operation.target),
                 Ok(Target::UnscopedProfile),
             );
+        }
+        // Bot-relay doors stay native-only: no member profile read, so members
+        // neither discover nor call them (bot_delivery.list opens other
+        // profiles' stores).
+        for method in ["bot_delivery.list", "bot_relay.deliver", "bot_relay.outbox.drain", "bot_relay.reply", "bot_relay.roster.sync"] {
+            assert_eq!(
+                actions::classify(method, &json!({})).map(|operation| operation.target),
+                Ok(Target::UnscopedProfile),
+                "{method}"
+            );
+            assert!(!member_profile_read(method), "{method}");
+            assert!(!member_session_effect(method, &json!({})), "{method}");
         }
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

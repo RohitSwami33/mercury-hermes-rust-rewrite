@@ -553,6 +553,12 @@ impl Registry {
 
     pub fn controls(&self) -> ProcessControls { self.controls.clone() }
 
+    /// Default directory for new launches. Jobs already running keep the
+    /// directory they were launched from.
+    pub(crate) fn set_cwd(&mut self, cwd: &Path) {
+        self.cwd = cwd.into();
+    }
+
     pub(crate) fn allow_checkpoints(&mut self, session_id: &str) {
         self.checkpoint_owner = Some(session_id.into());
     }

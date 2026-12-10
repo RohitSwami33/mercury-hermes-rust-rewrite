@@ -535,3 +535,137 @@ async fn prompt_background_admits_a_background_receipt() {
     client.close();
     gateway.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn session_cwd_set_reroots_the_live_engine_and_resume_honors_it() {
+    use super::client::{ClientError, ClientOptions, GatewayClient};
+    use super::{Settings, lock};
+
+    let profile = tempfile::tempdir().unwrap();
+    let root = profile.path().to_owned();
+    let old_dir = tempfile::tempdir().unwrap();
+    let new_dir = tempfile::tempdir().unwrap();
+    let canonical_new = new_dir.path().canonicalize().unwrap();
+    let canonical_old = old_dir.path().canonicalize().unwrap();
+
+    let gateway = Gateway::start(GatewayConfig::new(&root, Config::from_env())).await.unwrap();
+    let client = GatewayClient::new(ClientOptions::default());
+    let ticket = gateway.shared.issue_ticket().unwrap();
+    client.connect_local_grant(&gateway.http_url(), &ticket).await.unwrap();
+    let created = client.request("session.create", json!({
+        "title":"Cwd fixture", "cwd": old_dir.path().to_str().unwrap()
+    })).await.unwrap();
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+    client.request("session.resume", json!({"session_id":sid})).await.unwrap();
+    let live = gateway.shared.session(&sid).await.unwrap();
+    assert_eq!(live.engine.lock().await.workspace_root(), canonical_old.as_path());
+
+    // A missing directory and an unknown session fail like sibling mutations.
+    let error = client.request("session.cwd.set", json!({
+        "session_id":sid, "cwd": new_dir.path().join("missing")
+    })).await.unwrap_err();
+    assert!(
+        matches!(&error, ClientError::Rpc { code: Some(-32602), data, .. } if data["reason"] == "invalid_params"),
+        "expected invalid_params for a missing cwd, got {error:?}"
+    );
+    assert!(client.request("session.cwd.set", json!({
+        "session_id":"no-such-session", "cwd": new_dir.path()
+    })).await.is_err());
+    // Shape probe: {} lacks session_id/cwd and is refused before any effect.
+    assert!(client.request("session.cwd.set", json!({})).await.is_err());
+    assert_eq!(live.engine.lock().await.workspace_root(), canonical_old.as_path());
+
+    // A running turn refuses the move and the live root stays put.
+    lock(&live.view).running = true;
+    let error = client.request("session.cwd.set", json!({
+        "session_id":sid, "cwd": new_dir.path()
+    })).await.unwrap_err();
+    assert!(
+        matches!(&error, ClientError::Rpc { code: Some(4001), data, .. } if data["reason"] == "session_busy"),
+        "expected session_busy, got {error:?}"
+    );
+    lock(&live.view).running = false;
+    assert_eq!(live.engine.lock().await.workspace_root(), canonical_old.as_path());
+
+    let info = client.request("session.cwd.set", json!({
+        "session_id":sid, "cwd": new_dir.path()
+    })).await.unwrap();
+    assert_eq!(info["cwd"].as_str().unwrap(), canonical_new.to_string_lossy());
+    // The accessor real turns read now reports the new root.
+    assert_eq!(live.engine.lock().await.workspace_root(), canonical_new.as_path());
+    let readback = client.request("session.info", json!({"session_id":sid})).await.unwrap();
+    assert_eq!(readback["cwd"], info["cwd"]);
+
+    let dir = gateway.shared.library.session_dir(&sid).unwrap();
+    let saved = Settings::read(&dir).unwrap();
+    assert_eq!(saved.cwd.as_deref(), Some(canonical_new.as_path()));
+    assert!(saved.cwd_explicit);
+
+    client.close();
+    gateway.shutdown().await.unwrap();
+    drop(live);
+
+    // Reopen from disk in a fresh gateway: the explicit cwd wins.
+    let gateway = Gateway::start(GatewayConfig::new(&root, Config::from_env())).await.unwrap();
+    let client = GatewayClient::new(ClientOptions::default());
+    let ticket = gateway.shared.issue_ticket().unwrap();
+    client.connect_local_grant(&gateway.http_url(), &ticket).await.unwrap();
+    let resumed = client.request("session.resume", json!({"session_id":sid})).await.unwrap();
+    assert_eq!(resumed["info"]["cwd"].as_str().unwrap(), canonical_new.to_string_lossy());
+    let reopened = gateway.shared.session(&sid).await.unwrap();
+    assert_eq!(reopened.engine.lock().await.workspace_root(), canonical_new.as_path());
+    client.close();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn session_cwd_set_on_a_project_session_survives_resume() {
+    use super::client::{ClientOptions, GatewayClient};
+
+    let profile = tempfile::tempdir().unwrap();
+    let root = profile.path().to_owned();
+    let project_dir = tempfile::tempdir().unwrap();
+    let outside_dir = tempfile::tempdir().unwrap();
+    let canonical_project = project_dir.path().canonicalize().unwrap();
+    let canonical_outside = outside_dir.path().canonicalize().unwrap();
+
+    let gateway = Gateway::start(GatewayConfig::new(&root, Config::from_env())).await.unwrap();
+    let project = gateway.shared.library
+        .create_project(&canonical_project, Some("Cwd project"), false)
+        .unwrap();
+    let client = GatewayClient::new(ClientOptions::default());
+    let ticket = gateway.shared.issue_ticket().unwrap();
+    client.connect_local_grant(&gateway.http_url(), &ticket).await.unwrap();
+    let created = client.request("session.create", json!({
+        "title":"Project cwd fixture", "project_id": project.id
+    })).await.unwrap();
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+    client.request("session.resume", json!({"session_id":sid})).await.unwrap();
+    let live = gateway.shared.session(&sid).await.unwrap();
+    assert_eq!(live.engine.lock().await.workspace_root(), canonical_project.as_path());
+
+    let info = client.request("session.cwd.set", json!({
+        "session_id":sid, "cwd": outside_dir.path()
+    })).await.unwrap();
+    assert_eq!(info["cwd"].as_str().unwrap(), canonical_outside.to_string_lossy());
+    assert_eq!(info["project_id"].as_str().unwrap(), project.id);
+    assert_eq!(live.engine.lock().await.workspace_root(), canonical_outside.as_path());
+
+    client.close();
+    gateway.shutdown().await.unwrap();
+    drop(live);
+
+    // Upstream pins an explicit cwd across resume, so the project workspace
+    // does not reclaim this session; membership is unchanged.
+    let gateway = Gateway::start(GatewayConfig::new(&root, Config::from_env())).await.unwrap();
+    let client = GatewayClient::new(ClientOptions::default());
+    let ticket = gateway.shared.issue_ticket().unwrap();
+    client.connect_local_grant(&gateway.http_url(), &ticket).await.unwrap();
+    let resumed = client.request("session.resume", json!({"session_id":sid})).await.unwrap();
+    assert_eq!(resumed["info"]["cwd"].as_str().unwrap(), canonical_outside.to_string_lossy());
+    assert_eq!(resumed["info"]["project_id"].as_str().unwrap(), project.id);
+    let reopened = gateway.shared.session(&sid).await.unwrap();
+    assert_eq!(reopened.engine.lock().await.workspace_root(), canonical_outside.as_path());
+    client.close();
+    gateway.shutdown().await.unwrap();
+}

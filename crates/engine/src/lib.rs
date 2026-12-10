@@ -304,6 +304,19 @@ impl Session {
         }
     }
     pub fn process_controls(&self) -> Option<ProcessControls> { self.processes.as_ref().map(|registry| registry.controls()) }
+    /// The workspace root the file tools read. This is the root fixed at open
+    /// unless `set_workspace_root` moved it.
+    pub fn workspace_root(&self) -> &Path { self.tools.workspace_root() }
+    /// Move the file tools (and the default directory for new process
+    /// launches) to a new workspace root. History, memory and checkpoint
+    /// stores are unaffected, so an idle session keeps its conversation.
+    pub fn set_workspace_root(&mut self, workspace: &Path) -> Result<()> {
+        self.tools.set_workspace_root(workspace)?;
+        if let Some(registry) = self.processes.as_mut() {
+            registry.set_cwd(self.tools.workspace_root());
+        }
+        Ok(())
+    }
     fn delegates(&self) -> bool {
         self.input == SessionInput::Native
             && (!self.child || self.delegation_grant.as_ref().is_some_and(subagents::ChildGrant::may_delegate))

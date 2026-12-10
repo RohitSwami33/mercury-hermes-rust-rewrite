@@ -22,6 +22,7 @@ pub(super) fn starts_operation(method: &str, action: Option<&str>) -> bool {
         | "session.create"
         | "session.branch"
         | "session.branch_whole"
+        | "session.cwd.set"
         | "catalog.session.set"
         | "catalog.session.delete"
         | "catalog.archive_inactive"

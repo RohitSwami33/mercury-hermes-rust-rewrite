@@ -127,6 +127,22 @@ impl Context {
         &self.root
     }
 
+    /// Re-root this context at a new workspace. Read observations from the old
+    /// root are dropped, since their paths no longer name the same files.
+    /// Checkpoint, profile-home and limit configuration are kept.
+    pub fn set_workspace_root(&mut self, workspace: impl AsRef<Path>) -> Result<()> {
+        let fresh = Self::new(workspace)?;
+        self.root = fresh.root;
+        self.input_root = fresh.input_root;
+        self.dir = fresh.dir;
+        self.observations
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Read observation cache is unavailable"))?
+            .clear();
+        self.write_approved = false;
+        Ok(())
+    }
+
     pub(crate) fn terminal_checkpoint_store(&self) -> Result<&crate::checkpoint::Store> {
         let store = self.checkpoints.as_ref().context("Workspace checkpoints are disabled")?;
         let current = Dir::open_ambient_dir(&self.root, ambient_authority())
@@ -1537,6 +1553,27 @@ mod tests {
 
     fn read(context: &Context, path: &str) -> Value {
         invoke("read_file", &json!({"path":path}), context).unwrap()
+    }
+
+    #[test]
+    fn set_workspace_root_moves_tool_invocation_to_the_new_root() {
+        let old = TempDir::new().unwrap();
+        let next = TempDir::new().unwrap();
+        std::fs::write(old.path().join("old-only.txt"), "old").unwrap();
+        std::fs::write(next.path().join("new-only.txt"), "new").unwrap();
+        let mut context = Context::new(old.path()).unwrap();
+        assert!(invoke("read_file", &json!({"path":"new-only.txt"}), &context).is_err());
+        context.set_workspace_root(next.path()).unwrap();
+        assert_eq!(context.workspace_root(), next.path().canonicalize().unwrap().as_path());
+        let listing = invoke("list_directory", &json!({}), &context).unwrap();
+        let names: Vec<_> = listing["entries"].as_array().unwrap().iter()
+            .map(|entry| entry["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["new-only.txt"]);
+        assert!(read(&context, "new-only.txt")["content"].as_str().unwrap().contains("new"));
+        assert!(invoke("read_file", &json!({"path":"old-only.txt"}), &context).is_err());
+        // A failed move leaves the live root untouched.
+        assert!(context.set_workspace_root(next.path().join("missing")).is_err());
+        assert_eq!(context.workspace_root(), next.path().canonicalize().unwrap().as_path());
     }
 
     #[test]

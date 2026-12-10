@@ -59,6 +59,12 @@ pub(super) struct LoopState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reply_digest: Option<[u8; 32]>,
     reason: Option<String>,
+    #[serde(default)]
+    created_ms: i64,
+    #[serde(default)]
+    last_fired_ms: i64,
+    #[serde(default)]
+    updated_ms: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -130,6 +136,9 @@ impl LoopState {
             delay_ms,
             reply_digest: None,
             reason: None,
+            created_ms: now_ms,
+            last_fired_ms: 0,
+            updated_ms: now_ms,
         }
     }
 
@@ -181,8 +190,10 @@ impl LoopState {
             return;
         }
         self.active = None;
+        self.updated_ms = now_ms;
         if outcome != "cancelled" {
             self.runs = self.runs.saturating_add(1);
+            self.last_fired_ms = now_ms;
         }
         if self.status != LoopStatus::Running {
             return;
@@ -247,6 +258,53 @@ impl LoopState {
         self.next_due_ms = Some(after(now_ms, self.delay_ms));
     }
 
+    /// Upstream `session.control` loop snapshot, mapped from tracked local
+    /// fields. Creation/fire/update timestamps are tracked; the tick
+    /// backstop has no local equivalent and stays at the upstream unset 0.
+    pub(super) fn control_updated_at(&self) -> f64 {
+        let ms = if self.updated_ms > 0 { self.updated_ms } else { self.created_ms };
+        ms as f64 / 1000.0
+    }
+
+    pub(super) fn control_snapshot(&self) -> Option<Value> {
+        if self.status == LoopStatus::Stopped {
+            return None;
+        }
+        let mut snapshot = json!({
+            "prompt": self.spec.prompt,
+            "status": match self.status {
+                LoopStatus::Running => "active",
+                LoopStatus::Paused => "paused",
+                LoopStatus::Completed => "done",
+                LoopStatus::Stopped => unreachable!("stopped loops are hidden above"),
+            },
+            "mode": if self.spec.interval_ms.is_some() { "interval" } else { "self_paced" },
+            "interval_seconds": self.spec.interval_ms.map_or(0.0, |ms| ms as f64 / 1000.0),
+            "current_delay": self.delay_ms as f64 / 1000.0,
+            "times": self.spec.run_limit.unwrap_or(0),
+            "until": self.spec.until.clone().unwrap_or_default(),
+            "max_ticks": 0,
+            "ticks_fired": self.runs,
+            "created_at": self.created_ms as f64 / 1000.0,
+            "last_fired_at": self.last_fired_ms as f64 / 1000.0,
+            "next_due_at": self.next_due_ms.map_or(0.0, |ms| ms as f64 / 1000.0),
+            "awaiting_response": self.active.is_some(),
+            "deferred_by_goal": false,
+        });
+        if let (Some(map), Some(reason)) = (snapshot.as_object_mut(), &self.reason) {
+            match self.status {
+                LoopStatus::Paused => {
+                    map.insert("paused_reason".into(), json!(reason));
+                }
+                LoopStatus::Completed => {
+                    map.insert("last_stop_reason".into(), json!(reason));
+                }
+                _ => {}
+            }
+        }
+        Some(snapshot)
+    }
+
     fn resume(&mut self, now_ms: i64) -> Result<(), RpcError> {
         match self.status {
             LoopStatus::Running => return Ok(()),
@@ -274,6 +332,7 @@ impl LoopState {
             self.window_start = self.runs;
         }
         self.status = LoopStatus::Running;
+        self.updated_ms = now_ms;
         self.reason = None;
         self.next_due_ms = self.active.is_none().then_some(now_ms);
         Ok(())
@@ -405,6 +464,7 @@ impl Shared {
                 .is_some_and(|id| next.cancel_queued_loop_occurrences(id));
             if released && let Some(state) = &mut next.session_loop {
                 state.active = None;
+                state.updated_ms = now_ms;
             }
             match &command {
                 LoopCommand::Start(spec) => {
@@ -434,11 +494,13 @@ impl Shared {
                         && state.status == LoopStatus::Running
                     {
                         state.close(LoopStatus::Paused, "Paused by the operator");
+                        state.updated_ms = now_ms;
                     }
                 }
                 LoopCommand::Stop => {
                     if let Some(state) = &mut next.session_loop {
                         state.close(LoopStatus::Stopped, "Stopped by the operator");
+                        state.updated_ms = now_ms;
                     }
                 }
                 LoopCommand::Status => unreachable!("status is read-only"),

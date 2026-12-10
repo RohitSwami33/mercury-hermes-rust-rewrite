@@ -1,3 +1,4 @@
+use super::session_loop::LoopCommand;
 use super::*;
 
 impl Shared {
@@ -77,6 +78,145 @@ impl Shared {
             ),
             _ => Err(RpcError::unsupported("Unknown turn control")),
         }
+    }
+
+    /// Upstream `session.control.read`: goal and heartbeat have no local
+    /// persisted state in Mercury, so they read as absent; the loop snapshot
+    /// mirrors `_snapshot_control` (revision is a hash of the visible state).
+    pub(super) async fn session_control_read(&self, params: &Value, peer: &Peer) -> RpcResult {
+        if !peer.canonical {
+            return Err(RpcError::unsupported(
+                "This session control read requires the native gateway protocol",
+            ));
+        }
+        let session = self.attached(params, peer).await?;
+        Ok(json!({"control": Self::session_control_snapshot(&session)}))
+    }
+
+    fn session_control_snapshot(session: &LiveSession) -> Value {
+        let view = lock(&session.view);
+        let loop_snapshot = view
+            .authority
+            .session_loop
+            .as_ref()
+            .and_then(|state| state.control_snapshot());
+        let updated_at = view
+            .authority
+            .session_loop
+            .as_ref()
+            .filter(|_| loop_snapshot.is_some())
+            .map_or(0.0, |state| state.control_updated_at());
+        let revision = if loop_snapshot.is_none() {
+            String::new()
+        } else {
+            let canonical = serde_json::to_string(
+                &json!({"goal": null, "heartbeat": null, "loop": loop_snapshot}),
+            )
+            .unwrap_or_default();
+            let digest = ring::digest::digest(&ring::digest::SHA256, canonical.as_bytes());
+            digest
+                .as_ref()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect()
+        };
+        json!({"goal": null, "loop": loop_snapshot, "heartbeat": null,
+               "revision": revision, "updated_at": updated_at})
+    }
+
+    /// Upstream `session.control`: only the loop actions have a local
+    /// equivalent (the `/loop` state the scheduler reads). Goal, subgoal,
+    /// and heartbeat actions are refused rather than faked.
+    pub(super) async fn session_control(
+        self: &Arc<Self>,
+        params: &Value,
+        peer: &Peer,
+    ) -> RpcResult {
+        const LOCAL: [&str; 3] = ["loop.pause", "loop.resume", "loop.stop"];
+        const UNSUPPORTED: [&str; 10] = [
+            "goal.pause", "goal.resume", "goal.clear", "goal.unwait",
+            "subgoal.add", "subgoal.remove", "subgoal.clear",
+            "heartbeat.pause", "heartbeat.resume", "heartbeat.clear",
+        ];
+        let action = params
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|action| !action.is_empty())
+            .ok_or_else(|| RpcError::new(4004, "invalid_params", "action is required"))?;
+        if action.starts_with("goal.gate") {
+            return Err(RpcError::new(
+                4004,
+                "invalid_params",
+                "gate actions are not allowed through session.control",
+            ));
+        }
+        if !LOCAL.contains(&action) && !UNSUPPORTED.contains(&action) {
+            return Err(RpcError::new(
+                4004,
+                "invalid_params",
+                format!("unknown action: {action}"),
+            ));
+        }
+        if let Some(args) = params.get("args")
+            && !args.is_null()
+            && !args.is_object()
+        {
+            return Err(RpcError::new(4004, "invalid_params", "args must be an object"));
+        }
+        if action == "subgoal.add"
+            && params["args"]["text"]
+                .as_str()
+                .is_none_or(|text| text.trim().is_empty())
+        {
+            return Err(RpcError::new(4004, "invalid_params", "subgoal text is required"));
+        }
+        if action == "subgoal.remove"
+            && params["args"]["index"]
+                .as_i64()
+                .is_none_or(|index| index < 1)
+        {
+            return Err(RpcError::new(
+                4004,
+                "invalid_params",
+                "subgoal index must be an integer >= 1",
+            ));
+        }
+        if !peer.canonical {
+            return Err(RpcError::unsupported(
+                "This session control requires the native gateway protocol",
+            ));
+        }
+        let session = self.attached(params, peer).await?;
+        if UNSUPPORTED.contains(&action) {
+            return Err(RpcError::unsupported(format!(
+                "{action} has no local equivalent in this gateway"
+            )));
+        }
+        let command = match action {
+            "loop.pause" => LoopCommand::Pause,
+            "loop.resume" => LoopCommand::Resume,
+            _ => LoopCommand::Stop,
+        };
+        let result = self
+            .control_session_loop(session.clone(), command, None)
+            .await?;
+        let control = Self::session_control_snapshot(&session);
+        self.emit(
+            &session,
+            "session.control.update",
+            json!({"control": control.clone()}),
+        );
+        Ok(json!({
+            "control": control,
+            "dispatch": {
+                "type": "exec",
+                "output": result["output"],
+                "notice": null,
+                "message": null,
+                "display": null,
+            },
+        }))
     }
 
     pub(super) fn stop_active_turn(

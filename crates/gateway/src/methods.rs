@@ -5,6 +5,11 @@ use hermes_engine::{bot_desktop, cron, free_tier::{self, FreeTier}, plugins, set
 
 pub(super) const METHODS: &[&str] = &[
     "agents.list",
+    "bot_delivery.list",
+    "bot_relay.deliver",
+    "bot_relay.outbox.drain",
+    "bot_relay.reply",
+    "bot_relay.roster.sync",
     "command.complete",
     "command.resolve",
     "complete.path",
@@ -85,6 +90,7 @@ pub(super) const METHODS: &[&str] = &[
     "tools.show",
     "toolsets.list",
     "usage.bars",
+    "verification.status",
 ];
 
 /// Methods reserved for the private profile client.
@@ -133,6 +139,298 @@ fn require_idle_context(view: &View) -> std::result::Result<(), RpcError> {
         ));
     }
     Ok(())
+}
+
+/// Whether `dir` is a code workspace. Upstream gates verification evidence on
+/// `project.facts` for the cwd; Mercury has no project-facts probe, so a
+/// version-control directory or a known build manifest is the local signal.
+fn is_code_project(dir: &std::path::Path) -> bool {
+    const MARKERS: &[&str] = &[
+        ".git", "Cargo.toml", "package.json", "pyproject.toml", "setup.py", "go.mod",
+        "pom.xml", "build.gradle", "build.gradle.kts", "Gemfile", "composer.json",
+        "CMakeLists.txt",
+    ];
+    if !dir.is_dir() {
+        return false;
+    }
+    if MARKERS.iter().any(|marker| dir.join(marker).exists()) {
+        return true;
+    }
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            name.ends_with(".csproj") || name.ends_with(".fsproj") || name.ends_with(".sln")
+        })
+    })
+}
+
+/// The verification kind of a terminal command, in upstream's keyword order
+/// (`agent/verification_evidence.py`). Upstream only counts commands matching
+/// the project's canonical verify commands; Mercury records no canonical list,
+/// so kinds match whole tokens (or adjacent token pairs) instead of
+/// substrings — `git checkout` must not fabricate a `check` pass. A
+/// multi-stage shell command (`&&`, `||`, `;`, `|`) yields no kind: its exit
+/// code belongs to the last stage and cannot prove an earlier stage ran.
+fn verification_kind(command: &str) -> Option<&'static str> {
+    let stages = shell_stages(command);
+    if stages.len() != 1 {
+        return None;
+    }
+    let tokens: Vec<String> = stages[0]
+        .split_whitespace()
+        .map(|token| {
+            let token = token.trim_matches(|c| matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | ',' | ';'));
+            token.rsplit('/').next().unwrap_or(token).to_lowercase()
+        })
+        .filter(|token| !token.is_empty())
+        .collect();
+    // Kind words count only in command position: the program, its
+    // subcommand, the module after `-m`, or the target of `run`. A kind word
+    // as a mere argument (`echo build`) proves nothing ran.
+    let mut spots = vec![0usize, 1];
+    if let Some(m) = tokens.iter().position(|token| token == "-m") {
+        spots.push(m + 1);
+    }
+    if tokens.get(1).is_some_and(|token| token == "run") {
+        spots.push(2);
+    }
+    let has = |word: &str| {
+        spots
+            .iter()
+            .filter_map(|&index| tokens.get(index))
+            .any(|token| token == word)
+    };
+    const KINDS: &[(&[&str], &str)] = &[
+        (&["lint", "eslint", "ruff", "flake8", "clippy"], "lint"),
+        (&["typecheck", "tsc", "mypy", "pyright"], "typecheck"),
+        (&["build"], "build"),
+        (&["fmt", "format"], "format"),
+    ];
+    for (words, kind) in KINDS {
+        if words.iter().any(|word| has(word)) {
+            return Some(kind);
+        }
+    }
+    if has("check") && !has("test") {
+        return Some("check");
+    }
+    const RUNNER_TOKENS: &[&str] = &["pytest", "jest", "vitest", "unittest", "ctest", "phpunit", "rspec"];
+    if RUNNER_TOKENS.iter().any(|runner| has(runner)) {
+        return Some("test");
+    }
+    const RUNNER_PAIRS: &[&str] = &[
+        "cargo", "go", "npm", "pnpm", "yarn", "bun", "mvn", "mvnw", "gradle", "gradlew",
+        "make", "buck", "bazel", "dotnet",
+    ];
+    let paired = tokens
+        .windows(2)
+        .enumerate()
+        .any(|(index, pair)| spots.contains(&index) && RUNNER_PAIRS.contains(&pair[0].as_str()) && pair[1] == "test");
+    paired.then_some("test")
+}
+
+/// Split a shell command into stages on unquoted `&&`, `||`, `;`, and `|` —
+/// but not on the `&` of a redirection such as `2>&1`.
+fn shell_stages(command: &str) -> Vec<String> {
+    let mut stages = Vec::new();
+    let mut current = String::new();
+    let mut single = false;
+    let mut double = false;
+    let mut chars = command.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' if !double => single = !single,
+            '"' if !single => double = !double,
+            ';' if !single && !double => {
+                stages.push(std::mem::take(&mut current));
+                continue;
+            }
+            '&' if !single && !double && chars.peek() == Some(&'&') => {
+                chars.next();
+                stages.push(std::mem::take(&mut current));
+                continue;
+            }
+            '|' if !single && !double && chars.peek() != Some(&'>') => {
+                if chars.peek() == Some(&'|') {
+                    chars.next();
+                }
+                stages.push(std::mem::take(&mut current));
+                continue;
+            }
+            _ => {}
+        }
+        current.push(c);
+    }
+    stages.push(current);
+    stages
+        .into_iter()
+        .map(|stage| stage.trim().to_owned())
+        .filter(|stage| !stage.is_empty())
+        .collect()
+}
+
+fn verification_scope(command: &str) -> &'static str {
+    const EXTENSIONS: &[&str] = &[".py", ".js", ".jsx", ".ts", ".tsx", ".rs", ".go", ".java"];
+    const PREFIXES: &[&str] = &["test_", "tests", "spec", "__tests__"];
+    let targeted = command.split_whitespace().skip(1).any(|arg| {
+        let arg = arg.trim_matches(|c| c == '\'' || c == '"' || c == ';');
+        !arg.is_empty()
+            && !arg.starts_with('-')
+            && !arg.contains('=')
+            && (arg.contains('/')
+                || arg.contains('\\')
+                || arg.contains("::")
+                || EXTENSIONS.iter().any(|ext| arg.ends_with(ext))
+                || PREFIXES.iter().any(|prefix| arg.starts_with(prefix)))
+    });
+    if targeted { "targeted" } else { "full" }
+}
+
+/// The latest verification evidence in a transcript: terminal calls whose own
+/// recorded exit code proves a check ran, paired by call id with their result.
+/// Returns the contract evidence row and when that entry was recorded.
+fn verification_evidence(
+    turns: &[hermes_engine::Turn],
+    session_id: &str,
+    root: &std::path::Path,
+) -> Option<(Value, Option<chrono::DateTime<chrono::Utc>>)> {
+    let root = root.display().to_string();
+    let mut latest = None;
+    for turn in turns {
+        let results: std::collections::BTreeMap<&str, &str> = turn
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Tool { id, result, .. } => Some((id.as_str(), result.as_str())),
+                _ => None,
+            })
+            .collect();
+        for (index, entry) in turn.entries.iter().enumerate() {
+            let Entry::Assistant { calls, .. } = entry else { continue };
+            for call in calls {
+                if call.name != "terminal" {
+                    continue;
+                }
+                let Ok(args) = serde_json::from_str::<Value>(&call.arguments) else { continue };
+                let Some(command) = args["command"].as_str() else { continue };
+                let Some(kind) = verification_kind(command) else { continue };
+                let Some(raw) = results.get(call.id.as_str()) else { continue };
+                let parsed = serde_json::from_str::<Value>(raw).ok();
+                let Some(exit_code) = parsed.as_ref().and_then(|value| value["exit_code"].as_i64())
+                else {
+                    continue;
+                };
+                let ended = turn
+                    .message_times
+                    .get(index + 1)
+                    .copied()
+                    .flatten()
+                    .map(chrono::DateTime::from_timestamp_nanos);
+                let output = parsed
+                    .as_ref()
+                    .and_then(|value| value["output"].as_str())
+                    .unwrap_or(raw);
+                // Keep the tail: failure lines live at the end of long output.
+                let output_chars = output.chars().count();
+                let output_summary: String = output
+                    .chars()
+                    .skip(output_chars.saturating_sub(2000))
+                    .collect();
+                let command = command.trim().to_owned();
+                latest = Some((
+                    json!({
+                        "id": null,
+                        "created_at": ended.map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+                        "session_id": session_id,
+                        "cwd": root,
+                        "root": root,
+                        "command": command,
+                        "canonical_command": command,
+                        "kind": kind,
+                        "scope": verification_scope(&command),
+                        "status": if exit_code == 0 { "passed" } else { "failed" },
+                        "exit_code": exit_code,
+                        "output_summary": output_summary,
+                    }),
+                    ended,
+                ));
+            }
+        }
+    }
+    latest
+}
+
+/// The contract `verification` object from the gathered local signals.
+fn verification_document(
+    root: Option<PathBuf>,
+    sid: Option<String>,
+    turns: Result<Option<Vec<hermes_engine::Turn>>, anyhow::Error>,
+    profile_root: PathBuf,
+) -> Value {
+    let unknown = || json!({"status": "unknown", "evidence": null});
+    // A cwd inside a project verifies against the project root: walk up to
+    // the nearest ancestor that is itself a code project.
+    let root = root.and_then(|root| {
+        root.ancestors()
+            .find(|ancestor| is_code_project(ancestor))
+            .map(std::path::Path::to_path_buf)
+    });
+    let Some(root) = root else {
+        return json!({"verification": {"status": "not_applicable", "evidence": null}});
+    };
+    if turns.is_err() {
+        return json!({"verification": unknown()});
+    }
+    let Ok(settings) = ProfileSettings::load(&profile_root) else {
+        return json!({"verification": unknown()});
+    };
+    // Recorded writes from the checkpoint store are Mercury's changed-paths
+    // signal; with checkpoints off they are unknown, reported as null. They
+    // are only exposed with a viewable session: a member probing a bare cwd
+    // must not learn another session's edit paths.
+    let mut changed_paths = Value::Null;
+    let mut last_edit: Option<chrono::DateTime<chrono::Utc>> = None;
+    if sid.is_some()
+        && settings.checkpoints_enabled
+        && let Ok(store) = hermes_engine::checkpoint::Store::open(&profile_root, settings.checkpoint_max_snapshots)
+        && let Ok(summaries) = store.list()
+    {
+        let mut paths: Vec<String> = Vec::new();
+        for summary in summaries.iter().rev().filter(|summary| {
+            summary.workspace == root
+                || summary.workspace.canonicalize().is_ok_and(|path| path == root)
+        }) {
+            let path = summary.path.display().to_string();
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+            let edited = chrono::DateTime::parse_from_rfc3339(&summary.created_at)
+                .map(|time| time.with_timezone(&chrono::Utc))
+                .ok();
+            last_edit = last_edit.max(edited);
+        }
+        changed_paths = json!(paths);
+    }
+    let evidence = turns
+        .ok()
+        .flatten()
+        .as_deref()
+        .and_then(|turns| sid.as_deref().and_then(|sid| verification_evidence(turns, sid, &root)));
+    let (status, evidence) = match evidence {
+        Some((evidence, ended)) => {
+            let stale = last_edit.is_some_and(|edited| ended.is_some_and(|ended| edited > ended));
+            let status = if stale { "stale" } else { evidence["status"].as_str().unwrap_or("unknown") };
+            (status.to_owned(), evidence)
+        }
+        None => ("unverified".to_owned(), Value::Null),
+    };
+    json!({"verification": {
+        "status": status,
+        "evidence": evidence,
+        "root": root.display().to_string(),
+        "session_id": sid,
+        "changed_paths": changed_paths,
+    }})
 }
 
 /// Languages with a translation in the desktop app.
@@ -618,6 +916,288 @@ fn profile_asset_home(library: &Library, hosted: bool, requested: &str) -> Resul
     Ok(home)
 }
 
+// --- Bot-relay mailbox doors (upstream `tui_gateway/methods_bot_relay.py`, `bots/relay.py`) ---
+// Mercury subset: durable file plumbing only. No target authority is dialled, so
+// `bot_relay.deliver` queues an inbox envelope plus a sender receipt and answers
+// `queued`; it never claims the target agent ran. The five doors stay off
+// PRIVATE (upstream's Desktop calls them over ordinary connections, and
+// server.py keeps all five off the RPC reader alike) and Teams classification
+// keeps members out entirely (`teams/actions.rs`: UnscopedProfile). The
+// profile_method canonical gate still applies, as for every profile method.
+// Divergences from upstream, kept honest: the roster file is
+// `remote_roster.json` (upstream: `roster.json`), roster rows must supply
+// handle (upstream derives a missing one), claimed envelopes are not
+// replayed, and no sender stamp is re-qualified.
+
+/// Upstream default `bot_mode.envelope_ttl_seconds`; Mercury reads no bot-mode config.
+const BOT_ENVELOPE_TTL_SECONDS: f64 = 900.0;
+/// How long a failed sender receipt stays listed (upstream `FAILED_VISIBLE_SECONDS`).
+const BOT_FAILED_VISIBLE_SECONDS: f64 = 24.0 * 3600.0;
+
+fn bot_handle_valid(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 64
+        && value.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn bot_delivery_id_valid(value: &str) -> bool {
+    (32..=64).contains(&value.len())
+        && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Reply ids name one file under `replies/`; a single safe segment is enough
+/// (upstream insists on 32 lowercase hex — Mercury envelope ids from
+/// `bot_relay.deliver` already are, and seeded outbox mail may not be).
+fn bot_reply_id_valid(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 128 && !value.starts_with('.') && !value.contains("..")
+        && !value.chars().any(|c| c == '/' || c == '\\' || c == '\0' || c.is_control())
+}
+
+/// Install root shared by every profile: the parent of `profiles/` when this
+/// gateway's home is a named profile folder, else the home itself.
+fn bot_relay_root(library_root: &Path) -> PathBuf {
+    if library_root.parent().is_some_and(|parent| parent.file_name().is_some_and(|name| name == "profiles")) {
+        library_root.parent().and_then(|parent| parent.parent()).map(Path::to_path_buf)
+            .unwrap_or_else(|| library_root.to_path_buf())
+    } else {
+        library_root.to_path_buf()
+    }
+}
+
+fn bot_relay_dirs(relay_root: &Path) -> Result<PathBuf> {
+    let base = relay_root.join("bot_relay");
+    for sub in ["outbox", "claimed", "replies"] {
+        fs::create_dir_all(base.join(sub))?;
+    }
+    Ok(base)
+}
+
+fn bot_atomic_write_json(path: &Path, value: &Value) -> Result<()> {
+    use std::io::Write as _;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(path))?;
+    serde_json::to_writer(file.as_file(), value)?;
+    file.write_all(b"\n")?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(())
+}
+
+fn bot_read_json_file(path: &Path) -> Option<Value> {
+    let text = fs::read_to_string(path).ok()?;
+    serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text)).ok()
+}
+
+fn bot_mtime_epoch(path: &Path) -> f64 {
+    path.metadata().and_then(|meta| meta.modified()).ok()
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0.0, |dur| dur.as_secs_f64())
+}
+
+/// First settled reply stands (upstream `write_reply` idempotency).
+fn bot_write_reply(base: &Path, envelope_id: &str, reply: &str, error: &str, reason: &str) -> Result<()> {
+    if !bot_reply_id_valid(envelope_id) {
+        anyhow::bail!("invalid envelope id: {envelope_id:?}");
+    }
+    let path = base.join("replies").join(format!("{envelope_id}.json"));
+    if path.is_file() {
+        return Ok(());
+    }
+    let now = chrono::Utc::now().timestamp();
+    bot_atomic_write_json(&path, &json!({"id":envelope_id,"at":now,"updated_at":now,"reply":reply,"error":error,"reason":reason}))
+}
+
+fn bot_normalize_roster_row(row: &Value) -> Option<Value> {
+    let text = |key: &str| row.get(key).and_then(Value::as_str).map(str::trim);
+    let profile = text("profile")?;
+    let connection_id = text("connection_id")?;
+    let handle = text("handle").map(|value| value.trim_start_matches('@')).unwrap_or("");
+    if !bot_handle_valid(profile) || !bot_handle_valid(handle) || !bot_handle_valid(connection_id) {
+        return None;
+    }
+    let clipped = |key: &str, max: usize| text(key).unwrap_or("").chars().take(max).collect::<String>();
+    let description = text("description").unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ")
+        .chars().take(160).collect::<String>();
+    let mut out = json!({"profile":profile,"handle":handle,"connection_id":connection_id,
+        "connection_label":clipped("connection_label", 80),"title":clipped("title", 120),"description":description});
+    if let Some(online) = row.get("online").and_then(Value::as_bool) {
+        out["online"] = json!(online);
+    }
+    Some(out)
+}
+
+fn bot_sync_roster(relay_root: &Path, agents: &[Value]) -> Result<usize> {
+    let base = bot_relay_dirs(relay_root)?;
+    let mut by_key: std::collections::BTreeMap<(String, String), Value> = std::collections::BTreeMap::new();
+    for row in agents.iter().filter_map(bot_normalize_roster_row) {
+        let key = (row["connection_id"].as_str().unwrap_or_default().to_owned(),
+            row["profile"].as_str().unwrap_or_default().to_owned());
+        by_key.entry(key).or_insert(row);
+    }
+    let cleaned: Vec<Value> = by_key.into_values().collect();
+    let count = cleaned.len();
+    bot_atomic_write_json(&base.join("remote_roster.json"),
+        &json!({"updated_at":chrono::Utc::now().timestamp(),"agents":cleaned}))?;
+    Ok(count)
+}
+
+fn bot_drain_outbox(relay_root: &Path) -> Result<Vec<Value>> {
+    let base = bot_relay_dirs(relay_root)?;
+    let now = chrono::Utc::now().timestamp() as f64;
+    let mut paths: Vec<PathBuf> = fs::read_dir(base.join("outbox"))?.flatten().map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json")).collect();
+    paths.sort_by(|a, b| bot_mtime_epoch(a).partial_cmp(&bot_mtime_epoch(b)).unwrap_or(std::cmp::Ordering::Equal)
+        .then_with(|| a.file_name().unwrap_or_default().cmp(b.file_name().unwrap_or_default())));
+    let mut out = Vec::new();
+    for path in paths {
+        // TTL expiry mirrors `claim_pending_envelopes`: an unreadable envelope
+        // falls through to the claim instead of expiring.
+        if let Some(env) = bot_read_json_file(&path).filter(|value| value.is_object()) {
+            let created = env["created_at"].as_f64().filter(|value| *value > 0.0)
+                .unwrap_or_else(|| bot_mtime_epoch(&path));
+            if now - created > BOT_ENVELOPE_TTL_SECONDS {
+                let _ = bot_write_reply(&base, env["id"].as_str().unwrap_or(""), "", &format!(
+                    "queued message to @{} on {} expired after {}s waiting for the Desktop to drain it — it was NOT delivered. Resend once the Desktop reconnects.",
+                    env["target_handle"].as_str().unwrap_or("?"), env["target_connection"].as_str().unwrap_or("?"),
+                    BOT_ENVELOPE_TTL_SECONDS as i64), "queued_expired");
+                let _ = fs::remove_file(&path);
+                continue;
+            }
+        }
+        let Some(file_name) = path.file_name() else { continue };
+        let claimed = base.join("claimed").join(file_name);
+        // Atomic claim: upstream renames before parsing, so an unparseable
+        // file lands in claimed/ and is dropped from this drain, never returned.
+        if fs::rename(&path, &claimed).is_err() {
+            continue;
+        }
+        if let Some(env) = bot_read_json_file(&claimed).filter(|value| value.is_object()) {
+            out.push(env);
+        }
+    }
+    Ok(out)
+}
+
+/// (name, home, is_default) for every local profile, default included.
+fn bot_profiles(library: &Library) -> Result<Vec<(String, PathBuf, bool)>> {
+    Ok(library.registry()?.profiles()?.into_iter().map(|profile| (profile.name, profile.path, profile.is_default)).collect())
+}
+
+fn bot_profile_handle(name: &str, names: &[String]) -> String {
+    if name == "default" && !names.iter().any(|candidate| candidate == "hermes") {
+        "hermes".to_owned()
+    } else {
+        name.to_owned()
+    }
+}
+
+fn bot_resolve_profile<'a>(profiles: &'a [(String, PathBuf, bool)], requested: &str) -> Option<&'a (String, PathBuf, bool)> {
+    let wanted = if requested.eq_ignore_ascii_case("hermes") && !profiles.iter().any(|profile| profile.0 == "hermes") {
+        "default"
+    } else {
+        requested
+    };
+    profiles.iter().find(|profile| profile.0 == wanted)
+        .or_else(|| profiles.iter().find(|profile| profile.0.eq_ignore_ascii_case(wanted)))
+}
+
+/// The sender stamp stripped and the body collapsed, as upstream `_preview` does.
+fn bot_preview(message: &str) -> String {
+    let text = match message.split_once("): ") {
+        Some((head, body)) if head.starts_with("Message from ") => body,
+        _ => message,
+    };
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() > 140 {
+        format!("{}…", collapsed.chars().take(139).collect::<String>())
+    } else {
+        collapsed
+    }
+}
+
+fn bot_write_delivery(target_home: &Path, target_name: &str, target_handle: &str,
+                      sender: Option<&str>, id: &str, message: &str, params: &Value) -> Result<()> {
+    // Forwarded params ride verbatim (from_* stay attribution fields); the
+    // profile is re-stamped with the resolved folder id. No author is minted:
+    // Mercury derives no authenticated sender identity for relay callers.
+    let mut envelope = params.as_object().cloned().unwrap_or_default();
+    envelope.insert("profile".to_owned(), json!(target_name));
+    let now = chrono::Utc::now().timestamp();
+    envelope.insert("created_at".to_owned(), json!(now));
+    let inbox = target_home.join("bot_relay").join("inbox");
+    bot_atomic_write_json(&inbox.join(format!("{id}.json")), &Value::Object(envelope))?;
+    // Sender-side receipt where upstream `delivery_status` reads them:
+    // `<target>/runtime/bot_live_delivery/<id>.json`, author `bot:<sender>`.
+    let mut receipt = json!({"id":id,"delivery_id":id,"status":"queued","created_at":now,"sequence":now,
+        "message":message,"target":target_name,"target_handle":target_handle,"profile":target_name});
+    if let Some(sender) = sender {
+        receipt["author"] = json!({"id":format!("bot:{sender}"),"is_bot":true});
+        receipt["from_profile"] = json!(sender);
+    }
+    for key in ["from_handle", "from_connection"] {
+        if let Some(value) = params.get(key).and_then(Value::as_str) {
+            receipt[key] = json!(value);
+        }
+    }
+    let receipts = target_home.join("runtime").join("bot_live_delivery");
+    bot_atomic_write_json(&receipts.join(format!("{id}.json")), &receipt)
+}
+
+fn bot_list_sender_deliveries(profiles: &[(String, PathBuf, bool)], sender: &str) -> Vec<Value> {
+    let now = chrono::Utc::now().timestamp() as f64;
+    let author_id = format!("bot:{sender}");
+    let names: Vec<String> = profiles.iter().map(|profile| profile.0.clone()).collect();
+    let mut rows = Vec::new();
+    for (name, home, _) in profiles.iter().filter(|profile| profile.0 != sender) {
+        let dir = home.join("runtime").join("bot_live_delivery");
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.extension().is_some_and(|ext| ext == "json") {
+                continue;
+            }
+            let Some(record) = bot_read_json_file(&path).filter(|value| value.is_object()) else { continue };
+            let status = record["status"].as_str().unwrap_or("");
+            let failed = matches!(status, "failed" | "cancelled" | "ambiguous");
+            if !failed && !matches!(status, "queued" | "claimed" | "canonical") {
+                continue;
+            }
+            if record["author"].get("id").and_then(Value::as_str) != Some(author_id.as_str()) {
+                continue;
+            }
+            let since = bot_mtime_epoch(&path);
+            if failed && now - since > BOT_FAILED_VISIBLE_SECONDS {
+                continue;
+            }
+            // Mercury keeps no admission store to join against, so a pending
+            // receipt reads queued/claimed from its own status alone; the
+            // upstream `waiting_on_you` state needs the target's live owner.
+            let state = if failed { "failed" } else if status == "claimed" { "claimed" } else { "queued" };
+            let mut row = json!({"delivery_id":path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default(),
+                "target":name,"target_handle":bot_profile_handle(name, &names),"state":state,"since":since,
+                "preview":bot_preview(record["message"].as_str().unwrap_or(""))});
+            if failed {
+                let reason = if status == "ambiguous" {
+                    "unknown_outcome".to_owned()
+                } else if status == "cancelled" {
+                    record["reason"].as_str().filter(|value| !value.is_empty()).unwrap_or("cancelled").to_owned()
+                } else {
+                    record["reason"].as_str().filter(|value| !value.is_empty()).unwrap_or("unknown").to_owned()
+                };
+                row["reason"] = json!(reason);
+                if let Some(error) = record["error"].as_str().filter(|value| !value.is_empty()) {
+                    row["error"] = json!(error.chars().take(500).collect::<String>());
+                }
+            }
+            rows.push(row);
+        }
+    }
+    rows.sort_by(|a, b| b["since"].as_f64().partial_cmp(&a["since"].as_f64()).unwrap_or(std::cmp::Ordering::Equal));
+    rows
+}
+
 /// Pin a profile's model where `profiles.list` and `profiles.describe` read it back:
 /// the `model` key of its `desktop-preferences.json`, other keys preserved.
 fn pin_profile_model(home: &Path, model: &str) -> Result<()> {
@@ -775,6 +1355,71 @@ impl Shared {
         }
         Ok(json!({"providers":providers.into_iter().map(|(_, provider)| provider).collect::<Vec<_>>(),
             "model":default_model,"provider":"current"}))
+    }
+
+    /// Best known verification evidence for a cwd/session (contract
+    /// `verification.status`). Read-only: never runs checks. Mercury has no
+    /// verification ledger, so evidence is the latest terminal run already
+    /// recorded in the session transcript and edits are the checkpoint
+    /// store's recorded writes; with checkpoints off, `changed_paths` is
+    /// null (not checked) rather than an empty list. Read failures fail open
+    /// to `unknown`, as upstream's handler does.
+    async fn verification_status(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
+        let _profile = optional_string(params, "profile")?;
+        let sid = optional_string(params, "session_id")?
+            .or(optional_string(params, "session_key")?)
+            .map(str::trim)
+            .filter(|sid| !sid.is_empty())
+            .map(str::to_owned);
+        let cwd = optional_string(params, "cwd")?
+            .map(str::trim)
+            .filter(|cwd| !cwd.is_empty())
+            .map(PathBuf::from);
+        // A member only ever sees evidence from sessions it may view.
+        let sid = match (&sid, &peer.member) {
+            (Some(sid), Some(actor)) => match self.library.session(sid) {
+                Ok(summary) if self.member_views_session(actor, &summary) => Some(sid.clone()),
+                _ => None,
+            },
+            _ => sid,
+        };
+        let mut live_turns: Option<Vec<hermes_engine::Turn>> = None;
+        let mut live_cwd = None;
+        if let Some(sid) = &sid
+            && let Some(session) = self.sessions.lock().await.get(sid).cloned()
+        {
+            let view = lock(&session.view);
+            live_turns = Some(view.history.turns.clone());
+            live_cwd = lock(&session.settings).cwd.clone();
+        }
+        let turns: Result<Option<Vec<hermes_engine::Turn>>, anyhow::Error> = match live_turns {
+            Some(turns) => Ok(Some(turns)),
+            None => {
+                let library = self.library.clone();
+                let history_sid = sid.clone();
+                match blocking(move || -> anyhow::Result<Option<Vec<hermes_engine::Turn>>> {
+                    let Some(sid) = &history_sid else { return Ok(None) };
+                    let Ok(dir) = library.session_dir(sid) else { return Ok(None) };
+                    Ok(Some(read_history(&dir)?.turns))
+                })
+                .await
+                {
+                    Ok(turns) => Ok(turns),
+                    Err(error) => Err(anyhow::anyhow!("{error:?}")),
+                }
+            }
+        };
+        let workspace = match &sid {
+            Some(sid) => self.library.workspace_for_session(sid).ok().flatten(),
+            None => None,
+        };
+        let candidate = cwd
+            .or(live_cwd)
+            .or(workspace)
+            .or(self.library.selected_project().ok().flatten().map(|project| project.path));
+        let root = candidate.map(|path| path.canonicalize().unwrap_or(path));
+        let profile_root = self.library.root().to_path_buf();
+        blocking(move || Ok(verification_document(root, sid, turns, profile_root))).await
     }
 
     pub(super) async fn profile_method(self: &Arc<Self>, method: &str, params: &Value, peer: &Peer) -> RpcResult {
@@ -1380,6 +2025,7 @@ impl Shared {
                 let ready = self.provider().validate().is_ok();
                 Ok(json!({"provider_configured":ready,"ready":ready,"profile":self.profile_name,"ok":true}))
             }
+            "verification.status" => self.verification_status(params, peer).await,
             "setup.runtime_check" => {
                 let provider = self.provider();
                 Ok(match provider.validate() {
@@ -1602,6 +2248,89 @@ impl Shared {
             }
             "i18n.languages" => Ok(json!({"languages":LANGUAGES.iter().map(|(id, name)| json!({"id":id,"endonym":name,"rtl":false,"source":"bundled","surfaces":["desktop"]})).collect::<Vec<_>>()})),
             "system.battery" => Ok(blocking(|| Ok(battery())).await?.unwrap_or_else(|| json!({"available":false}))),
+            // Bot-relay doors: see the bot_relay helpers above for the subset
+            // contract. None is PRIVATE-listed, so a canonical non-local peer
+            // (the Desktop socket upstream serves) may call all five.
+            "bot_relay.roster.sync" => {
+                let agents = match params.get("agents") {
+                    Some(Value::Array(rows)) => rows.clone(),
+                    _ => Vec::new(),
+                };
+                let root = bot_relay_root(library.root());
+                let count = blocking(move || bot_sync_roster(&root, &agents)).await?;
+                Ok(json!({"count":count}))
+            }
+            "bot_relay.outbox.drain" => {
+                let root = bot_relay_root(library.root());
+                let envelopes = blocking(move || bot_drain_outbox(&root)).await?;
+                Ok(json!({"envelopes":envelopes}))
+            }
+            "bot_relay.reply" => {
+                let id = optional_string(params, "id")?.map(str::trim).filter(|value| !value.is_empty())
+                    .ok_or_else(|| RpcError::new(4093, "invalid_params", "id required"))?.to_owned();
+                if !bot_reply_id_valid(&id) {
+                    return Err(RpcError::new(4094, "invalid_params", format!("invalid envelope id: {id:?}")));
+                }
+                let reply = optional_string(params, "reply")?.unwrap_or("").to_owned();
+                let error = optional_string(params, "error")?.unwrap_or("").to_owned();
+                let reason = optional_string(params, "reason")?.unwrap_or("").to_owned();
+                let root = bot_relay_root(library.root());
+                blocking(move || bot_relay_dirs(&root).and_then(|base| bot_write_reply(&base, &id, &reply, &error, &reason))).await?;
+                Ok(json!({"ok":true}))
+            }
+            "bot_relay.deliver" => {
+                let id = optional_string(params, "id")?.unwrap_or("").to_owned();
+                if !bot_delivery_id_valid(&id) {
+                    return Err(RpcError::new(4090, "invalid_params", "delivery id must be 32 to 64 lowercase hex characters"));
+                }
+                let profile = optional_string(params, "profile")?.unwrap_or("").to_owned();
+                if !bot_handle_valid(&profile) {
+                    return Err(RpcError::new(4090, "invalid_params", "invalid profile"));
+                }
+                let message = params["message"].as_str()
+                    .ok_or_else(|| RpcError::new(4090, "invalid_params", "message must be a string"))?.to_owned();
+                let from_profile = optional_string(params, "from_profile")?.map(str::trim).filter(|value| !value.is_empty()).map(str::to_owned);
+                let profiles = blocking(move || bot_profiles(&library)).await?;
+                let Some((target_name, target_home, _)) = bot_resolve_profile(&profiles, &profile)
+                    .map(|resolved| (resolved.0.clone(), resolved.1.clone(), resolved.2)) else {
+                    return Err(RpcError::new(4092, "unknown_profile", format!("no profile '{profile}' on this gateway")));
+                };
+                let names: Vec<String> = profiles.iter().map(|resolved| resolved.0.clone()).collect();
+                let target_handle = bot_profile_handle(&target_name, &names);
+                // Sender attribution for the receipt author: a valid from_profile,
+                // with "hermes" reading as that connection's default (unless a real
+                // local "hermes" profile holds the handle, as upstream).
+                let sender = from_profile.as_deref().filter(|value| bot_handle_valid(value)).map(|value| {
+                    if value.eq_ignore_ascii_case("hermes") && !profiles.iter().any(|resolved| resolved.0 == "hermes") {
+                        "default".to_owned()
+                    } else {
+                        value.to_owned()
+                    }
+                });
+                let params = params.clone();
+                let write_id = id.clone();
+                let write_message = message.clone();
+                let profile_home = target_home.to_string_lossy().into_owned();
+                blocking(move || bot_write_delivery(&target_home, &target_name, &target_handle,
+                    sender.as_deref(), &write_id, &write_message, &params)).await?;
+                // Contract BotRelayDeliverResult.session_id is a required string;
+                // "" is upstream's discovered no-Bot-Chat-yet spelling here (no
+                // admission exists in Mercury, and none is claimed).
+                Ok(json!({"status":"queued","delivery_id":id,"profile_home":profile_home,
+                    "session_id":"","admission_id":Value::Null,"message":message}))
+            }
+            "bot_delivery.list" => {
+                let requested = optional_string(params, "profile")?.map(str::trim).filter(|value| !value.is_empty())
+                    .unwrap_or("default").to_owned();
+                let profiles = blocking(move || bot_profiles(&library)).await?;
+                let Some(sender) = bot_resolve_profile(&profiles, &requested).map(|resolved| resolved.0.clone()) else {
+                    return Err(RpcError::new(4092, "unknown_profile", format!("no profile '{requested}' on this gateway")));
+                };
+                let snapshot = profiles.clone();
+                let listed_sender = sender.clone();
+                let deliveries = blocking(move || Ok(bot_list_sender_deliveries(&snapshot, &listed_sender))).await?;
+                Ok(json!({"sender":sender,"deliveries":deliveries}))
+            }
             _ => Err(unknown()),
         }
     }
@@ -1916,6 +2645,92 @@ mod tests {
         let usage=call("session.usage",json!({"session_id":s.id})).await.unwrap();
         assert_eq!(usage["calls"],3);
         assert_eq!(usage["compressions"],3);
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn verification_kind_matches_whole_tokens_not_substrings() {
+        assert_eq!(verification_kind("git checkout -- ."), None);
+        assert_eq!(verification_kind("echo latest build"), None);
+        assert_eq!(verification_kind("git log --oneline"), None);
+        assert_eq!(verification_kind("cargo test --lib"), Some("test"));
+        assert_eq!(verification_kind("python3 -m unittest discover -q"), Some("test"));
+        assert_eq!(verification_kind("cargo clippy --all-targets"), Some("lint"));
+        assert_eq!(verification_kind("cargo check"), Some("check"));
+        assert_eq!(verification_kind("cargo fmt --check"), Some("format"));
+        assert_eq!(verification_kind("cargo test 2>&1"), Some("test"));
+        assert_eq!(verification_kind("false && cargo test"), None);
+        assert_eq!(verification_kind("cargo test | tee out.txt"), None);
+        assert_eq!(verification_kind("cargo build; echo done"), None);
+    }
+
+    #[tokio::test]
+    async fn verification_status_reports_recorded_evidence_and_stale_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("profiles/work");
+        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+        let gateway = Gateway::start(GatewayConfig::new(&profile, config)).await.unwrap();
+        let shared = &gateway.shared;
+        let local = peer(true);
+        let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+
+        // A bare probe on a profile with no workspace is not applicable.
+        let probe = call("verification.status", json!({})).await.unwrap();
+        assert_eq!(probe, json!({"verification": {"status": "not_applicable", "evidence": null}}));
+
+        let folder = dir.path().join("example");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("Cargo.toml"), "[package]\nname = \"example\"\n").unwrap();
+        let root = folder.canonicalize().unwrap();
+        let unverified = call("verification.status", json!({"cwd": folder})).await.unwrap()["verification"].clone();
+        assert_eq!(unverified["status"], "unverified");
+        assert_eq!(unverified["evidence"], Value::Null);
+        assert_eq!(unverified["root"], json!(root.display().to_string()));
+        assert_eq!(unverified["session_id"], Value::Null);
+        // Checkpoints are off by default, so edits are not checked, not empty.
+        assert_eq!(unverified["changed_paths"], Value::Null);
+
+        // A recorded terminal run in the transcript is the evidence.
+        let now = chrono::Utc::now().timestamp_nanos_opt().unwrap();
+        let history = json!({"version":1,"turns":[{
+            "prompt":"run the suite","model":"m",
+            "entries":[
+                {"role":"assistant","text":"","calls":[{"id":"c1","name":"terminal","arguments":json!({"command":"python3 -m unittest discover -q"}).to_string()}],"continuation":null},
+                {"role":"tool","id":"c1","name":"terminal","approved":true,"result":json!({"exit_code":0,"output":"OK"}).to_string()}
+            ],
+            "status":{"state":"complete"},
+            "message_times":[now - 60_000_000_000, now - 10_000_000_000, now]
+        }]});
+        let session = shared.library.create_session(None, Some("Verification chat")).unwrap();
+        hermes_engine::restore_conversation(&session.directory, history).unwrap();
+        let passed = call("verification.status", json!({"session_id": session.id.clone(), "cwd": folder})).await.unwrap()["verification"].clone();
+        assert_eq!(passed["status"], "passed");
+        assert_eq!(passed["session_id"], json!(session.id));
+        assert_eq!(passed["evidence"]["kind"], "test");
+        assert_eq!(passed["evidence"]["scope"], "full");
+        assert_eq!(passed["evidence"]["status"], "passed");
+        assert_eq!(passed["evidence"]["exit_code"], 0);
+        assert_eq!(passed["evidence"]["command"], "python3 -m unittest discover -q");
+        assert_eq!(passed["evidence"]["output_summary"], "OK");
+        assert_eq!(passed["evidence"]["root"], json!(root.display().to_string()));
+
+        // A recorded edit after that run makes the evidence stale.
+        let edits = json!({"checkpoints_enabled":true});
+        ProfileSettings::update(&profile, edits.as_object().unwrap()).unwrap();
+        let edited = folder.join("src.rs");
+        let later = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let index = json!({"records":[{
+            "id":"checkpoint-1","created_at":later,"label":"edit","workspace":root,"path":edited,
+            "before":null,"after_hash":null,"after_bytes":3,"mode":null,"root_identity":null,
+            "ready":true,"restored_at":null
+        }]});
+        let checkpoints = profile.join("checkpoints");
+        fs::create_dir_all(&checkpoints).unwrap();
+        fs::write(checkpoints.join("native-files.json"), serde_json::to_vec(&index).unwrap()).unwrap();
+        let stale = call("verification.status", json!({"session_id": session.id.clone(), "cwd": folder})).await.unwrap()["verification"].clone();
+        assert_eq!(stale["status"], "stale");
+        assert_eq!(stale["evidence"]["exit_code"], 0);
+        assert_eq!(stale["changed_paths"], json!([edited.display().to_string()]));
         gateway.shutdown().await.unwrap();
     }
 
@@ -2628,8 +3443,207 @@ mod tests {
         server.abort();
     }
 
+    #[tokio::test]
+    async fn bot_relay_doors_move_mail_between_the_mailbox_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+        let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+        let shared = &gateway.shared;
+        let local = peer(true);
+        let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+        call("profiles.create", json!({"name":"work"})).await.unwrap();
+        call("profiles.create", json!({"name":"other"})).await.unwrap();
+        let root = dir.path().to_path_buf();
+        let relay = root.join("bot_relay");
+
+        // roster.sync drops invalid rows, dedupes first-wins, and replaces the file.
+        let synced = call("bot_relay.roster.sync", json!({"agents":[
+            {"profile":"default","handle":"hermes","connection_id":"conn-a","title":"First"},
+            {"profile":"work","handle":"@workbot","connection_id":"conn-b","title":"Work bot"},
+            {"profile":"default","handle":"hermes","connection_id":"conn-a","title":"Duplicate"},
+            {"profile":"nohandle","connection_id":"conn-c"},
+            {"profile":5,"handle":"numeric","connection_id":"conn-d"},
+            {"profile":"../escape","handle":"escape","connection_id":"conn-e"},
+            {"handle":"orphan","connection_id":"conn-f"},
+            "not-a-row",
+        ]})).await.unwrap();
+        assert_eq!(synced, json!({"count":2}));
+        let roster: Value = serde_json::from_str(&fs::read_to_string(relay.join("remote_roster.json")).unwrap()).unwrap();
+        assert_eq!(roster["agents"].as_array().unwrap().len(), 2);
+        assert_eq!(roster["agents"][0]["title"], "First");
+        assert_eq!(roster["agents"][1]["handle"], "workbot");
+        assert!(roster["updated_at"].as_i64().unwrap() > 0);
+        assert_eq!(call("bot_relay.roster.sync", json!({"agents":[]})).await.unwrap(), json!({"count":0}));
+
+        // outbox.drain claims parseable envelopes once; the unparseable file is
+        // claimed too (upstream renames before parsing) but never returned.
+        fs::create_dir_all(relay.join("outbox")).unwrap();
+        let env = json!({"id":"env-1","from_profile":"work","from_handle":"work","target_connection":"conn-a","target_profile":"default","target_handle":"hermes","message":"hi there"});
+        fs::write(relay.join("outbox/env-1.json"), env.to_string()).unwrap();
+        fs::write(relay.join("outbox/broken.json"), "{not json").unwrap();
+        let drained = call("bot_relay.outbox.drain", json!({})).await.unwrap();
+        assert_eq!(drained["envelopes"].as_array().unwrap().len(), 1);
+        assert_eq!(drained["envelopes"][0]["id"], "env-1");
+        assert!(relay.join("claimed/env-1.json").is_file());
+        assert!(relay.join("claimed/broken.json").is_file());
+        assert_eq!(call("bot_relay.outbox.drain", json!({})).await.unwrap()["envelopes"].as_array().unwrap().len(), 0);
+
+        // deliver queues an inbox envelope in the target home plus a sender
+        // receipt; "hermes" is the default alias. No agent is claimed to run.
+        let first = "0123456789abcdef0123456789abcdef";
+        let receipt = call("bot_relay.deliver", json!({"id":first,"profile":"hermes","message":"Message from 🤖 Work (@work): first hello","from_profile":"work","from_handle":"work","from_connection":"conn-b"})).await.unwrap();
+        assert_eq!(receipt["status"], "queued");
+        assert_eq!(receipt["delivery_id"], first);
+        assert!(Path::new(receipt["profile_home"].as_str().unwrap()).join(format!("bot_relay/inbox/{first}.json")).is_file());
+        assert_eq!(receipt["session_id"], "");
+        assert_eq!(receipt["admission_id"], Value::Null);
+        assert_eq!(receipt["message"], "Message from 🤖 Work (@work): first hello");
+        let inbox: Value = serde_json::from_str(&fs::read_to_string(relay.join(format!("inbox/{first}.json"))).unwrap()).unwrap();
+        assert_eq!(inbox["profile"], "default");
+        assert_eq!(inbox["from_handle"], "work");
+        assert_eq!(inbox["from_connection"], "conn-b");
+        let ledger: Value = serde_json::from_str(&fs::read_to_string(root.join(format!("runtime/bot_live_delivery/{first}.json"))).unwrap()).unwrap();
+        assert_eq!(ledger["author"]["id"], "bot:work");
+        assert_eq!(ledger["status"], "queued");
+
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let second = "fedcba9876543210fedcba9876543210";
+        call("bot_relay.deliver", json!({"id":second,"profile":"other","message":"second hello","from_profile":"work"})).await.unwrap();
+        assert!(root.join(format!("profiles/other/bot_relay/inbox/{second}.json")).is_file());
+
+        // bot_delivery.list reads the sender's receipts newest first.
+        let listed = call("bot_delivery.list", json!({"profile":"work"})).await.unwrap();
+        assert_eq!(listed["sender"], "work");
+        let rows = listed["deliveries"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["delivery_id"], second);
+        assert_eq!(rows[0]["target"], "other");
+        assert_eq!(rows[0]["target_handle"], "other");
+        assert_eq!(rows[0]["state"], "queued");
+        assert_eq!(rows[0]["preview"], "second hello");
+        assert!(rows[0]["since"].as_f64().unwrap() > 0.0);
+        assert_eq!(rows[1]["delivery_id"], first);
+        assert_eq!(rows[1]["target"], "default");
+        assert_eq!(rows[1]["target_handle"], "hermes");
+        assert_eq!(rows[1]["preview"], "first hello");
+        assert_eq!(call("bot_delivery.list", json!({})).await.unwrap()["deliveries"].as_array().unwrap().len(), 0);
+        let listed_default = call("bot_delivery.list", json!({})).await.unwrap();
+        assert_eq!(listed_default["sender"], "default");
+        // Canonical non-local peers keep the doors (upstream's Desktop socket); none is PRIVATE-gated.
+        assert!(shared.dispatch("bot_delivery.list", &json!({"profile":"work"}), &peer(false)).await.is_ok());
+
+        let unknown = call("bot_delivery.list", json!({"profile":"ghost"})).await.unwrap_err();
+        assert_eq!(unknown.code, 4092);
+        assert_eq!(unknown.data["reason"], "unknown_profile");
+        let unknown = call("bot_relay.deliver", json!({"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","profile":"ghost","message":"boo"})).await.unwrap_err();
+        assert_eq!(unknown.code, 4092);
+        assert_eq!(unknown.data["reason"], "unknown_profile");
+        assert_eq!(call("bot_relay.deliver", json!({"id":"xyz","profile":"work","message":"boo"})).await.unwrap_err().code, 4090);
+        assert_eq!(call("bot_relay.deliver", json!({"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","profile":"work"})).await.unwrap_err().code, 4090);
+
+        // reply writes once (the first settled reply stands) and rejects unsafe ids.
+        let reply_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        assert_eq!(call("bot_relay.reply", json!({"id":reply_id,"reply":"back at you"})).await.unwrap(), json!({"ok":true}));
+        let reply: Value = serde_json::from_str(&fs::read_to_string(relay.join(format!("replies/{reply_id}.json"))).unwrap()).unwrap();
+        assert_eq!(reply["reply"], "back at you");
+        assert!(reply["updated_at"].as_i64().unwrap() > 0);
+        call("bot_relay.reply", json!({"id":reply_id,"reply":"changed"})).await.unwrap();
+        let again: Value = serde_json::from_str(&fs::read_to_string(relay.join(format!("replies/{reply_id}.json"))).unwrap()).unwrap();
+        assert_eq!(again["reply"], "back at you");
+        assert_eq!(call("bot_relay.reply", json!({"id":"../escape"})).await.unwrap_err().code, 4094);
+        assert_eq!(call("bot_relay.reply", json!({})).await.unwrap_err().code, 4093);
+        gateway.shutdown().await.unwrap();
+    }
+
     fn peer(local_native: bool) -> Peer {
         Peer { id: new_id(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native, provider_admin: local_native, verified_identity: None, member: None, principal: None, allow_unattached: false }
+    }
+
+    #[tokio::test]
+    async fn session_control_reads_idle_and_drives_the_live_loop_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+        let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+        let local = peer(true);
+        let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &local).await;
+        let sid = call("session.create", json!({"title":"Chat"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+        call("session.resume", json!({"session_id":sid})).await.unwrap();
+
+        // Idle read returns the upstream snapshot shape with empty state.
+        let idle = call("session.control.read", json!({"session_id":sid})).await.unwrap();
+        assert_eq!(idle["control"]["goal"], Value::Null);
+        assert_eq!(idle["control"]["heartbeat"], Value::Null);
+        assert_eq!(idle["control"]["loop"], Value::Null);
+        assert_eq!(idle["control"]["revision"], "");
+        assert_eq!(idle["control"]["updated_at"].as_f64(), Some(0.0));
+
+        // Shape probes with {} fail on missing parameters, never -32601.
+        let probe = call("session.control", json!({})).await.unwrap_err();
+        assert_eq!(probe.code, 4004);
+        assert!(probe.message.contains("action is required"), "{}", probe.message);
+        let probe = call("session.control.read", json!({})).await.unwrap_err();
+        assert_ne!(probe.code, -32601);
+        assert!(probe.message.contains("session_id"), "{}", probe.message);
+
+        // Unknown sessions error like prompt.receipt siblings (4004 not_found).
+        let missing = call("session.control.read", json!({"session_id":"missing-session"})).await.unwrap_err();
+        assert_eq!(missing.code, 4004);
+        assert_eq!(missing.data["reason"], "not_found");
+        let missing = call("session.control", json!({"session_id":"missing-session","action":"loop.pause"})).await.unwrap_err();
+        assert_eq!(missing.code, 4004);
+        assert_eq!(missing.data["reason"], "not_found");
+
+        // Set a loop through the same slash path real clients use.
+        let started = call("slash.exec", json!({"session_id":sid,"command":"/loop every 1h fixture loop --later --forever"})).await.unwrap();
+        assert_eq!(started["result"]["loop"]["status"], "running");
+        let active = call("session.control.read", json!({"session_id":sid})).await.unwrap()["control"].clone();
+        assert_eq!(active["loop"]["status"], "active");
+        assert_eq!(active["loop"]["prompt"], "fixture loop");
+        assert_eq!(active["loop"]["mode"], "interval");
+        assert_eq!(active["loop"]["interval_seconds"].as_f64(), Some(3600.0));
+        assert!(active["loop"]["next_due_at"].as_f64().is_some_and(|due| due > 0.0));
+        assert!(!active["revision"].as_str().unwrap().is_empty());
+        let reread = call("session.control.read", json!({"session_id":sid})).await.unwrap()["control"].clone();
+        assert_eq!(reread["revision"], active["revision"]);
+
+        // loop.pause mutates the live loop state: the slash accessor real
+        // clients (and the scheduler's due check) read now reports paused.
+        let paused = call("session.control", json!({"session_id":sid,"action":"loop.pause"})).await.unwrap();
+        assert_eq!(paused["control"]["loop"]["status"], "paused");
+        assert_eq!(paused["control"]["loop"]["paused_reason"], "Paused by the operator");
+        assert_eq!(paused["dispatch"]["type"], "exec");
+        assert!(paused["dispatch"]["output"].as_str().unwrap().contains("paused"));
+        assert_eq!(paused["dispatch"]["notice"], Value::Null);
+        assert_eq!(paused["dispatch"]["message"], Value::Null);
+        assert_eq!(paused["dispatch"]["display"], Value::Null);
+        let slash = call("slash.exec", json!({"session_id":sid,"command":"/loop status"})).await.unwrap();
+        assert_eq!(slash["result"]["loop"]["status"], "paused");
+        let read_back = call("session.control.read", json!({"session_id":sid})).await.unwrap()["control"].clone();
+        assert_eq!(read_back["loop"]["status"], "paused");
+        assert_ne!(read_back["revision"], active["revision"]);
+
+        let resumed = call("session.control", json!({"session_id":sid,"action":"loop.resume"})).await.unwrap();
+        assert_eq!(resumed["control"]["loop"]["status"], "active");
+
+        // Goal and heartbeat actions have no local equivalent: refuse, never fake.
+        for action in ["goal.pause", "goal.clear", "subgoal.clear", "heartbeat.pause", "heartbeat.clear"] {
+            let refused = call("session.control", json!({"session_id":sid,"action":action})).await.unwrap_err();
+            assert_eq!(refused.code, 4001, "{action}");
+            assert_eq!(refused.data["reason"], "unsupported_control", "{action}");
+        }
+        let unknown = call("session.control", json!({"session_id":sid,"action":"loop.explode"})).await.unwrap_err();
+        assert_eq!(unknown.code, 4004);
+        assert!(unknown.message.contains("unknown action"), "{}", unknown.message);
+        let gate = call("session.control", json!({"session_id":sid,"action":"goal.gate.add"})).await.unwrap_err();
+        assert_eq!(gate.code, 4004);
+
+        // Stop hides the loop from the snapshot, as upstream cleared state does.
+        let stopped = call("session.control", json!({"session_id":sid,"action":"loop.stop"})).await.unwrap();
+        assert_eq!(stopped["control"]["loop"], Value::Null);
+        assert_eq!(stopped["control"]["revision"], "");
+        let slash = call("slash.exec", json!({"session_id":sid,"command":"/loop status"})).await.unwrap();
+        assert_eq!(slash["result"]["loop"]["status"], "stopped");
+        gateway.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -2853,11 +3867,20 @@ mod tests {
         let decision = json!({"proposal_id":review.id,"expected_revision":review.revision});
         assert_eq!(call("skill.review.reject", decision).await.unwrap()["status"], "rejected");
 
+        // Bot-relay deliver/reply need their envelope arguments exercised here;
+        // roster.sync, outbox.drain, and bot_delivery.list answer {} in the loop.
+        let relay_id = "0123456789abcdef0123456789abcdef";
+        let delivered = call("bot_relay.deliver", json!({"id":relay_id,"profile":"work","message":"shape check"})).await.unwrap();
+        assert_eq!(delivered["status"], "queued");
+        assert_eq!(delivered["delivery_id"], relay_id);
+        assert_eq!(call("bot_relay.reply", json!({"id":relay_id,"reply":"shape reply"})).await.unwrap(), json!({"ok":true}));
+
         let unanswered = [
             "llm.oneshot", "command.resolve", "skill.curator.consolidate",
             "free_tier.challenge_result", "display.start", "display.lease.acquire",
         ];
         let exercised_with_arguments = [
+            "bot_relay.deliver", "bot_relay.reply",
             "config.get", "config.set", "tools.configure",
             "profiles.configure", "profiles.create", "profiles.get_asset", "profiles.set_asset", "projects.archive", "projects.create", "projects.delete", "projects.project_sessions", "projects.update", "projects.get",
             "skill.curator.configure", "skill.curator.pin", "skill.curator.restore",
@@ -3054,4 +4077,303 @@ mod tests {
         .unwrap();
         gateway.shutdown().await.unwrap();
     }
+    #[tokio::test]
+    async fn probe19_control_live_evidence() {
+        fn wall() -> f64 {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs_f64()
+        }
+        fn show(tag: &str, wall_before: f64, v: &serde_json::Value) {
+            eprintln!(
+                "PROBE19 {tag} wall_before={wall_before:.3} wall_after={:.3} value={v}",
+                wall()
+            );
+        }
+        fn show_err(tag: &str, e: &RpcError) {
+            eprintln!(
+                "PROBE19 {tag} ERROR code={} message={} data={}",
+                e.code, e.message, e.data
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            model: "fixture".into(),
+            api_key: String::new(),
+            ..Default::default()
+        };
+        let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+        let local = peer(true);
+        macro_rules! call {
+            ($m:expr, $p:expr) => {
+                (gateway.shared.dispatch($m, &$p, &local))
+            };
+        }
+        macro_rules! callp {
+            ($peer:expr, $m:expr, $p:expr) => {
+                (gateway.shared.dispatch($m, &$p, $peer))
+            };
+        }
+        let sid = call!("session.create", json!({"title":"Probe19"}))
+            .await
+            .unwrap()["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        call!("session.resume", json!({"session_id":sid})).await.unwrap();
+        eprintln!("PROBE19 SID={sid}");
+
+        // Claim 1: fresh defaults via actual read method; also literal objective names.
+        let w = wall();
+        match call!("session.control.read", json!({"session_id":sid})).await {
+            Ok(v) => show("1_FRESH_READ", w, &v),
+            Err(e) => show_err("1_FRESH_READ", &e),
+        }
+        match call!("session.control.get", json!({"session_id":sid})).await {
+            Ok(v) => show("1_LITERAL_control.get", w, &v),
+            Err(e) => show_err("1_LITERAL_control.get", &e),
+        }
+        match call!(
+            "session.control.update",
+            json!({"session_id":sid,"budget_tokens":5000,"updated_by":"alice-probe"})
+        )
+        .await
+        {
+            Ok(v) => show("1_LITERAL_control.update_budget", w, &v),
+            Err(e) => show_err("1_LITERAL_control.update_budget", &e),
+        }
+        match call!("session.info", json!({"session_id":sid})).await {
+            Ok(v) => show("1_INFO", w, &v),
+            Err(e) => show_err("1_INFO", &e),
+        }
+        match call!("session.list", json!({"scope":"stored"})).await {
+            Ok(v) => show("1_LIST_STORED", w, &v),
+            Err(e) => show_err("1_LIST_STORED", &e),
+        }
+
+        // Start a loop (the local state session.control actually drives).
+        let started = call!(
+            "slash.exec",
+            json!({"session_id":sid,"command":"/loop every 1h fixture loop --later --forever"})
+        )
+        .await
+        .unwrap();
+        show("2_LOOP_STARTED", wall(), &started);
+        let w = wall();
+        let active = call!("session.control.read", json!({"session_id":sid}))
+            .await
+            .unwrap();
+        show("2_ACTIVE_READ", w, &active);
+        eprintln!(
+            "PROBE19 4KEY_ACTIVE updated_at={} next_due_at={} equal={} wall_now={:.3} updated_minus_wall={:?}",
+            active["control"]["updated_at"],
+            active["control"]["loop"]["next_due_at"],
+            active["control"]["updated_at"] == active["control"]["loop"]["next_due_at"],
+            wall(),
+            active["control"]["updated_at"].as_f64().map(|u| u - w)
+        );
+
+        // Claim 2+3: pause (the update action) with extra objective-style fields.
+        let w = wall();
+        match call!(
+            "session.control",
+            json!({"session_id":sid,"action":"loop.pause","updated_by":"alice-probe","budget_tokens":true,"bogus_unknown":123})
+        )
+        .await
+        {
+            Ok(v) => show("3_PAUSE_WITH_EXTRAS", w, &v),
+            Err(e) => show_err("3_PAUSE_WITH_EXTRAS", &e),
+        }
+        let w = wall();
+        let paused_read = call!("session.control.read", json!({"session_id":sid}))
+            .await
+            .unwrap();
+        show("3_PAUSED_READBACK", w, &paused_read);
+        eprintln!(
+            "PROBE19 4KEY_PAUSED updated_at={} next_due_at={} equal={} wall_now={:.3} updated_minus_wall={:?} active_loop={} paused_loop={}",
+            paused_read["control"]["updated_at"],
+            paused_read["control"]["loop"]["next_due_at"],
+            paused_read["control"]["updated_at"] == paused_read["control"]["loop"]["next_due_at"],
+            wall(),
+            paused_read["control"]["updated_at"].as_f64().map(|u| u - w),
+            active["control"]["loop"],
+            paused_read["control"]["loop"]
+        );
+
+        // Claim 5: second update after delay + an unrelated session mutation (title).
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let w = wall();
+        match call!("session.control", json!({"session_id":sid,"action":"loop.resume"})).await {
+            Ok(v) => show("5_RESUME_AFTER_1.1s", w, &v),
+            Err(e) => show_err("5_RESUME_AFTER_1.1s", &e),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let w = wall();
+        match call!("session.title", json!({"session_id":sid,"title":"Probe19 renamed"})).await {
+            Ok(v) => show("5_TITLE_MUTATION", w, &v),
+            Err(e) => show_err("5_TITLE_MUTATION", &e),
+        }
+        let w = wall();
+        let after_title = call!("session.control.read", json!({"session_id":sid}))
+            .await
+            .unwrap();
+        show("5_READ_AFTER_TITLE", w, &after_title);
+        match call!("session.list", json!({"scope":"stored"})).await {
+            Ok(v) => show("5_LIST_AFTER_TITLE", w, &v),
+            Err(e) => show_err("5_LIST_AFTER_TITLE", &e),
+        }
+        let w = wall();
+        match call!("session.control", json!({"session_id":sid,"action":"loop.pause"})).await {
+            Ok(v) => show("5_PAUSE2", w, &v),
+            Err(e) => show_err("5_PAUSE2", &e),
+        }
+
+        // Claim 6: invalid types / unknown / huge / negative (adapted to actual params).
+        let bad: Vec<(&str, Value)> = vec![
+            ("6_action_bool_true", json!({"session_id":sid,"action":true})),
+            ("6_action_bool_budget_style", json!({"session_id":sid,"action":"loop.pause","budget_tokens":false})),
+            ("6_action_number", json!({"session_id":sid,"action":123})),
+            ("6_action_null", json!({"session_id":sid,"action":null})),
+            ("6_action_empty", json!({"session_id":sid,"action":""})),
+            ("6_action_spaces", json!({"session_id":sid,"action":"   "})),
+            ("6_args_string", json!({"session_id":sid,"action":"loop.pause","args":"nope"})),
+            ("6_args_array", json!({"session_id":sid,"action":"loop.pause","args":[1,2]})),
+            ("6_subgoal_remove_neg", json!({"session_id":sid,"action":"subgoal.remove","args":{"index":-5}})),
+            ("6_subgoal_remove_zero", json!({"session_id":sid,"action":"subgoal.remove","args":{"index":0}})),
+            ("6_subgoal_remove_bool", json!({"session_id":sid,"action":"subgoal.remove","args":{"index":true}})),
+            ("6_subgoal_remove_huge_u64", json!({"session_id":sid,"action":"subgoal.remove","args":{"index":u64::MAX}})),
+            ("6_subgoal_remove_float", json!({"session_id":sid,"action":"subgoal.remove","args":{"index":1.5}})),
+            ("6_unknown_action", json!({"session_id":sid,"action":"loop.explode"})),
+            ("6_budget_negative_unknown_field", json!({"session_id":sid,"action":"loop.pause","budget_tokens":-999})),
+            ("6_budget_huge_unknown_field", json!({"session_id":sid,"action":"loop.pause","budget_tokens":u64::MAX})),
+        ];
+        for (tag, params) in &bad {
+            match call!("session.control", params.clone()).await {
+                Ok(v) => show(tag, wall(), &v),
+                Err(e) => show_err(tag, &e),
+            }
+        }
+        let huge_action = "x".repeat(10000);
+        match call!(
+            "session.control",
+            json!({"session_id":sid,"action":huge_action})
+        )
+        .await
+        {
+            Ok(v) => show("6_action_huge_string", wall(), &v),
+            Err(e) => show_err("6_action_huge_string", &e),
+        }
+        // Invalid session_id types on read.
+        for (tag, params) in [
+            ("6_read_sid_bool", json!({"session_id":true})),
+            ("6_read_sid_number", json!({"session_id":123})),
+            ("6_read_sid_empty", json!({"session_id":""})),
+            ("6_read_sid_missing", json!({})),
+        ] {
+            match call!("session.control.read", params).await {
+                Ok(v) => show(tag, wall(), &v),
+                Err(e) => show_err(tag, &e),
+            }
+        }
+
+        // Claim 7: wrong-user / unattached / non-canonical callers.
+        let other = peer(true);
+        match callp!(&other, "session.control.read", json!({"session_id":sid})).await {
+            Ok(v) => show("7_OTHER_PEER_READ", wall(), &v),
+            Err(e) => show_err("7_OTHER_PEER_READ", &e),
+        }
+        match callp!(
+            &other,
+            "session.control",
+            json!({"session_id":sid,"action":"loop.resume"})
+        )
+        .await
+        {
+            Ok(v) => show("7_OTHER_PEER_PAUSE_RESUME", wall(), &v),
+            Err(e) => show_err("7_OTHER_PEER_PAUSE_RESUME", &e),
+        }
+        let noncanon = Peer {
+            id: new_id(),
+            events: Arc::default(),
+            stop: CancellationToken::new(),
+            canonical: false,
+            local_native: false,
+            provider_admin: false,
+            verified_identity: None,
+            member: None,
+            principal: None,
+            allow_unattached: false,
+        };
+        match callp!(&noncanon, "session.control.read", json!({"session_id":sid})).await {
+            Ok(v) => show("7_NONCANON_READ", wall(), &v),
+            Err(e) => show_err("7_NONCANON_READ", &e),
+        }
+        match callp!(
+            &noncanon,
+            "session.control",
+            json!({"session_id":sid,"action":"loop.resume"})
+        )
+        .await
+        {
+            Ok(v) => show("7_NONCANON_RESUME", wall(), &v),
+            Err(e) => show_err("7_NONCANON_RESUME", &e),
+        }
+
+        // Claim 8: persistence across gateway restart + resume from disk.
+        let pre = call!("session.control.read", json!({"session_id":sid}))
+            .await
+            .unwrap();
+        show("8_PRE_SHUTDOWN_READ", wall(), &pre);
+        let sid2 = sid.clone();
+        gateway.shutdown().await.unwrap();
+        let config2 = Config {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            model: "fixture".into(),
+            api_key: String::new(),
+            ..Default::default()
+        };
+        let gateway2 = Gateway::start(GatewayConfig::new(dir.path(), config2)).await.unwrap();
+        let local2 = peer(true);
+        let resumed = gateway2
+            .shared
+            .dispatch("session.resume", &json!({"session_id":sid2}), &local2)
+            .await;
+        match resumed {
+            Ok(v) => show("8_RESTART_RESUME", wall(), &v),
+            Err(e) => show_err("8_RESTART_RESUME", &e),
+        }
+        let w = wall();
+        match gateway2
+            .shared
+            .dispatch("session.control.read", &json!({"session_id":sid2}), &local2)
+            .await
+        {
+            Ok(v) => show("8_AFTER_RESTART_READ", w, &v),
+            Err(e) => show_err("8_AFTER_RESTART_READ", &e),
+        }
+        match gateway2
+            .shared
+            .dispatch(
+                "slash.exec",
+                &json!({"session_id":sid2,"command":"/loop status"}),
+                &local2,
+            )
+            .await
+        {
+            Ok(v) => show("8_AFTER_RESTART_SLASH_STATUS", wall(), &v),
+            Err(e) => show_err("8_AFTER_RESTART_SLASH_STATUS", &e),
+        }
+        match gateway2
+            .shared
+            .dispatch("session.list", &json!({"scope":"stored"}), &local2)
+            .await
+        {
+            Ok(v) => show("8_AFTER_RESTART_LIST", wall(), &v),
+            Err(e) => show_err("8_AFTER_RESTART_LIST", &e),
+        }
+        gateway2.shutdown().await.unwrap();
+    }
+
 }

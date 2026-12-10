@@ -69,7 +69,8 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         | "session.events.stats"
         | "session.context_breakdown"
         | "session.usage"
-        | "prompt.receipt" => on(Session, &["view_session"]),
+        | "prompt.receipt"
+        | "session.control.read" => on(Session, &["view_session"]),
         "session.close" => on(Session, &["view_session"]),
         "prompt.submit" => on(Session, &["use_session"]),
         "prompt.background" => on(Session, &["use_session"]),
@@ -79,9 +80,11 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "session.steer" => on(Session, &["steer_turn"]),
         "session.redirect" => on(Session, &["redirect_turn"]),
         "clarify.respond" => on(Session, &["clarify_turn"]),
+        "session.control" => on(Session, &["control_session"]),
         "prompt.resolve_unknown" => on(Session, &["resolve_unknown_turn"]),
         "prompt.resume_parked" => on(Session, &["resume_parked_turn"]),
         "session.title" => on(Session, &["rename_session"]),
+        "session.cwd.set" => on(Session, &["set_session_cwd"]),
         "session.mutate" => match params["operation"].as_str() {
             Some("rename") => on(Session, &["rename_session"]),
             Some("model") => on(Session, &["set_session_model"]),
@@ -180,9 +183,19 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         | "skill.review.approve"
         | "skill.review.get"
         | "skill.review.list"
-        | "skill.review.reject" => on(UnscopedProfile, &[]),
+        | "skill.review.reject"
+        // Bot-relay doors are Desktop/native plumbing over install-wide and
+        // cross-profile stores with no member resource boundary; members get
+        // neither discovery nor access (bot_delivery.list opens other
+        // profiles' delivery receipts, like upstream's off-reader treatment).
+        | "bot_delivery.list"
+        | "bot_relay.deliver"
+        | "bot_relay.outbox.drain"
+        | "bot_relay.reply"
+        | "bot_relay.roster.sync" => on(UnscopedProfile, &[]),
         "insights.get" | "usage.bars" => on(Profile, &["view_gateway_diagnostics"]),
         "setup.status" => on(Profile, &["view_setup"]),
+        "verification.status" => on(Profile, &["view_setup"]),
         "setup.runtime_check" => on(Profile, &["check_runtime"]),
         "system.battery" => on(Profile, &["view_system_status"]),
         "commands.catalog" | "command.resolve" | "command.complete" | "complete.slash" => {
@@ -319,6 +332,12 @@ mod tests {
             assert_eq!(classified.target, Target::Session, "{method}");
             assert_eq!(classified.actions, &["view_session"], "{method}");
         }
+        let control_read = classify("session.control.read", &json!({"session_id":"s"})).unwrap();
+        assert_eq!(control_read.target, Target::Session);
+        assert_eq!(control_read.actions, &["view_session"]);
+        let control = classify("session.control", &json!({"session_id":"s", "action":"loop.pause"})).unwrap();
+        assert_eq!(control.target, Target::Session);
+        assert_eq!(control.actions, &["control_session"]);
         assert_eq!(
             classify("unknown.operation", &json!({})),
             Err(ClassificationError::UnknownMethod)
