@@ -811,3 +811,31 @@ fn a_workspace_moves_up_and_down_and_the_order_persists() {
     assert_eq!(names(Library::open(&root).unwrap().projects().unwrap()), ["three", "one", "two"]);
     assert!(library.move_project("project-missing", true).is_err());
 }
+
+#[test]
+fn deleting_a_workspace_detaches_its_chats_and_clears_the_selection() {
+    let temporary = tempfile::tempdir().unwrap();
+    let workspace = temporary.path().join("project");
+    fs::create_dir(&workspace).unwrap();
+    let other = temporary.path().join("other");
+    fs::create_dir(&other).unwrap();
+    let root = temporary.path().join("library");
+    let library = Library::open(&root).unwrap();
+    let project = library.add_project(&workspace).unwrap();
+    let kept = library.add_project(&other).unwrap();
+    library.select_project(Some(&project.id)).unwrap();
+    let attached = library.create_session(Some(&project.id), None).unwrap();
+    let _loose = library.create_session(Some(&kept.id), Some("Other chat")).unwrap();
+    library.select_project(Some(&project.id)).unwrap();
+    assert_eq!(library.delete_project(&project.id).unwrap(), vec![kept.clone()]);
+    assert_eq!(library.selected_project().unwrap(), None);
+    // The chat survives, detached: no project filter claims it, the full list keeps it.
+    assert_eq!(library.session(&attached.id).unwrap().project_id, None);
+    assert_eq!(library.workspace_for_session(&attached.id).unwrap(), None);
+    assert_eq!(library.sessions(None).unwrap().len(), 2);
+    assert_eq!(library.sessions(Some(&kept.id)).unwrap().len(), 1);
+    assert!(library.delete_project(&project.id).is_err());
+    let reopened = Library::open(&root).unwrap();
+    assert_eq!(reopened.projects().unwrap(), vec![kept]);
+    assert_eq!(reopened.session(&attached.id).unwrap().project_id, None);
+}

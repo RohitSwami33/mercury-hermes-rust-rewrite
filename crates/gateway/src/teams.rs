@@ -590,6 +590,12 @@ impl Shared {
                 self.registered_scope(profile, ScopeKind::Project, required_string(params, "id")?)?
                     .0
             }
+            Target::Project if method == "projects.project_sessions" => {
+                let id = optional_string(params, "project_id")?
+                    .or(optional_string(params, "id")?)
+                    .ok_or_else(denied)?;
+                self.registered_scope(profile, ScopeKind::Project, id)?.0
+            }
             // The existing handlers for these effects operate on host-owned data,
             // routes or command interpreters without a member resource boundary.
             _ => return Err(denied()),
@@ -635,7 +641,7 @@ impl Shared {
                 | Target::ProjectCollection => true,
                 Target::Session => member_session_effect(method, &params),
                 Target::SessionCreate => true,
-                Target::Project => method == "projects.get",
+                Target::Project => matches!(method, "projects.get" | "projects.project_sessions"),
                 Target::ProjectPath => true,
                 Target::Profile => self.authorize_member_rpc(actor, method, &params).is_ok(),
                 _ => false,
@@ -1074,7 +1080,7 @@ mod tests {
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 151);
+        assert_eq!(methods.len(), 155);
         assert_eq!(actions::classify("session.context.refresh", &json!({})).unwrap().target, Target::UnscopedProfile);
         for method in methods {
             let params = match method {

@@ -30,6 +30,7 @@ pub(super) fn starts_operation(method: &str, action: Option<&str>) -> bool {
         | "rollback.restore"
         | "profiles.create"
         | "projects.create"
+        | "projects.delete"
         | "projects.update"
         | "projects.set_active"
         | "skills.reload"

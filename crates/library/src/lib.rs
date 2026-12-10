@@ -562,6 +562,32 @@ impl Library {
         })
     }
 
+    /// Remove a workspace from the catalog, answering the remaining list. Its chats stay,
+    /// detached to no project, and a selection naming it is cleared: the catalog validates
+    /// that every reference resolves.
+    pub fn delete_project(&self, id: &str) -> Result<Vec<Project>> {
+        self.with_catalog(true, |catalog| {
+            ensure_project(catalog, id)?;
+            catalog.projects.retain(|project| project.id != id);
+            if catalog.selected_project.as_deref() == Some(id) {
+                catalog.selected_project = None;
+            }
+            for session in &mut catalog.sessions {
+                if session.project_id.as_deref() == Some(id) {
+                    session.project_id = None;
+                }
+            }
+            // Chats whose folder is missing ride out the save in `unavailable`; detach them
+            // too, or validation would refuse the reinserted records.
+            for (_, record) in &mut catalog.unavailable {
+                if record.project_id.as_deref() == Some(id) {
+                    record.project_id = None;
+                }
+            }
+            Ok(catalog.projects.clone())
+        })
+    }
+
     /// Materialize the default workspace before preparing a new session.
     pub fn default_project(&self) -> Result<Option<Project>> {
         hermes_engine::settings::ProfileSettings::load(&self.root)?.default_directory

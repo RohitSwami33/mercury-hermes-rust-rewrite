@@ -100,11 +100,13 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "profiles.create" => on(Profile, &["create_profile"]),
         "projects.for_cwd" => on(ProjectPath, &["view_project"]),
         "projects.get" => on(Project, &["view_project"]),
+        "projects.project_sessions" => on(Project, &["view_project"]),
         "projects.list" => on(ProjectCollection, &["view_project"]),
         "projects.create" if params["use"] == true => {
             on(Profile, &["create_project", "select_project"])
         }
         "projects.create" => on(Profile, &["create_project"]),
+        "projects.delete" => on(Project, &["delete_project"]),
         "projects.update" => on(Project, &["edit_project"]),
         "projects.set_active" => on(Project, &["select_project"]),
         "agents.list" => on(BotCollection, &["view_bots"]),
@@ -169,7 +171,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         | "skill.review.get"
         | "skill.review.list"
         | "skill.review.reject" => on(UnscopedProfile, &[]),
-        "insights.get" => on(Profile, &["view_gateway_diagnostics"]),
+        "insights.get" | "usage.bars" => on(Profile, &["view_gateway_diagnostics"]),
         "setup.status" => on(Profile, &["view_setup"]),
         "setup.runtime_check" => on(Profile, &["check_runtime"]),
         "system.battery" => on(Profile, &["view_system_status"]),
@@ -177,6 +179,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
             on(Profile, &["discover_commands"])
         }
         "tools.list" | "tools.show" | "toolsets.list" => on(Profile, &["discover_tools"]),
+        "tools.configure" => on(Profile, &["configure_tools"]),
         "plugins.list" => on(Profile, &["discover_plugins"]),
         "mcp.servers.list" => on(Profile, &["discover_mcp_servers"]),
         "memory.providers" => on(Profile, &["discover_memory_providers"]),

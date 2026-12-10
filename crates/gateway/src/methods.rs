@@ -35,9 +35,11 @@ pub(super) const METHODS: &[&str] = &[
     "profiles.describe",
     "profiles.list",
     "projects.create",
+    "projects.delete",
     "projects.for_cwd",
     "projects.get",
     "projects.list",
+    "projects.project_sessions",
     "projects.set_active",
     "projects.update",
     "reload.mcp",
@@ -70,16 +72,18 @@ pub(super) const METHODS: &[&str] = &[
     "skill.review.reject",
     "skills.reload",
     "system.battery",
+    "tools.configure",
     "tools.list",
     "tools.show",
     "toolsets.list",
+    "usage.bars",
 ];
 
 /// Methods reserved for the private profile client.
 const PRIVATE: &[&str] = &[
     "session.search.rebuild",
-    "profiles.create", "projects.create", "projects.set_active", "projects.update", "rollback.restore",
-    "session.archive", "session.context.refresh", "session.delete", "llm.oneshot", "complete.path", "rollback.diff", "config.set",
+    "profiles.create", "projects.create", "projects.delete", "projects.set_active", "projects.update", "rollback.restore",
+    "session.archive", "session.context.refresh", "session.delete", "llm.oneshot", "complete.path", "rollback.diff", "config.set", "tools.configure",
     "skill.curator.configure", "skill.curator.consolidate", "skill.curator.pause", "skill.curator.pin", "skill.curator.restore",
     "skill.curator.resume", "skill.curator.status", "skill.learning.graph",
     "free_tier.provision", "free_tier.ack_notice", "free_tier.challenge_result",
@@ -192,6 +196,56 @@ fn project(value: &hermes_library::Project) -> Value {
 /// Rough tokens, as the engine counts them.
 fn tokens(bytes: usize) -> usize {
     bytes.div_ceil(4)
+}
+
+/// Session/message counts in the last `days` days, as `insights.get` reports them.
+fn insights_counts(library: &hermes_library::Library, days: u64) -> Result<(usize, usize)> {
+    let since = (chrono::Utc::now() - chrono::Duration::days(days as i64)).timestamp() as f64;
+    let recent: Vec<_> = library.sessions(None)?.into_iter().filter(|s| epoch(s.recency()) >= since).collect();
+    // Only the messages sent in the period count, not every message of a chat that
+    // was active in it.
+    let messages: usize = recent.iter().filter_map(|s| {
+        let (history, authority) = hermes_engine::read_conversation(&s.directory).ok()?;
+        let sent = turn_times(authority.as_ref());
+        Some(history.turns.iter().enumerate()
+            // A turn saved without its time is no older than its chat.
+            .filter(|(index, _)| sent.get(index).copied().unwrap_or_else(|| epoch(&s.created_at)) >= since)
+            .map(|(_, turn)| 1 + turn.entries.len()).sum::<usize>())
+    }).sum();
+    Ok((recent.len(), messages))
+}
+
+fn grouped_count(count: usize) -> String {
+    let digits = count.to_string();
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
+}
+
+/// One contract `UsageBar` over an activity count. Mercury holds no dollar
+/// account, so magnitudes are counts labelled as such, spent is zero and the
+/// bar renders full (zero counts render empty), mirroring upstream bars.
+fn usage_bar(kind: &str, count: usize, singular: &str, plural: &str) -> Value {
+    let display = |value: usize| format!("{} {}", grouped_count(value), if value == 1 { singular } else { plural });
+    json!({"kind":kind,"remaining_display":display(count),"total_display":display(count),
+        "spent_display":display(0),
+        "pct_used":(kind == "plan" && count > 0).then_some(0),
+        "fill_fraction":if count > 0 { 1.0 } else { 0.0 }})
+}
+
+/// Contract `UsageModel` over the `insights.get` window counts: no plan or
+/// dollar balance exists locally, so status is `free` and dollar fields are null.
+fn usage_bars_model(sessions: usize, messages: usize) -> Value {
+    json!({"ok":true,"available":true,"status":"free","plan_name":null,"renews_at":null,"renews_display":null,
+        "subscription_remaining_display":null,"topup_remaining_display":null,"total_spendable_display":null,
+        "has_topup":false,
+        "plan_bar":usage_bar("plan", sessions, "session", "sessions"),
+        "topup_bar":usage_bar("topup", messages, "message", "messages")})
 }
 
 impl Shared {
@@ -543,6 +597,50 @@ impl Shared {
                 }).await?;
                 Ok(json!({"project":found.as_ref().map(project),"cwd":cwd}))
             }
+            "projects.delete" => {
+                let id = required_string(params, "id")?.to_owned();
+                let known = blocking({ let library = library.clone(); move || library.projects() }).await?.iter().any(|p| p.id == id);
+                if !known {
+                    return Err(RpcError::new(4004, "not_found", "Project not found"));
+                }
+                let (mut projects, mut active) = blocking(move || {
+                    let remaining = library.delete_project(&id)?;
+                    Ok((remaining, library.selected_project()?))
+                }).await?;
+                if let Some(actor) = peer.member {
+                    projects.retain(|project| self.member_views_project(&actor, &project.id));
+                    active = active.filter(|project| projects.iter().any(|shown| shown.id == project.id));
+                }
+                Ok(json!({"projects":projects.iter().map(project).collect::<Vec<_>>(),"active_id":active.map(|p| p.id)}))
+            }
+            "projects.project_sessions" => {
+                let project_id = optional_string(params, "project_id")?.or(optional_string(params, "id")?)
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| RpcError::invalid("project_id required"))?.to_owned();
+                let found = blocking({ let library = library.clone(); let project_id = project_id.clone(); move || Ok(library.projects()?.into_iter().find(|p| p.id == project_id)) }).await?;
+                let Some(found) = found else { return Ok(json!({"project":null})); };
+                let mut sessions = blocking(move || library.sessions(Some(&project_id))).await?;
+                if let Some(actor) = peer.member {
+                    sessions.retain(|session| self.member_views_session(&actor, session));
+                }
+                if let Some(limit) = params["session_limit"].as_u64().and_then(|n| usize::try_from(n).ok()) {
+                    sessions.truncate(limit);
+                }
+                let rows: Vec<Value> = sessions.iter().map(|s| json!({"id":s.id,"title":s.title,"project_id":s.project_id,
+                    "started_at":epoch(&s.created_at),"last_active":epoch(s.recency()),"archived":s.archived,"pinned":s.pinned})).collect();
+                let session_count = sessions.len();
+                let last_active = sessions.iter().map(|s| epoch(s.recency())).fold(0.0f64, f64::max);
+                let session_ids: Vec<String> = sessions.iter().map(|s| s.id.clone()).collect();
+                Ok(json!({"project":{
+                    "id":found.id,"label":found.name,"path":found.path,"color":null,"icon":null,
+                    "isAuto":false,"isNoProject":false,"sessionCount":session_count,"lastActive":last_active,
+                    "totalTokens":0,"totalCostUsd":0.0,
+                    "repos":[{"id":found.id,"label":found.name,"path":found.path,"sessionCount":session_count,
+                        "groups":[{"id":found.id,"label":found.name,"path":found.path,"isMain":true,"isKanban":false,"isGit":false,
+                            "sessions":rows,"sessionCount":session_count}]}],
+                    "previewSessions":[],"sessionIds":session_ids,"hasMore":null,"nextCursor":null
+                }}))
+            }
             "tools.list" | "toolsets.list" => {
                 let settings = blocking(move || ProfileSettings::load(library.root())).await?;
                 Ok(json!({"toolsets":toolsets(&settings)}))
@@ -554,6 +652,84 @@ impl Shared {
                 let wanted = wanted.map(str::to_owned);
                 let settings = blocking(move || ProfileSettings::load(library.root())).await?;
                 tool_show(&settings, wanted.as_deref())
+            }
+            // Upstream tools.configure (tui_gateway/methods_tools.py): persist a
+            // toolset / MCP enable-disable change; a live session_id is rebuilt.
+            "tools.configure" => {
+                let action = optional_string(params, "action")?.unwrap_or_default()
+                    .trim().to_lowercase();
+                if action != "enable" && action != "disable" {
+                    return Err(RpcError::invalid(format!("unknown tools action: {action}")));
+                }
+                let enable = action == "enable";
+                let names: Vec<String> = match params.get("names") {
+                    Some(Value::Array(values)) => values.iter()
+                        .map(|value| value.as_str()
+                            .ok_or_else(|| RpcError::invalid("names must be strings"))
+                            .map(|name| name.trim()))
+                        .collect::<std::result::Result<Vec<_>, RpcError>>()?
+                        .into_iter().filter(|name| !name.is_empty()).map(str::to_owned).collect(),
+                    _ => return Err(RpcError::invalid("names must be an array")),
+                };
+                if names.is_empty() {
+                    return Err(RpcError::invalid("names required"));
+                }
+                // profile is accepted for contract shape; this gateway serves one profile.
+                let _ = optional_string(params, "profile")?;
+                let session_id = optional_string(params, "session_id")?.map(str::to_owned);
+                let live = match &session_id {
+                    Some(id) => Some(self.sessions.lock().await.get(id).cloned()
+                        .ok_or_else(|| RpcError::new(4004, "not_found", "Session not found"))?),
+                    None => None,
+                };
+                // MCP targets are `server:tool`; the local granularity is the
+                // profile-wide mcp_tools flag, with missing servers reported.
+                let known_servers: std::collections::BTreeSet<String> =
+                    if names.iter().any(|name| name.contains(':')) {
+                        let root = library.root().to_owned();
+                        let records = blocking(move || plugin_records(&root)).await?;
+                        let mut servers: std::collections::BTreeSet<String> = records.iter()
+                            .flat_map(|(plugin, _)| plugin.servers.iter().filter(|kind| *kind != "python"))
+                            .cloned().collect();
+                        let root = library.root().to_owned();
+                        if blocking(move || hermes_engine::connector::summary(&root)).await?.url != "" {
+                            servers.insert("mcp".to_owned());
+                        }
+                        servers
+                    } else { std::collections::BTreeSet::new() };
+                let mut changes = serde_json::Map::new();
+                let mut changed: Vec<String> = Vec::new();
+                let mut missing_servers: Vec<String> = Vec::new();
+                for name in &names {
+                    if let Some(server) = name.split(':').next().filter(|_| name.contains(':')) {
+                        if known_servers.contains(server) {
+                            changes.insert("mcp_tools".to_owned(), json!(enable));
+                            changed.push(name.clone());
+                        } else if !missing_servers.iter().any(|missing| missing == server) {
+                            missing_servers.push(server.to_owned());
+                        }
+                        continue;
+                    }
+                    let Some(key) = tool_setting_key(name) else {
+                        return Err(RpcError::invalid(format!("Unknown toolset: {name}")));
+                    };
+                    changes.insert(key.to_owned(), json!(enable));
+                    changed.push(name.clone());
+                }
+                let root = library.root().to_owned();
+                let updated = tokio::task::spawn_blocking(move || ProfileSettings::update(&root, &changes))
+                    .await.map_err(|_| RpcError::internal("Tools update failed"))?
+                    .map_err(|error| RpcError::invalid(error.to_string()))?;
+                missing_servers.sort();
+                let enabled_toolsets: Vec<Value> = toolsets(&updated).into_iter()
+                    .filter(|toolset| toolset["enabled"].as_bool().unwrap_or(false))
+                    .map(|toolset| toolset["name"].clone()).collect();
+                let (reset, info) = match &live {
+                    Some(session) => (true, self.snapshot(session, peer, true)["info"].clone()),
+                    None => (false, Value::Null),
+                };
+                Ok(json!({"changed":changed,"enabled_toolsets":enabled_toolsets,"info":info,
+                    "missing_servers":missing_servers,"reset":reset,"unknown":[]}))
             }
             "plugins.list" => {
                 let installed = blocking(move || plugin_records(library.root())).await?;
@@ -819,22 +995,19 @@ impl Shared {
             }
             "insights.get" => {
                 let days = params["days"].as_u64().unwrap_or(30).clamp(1, 3650);
-                let since = chrono::Utc::now() - chrono::Duration::days(days as i64);
-                blocking(move || {
-                    let since = since.timestamp() as f64;
-                    let recent: Vec<_> = library.sessions(None)?.into_iter().filter(|s| epoch(s.recency()) >= since).collect();
-                    // Only the messages sent in the period count, not every message of a chat that
-                    // was active in it.
-                    let messages: usize = recent.iter().filter_map(|s| {
-                        let (history, authority) = hermes_engine::read_conversation(&s.directory).ok()?;
-                        let sent = turn_times(authority.as_ref());
-                        Some(history.turns.iter().enumerate()
-                            // A turn saved without its time is no older than its chat.
-                            .filter(|(index, _)| sent.get(index).copied().unwrap_or_else(|| epoch(&s.created_at)) >= since)
-                            .map(|(_, turn)| 1 + turn.entries.len()).sum::<usize>())
-                    }).sum();
-                    Ok(json!({"days":days,"sessions":recent.len(),"messages":messages}))
-                }).await
+                blocking(move || insights_counts(&library, days)
+                    .map(|(sessions, messages)| json!({"days":days,"sessions":sessions,"messages":messages}))).await
+            }
+            "usage.bars" => {
+                // Contract ProfileParams: this gateway serves its own profile
+                // library, as insights.get does. `days` mirrors insights.get.
+                let _profile = optional_string(params, "profile")?;
+                let days = params["days"].as_u64().unwrap_or(30).clamp(1, 3650);
+                match blocking(move || insights_counts(&library, days)).await {
+                    Ok((sessions, messages)) => Ok(usage_bars_model(sessions, messages)),
+                    // Fail-open to unavailable, like upstream _billing_view.
+                    Err(_) => Ok(json!({"ok":true,"available":false})),
+                }
             }
             "i18n.languages" => Ok(json!({"languages":LANGUAGES.iter().map(|(id, name)| json!({"id":id,"endonym":name,"rtl":false,"source":"bundled","surfaces":["desktop"]})).collect::<Vec<_>>()})),
             "system.battery" => Ok(blocking(|| Ok(battery())).await?.unwrap_or_else(|| json!({"available":false}))),
@@ -977,6 +1150,24 @@ impl Shared {
         self.scheduler_notify.notify_one();
         Ok(result)
     }
+}
+
+/// The profile setting a `tools.configure` name toggles: the local toolsets
+/// advertised by `tools.list`, or one registered tool in the same group
+/// `ProfileSettings::tool_enabled` gates it with.
+fn tool_setting_key(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "file" | "list_directory" | "read_file" | "write_file" | "search_files"
+        | "read_channel_attachment" => "file_tools",
+        "terminal" | "process_manage" => "terminal_tools",
+        "skills" | "skills_list" | "skill_view" | "skill_manage" => "skill_tools",
+        "memory" | "memory_query" | "refine_query" | "traverse_graph" | "archive_search"
+        | "archive_read" | "echo_read" | "create_memory" | "memory_context_retrieval"
+        | "memory_read" | "memory_traverse" | "list_pins" | "pin_anchor" | "modify_anchor"
+        | "delete_anchor" => "memory_tool",
+        "get_current_time" => "clock_tools",
+        _ => return None,
+    })
 }
 
 fn toolsets(settings: &ProfileSettings) -> Vec<Value> {
@@ -1138,6 +1329,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn usage_bars_returns_contract_shaped_bars_from_insights_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+        let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+        let shared = &gateway.shared;
+        let local = peer(true);
+        let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+
+        // Empty profile: contract-shaped model, empty bars, no dollar fields.
+        let empty = call("usage.bars", json!({})).await.unwrap();
+        assert_eq!(empty["ok"], true);
+        assert_eq!(empty["available"], true);
+        assert_eq!(empty["status"], "free");
+        assert_eq!(empty["has_topup"], false);
+        assert!(empty["subscription_remaining_display"].is_null());
+        assert!(empty["plan_name"].is_null());
+        assert_eq!(empty["plan_bar"], json!({"kind":"plan","remaining_display":"0 sessions","total_display":"0 sessions","spent_display":"0 sessions","pct_used":null,"fill_fraction":0.0}));
+        assert_eq!(empty["topup_bar"]["remaining_display"], "0 messages");
+
+        // One recent session with one recent turn (prompt + one entry = 2 messages),
+        // mirroring the insights.get fixture above.
+        let stamp = chrono::Utc::now().timestamp_nanos_opt().unwrap();
+        let mut history = json!({"version":1,"summary":{"text":"prior","through":1,"compressions":3},"turns":[{"prompt":"old","model":"m","entries":[{"role":"assistant","text":"first","calls":[]}],"status":{"state":"complete"}},{"prompt":"new","model":"m","entries":[{"role":"assistant","text":"answer","calls":[]}],"status":{"state":"complete"}}]});
+        let rec = |i: usize, time: i64| json!({"id":format!("review-{i}"),"text":"msg","attachments":[],"model":"m","options":{},"sequence":i+1,"generation":i+1,"status":"terminal","outcome":"complete","turn_index":i,"admitted_ns":time});
+        let mut auth = serde_json::to_value(Authority::default()).unwrap();
+        auth["receipts"] = json!([rec(0, stamp - 40 * 86400 * 1000000000), rec(1, stamp)]);
+        history["authority"] = auth;
+        let s = shared.library.create_session(None, Some("Active chat")).unwrap();
+        hermes_engine::restore_conversation(&s.directory, history).unwrap();
+
+        let bars = call("usage.bars", json!({"days":1})).await.unwrap();
+        assert_eq!(bars["available"], true);
+        assert_eq!(bars["plan_bar"], json!({"kind":"plan","remaining_display":"1 session","total_display":"1 session","spent_display":"0 sessions","pct_used":0,"fill_fraction":1.0}));
+        assert_eq!(bars["topup_bar"], json!({"kind":"topup","remaining_display":"2 messages","total_display":"2 messages","spent_display":"0 messages","pct_used":null,"fill_fraction":1.0}));
+
+        // Params mirror insights.get: a non-string profile is invalid, while a
+        // non-numeric days falls back to the default window like insights.get.
+        assert!(call("usage.bars", json!({"profile":5})).await.is_err());
+        let defaulted = call("usage.bars", json!({"days":"x","profile":shared.profile_name.clone()})).await.unwrap();
+        assert_eq!(defaulted["plan_bar"]["total_display"], "1 session");
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn projects_delete_and_project_sessions_match_the_stored_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+        let gateway = Gateway::start(GatewayConfig::new(dir.path().join("data"), config)).await.unwrap();
+        let shared = &gateway.shared;
+        let local = peer(true);
+        let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+        let folder = dir.path().join("Design");
+        fs::create_dir(&folder).unwrap();
+        let made = call("projects.create", json!({"name":"Design work","folders":[folder],"use":true})).await.unwrap();
+        let id = made["project"]["id"].as_str().unwrap().to_owned();
+        let chat = shared.library.create_session(Some(&id), Some("Project chat")).unwrap();
+
+        let node = call("projects.project_sessions", json!({"project_id":id})).await.unwrap()["project"].clone();
+        assert_eq!(node["id"], id);
+        assert_eq!(node["label"], "Design work");
+        assert_eq!(node["sessionCount"].as_u64(), Some(1));
+        assert_eq!(node["sessionIds"][0], chat.id);
+        assert_eq!(node["repos"][0]["groups"][0]["sessions"][0]["id"], chat.id);
+        assert_eq!(node["repos"][0]["groups"][0]["sessions"][0]["title"], "Project chat");
+        assert_eq!(call("projects.project_sessions", json!({"project_id":"project-missing"})).await.unwrap()["project"], json!(null));
+        assert!(call("projects.project_sessions", json!({})).await.is_err());
+
+        let deleted = call("projects.delete", json!({"id":id})).await.unwrap();
+        assert_eq!(deleted["projects"], json!([]));
+        assert_eq!(deleted["active_id"], json!(null));
+        assert!(call("projects.get", json!({"id":id})).await.is_err());
+        assert!(call("projects.delete", json!({"id":id})).await.is_err());
+        // The chat survives, detached from the deleted project.
+        assert_eq!(shared.library.session(&chat.id).unwrap().project_id, None);
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn config_get_and_set_roundtrip_settings_keys() {
         let dir = tempfile::tempdir().unwrap();
         let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
@@ -1202,6 +1471,55 @@ mod tests {
         fs::write(shared.library.root().join("agent-settings.json"), json!({"file_tools": false}).to_string()).unwrap();
         let one = call("tools.show", json!({"tool": "read_file"})).await.unwrap();
         assert_eq!(one["sections"][0]["tools"][0]["enabled"], false);
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tools_configure_persists_toolset_changes_tools_show_reflects() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+        let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+        let shared = &gateway.shared;
+        let local = peer(true);
+        let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+
+        // Disabling a toolset persists and tools.show reads it back disabled.
+        let configured = call("tools.configure", json!({"action":"disable","names":["file"]})).await.unwrap();
+        assert_eq!(configured["changed"], json!(["file"]));
+        assert_eq!(configured["reset"], false);
+        assert_eq!(configured["info"], Value::Null);
+        assert_eq!(configured["missing_servers"], json!([]));
+        assert_eq!(configured["unknown"], json!([]));
+        assert!(!configured["enabled_toolsets"].as_array().unwrap().iter().any(|name| name == "file"));
+        let one = call("tools.show", json!({"name": "read_file"})).await.unwrap();
+        assert_eq!(one["sections"][0]["tools"][0]["enabled"], false);
+        let listed = call("tools.list", json!({})).await.unwrap();
+        let file = listed["toolsets"].as_array().unwrap().iter().find(|ts| ts["name"] == "file").unwrap();
+        assert_eq!(file["enabled"], false);
+
+        // Enabling by tool name re-enables its toolset.
+        let configured = call("tools.configure", json!({"action":"enable","names":["read_file"]})).await.unwrap();
+        assert_eq!(configured["changed"], json!(["read_file"]));
+        assert!(configured["enabled_toolsets"].as_array().unwrap().iter().any(|name| name == "file"));
+        let one = call("tools.show", json!({"name": "read_file"})).await.unwrap();
+        assert_eq!(one["sections"][0]["tools"][0]["enabled"], true);
+
+        // Unknown names, bad actions, and empty targets are rejected unchanged.
+        assert!(call("tools.configure", json!({"action":"disable","names":["web"]})).await.is_err());
+        assert!(call("tools.configure", json!({"action":"toggle","names":["file"]})).await.is_err());
+        assert!(call("tools.configure", json!({"action":"disable","names":[]})).await.is_err());
+        assert!(call("tools.configure", json!({"action":"disable","names":["terminal","web"]})).await.is_err());
+        let listed = call("tools.list", json!({})).await.unwrap();
+        let terminal = listed["toolsets"].as_array().unwrap().iter().find(|ts| ts["name"] == "terminal").unwrap();
+        assert_eq!(terminal["enabled"], true);
+
+        // Unknown MCP servers are reported, not applied; writes need the private client.
+        let configured = call("tools.configure", json!({"action":"disable","names":["no_such_server:some_tool"]})).await.unwrap();
+        assert_eq!(configured["changed"], json!([]));
+        assert_eq!(configured["missing_servers"], json!(["no_such_server"]));
+        let remote = peer(false);
+        let denied = shared.dispatch("tools.configure", &json!({"action":"disable","names":["file"]}), &remote).await.unwrap_err();
+        assert_eq!(denied.code, 4403);
         gateway.shutdown().await.unwrap();
     }
 
@@ -1429,6 +1747,12 @@ mod tests {
         assert_eq!(call("projects.for_cwd", json!({"cwd":folder})).await.unwrap()["project"]["id"], id);
         assert_eq!(call("complete.path", json!({"cwd":folder,"word":"@no"})).await.unwrap()["items"][0]["text"], "notes.md");
         call("projects.set_active", json!({"id":null})).await.unwrap();
+        let node = call("projects.project_sessions", json!({"project_id":id})).await.unwrap()["project"].clone();
+        assert_eq!(node["id"], id);
+        assert_eq!(node["sessionCount"].as_u64(), Some(0));
+        let deleted = call("projects.delete", json!({"id":id})).await.unwrap();
+        assert_eq!(deleted["projects"], json!([]));
+        assert_eq!(deleted["active_id"], json!(null));
 
         assert!(call("profiles.create", json!({"name":"work","soul":"Be brief."})).await.unwrap()["soul_written"] == true);
         assert_eq!(call("profiles.describe", json!({"name":"work"})).await.unwrap()["soul"], "Be brief.");
@@ -1518,8 +1842,8 @@ mod tests {
             "free_tier.challenge_result", "display.start", "display.lease.acquire",
         ];
         let exercised_with_arguments = [
-            "config.get", "config.set",
-            "profiles.create", "projects.create", "projects.update", "projects.get",
+            "config.get", "config.set", "tools.configure",
+            "profiles.create", "projects.create", "projects.delete", "projects.project_sessions", "projects.update", "projects.get",
             "skill.curator.configure", "skill.curator.pin", "skill.curator.restore",
             "skill.protect", "skill.review.get", "skill.review.approve", "skill.review.reject",
         ];
