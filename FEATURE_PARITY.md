@@ -109,7 +109,7 @@ The pinned stock Hermes v0.23.5 OpenRPC describes **265** regular methods and **
 | process | `process.kill`, `process.list`, `process.stop` | — |
 | profiles | `profiles.create`, `profiles.describe`, `profiles.list` | `profiles.configure`, `profiles.get_asset`, `profiles.set_asset` |
 | project | — | `project.facts` |
-| projects | `projects.create`, `projects.for_cwd`, `projects.get`, `projects.list`, `projects.set_active`, `projects.update` | `projects.add_folder`, `projects.archive`, `projects.delete`, `projects.discover_repos`, `projects.project_sessions`, `projects.record_repos`, `projects.remove_folder`, `projects.set_primary`, `projects.tree` |
+| projects | `projects.create`, `projects.delete`, `projects.for_cwd`, `projects.get`, `projects.list`, `projects.project_sessions`, `projects.set_active`, `projects.update` | `projects.add_folder`, `projects.archive`, `projects.discover_repos`, `projects.record_repos`, `projects.remove_folder`, `projects.set_primary`, `projects.tree` |
 | prompt | `prompt.background`, `prompt.submit` | `prompt.btw` |
 | reload | `reload.mcp` | `reload.env` |
 | request | — | `request.answer` |
@@ -125,9 +125,9 @@ The pinned stock Hermes v0.23.5 OpenRPC describes **265** regular methods and **
 | subscription | — | `subscription.change`, `subscription.preview`, `subscription.resume`, `subscription.state`, `subscription.upgrade` |
 | system | `system.battery` | — |
 | terminal | — | `terminal.resize` |
-| tools | `tools.list`, `tools.show` | `tools.configure` |
+| tools | `tools.configure`, `tools.list`, `tools.show` | — |
 | toolsets | `toolsets.list` | — |
-| usage | — | `usage.bars` |
+| usage | `usage.bars` | — |
 | vault | — | `vault.add`, `vault.list`, `vault.lock`, `vault.preview.fill`, `vault.remove`, `vault.source.set`, `vault.sources`, `vault.unlock` |
 | verification | — | `verification.status` |
 | voice | — | `voice.record`, `voice.toggle`, `voice.tts` |
