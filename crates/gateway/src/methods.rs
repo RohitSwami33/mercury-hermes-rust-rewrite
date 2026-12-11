@@ -61,6 +61,7 @@ pub(super) const METHODS: &[&str] = &[
     "reload.mcp",
     "rollback.diff",
     "rollback.list",
+    "rollback.session_diff",
     "rollback.restore",
     "session.archive",
     "session.compress",
@@ -2375,7 +2376,7 @@ impl Shared {
             "cron.status" => self.native_cron_status(params).await,
             "cron.cancel" => self.native_cron_cancel(params).await,
             "cron.recover" => self.native_cron_recover(params).await,
-            "rollback.list" | "rollback.diff" | "rollback.restore" => {
+            "rollback.list" | "rollback.diff" | "rollback.restore" | "rollback.session_diff" => {
                 self.workspace_recovery(method, params, peer).await
             }
             "complete.path" => {

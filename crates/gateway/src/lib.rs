@@ -180,6 +180,7 @@ pub const METHODS: &[&str] = &[
     "delegation.cancel",
     "prompt.resolve_unknown",
     "prompt.resume_parked",
+    "prompt.steer_queued",
     "file.attach",
     "shell.exec",
     "approval.pending",
@@ -1899,7 +1900,7 @@ impl Shared {
             "prompt.background" => self.submit_background_rpc(params, peer).await,
             "prompt.resume_parked" => self.resume_parked(params, peer).await,
             "prompt.resolve_unknown" => self.resolve_unknown(params, peer).await,
-            "prompt.replace_queued" | "session.steer" | "session.redirect" | "clarify.respond" => {
+            "prompt.replace_queued" | "prompt.steer_queued" | "session.steer" | "session.redirect" | "clarify.respond" => {
                 self.native_turn_control(method, params, peer).await
             }
             "session.control" => self.session_control(params, peer).await,

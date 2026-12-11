@@ -78,6 +78,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "prompt.cancel" => on(Session, &["cancel_turn"]),
         "session.interrupt" => on(Session, &["interrupt_turn"]),
         "prompt.replace_queued" => on(Session, &["edit_queued_input"]),
+        "prompt.steer_queued" => on(Session, &["steer_turn"]),
         "session.steer" => on(Session, &["steer_turn"]),
         "session.redirect" => on(Session, &["redirect_turn"]),
         "clarify.respond" => on(Session, &["clarify_turn"]),
@@ -148,6 +149,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "process.kill" => on(Session, &["kill_process"]),
         "rollback.list" => on(Session, &["view_snapshots"]),
         "rollback.diff" => on(Session, &["view_diffs"]),
+        "rollback.session_diff" => on(Session, &["view_session"]),
         "rollback.restore" => on(Session, &["restore_snapshot"]),
         "model.options" => on(Profile, &["view_model_options"]),
         "llm.oneshot" => on(Profile, &["invoke_model"]),
@@ -384,6 +386,12 @@ mod tests {
         let control = classify("session.control", &json!({"session_id":"s", "action":"loop.pause"})).unwrap();
         assert_eq!(control.target, Target::Session);
         assert_eq!(control.actions, &["control_session"]);
+        let steer_queued = classify("prompt.steer_queued", &json!({"session_id":"s", "admission_id":"a"})).unwrap();
+        assert_eq!(steer_queued.target, Target::Session);
+        assert_eq!(steer_queued.actions, &["steer_turn"]);
+        let session_diff = classify("rollback.session_diff", &json!({"session_id":"s"})).unwrap();
+        assert_eq!(session_diff.target, Target::Session);
+        assert_eq!(session_diff.actions, &["view_session"]);
         assert_eq!(
             classify("unknown.operation", &json!({})),
             Err(ClassificationError::UnknownMethod)

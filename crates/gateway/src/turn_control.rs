@@ -57,6 +57,12 @@ impl Shared {
                 required_string(params, "text")?,
             );
         }
+        if method == "prompt.steer_queued" {
+            return self.steer_queued_scoped(
+                &session, Some(peer),
+                required_string(params, "admission_id")?,
+            );
+        }
         let generation = params["execution_generation"]
             .as_u64()
             .ok_or_else(|| RpcError::invalid("execution_generation is required"))?;
@@ -392,6 +398,108 @@ impl Shared {
             view.authority = next;
             view.clear_claim_failure_for(admission);
             view.revision += 1;
+            result
+        };
+        self.emit(session, "session.info", self.info(session));
+        Ok(result)
+    }
+
+    /// Upstream `prompt.steer_queued`: hand a still-queued admission's own
+    /// text to the running turn as a steer. The admission leaves the queue
+    /// terminally `steered`, bound to the running generation, and never
+    /// runs as its own turn; an exact retry replays the transfer. When
+    /// the running turn cannot take the correction the admission is
+    /// reverted to its queue place. Mercury has no per-admission delivery
+    /// ticket, so a correction the turn never drains still settles
+    /// `steered` here (upstream requeues it) — the text is in the running
+    /// turn's correction channel either way.
+    fn steer_queued_scoped(
+        &self, session: &LiveSession, peer: Option<&Peer>, admission: &str,
+    ) -> RpcResult {
+        let sid = lock(&session.summary).id.clone();
+        let result = {
+            let mut view = lock(&session.view);
+            if let Some(peer) = peer { peer.check_native_route(&view)?; }
+            let receipt = view
+                .authority
+                .receipts
+                .iter()
+                .find(|receipt| receipt.id == admission)
+                .ok_or_else(|| RpcError::new(4004, "not_found", "No such admission"))?;
+            if receipt.status == "terminal" && receipt.outcome.as_deref() == Some("steered") {
+                return Ok(receipt.value(&self.profile_id, &sid, self.authority_epoch, false));
+            }
+            if receipt.status != "queued" {
+                return Err(RpcError::fenced(
+                    "admission_started",
+                    "Only a still-queued admission can be steered into the running turn",
+                    &view,
+                ));
+            }
+            if receipt.peer_admission.is_some()
+                || receipt.loop_occurrence.is_some()
+                || receipt.group.is_some()
+                || receipt.member_turn.is_some()
+                || receipt.channel.is_some()
+                || !receipt.attachments.is_empty()
+                || receipt.text.trim().is_empty()
+            {
+                return Err(RpcError::new(
+                    4001,
+                    "unsupported_control",
+                    "Only a plain-text queued prompt can be steered into the running turn",
+                ));
+            }
+            if !view.running || view.current_admission.is_none() {
+                return Err(RpcError::fenced(
+                    "session_idle",
+                    "The session has no running turn to take the queued prompt",
+                    &view,
+                ));
+            }
+            let sender = view
+                .corrections
+                .as_ref()
+                .map(|(sender, _)| sender.clone())
+                .ok_or_else(|| RpcError::new(
+                    4001,
+                    "steer_unavailable",
+                    "The running turn has no agent to take a steer yet",
+                ))?;
+            let text = receipt.text.clone();
+            let generation = view.generation;
+            let mut next = view.authority.clone();
+            let queued = next
+                .receipts
+                .iter_mut()
+                .find(|receipt| receipt.id == admission)
+                .expect("found admission");
+            queued.mark_steered(generation, self.authority_epoch);
+            let result = queued.value(&self.profile_id, &sid, self.authority_epoch, false);
+            next.persist(&session.writer, None)
+                .map_err(RpcError::internal)?;
+            view.authority = next;
+            view.clear_claim_failure_for(admission);
+            view.revision += 1;
+            if sender.try_send(hermes_engine::TurnCorrection::Steer(text)).is_err() {
+                // Nothing reached the running turn: the admission goes
+                // back to its queue place and runs in FIFO order.
+                let mut next = view.authority.clone();
+                next.receipts
+                    .iter_mut()
+                    .find(|receipt| receipt.id == admission)
+                    .expect("found admission")
+                    .revert_steer();
+                next.persist(&session.writer, None)
+                    .map_err(RpcError::internal)?;
+                view.authority = next;
+                view.revision += 1;
+                return Err(RpcError::new(
+                    4001,
+                    "steer_unavailable",
+                    "The running turn ended before the steer reached it",
+                ));
+            }
             result
         };
         self.emit(session, "session.info", self.info(session));

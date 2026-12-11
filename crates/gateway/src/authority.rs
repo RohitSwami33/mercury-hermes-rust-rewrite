@@ -154,6 +154,22 @@ impl Receipt {
         self.text = text.to_owned();
     }
 
+    /// `prompt.steer_queued` transfer: the queued admission leaves the
+    /// queue terminally bound to the running claim's generation.
+    pub(super) fn mark_steered(&mut self, generation: u64, epoch: u64) {
+        self.status = "terminal".into();
+        self.outcome = Some("steered".into());
+        self.generation = generation;
+        self.owner_epoch = Some(epoch);
+    }
+
+    pub(super) fn revert_steer(&mut self) {
+        self.status = "queued".into();
+        self.outcome = None;
+        self.generation = 0;
+        self.owner_epoch = None;
+    }
+
     pub(super) fn redact_rewound_payload(&mut self) -> Result<()> {
         self.remember_original_text();
         if self.input_id.is_some() {

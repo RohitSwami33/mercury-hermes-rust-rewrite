@@ -405,6 +405,20 @@ impl Store {
             })
             .collect())
     }
+    /// The earliest retained ready checkpoint for `workspace` as
+    /// `(relative path, content before that write)`; `rollback.session_diff`
+    /// diffs the working tree against this baseline. Records are stored
+    /// oldest first and retention evicts from the front, so the first
+    /// match is the earliest retained.
+    pub fn earliest(&self, workspace: &Path) -> Result<Option<(PathBuf, Option<String>)>> {
+        let workspace = workspace.canonicalize()?;
+        Ok(self
+            .records()?
+            .into_iter()
+            .filter(|record| record.ready && record.workspace == workspace)
+            .map(|record| (record.path, record.before))
+            .next())
+    }
     pub fn prepare_restore(&self, id: &str) -> Result<RestorePlan> {
         let record = self
             .records()?
