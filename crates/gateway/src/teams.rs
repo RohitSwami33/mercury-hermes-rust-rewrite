@@ -710,6 +710,7 @@ impl Shared {
                     .map(|action| json!({"action":action}))
                     .collect(),
             ),
+            ("cron.submit", vec![json!({"request_id":"catalog"})]),
         ] {
             for input in inputs {
                 add(actions::classify(method, &input));
@@ -1089,7 +1090,7 @@ mod tests {
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 179);
+        assert_eq!(methods.len(), 183);
         assert!(!member_profile_read("profiles.configure"));
         assert!(member_profile_read("spawn_tree.list"));
         assert!(member_profile_read("spawn_tree.load"));

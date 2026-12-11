@@ -540,6 +540,66 @@ async fn run(shared: Arc<Shared>, store: Store, claim: Claim) -> Result<()> {
     }
 }
 
+/// What a boot-time stuck-run scan settled and deliberately left alone.
+pub(super) struct StuckRecovery {
+    pub scanned: usize,
+    pub settled: Vec<String>,
+    pub skipped_uncertain: Vec<String>,
+}
+
+/// Settle Running gateway runs whose chat is missing or deleted, for `cron.recover`.
+/// A run with a non-terminal saved admission is uncertain in exactly the sense `run`
+/// refuses to resubmit or settle it, so it is skipped untouched; a run whose chat is
+/// still present is left for the scheduler loop, which owns its admission.
+pub(super) fn recover_stuck_runs(shared: &Shared, store: &Store) -> Result<StuckRecovery> {
+    let mut recovery = StuckRecovery { scanned: 0, settled: Vec::new(), skipped_uncertain: Vec::new() };
+    for claim in store.gateway_claims()? {
+        if claim.run.status != RunStatus::Running {
+            continue;
+        }
+        recovery.scanned += 1;
+        let submission = format!("cron:{}", claim.run.id);
+        // Deleted-chat first, as in `run`: its saved admission can no longer be read.
+        let dead = match &claim.run.gateway_session {
+            None => true,
+            Some(id) => match chat_removed(shared, id) {
+                Ok(true) => true,
+                Ok(false) => match saved_admission(shared, &claim, &submission) {
+                    Ok(Some(saved)) if saved.receipt.status != "terminal" => {
+                        recovery.skipped_uncertain.push(claim.run.id.clone());
+                        continue;
+                    }
+                    Ok(_) => false,
+                    Err(_) => {
+                        recovery.skipped_uncertain.push(claim.run.id.clone());
+                        continue;
+                    }
+                },
+                Err(_) => {
+                    recovery.skipped_uncertain.push(claim.run.id.clone());
+                    continue;
+                }
+            },
+        };
+        if !dead {
+            continue;
+        }
+        let error = if claim.run.gateway_session.is_none() {
+            "Gateway restarted before this run's chat was bound; how it ended is unknown"
+        } else {
+            "This run's chat was deleted, so how it ended is unknown"
+        };
+        let outcome = if store.cancellation_requested(&claim.run.id)? {
+            Outcome::Cancelled { reason: "Stopped by the user".into() }
+        } else {
+            Outcome::Failed { error: error.into() }
+        };
+        store.finish(&claim, outcome, chrono::Utc::now())?;
+        recovery.settled.push(claim.run.id.clone());
+    }
+    Ok(recovery)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

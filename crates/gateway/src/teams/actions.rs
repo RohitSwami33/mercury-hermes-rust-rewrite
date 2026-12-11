@@ -232,6 +232,24 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         },
         "cron.chat" => on(Routine, &["view_routines", "view_session"]),
         "cron.trigger" => on(Routine, &["run_routine"]),
+        "cron.submit" => {
+            if params.get("request_id").is_some_and(|value| !value.is_null()) {
+                on(Routine, &["run_routine", "view_routines"])
+            } else {
+                on(Routine, &["create_routine", "view_routines"])
+            }
+        }
+        "cron.status" => on(Routine, &["view_routines"]),
+        "cron.cancel" => on(Routine, &["cancel_routine", "view_routines"]),
+        "cron.recover" => {
+            if params.get("job_id").is_some_and(|value| !value.is_null())
+                || params.get("request_id").is_some_and(|value| !value.is_null())
+            {
+                on(Routine, &["view_routines"])
+            } else {
+                on(Routine, &["cancel_routine", "view_routines"])
+            }
+        }
         "telegram.status" | "messaging.status" => on(Messaging, &["view_connector_state"]),
         "telegram.connect" => on(Messaging, &["connect_connector"]),
         "telegram.disconnect" => on(Messaging, &["disconnect_connector"]),
@@ -309,6 +327,27 @@ mod tests {
         assert_eq!(
             classify("cron.manage", &json!({"action":false})),
             Err(ClassificationError::UnknownAction)
+        );
+        assert_eq!(
+            classify("cron.submit", &json!({"job_id":"j","request_id":"r"})).unwrap().actions,
+            &["run_routine", "view_routines"]
+        );
+        assert_eq!(
+            classify("cron.submit", &json!({"prompt":"p"})).unwrap().actions,
+            &["create_routine", "view_routines"]
+        );
+        assert_eq!(classify("cron.status", &json!({"job_id":"j"})).unwrap().actions, &["view_routines"]);
+        assert_eq!(
+            classify("cron.cancel", &json!({"run_id":"r"})).unwrap().actions,
+            &["cancel_routine", "view_routines"]
+        );
+        assert_eq!(
+            classify("cron.recover", &json!({"job_id":"j","request_id":"r"})).unwrap().actions,
+            &["view_routines"]
+        );
+        assert_eq!(
+            classify("cron.recover", &json!({})).unwrap().actions,
+            &["cancel_routine", "view_routines"]
         );
         let asset_read = classify("profiles.get_asset", &json!({"name":"work"})).unwrap();
         assert_eq!(asset_read.target, Target::Profile);

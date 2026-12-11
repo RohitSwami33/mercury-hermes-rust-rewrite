@@ -19,7 +19,11 @@ pub(super) const METHODS: &[&str] = &[
     "config.get",
     "config.set",
     "config.show",
+    "cron.cancel",
     "cron.manage",
+    "cron.recover",
+    "cron.status",
+    "cron.submit",
     "display.install",
     "display.lease.acquire",
     "display.lease.release",
@@ -1479,7 +1483,14 @@ impl Shared {
         if !peer.canonical && !startup_read {
             return Err(RpcError::unsupported("A native session is required"));
         }
-        let changes = method == "cron.manage" && params["action"].as_str().is_some_and(|action| action != "list");
+        // Writes need the private local client, like `cron.manage` changes. Upstream
+        // `cron.status` and the observatory form of `cron.recover` only read admitted
+        // work, so they stay open to any canonical peer; the boot scan settles runs.
+        let changes = (method == "cron.manage" && params["action"].as_str().is_some_and(|action| action != "list"))
+            || matches!(method, "cron.submit" | "cron.cancel")
+            || (method == "cron.recover"
+                && params.get("job_id").is_none_or(|value| value.is_null())
+                && params.get("request_id").is_none_or(|value| value.is_null()));
         if !peer.local_native
             && (changes || PRIVATE.contains(&method))
             && !(peer.member.is_some() && matches!(method, "session.archive" | "session.delete" | "llm.oneshot"))
@@ -2170,6 +2181,10 @@ impl Shared {
                 }
             }
             "cron.manage" => self.manage_cron(params).await,
+            "cron.submit" => self.native_cron_submit(params).await,
+            "cron.status" => self.native_cron_status(params).await,
+            "cron.cancel" => self.native_cron_cancel(params).await,
+            "cron.recover" => self.native_cron_recover(params).await,
             "rollback.list" | "rollback.diff" | "rollback.restore" => {
                 self.workspace_recovery(method, params, peer).await
             }
@@ -2488,6 +2503,250 @@ impl Shared {
             "summary":{"noop":!changed,"headline":if changed {format!("Summarized {through} earlier messages")} else {"Nothing to summarize".into()}}}))
     }
 
+    /// Upstream `cron.submit` admits one firing of a named job under a caller-chosen
+    /// `request_id` (idempotent per identity, like `cron.trigger`). Without a
+    /// `request_id`, draft fields create a job, validated exactly like a
+    /// `cron.manage` create and returned in its row shape.
+    async fn native_cron_submit(self: &Arc<Self>, params: &Value) -> RpcResult {
+        if let Some(request_id) = optional_string(params, "request_id")? {
+            let job_id = optional_string(params, "job_id")?.filter(|value| !value.is_empty())
+                .ok_or_else(|| RpcError::invalid("job_id is required"))?.to_owned();
+            if request_id.is_empty() || request_id.len() > 256 {
+                return Err(RpcError::invalid("request_id must be between 1 and 256 bytes"));
+            }
+            if let Some(extra) = params.get("extra_prompt")
+                && !extra.is_null() && extra.as_str().is_none()
+            {
+                return Err(RpcError::invalid("extra_prompt must be a string"));
+            }
+            let request_id = request_id.to_owned();
+            let claim = {
+                let _admissions = lock(&self.admissions);
+                self.require_admission()?;
+                self.scheduler.claim_gateway_now(&job_id, &request_id, chrono::Utc::now()).map_err(cron_rpc_error)?
+            };
+            self.scheduler_notify.notify_one();
+            let run = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let run = self.scheduler.runs(&job_id)?.into_iter()
+                        .find(|run| run.id == claim.run.id).context("Run no longer exists")?;
+                    if run.gateway_session.is_some() || !run.status.live() {
+                        return Ok::<_, anyhow::Error>(run);
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }).await.map_err(|_| RpcError::internal("Scheduler has not bound this run yet; retry with the same request_id"))?
+                .map_err(cron_rpc_error)?;
+            return Ok(json!({"session_id":run.gateway_session,"admission_id":run.id,"run_id":run.id,
+                "job_id":job_id,"request_id":request_id,"status":cron_run_status(&run),"job":cron_job_row(&claim.job)}));
+        }
+        if params.get("prompt").is_none() && params.get("schedule").is_none() && params.get("name").is_none() {
+            return Err(RpcError::invalid("job_id and request_id are required to admit a firing, or prompt/schedule to create a job"));
+        }
+        let deliver = optional_string(params, "deliver")?.unwrap_or("local").to_owned();
+        if let Some(route) = deliver.strip_prefix("channel:")
+            && !self.messaging.authorized_route(route).map_err(RpcError::internal)?
+        {
+            return Err(RpcError::invalid("Choose a route on this profile's messaging gateway"));
+        }
+        let repeat = match &params["repeat"] {
+            Value::Null => None,
+            value => Some(value.as_u64().and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| RpcError::invalid("repeat must be a whole number of runs up to 4294967295"))?),
+        };
+        let grace_minutes = match &params["grace_minutes"] {
+            Value::Null => None,
+            value => Some(value.as_u64().and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| RpcError::invalid("grace_minutes must be a whole number"))?),
+        };
+        let flag = |name: &str| -> std::result::Result<Option<bool>, RpcError> {
+            match &params[name] {
+                Value::Null => Ok(None),
+                Value::Bool(value) => Ok(Some(*value)),
+                _ => Err(RpcError::invalid(format!("{name} must be a boolean"))),
+            }
+        };
+        let draft = cron::Draft {
+            deliver,
+            name: optional_string(params, "name")?.unwrap_or_default().to_owned(),
+            prompt: optional_string(params, "prompt")?.unwrap_or_default().to_owned(),
+            schedule: optional_string(params, "schedule")?.unwrap_or("0 9 * * *").to_owned(),
+            timezone: optional_string(params, "timezone")?.unwrap_or("UTC").to_owned(),
+            workdir: optional_string(params, "workdir")?.map(PathBuf::from),
+            model: optional_string(params, "model")?.map(str::to_owned),
+            provider: optional_string(params, "provider")?.map(str::to_owned),
+            repeat,
+            grace_minutes,
+            catch_up: flag("catch_up")?,
+            paused: flag("paused")?.unwrap_or(false),
+            script: optional_string(params, "script")?.unwrap_or_default().to_owned(),
+            no_agent: flag("no_agent")?.unwrap_or(false),
+            monitor: optional_string(params, "monitor")?.unwrap_or_default().to_owned(),
+        };
+        let store = self.scheduler.clone();
+        let job = blocking(move || store.create(draft, chrono::Utc::now())).await?;
+        self.scheduler_notify.notify_one();
+        Ok(json!({"job_id":job.id,"id":job.id,"job":cron_job_row(&job)}))
+    }
+
+    /// Upstream `cron.status` observes one admission (`session_id` + `admission_id`,
+    /// here the run id); a bare `job_id` observes the job and its recent runs.
+    async fn native_cron_status(self: &Arc<Self>, params: &Value) -> RpcResult {
+        let admission_id = optional_string(params, "admission_id")?;
+        let session_id = optional_string(params, "session_id")?;
+        if admission_id.is_some() || session_id.is_some() {
+            let admission_id = admission_id.ok_or_else(|| RpcError::invalid("admission_id is required"))?.to_owned();
+            let session_id = session_id.ok_or_else(|| RpcError::invalid("session_id is required"))?.to_owned();
+            let store = self.scheduler.clone();
+            let found = tokio::task::spawn_blocking(move || cron_admission(&store, &admission_id))
+                .await.map_err(|_| RpcError::internal("Cron status failed"))?.map_err(cron_rpc_error)?;
+            let Some((run, job)) = found else {
+                return Err(RpcError::new(4403, "permission_denied", "Permission denied"));
+            };
+            if run.gateway_session.as_deref() != Some(session_id.as_str()) {
+                return Err(RpcError::new(4403, "permission_denied", "Permission denied"));
+            }
+            return Ok(cron_status_shape(&run, job.as_ref()));
+        }
+        let wanted = optional_string(params, "job_id")?
+            .ok_or_else(|| RpcError::invalid("job_id, or session_id and admission_id, are required"))?.to_owned();
+        let store = self.scheduler.clone();
+        let found = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<(cron::Job, Vec<cron::Run>)>> {
+            match cron_find_job(&store, &wanted) {
+                Ok(job) => {
+                    let runs = store.runs(&job.id)?;
+                    Ok(Some((job, runs)))
+                }
+                Err(error) if error.to_string().starts_with("No such job") => Ok(None),
+                Err(error) => Err(error),
+            }
+        }).await.map_err(|_| RpcError::internal("Cron status failed"))?.map_err(cron_rpc_error)?;
+        let Some((job, runs)) = found else {
+            return Err(RpcError::new(4004, "not_found", "Scheduled job not found"));
+        };
+        let latest = runs.first();
+        Ok(json!({
+            "status":latest.map_or("missing", |run| cron_admission_status(&run.status)),
+            "result":latest.map_or(Value::Null, cron_upstream_result),
+            "job_flags":{}, "progress_at":null,
+            "job":cron_job_row(&job), "job_id":job.id, "id":job.id,
+            "runs":runs.iter().take(20).map(cron_run_row).collect::<Vec<_>>(),
+            "count":runs.len(),
+        }))
+    }
+
+    /// Upstream `cron.cancel` cancels one queued admission or latches cancellation
+    /// on a started one; Mercury's store flag drives both in the scheduler loop.
+    /// `run_id`/`admission_id` alone, or a `job_id` cancelling its live runs, are
+    /// accepted as the same operation. Terminal runs are unchanged.
+    async fn native_cron_cancel(self: &Arc<Self>, params: &Value) -> RpcResult {
+        let admission_id = optional_string(params, "admission_id")?;
+        let session_id = optional_string(params, "session_id")?;
+        if session_id.is_some() {
+            let admission_id = admission_id.ok_or_else(|| RpcError::invalid("admission_id is required"))?.to_owned();
+            let session_id = session_id.unwrap().to_owned();
+            let store = self.scheduler.clone();
+            let found = tokio::task::spawn_blocking(move || cron_admission(&store, &admission_id))
+                .await.map_err(|_| RpcError::internal("Cron cancel failed"))?.map_err(cron_rpc_error)?;
+            let Some((run, _)) = found else {
+                return Err(RpcError::new(4403, "permission_denied", "Permission denied"));
+            };
+            if run.gateway_session.as_deref() != Some(session_id.as_str()) {
+                return Err(RpcError::new(4403, "permission_denied", "Permission denied"));
+            }
+            let store = self.scheduler.clone();
+            let run_id = run.id.clone();
+            blocking(move || store.cancel(&run_id)).await?;
+            self.scheduler_notify.notify_one();
+            return Ok(json!({"ok":true}));
+        }
+        if let Some(run_id) = optional_string(params, "run_id")?.or(admission_id) {
+            let run_id = run_id.to_owned();
+            let store = self.scheduler.clone();
+            let updated = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<cron::Run>> {
+                let Some(run) = store.all_runs()?.into_iter().find(|run| run.id == run_id) else {
+                    return Ok(None);
+                };
+                store.cancel(&run.id)?;
+                Ok(store.all_runs()?.into_iter().find(|run| run.id == run.id))
+            }).await.map_err(|_| RpcError::internal("Cron cancel failed"))?.map_err(cron_rpc_error)?;
+            let Some(run) = updated else {
+                return Err(RpcError::new(4004, "not_found", "Run not found"));
+            };
+            self.scheduler_notify.notify_one();
+            return Ok(json!({"ok":true,"run_id":run.id,"job_id":run.job_id,
+                "status":cron_admission_status(&run.status),"run_status":cron_run_status(&run)}));
+        }
+        let wanted = optional_string(params, "job_id")?
+            .ok_or_else(|| RpcError::invalid("job_id, run_id, or session_id and admission_id, are required"))?.to_owned();
+        let store = self.scheduler.clone();
+        let cancelled = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<(String, Vec<String>)>> {
+            match cron_find_job(&store, &wanted) {
+                Ok(job) => {
+                    let live: Vec<String> = store.runs(&job.id)?.into_iter()
+                        .filter(|run| run.status.live()).map(|run| run.id).collect();
+                    for run_id in &live {
+                        store.cancel(run_id)?;
+                    }
+                    Ok(Some((job.id, live)))
+                }
+                Err(error) if error.to_string().starts_with("No such job") => Ok(None),
+                Err(error) => Err(error),
+            }
+        }).await.map_err(|_| RpcError::internal("Cron cancel failed"))?.map_err(cron_rpc_error)?;
+        let Some((job_id, run_ids)) = cancelled else {
+            return Err(RpcError::new(4004, "not_found", "Scheduled job not found"));
+        };
+        self.scheduler_notify.notify_one();
+        Ok(json!({"ok":true,"job_id":job_id,"cancelled":run_ids.len(),"run_ids":run_ids}))
+    }
+
+    /// Upstream `cron.recover` re-observes one firing by its request identity after
+    /// a restart, answering `status: "missing"` for a firing never admitted. With
+    /// no identity it scans for stuck Running runs and settles those whose chat is
+    /// missing or deleted, skipping uncertain admissions exactly like the scheduler.
+    async fn native_cron_recover(self: &Arc<Self>, params: &Value) -> RpcResult {
+        if params.get("job_id").is_some_and(|value| !value.is_null())
+            || params.get("request_id").is_some_and(|value| !value.is_null())
+        {
+            let job_id = optional_string(params, "job_id")?.filter(|value| !value.is_empty())
+                .ok_or_else(|| RpcError::invalid("job_id is required"))?.to_owned();
+            let request_id = optional_string(params, "request_id")?.filter(|value| !value.is_empty())
+                .ok_or_else(|| RpcError::invalid("request_id is required"))?.to_owned();
+            if let Some(extra) = params.get("extra_prompt")
+                && !extra.is_null() && extra.as_str().is_none()
+            {
+                return Err(RpcError::invalid("extra_prompt must be a string"));
+            }
+            let store = self.scheduler.clone();
+            let (job_id_for_find, request_for_find) = (job_id.clone(), request_id.clone());
+            let found = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<(cron::Run, Option<cron::Job>)>> {
+                let Some(run) = store.all_runs()?.into_iter()
+                    .find(|run| run.job_id == job_id_for_find && run.gateway_request_id.as_deref() == Some(request_for_find.as_str()))
+                else {
+                    return Ok(None);
+                };
+                let job = match run.gateway_job.as_ref().map(|job| (**job).clone()) {
+                    Some(job) => Some(job),
+                    None => store.jobs()?.into_iter().find(|job| job.id == run.job_id),
+                };
+                Ok(Some((run, job)))
+            }).await.map_err(|_| RpcError::internal("Cron recover failed"))?.map_err(cron_rpc_error)?;
+            let Some((run, job)) = found else {
+                return Ok(json!({"status":"missing","result":null}));
+            };
+            self.scheduler_notify.notify_one();
+            return Ok(cron_status_shape(&run, job.as_ref()));
+        }
+        let shared = self.clone();
+        let store = self.scheduler.clone();
+        let recovery = blocking(move || scheduler::recover_stuck_runs(&shared, &store)).await?;
+        self.scheduler_notify.notify_one();
+        Ok(json!({"status":"ok","scanned":recovery.scanned,"recovered":recovery.settled.len(),
+            "skipped_uncertain":recovery.skipped_uncertain.len(),
+            "settled_run_ids":recovery.settled,"skipped_run_ids":recovery.skipped_uncertain}))
+    }
+
     async fn manage_cron(self: &Arc<Self>, params: &Value) -> RpcResult {
         let store = self.scheduler.clone();
         let action = optional_string(params, "action")?.unwrap_or("list").to_owned();
@@ -2548,17 +2807,102 @@ impl Shared {
                 }
                 other => anyhow::bail!("Unknown cron action {other}"),
             };
-            let jobs: Vec<_> = store.jobs()?.into_iter().filter(|job| disabled || job.enabled).map(|job| json!({
-                "job_id":job.id,"name":job.name,"prompt_preview":job.prompt.chars().take(120).collect::<String>(),"model":job.model,"provider":job.provider,
-                "schedule":job.draft().schedule,"repeat":job.repeat.times,"deliver":job.deliver,"next_run_at":job.next_run_at,"last_run_at":job.last_run_at,
-                "last_status":job.last_status,"last_error":job.last_error,"enabled":job.enabled,"state":job.state,"paused_at":job.paused_at,"workdir":job.workdir,
-                "script":job.draft().script,
-            })).collect();
+            let jobs: Vec<_> = store.jobs()?.into_iter().filter(|job| disabled || job.enabled).map(|job| cron_job_row(&job)).collect();
             Ok(json!({"success":true,"count":jobs.len(),"jobs":jobs,"job_id":id,"gateway_running":true}))
         }).await?;
         self.scheduler_notify.notify_one();
         Ok(result)
     }
+}
+
+/// One `cron.manage` list row, shared with the native cron methods.
+fn cron_job_row(job: &cron::Job) -> Value {
+    json!({"job_id":job.id,"name":job.name,"prompt_preview":job.prompt.chars().take(120).collect::<String>(),"model":job.model,"provider":job.provider,
+        "schedule":job.draft().schedule,"repeat":job.repeat.times,"deliver":job.deliver,"next_run_at":job.next_run_at,"last_run_at":job.last_run_at,
+        "last_status":job.last_status,"last_error":job.last_error,"enabled":job.enabled,"state":job.state,"paused_at":job.paused_at,"workdir":job.workdir,
+        "script":job.draft().script})
+}
+
+fn cron_run_status(run: &cron::Run) -> Value {
+    serde_json::to_value(&run.status).unwrap_or(Value::Null)
+}
+
+/// Upstream admission vocabulary for a Mercury run: claimed is queued, running is
+/// started, everything else is terminal.
+fn cron_admission_status(status: &cron::RunStatus) -> &'static str {
+    match status {
+        cron::RunStatus::Claimed => "queued",
+        cron::RunStatus::Running => "started",
+        _ => "terminal",
+    }
+}
+
+fn cron_run_row(run: &cron::Run) -> Value {
+    json!({"run_id":run.id,"id":run.id,"job_id":run.job_id,"status":cron_run_status(run),
+        "admission_status":cron_admission_status(&run.status),"claimed_at":run.claimed_at,
+        "started_at":run.started_at,"finished_at":run.finished_at,"scheduled_instant":run.scheduled_instant,
+        "manual":run.manual,"output":run.output,"error":run.error,"cancel_requested":run.cancel_requested,
+        "session_id":run.gateway_session,"routine_session_id":run.gateway_routine_session,
+        "request_id":run.gateway_request_id,"delivery":run.delivery})
+}
+
+/// The upstream `run_job` tuple once terminal: `[ok, "", text, error]`.
+fn cron_upstream_result(run: &cron::Run) -> Value {
+    match &run.status {
+        cron::RunStatus::Completed => json!([true, "", run.output, ""]),
+        cron::RunStatus::Failed => json!([false, "", "", run.error.clone().unwrap_or_default()]),
+        cron::RunStatus::Cancelled => json!([false, "", "", "cancelled"]),
+        cron::RunStatus::Interrupted => json!([false, "", "", "interrupted"]),
+        cron::RunStatus::Skipped => json!([false, "", "", "skipped"]),
+        cron::RunStatus::Claimed | cron::RunStatus::Running => Value::Null,
+    }
+}
+
+/// The upstream `CronStatusResult` shape for one run, with Mercury's job and run
+/// rows alongside (the shape allows extra properties).
+fn cron_status_shape(run: &cron::Run, job: Option<&cron::Job>) -> Value {
+    json!({"status":cron_admission_status(&run.status),"result":cron_upstream_result(run),
+        "job_flags":{}, "progress_at":null, "job":job.map(cron_job_row),
+        "job_id":run.job_id,"run_id":run.id,"session_id":run.gateway_session,
+        "admission_id":run.id,"run":cron_run_row(run)})
+}
+
+fn cron_rpc_error(error: anyhow::Error) -> RpcError {
+    let message = error.to_string();
+    if message.contains("not found") || message.contains("No such job") || message.contains("Run no longer exists") {
+        RpcError::new(4004, "not_found", message)
+    } else if message.contains("Invalid trigger identity") || message.contains("already has a running occurrence") {
+        RpcError::invalid(message)
+    } else {
+        RpcError::internal(message)
+    }
+}
+
+/// An ID names one job; a name shared by several is refused rather than guessed,
+/// exactly as `cron.manage` resolves `name`.
+fn cron_find_job(store: &cron::Store, wanted: &str) -> anyhow::Result<cron::Job> {
+    let jobs = store.jobs()?;
+    if let Some(job) = jobs.iter().find(|job| job.id == wanted) {
+        return Ok(job.clone());
+    }
+    let named: Vec<_> = jobs.iter().filter(|job| job.name == wanted).collect();
+    match named.as_slice() {
+        [job] => Ok((*job).clone()),
+        [] => anyhow::bail!("No such job"),
+        named => anyhow::bail!("Several jobs are named {wanted}; use one of their IDs: {}",
+            named.iter().map(|job| job.id.as_str()).collect::<Vec<_>>().join(", ")),
+    }
+}
+
+fn cron_admission(store: &cron::Store, admission_id: &str) -> anyhow::Result<Option<(cron::Run, Option<cron::Job>)>> {
+    let Some(run) = store.all_runs()?.into_iter().find(|run| run.id == admission_id) else {
+        return Ok(None);
+    };
+    let job = match run.gateway_job.as_ref().map(|job| (**job).clone()) {
+        Some(job) => Some(job),
+        None => store.jobs()?.into_iter().find(|job| job.id == run.job_id),
+    };
+    Ok(Some((run, job)))
 }
 
 /// The profile setting a `tools.configure` name toggles: the local toolsets
@@ -4071,6 +4415,206 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_cron_submit_status_and_cancel_match_the_admission_contract() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+        let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+        let local = peer(true);
+        let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &local).await;
+
+        // Draft form: creates the job a `cron.manage` list then shows.
+        let created = call("cron.submit", json!({"name":"daily","prompt":"report","schedule":"0 9 * * *"})).await.unwrap();
+        let job_id = created["job_id"].as_str().unwrap().to_owned();
+        assert_eq!(created["id"], job_id);
+        assert_eq!(created["job"]["name"], "daily");
+        let listed = call("cron.manage", json!({"action":"list"})).await.unwrap();
+        assert!(listed["jobs"].as_array().unwrap().iter().any(|job| job["job_id"] == job_id));
+
+        let empty = call("cron.status", json!({"job_id":job_id})).await.unwrap();
+        assert_eq!(empty["status"], "missing");
+        assert_eq!(empty["runs"].as_array().unwrap().len(), 0);
+        assert_eq!(empty["job"]["job_id"], job_id);
+
+        let missing = call("cron.status", json!({"job_id":"no-such-job"})).await.unwrap_err();
+        assert_eq!(missing.code, 4004, "{}", missing.message);
+
+        // Admission form: one firing under the caller's request identity.
+        let admitted = call("cron.submit", json!({"job_id":job_id,"request_id":"req-1","extra_prompt":null})).await.unwrap();
+        let admission_id = admitted["admission_id"].as_str().unwrap().to_owned();
+        let session_id = admitted["session_id"].as_str().unwrap().to_owned();
+        assert_eq!(admitted["run_id"], admission_id);
+        let again = call("cron.submit", json!({"job_id":job_id,"request_id":"req-1","extra_prompt":null})).await.unwrap();
+        assert_eq!(again["admission_id"], admission_id, "the same request identity admits once");
+
+        let observed = call("cron.status", json!({"session_id":session_id,"admission_id":admission_id})).await.unwrap();
+        assert!(matches!(observed["status"].as_str().unwrap(), "queued" | "started" | "terminal"));
+        assert_eq!(observed["job"]["job_id"], job_id);
+        // Nothing listens at the fixture address, so the run settles terminal.
+        let terminal = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let status = call("cron.status", json!({"job_id":job_id})).await.unwrap();
+                if status["status"] == "terminal" { break status; }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }).await.unwrap();
+        assert!(terminal["result"].is_array());
+
+        // Cancelling a terminal admission leaves it terminal, in upstream shape.
+        assert_eq!(call("cron.cancel", json!({"session_id":session_id,"admission_id":admission_id})).await.unwrap(), json!({"ok":true}));
+        assert_eq!(call("cron.status", json!({"job_id":job_id})).await.unwrap()["status"], "terminal");
+        // A mismatched session or unknown admission is permission_denied, as upstream.
+        assert_eq!(call("cron.status", json!({"session_id":"other","admission_id":admission_id})).await.unwrap_err().code, 4403);
+        assert_eq!(call("cron.cancel", json!({"session_id":session_id,"admission_id":"unknown"})).await.unwrap_err().code, 4403);
+
+        // Wrong peer: reads pass, writes need the private local client, like cron.manage.
+        let other = peer(false);
+        assert!(gateway.shared.dispatch("cron.status", &json!({"job_id":job_id}), &other).await.is_ok());
+        for (method, params) in [
+            ("cron.submit", json!({"name":"x","prompt":"y","schedule":"0 9 * * *"})),
+            ("cron.cancel", json!({"run_id":admission_id})),
+            ("cron.recover", json!({})),
+        ] {
+            assert_eq!(gateway.shared.dispatch(method, &params, &other).await.unwrap_err().code, 4403, "{method}");
+        }
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_cron_cancel_settles_a_queued_run_and_leaves_terminal_runs() {
+        use hermes_engine::cron::{Outcome, RunStatus};
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+        let mut gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+        // Hold the scheduler itself so the queued claim cannot start before the cancel lands.
+        let original = gateway.scheduler_task.take().unwrap();
+        original.abort();
+        let _ = original.await;
+        let local = peer(true);
+        let store = &gateway.shared.scheduler;
+        let job = store.create(cron::Draft { prompt: "queued".into(), paused: true, ..Default::default() }, chrono::Utc::now()).unwrap();
+        let claim = store.claim_gateway_now(&job.id, "cancel-queued", chrono::Utc::now()).unwrap();
+        let cancelled = gateway.shared.dispatch("cron.cancel", &json!({"run_id":claim.run.id}), &local).await.unwrap();
+        assert_eq!(cancelled["ok"], true);
+        assert!(store.runs(&job.id).unwrap()[0].cancel_requested);
+        // Restart the loop: it observes the latch and settles the queued run cancelled.
+        let restarted = scheduler::start(gateway.shared.clone(), store.clone());
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if store.runs(&job.id).unwrap()[0].status == RunStatus::Cancelled { break; }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.unwrap();
+
+        let done = store.create(cron::Draft { prompt: "done".into(), paused: true, ..Default::default() }, chrono::Utc::now()).unwrap();
+        let finished = store.claim_gateway_now(&done.id, "already-done", chrono::Utc::now()).unwrap();
+        store.finish(&finished, Outcome::Completed { output: "done".into() }, chrono::Utc::now()).unwrap();
+        let after = gateway.shared.dispatch("cron.cancel", &json!({"run_id":finished.run.id}), &local).await.unwrap();
+        assert_eq!(after["status"], "terminal");
+        assert_eq!(store.runs(&done.id).unwrap()[0].status, RunStatus::Completed);
+
+        assert_eq!(gateway.shared.dispatch("cron.cancel", &json!({"run_id":"unknown-run"}), &local).await.unwrap_err().code, 4004);
+        restarted.abort();
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_cron_recover_settles_stuck_runs_and_skips_uncertain_admissions() {
+        use axum::{Json, Router, routing::post};
+        use hermes_engine::cron::RunStatus;
+        use tokio::net::TcpListener;
+
+        async fn model(Json(_request): Json<Value>) -> Json<Value> {
+            Json(json!({"choices":[{"message":{"content":"done"}}]}))
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, Router::new().route("/v1/chat/completions", post(model))).await.unwrap();
+        });
+        let config = Config { base_url: base, model: "fixture".into(), api_key: String::new(), ..Default::default() };
+        let mut gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+        // The scan must not race the live loop; drive the store directly, as scheduler tests do.
+        let scheduler_task = gateway.scheduler_task.take().unwrap();
+        scheduler_task.abort();
+        let _ = scheduler_task.await;
+        let local = peer(true);
+        let store = &gateway.shared.scheduler;
+        let now = chrono::Utc::now();
+
+        // Stuck: chat bound, then deleted.
+        let deleted_job = store.create(cron::Draft { prompt: "deleted".into(), paused: true, ..Default::default() }, now).unwrap();
+        let deleted = store.claim_gateway_now(&deleted_job.id, "recover-deleted", now).unwrap();
+        let deleted_chat = gateway.shared.library.create_background_session("Run chat", "recover-deleted", |_| Ok(())).unwrap();
+        store.bind_gateway_session(&deleted.run.id, &deleted_chat.id).unwrap();
+        store.begin(&deleted, now).unwrap();
+        gateway.shared.library.set_session_flags(&deleted_chat.id, Some(true), None).unwrap();
+        gateway.shared.library.delete_archived(&deleted_chat.id).unwrap();
+
+        // Stuck: running with no chat ever bound.
+        let unbound_job = store.create(cron::Draft { prompt: "unbound".into(), paused: true, ..Default::default() }, now).unwrap();
+        let unbound = store.claim_gateway_now(&unbound_job.id, "recover-unbound", now).unwrap();
+        store.begin(&unbound, now).unwrap();
+
+        // Uncertain: a saved admission still started, mirroring the scheduler fixture.
+        let uncertain_job = store.create(cron::Draft { prompt: "scheduled".into(), paused: true, ..Default::default() }, now).unwrap();
+        let uncertain = store.claim_gateway_now(&uncertain_job.id, "recover-uncertain", now).unwrap();
+        let workspace = dir.path().canonicalize().unwrap();
+        let chat = gateway.shared.library.create_background_session(
+            "Run · scheduled", &format!("scheduled-run:{}", uncertain.run.id),
+            |summary| Settings { source: "scheduled".into(), cwd: Some(workspace.clone()), model: Some("fixture".into()), ..Default::default() }.save(&summary.directory)).unwrap();
+        store.bind_gateway_session(&uncertain.run.id, &chat.id).unwrap();
+        let session = gateway.shared.session(&chat.id).await.unwrap();
+        store.begin(&uncertain, now).unwrap();
+        let submission = format!("cron:{}", uncertain.run.id);
+        gateway.shared.submit_background(session.clone(), "scheduled".into(), submission.clone(), false, false).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while gateway.shared.submission_receipt(&session, &submission).is_none_or(|receipt| receipt["status"] != "terminal") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        let workers = std::mem::take(&mut *lock(&gateway.shared.turns));
+        for worker in workers { worker.await.unwrap(); }
+        let path = session.dir.clone();
+        gateway.shared.sessions.lock().await.remove(&chat.id);
+        drop(session);
+        let mut record = hermes_engine::conversation_json(&path).unwrap().unwrap();
+        record["authority"]["receipts"][0]["status"] = json!("started");
+        record["authority"]["receipts"][0]["outcome"] = Value::Null;
+        record["authority"]["receipts"][0]["result"] = Value::Null;
+        record["turns"][0]["status"] = json!({"state":"running"});
+        hermes_engine::restore_conversation(&path, record.clone()).unwrap();
+
+        let recovered = gateway.shared.dispatch("cron.recover", &json!({}), &local).await.unwrap();
+        assert_eq!(recovered["recovered"], 2, "{recovered}");
+        assert_eq!(recovered["skipped_uncertain"], 1, "{recovered}");
+        let settled: Vec<&str> = recovered["settled_run_ids"].as_array().unwrap().iter().map(|id| id.as_str().unwrap()).collect();
+        assert!(settled.contains(&deleted.run.id.as_str()) && settled.contains(&unbound.run.id.as_str()));
+        let deleted_run = store.runs(&deleted_job.id).unwrap().into_iter().next().unwrap();
+        assert_eq!(deleted_run.status, RunStatus::Failed);
+        assert!(deleted_run.error.unwrap().contains("chat was deleted"));
+        let unbound_run = store.runs(&unbound_job.id).unwrap().into_iter().next().unwrap();
+        assert_eq!(unbound_run.status, RunStatus::Failed);
+        assert!(unbound_run.error.unwrap().contains("before this run's chat was bound"));
+        assert_eq!(store.runs(&uncertain_job.id).unwrap()[0].status, RunStatus::Running, "uncertain admission untouched");
+        assert_eq!(hermes_engine::conversation_json(&path).unwrap().unwrap(), record);
+
+        // Upstream form: re-observe by request identity, or answer missing.
+        let observed = gateway.shared.dispatch("cron.recover",
+            &json!({"job_id":uncertain_job.id,"request_id":"recover-uncertain","extra_prompt":null}), &local).await.unwrap();
+        assert_eq!(observed["status"], "started");
+        assert_eq!(observed["admission_id"], uncertain.run.id);
+        assert_eq!(observed["job"]["job_id"], uncertain_job.id);
+        let missing = gateway.shared.dispatch("cron.recover",
+            &json!({"job_id":deleted_job.id,"request_id":"never-admitted","extra_prompt":null}), &local).await.unwrap();
+        assert_eq!(missing, json!({"status":"missing","result":null}));
+
+        gateway.shutdown().await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn a_chat_reopens_after_its_profile_folder_moves() {
         let dir = tempfile::tempdir().unwrap();
         let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
@@ -4270,6 +4814,7 @@ mod tests {
             "free_tier.challenge_result", "display.start", "display.lease.acquire",
         ];
         let exercised_with_arguments = [
+            "cron.cancel", "cron.recover", "cron.status", "cron.submit",
             "bot_relay.cancel", "bot_relay.deliver", "bot_relay.reply", "bot_relay.settle",
             "config.get", "config.set", "tools.configure",
             "profiles.configure", "profiles.create", "profiles.get_asset", "profiles.set_asset", "projects.archive", "projects.create", "projects.delete", "projects.project_sessions", "projects.update", "projects.get",

@@ -19,6 +19,7 @@ pub(super) fn starts_operation(method: &str, action: Option<&str>) -> bool {
         | "llm.oneshot"
         | "file.attach"
         | "cron.chat"
+        | "cron.submit"
         | "session.create"
         | "session.branch"
         | "session.branch_whole"
