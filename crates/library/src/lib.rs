@@ -4,6 +4,7 @@
 //! returned by [`Library::session_dir`] with `hermes_engine::Session` and call
 //! [`Library::touch_session`] after a turn to refresh its title and activity time.
 mod bots;
+mod branches;
 pub mod webhooks;
 pub mod profiles;
 pub mod memory_plugin;
@@ -11,7 +12,11 @@ mod import;
 mod lifecycle;
 mod native_backup;
 
-pub use import::{HermesArchive, HermesHistory, HermesMessage, HermesSession, ImportReport};
+pub use import::{
+    Disposition, HermesArchive, HermesHistory, HermesMessage, HermesSession, ImportPreview,
+    ImportReport, PreviewItem, PreviewKind, ProfileImportReport, preview_hermes_profile,
+};
+pub use branches::BranchOrigin;
 pub use bots::{Bot, BotDeletion, Group, RegisteredBot, RosterAudience, BOT_CHAT_TITLE};
 pub use lifecycle::{ArchiveFilter, HistorySearchHit, HistorySearchPage, MemoryDeletionSource, SessionQuery, UnknownSearchProject};
 pub use native_backup::{NativeBackupPlan, NativeBackupSummary, NativeRestoreReport, inspect_native_backup};
@@ -114,6 +119,9 @@ struct SessionRecord {
     archived: bool,
     #[serde(default)]
     pinned: bool,
+    /// The conversation this one was branched from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    branched_from: Option<BranchOrigin>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -612,6 +620,7 @@ impl Library {
             source,
             archived: false,
             pinned: false,
+            branched_from: None,
         }
     }
 

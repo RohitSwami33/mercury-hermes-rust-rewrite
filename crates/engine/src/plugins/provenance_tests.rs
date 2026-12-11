@@ -451,3 +451,30 @@ def register(ctx):
     );
     runtime.close().await.unwrap();
 }
+
+#[test]
+fn ids_with_underscores_install_apart_from_their_hyphenated_twin() {
+    let fixture = tempfile::tempdir().unwrap();
+    let profile = fixture.path().join("profile");
+    fs::create_dir_all(profile.join("plugins")).unwrap();
+    let mut records = vec![];
+    for name in ["hermes_otel", "hermes-otel"] {
+        let source = fixture.path().join(format!("source-{name}"));
+        fs::create_dir_all(&source).unwrap();
+        fs::write(
+            source.join("plugin.json"),
+            json!({"name": name, "version": "1.0.0"}).to_string(),
+        )
+        .unwrap();
+        let catalog = CatalogEntry { name: name.into(), ..entry(&"6".repeat(40), "") };
+        records.push(install_checkout(&profile, &catalog, &source, None, |_, _| unreachable!()).unwrap());
+    }
+    let names: Vec<_> = installed(&profile).unwrap().into_iter().map(|plugin| plugin.name).collect();
+    assert_eq!(names, ["hermes_otel", "hermes-otel"]);
+    assert!(profile.join("plugins/hermes_otel/plugin.json").is_file());
+    assert!(profile.join("plugins/hermes-otel/plugin.json").is_file());
+    for record in &records {
+        assert_eq!(provenance_status(&profile, record).state, ProvenanceState::Trusted, "{}", record.name);
+    }
+
+}

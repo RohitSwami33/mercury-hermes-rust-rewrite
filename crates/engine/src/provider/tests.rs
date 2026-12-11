@@ -3419,3 +3419,41 @@ mod commandcode_live_tests {
         }
     }
 }
+
+#[tokio::test]
+async fn a_stream_without_a_content_type_is_read_and_a_named_other_type_is_refused() {
+    fn reply(content_type: Option<&'static str>) -> Response {
+        let mut response = Response::builder();
+        if let Some(value) = content_type {
+            response = response.header("content-type", value);
+        }
+        response.body(Body::from(OPENAI_TEXT)).unwrap()
+    }
+    for (content_type, accepted) in [
+        (None, true),
+        (Some("application/octet-stream"), true),
+        (Some("Text/Event-Stream; charset=utf-8"), true),
+        (Some("application/json"), false),
+        (Some("text/html; charset=utf-8"), false),
+    ] {
+        let router = Router::new().route("/v1/chat/completions", post(move || async move { reply(content_type) }));
+        let (base, server) = serve(router).await;
+        let provider = Provider::new(config(format!("{base}/v1"))).unwrap();
+        let mut text = String::new();
+        let result = provider
+            .stream(user_messages(), |delta| {
+                text.push_str(delta);
+                Ok(())
+            })
+            .await;
+        if accepted {
+            result.unwrap_or_else(|error| panic!("{content_type:?}: {error:#}"));
+            assert_eq!(text, "Hello", "{content_type:?}");
+        } else {
+            let error = format!("{:#}", result.unwrap_err());
+            assert!(error.contains("did not return a server-sent event stream"), "{content_type:?}: {error}");
+            assert!(error.contains(content_type.unwrap().split(';').next().unwrap()), "names what came back: {error}");
+        }
+        server.abort();
+    }
+}

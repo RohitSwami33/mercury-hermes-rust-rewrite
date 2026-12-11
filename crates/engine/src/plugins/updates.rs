@@ -478,6 +478,27 @@ mod tests {
     }
 
     #[test]
+    fn catalog_ids_with_underscores_are_offered_and_updated_exactly() {
+        let (live_rows, _) = parse_live(&live(serde_json::json!([
+            {"name": "hermes_otel", "repo": "https://github.com/a/b", "sha": sha('a')},
+            {"name": "hermes-otel", "repo": "https://github.com/a/c", "sha": sha('b')},
+            {"name": "_hidden", "repo": "https://github.com/a/d", "sha": sha('c')},
+        ]), serde_json::json!([]))).unwrap();
+        assert_eq!(live_rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["hermes_otel", "hermes-otel"]);
+        let bundled_rows = parse(&gz(serde_json::json!([
+            ["hermes_otel", "", "", "", "", "https://github.com/a/b", sha('2'), ""],
+            ["hermes-otel", "", "", "", "", "https://github.com/a/b", sha('1'), ""],
+        ]))).unwrap();
+        assert_eq!(bundled_rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["hermes_otel", "hermes-otel"]);
+
+        let home = tempfile::tempdir().unwrap();
+        write_installed(home.path(), &[record("hermes_otel", &sha('1'), true), record("hermes-otel", &sha('1'), true)]);
+        let outcomes = update_all(home.path(), &bundled_rows, |_, entry, _| Ok(record(&entry.name, &entry.sha, true))).unwrap();
+        assert_eq!(outcomes, [Outcome::Updated { name: "hermes_otel".into(), from: sha('1'), to: sha('2') }],
+            "only the ID whose pin moved is updated; its hyphenated twin is a different plugin");
+    }
+
+    #[test]
     fn the_published_catalog_keeps_every_system_and_drops_hidden_and_withdrawn_plugins() {
         let elsewhere = if host_platform() == "windows" { "linux" } else { "windows" };
         let (rows, withdrawn) = parse_live(&live(serde_json::json!([

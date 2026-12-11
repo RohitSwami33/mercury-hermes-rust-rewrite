@@ -60,6 +60,7 @@ pub mod cron;
 pub mod checkpoint;
 mod provider;
 mod prompt_snapshot;
+mod project_instructions;
 pub mod inference;
 mod context;
 mod turn_controls;
@@ -873,13 +874,20 @@ impl Session {
                 } else {
                     std::fs::read_to_string(self.profile_root.join("SOUL.md")).unwrap_or_default()
                 };
-                let mut host = self.system_instructions(input, soul.trim());
+                // Read when the prompt is pinned, so the conversation keeps them until a refresh.
+                // A restricted turn is text-only, so it never sees them either.
+                let project = (input != SessionInput::TextOnly)
+                    .then(|| project_instructions::load(self.tools.workspace_root()))
+                    .flatten()
+                    .map(|section| format!("\n\n{section}"))
+                    .unwrap_or_default();
+                let mut host = self.system_instructions(input, soul.trim()) + &project;
                 redact_system(&mut host, self.settings.redact_secrets, provider.config());
                 if let Some(ego) = &ego
                     && let Some(identity) = native_ego::approved_identity(ego, &self.profile_root, provider.config()).await
                 {
                     candidate.host_system = Some(host);
-                    candidate.system = self.system_instructions(input, &format!("[Approved profile Identity]\n{identity}"));
+                    candidate.system = self.system_instructions(input, &format!("[Approved profile Identity]\n{identity}")) + &project;
                     redact_system(&mut candidate.system, self.settings.redact_secrets, provider.config());
                 } else {
                     candidate.system = host;
