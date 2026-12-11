@@ -20,6 +20,7 @@ mod provenance;
 mod python_packages;
 mod runtime;
 pub mod updates;
+mod desktop;
 #[cfg(test)]
 mod provenance_tests;
 pub use provenance::{
@@ -205,9 +206,11 @@ fn save(root: &Path, list: &[Installed]) -> Result<()> {
     Ok(())
 }
 
+/// A plugin ID as the catalog publishes it. Upstream IDs such as `hermes_otel` use underscores, and
+/// an ID is kept exactly: `hermes_otel` and `hermes-otel` are different plugins.
 pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 64 && !name.contains("--") && !name.contains("..")
-        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.' | b'_'))
         && name.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
 }
 fn inside(base: &Path, relative: &str) -> Option<PathBuf> {
@@ -1017,15 +1020,41 @@ fn package_skills(root: &Path) -> Vec<(String, String)> {
     skills
 }
 
+/// A stock Desktop plugin with no Python part. Mercury shows its desktop part as a page; one that
+/// only draws where Mercury cannot is refused, with what it needs, before anything is installed.
+fn desktop_package(root: &Path, yaml: &str) -> Result<Package> {
+    let parts = desktop::parts(root).context("This Python plugin has no __init__.py")?;
+    let name = yaml_field(yaml, "name");
+    ensure!(valid_name(&name), "plugin.yaml has no valid name");
+    let label = Some(yaml_field(yaml, "label")).filter(|label| !label.trim().is_empty()).unwrap_or_else(|| name.clone());
+    if !parts.has_page() {
+        let needs: Vec<&str> = parts.unsupported.iter().map(String::as_str).collect();
+        bail!(
+            "{label} is a Hermes Desktop plugin that adds {} to the app, which Mercury cannot show yet. Nothing was installed",
+            if needs.is_empty() { "nothing Mercury can show as a page".to_owned() } else { needs.join(", ") }
+        );
+    }
+    Ok(Package {
+        name,
+        version: yaml_field(yaml, "version"),
+        description: yaml_field(yaml, "description"),
+        skills: package_skills(root),
+        servers: BTreeMap::new(),
+        python_dependencies: vec![],
+    })
+}
+
 fn read_package(root: &Path) -> Result<Package> {
     let manifest_path = root.join("plugin.json");
     if !manifest_path.is_file() {
         let yaml = ["plugin.yaml", "plugin.yml"].iter().map(|f| root.join(f)).find(|f| f.is_file());
         let Some(yaml) = yaml else { bail!("This repository has no plugin.json or plugin.yaml at the pinned commit") };
-        ensure!(root.join("__init__.py").is_file(), "This Python plugin has no __init__.py");
         let text = fs::read_to_string(&yaml)?;
+        if !root.join("__init__.py").is_file() {
+            return desktop_package(root, &text);
+        }
         let name = yaml_field(&text, "name");
-        ensure!(valid_name(&name.replace('_', "-")), "plugin.yaml has no valid name");
+        ensure!(valid_name(&name), "plugin.yaml has no valid name");
         let mut servers = std::collections::BTreeMap::new();
         servers.insert("python".to_owned(), Server::Python);
         let mut python_dependencies = yaml_list(&text, "python_dependencies");
@@ -1511,7 +1540,41 @@ mod tests {
         assert_eq!(package.servers.keys().collect::<Vec<_>>(), ["python"]);
         assert!(inside(&pkg, "../etc").is_none() && inside(&pkg, "/etc").is_none() && inside(&pkg, "plugins/mcp").is_some());
         assert!(!valid_name("../x") && valid_name("aave-mcp"));
+        assert!(valid_name("hermes_otel") && !valid_name("_hidden") && !valid_name("Hermes_Otel"));
     }
+    #[test]
+    fn stock_desktop_plugins_install_as_pages_or_say_what_mercury_cannot_show() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = |name: &str, yaml: &str, desktop: Option<&str>, python: bool| {
+            let root = dir.path().join(name);
+            fs::create_dir_all(root.join("desktop")).unwrap();
+            fs::write(root.join("plugin.yaml"), yaml).unwrap();
+            if let Some(source) = desktop { fs::write(root.join("desktop/plugin.js"), source).unwrap(); }
+            if python { fs::write(root.join("__init__.py"), "def register(ctx): pass\n").unwrap(); }
+            root
+        };
+        // A composer-only plugin, like the bundled Quick prompts: refused before anything installs.
+        let composer = package("composer", "name: quick-prompts\nlabel: Quick prompts\nversion: 0.1.0\n",
+            Some("ctx.register({ id: 'row', area: 'composer.top', render })\nctx.registerSettingsPage?.({ id: 'settings' })"), false);
+        let error = format!("{:#}", read_package(&composer).err().unwrap());
+        assert!(error.contains("Quick prompts") && error.contains("composer.top") && error.contains("Nothing was installed"), "{error}");
+        assert!(!error.contains("__init__.py"), "{error}");
+
+        // A standalone page installs with no server to run.
+        let page = package("page", "name: page-kit\nversion: 1.0.0\n", Some("ctx.register({ area: ROUTES_AREA, render })"), false);
+        let read = read_package(&page).unwrap();
+        assert_eq!((read.name.as_str(), read.version.as_str()), ("page-kit", "1.0.0"));
+        assert!(read.servers.is_empty() && read.python_dependencies.is_empty());
+
+        // A backend with a composer part keeps its supported backend.
+        let mixed = package("mixed", "name: mixed-kit\n", Some("ctx.register({ area: 'composer.top' })"), true);
+        assert_eq!(read_package(&mixed).unwrap().servers.keys().collect::<Vec<_>>(), ["python"]);
+
+        // With neither part, the missing Python entry point is still the reason.
+        let neither = package("neither", "name: empty-kit\n", None, false);
+        assert!(format!("{:#}", read_package(&neither).err().unwrap()).contains("__init__.py"));
+    }
+
     #[tokio::test]
     async fn an_enabled_plugin_runs_its_stdio_server_and_a_disabled_one_does_not() {
         let root = tempfile::tempdir().unwrap();

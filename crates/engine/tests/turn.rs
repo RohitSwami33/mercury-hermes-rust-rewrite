@@ -1411,3 +1411,51 @@ async fn ineligible_turns_refuse_forced_managed_skill_proposals() {
     }));
     server.abort();
 }
+
+/// Each conversation pins the project instructions of its own workspace when
+/// its prompt is first built. A later edit reaches new conversations, while a
+/// running or resumed one keeps a stable prompt.
+#[tokio::test]
+async fn conversations_pin_the_instructions_of_their_own_worktree() {
+    async fn capture(State(requests): State<Requests>, Json(body): Json<Value>) -> Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>> {
+        requests.lock().unwrap().push(body);
+        let chunks = [json!({"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}]}), json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})];
+        Sse::new(stream::iter(chunks.into_iter().map(|d| Ok(SseEvent::default().data(d.to_string()))).chain(std::iter::once(Ok(SseEvent::default().data("[DONE]"))))))
+    }
+    let seen = Requests::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let app = Router::new().route("/v1/chat/completions", post(capture)).with_state(seen.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url, api_key: String::new(), model: "fixture".into() };
+    let root = tempdir().unwrap();
+    let profile = root.path().join("profile");
+    std::fs::create_dir_all(&profile).unwrap();
+    let mut worktrees = Vec::new();
+    for name in ["main", "feature"] {
+        let tree = root.path().join(name);
+        std::fs::create_dir_all(tree.join(".git")).unwrap();
+        std::fs::write(tree.join("AGENTS.md"), format!("Instructions for the {name} worktree.")).unwrap();
+        worktrees.push(tree);
+    }
+    async fn ask(chat: &std::path::Path, workspace: &std::path::Path, profile: &std::path::Path, config: &Config) {
+        let mut session = Session::open_for_profile(chat, Some(workspace), profile).unwrap();
+        let (tx, rx) = async_channel::unbounded();
+        let config = config.clone();
+        let run = tokio::spawn(async move { session.turn(config, "hello".into(), tx, CancellationToken::new()).await.unwrap(); });
+        while rx.recv().await.is_ok() {}
+        run.await.unwrap();
+    }
+    let system = |index: usize| seen.lock().unwrap()[index]["messages"][0]["content"].as_str().unwrap().to_owned();
+    for (index, tree) in worktrees.iter().enumerate() {
+        ask(&root.path().join(format!("chat-{index}")), tree, &profile, &config).await;
+    }
+    assert!(system(0).contains("Instructions for the main worktree.") && !system(0).contains("feature worktree"));
+    assert!(system(1).contains("Instructions for the feature worktree.") && !system(1).contains("main worktree"));
+
+    std::fs::write(worktrees[0].join("AGENTS.md"), "Edited main instructions.").unwrap();
+    ask(&root.path().join("chat-0"), &worktrees[0], &profile, &config).await;
+    assert_eq!(system(2), system(0), "a resumed conversation keeps its pinned instructions");
+    ask(&root.path().join("chat-2"), &worktrees[0], &profile, &config).await;
+    assert!(system(3).contains("Edited main instructions."), "a new conversation reads the edit");
+}

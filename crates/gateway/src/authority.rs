@@ -445,6 +445,20 @@ impl Authority {
         cancelled
     }
 
+    /// Rewrites the prompt of a goal wakeup that has not started, so it carries
+    /// the criteria as they are now rather than when it was queued.
+    pub(super) fn refresh_queued_loop_prompts(&mut self) {
+        let Some(state) = &self.session_loop else { return };
+        for receipt in &mut self.receipts {
+            if let Some(occurrence) = receipt.loop_occurrence.as_ref()
+                && occurrence.loop_id == state.id
+                && matches!(receipt.status.as_str(), "queued" | "parked")
+            {
+                receipt.text = state.wake_prompt(occurrence);
+            }
+        }
+    }
+
     pub(super) fn park_queued(&mut self) {
         for receipt in self.receipts.iter_mut().filter(|receipt| receipt.status == "queued") {
             receipt.status = "parked".into();

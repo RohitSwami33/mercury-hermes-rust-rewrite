@@ -41,7 +41,20 @@ async fn answer(State(model): State<Arc<Model>>, Json(request): Json<Value>) -> 
         model.holding.store(true, Ordering::SeqCst);
         model.release.notified().await;
     }
-    let content = if text.starts_with("Evaluate this session loop stop condition.") {
+    let content = if let Some(input) = text.strip_prefix("Evaluate this session goal.\n") {
+        // Echo the revision and find every criterion met, as a judge reading a
+        // reply with evidence for all of them would.
+        let input: Value = serde_json::from_str(input).unwrap();
+        let met: Vec<_> = input["criteria"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|criterion| json!({"criterion":criterion["criterion"],"evidence":"fixture output"}))
+            .collect();
+        json!({"verdict":"complete","revision":input["revision"],"met":met,"reason":"Fixture evidence"})
+            .to_string()
+            .leak()
+    } else if text.starts_with("Evaluate this session loop stop condition.") {
         r#"{"verdict":"complete","reason":"The fixture condition was met"}"#
     } else if text.contains("marker fixture") {
         "Finished.\nLOOP_COMPLETE"
@@ -451,6 +464,83 @@ async fn an_until_verdict_completes_without_adding_a_judge_turn() {
             .unwrap();
         assert!(judge.contains("the fixture is ready"), "{judge}");
     }
+    client.close();
+    owner.stop().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_goal_records_evidence_for_each_criterion_and_survives_restart() {
+    let (model, config, server) = fixture().await;
+    let root = TempDir::new().unwrap();
+    let (gateway, owner) = start(&root, &config).await;
+    let client = connect(&owner).await;
+    let created = client.request("session.create", json!({})).await.unwrap();
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+    client
+        .request(
+            "prompt.submit",
+            json!({"session_id":sid,"text":"hold user turn"}),
+        )
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        while !model.holding.load(Ordering::SeqCst) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let goal = command(&client, &sid, "/goal ship the fixture").await;
+    assert_eq!(goal["goal"]["criteria"][0]["text"], "ship the fixture");
+    let revised = command(&client, &sid, "/subgoal the fixture tests pass").await;
+    assert_eq!(revised["id"], goal["id"]);
+    assert_eq!(revised["goal"]["revision"], 2);
+
+    let other = connect(&owner).await;
+    other
+        .request("session.resume", json!({"session_id":sid}))
+        .await
+        .unwrap();
+    let seen = command(&other, &sid, "/goal status").await;
+    assert_eq!(seen["goal"]["criteria"], revised["goal"]["criteria"]);
+    other.close();
+
+    model.release.notify_one();
+    let done = wait_status(&client, &sid, "completed", 1).await;
+    let criteria = done["goal"]["criteria"].as_array().unwrap();
+    assert_eq!(criteria.len(), 2);
+    assert!(criteria.iter().all(|criterion| criterion["evidence"]["wakeup"] == 1));
+    {
+        let requests = model.requests.lock().unwrap();
+        let wakeup = requests[1]["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(wakeup.contains("2. [open] the fixture tests pass"), "{wakeup}");
+    }
+    client.close();
+    owner.stop().await.unwrap();
+    drop(gateway);
+
+    let (_gateway, owner) = start(&root, &config).await;
+    let client = connect(&owner).await;
+    client
+        .request("session.resume", json!({"session_id":sid}))
+        .await
+        .unwrap();
+    let restored = command(&client, &sid, "/goal").await;
+    assert_eq!(restored["goal"], done["goal"]);
+    assert_eq!(restored["status"], "completed");
+    let cleared = command(&client, &sid, "/goal clear").await;
+    assert_eq!(cleared["status"], "stopped");
+    let refused = client
+        .request(
+            "slash.exec",
+            json!({"session_id":sid,"command":"/subgoal one more"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.reason(), Some("goal_inactive"));
     client.close();
     owner.stop().await.unwrap();
     server.abort();

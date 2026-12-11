@@ -33,6 +33,8 @@ pub(super) enum Action {
     CronResume,
     CronRemove,
     Loop,
+    Goal,
+    Subgoal,
     RollbackList,
     RollbackDiff,
     RollbackRestore,
@@ -437,6 +439,32 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         "Background & Automation"
     ),
     def!(
+        "goal",
+        [],
+        Goal,
+        Private,
+        Chat,
+        Always,
+        Allow,
+        Optional,
+        "<objective> | -- <objective> | status | pause | resume | clear",
+        "Keep working on a standing goal until every criterion has evidence",
+        "Background & Automation"
+    ),
+    def!(
+        "subgoal",
+        [],
+        Subgoal,
+        Private,
+        Chat,
+        Always,
+        Allow,
+        Optional,
+        "<criterion> | remove <number> | clear",
+        "Add or remove acceptance criteria on the active goal",
+        "Background & Automation"
+    ),
+    def!(
         "cron add",
         [],
         CronAdd,
@@ -610,7 +638,6 @@ const RESERVED: &[&str] = &[
     "egress",
     "export",
     "focus",
-    "goal",
     "handoff",
     "hatch",
     "generate-pet",
@@ -655,7 +682,6 @@ const RESERVED: &[&str] = &[
     "steer",
     "s",
     "stop",
-    "subgoal",
     "subscription",
     "suggestions",
     "timestamps",
@@ -731,6 +757,70 @@ fn loop_tokens(input: &str) -> Vec<LoopToken<'_>> {
             LoopToken { value, start, end }
         })
         .collect()
+}
+
+const GOAL_MAX_OBJECTIVE_BYTES: usize = 16 * 1024;
+const GOAL_MAX_CRITERION_BYTES: usize = 2048;
+
+/// `/goal`. Control words run only when they are the whole argument; `--`
+/// sets an objective that starts with one.
+pub(super) fn parse_goal_command(args: &str) -> Result<super::session_loop::LoopCommand, String> {
+    use super::session_loop::{LoopCommand, LoopSpec};
+
+    let args = args.trim();
+    let control = [
+        ("", LoopCommand::Status),
+        ("status", LoopCommand::Status),
+        ("show", LoopCommand::Status),
+        ("pause", LoopCommand::Pause),
+        ("resume", LoopCommand::Resume),
+        ("clear", LoopCommand::Stop),
+        ("stop", LoopCommand::Stop),
+        ("done", LoopCommand::Stop),
+    ];
+    if let Some((_, command)) = control
+        .into_iter()
+        .find(|(word, _)| args.eq_ignore_ascii_case(word))
+    {
+        return Ok(command);
+    }
+    let objective = args.strip_prefix("--").map_or(args, str::trim);
+    if objective.is_empty() || objective.len() > GOAL_MAX_OBJECTIVE_BYTES {
+        return Err(format!(
+            "/goal needs an objective of 1-{GOAL_MAX_OBJECTIVE_BYTES} bytes"
+        ));
+    }
+    Ok(LoopCommand::Start(LoopSpec::goal(objective.to_owned())))
+}
+
+/// `/subgoal`.
+pub(super) fn parse_subgoal_command(
+    args: &str,
+) -> Result<super::session_loop::LoopCommand, String> {
+    use super::session_loop::LoopCommand;
+
+    let args = args.trim();
+    if args.is_empty() {
+        return Ok(LoopCommand::Status);
+    }
+    if args.eq_ignore_ascii_case("clear") {
+        return Ok(LoopCommand::ClearCriteria);
+    }
+    if let Some((word, number)) = args.split_once(char::is_whitespace)
+        && word.eq_ignore_ascii_case("remove")
+    {
+        let number = number
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| "Use /subgoal remove <number>")?;
+        return Ok(LoopCommand::RemoveCriterion(number));
+    }
+    if args.len() > GOAL_MAX_CRITERION_BYTES {
+        return Err(format!(
+            "A criterion is limited to {GOAL_MAX_CRITERION_BYTES} bytes"
+        ));
+    }
+    Ok(LoopCommand::AddCriterion(args.to_owned()))
 }
 
 pub(super) fn parse_loop_command(args: &str) -> Result<super::session_loop::LoopCommand, String> {
@@ -866,6 +956,7 @@ pub(super) fn parse_loop_command(args: &str) -> Result<super::session_loop::Loop
         pause_at_limit,
         until,
         later,
+        goal: false,
     }))
 }
 
@@ -1178,6 +1269,7 @@ mod tests {
                 pause_at_limit: false,
                 until: Some("2030-01-01".into()),
                 later: true,
+                goal: false,
             })
         );
         assert_eq!(
@@ -1189,6 +1281,7 @@ mod tests {
                 pause_at_limit: false,
                 until: None,
                 later: false,
+                goal: false,
             })
         );
         assert_eq!(
@@ -1200,6 +1293,7 @@ mod tests {
                 pause_at_limit: true,
                 until: None,
                 later: false,
+                goal: false,
             })
         );
         assert_eq!(
@@ -1211,6 +1305,7 @@ mod tests {
                 pause_at_limit: true,
                 until: None,
                 later: false,
+                goal: false,
             })
         );
         assert_eq!(
@@ -1222,6 +1317,7 @@ mod tests {
                 pause_at_limit: false,
                 until: None,
                 later: false,
+                goal: false,
             })
         );
         assert!(parse_loop_command("check --every 10").is_err());
@@ -1253,6 +1349,7 @@ mod tests {
                     pause_at_limit: true,
                     until: None,
                     later: false,
+                    goal: false,
                 })
             );
         }
@@ -1265,6 +1362,7 @@ mod tests {
                 pause_at_limit: true,
                 until: None,
                 later: false,
+                goal: false,
             })
         );
         assert_eq!(
@@ -1276,6 +1374,7 @@ mod tests {
                 pause_at_limit: true,
                 until: None,
                 later: false,
+                goal: false,
             })
         );
         assert_eq!(
@@ -1287,6 +1386,7 @@ mod tests {
                 pause_at_limit: true,
                 until: None,
                 later: false,
+                goal: false,
             })
         );
         assert_eq!(
@@ -1298,6 +1398,7 @@ mod tests {
                 pause_at_limit: true,
                 until: None,
                 later: false,
+                goal: false,
             })
         );
         assert_eq!(
@@ -1309,6 +1410,7 @@ mod tests {
                 pause_at_limit: true,
                 until: None,
                 later: true,
+                goal: false,
             })
         );
     }
@@ -1325,7 +1427,44 @@ mod tests {
                 pause_at_limit: true,
                 until: Some("all blockers are resolved".into()),
                 later: true,
+                goal: false,
             })
         );
+    }
+
+    #[test]
+    fn goal_commands_parse_controls_objectives_and_criteria() {
+        use super::super::session_loop::{LoopCommand, LoopSpec};
+        assert_eq!(parse_goal_command("").unwrap(), LoopCommand::Status);
+        assert_eq!(parse_goal_command("Show").unwrap(), LoopCommand::Status);
+        assert_eq!(parse_goal_command("pause").unwrap(), LoopCommand::Pause);
+        assert_eq!(parse_goal_command("resume").unwrap(), LoopCommand::Resume);
+        assert_eq!(parse_goal_command("clear").unwrap(), LoopCommand::Stop);
+        assert_eq!(parse_goal_command("done").unwrap(), LoopCommand::Stop);
+        assert_eq!(
+            parse_goal_command("pause the nightly cron").unwrap(),
+            LoopCommand::Start(LoopSpec::goal("pause the nightly cron".into()))
+        );
+        assert_eq!(
+            parse_goal_command("-- pause").unwrap(),
+            LoopCommand::Start(LoopSpec::goal("pause".into()))
+        );
+        assert!(parse_goal_command("--").is_err());
+        assert!(parse_goal_command(&"x".repeat(GOAL_MAX_OBJECTIVE_BYTES + 1)).is_err());
+        assert!(parse_goal_command(&"x".repeat(GOAL_MAX_OBJECTIVE_BYTES)).is_ok());
+
+        assert_eq!(parse_subgoal_command(" ").unwrap(), LoopCommand::Status);
+        assert_eq!(parse_subgoal_command("Clear").unwrap(), LoopCommand::ClearCriteria);
+        assert_eq!(
+            parse_subgoal_command("remove 2").unwrap(),
+            LoopCommand::RemoveCriterion(2)
+        );
+        assert!(parse_subgoal_command("remove two").is_err());
+        assert_eq!(
+            parse_subgoal_command("removed docs pass").unwrap(),
+            LoopCommand::AddCriterion("removed docs pass".into())
+        );
+        assert!(parse_subgoal_command(&"x".repeat(GOAL_MAX_CRITERION_BYTES + 1)).is_err());
+        assert!(parse_subgoal_command(&"x".repeat(GOAL_MAX_CRITERION_BYTES)).is_ok());
     }
 }

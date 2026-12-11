@@ -324,6 +324,14 @@ Wakeups use the conversation’s durable queue and unattended approval policy. A
 
 `/heartbeat` and `/hb` return a migration hint for `/loop … --later --forever`. Check the catalog for commands available in this build.
 
+### Standing goals
+
+`/goal <objective>` sets a standing goal on a private owner connection with the conversation attached. A goal is a session loop that continues right after each turn. Its objective is criterion 1. `/subgoal <criterion>` adds a criterion, `/subgoal remove <number>` removes one, and `/subgoal clear` keeps only the objective. Use `/goal -- <objective>` for an objective that starts with a control word. `/goal status`, `/goal pause`, `/goal resume` and `/goal clear` control it like `/loop`. A conversation has one loop or one goal; setting either replaces the other.
+
+After each wakeup a judge reads the reply against the goal's criteria and records evidence, with the wakeup number, for each criterion the reply proves met. The goal completes only when every criterion has evidence. Each criteria edit advances the goal's `revision`. A judgment made against an older revision records nothing, and a wakeup of a replaced goal cannot settle its replacement. Adding a criterion to an achieved goal reopens it with a fresh budget.
+
+The judge can park the goal while the reply waits on a background operation. A parked goal shows its reason and wakes after one minute to one hour. A `blocked` judgment pauses the goal, and so do an interrupted wakeup or one with an unknown outcome; settle its receipt before resuming. The goal pauses after 20 wakeups, and `/goal resume` grants another 20. The criteria, evidence and parked state are saved with the conversation, so every attached client and a restarted gateway see the same goal.
+
 ## Persistence and limits
 
 A local owner binds its control socket before restoration. Discovery keeps that connection open within one 15-second startup budget shared by the direct and parent-profile routes. Commands to an attached owner retain their three-second control deadline.
@@ -333,6 +341,8 @@ Startup scans the catalog, session settings and durable queue receipts on a bloc
 Conversation content and the gateway's turn records are saved together in the profile's `mercury.db`. Creation identity/model/source/cwd metadata lives alongside it in `gateway.json`; the catalog remains owned by `hermes-library`. The gateway cannot open a conversation while another desktop/process holds its exclusive engine lock; it reports a `session_busy` refusal. Close the other owner before opening that conversation through the gateway. Separate sessions can run concurrently.
 
 The engine stores the active system instructions and ordered tool definitions as conversation metadata. They survive a reconnect and a gateway restart. Native backups carry the snapshot. A new or older conversation without a saved snapshot creates one on its first eligible model request. Tool execution continues to check current availability and permissions.
+
+The system instructions include the project instruction files of the conversation's workspace, read when the instructions are first stored. One kind is used, first match wins: the nearest `.hermes.md` or `HERMES.md` up to the git root; every `AGENTS.md` from the git root down to the workspace, where an `AGENTS.override.md` replaces the `AGENTS.md` beside it; `CLAUDE.md` in the workspace; then `.cursorrules` and `.cursor/rules/*.mdc` in the workspace. Outside a git repository only the workspace itself is read. A file or link that resolves outside the project is ignored, and a file longer than 20,000 characters keeps its start and end. Restricted and text-only conversations read none. Two conversations in different worktrees each get their own files. An edit reaches new conversations and a conversation after `session.context.refresh`; a running or resumed conversation keeps its stored instructions.
 
 After editing profile instructions or changing tool availability, an attached private client can call `session.context.refresh` with `session_id`. A response with `status: "refresh_pending"` means that the next eligible request will adopt the new configuration. Finish or settle running and queued work before requesting refresh. If the private client uses `session.compress` to summarize earlier turns in an unarchived conversation, a successful summary also starts a fresh snapshot on the next request. Automatic compaction and a compression response with `status: "noop"` keep the current snapshot.
 

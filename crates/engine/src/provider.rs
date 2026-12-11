@@ -2527,12 +2527,14 @@ impl Provider {
             .get("content-type")
             .and_then(|value| value.to_str().ok())
             .unwrap_or("");
+        let media = content_type.split(';').next().unwrap_or_default().trim();
+        // The request asked for an event stream. Some backends (ChatGPT's Codex endpoint) send one
+        // with no Content-Type at all, or a generic binary type; only a named other type is refused.
         ensure!(
-            content_type
-                .split(';')
-                .next()
-                .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream")),
-            "Provider did not return a server-sent event stream; check its endpoint and streaming support"
+            media.is_empty()
+                || media.eq_ignore_ascii_case("text/event-stream")
+                || media.eq_ignore_ascii_case("application/octet-stream"),
+            "Provider did not return a server-sent event stream (it answered with {media}); check its endpoint and streaming support"
         );
         let retry_after = retry_after(&response);
         let mut streamed_bytes = 0;

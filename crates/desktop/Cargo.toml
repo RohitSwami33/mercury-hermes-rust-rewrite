@@ -19,7 +19,7 @@ hermes-library = { path = "../library" }
 hermes-telegram = { path = "../telegram" }
 hermes-gateway = { path = "../gateway", default-features = false }
 hermes-reliquary-plugin = { path = "../plugins/reliquary", features = ["native"], optional = true }
-iced = { version = "0.14", default-features = false, features = ["advanced", "wgpu", "tiny-skia", "tokio", "basic-shaping", "x11", "wayland", "linux-theme-detection", "markdown", "image-without-codecs", "svg", "canvas"] }
+iced = { version = "0.14", default-features = false, features = ["advanced", "wgpu", "tiny-skia", "tokio", "x11", "wayland", "linux-theme-detection", "markdown", "image-without-codecs", "svg", "canvas"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 async-channel.workspace = true
 tokio-util.workspace = true

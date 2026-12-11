@@ -4352,6 +4352,8 @@ fn session_stats_document(
         "rate_limit": null,
         "active_subagents": 0,
     })
+}
+
 /// Whether a settings/object key names a credential, so its string value
 /// is scrubbed wholesale in a redacted export.
 fn secret_named_key(key: &str) -> bool {

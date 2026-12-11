@@ -11,7 +11,10 @@ mod import;
 mod lifecycle;
 mod native_backup;
 
-pub use import::{HermesArchive, HermesHistory, HermesMessage, HermesSession, ImportReport};
+pub use import::{
+    Disposition, HermesArchive, HermesHistory, HermesMessage, HermesSession, ImportPreview,
+    ImportReport, PreviewItem, PreviewKind, ProfileImportReport, preview_hermes_profile,
+};
 pub use bots::{Bot, BotDeletion, Group, RegisteredBot, RosterAudience, BOT_CHAT_TITLE};
 pub use lifecycle::{ArchiveFilter, HistorySearchHit, HistorySearchPage, MemoryDeletionSource, SessionQuery, UnknownSearchProject};
 pub use native_backup::{NativeBackupPlan, NativeBackupSummary, NativeRestoreReport, inspect_native_backup};
