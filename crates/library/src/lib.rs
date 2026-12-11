@@ -4,6 +4,7 @@
 //! returned by [`Library::session_dir`] with `hermes_engine::Session` and call
 //! [`Library::touch_session`] after a turn to refresh its title and activity time.
 mod bots;
+mod branches;
 pub mod webhooks;
 pub mod profiles;
 pub mod memory_plugin;
@@ -15,6 +16,7 @@ pub use import::{
     Disposition, HermesArchive, HermesHistory, HermesMessage, HermesSession, ImportPreview,
     ImportReport, PreviewItem, PreviewKind, ProfileImportReport, preview_hermes_profile,
 };
+pub use branches::BranchOrigin;
 pub use bots::{Bot, BotDeletion, Group, RegisteredBot, RosterAudience, BOT_CHAT_TITLE};
 pub use lifecycle::{ArchiveFilter, HistorySearchHit, HistorySearchPage, MemoryDeletionSource, SessionQuery, UnknownSearchProject};
 pub use native_backup::{NativeBackupPlan, NativeBackupSummary, NativeRestoreReport, inspect_native_backup};
@@ -126,6 +128,9 @@ struct SessionRecord {
     pinned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parent_id: Option<String>,
+    /// The conversation this one was branched from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    branched_from: Option<BranchOrigin>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -398,7 +403,7 @@ impl Library {
     /// transcript and attachment blobs. `count` keeps only the first `count`
     /// turns (`None` or 0 copies the whole history). A `request_key` makes the
     /// branch idempotent: retrying with the same key returns the same child.
-    pub fn branch_session(
+    pub fn branch_session_keyed(
         &self,
         source_id: &str,
         title: Option<&str>,
@@ -450,6 +455,10 @@ impl Library {
                 record.id = id;
             }
             record.parent_id = Some(source_id.to_owned());
+            record.branched_from = Some(BranchOrigin {
+                session: source_id.to_owned(),
+                turns: history.turns.len(),
+            });
             record.member_readable = source.member_readable;
             record.last_active = source.last_active.clone();
             let directory = self.create_directory(&record.id)?;
@@ -751,6 +760,7 @@ impl Library {
             archived: false,
             pinned: false,
             parent_id: None,
+            branched_from: None,
         }
     }
 

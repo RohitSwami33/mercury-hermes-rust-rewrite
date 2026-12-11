@@ -2611,7 +2611,7 @@ impl Shared {
         });
         let summary = self
             .library
-            .branch_session(
+            .branch_session_keyed(
                 source_id,
                 name,
                 count.map(|count| count as usize),

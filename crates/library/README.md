@@ -91,6 +91,12 @@ An original one-conversation Rust `conversation.json` at the library root is
 copied into the catalog once. Its source file is retained unchanged.
 
 
+## Branch a conversation
+
+`Library::branch_session(id, keep_turns, title)` starts a new native conversation from the first `keep_turns` turns of another one, in the same project. The parent is only read: its transcript, attachment files and lineage stay as they were. The branch gets its own copy of the stored attachments, so editing, rewinding or deleting either conversation leaves the other unchanged. A branch through a turn that is still running is refused, and so is a bot chat.
+
+The branch records where it came from. `branch_origin(id)` returns the parent and the number of turns copied, and `branches(id)` lists a conversation's branches, oldest first. Both survive a restart. A branch pins its own system instructions when its first new turn starts, so it reads the project instructions of its own workspace.
+
 ## Roster transcripts
 
 Creating a named profile reports an occupied name when another profile owns the destination. A storage failure such as denied write access includes the operating system error.
