@@ -123,6 +123,13 @@ impl Context {
         next.checkpoints = if enabled { Some(crate::checkpoint::Store::open(profile_root, max_snapshots)?) } else { None };
         Ok(next)
     }
+    #[cfg(feature = "warlock")]
+    pub(crate) fn verify_workspace(&self) -> Result<()> {
+        let current = Dir::open_ambient_dir(&self.root, ambient_authority()).context("Workspace is unavailable")?;
+        ensure!(same_directory(&self.dir, &current)?, "The original workspace was replaced");
+        Ok(())
+    }
+
     pub fn workspace_root(&self) -> &Path {
         &self.root
     }
@@ -244,6 +251,27 @@ pub fn tool_specs() -> Vec<Value> {
     ];
     specs.push(crate::managed_skill_tool::spec());
     specs
+}
+
+/// Every built-in tool schema: the file/skill subset in [`tool_specs`]
+/// plus the process and memory tools the engine registers separately.
+/// Listing surfaces (`tools.show`) must use this so advertised tools
+/// never appear missing.
+pub fn builtin_tool_specs() -> Vec<Value> {
+    let mut specs = tool_specs();
+    specs.extend(crate::processes::specs());
+    specs.push(crate::memory::MemoryStore::builtin_tool_spec());
+    specs.push(crate::subagents::spec());
+    specs.push(crate::channel_attachments::spec());
+    specs
+}
+
+/// One built-in tool's function schema by name, across all built-in sources.
+pub fn builtin_tool_spec(name: &str) -> Option<Value> {
+    builtin_tool_specs()
+        .into_iter()
+        .find(|spec| spec["function"]["name"].as_str() == Some(name))
+        .map(|spec| spec["function"].clone())
 }
 
 /// One registered tool's function schema (`name`, `description`, `parameters`),
@@ -668,7 +696,7 @@ fn relative_path(context: &Context, raw: &str) -> Result<PathBuf> {
     local_path(&relative.to_string_lossy())
 }
 
-fn local_path(raw: &str) -> Result<PathBuf> {
+pub(super) fn local_path(raw: &str) -> Result<PathBuf> {
     ensure!(
         !raw.is_empty() && raw.len() <= MAX_PATH_BYTES && !raw.chars().any(char::is_control),
         "Invalid relative path"
@@ -1993,5 +2021,24 @@ mod tests {
         symlink(outside.path(), directory.path().join("nested")).unwrap();
         assert!(invoke("write_file", &args, &context.with_write_approval(true)).is_err());
         assert!(!outside.path().join("new").exists());
+    }
+
+    #[test]
+    fn builtin_tool_specs_cover_every_registered_source_once() {
+        let specs = builtin_tool_specs();
+        let names: Vec<&str> = specs
+            .iter()
+            .filter_map(|spec| spec["function"]["name"].as_str())
+            .collect();
+        for expected in ["terminal", "process_manage", "memory", "delegate_task", "read_channel_attachment"] {
+            assert!(names.contains(&expected), "builtin specs must include {expected}");
+        }
+        let unique: std::collections::BTreeSet<&&str> = names.iter().collect();
+        assert_eq!(unique.len(), names.len(), "builtin specs must not repeat a tool");
+        let terminal = builtin_tool_spec("terminal").expect("terminal spec");
+        assert_eq!(terminal["name"], "terminal");
+        let memory = builtin_tool_spec("memory").expect("memory spec");
+        assert_eq!(memory["parameters"]["properties"]["target"]["enum"], json!(["memory", "user"]));
+        assert!(builtin_tool_spec("definitely_not_a_tool_xyz").is_none());
     }
 }

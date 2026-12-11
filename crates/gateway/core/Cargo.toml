@@ -8,6 +8,7 @@ publish = false
 path = "../src/lib.rs"
 
 [features]
+warlock = ["hermes-engine/warlock"]
 default = []
 test-support = ["hermes-reliquary-plugin?/test-support"]
 voice-codec = ["dep:ogg", "dep:opus2"]
@@ -52,6 +53,8 @@ tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 webpki-roots = "0.26"
 
 [dev-dependencies]
+# Exercise the optional Warlock path in tests and mutation checks.
+hermes-gateway-core = { path = ".", features = ["warlock"] }
 rcgen = "0.14"
 hermes-teams-plugin = { path = "../../plugins/teams" }
 

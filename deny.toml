@@ -12,6 +12,12 @@ allow = [
 [licenses.private]
 ignore = true
 
+[[licenses.exceptions]]
+# The Python parser's Unicode character-name tables.
+name = "unicode_names2"
+version = "=1.3.0"
+allow = ["Unicode-DFS-2016"]
+
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
@@ -21,5 +27,6 @@ allow-git = [
     "https://github.com/Lokee86/Reliquary.git",
     "https://github.com/Lokee86/hermes-rust-rewrite.git", # Pinned glib 0.18 security backport
     "https://github.com/Lokee86/lodestone.git",
+    "https://github.com/Lokee86/warlock-toolchain.git",
     "https://github.com/herdrdev/herdr-core",
 ]

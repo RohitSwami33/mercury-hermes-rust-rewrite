@@ -1,6 +1,6 @@
 //! Profile-scoped controls used by native sessions, including sessions opened
 //! through the gateway. The field names correspond to the desktop settings.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, fs, io::Write, path::{Path,PathBuf}, sync::LazyLock, collections::BTreeMap};
 
@@ -113,6 +113,8 @@ pub struct ProfileSettings {
     pub skill_tools: bool,
     pub memory_tool: bool,
     pub mcp_tools: bool,
+    /// Enables the linked Warlock plugin for this profile when present.
+    pub warlock: Option<WarlockSettings>,
     /// Tool-call scheduling by canonical MCP endpoint URL in this profile.
     pub mcp_server_settings: BTreeMap<String, McpServerSettings>,
     pub personality: String,
@@ -150,6 +152,17 @@ pub struct MemoryEmbedding {
     pub dimensions: u32,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WarlockSettings {
+    pub enabled: bool,
+    pub use_mcp: bool,
+    pub mcp_executable: Option<PathBuf>,
+    pub bundle: Option<PathBuf>,
+    pub consumer_presets: Option<PathBuf>,
+    pub embedding_endpoint: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct McpServerSettings {
@@ -173,6 +186,7 @@ impl Default for McpCallbackSettings {
 impl Default for ProfileSettings {
     fn default()->Self {Self {fallback_providers: None, delegation_fallback_providers: None, memory_provider: MemoryProvider::Auto, memory_provider_revision: 0, external_memory_connector: false, memory_embedding: None, memory_phy_perception_enabled: false, memory_ego_enabled: false, memory_persistent_agent: false, memory_shared_phylactery: None, memory_shared_project_rels: BTreeMap::new(), memory_context_enabled: true, checkpoints_enabled:false,checkpoint_max_snapshots:20,redact_secrets:true,clock_tools:true,terminal_tools:true,file_tools:true,skill_tools:true,memory_tool:true,mcp_tools:true, personality:"default".into(), timezone:String::new(), default_directory:None,
         mcp_server_settings: BTreeMap::new(),
+        warlock: None,
         memory_enabled:true,user_profile_enabled:true,memory_char_limit:crate::memory::DEFAULT_MEMORY_CHAR_LIMIT,
         user_char_limit:crate::memory::DEFAULT_USER_CHAR_LIMIT, approval_timeout:300, approval_mode:"smart".into(), max_turns:DEFAULT_MAX_TURNS, settings_version:SETTINGS_VERSION,
         file_read_max_chars:100_000,tool_output_bytes:50000,tool_output_lines:2000,tool_output_line_length:2000,
@@ -206,6 +220,10 @@ impl ProfileSettings {
             crate::fallback::validate(routes)?;
         }
         self.delegation.validate()?;
+        if let Some(warlock) = &self.warlock {
+            ensure!(warlock.bundle.iter().chain(&warlock.consumer_presets).chain(&warlock.mcp_executable).all(|path| path.is_absolute()),
+                "Warlock bundle, consumer preset and MCP executable paths must be absolute");
+        }
         ensure!((1..=100).contains(&self.checkpoint_max_snapshots),"Checkpoint retention must be between 1 and 100 snapshots");
         ensure!(self.personality=="default" || PERSONALITIES.contains_key(&self.personality),"Unknown assistant personality");
         ensure!(self.timezone.is_empty() || self.timezone.parse::<chrono_tz::Tz>().is_ok(),"Enter an IANA timezone, for example Australia/Sydney");
@@ -230,13 +248,87 @@ impl ProfileSettings {
             let mut current=serde_json::to_value(previous)?;
             let fields=current.as_object_mut().context("Invalid profile settings")?;
             for (key,value) in changes {
-                ensure!(!matches!(key.as_str(),"memory_provider_revision"|"settings_version") && (key == "fallback_providers" || fields.contains_key(key)),"Unknown profile setting {key}");
+                ensure!(!matches!(key.as_str(),"memory_provider_revision"|"settings_version") && (matches!(key.as_str(),"fallback_providers"|"delegation_fallback_providers") || fields.contains_key(key)),"Unknown profile setting {key}");
                 fields.insert(key.clone(),value.clone());
             }
             let mut next:Self=serde_json::from_value(current)?;
             if next.memory_provider != previous.memory_provider {
                 next.advance_memory_provider_revision()?;
             }
+            Ok(next)
+        })
+    }
+
+    /// Set one dotted key against the settings re-read inside the file lock, so
+    /// sibling edits made concurrently are never overwritten by a stale copy.
+    /// Supported fields omitted from the serialized settings while unset
+    /// (`fallback_providers`, `delegation_fallback_providers`) may be set first.
+    pub fn update_dotted(root:&Path, key:&str, value:serde_json::Value)->Result<Self>{
+        Self::update_locked(root, |previous| {
+            let mut current=serde_json::to_value(previous)?;
+            let mut segments=key.split('.');
+            let top=segments.next().unwrap_or_default();
+            ensure!(!matches!(top,"memory_provider_revision"|"settings_version"),"Unknown config key {key}");
+            let path:Vec<&str>=segments.collect();
+            let expected=value.clone();
+            // A clear of a saved leaf whose type omits it when unset (e.g.
+            // FallbackProvider::provider_group) round-trips to absent, not
+            // null. Support is proven by the leaf existing before the clear.
+            let prior_present={
+                let mut node=current.get(top);
+                for segment in &path {
+                    node=node.and_then(serde_json::Value::as_object).and_then(|fields| fields.get(*segment));
+                }
+                node.is_some()
+            };
+            let fields=current.as_object_mut().context("Invalid profile settings")?;
+            if path.is_empty() {
+                ensure!(fields.contains_key(top) || matches!(top,"fallback_providers"|"delegation_fallback_providers"),"Unknown config key {key}");
+                fields.insert(top.to_owned(),value);
+            } else {
+                if !fields.contains_key(top) { bail!("Unknown config key {key}"); }
+                let mut node=fields.get_mut(top).expect("checked above");
+                for segment in &path[..path.len()-1] {
+                    node=match node {
+                        serde_json::Value::Object(fields)=>fields.get_mut(*segment).ok_or_else(|| anyhow::anyhow!("Unknown config key {key}"))?,
+                        _=>bail!("Unknown config key {key}"),
+                    };
+                }
+                match (path.last(),node) {
+                    (Some(leaf),serde_json::Value::Object(fields))=>{ fields.insert((*leaf).to_owned(),value); }
+                    _=>bail!("Unknown config key {key}"),
+                }
+            }
+            let mut next:Self=serde_json::from_value(current)?;
+            if next.memory_provider != previous.memory_provider {
+                next.advance_memory_provider_revision()?;
+            }
+            // Lax nested structs silently drop unknown fields on deserialize;
+            // verify the requested leaf (or every requested top-level key)
+            // actually survived the round-trip instead of reporting success.
+            let serialized_next=serde_json::to_value(&next)?;
+            let mut found=serialized_next.get(top);
+            for segment in &path {
+                found=found.and_then(serde_json::Value::as_object).and_then(|fields| fields.get(*segment));
+            }
+            let valid=match (&expected,found) {
+                (serde_json::Value::Object(want),Some(serde_json::Value::Object(got))) if path.is_empty() =>
+                    want.keys().all(|field| got.contains_key(field)),
+                (_,Some(actual)) => actual==&expected,
+                (serde_json::Value::Null,None) => prior_present,
+                _=>false,
+            };
+            ensure!(valid,"Unknown config key {key}");
+            Ok(next)
+        })
+    }
+
+    /// Apply a Warlock control to the current settings under the profile settings lock.
+    #[cfg(feature = "warlock")]
+    pub fn update_warlock(root: &Path, edit: impl FnOnce(&mut WarlockSettings)) -> Result<Self> {
+        Self::update_locked(root, |previous| {
+            let mut next = previous.clone();
+            edit(next.warlock.get_or_insert_with(WarlockSettings::default));
             Ok(next)
         })
     }
@@ -292,9 +384,15 @@ impl ProfileSettings {
             "skills_list"|"skill_view"|"skill_manage"=>self.skill_tools,
             "memory"|"memory_query"|"refine_query"|"traverse_graph"|"archive_search"|"archive_read"|"echo_read"|"create_memory"|"memory_context_retrieval"|"memory_read"|"memory_traverse"|"list_pins"|"pin_anchor"|"modify_anchor"|"delete_anchor"=>self.memory_tool,
             "delegate_task"=>true,
+            name if name.starts_with("warlock_") && self.warlock_available() => true,
             _=>self.mcp_tools,
         }
     }
+    pub fn warlock_available(&self) -> bool {
+        cfg!(feature = "warlock") && self.file_tools
+            && self.warlock.as_ref().is_some_and(|warlock| warlock.enabled)
+    }
+
     pub(crate) fn connect_profile_mcp(&self) -> bool {
         self.mcp_tools && (!self.external_memory_connector
             || (self.memory_provider == MemoryProvider::External && self.memory_tool))
@@ -567,6 +665,52 @@ mod memory_provider_tests {
         let unknown = json!({"memory_provider": "typo"});
         assert!(ProfileSettings::update(profile.path(), unknown.as_object().unwrap()).is_err());
         assert_eq!(ProfileSettings::load(profile.path()).unwrap().memory_provider, MemoryProvider::Notes);
+    }
+
+    #[test]
+    fn dotted_updates_keep_sibling_keys_under_concurrency_and_set_unset_fallbacks() {
+        let profile = tempfile::tempdir().unwrap();
+        let root = profile.path().to_owned();
+        let mut handles = vec![];
+        for worker in 0..8 {
+            let root = root.clone();
+            handles.push(std::thread::spawn(move || {
+                for round in 0..5 {
+                    ProfileSettings::update_dotted(&root, &format!("memory_shared_project_rels.t{worker}_{round}"), json!(round.to_string())).unwrap();
+                }
+            }));
+        }
+        for handle in handles { handle.join().unwrap(); }
+        let saved = ProfileSettings::load(&root).unwrap();
+        assert_eq!(saved.memory_shared_project_rels.len(), 40);
+
+        let fallbacks = json!([{"provider": "chat", "model": "fixture-model"}]);
+        ProfileSettings::update_dotted(&root, "fallback_providers", fallbacks.clone()).unwrap();
+        assert_eq!(json!(ProfileSettings::load(&root).unwrap().fallback_providers), fallbacks);
+        let delegation = json!([{"provider": "chat", "model": "fixture-model-2"}]);
+        ProfileSettings::update_dotted(&root, "delegation_fallback_providers", delegation.clone()).unwrap();
+        assert_eq!(json!(ProfileSettings::load(&root).unwrap().delegation_fallback_providers), delegation);
+        assert!(ProfileSettings::update_dotted(&root, "nope", json!(1)).is_err());
+        assert!(ProfileSettings::update_dotted(&root, "settings_version", json!(9)).is_err());
+
+        // Clearing a saved skip-serialized leaf succeeds and saves; clearing
+        // an unknown leaf under the same parent still errors.
+        ProfileSettings::update_dotted(&root, "delegation", json!({"routes":{"backup":{"provider":"chat","model":"fixture-model","provider_group":"team"}}})).unwrap();
+        ProfileSettings::update_dotted(&root, "delegation.routes.backup.provider_group", serde_json::Value::Null).unwrap();
+        assert_eq!(ProfileSettings::load(&root).unwrap().delegation.routes["backup"].provider_group, None);
+        assert!(ProfileSettings::update_dotted(&root, "delegation.routes.backup.typo", serde_json::Value::Null).is_err());
+
+        // Changing memory_provider advances its revision exactly once per
+        // actual change; rewriting the same value does not.
+        let before = ProfileSettings::load(&root).unwrap().memory_provider_revision;
+        ProfileSettings::update_dotted(&root, "memory_provider", json!("off")).unwrap();
+        assert_eq!(ProfileSettings::load(&root).unwrap().memory_provider_revision, before + 1);
+        ProfileSettings::update_dotted(&root, "memory_provider", json!("off")).unwrap();
+        assert_eq!(ProfileSettings::load(&root).unwrap().memory_provider_revision, before + 1);
+
+        // A nested object leaf must round-trip exactly; a partial object
+        // whose serialization fills defaults is not a silent success.
+        assert!(ProfileSettings::update_dotted(&root, "delegation.roles.backup", json!({"max_depth": 2})).is_err());
     }
 
     #[test]

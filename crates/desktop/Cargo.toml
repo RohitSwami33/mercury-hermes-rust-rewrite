@@ -5,6 +5,7 @@ edition.workspace = true
 publish = false
 
 [features]
+warlock = ["hermes-gateway/warlock", "hermes-engine/warlock"]
 default = ["reliquary"]
 reliquary = ["hermes-gateway/reliquary", "dep:hermes-reliquary-plugin"]
 embedded-herdr = ["hermes-engine/embedded-herdr"]
@@ -48,6 +49,8 @@ wry = { version = "0.57.3", default-features = false, features = ["os-webview"] 
 raw-window-handle = "0.6"
 
 [dev-dependencies]
+# Exercise the optional Warlock path in tests and mutation checks.
+hermes-desktop = { path = ".", features = ["warlock"] }
 hermes-cliproxyapi-plugin = { path = "../providers/cliproxyapi" }
 iced_core = "0.14"
 iced_runtime = "0.14"

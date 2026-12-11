@@ -1,0 +1,17 @@
+[package]
+name = "hermes-warlock-tools"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+serde_json = "1"
+warlock-operations = { git = "https://github.com/Lokee86/warlock-toolchain.git", rev = "93046e298808bef9a24456c19199adce84c49c0c" }
+anyhow.workspace = true
+tokio.workspace = true
+process-wrap = { version = "11.0.0", default-features = false, features = ["tokio1", "creation-flags", "job-object", "kill-on-drop", "process-group"] }
+rmcp = { version = "=3.13.0", default-features = false, features = ["client", "transport-child-process", "elicitation"] }
+tokio-util = { workspace = true, features = ["rt"] }
+
+[dev-dependencies]
+rmcp = { version = "=3.13.0", default-features = false, features = ["server", "transport-io"] }

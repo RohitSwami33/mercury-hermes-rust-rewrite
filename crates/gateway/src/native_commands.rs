@@ -39,6 +39,8 @@ pub(super) enum Action {
     Cpa,
     CpaQuota,
     Identity,
+    #[cfg(feature = "warlock")]
+    Warlock,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Access {
@@ -93,6 +95,9 @@ macro_rules! def {
 }
 
 pub(super) const DEFINITIONS: &[Definition] = &[
+    #[cfg(feature = "warlock")]
+    def!("warlock", [], Warlock, Native, Profile, Always, Allow, Optional,
+        "[help [topic]]", "Read the Warlock manual or a tool reference", "Tools"),
     def!(
         "help",
         ["commands"],

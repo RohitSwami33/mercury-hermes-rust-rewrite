@@ -30,6 +30,16 @@ pub(super) enum Action {
     Hero(isize), Open(String), CloseDetail, Install(String), Installed(String, Result<skill_catalog::Status, String>),
     Enable(String, bool), Remove(String), EnableAll(bool),
     PluginCategory(Facet), Toolset(&'static str, bool),
+    #[cfg(feature = "warlock")]
+    WarlockEnable(bool),
+    #[cfg(feature = "warlock")]
+    WarlockUseMcp(bool),
+    #[cfg(feature = "warlock")]
+    WarlockBundle(String),
+    #[cfg(feature = "warlock")]
+    WarlockSaveBundle,
+    #[cfg(feature = "warlock")]
+    WarlockManual,
     PluginInstall(String), PluginInstalled(String, Result<String, String>), PluginEnable(String, bool), PluginRemove(String), PluginsInstalledOnly(bool),
     PluginsCheck, PluginsChecked(Result<hermes_engine::plugins::updates::Status, String>),
     LaunchPluginsChecked(Result<hermes_engine::plugins::updates::Status, String>),
@@ -58,6 +68,10 @@ pub(super) struct State {
     plugins_installed: Vec<hermes_engine::plugins::Installed>, plugin_catalog: Vec<Plugin>, plugin_updates: hermes_engine::plugins::updates::Status, plugin_checking: bool, plugin_busy: BTreeSet<String>, plugins_installed_only: bool, plugin_pages: Vec<super::plugin_pages::Page>,
     plugin_detail: Option<String>, plugin_form: std::collections::BTreeMap<String, String>, plugin_clear_secrets: BTreeSet<String>, gateway_plugins: Vec<Value>,
     review: review::State,
+    #[cfg(feature = "warlock")]
+    warlock_bundle: String,
+    #[cfg(feature = "warlock")]
+    warlock_manual: bool,
     local: Vec<Value>, url: String, saved_url: String, token: String, has_token: bool, environment: bool, tools: Vec<String>, busy: bool, revision: u64,
 }
 
@@ -96,6 +110,12 @@ pub(super) fn open(app: &mut Hermes) -> Task<Message> {
     let root = app.library.as_ref().map(|lib| lib.root().to_owned());
     let state = &mut app.capabilities;
     state.detail = None; state.document = None; state.error = None; state.token.clear(); state.limit = PAGE;
+    #[cfg(feature = "warlock")]
+    {
+        state.warlock_bundle = app.profile_settings.saved.warlock.as_ref()
+            .and_then(|config| config.bundle.as_ref()).map(|path| path.display().to_string()).unwrap_or_default();
+        state.warlock_manual = false;
+    }
     if let Some(root) = &root {
         match skill_catalog::status(root) { Ok(status) => state.status = status, Err(e) => state.error = Some(format!("Could not read installed skills: {e:#}")) }
         match connector::summary(root) {
@@ -344,6 +364,27 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             return Task::perform(async move {
                 tokio::task::spawn_blocking(move || hermes_engine::plugins::uninstall(&root, &removed).map(|()| "Plugin removed.".to_owned()).map_err(|e| format!("{e:#}"))).await.unwrap_or_else(|e| Err(e.to_string()))
             }, move |result| pressed(Action::PluginInstalled(name.clone(), result)));
+        }
+        #[cfg(feature = "warlock")]
+        Action::WarlockBundle(value) => state.warlock_bundle = value,
+        #[cfg(feature = "warlock")]
+        Action::WarlockManual => state.warlock_manual = !state.warlock_manual,
+        #[cfg(feature = "warlock")]
+        Action::WarlockEnable(_) | Action::WarlockUseMcp(_) | Action::WarlockSaveBundle => {
+            let Some(root) = root else { return Task::none() };
+            let update = ProfileSettings::update_warlock(&root, |warlock| match action {
+                Action::WarlockEnable(enabled) => warlock.enabled = enabled,
+                Action::WarlockUseMcp(use_mcp) => warlock.use_mcp = use_mcp,
+                Action::WarlockSaveBundle => {
+                    let path = state.warlock_bundle.trim();
+                    warlock.bundle = (!path.is_empty()).then(|| std::path::PathBuf::from(path));
+                }
+                _ => unreachable!("Warlock settings control"),
+            });
+            match update {
+                Ok(saved) => app.profile_settings.saved = saved,
+                Err(error) => state.error = Some(error.to_string()),
+            }
         }
         Action::Toolset(key, on) => {
             let Some(root) = root else { return Task::none() };
@@ -915,6 +956,35 @@ fn toolsets(app: &Hermes) -> Element<'_, Message> {
             toggler(on).size(16).on_toggle(move |v| pressed(Action::Toolset(key, v))),
         ].align_y(Alignment::Center)).padding(14).width(Fill).style(move |_| ui::panel(p.card, 10.0, Some(p.border))));
     }
+    #[cfg(feature = "warlock")]
+    {
+        let state = &app.capabilities;
+        let enabled = saved.warlock.as_ref().is_some_and(|config| config.enabled);
+        let mut warlock = column![
+            row![
+                column![text("Warlock").size(14).font(ui::medium()),
+                    text("Repository indexing, graph queries, and architecture policy").size(12).color(p.muted)].width(Fill),
+                toggler(enabled).size(16).on_toggle(|on| pressed(Action::WarlockEnable(on))),
+            ].align_y(Alignment::Center),
+            row![
+                toggler(saved.warlock.as_ref().is_some_and(|config| config.use_mcp))
+                    .size(15).on_toggle(|on| pressed(Action::WarlockUseMcp(on))),
+                text("Use MCP for Warlock").size(13),
+            ].spacing(8).align_y(Alignment::Center),
+            row![
+                text_input("Absolute path to Warlock bundle", &state.warlock_bundle)
+                    .on_input(|value| pressed(Action::WarlockBundle(value))).size(13).padding([7, 10]).width(Fill),
+                button(text("Save bundle").size(13)).on_press(pressed(Action::WarlockSaveBundle)),
+                button(text(if state.warlock_manual { "Hide manual" } else { "Manual" }).size(13))
+                    .on_press(pressed(Action::WarlockManual)),
+            ].spacing(8).align_y(Alignment::Center),
+        ].spacing(8);
+        if state.warlock_manual {
+            let manual = hermes_engine::warlock_help(&json!({"topic":"manual"}));
+            warlock = warlock.push(text(manual["text"].as_str().unwrap_or_default().to_owned()).size(13));
+        }
+        col = col.push(container(warlock).padding(14).width(Fill).style(move |_| ui::panel(p.card, 10.0, Some(p.border))));
+    }
     col.into()
 }
 
@@ -1027,6 +1097,51 @@ mod catalog_tests {
             assert!(app.capabilities.plugin_detail.is_none());
             assert!(app.capabilities.plugin_form.is_empty());
             assert!(app.capabilities.plugin_clear_secrets.is_empty());
+        });
+    }
+}
+
+#[cfg(all(test, feature = "warlock"))]
+mod warlock_tests {
+    use super::*;
+
+    #[test]
+    fn controls_apply_only_their_field_to_current_profile_settings() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = Hermes::new();
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            let _ = open(&mut app);
+            let bundle = root.join("warlock-bundle");
+            let presets = root.join("allowed-consumers.json");
+            let executable = root.join("warlock-mcp");
+            let externally_saved = ProfileSettings::update_warlock(&root, |config| {
+                config.bundle = Some(root.join("old-bundle"));
+                config.consumer_presets = Some(presets.clone());
+                config.mcp_executable = Some(executable.clone());
+                config.embedding_endpoint = Some("http://127.0.0.1:8000/v1".into());
+            }).unwrap();
+            assert_ne!(app.profile_settings.saved.warlock, externally_saved.warlock);
+
+            let _ = update(&mut app, Action::WarlockEnable(true));
+            assert!(ProfileSettings::load(&root).unwrap().warlock.unwrap().enabled);
+            let _ = update(&mut app, Action::WarlockUseMcp(true));
+            assert!(ProfileSettings::load(&root).unwrap().warlock.unwrap().use_mcp);
+            let _ = update(&mut app, Action::WarlockBundle(format!(" {} ", bundle.display())));
+            let _ = update(&mut app, Action::WarlockSaveBundle);
+            let saved = ProfileSettings::load(&root).unwrap().warlock.unwrap();
+            assert_eq!(saved.bundle, Some(bundle));
+            assert_eq!(saved.consumer_presets, Some(presets));
+            assert_eq!(saved.mcp_executable, Some(executable));
+            assert_eq!(saved.embedding_endpoint.as_deref(), Some("http://127.0.0.1:8000/v1"));
+            assert_eq!(app.profile_settings.saved.warlock, Some(saved));
+
+            let _ = update(&mut app, Action::WarlockBundle(String::new()));
+            let _ = update(&mut app, Action::WarlockSaveBundle);
+            assert!(ProfileSettings::load(&root).unwrap().warlock.unwrap().bundle.is_none());
+            let _ = update(&mut app, Action::WarlockManual);
+            assert!(app.capabilities.warlock_manual);
+            let _ = update(&mut app, Action::WarlockManual);
+            assert!(!app.capabilities.warlock_manual);
         });
     }
 }

@@ -115,6 +115,20 @@ impl Shared {
                     "Help is handled by command discovery",
                 ));
             }
+            #[cfg(feature = "warlock")]
+            Action::Warlock => {
+                let topic = match args.trim() {
+                    "" | "help" => "manual",
+                    input => input.strip_prefix("help ").unwrap_or(input).trim(),
+                };
+                let result = hermes_engine::warlock_help(&json!({"topic":topic}));
+                if let Some(message) = result["error"]["message"].as_str() {
+                    return Err(RpcError::invalid(message));
+                }
+                let output = result["text"].as_str().map(str::to_owned)
+                    .unwrap_or_else(|| serde_json::to_string_pretty(&result).unwrap_or_default());
+                return Ok(json!({"type":"exec", "output":output}));
+            }
             Action::Version => json!({"version":concat!(env!("CARGO_PKG_VERSION"), "-rust")}),
             Action::Cpa | Action::CpaQuota => {
                 let text = if action == Action::CpaQuota {

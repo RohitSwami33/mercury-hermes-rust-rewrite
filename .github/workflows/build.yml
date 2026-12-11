@@ -179,6 +179,10 @@ jobs:
           version: 0.16.0
           use-cache: false # a cache written elsewhere must not reach a release build
       - run: rustup update stable
+      - name: Keep Windows Cargo checkout paths short
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '"CARGO_HOME=$env:RUNNER_TEMP\c" >> $env:GITHUB_ENV'
       # Pull requests reuse their own compiled dependencies between pushes. A tag or main build never
       # restores a cache (the step is skipped), so nothing a pull request wrote reaches a release.
       - if: github.event_name == 'pull_request'
@@ -207,6 +211,9 @@ jobs:
           bash scripts/fetch-native-voice-test-model.sh "$RUNNER_TEMP/whisper-base-q8"
           MERCURY_TEST_WHISPER_MODEL="$RUNNER_TEMP/whisper-base-q8" RAYON_NUM_THREADS=2 \
             cargo test --locked --profile mutants -p mercury-native-speech --lib
+      - name: Verify the Warlock MCP test server
+        shell: bash
+        run: bash scripts/fetch-warlock-test-server.sh "$RUNNER_TEMP/warlock-test" >> "$GITHUB_ENV"
       # Every failing test is reported, not only the first crate's.
       - run: cargo test --locked --workspace --features hermes-cliproxyapi-launcher/gateway --no-fail-fast
         shell: bash
@@ -452,6 +459,10 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
       - run: rustup update stable
+      - name: Keep Windows Cargo checkout paths short
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '"CARGO_HOME=$env:RUNNER_TEMP\c" >> $env:GITHUB_ENV'
       # The linked WhatsApp tests run the bridge under Bun, which is not preinstalled.
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
@@ -490,6 +501,9 @@ jobs:
         run: |
           bash scripts/fetch-native-voice-test-model.sh "$RUNNER_TEMP/whisper-base-q8"
           echo "MERCURY_TEST_WHISPER_MODEL=$RUNNER_TEMP/whisper-base-q8" >> "$GITHUB_ENV"
+      - name: Verify the Warlock MCP test server
+        shell: bash
+        run: bash scripts/fetch-warlock-test-server.sh "$RUNNER_TEMP/warlock-test" >> "$GITHUB_ENV"
       - name: Break each changed line and require a test to notice
         shell: bash
         env:
