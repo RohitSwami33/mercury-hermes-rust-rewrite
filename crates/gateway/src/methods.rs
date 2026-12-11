@@ -5144,6 +5144,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_detach_eviction_never_removes_a_concurrently_resumed_viewer() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+        let shared = gateway.shared.clone();
+        // Race the closing detach against a second peer's resume many
+        // times. Whichever runs first, the resumed viewer must end up
+        // subscribed to the live session in the table: the detach holds
+        // the session-table lock across its idle check and removal (as
+        // `session.close` does), so it can never evict a session another
+        // client resumed in between.
+        for iteration in 0..25 {
+            let viewer = peer(true);
+            let other = peer(true);
+            let id = shared.dispatch("session.create", &json!({"title":format!("Detach race {iteration}")}), &viewer).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+            let snapshot = shared.dispatch("session.resume", &json!({"session_id":id}), &viewer).await.unwrap();
+            let subscription = snapshot["subscription_id"].as_str().unwrap().to_owned();
+            let detach_shared = shared.clone();
+            let detach_id = id.clone();
+            let detach_sub = subscription.clone();
+            let detach_peer = viewer.clone();
+            let detach = tokio::spawn(async move {
+                detach_shared.dispatch("session.detach", &json!({"session_id":detach_id,"subscription_id":detach_sub,"end_reason":"cli_close"}), &detach_peer).await
+            });
+            let resume_shared = shared.clone();
+            let resume_id = id.clone();
+            let resume_peer = other.clone();
+            let resume = tokio::spawn(async move {
+                resume_shared.dispatch("session.resume", &json!({"session_id":resume_id}), &resume_peer).await
+            });
+            let detached = detach.await.unwrap().unwrap();
+            assert_eq!(detached["detached"], true, "iteration {iteration}");
+            resume.await.unwrap().unwrap();
+            let live = shared.session(&id).await.unwrap();
+            let peers = lock(&live.peers);
+            assert!(peers.contains_key(&other.id), "iteration {iteration}: resumed viewer lost its live session");
+            assert!(!peers.contains_key(&viewer.id), "iteration {iteration}: detaching viewer still subscribed");
+            drop(peers);
+            drop(live);
+        }
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn account_usage_answers_contract_shape_and_rejects_unknown_sessions() {
         let dir = tempfile::tempdir().unwrap();
         let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };

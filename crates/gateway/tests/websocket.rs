@@ -2940,6 +2940,71 @@ async fn rollback_session_diff_diffs_earliest_checkpoint_without_mutating() {
     gateway.shutdown().await.unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn rollback_session_diff_never_follows_symlinks_out_of_the_workspace() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let workspace_root = TempDir::new().unwrap();
+    let outside_root = TempDir::new().unwrap();
+    let workspace = workspace_root.path().join("ws");
+    let ws_parent = workspace_root.path().join("ws-parent");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::create_dir(&ws_parent).unwrap();
+    std::fs::create_dir(ws_parent.join("sub")).unwrap();
+    let mut changes = serde_json::Map::new();
+    changes.insert("checkpoints_enabled".into(), json!(true));
+    hermes_engine::settings::ProfileSettings::update(root.path(), &changes).unwrap();
+
+    // Two checkpointed files: one plain, one under a subdirectory.
+    std::fs::write(workspace.join("edit.txt"), "original\n").unwrap();
+    std::fs::write(ws_parent.join("sub").join("edit.txt"), "original\n").unwrap();
+    let store = hermes_engine::checkpoint::Store::open(root.path(), 20).unwrap();
+    let token = store
+        .capture(&workspace, std::path::Path::new("edit.txt"), Some("original\n"), Some("changed\n"))
+        .unwrap();
+    std::fs::write(workspace.join("edit.txt"), "changed\n").unwrap();
+    store.commit(&token).unwrap();
+    let token = store
+        .capture(&ws_parent, std::path::Path::new("sub/edit.txt"), Some("original\n"), Some("changed\n"))
+        .unwrap();
+    std::fs::write(ws_parent.join("sub").join("edit.txt"), "changed\n").unwrap();
+    store.commit(&token).unwrap();
+
+    // Replace the checkpointed file with a symlink to a secret outside
+    // the workspace, and the checkpointed file's parent directory with a
+    // symlink to a directory outside the second workspace.
+    let secret = outside_root.path().join("secret.txt");
+    std::fs::write(&secret, "outside-secret-file\n").unwrap();
+    std::fs::remove_file(workspace.join("edit.txt")).unwrap();
+    std::os::unix::fs::symlink(&secret, workspace.join("edit.txt")).unwrap();
+    let outside_dir = outside_root.path().join("dir");
+    std::fs::create_dir(&outside_dir).unwrap();
+    std::fs::write(outside_dir.join("edit.txt"), "outside-secret-dir\n").unwrap();
+    std::fs::remove_dir_all(ws_parent.join("sub")).unwrap();
+    std::os::unix::fs::symlink(&outside_dir, ws_parent.join("sub")).unwrap();
+
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::native(&gateway).await;
+    for (title, cwd) in [("Diff link file", &workspace), ("Diff link parent", &ws_parent)] {
+        let sid = client
+            .ok("session.create", json!({"title":title,"cwd":cwd}))
+            .await["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let refused = client
+            .call("rollback.session_diff", json!({"session_id":sid}))
+            .await;
+        let rendered = refused.to_string();
+        assert!(!rendered.contains("outside-secret"), "{title}: {refused}");
+        assert!(refused["error"].is_object(), "{title}: expected a refusal, got {refused}");
+        assert_eq!(refused["error"]["data"]["reason"], "checkpoint_unavailable", "{title}: {refused}");
+    }
+    client.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn due_routine_runs_and_publishes_with_no_desktop() {
     use hermes_engine::cron::{Draft, RunStatus, Store};

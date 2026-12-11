@@ -406,18 +406,28 @@ impl Store {
             .collect())
     }
     /// The earliest retained ready checkpoint for `workspace` as
-    /// `(relative path, content before that write)`; `rollback.session_diff`
-    /// diffs the working tree against this baseline. Records are stored
-    /// oldest first and retention evicts from the front, so the first
-    /// match is the earliest retained.
-    pub fn earliest(&self, workspace: &Path) -> Result<Option<(PathBuf, Option<String>)>> {
+    /// `(relative path, content before that write, current content)`;
+    /// `rollback.session_diff` diffs the working tree against this baseline.
+    /// Records are stored oldest first and retention evicts from the front,
+    /// so the first match is the earliest retained. The current content is
+    /// read through the same workspace-confined, bounded reader restores
+    /// use, so a symbolic link (in the file or any parent) escaping the
+    /// workspace is an error, never followed content.
+    pub fn earliest(
+        &self,
+        workspace: &Path,
+    ) -> Result<Option<(PathBuf, Option<String>, Option<String>)>> {
         let workspace = workspace.canonicalize()?;
-        Ok(self
+        let Some(record) = self
             .records()?
             .into_iter()
-            .filter(|record| record.ready && record.workspace == workspace)
-            .map(|record| (record.path, record.before))
-            .next())
+            .find(|record| record.ready && record.workspace == workspace)
+        else {
+            return Ok(None);
+        };
+        let directory = open_workspace(&record)?;
+        let current = read_current(&directory, &record.path)?;
+        Ok(Some((record.path, record.before, current)))
     }
     pub fn prepare_restore(&self, id: &str) -> Result<RestorePlan> {
         let record = self

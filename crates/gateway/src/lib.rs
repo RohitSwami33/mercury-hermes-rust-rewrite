@@ -2349,7 +2349,13 @@ impl Shared {
             }
         }
         let refused = json!({"session_id":id,"subscription_id":subscription_id,"detached":false});
-        let Some(session) = self.sessions.lock().await.get(&id).cloned() else {
+        // Hold the session-table lock across the subscription check, the
+        // unsubscribe, and the idle check + removal (as `session.close`
+        // does). `session.resume` opens sessions under the same lock, so
+        // another client cannot resume the session between the idle check
+        // and the removal and then lose its live object to the eviction.
+        let mut sessions = self.sessions.lock().await;
+        let Some(session) = sessions.get(&id).cloned() else {
             return Ok(refused);
         };
         if subscription_id != format!("{}:{id}", peer.id)
@@ -2362,7 +2368,7 @@ impl Shared {
             && Arc::strong_count(&session) == 2
             && Self::detached_idle(&session)
         {
-            self.sessions.lock().await.remove(&id);
+            sessions.remove(&id);
         }
         Ok(json!({"session_id":id,"subscription_id":subscription_id,"detached":true}))
     }

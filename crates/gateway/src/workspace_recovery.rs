@@ -252,10 +252,13 @@ fn read_or_apply(root: &Path, session: &LiveSession, request: Request, private: 
 /// frame upstream bounds (`_SESSION_DIFF_BYTES`).
 fn session_diff(store: &Store, workspace: &Path) -> RpcResult {
     let empty = json!({"enabled":true,"success":true,"stat":"","diff":"","diff_lines":0,"empty":true,"error":null});
-    let Some((path, before)) = store.earliest(workspace).map_err(refused)? else {
+    // `earliest` reads the current file through the checkpoint store's
+    // workspace-confined, bounded reader, so a symbolic link escaping the
+    // workspace surfaces as `checkpoint_unavailable` instead of leaking
+    // the outside file's contents to a scoped Read client.
+    let Some((path, before, current)) = store.earliest(workspace).map_err(refused)? else {
         return Ok(empty);
     };
-    let current = std::fs::read_to_string(workspace.join(&path)).ok();
     let (changes, insertions, deletions) =
         line_diff(before.as_deref().unwrap_or_default(), current.as_deref().unwrap_or_default());
     if insertions + deletions == 0 {
