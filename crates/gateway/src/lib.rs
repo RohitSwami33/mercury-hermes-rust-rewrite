@@ -4298,25 +4298,25 @@ fn redact_export_text_covers_compound_quoted_and_whitespace_forms() {
         ("password=\"alpha\\\"bravotail secret\"", "bravotail secret"),
         ("{\\\"password\\\":\\\"alpha\\\"bravotail secret\\\"}", "bravotail secret"),
     ];
-    for (input, secret) in cases {
+    for (index, (input, secret)) in cases.iter().enumerate() {
         let out = redact_export_text(input);
-        assert!(!out.contains(secret), "{input} -> {out}");
-        assert!(out.contains("***"), "{input} -> {out}");
+        assert!(!out.contains(secret), "redaction must hide the secret (case {index})");
+        assert!(out.contains("***"), "redaction must mark the scrub (case {index})");
     }
     // Text after an escaped-JSON password must survive the scrub.
     let preserved = redact_export_text("{\\\"password\\\":\\\"hunter2secret\\\"} keep this tail text");
-    assert!(!preserved.contains("hunter2secret"), "{preserved}");
-    assert!(preserved.contains("keep this tail text"), "{preserved}");
+    assert!(!preserved.contains("hunter2secret"), "escaped-JSON password must be scrubbed");
+    assert!(preserved.contains("keep this tail text"), "following text must survive the scrub");
     let preserved = redact_export_text("{\"password\":\"alpha\\\"bravotail secret\"} and schema note");
-    assert!(!preserved.contains("bravotail"), "{preserved}");
-    assert!(preserved.contains("and schema note"), "{preserved}");
+    assert!(!preserved.contains("bravotail"), "escaped-quote tail must be scrubbed");
+    assert!(preserved.contains("and schema note"), "following text must survive the scrub");
     let mut document = json!({"token": 123456789012u64, "cookie": "session=cookvalue123",
         "nested": {"password_hash": "$2b$10$abcdefvalue"}});
     redact_export_document(&mut document);
     let rendered = document.to_string();
-    assert!(!rendered.contains("123456789012"), "{rendered}");
-    assert!(!rendered.contains("cookvalue123"), "{rendered}");
-    assert!(!rendered.contains("abcdefvalue"), "{rendered}");
+    assert!(!rendered.contains("123456789012"), "numeric secret field must be scrubbed");
+    assert!(!rendered.contains("cookvalue123"), "cookie secret must be scrubbed");
+    assert!(!rendered.contains("abcdefvalue"), "nested password hash must be scrubbed");
 }
 
 fn export_heading_text(value: &str) -> String {

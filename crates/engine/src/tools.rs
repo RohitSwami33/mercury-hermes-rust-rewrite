@@ -1985,4 +1985,23 @@ mod tests {
         assert!(invoke("write_file", &args, &context.with_write_approval(true)).is_err());
         assert!(!outside.path().join("new").exists());
     }
+
+    #[test]
+    fn builtin_tool_specs_cover_every_registered_source_once() {
+        let specs = builtin_tool_specs();
+        let names: Vec<&str> = specs
+            .iter()
+            .filter_map(|spec| spec["function"]["name"].as_str())
+            .collect();
+        for expected in ["terminal", "process_manage", "memory", "delegate_task", "read_channel_attachment"] {
+            assert!(names.contains(&expected), "builtin specs must include {expected}");
+        }
+        let unique: std::collections::BTreeSet<&&str> = names.iter().collect();
+        assert_eq!(unique.len(), names.len(), "builtin specs must not repeat a tool");
+        let terminal = builtin_tool_spec("terminal").expect("terminal spec");
+        assert_eq!(terminal["name"], "terminal");
+        let memory = builtin_tool_spec("memory").expect("memory spec");
+        assert_eq!(memory["parameters"]["properties"]["target"]["enum"], json!(["memory", "user"]));
+        assert!(builtin_tool_spec("definitely_not_a_tool_xyz").is_none());
+    }
 }

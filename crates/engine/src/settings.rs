@@ -699,6 +699,18 @@ mod memory_provider_tests {
         ProfileSettings::update_dotted(&root, "delegation.routes.backup.provider_group", serde_json::Value::Null).unwrap();
         assert_eq!(ProfileSettings::load(&root).unwrap().delegation.routes["backup"].provider_group, None);
         assert!(ProfileSettings::update_dotted(&root, "delegation.routes.backup.typo", serde_json::Value::Null).is_err());
+
+        // Changing memory_provider advances its revision exactly once per
+        // actual change; rewriting the same value does not.
+        let before = ProfileSettings::load(&root).unwrap().memory_provider_revision;
+        ProfileSettings::update_dotted(&root, "memory_provider", json!("off")).unwrap();
+        assert_eq!(ProfileSettings::load(&root).unwrap().memory_provider_revision, before + 1);
+        ProfileSettings::update_dotted(&root, "memory_provider", json!("off")).unwrap();
+        assert_eq!(ProfileSettings::load(&root).unwrap().memory_provider_revision, before + 1);
+
+        // A nested object leaf must round-trip exactly; a partial object
+        // whose serialization fills defaults is not a silent success.
+        assert!(ProfileSettings::update_dotted(&root, "delegation.roles.backup", json!({"max_depth": 2})).is_err());
     }
 
     #[test]
