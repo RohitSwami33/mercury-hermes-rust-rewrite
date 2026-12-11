@@ -60,6 +60,10 @@ pub(super) enum LoopCommand {
     AddCriterion(String),
     RemoveCriterion(usize),
     ClearCriteria,
+    PauseGoal,
+    ResumeGoal,
+    ClearGoal,
+    UnwaitGoal,
 }
 
 /// Evidence the judge recorded for one criterion.
@@ -429,6 +433,81 @@ impl LoopState {
         }
         Some(snapshot)
     }
+    /// Upstream `session.control` goal snapshot (`_safe_goal_snapshot`),
+    /// mapped from the tracked criteria. Mercury tracks no contract or
+    /// gates, so those read empty; `revision`, `criteria`, and `parked`
+    /// carry the local criteria state. A cleared goal reads as absent.
+    pub(super) fn control_goal_snapshot(&self) -> Option<Value> {
+        let goal = self.goal.as_ref()?;
+        let status = match self.status {
+            LoopStatus::Running => "active",
+            LoopStatus::Paused => "paused",
+            LoopStatus::Completed => "done",
+            LoopStatus::Stopped => return None,
+        };
+        let mut snapshot = json!({
+            "title": self.spec.prompt,
+            "status": status,
+            "turns_used": self.runs.saturating_sub(self.window_start),
+            "max_turns": self.spec.run_limit.unwrap_or(GOAL_TURN_BUDGET),
+            "contract": {
+                "outcome": "",
+                "verification": "",
+                "constraints": "",
+                "boundaries": "",
+                "stop_when": "",
+            },
+            "subgoals": goal
+                .criteria
+                .iter()
+                .skip(1)
+                .map(|criterion| criterion.text.clone())
+                .collect::<Vec<_>>(),
+            "gates": [],
+            "revision": goal.revision,
+            "criteria": goal
+                .criteria
+                .iter()
+                .map(|criterion| {
+                    json!({
+                        "text": criterion.text,
+                        "evidence": criterion.evidence.as_ref().map(|evidence| {
+                            json!({"reason": evidence.reason, "wakeup": evidence.wakeup})
+                        }),
+                    })
+                })
+                .collect::<Vec<_>>(),
+            "parked": goal.parked,
+        });
+        if self.created_ms > 0 {
+            snapshot["created_at"] = json!(self.created_ms as f64 / 1000.0);
+        }
+        if self.last_fired_ms > 0 {
+            snapshot["updated_at"] = json!(self.last_fired_ms as f64 / 1000.0);
+        }
+        if let Some(reason) = &self.reason {
+            match self.status {
+                LoopStatus::Paused => {
+                    snapshot["paused_reason"] = json!(reason);
+                }
+                LoopStatus::Completed => {
+                    snapshot["last_reason"] = json!(reason);
+                }
+                _ => {}
+            }
+        }
+        if let (Some(reason), Some(due)) = (&goal.parked, self.next_due_ms)
+            && due > chrono::Utc::now().timestamp_millis()
+        {
+            snapshot["wait_barrier"] = json!({
+                "type": "until",
+                "until_at": due as f64 / 1000.0,
+                "reason": reason,
+            });
+        }
+        Some(snapshot)
+    }
+
     /// Applies the completion marker and an `--until` judgment. Returns true
     /// when it closed the loop.
     fn settle_until(&mut self, outcome: &str, text: &str, judgment: Option<Judgment>) -> bool {
@@ -601,8 +680,71 @@ impl LoopState {
         self.status = LoopStatus::Running;
         self.updated_ms = now_ms;
         self.reason = None;
+        if let Some(goal) = &mut self.goal {
+            // Resuming starts fresh; a wait barrier does not survive it.
+            goal.parked = None;
+        }
         self.next_due_ms = self.active.is_none().then_some(now_ms);
         Ok(())
+    }
+
+    /// Upstream `goal.pause`: suspend the goal loop and drop any wait
+    /// barrier. A missing goal (or a plain loop) is a no-op.
+    fn pause_goal(&mut self, now_ms: i64) {
+        if self.goal.is_none() || self.status != LoopStatus::Running {
+            return;
+        }
+        if let Some(goal) = &mut self.goal {
+            goal.parked = None;
+        }
+        self.close(LoopStatus::Paused, "Paused by the operator");
+        self.updated_ms = now_ms;
+    }
+
+    /// Upstream `goal.resume`: resume a paused goal; a parked goal also
+    /// loses its barrier and is due now. A missing goal is a no-op; a
+    /// stopped or completed goal loop errors like `loop.resume`.
+    fn resume_goal(&mut self, now_ms: i64) -> Result<(), RpcError> {
+        if self.goal.is_none() {
+            return Ok(());
+        }
+        self.resume(now_ms)?;
+        if let Some(goal) = &mut self.goal
+            && goal.parked.is_some()
+        {
+            goal.parked = None;
+            if self.status == LoopStatus::Running && self.active.is_none() {
+                self.next_due_ms = Some(now_ms);
+            }
+            self.updated_ms = now_ms;
+        }
+        Ok(())
+    }
+
+    /// Upstream `goal.clear`: the goal goes away and its loop stops with
+    /// it (one slot). A missing goal is a no-op that leaves a plain loop alone.
+    fn clear_goal(&mut self, now_ms: i64) {
+        if self.goal.is_none() {
+            return;
+        }
+        self.goal = None;
+        self.close(LoopStatus::Stopped, "Cleared by the operator");
+        self.updated_ms = now_ms;
+    }
+
+    /// Upstream `goal.unwait`: drop the wait barrier so the goal is due now.
+    fn unwait_goal(&mut self, now_ms: i64) {
+        let Some(goal) = &mut self.goal else {
+            return;
+        };
+        if goal.parked.is_none() {
+            return;
+        }
+        goal.parked = None;
+        if self.status == LoopStatus::Running && self.active.is_none() {
+            self.next_due_ms = Some(now_ms);
+        }
+        self.updated_ms = now_ms;
     }
 }
 
@@ -737,7 +879,10 @@ impl Shared {
                     "The request ID already names another loop command",
                 ));
             }
-            if matches!(command, LoopCommand::Start(_) | LoopCommand::Resume) {
+            if matches!(
+                command,
+                LoopCommand::Start(_) | LoopCommand::Resume | LoopCommand::ResumeGoal
+            ) {
                 self.require_admission()?;
                 if summary.archived {
                     return Err(RpcError::new(
@@ -766,10 +911,17 @@ impl Shared {
 
             let mut next = view.authority.clone();
             let now_ms = chrono::Utc::now().timestamp_millis();
+            // Goal pause/clear retire queued wakeups only when a goal is
+            // actually there to act on; over a plain loop they are no-ops.
+            let goal_retires = matches!(command, LoopCommand::PauseGoal | LoopCommand::ClearGoal)
+                && next
+                    .session_loop
+                    .as_ref()
+                    .is_some_and(|state| state.goal.is_some());
             let retire = matches!(
                 command,
                 LoopCommand::Start(_) | LoopCommand::Pause | LoopCommand::Stop
-            );
+            ) || goal_retires;
             let previous_id = retire
                 .then(|| next.session_loop.as_ref().map(|state| state.id.clone()))
                 .flatten();
@@ -808,6 +960,9 @@ impl Shared {
                         && state.status == LoopStatus::Running
                     {
                         state.close(LoopStatus::Paused, "Paused by the operator");
+                        if let Some(goal) = &mut state.goal {
+                            goal.parked = None;
+                        }
                         state.updated_ms = now_ms;
                     }
                 }
@@ -815,6 +970,42 @@ impl Shared {
                     if let Some(state) = &mut next.session_loop {
                         state.close(LoopStatus::Stopped, "Stopped by the operator");
                         state.updated_ms = now_ms;
+                    }
+                }
+                LoopCommand::PauseGoal => {
+                    if let Some(state) = &mut next.session_loop {
+                        state.pause_goal(now_ms);
+                    }
+                }
+                LoopCommand::ResumeGoal => {
+                    if let Some(state) = &mut next.session_loop
+                        && state.goal.is_some()
+                    {
+                        let loop_id = state.id.clone();
+                        if next.receipts.iter().any(|row| {
+                            row.status == "unknown"
+                                && row
+                                    .loop_occurrence
+                                    .as_ref()
+                                    .is_some_and(|tick| tick.loop_id == loop_id)
+                        }) {
+                            return Err(RpcError::new(
+                                4001,
+                                "unknown_execution",
+                                "Settle the loop’s unknown wakeup before resuming",
+                            ));
+                        }
+                        state.resume_goal(now_ms)?;
+                    }
+                }
+                LoopCommand::ClearGoal => {
+                    if let Some(state) = &mut next.session_loop {
+                        state.clear_goal(now_ms);
+                    }
+                }
+                LoopCommand::UnwaitGoal => {
+                    if let Some(state) = &mut next.session_loop {
+                        state.unwait_goal(now_ms);
                     }
                 }
                 LoopCommand::AddCriterion(_)
@@ -1322,5 +1513,101 @@ mod tests {
             output.starts_with("Goal running · 1/2 criteria met · 1/20 turns"),
             "{output}"
         );
+    }
+
+    #[test]
+    fn goal_snapshot_maps_the_tracked_criteria_and_wait_barrier() {
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut state = LoopState::new(LoopSpec::goal("Ship".into()), now);
+        state
+            .edit_criteria(&LoopCommand::AddCriterion("Tests pass".into()), now)
+            .unwrap();
+        let snapshot = state.control_goal_snapshot().expect("a goal snapshot");
+        assert_eq!(snapshot["title"], "Ship");
+        assert_eq!(snapshot["status"], "active");
+        assert_eq!(snapshot["turns_used"], 0);
+        assert_eq!(snapshot["max_turns"], GOAL_TURN_BUDGET);
+        assert_eq!(snapshot["subgoals"], json!(["Tests pass"]));
+        assert_eq!(snapshot["gates"], json!([]));
+        assert_eq!(snapshot["contract"]["outcome"], "");
+        assert_eq!(snapshot["criteria"].as_array().unwrap().len(), 2);
+        assert_eq!(snapshot["criteria"][0]["text"], "Ship");
+        assert_eq!(snapshot["criteria"][0]["evidence"], Value::Null);
+        assert_eq!(snapshot["criteria"][1]["text"], "Tests pass");
+        assert_eq!(snapshot["revision"], 2);
+        assert_eq!(snapshot["parked"], Value::Null);
+        assert!(snapshot.get("wait_barrier").is_none());
+
+        let revision = state.goal.as_ref().unwrap().revision;
+        let occurrence = wake(&mut state, now);
+        state.settle(
+            &occurrence,
+            "complete",
+            "CI is running",
+            judged("wait", revision, &[]),
+            now,
+        );
+        let snapshot = state.control_goal_snapshot().expect("a parked goal");
+        assert_eq!(snapshot["parked"], json!("fixture"));
+        assert_eq!(snapshot["wait_barrier"]["type"], "until");
+        assert_eq!(snapshot["wait_barrier"]["reason"], "fixture");
+        assert!(
+            snapshot["wait_barrier"]["until_at"]
+                .as_f64()
+                .is_some_and(|until| until > now as f64 / 1000.0)
+        );
+
+        state.pause_goal(now);
+        let snapshot = state.control_goal_snapshot().expect("a paused goal");
+        assert_eq!(snapshot["status"], "paused");
+        assert_eq!(snapshot["paused_reason"], "Paused by the operator");
+        assert_eq!(snapshot["parked"], Value::Null);
+        assert!(snapshot.get("wait_barrier").is_none());
+
+        let mut plain = LoopState::new(spec(Some(1_000), None, false), now);
+        assert!(plain.control_goal_snapshot().is_none());
+        plain.close(LoopStatus::Stopped, "cleared");
+        assert!(plain.control_goal_snapshot().is_none());
+    }
+
+    #[test]
+    fn goal_controls_pause_resume_unwait_and_clear_over_the_goal_state() {
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut state = LoopState::new(LoopSpec::goal("Ship".into()), now);
+        let revision = state.goal.as_ref().unwrap().revision;
+        let occurrence = wake(&mut state, now);
+        state.settle(
+            &occurrence,
+            "complete",
+            "CI is running",
+            judged("wait", revision, &[]),
+            now,
+        );
+        assert!(state.goal.as_ref().unwrap().parked.is_some());
+
+        state.unwait_goal(now);
+        assert!(state.goal.as_ref().unwrap().parked.is_none());
+        assert_eq!(state.next_due_ms, Some(now));
+
+        state.pause_goal(now);
+        assert_eq!(state.status, LoopStatus::Paused);
+        assert!(state.goal.as_ref().unwrap().parked.is_none());
+
+        state.resume_goal(now).unwrap();
+        assert_eq!(state.status, LoopStatus::Running);
+
+        state.clear_goal(now);
+        assert!(state.goal.is_none());
+        assert_eq!(state.status, LoopStatus::Stopped);
+        assert!(state.control_goal_snapshot().is_none());
+
+        // Goal controls leave a plain loop alone.
+        let mut plain = LoopState::new(spec(Some(1_000), None, false), now);
+        plain.pause_goal(now);
+        plain.unwait_goal(now);
+        plain.resume_goal(now).unwrap();
+        plain.clear_goal(now);
+        assert_eq!(plain.status, LoopStatus::Running);
+        assert!(plain.goal.is_none());
     }
 }

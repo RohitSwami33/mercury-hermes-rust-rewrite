@@ -3891,8 +3891,16 @@ mod tests {
         let resumed = call("session.control", json!({"session_id":sid,"action":"loop.resume"})).await.unwrap();
         assert_eq!(resumed["control"]["loop"]["status"], "active");
 
-        // Goal and heartbeat actions have no local equivalent: refuse, never fake.
-        for action in ["goal.pause", "goal.clear", "subgoal.clear", "heartbeat.pause", "heartbeat.clear"] {
+        // Goal actions drive the local goal state; over a plain loop they
+        // leave it alone. Heartbeat has no local equivalent: refuse, never fake.
+        for action in ["goal.pause", "goal.resume", "goal.clear", "goal.unwait"] {
+            let acted = call("session.control", json!({"session_id":sid,"action":action})).await.unwrap();
+            assert_eq!(acted["control"]["goal"], Value::Null, "{action}");
+            assert_eq!(acted["control"]["loop"]["status"], "active", "{action}");
+        }
+        let subgoal = call("session.control", json!({"session_id":sid,"action":"subgoal.clear"})).await.unwrap_err();
+        assert_eq!(subgoal.data["reason"], "goal_inactive");
+        for action in ["heartbeat.pause", "heartbeat.resume", "heartbeat.clear"] {
             let refused = call("session.control", json!({"session_id":sid,"action":action})).await.unwrap_err();
             assert_eq!(refused.code, 4001, "{action}");
             assert_eq!(refused.data["reason"], "unsupported_control", "{action}");
@@ -3910,6 +3918,116 @@ mod tests {
         let slash = call("slash.exec", json!({"session_id":sid,"command":"/loop status"})).await.unwrap();
         assert_eq!(slash["result"]["loop"]["status"], "stopped");
         gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_control_drives_the_goal_lifecycle_and_it_survives_a_restart() {
+        use crate::session_loop::{LoopCommand, LoopSpec};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+        let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+        let local = peer(true);
+        let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &local).await;
+        let sid = call("session.create", json!({"title":"Goal control"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+        call("session.resume", json!({"session_id":sid})).await.unwrap();
+
+        // A goal through the same start path /goal uses; due in an hour so
+        // the scheduler cannot fire a wakeup into this test.
+        let session = gateway.shared.session(&sid).await.unwrap();
+        let mut spec = LoopSpec::goal("Ship the fixture".into());
+        spec.later = true;
+        spec.interval_ms = Some(3_600_000);
+        let started = gateway
+            .shared
+            .control_session_loop(session.clone(), LoopCommand::Start(spec), None)
+            .await
+            .unwrap();
+        assert!(started["output"].as_str().unwrap().starts_with("Goal running"), "{}", started["output"]);
+        drop(session);
+
+        let active = call("session.control.read", json!({"session_id":sid})).await.unwrap()["control"].clone();
+        assert_eq!(active["goal"]["title"], "Ship the fixture");
+        assert_eq!(active["goal"]["status"], "active");
+        assert_eq!(active["goal"]["turns_used"], 0);
+        assert_eq!(active["goal"]["max_turns"], 20);
+        assert_eq!(active["goal"]["subgoals"], json!([]));
+        assert_eq!(active["goal"]["gates"], json!([]));
+        assert_eq!(active["goal"]["contract"]["outcome"], "");
+        assert_eq!(active["goal"]["criteria"].as_array().unwrap().len(), 1);
+        assert_eq!(active["goal"]["criteria"][0]["text"], "Ship the fixture");
+        assert_eq!(active["goal"]["criteria"][0]["evidence"], Value::Null);
+        assert_eq!(active["goal"]["revision"], 1);
+        assert_eq!(active["goal"]["parked"], Value::Null);
+        assert!(active["goal"].get("wait_barrier").is_none());
+        assert!(!active["revision"].as_str().unwrap().is_empty());
+        assert!(active["updated_at"].as_f64().is_some_and(|updated| updated > 0.0));
+        let reread = call("session.control.read", json!({"session_id":sid})).await.unwrap()["control"].clone();
+        assert_eq!(reread["revision"], active["revision"]);
+
+        // Subgoal edits append criteria; the snapshot revision moves with them.
+        let added = call("session.control", json!({"session_id":sid,"action":"subgoal.add","args":{"text":"  Tests pass  "}})).await.unwrap();
+        assert_eq!(added["dispatch"]["type"], "exec");
+        assert_eq!(added["control"]["goal"]["subgoals"], json!(["Tests pass"]));
+        assert_eq!(added["control"]["goal"]["criteria"].as_array().unwrap().len(), 2);
+        assert_eq!(added["control"]["goal"]["criteria"][1]["text"], "Tests pass");
+        assert_eq!(added["control"]["goal"]["revision"], 2);
+        assert_ne!(added["control"]["revision"], active["revision"]);
+
+        // Kept validation: blank text and a zero index never reach the state.
+        let blank = call("session.control", json!({"session_id":sid,"action":"subgoal.add","args":{"text":"  "}})).await.unwrap_err();
+        assert_eq!(blank.code, 4004);
+        let zero = call("session.control", json!({"session_id":sid,"action":"subgoal.remove","args":{"index":0}})).await.unwrap_err();
+        assert_eq!(zero.code, 4004);
+        let bounds = call("session.control", json!({"session_id":sid,"action":"subgoal.remove","args":{"index":99}})).await.unwrap_err();
+        assert_eq!(bounds.data["reason"], "invalid_params");
+        assert!(bounds.message.contains("Choose a criterion"), "{}", bounds.message);
+
+        // Pause suspends the goal and drops any barrier; resume reactivates it.
+        let paused = call("session.control", json!({"session_id":sid,"action":"goal.pause"})).await.unwrap();
+        assert_eq!(paused["control"]["goal"]["status"], "paused");
+        assert_eq!(paused["control"]["goal"]["paused_reason"], "Paused by the operator");
+        assert_eq!(paused["control"]["goal"]["parked"], Value::Null);
+        assert_eq!(paused["control"]["loop"]["status"], "paused");
+        let unwaited = call("session.control", json!({"session_id":sid,"action":"goal.unwait"})).await.unwrap();
+        assert_eq!(unwaited["control"]["goal"]["status"], "paused");
+
+        let resumed = call("session.control", json!({"session_id":sid,"action":"goal.resume"})).await.unwrap();
+        assert_eq!(resumed["control"]["goal"]["status"], "active");
+        assert_eq!(resumed["control"]["goal"]["parked"], Value::Null);
+        // Re-pause at once so no wakeup can fire into the rest of the test.
+        call("session.control", json!({"session_id":sid,"action":"goal.pause"})).await.unwrap();
+
+        // Subgoal indexes count added criteria: 1 is the first added one.
+        let removed = call("session.control", json!({"session_id":sid,"action":"subgoal.remove","args":{"index":1}})).await.unwrap();
+        assert_eq!(removed["control"]["goal"]["subgoals"], json!([]));
+        assert_eq!(removed["control"]["goal"]["criteria"].as_array().unwrap().len(), 1);
+        call("session.control", json!({"session_id":sid,"action":"subgoal.add","args":{"text":"Announce it"}})).await.unwrap();
+        let cleared = call("session.control", json!({"session_id":sid,"action":"subgoal.clear"})).await.unwrap();
+        assert_eq!(cleared["control"]["goal"]["criteria"].as_array().unwrap().len(), 1);
+        let bounds = call("session.control", json!({"session_id":sid,"action":"subgoal.remove","args":{"index":1}})).await.unwrap_err();
+        assert_eq!(bounds.data["reason"], "invalid_params");
+
+        // The goal persists inside the loop state across a gateway restart.
+        gateway.shutdown().await.unwrap();
+        let config2 = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+        let gateway2 = Gateway::start(GatewayConfig::new(dir.path(), config2)).await.unwrap();
+        let local2 = peer(true);
+        gateway2.shared.dispatch("session.resume", &json!({"session_id":sid}), &local2).await.unwrap();
+        let restored = gateway2.shared.dispatch("session.control.read", &json!({"session_id":sid}), &local2).await.unwrap()["control"].clone();
+        assert_eq!(restored["goal"]["title"], "Ship the fixture");
+        assert_eq!(restored["goal"]["status"], "paused");
+        assert_eq!(restored["goal"]["criteria"].as_array().unwrap().len(), 1);
+        assert_eq!(restored["goal"]["criteria"][0]["text"], "Ship the fixture");
+
+        // Clear removes the goal; a later resume has nothing to resume.
+        let cleared = gateway2.shared.dispatch("session.control", &json!({"session_id":sid,"action":"goal.clear"}), &local2).await.unwrap();
+        assert_eq!(cleared["control"]["goal"], Value::Null);
+        assert_eq!(cleared["control"]["loop"], Value::Null);
+        assert_eq!(cleared["control"]["revision"], "");
+        let resumed = gateway2.shared.dispatch("session.control", &json!({"session_id":sid,"action":"goal.resume"}), &local2).await.unwrap();
+        assert_eq!(resumed["control"]["goal"], Value::Null);
+        gateway2.shutdown().await.unwrap();
     }
 
     #[tokio::test]

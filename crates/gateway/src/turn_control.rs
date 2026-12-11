@@ -80,9 +80,9 @@ impl Shared {
         }
     }
 
-    /// Upstream `session.control.read`: goal and heartbeat have no local
-    /// persisted state in Mercury, so they read as absent; the loop snapshot
-    /// mirrors `_snapshot_control` (revision is a hash of the visible state).
+    /// Upstream `session.control.read`: the loop and goal snapshots mirror
+    /// `_snapshot_control` (revision is a hash of the visible state);
+    /// heartbeat has no local persisted state, so it reads as absent.
     pub(super) async fn session_control_read(&self, params: &Value, peer: &Peer) -> RpcResult {
         if !peer.canonical {
             return Err(RpcError::unsupported(
@@ -95,22 +95,17 @@ impl Shared {
 
     fn session_control_snapshot(session: &LiveSession) -> Value {
         let view = lock(&session.view);
-        let loop_snapshot = view
-            .authority
-            .session_loop
-            .as_ref()
-            .and_then(|state| state.control_snapshot());
-        let updated_at = view
-            .authority
-            .session_loop
-            .as_ref()
+        let state = view.authority.session_loop.as_ref();
+        let loop_snapshot = state.and_then(|state| state.control_snapshot());
+        let goal_snapshot = state.and_then(|state| state.control_goal_snapshot());
+        let updated_at = state
             .filter(|_| loop_snapshot.is_some())
             .map_or(0.0, |state| state.control_updated_at());
-        let revision = if loop_snapshot.is_none() {
+        let revision = if goal_snapshot.is_none() && loop_snapshot.is_none() {
             String::new()
         } else {
             let canonical = serde_json::to_string(
-                &json!({"goal": null, "heartbeat": null, "loop": loop_snapshot}),
+                &json!({"goal": goal_snapshot, "heartbeat": null, "loop": loop_snapshot}),
             )
             .unwrap_or_default();
             let digest = ring::digest::digest(&ring::digest::SHA256, canonical.as_bytes());
@@ -120,24 +115,27 @@ impl Shared {
                 .map(|byte| format!("{byte:02x}"))
                 .collect()
         };
-        json!({"goal": null, "loop": loop_snapshot, "heartbeat": null,
+        json!({"goal": goal_snapshot, "loop": loop_snapshot, "heartbeat": null,
                "revision": revision, "updated_at": updated_at})
     }
 
-    /// Upstream `session.control`: only the loop actions have a local
-    /// equivalent (the `/loop` state the scheduler reads). Goal, subgoal,
-    /// and heartbeat actions are refused rather than faked.
+    /// Upstream `session.control`: loop and goal actions drive the `/loop`
+    /// state the scheduler reads (a goal is that loop with criteria).
+    /// Subgoal indexes count added criteria only, as upstream numbers
+    /// them; Mercury criterion 1 is the goal itself, so they shift by one.
+    /// Heartbeat actions are refused rather than faked.
     pub(super) async fn session_control(
         self: &Arc<Self>,
         params: &Value,
         peer: &Peer,
     ) -> RpcResult {
-        const LOCAL: [&str; 3] = ["loop.pause", "loop.resume", "loop.stop"];
-        const UNSUPPORTED: [&str; 10] = [
+        const LOCAL: [&str; 10] = [
+            "loop.pause", "loop.resume", "loop.stop",
             "goal.pause", "goal.resume", "goal.clear", "goal.unwait",
             "subgoal.add", "subgoal.remove", "subgoal.clear",
-            "heartbeat.pause", "heartbeat.resume", "heartbeat.clear",
         ];
+        const UNSUPPORTED: [&str; 3] =
+            ["heartbeat.pause", "heartbeat.resume", "heartbeat.clear"];
         let action = params
             .get("action")
             .and_then(Value::as_str)
@@ -196,7 +194,24 @@ impl Shared {
         let command = match action {
             "loop.pause" => LoopCommand::Pause,
             "loop.resume" => LoopCommand::Resume,
-            _ => LoopCommand::Stop,
+            "loop.stop" => LoopCommand::Stop,
+            "goal.pause" => LoopCommand::PauseGoal,
+            "goal.resume" => LoopCommand::ResumeGoal,
+            "goal.clear" => LoopCommand::ClearGoal,
+            "goal.unwait" => LoopCommand::UnwaitGoal,
+            "subgoal.add" => LoopCommand::AddCriterion(
+                params["args"]["text"]
+                    .as_str()
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_owned(),
+            ),
+            "subgoal.remove" => LoopCommand::RemoveCriterion(
+                params["args"]["index"]
+                    .as_i64()
+                    .map_or(usize::MAX, |index| (index as usize).saturating_add(1)),
+            ),
+            _ => LoopCommand::ClearCriteria,
         };
         let result = self
             .control_session_loop(session.clone(), command, None)
