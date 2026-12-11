@@ -155,8 +155,32 @@ fn sha256_hex(parts: &[&str]) -> String {
 /// format, shared so both doors write identical files. An `author` object in
 /// `params` rides verbatim into the receipt; otherwise the receipt author is
 /// minted from `sender` as `bot:<sender>`.
+/// Exclusive relay-write lock shared by delivery, cancellation, settle, and
+/// inbox claiming, so withdrawing an envelope and claiming it can never race
+/// (a cancel that read `queued` must not lose to a claim that renames the
+/// envelope underneath it). Held for the caller's scope; lock acquisition
+/// failure degrades to unlocked operation rather than failing the delivery.
+fn relay_write_lock(install: &Path) -> Option<std::fs::File> {
+    let dir = install.join("bot_relay");
+    std::fs::create_dir_all(&dir).ok()?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .open(dir.join(".relay-write.lock"))
+        .ok()?;
+    fs2::FileExt::lock_exclusive(&file).ok()?;
+    Some(file)
+}
+
 pub fn write_delivery(target_home: &Path, target_name: &str, target_handle: &str,
                      sender: Option<&str>, id: &str, message: &str, params: &Value) -> Result<()> {
+    let _lock = relay_write_lock(&install_root(target_home));
+    // Idempotent redelivery: an existing receipt (queued, claimed, settled,
+    // or cancelled) stands — never recreate the inbox envelope or reset the
+    // receipt, or the target would consume and run the message twice.
+    if receipt_path(target_home, id).is_file() {
+        return Ok(());
+    }
     let mut envelope = params.as_object().cloned().unwrap_or_default();
     envelope.insert("profile".to_owned(), json!(target_name));
     let now = chrono::Utc::now().timestamp();
@@ -263,6 +287,7 @@ pub enum CancelFailure {
 /// `bot_relay.cancel` door and the `message_agent` cancel parameter.
 pub fn cancel_delivery(install: &Path, id: &str, expected_author: Option<&str>,
                        only_profile: Option<&str>) -> std::result::Result<CancelOutcome, CancelFailure> {
+    let _lock = relay_write_lock(install);
     let Some(found) = find_receipt(install, id, only_profile) else {
         return Err(CancelFailure::NotFound);
     };
@@ -323,6 +348,7 @@ pub struct SettleOutcome {
 /// settle for an id that was never queued.
 pub fn settle_delivery(install: &Path, id: &str, reason: Option<&str>,
                        only_profile: Option<&str>) -> Option<std::result::Result<SettleOutcome, String>> {
+    let _lock = relay_write_lock(install);
     let found = find_receipt(install, id, only_profile)?;
     if found.receipt["status"].as_str() != Some("queued") {
         return Some(Ok(SettleOutcome { settled_now: false, home: found.home, receipt: found.receipt }));
@@ -599,6 +625,7 @@ pub fn send_dm(sender_home: &Path, chain: &mut DmChain, target: &str, message: &
 /// and return the envelopes oldest first. Unparseable files are claimed too
 /// and dropped, never shown.
 pub fn claim_inbox(profile_home: &Path) -> Vec<Value> {
+    let _lock = relay_write_lock(&install_root(profile_home));
     let inbox = profile_home.join("bot_relay").join("inbox");
     let claimed = inbox.join("claimed");
     if std::fs::create_dir_all(&claimed).is_err() {

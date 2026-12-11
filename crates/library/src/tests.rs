@@ -607,7 +607,7 @@ fn branch_copies_transcript_and_keeps_source_under_same_project() {
     save_history(&source.directory, &history);
     library.touch_session(&source.id).unwrap();
 
-    let branch = library.branch_session(&source.id, None, None, None).unwrap();
+    let branch = library.branch_session_keyed(&source.id, None, None, None).unwrap();
     assert_ne!(branch.id, source.id);
     assert_eq!(branch.title, "Release notes #2");
     assert_eq!(branch.parent_id.as_deref(), Some(source.id.as_str()));
@@ -635,7 +635,7 @@ fn branch_copies_transcript_and_keeps_source_under_same_project() {
 
     // The next branch increments the lineage; count keeps only the first turn.
     let second = reopened
-        .branch_session(&source.id, None, Some(1), None)
+        .branch_session_keyed(&source.id, None, Some(1), None)
         .unwrap();
     assert_eq!(second.title, "Release notes #3");
     let (one, _) = hermes_engine::saved_conversation(&second.directory)
@@ -646,18 +646,18 @@ fn branch_copies_transcript_and_keeps_source_under_same_project() {
 
     // An explicit name wins, and a retried key returns the same child.
     let named = reopened
-        .branch_session(&source.id, Some("Fork"), None, Some("retry-1"))
+        .branch_session_keyed(&source.id, Some("Fork"), None, Some("retry-1"))
         .unwrap();
     assert_eq!(named.title, "Fork");
     let retry = reopened
-        .branch_session(&source.id, Some("Fork"), None, Some("retry-1"))
+        .branch_session_keyed(&source.id, Some("Fork"), None, Some("retry-1"))
         .unwrap();
     assert_eq!(retry.id, named.id);
 
     // A chat with no turns has nothing to branch.
     let empty = reopened.create_session(None, None).unwrap();
-    assert!(reopened.branch_session(&empty.id, None, None, None).is_err());
-    assert!(reopened.branch_session("missing", None, None, None).is_err());
+    assert!(reopened.branch_session_keyed(&empty.id, None, None, None).is_err());
+    assert!(reopened.branch_session_keyed("missing", None, None, None).is_err());
 }
 
 pub(crate) fn save_history(directory: &Path, history: &History) {

@@ -150,6 +150,7 @@ fn lock_file(path: &Path) -> Result<File> {
     Ok(options.open(path)?)
 }
 impl Store {
+
     pub fn open(profile_root: &Path) -> Result<Self> {
         Self::open_mode(profile_root, false, false)
     }

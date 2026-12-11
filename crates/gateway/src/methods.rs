@@ -190,14 +190,26 @@ fn verification_kind(command: &str) -> Option<&'static str> {
         })
         .filter(|token| !token.is_empty())
         .collect();
-    // Kind words count only in command position: the program, its
-    // subcommand, the module after `-m`, or the target of `run`. A kind word
-    // as a mere argument (`echo build`) proves nothing ran.
-    let mut spots = vec![0usize, 1];
-    if let Some(m) = tokens.iter().position(|token| token == "-m") {
+    // Kind words count only in command position: the program, a subcommand
+    // of a program that actually executes checks (so `echo build` proves
+    // nothing), the module after a python `-m`, or the target of `run` for
+    // package runners. A kind word as a mere argument proves nothing ran.
+    const SUBCOMMAND_PROGRAMS: &[&str] = &[
+        "cargo", "go", "npm", "pnpm", "yarn", "bun", "deno", "make", "mvn", "mvnw",
+        "gradle", "gradlew", "buck", "bazel", "dotnet", "poetry", "pipenv", "uv", "pdm",
+    ];
+    let mut spots = vec![0usize];
+    if tokens.first().is_some_and(|token| SUBCOMMAND_PROGRAMS.contains(&token.as_str())) {
+        spots.push(1);
+    }
+    if tokens.first().is_some_and(|token| token.starts_with("python"))
+        && let Some(m) = tokens.iter().position(|token| token == "-m")
+    {
         spots.push(m + 1);
     }
-    if tokens.get(1).is_some_and(|token| token == "run") {
+    if tokens.get(1).is_some_and(|token| token == "run")
+        && tokens.first().is_some_and(|token| ["npm", "pnpm", "yarn", "bun", "deno", "poetry", "pipenv", "uv", "pdm"].contains(&token.as_str()))
+    {
         spots.push(2);
     }
     let has = |word: &str| {
@@ -300,6 +312,7 @@ fn verification_evidence(
     session_id: &str,
     root: &std::path::Path,
 ) -> Option<(Value, Option<chrono::DateTime<chrono::Utc>>)> {
+    let root_path = root;
     let root = root.display().to_string();
     let mut latest = None;
     for turn in turns {
@@ -326,6 +339,20 @@ fn verification_evidence(
                 else {
                     continue;
                 };
+                // Evidence only counts for the project it ran in: the
+                // terminal result records its cwd, and it must be at or
+                // under the requested root. Without a recorded cwd the
+                // entry cannot be tied to this root and is skipped, so
+                // project A's pass is never relabeled as project B's.
+                let Some(recorded_cwd) = parsed.as_ref().and_then(|value| value["cwd"].as_str()) else {
+                    continue;
+                };
+                let recorded_path = std::path::Path::new(recorded_cwd);
+                let recorded_path = std::fs::canonicalize(recorded_path)
+                    .unwrap_or_else(|_| recorded_path.to_path_buf());
+                if !recorded_path.starts_with(root_path) {
+                    continue;
+                }
                 let ended = turn
                     .message_times
                     .get(index + 1)
@@ -839,7 +866,19 @@ fn save_spawn_tree(
             .ok_or_else(|| anyhow::anyhow!("finished_at out of range"))?
             .format("%Y%m%dT%H%M%S")
             .to_string();
-        let path = dir.join(format!("{stamp}.json"));
+        // Unique filename per save: second-granularity stamps would silently
+        // overwrite a snapshot saved in the same second (and its index row
+        // would then point at the replacement). Millis from finished_at plus
+        // a process-unique counter keep saves distinct; the temp name gets
+        // the same unique suffix so concurrent saves never share it.
+        static SAVE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let millis = (finished_at.fract().abs() * 1000.0) as u64;
+        let unique = format!(
+            "{stamp}-{millis:03}-{}-{}",
+            std::process::id(),
+            SAVE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let path = dir.join(format!("{unique}.json"));
         let snapshot = json!({
             "session_id": session_id,
             "started_at": started_at,
@@ -847,7 +886,7 @@ fn save_spawn_tree(
             "label": label,
             "subagents": subagents,
         });
-        let tmp = dir.join(format!("{stamp}.json.tmp"));
+        let tmp = dir.join(format!("{unique}.json.tmp"));
         fs::write(&tmp, serde_json::to_string(&snapshot)?)?;
         fs::rename(&tmp, &path)?;
         append_spawn_tree_index(
@@ -1438,9 +1477,11 @@ impl Shared {
         if let Some(sid) = &sid
             && let Some(session) = self.sessions.lock().await.get(sid).cloned()
         {
+            // Settings before view, matching `info`: nested guards in the
+            // opposite order deadlock concurrent verification/info calls.
+            live_cwd = lock(&session.settings).cwd.clone();
             let view = lock(&session.view);
             live_turns = Some(view.history.turns.clone());
-            live_cwd = lock(&session.settings).cwd.clone();
         }
         let turns: Result<Option<Vec<hermes_engine::Turn>>, anyhow::Error> = match live_turns {
             Some(turns) => Ok(Some(turns)),
@@ -1963,7 +2004,16 @@ impl Shared {
                     .filter(|toolset| toolset["enabled"].as_bool().unwrap_or(false))
                     .map(|toolset| toolset["name"].clone()).collect();
                 let (reset, info) = match &live {
-                    Some(session) => (true, self.snapshot(session, peer, true)["info"].clone()),
+                    Some(session) => {
+                        // A reset only holds once the saved prompt snapshot is
+                        // cleared at an idle boundary; otherwise the engine
+                        // would reuse the stale tool list on the next turn.
+                        let view = lock(&session.view);
+                        require_idle_context(&view)?;
+                        drop(view);
+                        session.writer.clear_prompt_snapshots().map_err(RpcError::internal)?;
+                        (true, self.snapshot(session, peer, true)["info"].clone())
+                    }
                     None => (false, Value::Null),
                 };
                 Ok(json!({"changed":changed,"enabled_toolsets":enabled_toolsets,"info":info,
@@ -2256,7 +2306,27 @@ impl Shared {
                 let cross_session = params["cross_session"].as_bool().unwrap_or(false);
                 let limit = spawn_tree_limit(params)?;
                 let root = library.root().join("spawn-trees");
-                blocking(move || Ok(list_spawn_trees(&root, &session_id, cross_session, limit))).await
+                let listed = blocking(move || Ok(list_spawn_trees(&root, &session_id, cross_session, limit))).await?;
+                // Members only ever see snapshots of sessions they may view:
+                // a cross-session list must not leak other chats' subagent
+                // goals through their saved trees.
+                if let Some(actor) = &peer.member
+                    && let Some(entries) = listed["entries"].as_array()
+                {
+                    let visible: Vec<Value> = entries
+                        .iter()
+                        .filter(|entry| {
+                            entry["session_id"].as_str().is_some_and(|sid| {
+                                self.library
+                                    .session(sid)
+                                    .is_ok_and(|summary| self.member_views_session(actor, &summary))
+                            })
+                        })
+                        .cloned()
+                        .collect();
+                    return Ok(json!({"entries": visible}));
+                }
+                Ok(listed)
             }
             "spawn_tree.load" => {
                 let _profile = optional_string(params, "profile")?;
@@ -2266,9 +2336,20 @@ impl Shared {
                     .ok_or_else(|| RpcError::invalid("path required"))?
                     .to_owned();
                 let root = library.root().join("spawn-trees");
-                tokio::task::spawn_blocking(move || load_spawn_tree(&root, &path))
+                let payload = tokio::task::spawn_blocking(move || load_spawn_tree(&root, &path))
                     .await
-                    .map_err(|_| RpcError::internal("spawn_tree.load failed"))?
+                    .map_err(|_| RpcError::internal("spawn_tree.load failed"))??;
+                if let Some(actor) = &peer.member {
+                    let viewable = payload["session_id"].as_str().is_some_and(|sid| {
+                        self.library
+                            .session(sid)
+                            .is_ok_and(|summary| self.member_views_session(actor, &summary))
+                    });
+                    if !viewable {
+                        return Err(teams::denied());
+                    }
+                }
+                Ok(payload)
             }
             "agents.list" => {
                 let live: Vec<_> = self.sessions.lock().await.values().cloned().collect();
@@ -2362,8 +2443,18 @@ impl Shared {
                 let write_id = id.clone();
                 let write_message = message.clone();
                 let profile_home = target_home.to_string_lossy().into_owned();
+                let receipt_home = target_home.clone();
                 blocking(move || bot_write_delivery(&target_home, &target_name, &target_handle,
                     sender.as_deref(), &write_id, &write_message, &params)).await?;
+                // Idempotent redelivery: a retry of an existing delivery
+                // answers with its current receipt, never a fresh queued one.
+                if let Ok(text) = std::fs::read_to_string(
+                    receipt_home.join("runtime").join("bot_live_delivery").join(format!("{id}.json")),
+                ) && let Ok(receipt) = serde_json::from_str::<Value>(&text)
+                    && receipt["status"].as_str() != Some("queued")
+                {
+                    return Ok(bot_delivery_result(&receipt, &receipt_home, &id));
+                }
                 // Contract BotRelayDeliverResult.session_id is a required string;
                 // "" is upstream's discovered no-Bot-Chat-yet spelling here (no
                 // admission exists in Mercury, and none is claimed).
@@ -2668,7 +2759,7 @@ impl Shared {
                     return Ok(None);
                 };
                 store.cancel(&run.id)?;
-                Ok(store.all_runs()?.into_iter().find(|run| run.id == run.id))
+                Ok(store.all_runs()?.into_iter().find(|run| run.id == run_id))
             }).await.map_err(|_| RpcError::internal("Cron cancel failed"))?.map_err(cron_rpc_error)?;
             let Some(run) = updated else {
                 return Err(RpcError::new(4004, "not_found", "Run not found"));
@@ -2744,7 +2835,9 @@ impl Shared {
         self.scheduler_notify.notify_one();
         Ok(json!({"status":"ok","scanned":recovery.scanned,"recovered":recovery.settled.len(),
             "skipped_uncertain":recovery.skipped_uncertain.len(),
-            "settled_run_ids":recovery.settled,"skipped_run_ids":recovery.skipped_uncertain}))
+            "skipped_active":recovery.skipped_active.len(),
+            "settled_run_ids":recovery.settled,"skipped_run_ids":recovery.skipped_uncertain,
+            "skipped_active_run_ids":recovery.skipped_active}))
     }
 
     async fn manage_cron(self: &Arc<Self>, params: &Value) -> RpcResult {
@@ -3094,6 +3187,9 @@ mod tests {
     fn verification_kind_matches_whole_tokens_not_substrings() {
         assert_eq!(verification_kind("git checkout -- ."), None);
         assert_eq!(verification_kind("echo latest build"), None);
+        assert_eq!(verification_kind("echo build"), None);
+        assert_eq!(verification_kind("echo pytest"), None);
+        assert_eq!(verification_kind("printf check"), None);
         assert_eq!(verification_kind("git log --oneline"), None);
         assert_eq!(verification_kind("cargo test --lib"), Some("test"));
         assert_eq!(verification_kind("python3 -m unittest discover -q"), Some("test"));
@@ -3138,7 +3234,7 @@ mod tests {
             "prompt":"run the suite","model":"m",
             "entries":[
                 {"role":"assistant","text":"","calls":[{"id":"c1","name":"terminal","arguments":json!({"command":"python3 -m unittest discover -q"}).to_string()}],"continuation":null},
-                {"role":"tool","id":"c1","name":"terminal","approved":true,"result":json!({"exit_code":0,"output":"OK"}).to_string()}
+                {"role":"tool","id":"c1","name":"terminal","approved":true,"result":json!({"exit_code":0,"output":"OK","cwd":root.display().to_string()}).to_string()}
             ],
             "status":{"state":"complete"},
             "message_times":[now - 60_000_000_000, now - 10_000_000_000, now]
@@ -3382,7 +3478,7 @@ mod tests {
         })).await.unwrap();
         let first_path = saved["path"].as_str().unwrap().to_owned();
         assert_eq!(saved["session_id"], "sess-x");
-        assert!(first_path.ends_with("20231114T221500.json"), "{first_path}");
+        assert!(first_path.contains("20231114T221500-250-") && first_path.ends_with(".json"), "{first_path}");
         let snapshot = json!({
             "session_id": "sess-x",
             "started_at": 1700000000.5,

@@ -557,6 +557,7 @@ impl Gateway {
             creates: Mutex::new(HashMap::new()),
             catalog_edits: Mutex::new(()),
             admissions: StdMutex::new(()),
+            active_cron_runs: StdMutex::new(std::collections::HashSet::new()),
             turns: StdMutex::new(Vec::new()),
             connections: AtomicUsize::new(0),
             gateway_tasks: tokio_util::task::TaskTracker::new(),
@@ -761,6 +762,9 @@ struct Shared {
     catalog_edits: Mutex<()>,
     // Serialize admission with drain, provider restart, and idle-only profile operations.
     admissions: StdMutex<()>,
+    // Cron runs this process's scheduler tasks are executing right now;
+    // recovery scans must never settle these as abandoned.
+    active_cron_runs: StdMutex<std::collections::HashSet<String>>,
     turns: StdMutex<Vec<JoinHandle<()>>>,
     connections: AtomicUsize,
     gateway_tasks: tokio_util::task::TaskTracker,

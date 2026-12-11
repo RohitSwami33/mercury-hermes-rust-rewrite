@@ -412,6 +412,14 @@ impl Library {
     ) -> Result<SessionSummary> {
         self.with_catalog(true, |catalog| {
             let source = find_session(catalog, source_id)?.clone();
+            // Roster chats (bot or group) carry a restricted audience the
+            // branch record cannot preserve: new_record clears bot and
+            // roster_audience, which would widen a private copied history
+            // to General member access. Refuse like upstream branch_session.
+            ensure!(
+                source.bot.is_none() && source.roster_audience.is_none(),
+                "Cannot branch a bot or group chat"
+            );
             let deterministic_id = request_key.map(|key| {
                 use std::fmt::Write as _;
                 let digest = ring::digest::digest(

@@ -370,7 +370,29 @@ fn chat_removed(shared: &Shared, id: &str) -> Result<bool> {
     Ok(!shared.library.authority_sessions()?.iter().any(|summary| summary.id == id))
 }
 
+/// Marks a cron run as owned by a live scheduler task for its whole
+/// execution, so `cron.recover` never settles healthy in-flight work (a
+/// script job begins before its chat binds and looks abandoned).
+struct ActiveRunGuard {
+    shared: Arc<Shared>,
+    id: String,
+}
+
+impl ActiveRunGuard {
+    fn register(shared: Arc<Shared>, id: String) -> Self {
+        lock(&shared.active_cron_runs).insert(id.clone());
+        Self { shared, id }
+    }
+}
+
+impl Drop for ActiveRunGuard {
+    fn drop(&mut self) {
+        lock(&self.shared.active_cron_runs).remove(&self.id);
+    }
+}
+
 async fn run(shared: Arc<Shared>, store: Store, claim: Claim) -> Result<()> {
+    let _active = ActiveRunGuard::register(shared.clone(), claim.run.id.clone());
     if let Some(delivery) = claim.run.delivery.as_ref().filter(|delivery| delivery.status == DeliveryStatus::Pending) {
         if shared.shutdown.is_cancelled() { return Ok(()); }
         let notification = shared.messaging.notify_route(
@@ -545,6 +567,7 @@ pub(super) struct StuckRecovery {
     pub scanned: usize,
     pub settled: Vec<String>,
     pub skipped_uncertain: Vec<String>,
+    pub skipped_active: Vec<String>,
 }
 
 /// Settle Running gateway runs whose chat is missing or deleted, for `cron.recover`.
@@ -552,9 +575,16 @@ pub(super) struct StuckRecovery {
 /// refuses to resubmit or settle it, so it is skipped untouched; a run whose chat is
 /// still present is left for the scheduler loop, which owns its admission.
 pub(super) fn recover_stuck_runs(shared: &Shared, store: &Store) -> Result<StuckRecovery> {
-    let mut recovery = StuckRecovery { scanned: 0, settled: Vec::new(), skipped_uncertain: Vec::new() };
+    let mut recovery = StuckRecovery { scanned: 0, settled: Vec::new(), skipped_uncertain: Vec::new(), skipped_active: Vec::new() };
     for claim in store.gateway_claims()? {
         if claim.run.status != RunStatus::Running {
+            continue;
+        }
+        // Owned by a live scheduler task in this process (e.g. a script job
+        // in preflight before its chat binds): healthy work, not abandoned.
+        if lock(&shared.active_cron_runs).contains(&claim.run.id) {
+            recovery.scanned += 1;
+            recovery.skipped_active.push(claim.run.id.clone());
             continue;
         }
         recovery.scanned += 1;
