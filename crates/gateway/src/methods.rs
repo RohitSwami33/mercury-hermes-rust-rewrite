@@ -68,6 +68,7 @@ pub(super) const METHODS: &[&str] = &[
     "session.context_breakdown",
     "session.delete",
     "session.most_recent",
+    "session.prune",
     "session.search",
     "session.search.rebuild",
     "session.usage",
@@ -103,7 +104,7 @@ pub(super) const METHODS: &[&str] = &[
 const PRIVATE: &[&str] = &[
     "session.search.rebuild",
     "profiles.configure", "profiles.create", "profiles.set_asset", "projects.archive", "projects.create", "projects.delete", "projects.set_active", "projects.update", "rollback.restore", "spawn_tree.save",
-    "session.archive", "session.context.refresh", "session.delete", "llm.oneshot", "complete.path", "rollback.diff", "config.set", "tools.configure",
+    "session.archive", "session.context.refresh", "session.delete", "session.prune", "llm.oneshot", "complete.path", "rollback.diff", "config.set", "tools.configure",
     "skill.curator.configure", "skill.curator.consolidate", "skill.curator.pause", "skill.curator.pin", "skill.curator.restore",
     "skill.curator.resume", "skill.curator.status", "skill.learning.graph",
     "free_tier.provision", "free_tier.ack_notice", "free_tier.challenge_result",
@@ -1513,6 +1514,144 @@ impl Shared {
         blocking(move || Ok(verification_document(root, sid, turns, profile_root))).await
     }
 
+    /// Live sessions prune must never delete: running, referenced, or watched
+    /// ones. Detached-idle entries are evicted from the live table first (the
+    /// `catalog.archive_inactive` precedent) unless this is a dry run. Returns
+    /// the busy ids and how many entries were (or would be) evicted.
+    async fn prune_busy_ids(&self, evict_idle: bool) -> (std::collections::HashSet<String>, usize) {
+        let mut sessions = self.sessions.lock().await;
+        let evictable = sessions.values().filter(|s| Arc::strong_count(s) == 1 && Self::detached_idle(s)).count();
+        if evict_idle {
+            sessions.retain(|_, s| Arc::strong_count(s) > 1 || !Self::detached_idle(s));
+        }
+        let busy = sessions.iter().filter(|(_, s)| {
+            lock(&s.view).running || Arc::strong_count(s) > 1 || !lock(&s.peers).is_empty()
+                || !Self::detached_idle(s)
+        }).map(|(id, _)| id.clone()).collect();
+        (busy, evictable)
+    }
+
+    /// Delete one stored session through the catalog path `session.delete`
+    /// uses (archive first: the library deletes archived chats only).
+    async fn prune_delete(self: &Arc<Self>, id: &str, peer: &Peer) -> std::result::Result<(), RpcError> {
+        if self.library.session(id).is_ok_and(|summary| !summary.archived) {
+            self.catalog_edit("catalog.session.set", &json!({"session_id":id,"archived":true}), peer).await?;
+        }
+        self.catalog_edit("catalog.session.delete", &json!({"session_id":id}), peer).await?;
+        Ok(())
+    }
+
+    /// `session.prune`: delete stored sessions in exactly one upstream mode
+    /// (`filters`, `never_active_days`, `ids`, or `empty`), never a live or
+    /// running one. The PRIVATE gate in `profile_method` (the private local
+    /// client) is Mercury's analogue of upstream's native-owner +
+    /// `session:operator` check. `dry_run` is a Mercury extension upstream
+    /// does not carry: it reports the counts without deleting.
+    pub(super) async fn prune_sessions(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
+        fn days(value: Option<&Value>, field: &str) -> std::result::Result<f64, RpcError> {
+            value.and_then(Value::as_f64).filter(|days| days.is_finite() && *days >= 0.0 && *days <= 365_000.0)
+                .ok_or_else(|| RpcError::invalid(format!("{field} must be a nonnegative number of days")))
+        }
+        fn stamp(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+            chrono::DateTime::parse_from_rfc3339(value).ok().map(|time| time.with_timezone(&chrono::Utc))
+        }
+        if params.as_object().is_none_or(|object| object.keys().any(|key| !matches!(key.as_str(), "filters" | "never_active_days" | "ids" | "empty" | "dry_run"))) {
+            return Err(RpcError::invalid("session.prune accepts only filters, never_active_days, ids, empty, or dry_run"));
+        }
+        let dry_run = match params.get("dry_run").filter(|value| !value.is_null()) {
+            None => false,
+            Some(value) => value.as_bool().ok_or_else(|| RpcError::invalid("dry_run must be a boolean"))?,
+        };
+        let present = |key: &str| params.get(key).filter(|value| !value.is_null());
+        let (filters, never_active, ids, empty) = (present("filters"), present("never_active_days"), present("ids"), present("empty"));
+        if empty.is_some_and(|value| value.as_bool().is_none()) {
+            return Err(RpcError::invalid("empty must be a boolean"));
+        }
+        let modes = filters.is_some() as u32 + never_active.is_some() as u32 + ids.is_some() as u32
+            + empty.is_some_and(|value| value.as_bool() == Some(true)) as u32;
+        let ids_mode = ids.is_some();
+        let never_active_mode = never_active.is_some();
+        if modes != 1 {
+            return Err(RpcError::invalid("session.prune requires exactly one of filters, never_active_days, ids, or empty"));
+        }
+        let (busy, evicted) = self.prune_busy_ids(!dry_run).await;
+        let library = self.library.clone();
+        let (summaries, active_id) = blocking(move || {
+            // ArchiveFilter::All: the default Active view hides prune's targets.
+            let summaries = library.list_sessions(&hermes_library::SessionQuery {
+                archive: hermes_library::ArchiveFilter::All,
+                ..Default::default()
+            })?;
+            let active = library.active_session()?.map(|summary| summary.id);
+            Ok((summaries, active))
+        }).await?;
+        let live = |id: &str| busy.contains(id) || active_id.as_deref() == Some(id);
+        // (candidates to delete, busy candidates skipped, named ids skipped)
+        let (candidates, skipped, skipped_ids): (Vec<String>, usize, Vec<String>) = if let Some(ids) = ids {
+            let named = ids.as_array().ok_or_else(|| RpcError::invalid("ids must be an array"))?;
+            if named.len() > 500 || named.iter().any(|id| !id.as_str().is_some_and(|id| !id.is_empty())) {
+                return Err(RpcError::invalid("ids must hold at most 500 nonempty session ids"));
+            }
+            let mut candidates = Vec::new();
+            let mut skipped_ids = Vec::new();
+            for id in named.iter().filter_map(Value::as_str) {
+                if candidates.contains(&id.to_owned()) || skipped_ids.contains(&id.to_owned()) { continue; }
+                if summaries.iter().any(|summary| summary.id == id) && !live(id) {
+                    candidates.push(id.to_owned());
+                } else {
+                    skipped_ids.push(id.to_owned());
+                }
+            }
+            (candidates, 0, skipped_ids)
+        } else if let Some(filters) = filters {
+            let filters = filters.as_object().ok_or_else(|| RpcError::invalid("filters must be an object"))?;
+            if filters.keys().any(|key| key != "older_than_days") {
+                return Err(RpcError::invalid("session.prune filters accepts only older_than_days in the Rust gateway"));
+            }
+            let cutoff = chrono::Utc::now() - chrono::Duration::seconds((days(filters.get("older_than_days"), "filters.older_than_days")? * 86_400.0) as i64);
+            let matches = |summary: &hermes_library::SessionSummary| {
+                summary.archived && !summary.pinned && active_id.as_deref() != Some(summary.id.as_str())
+                    && stamp(summary.recency()).is_some_and(|time| time < cutoff)
+            };
+            let skipped = summaries.iter().filter(|summary| matches(summary) && busy.contains(&summary.id)).count();
+            (summaries.iter().filter(|summary| matches(summary) && !busy.contains(&summary.id)).map(|summary| summary.id.clone()).collect(), skipped, Vec::new())
+        } else if let Some(never_active) = never_active {
+            let cutoff = chrono::Utc::now() - chrono::Duration::seconds((days(Some(never_active), "never_active_days")? * 86_400.0) as i64);
+            let matches = |summary: &hermes_library::SessionSummary| {
+                summary.last_active.is_none() && !summary.pinned && active_id.as_deref() != Some(summary.id.as_str())
+                    && stamp(&summary.created_at).is_some_and(|time| time < cutoff)
+            };
+            let skipped = summaries.iter().filter(|summary| matches(summary) && busy.contains(&summary.id)).count();
+            (summaries.iter().filter(|summary| matches(summary) && !busy.contains(&summary.id)).map(|summary| summary.id.clone()).collect(), skipped, Vec::new())
+        } else {
+            let matches = |summary: &hermes_library::SessionSummary| {
+                summary.is_empty_draft() && !summary.pinned && active_id.as_deref() != Some(summary.id.as_str())
+            };
+            let skipped = summaries.iter().filter(|summary| matches(summary) && busy.contains(&summary.id)).count();
+            (summaries.iter().filter(|summary| matches(summary) && !busy.contains(&summary.id)).map(|summary| summary.id.clone()).collect(), skipped, Vec::new())
+        };
+        if !dry_run {
+            for id in &candidates {
+                self.prune_delete(id, peer).await?;
+            }
+        }
+        let deleted = candidates.len();
+        let mode_result = if ids_mode {
+            json!({"deleted":deleted,"skipped_ids":skipped_ids})
+        } else if never_active_mode {
+            json!({"deleted":deleted,"routing_deleted":evicted,"skipped":skipped})
+        } else {
+            json!({"deleted":deleted})
+        };
+        Ok(if dry_run {
+            let mut result = mode_result;
+            result["dry_run"] = json!(true);
+            result
+        } else {
+            mode_result
+        })
+    }
+
     pub(super) async fn profile_method(self: &Arc<Self>, method: &str, params: &Value, peer: &Peer) -> RpcResult {
         let unknown = || RpcError::new(-32601, "method_not_found", format!("Method not implemented by the Rust gateway: {method}"));
         // Clients on any connection read -32601 as a missing method, so the name is checked before access.
@@ -1613,6 +1752,7 @@ impl Shared {
                 self.catalog_edit("catalog.session.delete", &json!({"session_id":id}), peer).await?;
                 Ok(json!({"deleted":id}))
             }
+            "session.prune" => self.prune_sessions(params, peer).await,
             "session.most_recent" => {
                 let sessions = blocking(move || library.sessions(None)).await?;
                 let latest = sessions.into_iter().filter(|s| !s.archived && s.bot.is_none() && peer.member.is_none_or(|actor| self.member_views_session(&actor, s))).max_by(|a, b| a.recency().cmp(b.recency()))
@@ -4963,6 +5103,125 @@ mod tests {
         assert_eq!(stats["sessions"], 1);
         assert_eq!(stats["events"], replayed["count"]);
         assert!(stats["bytes"].as_u64().unwrap() > 0);
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_detach_hands_back_without_closing() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+        let shared = &gateway.shared;
+        let viewer = peer(true);
+        let id = shared.dispatch("session.create", &json!({"title":"Detach"}), &viewer).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+        let snapshot = shared.dispatch("session.resume", &json!({"session_id":id}), &viewer).await.unwrap();
+        let subscription = snapshot["subscription_id"].as_str().unwrap().to_owned();
+        // A subscription this peer does not hold answers detached:false, changing nothing.
+        let refused = shared.dispatch("session.detach", &json!({"session_id":id,"subscription_id":"nope"}), &viewer).await.unwrap();
+        assert_eq!(refused, json!({"session_id":id,"subscription_id":"nope","detached":false}));
+        let live = shared.session(&id).await.unwrap();
+        assert!(lock(&live.peers).contains_key(&viewer.id));
+        // Detaching mid-turn ends only this viewer's hold: the session stays live.
+        lock(&live.view).running = true;
+        let detached = shared.dispatch("session.detach", &json!({"session_id":id,"subscription_id":subscription}), &viewer).await.unwrap();
+        assert_eq!(detached["detached"], true);
+        assert!(lock(&live.peers).is_empty());
+        assert!(shared.dispatch("prompt.submit", &json!({"session_id":id,"request_id":"after-detach","text":"hi"}), &viewer).await.is_err(), "a detached peer can no longer submit");
+        lock(&live.view).running = false;
+        drop(live);
+        // The stored row stays listed and resumable by a new peer.
+        let next = peer(true);
+        let snapshot = shared.dispatch("session.resume", &json!({"session_id":id}), &next).await.unwrap();
+        assert_eq!(snapshot["subscription_id"], json!(format!("{}:{id}", next.id)));
+        assert!(shared.dispatch("session.detach", &json!({"session_id":id,"subscription_id":snapshot["subscription_id"].clone(),"end_reason":"Not Snake"}), &next).await.is_err());
+        // A closing detach evicts the idle live session; its row stays resumable.
+        let closing = shared.dispatch("session.detach", &json!({"session_id":id,"subscription_id":snapshot["subscription_id"].clone(),"end_reason":"cli_close"}), &next).await.unwrap();
+        assert_eq!(closing["detached"], true);
+        assert!(!shared.sessions.lock().await.contains_key(&id));
+        assert!(shared.library.session(&id).is_ok());
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn account_usage_answers_contract_shape_and_rejects_unknown_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+        let shared = &gateway.shared;
+        let local = peer(true);
+        let id = shared.dispatch("session.create", &json!({"title":"Usage"}), &local).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+        // The fixture route is neither OpenCode Go nor Nous: no lines are
+        // sourced, so the account blocks stay honestly empty/null.
+        let usage = shared.dispatch("session.account_usage", &json!({"session_id":id}), &local).await.unwrap();
+        assert_eq!(usage["lines"], json!([]));
+        assert_eq!(usage["nous_lines"], json!([]));
+        assert_eq!(usage["nous_route"], false);
+        assert_eq!(usage["nous_usage"], Value::Null);
+        assert!(shared.dispatch("session.account_usage", &json!({"session_id":"missing"}), &local).await.is_err());
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_prune_modes_never_delete_live_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+        let shared = &gateway.shared;
+        let local = peer(true);
+        let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+        // An ended (archived, closed) chat and a running live one.
+        let old = call("session.create", json!({"title":"Old"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+        call("session.close", json!({"session_id":old})).await.unwrap();
+        call("catalog.session.set", json!({"session_id":old,"archived":true})).await.unwrap();
+        let running = call("session.create", json!({"title":"Running"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+        let live = shared.session(&running).await.unwrap();
+        lock(&live.view).running = true;
+        call("catalog.session.set", json!({"session_id":running,"archived":true})).await.unwrap();
+        // Dry run counts the ended chat without deleting anything.
+        let dry = call("session.prune", json!({"filters":{"older_than_days":0},"dry_run":true})).await.unwrap();
+        assert_eq!(dry["deleted"], 1, "{dry}");
+        assert_eq!(dry["dry_run"], true);
+        assert!(shared.library.session(&old).is_ok());
+        // The real prune deletes only the ended chat; the running one survives.
+        let pruned = call("session.prune", json!({"filters":{"older_than_days":0}})).await.unwrap();
+        assert_eq!(pruned["deleted"], 1, "{pruned}");
+        assert!(shared.library.session(&old).is_err());
+        assert!(shared.library.session(&running).is_ok());
+        lock(&live.view).running = false;
+        // Named ids: the live and the unknown session are skipped, in order.
+        let named = call("session.prune", json!({"ids":[running,"missing"]})).await.unwrap();
+        assert_eq!(named["deleted"], 0, "{named}");
+        assert_eq!(named["skipped_ids"], json!([running,"missing"]));
+        // Exactly one mode is required.
+        assert!(call("session.prune", json!({})).await.is_err());
+        assert!(call("session.prune", json!({"ids":[],"empty":true})).await.is_err());
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_prune_empty_and_never_active_sweeps() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+        let shared = &gateway.shared;
+        let local = peer(true);
+        let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+        let draft = call("session.create", json!({"title":"Draft"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+        call("session.close", json!({"session_id":draft})).await.unwrap();
+        // Creating the next chat moves the catalog's active marker off the draft
+        // (the library never deletes its active session).
+        call("session.create", json!({"title":"Next"})).await.unwrap();
+        let swept = call("session.prune", json!({"empty":true})).await.unwrap();
+        assert_eq!(swept["deleted"], 1, "{swept}");
+        assert!(shared.library.session(&draft).is_err());
+        let idle = call("session.create", json!({"title":"Idle"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+        call("session.close", json!({"session_id":idle})).await.unwrap();
+        call("session.create", json!({"title":"Keeper"})).await.unwrap();
+        let swept = call("session.prune", json!({"never_active_days":0})).await.unwrap();
+        assert_eq!(swept["deleted"], 1, "{swept}");
+        assert!(swept["routing_deleted"].is_number());
+        assert!(swept["skipped"].is_number());
+        assert!(shared.library.session(&idle).is_err());
         gateway.shutdown().await.unwrap();
     }
 

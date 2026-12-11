@@ -69,9 +69,10 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         | "session.events.stats"
         | "session.context_breakdown"
         | "session.usage"
+        | "session.account_usage"
         | "prompt.receipt"
         | "session.control.read" => on(Session, &["view_session"]),
-        "session.close" => on(Session, &["view_session"]),
+        "session.close" | "session.detach" => on(Session, &["view_session"]),
         "prompt.submit" => on(Session, &["use_session"]),
         "prompt.background" => on(Session, &["use_session"]),
         "prompt.cancel" => on(Session, &["cancel_turn"]),
@@ -100,6 +101,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
             _ => return Err(UnknownAction),
         },
         "catalog.archive_inactive" => on(BulkSessions, &["archive_session"]),
+        "session.prune" => on(BulkSessions, &["delete_session"]),
         "session.archive" => on(Session, &["archive_session"]),
         "catalog.session.delete" | "session.delete" => on(Session, &["delete_session"]),
         "session.compress" => on(Session, &["compress_session"]),

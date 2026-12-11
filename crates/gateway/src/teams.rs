@@ -1050,7 +1050,9 @@ fn member_session_effect(method: &str, params: &Value) -> bool {
         | "session.events.stats"
         | "session.context_breakdown"
         | "session.usage"
+        | "session.account_usage"
         | "session.close"
+        | "session.detach"
         | "prompt.receipt"
         | "session.control.read"
         | "plugins.memory.source_read"
@@ -1090,7 +1092,7 @@ mod tests {
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 183);
+        assert_eq!(methods.len(), 186);
         assert!(!member_profile_read("profiles.configure"));
         assert!(member_profile_read("spawn_tree.list"));
         assert!(member_profile_read("spawn_tree.load"));

@@ -141,6 +141,8 @@ pub const METHODS: &[&str] = &[
     "session.events.stats",
     "session.interrupt",
     "session.close",
+    "session.detach",
+    "session.account_usage",
     "session.title",
     "session.mutate",
     "session.cwd.set",
@@ -2184,6 +2186,8 @@ impl Shared {
                 }
                 Ok(json!({"closed":true}))
             }
+            "session.detach" => self.detach_session(params, peer).await,
+            "session.account_usage" => self.account_usage(params).await,
             _ => {
                 let Some((adapter, operation)) = self.messaging.stock_method(method) else {
                     return self.profile_method(method, params, peer).await;
@@ -2322,6 +2326,82 @@ impl Shared {
             ));
         }
         Ok(session)
+    }
+
+    /// `session.detach {session_id, subscription_id, end_reason?}`: this peer hands the
+    /// session back without closing it. A subscription this peer does not hold answers
+    /// `detached:false` (upstream's mismatch verdict, never an error); a held one is
+    /// dropped, so the peer can no longer submit, while the session keeps running for
+    /// its other viewers or the next peer to resume it. With `end_reason` (a short
+    /// snake_case label, as upstream stamps on the row) and no viewer left, an idle
+    /// session is evicted like `session.close` — its stored row stays resumable.
+    async fn detach_session(&self, params: &Value, peer: &Peer) -> RpcResult {
+        let id = required_string(params, "session_id")?.to_owned();
+        let subscription_id = required_string(params, "subscription_id")?.to_owned();
+        let end_reason = optional_string(params, "end_reason")?;
+        if let Some(reason) = end_reason {
+            let valid = reason.len() <= 32
+                && reason.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+                && reason.chars().all(|c| c.is_ascii_lowercase() || c == '_');
+            if !valid {
+                return Err(RpcError::invalid("end_reason must be a short snake_case label"));
+            }
+        }
+        let refused = json!({"session_id":id,"subscription_id":subscription_id,"detached":false});
+        let Some(session) = self.sessions.lock().await.get(&id).cloned() else {
+            return Ok(refused);
+        };
+        if subscription_id != format!("{}:{id}", peer.id)
+            || !lock(&session.peers).contains_key(&peer.id)
+        {
+            return Ok(refused);
+        }
+        peer.unsubscribe(&session, &id);
+        if end_reason.is_some()
+            && Arc::strong_count(&session) == 2
+            && Self::detached_idle(&session)
+        {
+            self.sessions.lock().await.remove(&id);
+        }
+        Ok(json!({"session_id":id,"subscription_id":subscription_id,"detached":true}))
+    }
+
+    /// `session.account_usage {session_id}`: the account blocks for the route this
+    /// session runs, in upstream's `SessionAccountUsage` shape. Mercury tracks no
+    /// per-session provider usage and has no Nous account view, so only fields the
+    /// session's own route can source are filled: OpenCode Go window lines when the
+    /// route is OpenCode Go, and `nous_route` from the route itself (a `nous/` model
+    /// or the Nous inference host, upstream's rule). Everything else stays empty or
+    /// null rather than a fabricated zero.
+    async fn account_usage(&self, params: &Value) -> RpcResult {
+        let session = self.resolve(params).await?;
+        let config = lock(&session.config).clone();
+        let nous_route = config.model.starts_with("nous/")
+            || config.base_url.to_ascii_lowercase().contains("inference-api.nousresearch.com");
+        let mut lines = Vec::new();
+        if config.kind.is_opencode_go()
+            && let Ok(usage) = hermes_engine::models::opencode_go_usage(config).await
+        {
+            for (label, window) in [
+                ("Rolling", usage.rolling),
+                ("Weekly", usage.weekly),
+                ("Monthly", usage.monthly),
+            ] {
+                if let Some(window) = window {
+                    let mut line = format!("{label} window");
+                    if let Some(percent) = window.percent {
+                        line.push_str(&format!(": {percent:.0}% used"));
+                    }
+                    if let Some(resets_at) = &window.resets_at {
+                        line.push_str(&format!(" (resets {resets_at})"));
+                    }
+                    if window.percent.is_some() || window.resets_at.is_some() {
+                        lines.push(line);
+                    }
+                }
+            }
+        }
+        Ok(json!({"lines":lines,"nous_lines":[],"nous_route":nous_route,"nous_usage":Value::Null}))
     }
 
     async fn create(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {

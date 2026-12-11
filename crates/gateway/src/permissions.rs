@@ -59,7 +59,7 @@ pub(crate) fn operation(method: &str) -> Option<SessionOperation> {
     use SessionOperation::*;
     Some(match method {
         "rpc.discover" | "runtime.describe" | "session.list" | "session.active_list" => Discover,
-        "session.resume" | "session.activate" | "session.close" | "session.history" | "session.info" | "session.status" | "session.export" | "session.transcript" | "session.stats" |
+        "session.resume" | "session.activate" | "session.close" | "session.detach" | "session.account_usage" | "session.history" | "session.info" | "session.status" | "session.export" | "session.transcript" | "session.stats" |
         "session.events.since" | "session.events.stats" | "prompt.receipt" | "session.control.read" | "approval.pending" | "approval.received" => Read,
         "prompt.submit" => Submit,
         "prompt.background" => Submit,
