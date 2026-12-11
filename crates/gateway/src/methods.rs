@@ -2743,19 +2743,23 @@ impl Shared {
         if let Some(request_id) = optional_string(params, "request_id")? {
             let job_id = optional_string(params, "job_id")?.filter(|value| !value.is_empty())
                 .ok_or_else(|| RpcError::invalid("job_id is required"))?.to_owned();
-            if request_id.is_empty() || request_id.len() > 256 {
-                return Err(RpcError::invalid("request_id must be between 1 and 256 bytes"));
+            // The store caps trigger identities at 200 bytes; refuse here
+            // as invalid_params instead of passing the caller's identity
+            // through to fail as an internal error.
+            if request_id.is_empty() || request_id.len() > 200 {
+                return Err(RpcError::invalid("request_id must be between 1 and 200 bytes"));
             }
             if let Some(extra) = params.get("extra_prompt")
                 && !extra.is_null() && extra.as_str().is_none()
             {
                 return Err(RpcError::invalid("extra_prompt must be a string"));
             }
+            let extra_prompt = params["extra_prompt"].as_str().map(str::to_owned);
             let request_id = request_id.to_owned();
             let claim = {
                 let _admissions = lock(&self.admissions);
                 self.require_admission()?;
-                self.scheduler.claim_gateway_now(&job_id, &request_id, chrono::Utc::now()).map_err(cron_rpc_error)?
+                self.scheduler.claim_gateway_now_with_extra(&job_id, &request_id, chrono::Utc::now(), extra_prompt.as_deref()).map_err(cron_rpc_error)?
             };
             self.scheduler_notify.notify_one();
             let run = tokio::time::timeout(Duration::from_secs(10), async {
@@ -2967,6 +2971,13 @@ impl Shared {
             let Some((run, job)) = found else {
                 return Ok(json!({"status":"missing","result":null}));
             };
+            // Upstream recover refuses a firing re-presented with a
+            // different extra_prompt than the one admitted.
+            let admitted_extra = run.gateway_extra_prompt.as_deref().filter(|extra| !extra.trim().is_empty());
+            let presented_extra = params["extra_prompt"].as_str().filter(|extra| !extra.trim().is_empty());
+            if admitted_extra != presented_extra {
+                return Err(RpcError::new(4001, "admission_conflict", "extra_prompt differs from the admitted firing"));
+            }
             self.scheduler_notify.notify_one();
             return Ok(cron_status_shape(&run, job.as_ref()));
         }
@@ -4713,6 +4724,53 @@ mod tests {
         ] {
             assert_eq!(gateway.shared.dispatch(method, &params, &other).await.unwrap_err().code, 4403, "{method}");
         }
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_cron_submit_applies_extra_prompt_once_and_recover_refuses_a_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+        let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+        let local = peer(true);
+        let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &local).await;
+
+        let created = call("cron.submit", json!({"name":"extra-daily","prompt":"report","schedule":"0 9 * * *"})).await.unwrap();
+        let job_id = created["job_id"].as_str().unwrap().to_owned();
+
+        // The store caps trigger identities at 200 bytes, so a 201-byte
+        // request_id is invalid_params here, not an internal error later.
+        let too_long = call("cron.submit", json!({"job_id":job_id,"request_id":"x".repeat(201),"extra_prompt":null})).await.unwrap_err();
+        assert_eq!(too_long.code, -32602, "{}", too_long.message);
+
+        let admitted = call("cron.submit", json!({"job_id":job_id,"request_id":"extra-req","extra_prompt":"EXTRA_ONE"})).await.unwrap();
+        let admission_id = admitted["admission_id"].as_str().unwrap().to_owned();
+        let session_id = admitted["session_id"].as_str().unwrap().to_owned();
+        assert_eq!(admitted["job"]["prompt_preview"], "report\n\nEXTRA_ONE");
+        let again = call("cron.submit", json!({"job_id":job_id,"request_id":"extra-req","extra_prompt":"EXTRA_TWO"})).await.unwrap();
+        assert_eq!(again["admission_id"], admission_id, "the same request identity admits once, first extra included");
+
+        // The firing's own turn carries the job prompt plus the extra.
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let status = call("cron.status", json!({"job_id":job_id})).await.unwrap();
+                if status["status"] == "terminal" { break status; }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }).await.unwrap();
+        let history_dir = gateway.shared.library.session_dir(&session_id).unwrap();
+        let history = read_history(&history_dir).unwrap();
+        assert!(history.turns.iter().any(|turn| turn.prompt == "report\n\nEXTRA_ONE"), "turn prompts: {:?}", history.turns.iter().map(|turn| turn.prompt.as_str()).collect::<Vec<_>>());
+
+        // Identity recover with the admitted extra observes the firing;
+        // a different (or missing) extra is an admission conflict.
+        let recovered = call("cron.recover", json!({"job_id":job_id,"request_id":"extra-req","extra_prompt":"EXTRA_ONE"})).await.unwrap();
+        assert_eq!(recovered["status"], "terminal");
+        let conflict = call("cron.recover", json!({"job_id":job_id,"request_id":"extra-req","extra_prompt":"EXTRA_TWO"})).await.unwrap_err();
+        assert_eq!(conflict.code, 4001, "{}", conflict.message);
+        assert_eq!(conflict.data["reason"], "admission_conflict");
+        let missing_extra = call("cron.recover", json!({"job_id":job_id,"request_id":"extra-req"})).await.unwrap_err();
+        assert_eq!(missing_extra.data["reason"], "admission_conflict");
         gateway.shutdown().await.unwrap();
     }
 
