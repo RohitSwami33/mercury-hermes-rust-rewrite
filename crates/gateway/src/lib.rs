@@ -1405,6 +1405,12 @@ impl Shared {
         if !settings.is_telegram_session() {
             engine.set_plugin_runtime(self.plugin_runtime(&profile).await);
         }
+        // Canonical Bot Chat: roster protocol + message_agent DM tool gate.
+        if summary.title == hermes_library::BOT_CHAT_TITLE
+            && let Some(name) = summary.bot.as_deref().filter(|name| !name.starts_with("group:"))
+        {
+            engine.set_bot_chat(name.to_owned());
+        }
         settings.cwd = Some(actual_workspace);
         if settings.source.is_empty() {
             settings.source = "rust".into();

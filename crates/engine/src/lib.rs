@@ -57,6 +57,7 @@ pub mod secret;
 pub mod transcribe;
 pub mod portal;
 pub mod bot_desktop;
+pub mod bot_relay;
 pub mod free_tier;
 pub mod accounts;
 pub mod references;
@@ -267,6 +268,9 @@ pub struct Session { processes: Option<processes::Registry>, child: bool, profil
     effective_route: Option<inference::ModelIdentity>,
     delegation: subagents::DelegationControls,
     delegation_grant: Option<subagents::ChildGrant>,
+    /// Canonical Bot Chat bot name when the gateway opened this session as one.
+    bot_chat: Option<String>,
+    dm_chain: bot_relay::DmChain,
 }
 
 /// The conversation identity sent as OpenCode Go's `x-opencode-session`. Compaction
@@ -322,6 +326,9 @@ impl Session {
             && (!self.child || self.delegation_grant.as_ref().is_some_and(subagents::ChildGrant::may_delegate))
     }
     pub fn delegation_controls(&self) -> subagents::DelegationControls { self.delegation.clone() }
+    /// Mark this session as the bot's canonical Bot Chat (gateway-opened):
+    /// the roster protocol section and the `message_agent` tool exist only here.
+    pub fn set_bot_chat(&mut self, name: String) { self.bot_chat = Some(name); }
     /// A delegated child of a parent that runs commands gets its own registry: builds and tests are
     /// most of what delegated coding work needs. Its jobs end with the child.
     pub(crate) fn enable_child_processes(&mut self, terminals: processes::Terminals) {
@@ -405,7 +412,7 @@ impl Session {
         let memory = Self::open_notes(profile_root,config.clone())?;
         let mut tools=tools::Context::new(&workspace)?.with_checkpoints(profile_root,settings.checkpoints_enabled && input != SessionInput::TextOnly,settings.checkpoint_max_snapshots)?;
         tools.configure(&settings);
-        Ok(Self { processes:None, child: false, profile_root:profile_root.into(), scheduled, input, settings, directory: dir.into(), store: Arc::new(store), history, tools, memory, notes_config:config, native_enrolled, native_query: None, native_ego: None, memory_retention: None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, delegation, delegation_grant:None })
+        Ok(Self { processes:None, child: false, profile_root:profile_root.into(), scheduled, input, settings, directory: dir.into(), store: Arc::new(store), history, tools, memory, notes_config:config, native_enrolled, native_query: None, native_ego: None, memory_retention: None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, delegation, delegation_grant:None, bot_chat:None, dm_chain: Default::default() })
     }
     /// Create an independently configured profile view over this session's
     /// exclusive writer and transcript. The caller serializes all turns.
@@ -419,7 +426,7 @@ impl Session {
         tools.configure(&settings);
         let mut session = Self { processes: None, child: false, profile_root: profile_root.into(), scheduled: false, input: SessionInput::Native,
             settings, directory: self.directory.clone(), store: self.store.clone(), history: self.history.clone(), tools, memory, notes_config, native_enrolled:false, native_query:None, native_ego:None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None,
-            delegation: self.delegation.clone(), delegation_grant: None };
+            delegation: self.delegation.clone(), delegation_grant: None, bot_chat: None, dm_chain: Default::default() };
         // Terminals belong to the gateway's authorized profile while tools and
         // memory continue to use the member's profile.
         let mut registry = processes::Registry::new(session.tools.workspace_root(), &session.directory);
@@ -459,6 +466,10 @@ impl Session {
         if !persona.is_empty() {
             system.push_str("\n\n");
             system.push_str(persona);
+        }
+        if self.bot_chat.is_some() && input == SessionInput::Native {
+            system.push_str("\n\n");
+            system.push_str(&bot_relay::roster_section(&self.profile_root));
         }
         if let Ok(zone) = self.settings.timezone.parse::<chrono_tz::Tz>() {
             system.push_str(&format!("\nUser timezone: {zone}."));
@@ -563,6 +574,26 @@ impl Session {
             if save_terminal { self.publish(&events, controls.defer_history())?; }
             return Ok(());
         }
+        // Bot Chat turns claim queued teammate mail (and settled replies to
+        // mail this bot sent) exactly once into this turn's context. Mail
+        // claimed here is what the settlement below answers.
+        let mut bot_claimed: Vec<Value> = Vec::new();
+        if self.bot_chat.is_some() && input == SessionInput::Native {
+            bot_claimed = bot_relay::claim_inbox(&self.profile_root);
+            let replies = bot_relay::claim_replies(&self.profile_root, &bot_relay::sender_profile(&self.profile_root));
+            self.dm_chain.on_turn(&bot_claimed, !replies.is_empty());
+            let mut injected = String::new();
+            if !bot_claimed.is_empty() {
+                injected.push_str(&bot_relay::format_inbox_context(&bot_claimed));
+            }
+            if !replies.is_empty() {
+                injected.push_str(&bot_relay::format_replies_context(&replies));
+            }
+            if !injected.is_empty() {
+                self.history.turns[index].context.push_str(&injected);
+                self.publish(&events, controls.defer_history())?;
+            }
+        }
         let result = hosted_effects::drive(controls.hosted_lease_expires_at_ms, &cancel, async {
             hosted_effects::check()?;
             let original = config.clone();
@@ -625,7 +656,29 @@ impl Session {
             Some(Ok(())) => Status::Complete,
             Some(Err(err)) => Status::Failed(format!("{err:#}")),
         };
+        let completed = matches!(status, Status::Complete);
         self.history.turns[index].status = status;
+        // A completed Bot Chat turn that claimed teammate mail settles each
+        // expecting-reply delivery with its final response (upstream v3
+        // single-reply contract); a silence token settles nothing.
+        if completed && !bot_claimed.is_empty() {
+            let answer = self.history.turns[index].entries.iter().rev().find_map(|entry| match entry {
+                Entry::Assistant { text, .. } if !text.trim().is_empty() && !bot_relay::is_silence_token(text) => Some(text.clone()),
+                _ => None,
+            });
+            if let Some(answer) = answer {
+                let base = bot_relay::install_root(&self.profile_root).join("bot_relay");
+                for env in &bot_claimed {
+                    if env["expects_reply"].as_bool() == Some(false) {
+                        continue;
+                    }
+                    if let Some(id) = env["id"].as_str() {
+                        let _ = bot_relay::write_reply(&base, id, &answer, "", "");
+                        bot_relay::settle_receipt(&self.profile_root, id, &answer);
+                    }
+                }
+            }
+        }
         if save_terminal { self.publish(&events, controls.defer_history())?; }
         Ok(())
     }
@@ -679,6 +732,9 @@ impl Session {
         let scope = match input {
             SessionInput::Native if self.child => "child",
             SessionInput::Native if self.scheduled => "scheduled",
+            // Bot Chats pin a distinct snapshot surface: the roster section and
+            // message_agent tool must not be shadowed by a pre-Bot-Mode pin.
+            SessionInput::Native if self.bot_chat.is_some() => "native-bot-chat",
             SessionInput::Native => "native",
             SessionInput::Channel if allow_tools && controls.clarify => "channel-interactive",
             SessionInput::Channel if allow_tools => "channel-tools",
@@ -789,6 +845,10 @@ impl Session {
             // skill and memory limits: only native turns delegate.
             if self.delegates() {
                 prompt_snapshot::add_tools(&mut live, "delegate", [subagents::spec()]);
+            }
+            // message_agent exists only in a canonical Bot Chat (upstream gate).
+            if self.bot_chat.is_some() && !self.child {
+                prompt_snapshot::add_tools(&mut live, "bot-dm", [bot_relay::spec()]);
             }
             if self.settings.memory_tool {
                 prompt_snapshot::add_tools(&mut live, "notes", memory_spec.iter().cloned());
@@ -1357,6 +1417,25 @@ impl Session {
                     };
                     let value = subagents::delegate(args, parent, events.clone(), cancel.clone()).await;
                     (true, value.to_string())
+                } else if call.name == "message_agent" {
+                    // Dispatch re-checks the Bot Chat gate: a forged call outside
+                    // a canonical Bot Chat gets a structured error, never a send.
+                    let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+                    if self.bot_chat.is_none() || self.child {
+                        (true, json!({"error":"message_agent is only available in a Bot Mode 'Bot Chat' session. This session is not one; do not retry.","reason":"not_bot_chat"}).to_string())
+                    } else if let Some(cancel_id) = args.get("cancel").and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty()) {
+                        let value = bot_relay::cancel_dm(&self.profile_root, cancel_id);
+                        (true, value.to_string())
+                    } else {
+                        let sender_home = self.profile_root.clone();
+                        let target = args.get("target").and_then(Value::as_str).unwrap_or("").to_owned();
+                        let message = args.get("message").and_then(Value::as_str).unwrap_or("").to_owned();
+                        let constraints = args.get("constraints").and_then(Value::as_str).unwrap_or("").to_owned();
+                        let expecting = args.get("expecting").and_then(Value::as_str).unwrap_or("").to_owned();
+                        let expects_reply = args.get("expects_reply").map_or(true, bot_relay::wants_reply);
+                        let value = bot_relay::send_dm(&sender_home, &mut self.dm_chain, &target, &message, &constraints, &expecting, expects_reply);
+                        (true, value.to_string())
+                    }
                 } else {
                     let conversation = db::place(&self.directory).1;
                     let session_id = conversation.strip_prefix("sessions/").map(str::to_owned);

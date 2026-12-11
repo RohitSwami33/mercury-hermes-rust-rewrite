@@ -996,17 +996,13 @@ fn bot_mtime_epoch(path: &Path) -> f64 {
         .map_or(0.0, |dur| dur.as_secs_f64())
 }
 
-/// First settled reply stands (upstream `write_reply` idempotency).
+/// First settled reply stands (upstream `write_reply` idempotency). The file
+/// format lives in the engine's shared bot_relay store.
 fn bot_write_reply(base: &Path, envelope_id: &str, reply: &str, error: &str, reason: &str) -> Result<()> {
     if !bot_reply_id_valid(envelope_id) {
         anyhow::bail!("invalid envelope id: {envelope_id:?}");
     }
-    let path = base.join("replies").join(format!("{envelope_id}.json"));
-    if path.is_file() {
-        return Ok(());
-    }
-    let now = chrono::Utc::now().timestamp();
-    bot_atomic_write_json(&path, &json!({"id":envelope_id,"at":now,"updated_at":now,"reply":reply,"error":error,"reason":reason}))
+    hermes_engine::bot_relay::write_reply(base, envelope_id, reply, error, reason)
 }
 
 fn bot_normalize_roster_row(row: &Value) -> Option<Value> {
@@ -1120,29 +1116,11 @@ fn bot_preview(message: &str) -> String {
 fn bot_write_delivery(target_home: &Path, target_name: &str, target_handle: &str,
                       sender: Option<&str>, id: &str, message: &str, params: &Value) -> Result<()> {
     // Forwarded params ride verbatim (from_* stay attribution fields); the
-    // profile is re-stamped with the resolved folder id. No author is minted:
-    // Mercury derives no authenticated sender identity for relay callers.
-    let mut envelope = params.as_object().cloned().unwrap_or_default();
-    envelope.insert("profile".to_owned(), json!(target_name));
-    let now = chrono::Utc::now().timestamp();
-    envelope.insert("created_at".to_owned(), json!(now));
-    let inbox = target_home.join("bot_relay").join("inbox");
-    bot_atomic_write_json(&inbox.join(format!("{id}.json")), &Value::Object(envelope))?;
-    // Sender-side receipt where upstream `delivery_status` reads them:
-    // `<target>/runtime/bot_live_delivery/<id>.json`, author `bot:<sender>`.
-    let mut receipt = json!({"id":id,"delivery_id":id,"status":"queued","created_at":now,"sequence":now,
-        "message":message,"target":target_name,"target_handle":target_handle,"profile":target_name});
-    if let Some(sender) = sender {
-        receipt["author"] = json!({"id":format!("bot:{sender}"),"is_bot":true});
-        receipt["from_profile"] = json!(sender);
-    }
-    for key in ["from_handle", "from_connection"] {
-        if let Some(value) = params.get(key).and_then(Value::as_str) {
-            receipt[key] = json!(value);
-        }
-    }
-    let receipts = target_home.join("runtime").join("bot_live_delivery");
-    bot_atomic_write_json(&receipts.join(format!("{id}.json")), &receipt)
+    // profile is re-stamped with the resolved folder id. No author is minted
+    // unless params carry one: Mercury derives no authenticated sender
+    // identity for relay callers. The envelope+receipt format is shared with
+    // the engine's message_agent tool via hermes_engine::bot_relay.
+    hermes_engine::bot_relay::write_delivery(target_home, target_name, target_handle, sender, id, message, params)
 }
 
 fn bot_list_sender_deliveries(profiles: &[(String, PathBuf, bool)], sender: &str) -> Vec<Value> {
@@ -1557,11 +1535,14 @@ impl Shared {
                     "context_used":used,"context_max":window,"context_percent":percent,"estimated_total":used,"context_estimated":true,"context_source":"estimate","model":model}))
             }
             "profiles.list" => {
+                // bot_mode_protocol: true — the engine injects the roster
+                // protocol section + message_agent tool into canonical Bot
+                // Chat sessions (gateway marks them at open; engine gate).
                 let hosted = !self.mount.is_empty();
                 let profiles = blocking(move || {
                     if hosted { Ok(vec![library.current_profile()]) } else { library.registry()?.profiles() }
                 }).await?;
-                Ok(json!({"profiles":profiles.iter().filter(|p| !p.is_bot && (peer.member.is_none() || p.name == self.profile_name)).map(|p| json!({"name":p.name,"path":p.path,"is_default":p.is_default,"model":p.model,"skill_count":p.skill_count})).collect::<Vec<_>>(),"bot_mode_protocol":false}))
+                Ok(json!({"profiles":profiles.iter().filter(|p| !p.is_bot && (peer.member.is_none() || p.name == self.profile_name)).map(|p| json!({"name":p.name,"path":p.path,"is_default":p.is_default,"model":p.model,"skill_count":p.skill_count})).collect::<Vec<_>>(),"bot_mode_protocol":true}))
             }
             "profiles.create" => {
                 let name = required_string(params, "name")?.to_owned();
@@ -3552,6 +3533,36 @@ mod tests {
         assert_eq!(again["reply"], "back at you");
         assert_eq!(call("bot_relay.reply", json!({"id":"../escape"})).await.unwrap_err().code, 4094);
         assert_eq!(call("bot_relay.reply", json!({})).await.unwrap_err().code, 4093);
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn message_agent_dm_lands_in_bot_delivery_list_and_protocol_is_advertised() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+        let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+        let shared = &gateway.shared;
+        let local = peer(true);
+        shared.dispatch("profiles.create", &json!({"name":"work"}), &local).await.unwrap();
+        shared.dispatch("profiles.create", &json!({"name":"other"}), &local).await.unwrap();
+
+        let listed = shared.dispatch("profiles.list", &json!({}), &local).await.unwrap();
+        assert_eq!(listed["bot_mode_protocol"], true, "{listed}");
+
+        // A DM sent through the engine's shared store (the message_agent tool
+        // path) is visible to the existing gateway sender listing.
+        let root = dir.path().to_path_buf();
+        let sender_home = root.join("profiles/work");
+        let mut chain = hermes_engine::bot_relay::DmChain::default();
+        let ack = hermes_engine::bot_relay::send_dm(&sender_home, &mut chain, "other", "gateway-visible hello", "", "", true);
+        assert_eq!(ack["status"], "queued", "{ack}");
+        let deliveries_list = shared.dispatch("bot_delivery.list", &json!({"profile":"work"}), &local).await.unwrap();
+        let rows = deliveries_list["deliveries"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{deliveries_list}");
+        assert_eq!(rows[0]["delivery_id"], ack["delivery_id"]);
+        assert_eq!(rows[0]["target"], "other");
+        assert_eq!(rows[0]["state"], "queued");
+        assert_eq!(rows[0]["preview"], "gateway-visible hello");
         gateway.shutdown().await.unwrap();
     }
 
