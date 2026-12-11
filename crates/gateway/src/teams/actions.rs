@@ -189,10 +189,12 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         // neither discovery nor access (bot_delivery.list opens other
         // profiles' delivery receipts, like upstream's off-reader treatment).
         | "bot_delivery.list"
+        | "bot_relay.cancel"
         | "bot_relay.deliver"
         | "bot_relay.outbox.drain"
         | "bot_relay.reply"
-        | "bot_relay.roster.sync" => on(UnscopedProfile, &[]),
+        | "bot_relay.roster.sync"
+        | "bot_relay.settle" => on(UnscopedProfile, &[]),
         "insights.get" | "usage.bars" => on(Profile, &["view_gateway_diagnostics"]),
         "setup.status" => on(Profile, &["view_setup"]),
         "verification.status" => on(Profile, &["view_setup"]),

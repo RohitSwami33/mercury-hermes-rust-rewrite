@@ -68,7 +68,7 @@ The pinned stock Hermes v0.23.5 OpenRPC describes **265** regular methods and **
 | approval | `approval.pending`, `approval.received`, `approval.respond` | — |
 | billing | — | `billing.auto_reload`, `billing.charge`, `billing.charge_status`, `billing.keep_going_on_credits`, `billing.state`, `billing.step_up` |
 | bot_delivery | `bot_delivery.list` | — |
-| bot_relay | `bot_relay.deliver`, `bot_relay.outbox.drain`, `bot_relay.reply`, `bot_relay.roster.sync` | — |
+| bot_relay | `bot_relay.cancel`, `bot_relay.deliver`, `bot_relay.outbox.drain`, `bot_relay.reply`, `bot_relay.roster.sync`, `bot_relay.settle` | — |
 | browser | — | `browser.manage` |
 | clarify | — | `clarify.lock` |
 | cli | — | `cli.exec` |
@@ -135,7 +135,7 @@ The pinned stock Hermes v0.23.5 OpenRPC describes **265** regular methods and **
 
 **Native-only names advertised by Mercury.** `clarify.respond`, `prompt.cancel`, `prompt.receipt`, `prompt.replace_queued`, `prompt.resolve_unknown`, `runtime.describe`, `session.info`, `session.mutate`, `session.stats`, `session.transcript`.
 
-**Outstanding native-only names.** `a2a.forward`, `bot_relay.cancel`, `bot_relay.settle`, `command.observe`, `cron.cancel`, `cron.recover`, `cron.status`, `cron.submit`, `kanban.run`, `prompt.steer_queued`, `rollback.session_diff`, `session.account_usage`, `session.automation`, `session.detach`, `session.prune`, `worker.adopt`, `worker.persist`, `worker.register`.
+**Outstanding native-only names.** `a2a.forward`, `command.observe`, `cron.cancel`, `cron.recover`, `cron.status`, `cron.submit`, `kanban.run`, `prompt.steer_queued`, `rollback.session_diff`, `session.account_usage`, `session.automation`, `session.detach`, `session.prune`, `worker.adopt`, `worker.persist`, `worker.register`.
 
 **Mercury methods outside the stock lists.** `bots.list`, `bots.open`, `catalog.archive_inactive`, `catalog.bot.delete`, `catalog.session.delete`, `catalog.session.move_pin`, `catalog.session.set`, `command.complete`, `cron.chat`, `cron.trigger`, `gateway.ping`, `groups.delete`, `groups.get`, `groups.open`, `groups.update`, `memory.provider.set`, `memory.providers`, `messaging.bind_conversation`, `messaging.bind_provisioned_destination`, `messaging.profile.enable`, `messaging.profile.enrollment_begin`, `messaging.profile.enrollment_complete`, `messaging.profile.pair`, `messaging.profile.pending_pairings`, `messaging.profile.policy`, `messaging.profile.settings`, `messaging.profile.unpair`, `messaging.resolve_delivery`, `messaging.restore_route`, `messaging.send`, `messaging.status`, `messaging.wake_target`, `plugins.memory.archive_search`, `plugins.memory.source_read`, `plugins.memory.sync`, `prompt.resume_parked`, `provider.get`, `provider.set`, `rpc.discover`, `session.search`, `session.search.rebuild`, `skill.protect`, `skill.review.approve`, `skill.review.get`, `skill.review.list`, `skill.review.reject`, `teams.apply`, `teams.audit`, `teams.initialize`, `teams.pending`, `teams.policy`, `teams.status`, `telegram.connect`, `telegram.disconnect`, `telegram.resolve_delivery`, `telegram.send`, `telegram.status`.
 

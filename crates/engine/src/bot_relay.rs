@@ -206,6 +206,144 @@ fn update_receipt(profile_home: &Path, id: &str, mutate: impl FnOnce(&mut Value)
     atomic_write_json(&path, &receipt)
 }
 
+fn receipt_path(home: &Path, id: &str) -> PathBuf {
+    home.join("runtime").join("bot_live_delivery").join(format!("{id}.json"))
+}
+
+/// One delivery receipt located under its target profile home.
+#[derive(Clone, Debug)]
+pub struct FoundReceipt {
+    pub home: PathBuf,
+    pub receipt: Value,
+}
+
+/// Locate a delivery receipt across the install's profiles (receipts live
+/// under the target home). `only_profile` scopes the search to one target.
+pub fn find_receipt(install: &Path, id: &str, only_profile: Option<&str>) -> Option<FoundReceipt> {
+    let profiles = list_profiles(install);
+    let scoped: Vec<&Profile> = match only_profile {
+        Some(name) => resolve_profile(&profiles, name).into_iter().collect(),
+        None => profiles.iter().collect(),
+    };
+    scoped.into_iter().find_map(|profile| {
+        read_json_file(&receipt_path(&profile.home, id)).filter(|value| value.is_object())
+            .map(|receipt| FoundReceipt { home: profile.home.clone(), receipt })
+    })
+}
+
+/// How a cancel landed (upstream `CanonicalBotCancelResult.status`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CancelVerdict {
+    /// Withdrawn before it ran: queued receipt cancelled, envelope removed.
+    Cancelled,
+    /// Already claimed by the target turn: noted on the receipt (`cancel_pending`).
+    Stopping,
+    /// Nothing left to cancel; the receipt already reads terminal.
+    Finished,
+}
+
+#[derive(Clone, Debug)]
+pub struct CancelOutcome {
+    pub verdict: CancelVerdict,
+    pub receipt_status: String,
+    pub home: PathBuf,
+    pub receipt: Value,
+}
+
+#[derive(Clone, Debug)]
+pub enum CancelFailure {
+    NotFound,
+    NotOwned,
+    Write(String),
+}
+
+/// Withdraw the sender's own delivery by id. `expected_author` is the
+/// caller-proven `bot:<sender>` id; a receipt carrying a different (or any)
+/// author refuses when the caller proves none. Shared by the gateway's
+/// `bot_relay.cancel` door and the `message_agent` cancel parameter.
+pub fn cancel_delivery(install: &Path, id: &str, expected_author: Option<&str>,
+                       only_profile: Option<&str>) -> std::result::Result<CancelOutcome, CancelFailure> {
+    let Some(found) = find_receipt(install, id, only_profile) else {
+        return Err(CancelFailure::NotFound);
+    };
+    let have = found.receipt["author"]["id"].as_str();
+    let owned = match (expected_author, have) {
+        (Some(want), Some(have)) => want == have,
+        (None, None) => true,
+        _ => false,
+    };
+    if !owned {
+        return Err(CancelFailure::NotOwned);
+    }
+    let status = found.receipt["status"].as_str().unwrap_or("").to_owned();
+    let now = chrono::Utc::now().timestamp();
+    let (verdict, receipt_status, mutate): (CancelVerdict, String, Option<Box<dyn FnOnce(&mut Value)>>) = match status.as_str() {
+        "queued" => (CancelVerdict::Cancelled, "cancelled".to_owned(),
+            Some(Box::new(move |receipt: &mut Value| {
+                receipt["status"] = json!("cancelled");
+                receipt["reason"] = json!("cancelled");
+                receipt["cancelled_at"] = json!(now);
+            }))),
+        "claimed" | "canonical" => (CancelVerdict::Stopping, status.clone(),
+            Some(Box::new(move |receipt: &mut Value| {
+                receipt["cancel_pending"] = json!(true);
+                receipt["cancel_requested_at"] = json!(now);
+            }))),
+        _ => (CancelVerdict::Finished, status.clone(), None),
+    };
+    let mut receipt = found.receipt;
+    if let Some(mutate) = mutate {
+        mutate(&mut receipt);
+        atomic_write_json(&receipt_path(&found.home, id), &receipt)
+            .map_err(|error| CancelFailure::Write(format!("{error:#}")))?;
+    }
+    if verdict == CancelVerdict::Cancelled {
+        let _ = std::fs::remove_file(found.home.join("bot_relay").join("inbox").join(format!("{id}.json")));
+    }
+    Ok(CancelOutcome { verdict, receipt_status, home: found.home, receipt })
+}
+
+/// Upstream `HELD_NOT_SENT` (`bots/failure_reasons.py`): the reason a
+/// never-admitted delivery settled as not sent carries.
+pub const HELD_NOT_SENT_REASON: &str = "runtime_coordination_required";
+
+#[derive(Clone, Debug)]
+pub struct SettleOutcome {
+    /// True when this call failed a still-queued receipt as never sent.
+    pub settled_now: bool,
+    pub home: PathBuf,
+    pub receipt: Value,
+}
+
+/// Finalize a still-queued delivery as never sent (upstream
+/// `gateway/session_bot.py:settle` subset): the receipt fails with `reason`
+/// (default [`HELD_NOT_SENT_REASON`]) and its inbox envelope is withdrawn.
+/// Any other receipt state answers unchanged. Returns None for unknown ids;
+/// Mercury never creates a pin for a held refusal, so there is nothing to
+/// settle for an id that was never queued.
+pub fn settle_delivery(install: &Path, id: &str, reason: Option<&str>,
+                       only_profile: Option<&str>) -> Option<std::result::Result<SettleOutcome, String>> {
+    let found = find_receipt(install, id, only_profile)?;
+    if found.receipt["status"].as_str() != Some("queued") {
+        return Some(Ok(SettleOutcome { settled_now: false, home: found.home, receipt: found.receipt }));
+    }
+    let reason = reason.map(str::trim).filter(|value| !value.is_empty()).unwrap_or(HELD_NOT_SENT_REASON);
+    let now = chrono::Utc::now().timestamp();
+    let mut receipt = found.receipt;
+    receipt["status"] = json!("failed");
+    receipt["reason"] = json!(reason);
+    receipt["error"] = json!("Settled as not sent after a session-writer refusal");
+    receipt["refused"] = json!(true);
+    receipt["settled_at"] = json!(now);
+    match atomic_write_json(&receipt_path(&found.home, id), &receipt) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(found.home.join("bot_relay").join("inbox").join(format!("{id}.json")));
+            Some(Ok(SettleOutcome { settled_now: true, home: found.home, receipt }))
+        }
+        Err(error) => Some(Err(format!("{error:#}"))),
+    }
+}
+
 /// Settle a claimed delivery with the target turn's final response.
 pub fn settle_receipt(profile_home: &Path, id: &str, reply: &str) {
     let _ = update_receipt(profile_home, id, |receipt| {
@@ -342,31 +480,25 @@ fn envelope_body(message: &str, constraints: &str, expecting: &str) -> String {
     body
 }
 
-/// Withdraw the caller's own queued delivery: receipt queued -> cancelled
-/// and its inbox envelope removed. Foreign or settled ids are refused.
+/// Withdraw the caller's own delivery (the `message_agent` cancel path):
+/// the shared [`cancel_delivery`] core with the sender proven by its home.
+/// Queued receipts cancel, claimed ones report stopping, terminal ones
+/// answer already-finished; foreign and unknown ids refuse as before.
 pub fn cancel_dm(sender_home: &Path, id: &str) -> Value {
     let install = install_root(sender_home);
     let sender = sender_profile(sender_home);
     let author = format!("bot:{sender}");
-    for profile in list_profiles(&install) {
-        let path = profile.home.join("runtime").join("bot_live_delivery").join(format!("{id}.json"));
-        let Some(receipt) = read_json_file(&path).filter(|value| value.is_object()) else { continue };
-        if receipt["author"].get("id").and_then(Value::as_str) != Some(author.as_str()) {
-            return json!({"error":format!("delivery {id} is not yours to cancel"),"reason":"cancel_not_owned"});
-        }
-        if receipt["status"].as_str() != Some("queued") {
-            return json!({"error":format!("delivery {id} is no longer queued (status {}), so it cannot be cancelled", receipt["status"].as_str().unwrap_or("")),
-                "reason":"cancel_not_queued","status":receipt["status"].as_str().unwrap_or("")});
-        }
-        let home = profile.home.clone();
-        let _ = update_receipt(&home, id, |receipt| {
-            receipt["status"] = json!("cancelled");
-            receipt["cancelled_at"] = json!(chrono::Utc::now().timestamp());
-        });
-        let _ = std::fs::remove_file(home.join("bot_relay").join("inbox").join(format!("{id}.json")));
-        return json!({"status":"cancelled","delivery_id":id});
+    match cancel_delivery(&install, id, Some(&author), None) {
+        Ok(outcome) => match outcome.verdict {
+            CancelVerdict::Cancelled => json!({"status":"cancelled","delivery_id":id}),
+            CancelVerdict::Stopping => json!({"status":"stopping","delivery_id":id,"receipt_status":outcome.receipt_status}),
+            CancelVerdict::Finished => json!({"error":format!("delivery {id} already finished (status {}), so there is nothing to cancel", outcome.receipt_status),
+                "reason":"cancel_not_queued","status":outcome.receipt_status,"delivery_id":id}),
+        },
+        Err(CancelFailure::NotOwned) => json!({"error":format!("delivery {id} is not yours to cancel"),"reason":"cancel_not_owned"}),
+        Err(CancelFailure::NotFound) => json!({"error":format!("no delivery '{id}' sent by @{sender}"),"reason":"cancel_not_owned"}),
+        Err(CancelFailure::Write(error)) => json!({"error":format!("could not cancel delivery {id}: {error}"),"reason":"cancel_failed"}),
     }
-    json!({"error":format!("no delivery '{id}' sent by @{sender}"),"reason":"cancel_not_owned"})
 }
 
 /// Send a DM from the profile at `sender_home`. Fire-and-forget: returns the
@@ -827,6 +959,37 @@ mod tests {
         let refused = send_dm(&sender, &mut refused_chain, "other", "butting in", "", "", true);
         assert_eq!(refused["reason"], "chain_refused", "{refused}");
         assert!(refused["error"].as_str().unwrap().contains("do not message them back"), "{refused}");
+    }
+
+    #[test]
+    fn cancel_claimed_reports_stopping_and_settle_queued_fails_it() {
+        let (_dir, root) = install_with(&["work", "other"]);
+        let sender = root.join("profiles/work");
+        let mut chain = DmChain::default();
+        let ack = send_dm(&sender, &mut chain, "other", "hold on", "", "", true);
+        let id = ack["delivery_id"].as_str().unwrap().to_owned();
+        assert_eq!(claim_inbox(&root.join("profiles/other")).len(), 1);
+        let stopping = cancel_dm(&sender, &id);
+        assert_eq!(stopping["status"], "stopping", "{stopping}");
+        assert_eq!(stopping["receipt_status"], "claimed");
+        let receipt: Value = serde_json::from_str(&std::fs::read_to_string(
+            root.join("profiles/other/runtime/bot_live_delivery").join(format!("{id}.json"))).unwrap()).unwrap();
+        assert_eq!(receipt["status"], "claimed");
+        assert_eq!(receipt["cancel_pending"], true);
+
+        let ack = send_dm(&sender, &mut chain, "other", "never mind", "", "", true);
+        let second = ack["delivery_id"].as_str().unwrap().to_owned();
+        let settled = settle_delivery(&root, &second, None, None).unwrap().unwrap();
+        assert!(settled.settled_now);
+        assert_eq!(settled.receipt["status"], "failed");
+        assert_eq!(settled.receipt["reason"], HELD_NOT_SENT_REASON);
+        assert_eq!(settled.receipt["refused"], true);
+        assert!(!root.join("profiles/other/bot_relay/inbox").join(format!("{second}.json")).exists());
+        // Settling again answers the same terminal receipt without mutation.
+        let again = settle_delivery(&root, &second, Some("cancelled"), None).unwrap().unwrap();
+        assert!(!again.settled_now);
+        assert_eq!(again.receipt["reason"], HELD_NOT_SENT_REASON);
+        assert!(settle_delivery(&root, &"f".repeat(64), None, None).is_none());
     }
 
     #[test]

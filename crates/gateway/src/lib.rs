@@ -1726,10 +1726,11 @@ impl Shared {
         let explicit = optional_string(params, "profile_id")?;
         let nested = optional_string(&params["ref"], "profile_id")?;
         // bot_relay.deliver names its target profile and bot_delivery.list its
-        // sender profile; neither is this gateway's routing label, so the label
-        // check would refuse every cross-profile relay call before its handler
-        // resolves the name (unknown names still answer 4092 there).
-        if !matches!(method, "bot_relay.deliver" | "bot_delivery.list")
+        // sender profile; bot_relay.cancel/settle name the target home the
+        // receipt lives under. None is this gateway's routing label, so the
+        // label check would refuse every cross-profile relay call before its
+        // handler resolves the name (unknown names still answer 4092 there).
+        if !matches!(method, "bot_relay.deliver" | "bot_delivery.list" | "bot_relay.cancel" | "bot_relay.settle")
             && (label.is_some_and(|p| p != self.profile_name && p != self.profile_id)
                 || [explicit, nested].into_iter().flatten().any(|p| p != self.profile_id))
         {

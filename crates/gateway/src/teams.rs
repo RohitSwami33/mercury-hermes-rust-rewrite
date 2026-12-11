@@ -1089,7 +1089,7 @@ mod tests {
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 177);
+        assert_eq!(methods.len(), 179);
         assert!(!member_profile_read("profiles.configure"));
         assert!(member_profile_read("spawn_tree.list"));
         assert!(member_profile_read("spawn_tree.load"));
@@ -1121,7 +1121,7 @@ mod tests {
         // Bot-relay doors stay native-only: no member profile read, so members
         // neither discover nor call them (bot_delivery.list opens other
         // profiles' stores).
-        for method in ["bot_delivery.list", "bot_relay.deliver", "bot_relay.outbox.drain", "bot_relay.reply", "bot_relay.roster.sync"] {
+        for method in ["bot_delivery.list", "bot_relay.cancel", "bot_relay.deliver", "bot_relay.outbox.drain", "bot_relay.reply", "bot_relay.roster.sync", "bot_relay.settle"] {
             assert_eq!(
                 actions::classify(method, &json!({})).map(|operation| operation.target),
                 Ok(Target::UnscopedProfile),

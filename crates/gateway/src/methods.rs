@@ -6,10 +6,12 @@ use hermes_engine::{bot_desktop, cron, free_tier::{self, FreeTier}, plugins, set
 pub(super) const METHODS: &[&str] = &[
     "agents.list",
     "bot_delivery.list",
+    "bot_relay.cancel",
     "bot_relay.deliver",
     "bot_relay.outbox.drain",
     "bot_relay.reply",
     "bot_relay.roster.sync",
+    "bot_relay.settle",
     "command.complete",
     "command.resolve",
     "complete.path",
@@ -919,9 +921,12 @@ fn profile_asset_home(library: &Library, hosted: bool, requested: &str) -> Resul
 // --- Bot-relay mailbox doors (upstream `tui_gateway/methods_bot_relay.py`, `bots/relay.py`) ---
 // Mercury subset: durable file plumbing only. No target authority is dialled, so
 // `bot_relay.deliver` queues an inbox envelope plus a sender receipt and answers
-// `queued`; it never claims the target agent ran. The five doors stay off
+// `queued`; it never claims the target agent ran. `bot_relay.cancel` withdraws
+// a queued delivery (claimed receipts only note `cancel_pending`), and
+// `bot_relay.settle` finalizes a still-queued receipt as never sent; both run
+// through the engine's shared bot_relay store. The relay doors stay off
 // PRIVATE (upstream's Desktop calls them over ordinary connections, and
-// server.py keeps all five off the RPC reader alike) and Teams classification
+// server.py keeps them off the RPC reader alike) and Teams classification
 // keeps members out entirely (`teams/actions.rs`: UnscopedProfile). The
 // profile_method canonical gate still applies, as for every profile method.
 // Divergences from upstream, kept honest: the roster file is
@@ -1110,6 +1115,69 @@ fn bot_preview(message: &str) -> String {
         format!("{}…", collapsed.chars().take(139).collect::<String>())
     } else {
         collapsed
+    }
+}
+
+/// Shape a stored receipt as the contract's `BotRelayDeliverResult` (the
+/// `bot_relay.deliver`/`bot_relay.settle` answer): identity plus whatever
+/// terminal fields the receipt carries. No admission exists in Mercury.
+fn bot_delivery_result(receipt: &Value, home: &Path, id: &str) -> Value {
+    let mut out = json!({"status":receipt["status"].as_str().unwrap_or(""),
+        "delivery_id":id,"profile_home":home.to_string_lossy(),
+        "session_id":receipt["session_id"].as_str().unwrap_or(""),
+        "admission_id":receipt["admission_id"].clone(),
+        "message":receipt["message"].as_str().unwrap_or("")});
+    if receipt["refused"].as_bool() == Some(true) {
+        out["refused"] = json!(true);
+    }
+    for key in ["reply", "error", "reason"] {
+        if let Some(value) = receipt.get(key).filter(|value| !value.is_null()) {
+            out[key] = value.clone();
+        }
+    }
+    out
+}
+
+/// The `bot:<sender>` a cancel caller claims to be: `author_id` verbatim
+/// (a bare profile name reads as its bot id), else `from_profile` with the
+/// `hermes` default alias resolved as `bot_relay.deliver` resolves it.
+fn bot_expected_author(params: &Value, profiles: &[(String, PathBuf, bool)]) -> std::result::Result<Option<String>, RpcError> {
+    if let Some(author) = optional_string(params, "author_id")?.map(str::trim).filter(|value| !value.is_empty()) {
+        return Ok(Some(author.strip_prefix("bot:").map_or_else(
+            || format!("bot:{author}"), |sender| format!("bot:{sender}"))));
+    }
+    let from = optional_string(params, "from_profile")?.map(str::trim).filter(|value| !value.is_empty() && bot_handle_valid(value));
+    Ok(from.map(|value| {
+        let sender = if value.eq_ignore_ascii_case("hermes") && !profiles.iter().any(|resolved| resolved.0 == "hermes") {
+            "default"
+        } else {
+            value
+        };
+        format!("bot:{sender}")
+    }))
+}
+
+/// The delivery id both cancel and settle name (`id`, `delivery_id` alias),
+/// validated like `bot_relay.deliver`'s.
+fn bot_requested_delivery_id(params: &Value) -> std::result::Result<String, RpcError> {
+    let id = [optional_string(params, "id")?, optional_string(params, "delivery_id")?]
+        .into_iter().flatten().map(str::trim).find(|value| !value.is_empty())
+        .ok_or_else(|| RpcError::new(4090, "invalid_params", "delivery id required"))?
+        .to_owned();
+    if !bot_delivery_id_valid(&id) {
+        return Err(RpcError::new(4090, "invalid_params", "delivery id must be 32 to 64 lowercase hex characters"));
+    }
+    Ok(id)
+}
+
+/// `profile` on cancel/settle names the target home the receipt lives under
+/// (upstream's authority selector); absent scopes the search install-wide.
+fn bot_relay_scope(params: &Value, profiles: &[(String, PathBuf, bool)]) -> std::result::Result<Option<String>, RpcError> {
+    match optional_string(params, "profile")?.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(requested) => bot_resolve_profile(profiles, requested)
+            .map(|resolved| Some(resolved.0.clone()))
+            .ok_or_else(|| RpcError::new(4092, "unknown_profile", format!("no profile '{requested}' on this gateway"))),
+        None => Ok(None),
     }
 }
 
@@ -2231,7 +2299,7 @@ impl Shared {
             "system.battery" => Ok(blocking(|| Ok(battery())).await?.unwrap_or_else(|| json!({"available":false}))),
             // Bot-relay doors: see the bot_relay helpers above for the subset
             // contract. None is PRIVATE-listed, so a canonical non-local peer
-            // (the Desktop socket upstream serves) may call all five.
+            // (the Desktop socket upstream serves) may call them all.
             "bot_relay.roster.sync" => {
                 let agents = match params.get("agents") {
                     Some(Value::Array(rows)) => rows.clone(),
@@ -2299,6 +2367,59 @@ impl Shared {
                 // admission exists in Mercury, and none is claimed).
                 Ok(json!({"status":"queued","delivery_id":id,"profile_home":profile_home,
                     "session_id":"","admission_id":Value::Null,"message":message}))
+            }
+            "bot_relay.cancel" => {
+                // Own-only (upstream `session_bot_cancel.py`): the caller proves
+                // `bot:<sender>` via author_id/from_profile and it must match the
+                // receipt author. Queued cancels and withdraws the envelope,
+                // claimed notes cancel_pending, terminal answers finished.
+                let id = bot_requested_delivery_id(params)?;
+                let root = bot_relay_root(library.root());
+                let profiles = blocking(move || bot_profiles(&library)).await?;
+                let scope = bot_relay_scope(params, &profiles)?;
+                let expected = bot_expected_author(params, &profiles)?;
+                let write_id = id.clone();
+                let outcome = blocking(move || Ok(hermes_engine::bot_relay::cancel_delivery(
+                    &root, &write_id, expected.as_deref(), scope.as_deref()))).await?;
+                match outcome {
+                    Ok(outcome) => {
+                        let status = match outcome.verdict {
+                            hermes_engine::bot_relay::CancelVerdict::Cancelled => "cancelled",
+                            hermes_engine::bot_relay::CancelVerdict::Stopping => "stopping",
+                            hermes_engine::bot_relay::CancelVerdict::Finished => "finished",
+                        };
+                        Ok(json!({"delivery_id":id,"status":status,"receipt_status":outcome.receipt_status}))
+                    }
+                    Err(hermes_engine::bot_relay::CancelFailure::NotFound) => {
+                        Err(RpcError::new(4094, "not_found", format!("no delivery '{id}' on this gateway")))
+                    }
+                    Err(hermes_engine::bot_relay::CancelFailure::NotOwned) => {
+                        Err(RpcError::new(4091, "permission_denied", format!("delivery {id} is not yours to cancel")))
+                    }
+                    Err(hermes_engine::bot_relay::CancelFailure::Write(error)) => {
+                        Err(RpcError::internal(anyhow::anyhow!(error)))
+                    }
+                }
+            }
+            "bot_relay.settle" => {
+                // Finalize a still-queued delivery as never sent (upstream
+                // `session_bot.py:settle` subset): receipt failed with the
+                // reason (default runtime_coordination_required), envelope
+                // withdrawn, answered in the deliver receipt shape. Any other
+                // receipt state answers unchanged; unknown ids refuse.
+                let id = bot_requested_delivery_id(params)?;
+                let reason = optional_string(params, "reason")?.map(str::trim).filter(|value| !value.is_empty()).map(str::to_owned);
+                let root = bot_relay_root(library.root());
+                let profiles = blocking(move || bot_profiles(&library)).await?;
+                let scope = bot_relay_scope(params, &profiles)?;
+                let write_id = id.clone();
+                let settled = blocking(move || Ok(hermes_engine::bot_relay::settle_delivery(
+                    &root, &write_id, reason.as_deref(), scope.as_deref()))).await?;
+                match settled {
+                    Some(Ok(outcome)) => Ok(bot_delivery_result(&outcome.receipt, &outcome.home, &id)),
+                    Some(Err(error)) => Err(RpcError::internal(anyhow::anyhow!(error))),
+                    None => Err(RpcError::new(4094, "not_found", format!("no delivery '{id}' on this gateway"))),
+                }
             }
             "bot_delivery.list" => {
                 let requested = optional_string(params, "profile")?.map(str::trim).filter(|value| !value.is_empty())
@@ -3566,6 +3687,100 @@ mod tests {
         gateway.shutdown().await.unwrap();
     }
 
+    #[tokio::test]
+    async fn bot_relay_cancel_and_settle_withdraw_queued_mail() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+        let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+        let shared = &gateway.shared;
+        let local = peer(true);
+        let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+        call("profiles.create", json!({"name":"work"})).await.unwrap();
+        call("profiles.create", json!({"name":"other"})).await.unwrap();
+        let root = dir.path().to_path_buf();
+        let other_home = root.join("profiles/other");
+        let receipt_of = |id: &str| -> Value {
+            serde_json::from_str(&fs::read_to_string(other_home.join(format!("runtime/bot_live_delivery/{id}.json"))).unwrap()).unwrap()
+        };
+
+        // Cancel withdraws only the sender's own queued delivery: the inbox
+        // envelope goes, the receipt reads cancelled, and the sender listing
+        // shows it as failed/cancelled. Re-cancelling answers finished.
+        let first = "a".repeat(32);
+        call("bot_relay.deliver", json!({"id":first,"profile":"other","message":"first hello","from_profile":"work"})).await.unwrap();
+        assert!(other_home.join(format!("bot_relay/inbox/{first}.json")).is_file());
+        let foreign = call("bot_relay.cancel", json!({"id":first,"author_id":"bot:other"})).await.unwrap_err();
+        assert_eq!(foreign.code, 4091);
+        assert_eq!(foreign.data["reason"], "permission_denied");
+        let unproven = call("bot_relay.cancel", json!({"id":first})).await.unwrap_err();
+        assert_eq!(unproven.code, 4091);
+        let cancelled = call("bot_relay.cancel", json!({"id":first,"author_id":"bot:work"})).await.unwrap();
+        assert_eq!(cancelled, json!({"delivery_id":first,"status":"cancelled","receipt_status":"cancelled"}));
+        assert!(!other_home.join(format!("bot_relay/inbox/{first}.json")).exists());
+        assert_eq!(receipt_of(&first)["status"], "cancelled");
+        let listed = call("bot_delivery.list", json!({"profile":"work"})).await.unwrap();
+        let rows = listed["deliveries"].as_array().unwrap();
+        let row = rows.iter().find(|row| row["delivery_id"] == first).unwrap();
+        assert_eq!(row["state"], "failed");
+        assert_eq!(row["reason"], "cancelled");
+        let again = call("bot_relay.cancel", json!({"id":first,"author_id":"work"})).await.unwrap();
+        assert_eq!(again["status"], "finished");
+        assert_eq!(again["receipt_status"], "cancelled");
+
+        // A claimed envelope can no longer be withdrawn: stopping is noted
+        // on the receipt and the claimed file stays put.
+        let second = "b".repeat(32);
+        call("bot_relay.deliver", json!({"id":second,"profile":"other","message":"second hello","from_profile":"work"})).await.unwrap();
+        assert_eq!(hermes_engine::bot_relay::claim_inbox(&other_home).len(), 1);
+        let stopping = call("bot_relay.cancel", json!({"id":second,"from_profile":"work"})).await.unwrap();
+        assert_eq!(stopping["status"], "stopping");
+        assert_eq!(stopping["receipt_status"], "claimed");
+        assert_eq!(receipt_of(&second)["cancel_pending"], true);
+        assert!(other_home.join(format!("bot_relay/inbox/claimed/{second}.json")).is_file());
+
+        // Unknown and malformed ids refuse distinctly; an unknown target
+        // profile scope answers like the sibling doors.
+        let unknown_id = "e".repeat(64);
+        let unknown = call("bot_relay.cancel", json!({"id":unknown_id,"author_id":"bot:work"})).await.unwrap_err();
+        assert_eq!(unknown.code, 4094);
+        assert_eq!(unknown.data["reason"], "not_found");
+        assert_eq!(call("bot_relay.cancel", json!({"id":"xyz","author_id":"bot:work"})).await.unwrap_err().code, 4090);
+        assert_eq!(call("bot_relay.cancel", json!({"profile":"ghost","id":second,"author_id":"bot:work"})).await.unwrap_err().code, 4092);
+
+        // Settle finalizes a queued delivery as never sent, in the deliver
+        // receipt shape; settling the terminal receipt again is a no-op read.
+        let third = "c".repeat(32);
+        call("bot_relay.deliver", json!({"id":third,"profile":"other","message":"third hello","from_profile":"work"})).await.unwrap();
+        let settled = call("bot_relay.settle", json!({"id":third})).await.unwrap();
+        assert_eq!(settled["status"], "failed");
+        assert_eq!(settled["delivery_id"], third);
+        assert_eq!(settled["reason"], "runtime_coordination_required");
+        assert_eq!(settled["refused"], true);
+        assert_eq!(settled["message"], "third hello");
+        assert!(settled["profile_home"].as_str().unwrap().ends_with("profiles/other"), "{settled}");
+        assert_eq!(settled["session_id"], "");
+        assert_eq!(settled["admission_id"], Value::Null);
+        assert!(!other_home.join(format!("bot_relay/inbox/{third}.json")).exists());
+        assert_eq!(receipt_of(&third)["status"], "failed");
+        let again = call("bot_relay.settle", json!({"id":third,"reason":"cancelled"})).await.unwrap();
+        assert_eq!(again["status"], "failed");
+        assert_eq!(again["reason"], "runtime_coordination_required");
+        let listed = call("bot_delivery.list", json!({"profile":"work"})).await.unwrap();
+        let row = listed["deliveries"].as_array().unwrap().iter().find(|row| row["delivery_id"] == third).unwrap().clone();
+        assert_eq!(row["state"], "failed");
+        assert_eq!(row["reason"], "runtime_coordination_required");
+
+        // The delivery_id alias and an explicit reason ride along; unknown
+        // ids and missing ids refuse like cancel's.
+        let fourth = "d".repeat(32);
+        call("bot_relay.deliver", json!({"id":fourth,"profile":"other","message":"fourth hello","from_profile":"work"})).await.unwrap();
+        let settled = call("bot_relay.settle", json!({"delivery_id":fourth,"reason":"coordination_unavailable"})).await.unwrap();
+        assert_eq!(settled["reason"], "coordination_unavailable");
+        assert_eq!(call("bot_relay.settle", json!({"id":unknown_id})).await.unwrap_err().code, 4094);
+        assert_eq!(call("bot_relay.settle", json!({})).await.unwrap_err().code, 4090);
+        gateway.shutdown().await.unwrap();
+    }
+
     fn peer(local_native: bool) -> Peer {
         Peer { id: new_id(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native, provider_admin: local_native, verified_identity: None, member: None, principal: None, allow_unattached: false }
     }
@@ -3885,13 +4100,19 @@ mod tests {
         assert_eq!(delivered["status"], "queued");
         assert_eq!(delivered["delivery_id"], relay_id);
         assert_eq!(call("bot_relay.reply", json!({"id":relay_id,"reply":"shape reply"})).await.unwrap(), json!({"ok":true}));
+        let cancel_id = "c".repeat(32);
+        call("bot_relay.deliver", json!({"id":cancel_id,"profile":"work","message":"shape cancel","from_profile":"work"})).await.unwrap();
+        assert_eq!(call("bot_relay.cancel", json!({"id":cancel_id,"author_id":"bot:work"})).await.unwrap()["status"], "cancelled");
+        let settle_id = "d".repeat(32);
+        call("bot_relay.deliver", json!({"id":settle_id,"profile":"work","message":"shape settle","from_profile":"work"})).await.unwrap();
+        assert_eq!(call("bot_relay.settle", json!({"id":settle_id})).await.unwrap()["reason"], "runtime_coordination_required");
 
         let unanswered = [
             "llm.oneshot", "command.resolve", "skill.curator.consolidate",
             "free_tier.challenge_result", "display.start", "display.lease.acquire",
         ];
         let exercised_with_arguments = [
-            "bot_relay.deliver", "bot_relay.reply",
+            "bot_relay.cancel", "bot_relay.deliver", "bot_relay.reply", "bot_relay.settle",
             "config.get", "config.set", "tools.configure",
             "profiles.configure", "profiles.create", "profiles.get_asset", "profiles.set_asset", "projects.archive", "projects.create", "projects.delete", "projects.project_sessions", "projects.update", "projects.get",
             "skill.curator.configure", "skill.curator.pin", "skill.curator.restore",
