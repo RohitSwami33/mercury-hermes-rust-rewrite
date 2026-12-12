@@ -351,7 +351,7 @@ fn windows_birth(pid: u32) -> Result<f64, LiveRefusal> {
     if handle.is_null() {
         // ERROR_ACCESS_DENIED (5): another user's process. Anything else
         // (notably ERROR_INVALID_PARAMETER for a dead pid) is not live.
-        return Err(if unsafe { GetLastError() }.0 == 5 {
+        return Err(if unsafe { GetLastError() } == 5 {
             LiveRefusal::Denied
         } else {
             LiveRefusal::NotLive
