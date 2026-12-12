@@ -520,21 +520,13 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + '
     tokio::task::spawn_blocking(work).await.map_err(RpcError::internal)?.map_err(RpcError::internal)
 }
 
-/// Re-read the profile `.env` into the process environment, as upstream
-/// `reload_env` does, returning how many values changed. Keys removed from
-/// `.env` are left in place: Mercury keeps no registry of previously loaded
-/// keys to drop them from, and built agents keep their pool until `/new`.
-fn reload_dotenv(root: &Path) -> usize {
-    let mut updated = 0;
-    for (key, value) in hermes_engine::shell::dotenv_values(root) {
-        if value.contains('\0') || std::env::var(&key).is_ok_and(|current| current == value) {
-            continue;
-        }
-        // SAFETY: the parser yields valid variable names and this skips NUL-bearing values.
-        unsafe { std::env::set_var(&key, &value) };
-        updated += 1;
-    }
-    updated
+// Native CLIProxyAPI loads read this same file on demand. Keep only the
+// last reload's fingerprints for the per-profile change count.
+fn dotenv_fingerprints(root: &Path) -> HashMap<String, ring::digest::Digest> {
+    hermes_engine::shell::dotenv_values(root).into_iter()
+        .filter(|(_, value)| !value.contains('\0'))
+        .map(|(key, value)| (key, ring::digest::digest(&ring::digest::SHA256, value.as_bytes())))
+        .collect()
 }
 
 fn plugin_records(root: &Path) -> Result<Vec<(plugins::Installed, plugins::ProvenanceStatus)>> {

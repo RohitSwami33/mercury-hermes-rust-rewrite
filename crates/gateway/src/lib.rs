@@ -560,6 +560,7 @@ impl Gateway {
             messaging,
             creates: Mutex::new(HashMap::new()),
             catalog_edits: Mutex::new(()),
+            dotenv_fingerprints: Mutex::new(HashMap::new()),
             admissions: StdMutex::new(()),
             active_cron_runs: StdMutex::new(std::collections::HashSet::new()),
             turns: StdMutex::new(Vec::new()),
@@ -775,6 +776,7 @@ struct Shared {
     messaging: messaging::Host,
     creates: Mutex<HashMap<String, (String, String)>>,
     catalog_edits: Mutex<()>,
+    dotenv_fingerprints: Mutex<HashMap<String, ring::digest::Digest>>,
     // Serialize admission with drain, provider restart, and idle-only profile operations.
     admissions: StdMutex<()>,
     // Cron runs this process's scheduler tasks are executing right now;

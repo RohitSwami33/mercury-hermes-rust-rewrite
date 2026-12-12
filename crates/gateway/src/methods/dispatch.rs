@@ -709,8 +709,18 @@ impl Shared {
                 if !known {
                     return Err(RpcError::new(4004, "not_found", "Project not found"));
                 }
+                let _order = self.catalog_edits.lock().await;
                 let (mut projects, mut active) = blocking(move || {
-                    let remaining = library.delete_project(&id)?;
+                    let remaining = library.delete_project(&id, |dir| {
+                        let saved = Settings::read(dir.context("Restore the unavailable chats before deleting this project")?)?;
+                        let inherits_workspace = saved.source != "scheduled" && !saved.cwd_explicit
+                            && (saved.cwd.is_some() || saved.shell_policy.is_some());
+                        ensure!(
+                            !inherits_workspace && saved.memory_binding.is_none() && saved.governed_memory.is_none(),
+                            "Move chats that still use this project's workspace or memory before deleting it"
+                        );
+                        Ok(())
+                    })?;
                     Ok((remaining, library.selected_project()?))
                 }).await?;
                 if let Some(actor) = peer.member {
@@ -1093,15 +1103,23 @@ impl Shared {
                 Ok(json!({"output":format!("{} skills installed", status.installed.len()),"result":{"added":[],"removed":[],"total":status.installed.len()}}))
             }
             "reload.env" => {
-                // Contract ReloadEnvParams: only session_id/profile, both optional.
-                // This gateway serves one profile, so both simply scope the call.
                 if params.as_object().is_none_or(|object| object.keys().any(|key| !matches!(key.as_str(), "session_id" | "profile"))) {
                     return Err(RpcError::invalid("reload.env accepts only session_id and profile"));
                 }
-                let _session_id = optional_string(params, "session_id")?;
-                let _profile = optional_string(params, "profile")?;
-                let root = library.root().to_owned();
-                let updated = blocking(move || Ok(reload_dotenv(&root))).await?;
+                // dispatch already checked the profile label. A session must also belong here.
+                if let Some(id) = optional_string(params, "session_id")?
+                    && !library.session(id).is_ok_and(|session| {
+                        peer.member.as_ref().is_none_or(|actor| self.member_views_session(actor, &session))
+                    })
+                {
+                    return Err(RpcError::new(4004, "not_found", "Session not found"));
+                }
+                let mut previous = self.dotenv_fingerprints.lock().await;
+                let current = blocking(move || Ok(dotenv_fingerprints(library.root()))).await?;
+                let updated = current.iter().filter(|(key, value)| {
+                    previous.get(*key).is_none_or(|old| old.as_ref() != value.as_ref())
+                }).count();
+                *previous = current;
                 Ok(json!({"updated":updated}))
             }
             "reload.mcp" => Ok(json!({"status":"reloaded","message":"MCP servers are connected for each turn"})),

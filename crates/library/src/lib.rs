@@ -692,7 +692,9 @@ impl Library {
     /// Remove a workspace from the catalog, answering the remaining list. Its chats stay,
     /// detached to no project, and a selection naming it is cleared: the catalog validates
     /// that every reference resolves.
-    pub fn delete_project(&self, id: &str) -> Result<Vec<Project>> {
+    /// Validate every affected chat under the catalog lock before detaching it.
+    /// Missing or unsafe directories are passed as None and must never be opened.
+    pub fn delete_project(&self, id: &str, check_detach: impl Fn(Option<&Path>) -> Result<()>) -> Result<Vec<Project>> {
         self.with_catalog(true, |catalog| {
             ensure_project(catalog, id)?;
             catalog.projects.retain(|project| project.id != id);
@@ -701,6 +703,7 @@ impl Library {
             }
             for session in &mut catalog.sessions {
                 if session.project_id.as_deref() == Some(id) {
+                    check_detach(Some(&self.checked_directory(&session.id)?))?;
                     session.project_id = None;
                 }
             }
@@ -708,6 +711,7 @@ impl Library {
             // too, or validation would refuse the reinserted records.
             for (_, record) in &mut catalog.unavailable {
                 if record.project_id.as_deref() == Some(id) {
+                    check_detach(None)?;
                     record.project_id = None;
                 }
             }

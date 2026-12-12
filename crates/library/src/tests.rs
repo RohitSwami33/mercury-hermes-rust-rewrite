@@ -991,7 +991,13 @@ fn deleting_a_workspace_detaches_its_chats_and_clears_the_selection() {
     fs::rename(&missing.directory, &away).unwrap();
     fs::rename(&loose.directory, &elsewhere).unwrap();
     library.select_project(Some(&project.id)).unwrap();
-    assert_eq!(library.delete_project(&project.id).unwrap(), vec![kept.clone()]);
+    assert!(library.delete_project(&project.id, |dir| {
+        ensure!(dir.is_some(), "offline chat");
+        Ok(())
+    }).is_err());
+    assert_eq!(library.session(&attached.id).unwrap().project_id.as_deref(), Some(project.id.as_str()));
+    assert_eq!(library.selected_project().unwrap(), Some(project.clone()));
+    assert_eq!(library.delete_project(&project.id, |_| Ok(())).unwrap(), vec![kept.clone()]);
     assert_eq!(library.selected_project().unwrap(), None);
     // The chat survives, detached: no project filter claims it, the full list keeps it.
     assert_eq!(library.session(&attached.id).unwrap().project_id, None);
@@ -1002,7 +1008,7 @@ fn deleting_a_workspace_detaches_its_chats_and_clears_the_selection() {
     assert_eq!(library.session(&loose.id).unwrap().project_id.as_ref(), Some(&kept.id));
     assert_eq!(library.sessions(None).unwrap().len(), 3);
     assert_eq!(library.sessions(Some(&kept.id)).unwrap().len(), 1);
-    assert!(library.delete_project(&project.id).is_err());
+    assert!(library.delete_project(&project.id, |_| Ok(())).is_err());
     let reopened = Library::open(&root).unwrap();
     assert_eq!(reopened.projects().unwrap(), vec![kept]);
     assert_eq!(reopened.session(&attached.id).unwrap().project_id, None);

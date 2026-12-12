@@ -74,6 +74,11 @@ conversation supplies its own workspace, so desktop and gateway share history
 without depending on process cwd. The catalog lock is never kept for a model
 turn. The engine separately rejects two owners opening the same conversation.
 
+The gateway checks every project chat under the catalog lock before deleting
+a project. Move chats that still use its workspace or memory first. Restore
+any unavailable chats so the gateway can check them. If a check fails, the
+project, its selection and all chat assignments stay intact.
+
 `set_archived(id, bool)` soft-hides or restores a conversation without opening
 its engine or changing its transcript. Manual archive survives subsequent opens;
 restoration is explicit. `set_pinned(id, bool)` persists append-order pins without

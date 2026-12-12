@@ -803,6 +803,13 @@ model:
         assert!(rows[0].preferred);
         assert_eq!(rows[0].config.base_url, "http://127.0.0.1:9317/");
         assert_eq!(rows[0].config.api_key, "local-fixture");
+
+        // Profile loads resolve keys afresh, including when two gateways use the same variable.
+        let other = tempfile::tempdir().unwrap();
+        fs::write(other.path().join(".env"), "CPA_LOCAL_API_KEY=other-fixture\n").unwrap();
+        fs::write(home.path().join(".env"), "CPA_LOCAL_API_KEY=rotated-fixture\n").unwrap();
+        assert_eq!(endpoints(home.path())[0].config.api_key, "rotated-fixture");
+        assert_eq!(endpoints(other.path())[0].config.api_key, "other-fixture");
     }
 
     #[test]

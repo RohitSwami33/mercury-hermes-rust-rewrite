@@ -514,46 +514,53 @@ async fn spawn_tree_snapshots_roundtrip_list_load_and_reject_bad_input() {
     gateway.shutdown().await.unwrap();
 }
 
-#[tokio::test]
-async fn reload_env_rereads_the_profile_dotenv_into_the_environment() {
-    const FIRST: &str = "MERCURY_RELOAD_ENV_FIXTURE_FIRST";
-    const SECOND: &str = "MERCURY_RELOAD_ENV_FIXTURE_SECOND";
-    // SAFETY: the fixture keys are unique to this test and removed below.
-    unsafe { std::env::remove_var(FIRST) };
-    unsafe { std::env::remove_var(SECOND) };
-    let dir = tempfile::tempdir().unwrap();
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_env_isolates_profiles_and_never_changes_the_process() {
+    const KEY: &str = "MERCURY_RELOAD_ENV_FIXTURE_FIRST";
+    let parent = std::env::var_os(KEY);
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
     let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
-    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
-    let shared = &gateway.shared;
+    let a = Gateway::start(GatewayConfig::new(first.path(), config.clone())).await.unwrap();
+    let b = Gateway::start(GatewayConfig::new(second.path(), config)).await.unwrap();
+    let chat = a.shared.library.create_session(None, None).unwrap();
     let local = peer(true);
-    let call = async |method: &str, params: Value, peer: &Peer| shared.dispatch(method, &params, peer).await;
+    let remote = peer(false);
+    let reload = async |shared: &Arc<Shared>, params: Value, peer: &Peer| {
+        shared.dispatch("reload.env", &params, peer).await
+    };
 
-    // A missing .env reloads nothing, and an unknown param is rejected.
-    assert_eq!(call("reload.env", json!({}), &local).await.unwrap(), json!({"updated":0}));
-    let error = call("reload.env", json!({"bogus":true}), &local).await.unwrap_err();
-    assert!(error.message.contains("session_id"), "{}", error.message);
-    assert!(call("reload.env", json!({"session_id":5}), &local).await.is_err());
+    assert_eq!(reload(&a.shared, json!({}), &local).await.unwrap(), json!({"updated":0}));
+    for invalid in [json!({"bogus":true}), json!({"session_id":5}), json!({"profile":"foreign"}),
+                    json!({"session_id":chat.id})] {
+        assert!(reload(&b.shared, invalid, &local).await.is_err());
+    }
 
-    fs::write(dir.path().join(".env"), format!("{FIRST}=first-value\n")).unwrap();
-    assert_eq!(call("reload.env", json!({"session_id":null,"profile":null}), &local).await.unwrap(), json!({"updated":1}));
-    // The per-turn accessor (the process environment) sees the new value.
-    assert_eq!(std::env::var(FIRST).unwrap(), "first-value");
+    std::fs::write(first.path().join(".env"), format!("{KEY}=first\n")).unwrap();
+    std::fs::write(second.path().join(".env"), format!("{KEY}=second\n")).unwrap();
+    let scoped = json!({"profile":a.shared.profile_name, "session_id":chat.id});
+    let (left, right) = tokio::join!(
+        reload(&a.shared, scoped, &local),
+        reload(&b.shared, json!({"profile":null,"session_id":null}), &remote),
+    );
+    assert_eq!(left.unwrap(), json!({"updated":1}));
+    assert_eq!(right.unwrap(), json!({"updated":1}));
+    assert_eq!(std::env::var_os(KEY), parent);
 
-    fs::write(dir.path().join(".env"), format!("{FIRST}='second value'\n{SECOND}=added\n")).unwrap();
-    // Not PRIVATE-gated, like its sibling reload.mcp: a non-local peer may call it.
-    assert_eq!(call("reload.env", json!({}), &peer(false)).await.unwrap(), json!({"updated":2}));
-    assert_eq!(std::env::var(FIRST).unwrap(), "second value");
-    assert_eq!(std::env::var(SECOND).unwrap(), "added");
-
-    // Unchanged values are not counted again, and no value leaks in the result.
-    let again = call("reload.env", json!({"profile":shared.profile_name.clone()}), &local).await.unwrap();
-    assert_eq!(again, json!({"updated":0}));
-    assert!(!again.to_string().contains("second"));
-
-    // SAFETY: see above; the keys are unique to this test.
-    unsafe { std::env::remove_var(FIRST) };
-    unsafe { std::env::remove_var(SECOND) };
-    gateway.shutdown().await.unwrap();
+    std::fs::write(first.path().join(".env"), format!("{KEY}='rotated value'\nSECOND=added\nBAD=a\0b\n")).unwrap();
+    let (x, y) = tokio::join!(
+        reload(&a.shared, json!({}), &local),
+        reload(&a.shared, json!({}), &remote),
+    );
+    let mut results = [x.unwrap(), y.unwrap()];
+    results.sort_by_key(|result| result["updated"].as_u64());
+    assert_eq!(results, [json!({"updated":0}), json!({"updated":2})]);
+    assert_eq!(reload(&b.shared, json!({}), &local).await.unwrap(), json!({"updated":0}));
+    assert_eq!(hermes_engine::shell::dotenv_values(first.path())[KEY], "rotated value");
+    assert_eq!(hermes_engine::shell::dotenv_values(second.path())[KEY], "second");
+    assert_eq!(std::env::var_os(KEY), parent);
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -579,6 +586,25 @@ async fn projects_delete_and_project_sessions_match_the_stored_state() {
     assert_eq!(node["repos"][0]["groups"][0]["sessions"][0]["title"], "Project chat");
     assert_eq!(call("projects.project_sessions", json!({"project_id":"project-missing"})).await.unwrap()["project"], json!(null));
     assert!(call("projects.project_sessions", json!({})).await.is_err());
+
+    // Detaching only the catalog entry strands a project-bound memory source.
+    let mut saved = Settings {
+        memory_binding: Some(CaptureBinding {
+            profile_id: shared.profile_id.clone(), principal_id: "owner".into(),
+            project_id: Some(id.clone()), rel_id: "rel".into(), phy_id: "phy".into(),
+        }),
+        ..Settings::default()
+    };
+    saved.save(&chat.directory).unwrap();
+    assert!(call("projects.delete", json!({"id":id})).await.is_err());
+    assert_eq!(shared.library.session(&chat.id).unwrap().project_id.as_deref(), Some(id.as_str()));
+    assert_eq!(shared.library.selected_project().unwrap().unwrap().id, id);
+    saved.memory_binding = None;
+    saved.cwd = Some(folder.clone());
+    saved.save(&chat.directory).unwrap();
+    assert!(call("projects.delete", json!({"id":id})).await.is_err());
+    saved.cwd = None;
+    saved.save(&chat.directory).unwrap();
 
     let deleted = call("projects.delete", json!({"id":id})).await.unwrap();
     assert_eq!(deleted["projects"], json!([]));
