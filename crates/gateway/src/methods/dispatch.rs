@@ -1020,6 +1020,10 @@ impl Shared {
                 }
                 Err(RpcError::new(4064, "not_found", format!("server '{name}' not found")))
             }
+            "connectors.catalog" => self.connectors_catalog(params, peer).await,
+            "connectors.list" => self.connectors_list(params, peer).await,
+            "connectors.tools" => self.connectors_tools(params, peer).await,
+            "connectors.policy.get" => self.connectors_policy_get(params, peer).await,
             "model.options" => self.model_catalog_options(params, peer).await,
             // Bot Desktop (tui_gateway/methods_display.py): this profile's own screen.
             "display.status" => {

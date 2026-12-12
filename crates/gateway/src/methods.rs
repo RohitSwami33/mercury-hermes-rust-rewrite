@@ -19,6 +19,10 @@ pub(super) const METHODS: &[&str] = &[
     "config.get",
     "config.set",
     "config.show",
+    "connectors.catalog",
+    "connectors.list",
+    "connectors.policy.get",
+    "connectors.tools",
     "cron.cancel",
     "cron.manage",
     "cron.recover",
@@ -1361,6 +1365,7 @@ fn unlink_profile_assets(dir: &Path, asset: &str) -> Result<usize> {
 }
 
 mod btw;
+mod connectors;
 mod delegation;
 mod dispatch;
 mod foreign_sessions;

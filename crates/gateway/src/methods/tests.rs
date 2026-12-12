@@ -1,6 +1,7 @@
 use super::*;
 
 mod btw;
+mod connectors;
 mod mcp;
 mod model;
 mod images;

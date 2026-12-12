@@ -268,6 +268,13 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "tools.configure" => on(Profile, &["configure_tools"]),
         "plugins.list" => on(Profile, &["discover_plugins"]),
         "mcp.servers.list" | "mcp.servers.status" | "mcp.servers.test" => on(Profile, &["discover_mcp_servers"]),
+        // Connector reads are profile-scope state views, mirroring
+        // telegram.status's view_connector_state action on the Profile
+        // target so a granted member can discover them like other
+        // profile reads; the handlers keep private substrates private.
+        "connectors.catalog" | "connectors.list" | "connectors.tools" | "connectors.policy.get" => {
+            on(Profile, &["view_connector_state"])
+        }
         "memory.providers" => on(Profile, &["discover_memory_providers"]),
         "reload.env" => on(Profile, &["reload_env"]),
         "reload.mcp" => on(Profile, &["reload_mcp"]),
@@ -497,5 +504,17 @@ mod tests {
         let paste = classify("paste.collapse", &json!({"text": "x"})).unwrap();
         assert_eq!(paste.target, Target::UnscopedProfile);
         assert!(paste.actions.is_empty());
+        // Connector reads mirror telegram.status's view_connector_state
+        // action on the Profile target.
+        for method in [
+            "connectors.catalog",
+            "connectors.list",
+            "connectors.tools",
+            "connectors.policy.get",
+        ] {
+            let classified = classify(method, &json!({})).unwrap();
+            assert_eq!(classified.target, Target::Profile, "{method}");
+            assert_eq!(classified.actions, &["view_connector_state"], "{method}");
+        }
     }
 }
