@@ -1,0 +1,62 @@
+# Mercury gateway — Docker deployment kit.
+#
+# Default posture: the gateway binds loopback INSIDE the container and no
+# port is published to the host. Reach it from the host with
+# `docker compose exec gateway ...` subcommands (status/drain/chat) or via
+# the /health probe from inside the container. State (token file, profiles,
+# provider credentials) lives in the `gateway-data` named volume.
+#
+# WARNING — published ports are NOT a safe remote-access mechanism here:
+#   * Un-commenting the loopback publish below (`127.0.0.1:8000:8000`) makes
+#     host-side peers arrive under the gateway's LOCAL audience on some
+#     Docker platforms (the peer collapses to loopback), which grants the
+#     unauthenticated local owner surface. Treat a published port as
+#     equivalent to giving every local process full gateway authority.
+#   * On platforms where the peer stays non-loopback, requests are instead
+#     refused (403) because remote mode is off.
+#   * Real remote access needs TLS termination: mount cert/key files, bind
+#     0.0.0.0, and pass --allow-remote --tls-cert/--tls-key (plus dashboard
+#     auth env). See "Docker deployment" in crates/gateway/README.md.
+#
+# Token handling: by default the gateway generates a random token file
+# (mode 0600) inside the data volume on first start. To supply your own,
+# set HERMES_RUST_GATEWAY_TOKEN via a local .env file (env_file, gitignored)
+# — NEVER hard-code it here or bake it into the image. An empty value is
+# refused at startup, so leave it unset entirely if you want the file flow.
+
+services:
+  gateway:
+    build: .
+    image: mercury-gateway:local
+    environment:
+      # Plain-HTTP mode is loopback-only by gateway design: a non-loopback
+      # HERMES_RUST_GATEWAY_HOST without --allow-remote + TLS flags refuses
+      # to start. Keep 127.0.0.1 unless you follow the TLS recipe in README.
+      HERMES_RUST_GATEWAY_HOST: "127.0.0.1"
+      HERMES_RUST_GATEWAY_PORT: "8000"
+      HERMES_RUST_DATA_DIR: "/data"
+      # First SIGTERM/SIGINT drains in-flight work up to this many seconds
+      # (0-60); a second signal exits immediately. stop_grace_period below
+      # stays comfortably above it so Docker does not SIGKILL mid-drain.
+      HERMES_RUST_DRAIN_TIMEOUT_SECS: "25"
+    volumes:
+      - gateway-data:/data
+    # NO published port by default (internal only). The loopback-only publish
+    # below is commented out on purpose — read the WARNING at the top first.
+    # ports:
+    #   - "127.0.0.1:8000:8000"
+    restart: unless-stopped
+    stop_grace_period: 40s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${HERMES_RUST_GATEWAY_PORT:-8000}/health >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+
+volumes:
+  gateway-data:

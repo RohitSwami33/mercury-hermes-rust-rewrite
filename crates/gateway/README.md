@@ -14,7 +14,7 @@ cargo run -p hermes-gateway -- gateway run --host 0.0.0.0 --allow-remote \
   --tls-cert ./gateway.pem --tls-key ./gateway-key.pem
 ```
 
-`--data-dir PATH` selects the catalog; otherwise it uses `Session::default_dir()` (including `HERMES_RUST_DATA_DIR`). `--host` accepts a loopback IP, or a non-loopback address when `--allow-remote` and `--tls-cert`/`--tls-key` are present. Remote mode requires TLS, `HERMES_DASHBOARD_SESSION_TOKEN` or dashboard basic auth, and keeps the local owner token separate. Port `0` chooses a free port. The single startup JSON line contains the HTTP or HTTPS origin, the WS or WSS URL and the token file path. Ctrl-C or SIGTERM interrupts active turns, saves their terminal state, closes clients and stops the listener. The certificate must cover every hostname or IP clients use; include the loopback address if the local control plane connects over TLS.
+`--data-dir PATH` selects the catalog; otherwise it uses `Session::default_dir()` (including `HERMES_RUST_DATA_DIR`). `--host` accepts a loopback IP, or a non-loopback address when `--allow-remote` and `--tls-cert`/`--tls-key` are present. Remote mode requires TLS, `HERMES_DASHBOARD_SESSION_TOKEN` or dashboard basic auth, and keeps the local owner token separate. Port `0` chooses a free port. The single startup JSON line contains the HTTP or HTTPS origin, the WS or WSS URL and the token file path. The first Ctrl-C or SIGTERM drains in-flight work for up to `HERMES_RUST_DRAIN_TIMEOUT_SECS` seconds (default 25, range 0–60), then saves terminal state, closes clients and stops the listener; a second signal exits immediately. The shared `gateway host` listener instead stops immediately on signal. The certificate must cover every hostname or IP clients use; include the loopback address if the local control plane connects over TLS.
 
 An occupied listen address fails the startup with the attempted address and the OS socket error. When a profile store's private control socket proves that one of its own Mercury owners holds the address, the error names that profile and its readiness state, for example `profile 'first' (state: ready, listening at http://127.0.0.1:8765)`, so a service can tell an existing owner from an unrelated process. The search covers up to 32 candidate homes in sorted path order—the selected home, the profile store root and named profiles in that store (including the store's named profiles when the selected home is the default profile)—with a 700 ms per-endpoint probe timeout; owners past that limit fall back to the plain occupied-address message. When the overlapping listener belongs to a shared `gateway host`, the error names the host instead and says that stopping or draining one of its profiles keeps that listener. An unrelated or unverifiable listener stays a plain occupied-address message, and a bind failure that is not an address conflict names the address without claiming a collision.
 
@@ -23,6 +23,38 @@ For a standalone gateway, a preferred saved profile endpoint takes precedence ov
 Use the JSON-RPC methods `provider.get` and `provider.set` to read or replace the active provider. The API key is write-only. The provider store uses private file permissions. On a host without a usable OS credential store, treat the profile directory as a secret.
 
 The CLI creates a random, private `gateway.token` in the selected data directory. On Unix it requires mode `0600` for an existing token file. `--token-file PATH` selects another file; `HERMES_RUST_GATEWAY_TOKEN` supplies a token without writing it. Tokens must contain 32–512 printable ASCII characters without spaces. The secret is never printed by the server.
+
+### Docker deployment
+
+The workspace-root `Dockerfile`, `.dockerignore` and `docker-compose.yml` package the standalone gateway (`hermes-gateway`, no subcommand) as an unprivileged container (user `mercury`, uid 10001) with state in a named volume:
+
+```sh
+docker build -t mercury-gateway:local .
+docker compose up -d   # use the docker-compose binary where the Compose plugin is absent
+docker compose exec gateway hermes-gateway gateway status --data-dir /data
+```
+
+Bind configuration comes from the environment, with explicit flags winning:
+
+| Setting | Flag | Env var | Default |
+| --- | --- | --- | --- |
+| Bind IP | `--host` | `HERMES_RUST_GATEWAY_HOST` | `127.0.0.1` |
+| Bind port | `--port` | `HERMES_RUST_GATEWAY_PORT` | `8000` (was `8765`; pass `--port 8765` for the old default) |
+| Data dir | `--data-dir` | `HERMES_RUST_DATA_DIR` | platform data dir via `Session::default_dir()`; the image sets `/data` |
+| Drain timeout | — | `HERMES_RUST_DRAIN_TIMEOUT_SECS` | `25` seconds, range 0–60 |
+
+Precedence is flag, then env, then default. Empty or whitespace-only env values count as unset; any other invalid value (non-numeric or out-of-range port, non-IP host, drain timeout outside 0–60) refuses startup with an error naming the variable. Port `0` chooses a free port. The image `EXPOSE 8000` is documentation matching the default port; changing `HERMES_RUST_GATEWAY_PORT` does not change it.
+
+Shutdown: the first SIGTERM/SIGINT drains in-flight work for up to `HERMES_RUST_DRAIN_TIMEOUT_SECS`, then stops the listener; a second signal exits immediately. Compose sets `stop_grace_period: 40s` so Docker does not SIGKILL the container mid-drain at the default 25-second timeout. The shared `gateway host` listener does not drain on signal and stops immediately.
+
+Health: `GET /health` returns HTTP 200 when the profile is ready and 503 while draining or degraded. The image `HEALTHCHECK` curls it from inside the container, where the loopback peer needs no token.
+
+Safety notes:
+
+- **No port is published by default.** The gateway binds loopback inside the container; reach it with `docker compose exec` subcommands. Do not treat a published port as safe remote access: on some Docker platforms host-published peers collapse to the gateway's unauthenticated Local audience, granting the full local owner surface to any local process, while on others the same peers are refused as non-loopback. The loopback-only publish in `docker-compose.yml` stays commented out for this reason.
+- **Remote access needs TLS termination.** Plain HTTP is loopback-only by design: a non-loopback bind requires `--allow-remote` with `--tls-cert`/`--tls-key` plus dashboard auth (`HERMES_DASHBOARD_SESSION_TOKEN` or dashboard basic auth). To serve remotely, mount cert/key files read-only, set `HERMES_RUST_GATEWAY_HOST=0.0.0.0`, and override the command, for example `command: ["--allow-remote", "--tls-cert", "/tls/gateway.pem", "--tls-key", "/tls/gateway-key.pem"]` with a matching volume mount. Only then publish a port.
+- **The data volume is a secret.** Provider, messaging and account credentials live in the profile directory. Inside a container there is no OS credential store to seal them, so treat the named volume and any backup of it as a secret: restrict host access, encrypt backups, and keep the volume on trusted storage.
+- **Token handling.** By default the gateway generates `gateway.token` (mode `0600`; an existing file must already be `0600`) in the data dir on first start. Supplying `HERMES_RUST_GATEWAY_TOKEN` via a local env file avoids the file but must never be baked into the image, committed to compose, or shared. An empty token env value refuses startup, so leave it unset for the file flow.
 
 ### Shared profile listener
 

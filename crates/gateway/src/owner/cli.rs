@@ -37,8 +37,8 @@ pub async fn serve(
     args: impl IntoIterator<Item = String>,
     configure_stock_plugins: impl FnOnce(&mut GatewayConfig),
 ) -> Result<()> {
-    let mut port = 8765;
-    let mut host: IpAddr = "127.0.0.1".parse()?;
+    let mut port: Option<u16> = None;
+    let mut host: Option<IpAddr> = None;
     let mut allow_remote = false;
     let mut tls_cert = None;
     let mut tls_key = None;
@@ -83,18 +83,20 @@ pub async fn serve(
             "--hosted-rooms" => hosted_rooms = true,
             "--bound-provider-env" => bound_provider = true,
             "--port" => {
-                port = args
-                    .next()
-                    .context("--port requires a port number")?
-                    .parse()
-                    .context("Invalid port")?
+                port = Some(
+                    args.next()
+                        .context("--port requires a port number")?
+                        .parse()
+                        .context("Invalid port")?,
+                )
             }
             "--host" => {
-                host = args
-                    .next()
-                    .context("--host requires an IP address")?
-                    .parse()
-                    .context("Invalid IP address")?
+                host = Some(
+                    args.next()
+                        .context("--host requires an IP address")?
+                        .parse()
+                        .context("Invalid IP address")?,
+                )
             }
             "--allow-remote" => allow_remote = true,
             "--tls-cert" => {
@@ -119,7 +121,7 @@ pub async fn serve(
             }
             "--help" | "-h" => {
                 println!(
-                    "Hermes Rust gateway\n\nUsage: hermes-gateway [--host 127.0.0.1] [--port 8765] [--data-dir PATH] [--token-file PATH] [--allow-remote --tls-cert PATH --tls-key PATH] [--hosted-rooms]\n       hermes-gateway client --url URL [--token TOKEN] [--token-file PATH] [--tls-ca PATH | --accept-cert] [--method NAME] [--params JSON]\n\nProvider: HERMES_RUST_BASE_URL, HERMES_RUST_MODEL, HERMES_RUST_API_KEY\nSet HERMES_RUST_PROVIDER_KIND=cliproxyapi for a CLIProxyAPI endpoint. Optional settings use HERMES_RUST_CLIPROXYAPI_SETTINGS JSON.\nAuthentication: HERMES_RUST_GATEWAY_TOKEN or a private generated token file\nRemote mode: --allow-remote requires a non-loopback --host, --tls-cert, --tls-key, and HERMES_DASHBOARD_SESSION_TOKEN or dashboard basic auth\nClient token: HERMES_DASHBOARD_SESSION_TOKEN or HERMES_GATEWAY_TOKEN\nHosted rooms require --hosted-rooms.\nSupports a documented subset of Hermes' legacy and hermes-gateway-v1 WebSocket protocols.\nUse rpc.discover for the supported method list.\nUse hermes-gateway gateway skills --help for managed skill reviews.\nUse hermes-gateway gateway telegram --help for headless Telegram.\nUse gateway password --help for published sign-in.\nUse gateway status for private readiness and gateway drain to settle work before restart. Ctrl-C or SIGTERM shuts down immediately."
+                    "Hermes Rust gateway\n\nUsage: hermes-gateway [--host 127.0.0.1] [--port 8000] [--data-dir PATH] [--token-file PATH] [--allow-remote --tls-cert PATH --tls-key PATH] [--hosted-rooms]\n       hermes-gateway client --url URL [--token TOKEN] [--token-file PATH] [--tls-ca PATH | --accept-cert] [--method NAME] [--params JSON]\n\nProvider: HERMES_RUST_BASE_URL, HERMES_RUST_MODEL, HERMES_RUST_API_KEY\nSet HERMES_RUST_PROVIDER_KIND=cliproxyapi for a CLIProxyAPI endpoint. Optional settings use HERMES_RUST_CLIPROXYAPI_SETTINGS JSON.\nBind env: HERMES_RUST_GATEWAY_HOST (default 127.0.0.1), HERMES_RUST_GATEWAY_PORT (default 8000), HERMES_RUST_DATA_DIR. Explicit --host/--port/--data-dir flags win over env; an invalid env value refuses startup.\nAuthentication: HERMES_RUST_GATEWAY_TOKEN or a private generated token file\nRemote mode: --allow-remote requires a non-loopback --host, --tls-cert, --tls-key, and HERMES_DASHBOARD_SESSION_TOKEN or dashboard basic auth\nClient token: HERMES_DASHBOARD_SESSION_TOKEN or HERMES_GATEWAY_TOKEN\nHosted rooms require --hosted-rooms.\nSupports a documented subset of Hermes' legacy and hermes-gateway-v1 WebSocket protocols.\nUse rpc.discover for the supported method list.\nUse hermes-gateway gateway skills --help for managed skill reviews.\nUse hermes-gateway gateway telegram --help for headless Telegram.\nUse gateway password --help for published sign-in.\nUse gateway status for private readiness and gateway drain to settle work before restart. The first Ctrl-C or SIGTERM drains in-flight work for up to HERMES_RUST_DRAIN_TIMEOUT_SECS seconds (default 25); a second signal exits immediately."
                 );
                 println!(
                     "\nUse hermes-gateway [gateway] chat --help for terminal chat.\nUse hermes-gateway [gateway] admin --help for owner administration."
@@ -129,6 +131,9 @@ pub async fn serve(
             _ => bail!("Unknown option: {arg}. Use --help"),
         }
     }
+    let host = resolve_host(host, env_value("HERMES_RUST_GATEWAY_HOST"))?;
+    let port = resolve_port(port, env_value("HERMES_RUST_GATEWAY_PORT"))?;
+    let drain_timeout = parse_drain_timeout(env_value("HERMES_RUST_DRAIN_TIMEOUT_SECS"))?;
     ensure!(
         host.is_loopback() || allow_remote,
         "Only loopback gateway listeners are supported unless --allow-remote is present"
@@ -142,7 +147,7 @@ pub async fn serve(
         host.is_loopback() || tls.is_some(),
         "Remote mode requires --tls-cert and --tls-key"
     );
-    let root = match root {
+    let root = match resolve_data_dir(root, env_value("HERMES_RUST_DATA_DIR")) {
         Some(root) => root,
         None => Session::default_dir()?,
     };
@@ -188,12 +193,13 @@ pub async fn serve(
     let ctrl = tokio_util::sync::CancellationToken::new();
     let shared = gateway.shared.clone();
     let shutdown = shared.shutdown.clone();
+    let drain_shared = shared.clone();
     let service = serve_control(control, &root, shared, ctrl.clone());
     let cause = tokio::select! {
         result = service => result,
         _ = ctrl.cancelled() => Ok(()),
         _ = shutdown.cancelled() => Ok(()),
-        result = shutdown_signal() => result,
+        result = drain_on_signal(drain_shared.clone(), drain_timeout) => result,
     };
     gateway.shutdown().await?;
     cause
@@ -237,29 +243,31 @@ async fn serve_host(
 ) -> Result<()> {
     use serde_json::json;
 
-    let mut port = 8765;
-    let mut host: IpAddr = "127.0.0.1".parse()?;
+    let mut port: Option<u16> = None;
+    let mut host: Option<IpAddr> = None;
     let mut homes = Vec::new();
     let mut hosted_rooms = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--host" => {
-                host = args.next().context("--host requires an address")?.parse()?;
+                host = Some(args.next().context("--host requires an address")?.parse()?);
             }
             "--port" => {
-                port = args.next().context("--port requires a number")?.parse()?;
+                port = Some(args.next().context("--port requires a number")?.parse()?);
             }
             "--profile" => homes.push(PathBuf::from(
                 args.next().context("--profile requires a profile home")?,
             )),
             "--hosted-rooms" => hosted_rooms = true,
             "--help" | "-h" => {
-                println!("hermes-gateway gateway host [--host 127.0.0.1] [--port 8765] [--hosted-rooms] --profile PATH [--profile PATH ...]");
+                println!("hermes-gateway gateway host [--host 127.0.0.1] [--port 8000] [--hosted-rooms] --profile PATH [--profile PATH ...] (HERMES_RUST_GATEWAY_HOST/HERMES_RUST_GATEWAY_PORT env fallbacks apply; flags win)");
                 return Ok(());
             }
             _ => bail!("Unknown host option {arg}. Use --help"),
         }
     }
+    let host = resolve_host(host, env_value("HERMES_RUST_GATEWAY_HOST"))?;
+    let port = resolve_port(port, env_value("HERMES_RUST_GATEWAY_PORT"))?;
     ensure!(!homes.is_empty(), "Supply at least one --profile home");
     let gateway = GatewayHost::bind((host, port).into()).await?;
     let mut plugins = GatewayConfig::new(&homes[0], Config::from_env());
@@ -300,6 +308,77 @@ async fn shutdown_signal() -> Result<()> {
     #[cfg(not(unix))]
     tokio::signal::ctrl_c().await?;
     Ok(())
+}
+
+const DEFAULT_GATEWAY_HOST: &str = "127.0.0.1";
+const DEFAULT_GATEWAY_PORT: u16 = 8000;
+const DEFAULT_DRAIN_TIMEOUT_SECS: u64 = 25;
+
+/// Read an env var, treating unset, empty, and whitespace-only values as unset.
+fn env_value(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+}
+
+fn resolve_host(cli: Option<IpAddr>, env: Option<String>) -> Result<IpAddr> {
+    if let Some(host) = cli {
+        return Ok(host);
+    }
+    match env {
+        Some(value) => value.trim().parse().map_err(|_| {
+            anyhow::anyhow!("Invalid HERMES_RUST_GATEWAY_HOST '{value}': expected an IP address")
+        }),
+        None => Ok(DEFAULT_GATEWAY_HOST.parse()?),
+    }
+}
+
+fn resolve_port(cli: Option<u16>, env: Option<String>) -> Result<u16> {
+    if let Some(port) = cli {
+        return Ok(port);
+    }
+    match env {
+        Some(value) => value.trim().parse().map_err(|_| {
+            anyhow::anyhow!(
+                "Invalid HERMES_RUST_GATEWAY_PORT '{value}': expected a port number 0-65535"
+            )
+        }),
+        None => Ok(DEFAULT_GATEWAY_PORT),
+    }
+}
+
+fn resolve_data_dir(cli: Option<PathBuf>, env: Option<String>) -> Option<PathBuf> {
+    cli.or_else(|| env.map(|value| PathBuf::from(value.trim())))
+}
+
+fn parse_drain_timeout(env: Option<String>) -> Result<Duration> {
+    let Some(value) = env else {
+        return Ok(Duration::from_secs(DEFAULT_DRAIN_TIMEOUT_SECS));
+    };
+    let seconds: u64 = value.trim().parse().map_err(|_| {
+        anyhow::anyhow!(
+            "Invalid HERMES_RUST_DRAIN_TIMEOUT_SECS '{value}': expected whole seconds 0-60"
+        )
+    })?;
+    let grace = Duration::from_secs(seconds);
+    crate::drain::validate_grace(grace).map_err(|error| {
+        anyhow::anyhow!("Invalid HERMES_RUST_DRAIN_TIMEOUT_SECS '{value}': {error}")
+    })?;
+    Ok(grace)
+}
+
+/// Drain in-flight work on the first signal; a second signal stops immediately.
+async fn drain_on_signal(shared: std::sync::Arc<crate::Shared>, grace: Duration) -> Result<()> {
+    shutdown_signal().await?;
+    // start_drain fences new work and cancels `shutdown` once admitted work
+    // settles or the grace deadline passes. A repeat call (or one racing an
+    // existing shutdown) just reports the standing deadline or errors, and
+    // waiting on `shutdown` below is correct either way.
+    let _ = shared.start_drain(grace);
+    tokio::select! {
+        _ = shared.shutdown.cancelled() => Ok(()),
+        result = shutdown_signal() => result,
+    }
 }
 
 fn read_or_create_token(path: &Path) -> Result<String> {
@@ -349,5 +428,117 @@ fn read_or_create_token(path: &Path) -> Result<String> {
             Ok(token)
         }
         Err(error) => Err(error).context("Could not inspect token file"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn some_env(value: &str) -> Option<String> {
+        Some(value.to_string())
+    }
+
+    #[test]
+    fn port_cli_wins_over_env() {
+        assert_eq!(resolve_port(Some(1234), some_env("9999")).unwrap(), 1234);
+    }
+
+    #[test]
+    fn port_env_used_without_cli() {
+        assert_eq!(resolve_port(None, some_env("9999")).unwrap(), 9999);
+        assert_eq!(resolve_port(None, some_env("0")).unwrap(), 0);
+    }
+
+    #[test]
+    fn port_defaults_to_8000() {
+        assert_eq!(resolve_port(None, None).unwrap(), 8000);
+    }
+
+    #[test]
+    fn port_invalid_env_refuses_startup() {
+        for value in ["abc", "65536", "-1", "80.5"] {
+            let error = resolve_port(None, some_env(value)).unwrap_err();
+            assert!(
+                error.to_string().contains("HERMES_RUST_GATEWAY_PORT"),
+                "{value}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_cli_wins_over_env() {
+        let cli: IpAddr = "127.0.0.1".parse().unwrap();
+        assert_eq!(resolve_host(Some(cli), some_env("0.0.0.0")).unwrap(), cli);
+    }
+
+    #[test]
+    fn host_env_used_without_cli() {
+        let expected: IpAddr = "0.0.0.0".parse().unwrap();
+        assert_eq!(resolve_host(None, some_env("0.0.0.0")).unwrap(), expected);
+    }
+
+    #[test]
+    fn host_defaults_to_loopback() {
+        let expected: IpAddr = "127.0.0.1".parse().unwrap();
+        assert_eq!(resolve_host(None, None).unwrap(), expected);
+    }
+
+    #[test]
+    fn host_invalid_env_refuses_startup() {
+        for value in ["localhost", "999.0.0.1", "127.0.0.1:8000"] {
+            let error = resolve_host(None, some_env(value)).unwrap_err();
+            assert!(
+                error.to_string().contains("HERMES_RUST_GATEWAY_HOST"),
+                "{value}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn data_dir_cli_wins_over_env() {
+        let cli = resolve_data_dir(Some(PathBuf::from("/cli")), some_env("/env"));
+        assert_eq!(cli, Some(PathBuf::from("/cli")));
+    }
+
+    #[test]
+    fn data_dir_env_used_without_cli() {
+        assert_eq!(
+            resolve_data_dir(None, some_env("/env")),
+            Some(PathBuf::from("/env"))
+        );
+        assert_eq!(resolve_data_dir(None, None), None);
+    }
+
+    #[test]
+    fn drain_timeout_defaults_to_25_seconds() {
+        assert_eq!(parse_drain_timeout(None).unwrap(), Duration::from_secs(25));
+    }
+
+    #[test]
+    fn drain_timeout_parses_env_seconds() {
+        assert_eq!(
+            parse_drain_timeout(some_env("10")).unwrap(),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            parse_drain_timeout(some_env("0")).unwrap(),
+            Duration::from_secs(0)
+        );
+        assert_eq!(
+            parse_drain_timeout(some_env(" 60 ")).unwrap(),
+            Duration::from_secs(60)
+        );
+    }
+
+    #[test]
+    fn drain_timeout_invalid_env_refuses_startup() {
+        for value in ["abc", "-5", "61", "99999999999999999999999"] {
+            let error = parse_drain_timeout(some_env(value)).unwrap_err();
+            assert!(
+                error.to_string().contains("HERMES_RUST_DRAIN_TIMEOUT_SECS"),
+                "{value}: {error}"
+            );
+        }
     }
 }
