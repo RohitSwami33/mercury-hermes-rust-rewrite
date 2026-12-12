@@ -55,6 +55,7 @@ mod session_loop;
 mod catalog;
 mod drain;
 mod host;
+mod shutdown_bound;
 mod readiness;
 mod status_report;
 pub use status_report::capture_report_environment;
@@ -63,6 +64,9 @@ mod turn_control;
 mod worker_executions;
 use authority::{Authority, Receipt};
 pub use host::GatewayHost;
+use shutdown_bound::{
+    SHUTDOWN_PHASE_TIMEOUT, await_profile_released, await_shutdown_phase, await_shutdown_task,
+};
 mod telegram_host;
 use mercury_engine::{
     Attachment, ConversationWriter,
@@ -351,21 +355,50 @@ impl RunningGateway {
     /// Stop the gateway immediately and wait for its profile lock to be released.
     pub async fn shutdown(mut self) -> Result<()> {
         self.shared.stop_now();
-        if let Some(task) = self.scheduler_task.take() {
-            let _ = task.await;
+        if let Some(mut task) = self.scheduler_task.take() {
+            let _ = await_shutdown_task(
+                "scheduler",
+                "Scheduler task stopped unexpectedly",
+                &mut task,
+            )
+            .await;
         }
         let listener_result = match self.task.take() {
-            Some(task) => task.await.context("Gateway task stopped unexpectedly").and_then(|result| result),
+            Some(mut task) => {
+                match await_shutdown_task(
+                    "listener",
+                    "Gateway task stopped unexpectedly",
+                    &mut task,
+                )
+                .await
+                {
+                    Ok(Some(result)) => result,
+                    Ok(None) => Ok(()),
+                    Err(error) => Err(error),
+                }
+            }
             None => Ok(()),
         };
         let services_result = match self.services_task.take() {
-            Some(task) => task.await.context("Profile services stopped unexpectedly"),
+            Some(mut task) => {
+                match await_shutdown_task(
+                    "services",
+                    "Profile services stopped unexpectedly",
+                    &mut task,
+                )
+                .await
+                {
+                    Ok(_) => Ok(()),
+                    Err(error) => Err(error),
+                }
+            }
             None => Ok(()),
         };
         // Closing HTTP connections can still hold the router state after the listener finishes.
         let profile_released = self.profile_released.clone();
+        let other_clones = Arc::strong_count(&self.shared).saturating_sub(1);
         drop(self);
-        profile_released.cancelled().await;
+        await_profile_released(&profile_released, other_clones).await;
         listener_result.and(services_result)
     }
 }
@@ -590,8 +623,9 @@ impl Gateway {
             // Restoration can already have started workers which own the profile lock.
             shared.stop_now();
             shared.stop_services().await;
+            let other_clones = Arc::strong_count(&shared).saturating_sub(1);
             drop(shared);
-            profile_released.cancelled().await;
+            await_profile_released(&profile_released, other_clones).await;
             return Err(error);
         }
         let scheduler_task = scheduler::start(shared.clone(), scheduler_store);
@@ -1232,14 +1266,17 @@ impl Shared {
 
     async fn stop_services(&self) {
         self.shutdown.cancel();
-        self.webhook_coalescer.lock().await.abort_all();
-        self.telegram.shutdown().await;
-        self.messaging.shutdown().await;
+        let _ = await_shutdown_phase("webhook_coalescer", async {
+            self.webhook_coalescer.lock().await.abort_all();
+        })
+        .await;
+        let _ = await_shutdown_phase("telegram", self.telegram.shutdown()).await;
+        let _ = await_shutdown_phase("messaging", self.messaging.shutdown()).await;
         self.stop_turns().await;
         self.gateway_tasks.close();
-        self.gateway_tasks.wait().await;
+        let _ = await_shutdown_phase("gateway_tasks", self.gateway_tasks.wait()).await;
         self.admitted_operations.close();
-        self.admitted_operations.wait().await;
+        let _ = await_shutdown_phase("admitted_operations", self.admitted_operations.wait()).await;
     }
 
     async fn stop_turns(&self) {
@@ -1254,23 +1291,39 @@ impl Shared {
             session.delegations.interrupt_all();
             delegations.push(session.delegations.clone());
         }
-        let tasks = std::mem::take(&mut *lock(&self.turns));
-        for task in tasks {
-            let _ = task.await;
+        let mut tasks = std::mem::take(&mut *lock(&self.turns));
+        if !tasks.is_empty()
+            && tokio::time::timeout(
+                SHUTDOWN_PHASE_TIMEOUT,
+                futures_util::future::join_all(tasks.iter_mut()),
+            )
+            .await
+            .is_err()
+        {
+            for task in &tasks {
+                if !task.is_finished() {
+                    task.abort();
+                }
+            }
+            eprintln!(
+                "gateway shutdown phase turns did not finish within {SHUTDOWN_PHASE_TIMEOUT:?}; aborting unfinished turn tasks"
+            );
         }
         for controls in delegations {
-            controls.wait_idle().await;
+            let _ = await_shutdown_phase("delegations", controls.wait_idle()).await;
         }
-        if let Some(task) = self.memory_task.lock().await.take() {
-            let _ = task.await;
+        if let Some(mut task) = self.memory_task.lock().await.take() {
+            let _ =
+                await_shutdown_task("memory_task", "Memory task stopped unexpectedly", &mut task)
+                    .await;
         }
         self.stop_python_memory().await;
-        let _ = self.plugins.close().await;
+        let _ = await_shutdown_phase("plugins", self.plugins.close()).await;
         // A concurrent bot deletion can still find each profile's workers
         // here until their exits have been confirmed.
         let profiles: Vec<_> = self.other_plugin_profiles.lock().await.values().cloned().collect();
         for runtime in profiles {
-            let _ = runtime.close().await;
+            let _ = await_shutdown_phase("other_plugin_profiles", runtime.close()).await;
         }
     }
 

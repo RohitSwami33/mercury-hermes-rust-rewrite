@@ -796,12 +796,20 @@ impl Shared {
     }
 
     pub(super) async fn stop_python_memory(&self) {
-        if let Some(task) = self.python_memory.task.lock().await.take() {
-            let _ = task.await;
+        if let Some(mut task) = self.python_memory.task.lock().await.take() {
+            let _ = super::shutdown_bound::await_shutdown_task(
+                "python_memory",
+                "Python memory task stopped unexpectedly",
+                &mut task,
+            )
+            .await;
         }
         let sessions = std::mem::take(&mut *self.python_memory.sessions.lock().await);
         for session in sessions.into_values() {
-            session.lock().await.close().await;
+            let _ = super::shutdown_bound::await_shutdown_phase("python_memory_session", async {
+                session.lock().await.close().await;
+            })
+            .await;
         }
     }
 

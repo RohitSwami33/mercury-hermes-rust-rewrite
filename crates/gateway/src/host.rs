@@ -256,11 +256,27 @@ impl GatewayHost {
         let draining = lock(&self.registry).close();
         self.stop.cancel();
         for done in draining {
-            done.cancelled().await;
+            // Each profile's own shutdown is phase-bounded, so its done
+            // signal fires promptly; bound the wait anyway so one stuck
+            // profile cannot hang the whole host teardown.
+            let _ = super::shutdown_bound::await_shutdown_phase(
+                "hosted_profile",
+                done.cancelled(),
+            )
+            .await;
         }
-        if let Some(task) = self.task.take() {
-            task.await
-                .context("Gateway host listener task stopped unexpectedly")??;
+        if let Some(mut task) = self.task.take() {
+            match super::shutdown_bound::await_shutdown_task(
+                "host_listener",
+                "Gateway host listener task stopped unexpectedly",
+                &mut task,
+            )
+            .await
+            {
+                Ok(Some(result)) => result?,
+                Ok(None) => {}
+                Err(error) => return Err(error),
+            }
         }
         Ok(())
     }

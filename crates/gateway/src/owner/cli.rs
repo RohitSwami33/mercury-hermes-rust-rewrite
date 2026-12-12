@@ -314,12 +314,59 @@ async fn serve_host(
     }
     println!("{}", json!({"implementation":"mercury","http_url":format!("http://{}", gateway.address()),"profiles":profiles}));
     if served == 0 {
-        gateway.shutdown().await?;
+        shutdown_host(gateway).await?;
         bail!("Could not start any requested profile");
     }
     let signal = shutdown_signal().await;
-    gateway.shutdown().await?;
-    signal
+    // The hosted listener stops immediately on signal (no drain), but the
+    // teardown is still bounded like `serve`: ten seconds normally, and a
+    // second signal abandons it after two seconds. The signal cause wins
+    // over a teardown failure, mirroring `serve`.
+    signal.and(shutdown_host(gateway).await)
+}
+
+/// Bound hosted teardown the way `serve` bounds its own: a second signal
+/// during teardown ("impatient") tightens the bound to two seconds, and a
+/// timeout is logged rather than hidden.
+async fn shutdown_host(gateway: GatewayHost) -> Result<()> {
+    let mut teardown = tokio::spawn(gateway.shutdown());
+    tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(10), &mut teardown) => {
+            return host_teardown_outcome(result, Duration::from_secs(10), &mut teardown);
+        }
+        second = shutdown_signal() => {
+            let _ = second;
+        }
+    }
+    await_host_teardown(&mut teardown, Duration::from_secs(2)).await
+}
+
+async fn await_host_teardown(
+    teardown: &mut tokio::task::JoinHandle<Result<()>>,
+    bound: Duration,
+) -> Result<()> {
+    let result = tokio::time::timeout(bound, &mut *teardown).await;
+    host_teardown_outcome(result, bound, teardown)
+}
+
+fn host_teardown_outcome(
+    result: std::result::Result<
+        std::result::Result<Result<()>, tokio::task::JoinError>,
+        tokio::time::error::Elapsed,
+    >,
+    bound: Duration,
+    teardown: &mut tokio::task::JoinHandle<Result<()>>,
+) -> Result<()> {
+    match result {
+        Ok(joined) => joined
+            .context("Gateway host shutdown task stopped unexpectedly")
+            .and_then(|result| result),
+        Err(_) => {
+            teardown.abort();
+            eprintln!("gateway shutdown did not finish within {bound:?}; exiting anyway");
+            Ok(())
+        }
+    }
 }
 
 async fn shutdown_signal() -> Result<()> {
