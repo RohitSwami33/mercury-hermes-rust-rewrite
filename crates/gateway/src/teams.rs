@@ -706,10 +706,14 @@ impl Shared {
                             .iter()
                             .any(|folder| cwd.starts_with(&folder.path))
                     })
+                    // Rank by the longest folder that actually
+                    // prefix-matches the cwd, not the longest folder the
+                    // project owns overall.
                     .max_by_key(|project| {
                         project
                             .folder_list()
                             .iter()
+                            .filter(|folder| cwd.starts_with(&folder.path))
                             .map(|folder| folder.path.as_os_str().len())
                             .max()
                             .unwrap_or(0)
