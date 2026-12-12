@@ -209,6 +209,11 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         // kanban.run admits dispatcher work into a new session: native-owner
         // only (no session:create capability exists for members), like upstream.
         | "kanban.run" => on(UnscopedProfile, &[]),
+        // Worker verbs settle durable writes on a producer claim over host
+        // processes; no member resource boundary exists for them.
+        | "worker.adopt"
+        | "worker.persist"
+        | "worker.register" => on(UnscopedProfile, &[]),
         "insights.get" | "usage.bars" => on(Profile, &["view_gateway_diagnostics"]),
         "setup.status" => on(Profile, &["view_setup"]),
         "verification.status" => on(Profile, &["view_setup"]),

@@ -1390,3 +1390,134 @@ async fn a_failed_prompt_refresh_aborts_the_move_and_a_retry_repairs_it() {
     drop(shared);
     gateway.shutdown().await.unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn worker_register_adopt_persist_round_trip_over_dispatch() {
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let birth = crate::worker_executions::live_birth(pid).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    let local = peer(true);
+    let remote = peer(false);
+    let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &local).await;
+    let sid = call("session.create", json!({"title":"Worker chat"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+    let resumed = call("session.resume", json!({"session_id":sid})).await.unwrap();
+    let generation = resumed["execution_generation"].as_u64().unwrap();
+    let profile_id = gateway.shared.profile_id.clone();
+    let epoch = gateway.shared.authority_epoch;
+    let secret = "w".repeat(32);
+    let scope = |execution_id: &str, pid: u32, birth: f64, secret: &str| {
+        json!({
+            "profile_id": profile_id,
+            "session_id": sid,
+            "execution_id": execution_id,
+            "generation": generation,
+            "pid": pid,
+            "birth": birth,
+            "secret": secret,
+        })
+    };
+    let mut register_params = scope("compute-fixture", pid, birth, &secret);
+    register_params["kind"] = json!("compute");
+
+    let registered = call("worker.register", register_params.clone()).await.unwrap();
+    assert_eq!(registered["status"], "registered");
+    assert_eq!(registered["owner_epoch"], epoch);
+    assert_eq!(registered["last_sequence"], 0);
+    assert_eq!(registered["generation"], generation);
+    // Identical re-register is idempotent.
+    assert_eq!(call("worker.register", register_params.clone()).await.unwrap(), registered);
+    // A different claim on the same execution id conflicts.
+    let mut conflict = scope("compute-fixture", pid, birth, &"x".repeat(32));
+    conflict["kind"] = json!("compute");
+    let conflict = call("worker.register", conflict).await.unwrap_err();
+    assert_eq!(conflict.data["reason"], "admission_conflict", "{conflict:?}");
+    // Only compute producers register.
+    let mut kanban = scope("kanban-fixture", pid, birth, &secret);
+    kanban["kind"] = json!("kanban");
+    let kanban = call("worker.register", kanban).await.unwrap_err();
+    assert_eq!(kanban.data["reason"], "unsupported_producer", "{kanban:?}");
+    // A dead pid refuses worker_not_live.
+    let mut dead = std::process::Command::new("sleep")
+        .arg("30")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let dead_pid = dead.id();
+    let dead_birth = crate::worker_executions::live_birth(dead_pid).unwrap();
+    dead.kill().unwrap();
+    dead.wait().unwrap();
+    let mut dead_params = scope("dead-fixture", dead_pid, dead_birth, &secret);
+    dead_params["kind"] = json!("compute");
+    let dead = call("worker.register", dead_params).await.unwrap_err();
+    assert_eq!(dead.data["reason"], "worker_not_live", "{dead:?}");
+
+    // Adopt needs the registered claim; a wrong secret refuses.
+    let wrong_scope = scope("compute-fixture", pid, birth, &"x".repeat(32));
+    let wrong = call("worker.adopt", wrong_scope).await.unwrap_err();
+    assert_eq!(wrong.data["reason"], "permission_denied", "{wrong:?}");
+    let adopt_params = scope("compute-fixture", pid, birth, &secret);
+    let adopted = call("worker.adopt", adopt_params.clone()).await.unwrap();
+    assert_eq!(adopted["status"], "running");
+    assert_eq!(adopted["owner_epoch"], epoch);
+
+    let persist = |sequence: u64, operation: &str, body: Value| {
+        let mut params = scope("compute-fixture", pid, birth, &secret);
+        params["epoch"] = json!(epoch);
+        params["sequence"] = json!(sequence);
+        params["operation"] = json!(operation);
+        params["payload"] = body;
+        params
+    };
+    // session.title settles through the real catalog.
+    let titled = call("worker.persist", persist(1, "session.title", json!({"title":"Worker Title","source":"user"}))).await.unwrap();
+    assert_eq!(titled, json!({"value": true}));
+    assert_eq!(gateway.shared.library.session(&sid).unwrap().title, "Worker Title");
+    // Exact replay returns the stored receipt; a changed payload conflicts.
+    assert_eq!(call("worker.persist", persist(1, "session.title", json!({"title":"Worker Title","source":"user"}))).await.unwrap(), titled);
+    let conflict = call("worker.persist", persist(1, "session.title", json!({"title":"Other","source":"user"}))).await.unwrap_err();
+    assert_eq!(conflict.data["reason"], "admission_conflict", "{conflict:?}");
+    // next_title dedupes against the titled session.
+    let next = call("worker.persist", persist(2, "session.next_title", json!({"base_title":"Worker Title"}))).await.unwrap();
+    assert_eq!(next, json!({"value": "Worker Title #2"}));
+    // Reads over the (empty) transcript.
+    assert_eq!(call("worker.persist", persist(3, "session.lifecycle", json!({}))).await.unwrap(), json!({"value": "empty"}));
+    assert_eq!(call("worker.persist", persist(4, "session.tail_role", json!({}))).await.unwrap(), json!({"value": null}));
+    // The closed subset refuses everything it cannot settle.
+    let refused = call("worker.persist", persist(5, "transcript.append", json!({"messages":[]}))).await.unwrap_err();
+    assert_eq!(refused.data["reason"], "invalid_params", "{refused:?}");
+    // Finish terminates; its receipt replays, retired reads refuse.
+    assert_eq!(call("worker.persist", persist(5, "execution.finish", json!({}))).await.unwrap(), json!({"status": "terminal"}));
+    let retired = call("worker.persist", persist(3, "session.lifecycle", json!({}))).await.unwrap_err();
+    assert_eq!(retired.data["reason"], "stale_generation", "{retired:?}");
+    assert_eq!(call("worker.persist", persist(5, "execution.finish", json!({}))).await.unwrap(), json!({"status": "terminal"}));
+
+    // A canonical but non-local peer is refused before the handler: worker
+    // verbs are private-local only, with no scoped-grant operation.
+    let remote_refusal = gateway
+        .shared
+        .dispatch("worker.register", &register_params, &remote)
+        .await
+        .unwrap_err();
+    assert_eq!(remote_refusal.code, 4403, "{remote_refusal:?}");
+    assert_eq!(remote_refusal.data["reason"], "permission_denied");
+    for method in ["worker.adopt", "worker.persist", "worker.register"] {
+        assert!(crate::permissions::operation(method).is_none(), "{method}");
+    }
+
+    child.kill().unwrap();
+    child.wait().unwrap();
+    gateway.shutdown().await.unwrap();
+}

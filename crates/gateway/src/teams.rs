@@ -1107,7 +1107,7 @@ mod tests {
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 195);
+        assert_eq!(methods.len(), 198);
         assert!(!member_profile_read("profiles.configure"));
         assert!(member_profile_read("spawn_tree.list"));
         assert!(member_profile_read("spawn_tree.load"));
@@ -1147,6 +1147,19 @@ mod tests {
             );
             assert!(!member_profile_read(method), "{method}");
             assert!(!member_session_effect(method, &json!({})), "{method}");
+        }
+        // Worker verbs likewise stay native-only (private local client):
+        // members neither discover nor call them, and scoped session grants
+        // carry no operation entry for them.
+        for method in ["worker.adopt", "worker.persist", "worker.register"] {
+            assert_eq!(
+                actions::classify(method, &json!({})).map(|operation| operation.target),
+                Ok(Target::UnscopedProfile),
+                "{method}"
+            );
+            assert!(!member_profile_read(method), "{method}");
+            assert!(!member_session_effect(method, &json!({})), "{method}");
+            assert!(crate::permissions::operation(method).is_none(), "{method}");
         }
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -1504,6 +1504,12 @@ impl Shared {
                 let deliveries = blocking(move || Ok(bot_list_sender_deliveries(&snapshot, &listed_sender))).await?;
                 Ok(json!({"sender":sender,"deliveries":deliveries}))
             }
+            // Worker verbs are PRIVATE-listed above, so only the private
+            // local client reaches them; scoped grants have no operation
+            // entry and members classify UnscopedProfile (native-only).
+            "worker.register" => self.worker_register(params, peer).await,
+            "worker.adopt" => self.worker_adopt(params, peer).await,
+            "worker.persist" => self.worker_persist(params, peer).await,
             _ => Err(unknown()),
         }
     }
