@@ -1264,6 +1264,55 @@ mod tests {
         assert!(!survived, "grandchild survived the child drop");
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn group_kill_child_delegates_id_and_signal() {
+        let mut command = CommandWrap::with_new("sleep", |cmd| {
+            cmd.arg("60")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+        });
+        command.wrap(process_wrap::tokio::ProcessGroup::leader());
+        let child = command.spawn().expect("spawn sleeper");
+        let pid = child.id().expect("leader pid");
+        let mut wrapped = GroupKillChild {
+            inner: Some(child),
+        };
+        assert_eq!(wrapped.id(), Some(pid));
+        wrapped.signal(libc::SIGTERM).expect("signal delegates to the group");
+        let status = tokio::time::timeout(Duration::from_secs(5), wrapped.wait())
+            .await
+            .expect("wait within bound")
+            .expect("wait succeeds");
+        assert!(!status.success(), "signalled sleeper must exit");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn group_kill_child_delegates_process_handle() {
+        use std::os::windows::io::AsRawHandle;
+        let mut command = CommandWrap::with_new("ping", |cmd| {
+            cmd.args(["-n", "31", "127.0.0.1"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+        });
+        command.wrap(process_wrap::tokio::JobObject);
+        let child = command.spawn().expect("spawn sleeper");
+        let pid = child.id().expect("leader pid");
+        let mut wrapped = GroupKillChild {
+            inner: Some(child),
+        };
+        assert_eq!(wrapped.id(), Some(pid));
+        let handle = wrapped
+            .process_handle()
+            .expect("job child exposes a process handle");
+        assert_ne!(handle.as_raw_handle(), 0, "handle must be the real process handle");
+        wrapped.start_kill().expect("kill delegates");
+        let _ = tokio::time::timeout(Duration::from_secs(5), wrapped.wait()).await;
+    }
+
     #[test]
     fn commands_register_process_group_cleanup() {
         let mut command = CommandWrap::with_new("unused", |_| {});

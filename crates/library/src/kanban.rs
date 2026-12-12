@@ -732,7 +732,13 @@ impl KanbanStore {
                 params![task_status, task_id, claim_lock, run_id],
             )
             .map_err(|error| storage(error.to_string()))?;
-        if ended_run != 1 || updated_task != 1 {
+        // Separate guards (not one `||`) so each refused update is
+        // pinned by its own stale-claim refusal even though the
+        // currency check above makes a partial miss unreachable today.
+        if ended_run != 1 {
+            return Err(stale("kanban claim is no longer current"));
+        }
+        if updated_task != 1 {
             return Err(stale("kanban claim is no longer current"));
         }
         append_event(&tx, task_id, Some(run_id), event_kind, &payload, now)?;
@@ -1318,6 +1324,38 @@ mod tests {
         assert_eq!(third.task.id, created.id);
         assert_ne!(third.run_id, again.run_id);
         assert_eq!(run_row(&store, again.run_id).0, "reclaimed");
+    }
+
+    #[test]
+    fn reclaim_expired_uses_either_expiry_clock() {
+        // Task expiry lapsed, run expiry still future: reclaim fires on
+        // the task clock alone.
+        let (_dir, store, created, claimed) = claimed_store();
+        tamper(
+            &store,
+            &format!(
+                "UPDATE task_runs SET claim_expires = {} WHERE id = {}",
+                claimed.claim_expires + 3600,
+                claimed.run_id
+            ),
+        );
+        assert_eq!(store.reclaim_expired("default", claimed.claim_expires).unwrap(), 1);
+        assert_eq!(task_row(&store, &created.id).0, "ready");
+
+        // Run expiry lapsed, task expiry still future: reclaim fires on
+        // the run clock alone.
+        let (_dir, store, created, claimed) = claimed_store();
+        tamper(
+            &store,
+            &format!(
+                "UPDATE tasks SET claim_expires = {} WHERE id = '{}'",
+                claimed.claim_expires + 3600,
+                created.id
+            ),
+        );
+        assert_eq!(store.reclaim_expired("default", claimed.claim_expires).unwrap(), 1);
+        assert_eq!(task_row(&store, &created.id).0, "ready");
+        assert_eq!(run_row(&store, claimed.run_id).0, "reclaimed");
     }
 
     fn claimed_store() -> (tempfile::TempDir, KanbanStore, Task, ClaimedTask) {
