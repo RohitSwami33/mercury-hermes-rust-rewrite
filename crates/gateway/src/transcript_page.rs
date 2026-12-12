@@ -10,6 +10,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
+use std::ops::Range;
+
+use super::{Authority, History, Receipt, message_count, transcript_turn_id, turn_transcript};
 
 /// The rows a read asked for: `include_compacted` picks the display view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,14 +105,87 @@ impl Cursor {
     }
 }
 
-/// The page `request` selects from `messages`, the transcript rows in order.
-pub(crate) fn window(
-    messages: &[Value],
+/// Project a zero-based range without cloning prompts or tool results outside the page.
+/// A partial turn keeps its original row IDs, message ordinals and timestamps.
+pub(super) fn project(
+    sid: &str,
+    history: &History,
+    authority: Option<&Authority>,
+    rows: Range<usize>,
+) -> Vec<Value> {
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let mut offset = 0;
+    let mut first = 0usize;
+    for turn in &history.turns {
+        let end = offset + 1 + turn.entries.len();
+        if end > rows.start {
+            break;
+        }
+        offset = end;
+        first += 1;
+    }
+    // Each turn contributes at least one row. Bound the receipt index by the page size.
+    let turns = first..first.saturating_add(rows.len()).min(history.turns.len());
+    let mut messages = Vec::with_capacity(rows.len());
+    let receipts: HashMap<usize, &Receipt> = authority
+        .into_iter()
+        .flat_map(|a| a.receipts.iter())
+        .filter_map(|r| r.turn_index.filter(|n| turns.contains(n)).map(|n| (n, r)))
+        .collect();
+    for turn_index in turns {
+        let receipt = receipts.get(&turn_index).copied();
+        let turn_id = transcript_turn_id(sid, turn_index, receipt);
+        let restored_at =
+            authority.and_then(|authority| authority.restored_times.get(&turn_index).copied());
+        let skip = rows.start.saturating_sub(offset);
+        let remaining = rows.len() - messages.len();
+        messages.extend(
+            turn_transcript(history, turn_index, &turn_id, receipt, restored_at, offset)
+                .skip(skip)
+                .take(remaining),
+        );
+        offset += 1 + history.turns[turn_index].entries.len();
+        if offset >= rows.end {
+            break;
+        }
+    }
+    messages
+}
+
+/// Compaction always hides a prefix of complete turns. Count that prefix without
+/// projecting it, so the remaining rows retain their absolute one-based IDs.
+pub(crate) fn read(
+    history: &History,
+    authority: Option<&Authority>,
     scope: Scope<'_>,
     request: Request<'_>,
-) -> Result<Window, &'static str> {
-    let len = messages.len();
-    let (start, end) = match request.before_cursor {
+) -> Result<(Window, Vec<Value>), &'static str> {
+    let hidden = match (scope.view, history.active_summary()) {
+        (View::Active, Some(summary)) => history.turns[..summary.through]
+            .iter()
+            .map(|turn| 1 + turn.entries.len())
+            .sum(),
+        _ => 0,
+    };
+    select(hidden..message_count(history), scope, request, |range| {
+        project(scope.session, history, authority, range)
+    })
+}
+
+const STALE: &str = "before_cursor no longer matches this transcript";
+
+/// Window positions are relative to the chosen view. Projection uses absolute
+/// positions, including at most one extra row to verify the incoming cursor.
+fn select(
+    visible: Range<usize>,
+    scope: Scope<'_>,
+    request: Request<'_>,
+    project: impl FnOnce(Range<usize>) -> Vec<Value>,
+) -> Result<(Window, Vec<Value>), &'static str> {
+    let len = visible.len();
+    let (start, end, anchor) = match request.before_cursor {
         Some(text) => {
             if !request.latest {
                 return Err("before_cursor pages backward and needs order=latest");
@@ -116,33 +193,46 @@ pub(crate) fn window(
             if request.offset > 0 {
                 return Err("before_cursor is incompatible with offset");
             }
-            let end = anchor(messages, scope, text)?;
-            (end.saturating_sub(request.limit), end)
+            let cursor = decode_anchor(scope, text)?;
+            let index = usize::try_from(cursor.row)
+                .ok()
+                .and_then(|row| row.checked_sub(1))
+                .filter(|index| visible.contains(index))
+                .ok_or(STALE)?;
+            let end = index - visible.start;
+            (end.saturating_sub(request.limit), end, Some(cursor))
         }
         None if request.latest => {
             let end = len.saturating_sub(request.offset);
-            (end.saturating_sub(request.limit), end)
+            (end.saturating_sub(request.limit), end, None)
         }
         None => {
             let start = request.offset.min(len);
-            (start, start.saturating_add(request.limit).min(len))
+            (start, start.saturating_add(request.limit).min(len), None)
         }
     };
+    let until = visible.start + end + usize::from(anchor.is_some());
+    let mut messages = project(visible.start + start..until);
+    if let Some(cursor) = anchor
+        && Cursor::at(scope, &messages.pop().ok_or(STALE)?) != Some(cursor)
+    {
+        return Err(STALE);
+    }
     let has_more = if request.latest { start > 0 } else { end < len };
     let next_cursor = (request.latest && has_more && start < end)
-        .then(|| Cursor::at(scope, &messages[start]))
+        .then(|| Cursor::at(scope, &messages[0]))
         .flatten()
         .map(|cursor| cursor.encode());
-    Ok(Window {
+    let window = Window {
         start,
         end,
         has_more,
         next_cursor,
-    })
+    };
+    Ok((window, messages))
 }
 
-/// The index of the row a cursor names, which is where the page before it ends.
-fn anchor(messages: &[Value], scope: Scope<'_>, text: &str) -> Result<usize, &'static str> {
+fn decode_anchor(scope: Scope<'_>, text: &str) -> Result<Cursor, &'static str> {
     let cursor = Cursor::decode(text).filter(|cursor| cursor.v == 1);
     let Some(cursor) = cursor else {
         return Err("before_cursor is not a transcript cursor");
@@ -153,12 +243,7 @@ fn anchor(messages: &[Value], scope: Scope<'_>, text: &str) -> Result<usize, &'s
     if cursor.view != scope.view {
         return Err("before_cursor was made for a different transcript view");
     }
-    // Row IDs stay stable when compacted turns are hidden.
-    let index = messages
-        .binary_search_by_key(&Some(cursor.row), |row| row["row_id"].as_u64())
-        .ok()
-        .filter(|&index| Cursor::at(scope, &messages[index]).as_ref() == Some(&cursor));
-    index.ok_or("before_cursor no longer matches this transcript")
+    Ok(cursor)
 }
 
 #[cfg(test)]

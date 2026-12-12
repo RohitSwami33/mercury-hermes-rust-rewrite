@@ -1927,11 +1927,7 @@ impl Shared {
             "session.transcript" => {
                 let session = self.resolve(params).await?;
                 let sid = lock(&session.summary).id.clone();
-                let messages = {
-                    let view = lock(&session.view);
-                    transcript(&sid, &view.history, Some(&view.authority))
-                };
-                stored_transcript_page(&sid, params, messages)
+                stored_transcript_page(&sid, params, &session)
             }
             "session.stats" => {
                 let session = self.resolve(params).await?;
@@ -4310,28 +4306,22 @@ fn message_count(history: &History) -> usize {
 }
 
 fn transcript(sid: &str, history: &History, authority: Option<&Authority>) -> Vec<Value> {
-    let mut messages = Vec::new();
-    let receipts: HashMap<usize, &Receipt> = authority.into_iter().flat_map(|a| a.receipts.iter())
-        .filter_map(|r| r.turn_index.map(|n| (n,r))).collect();
-    for turn_index in 0..history.turns.len() {
-        let receipt = receipts.get(&turn_index).copied();
-        let turn_id = transcript_turn_id(sid, turn_index, receipt);
-        let restored_at = authority.and_then(|authority| authority.restored_times.get(&turn_index).copied());
-        messages.extend(turn_transcript(history, turn_index, &turn_id, receipt, restored_at, messages.len()));
-    }
-    messages
+    transcript_page::project(sid, history, authority, 0..message_count(history))
 }
 
-fn turn_transcript(
-    history: &History, turn_index: usize, turn_id: &str, receipt: Option<&Receipt>, restored_at: Option<i64>, row_offset: usize,
-) -> Vec<Value> {
+fn turn_transcript<'a>(
+    history: &'a History, turn_index: usize, turn_id: &'a str, receipt: Option<&'a Receipt>,
+    restored_at: Option<i64>, row_offset: usize,
+) -> impl Iterator<Item = Value> + 'a {
     let turn = &history.turns[turn_index];
-    let mut messages = vec![json!({"role":"user","text":turn.prompt,"content":turn.prompt,
-        "turn_index":turn_index,"attachments":turn.attachments,"model":turn.model,"status":turn.status})];
-    for entry in &turn.entries {
-        let message = match entry {
-            Entry::User { text } => json!({"role":"user","text":text,"content":text}),
-            Entry::Assistant { text, calls, .. } => {
+    let sent = receipt.map(|receipt| receipt.admitted_ns).filter(|ns| *ns > 0).or(restored_at);
+    let compacted = u8::from(history.active_summary().is_some_and(|summary| turn_index < summary.through));
+    (0..=turn.entries.len()).map(move |ordinal| {
+        let mut message = match ordinal.checked_sub(1).map(|index| &turn.entries[index]) {
+            None => json!({"role":"user","text":turn.prompt,"content":turn.prompt,
+                "turn_index":turn_index,"attachments":turn.attachments,"model":turn.model,"status":turn.status}),
+            Some(Entry::User { text }) => json!({"role":"user","text":text,"content":text}),
+            Some(Entry::Assistant { text, calls, .. }) => {
                 let mut message = json!({"role":"assistant","text":text,"content":text});
                 if !calls.is_empty() {
                     message["tool_calls"] = json!(calls.iter().map(|call|json!({"id":call.id,"type":"function",
@@ -4339,16 +4329,10 @@ fn turn_transcript(
                 }
                 message
             }
-            Entry::Tool { id, name, result, approved, .. } => {
+            Some(Entry::Tool { id, name, result, approved, .. }) => {
                 json!({"role":"tool","text":result,"content":result,"tool_call_id":id,"name":name,"approved":approved})
             }
         };
-        messages.push(message);
-    }
-    let sent = receipt.map(|receipt| receipt.admitted_ns).filter(|ns| *ns > 0).or(restored_at);
-    // A summary stands in for this turn in model requests.
-    let compacted = u8::from(history.active_summary().is_some_and(|summary| turn_index < summary.through));
-    for (ordinal, message) in messages.iter_mut().enumerate() {
         message["row_id"] = json!(row_offset + ordinal + 1);
         message["turn_id"] = json!(turn_id);
         message["message_id"] = json!(format!("{turn_id}-row-{ordinal}"));
@@ -4360,8 +4344,8 @@ fn turn_transcript(
         }
         message["turn_status"] = receipt.map(|r| json!(r.outcome.as_deref().unwrap_or(&r.status))).unwrap_or_else(||json!(turn.status));
         message["compacted"] = json!(compacted);
-    }
-    messages
+        message
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4422,7 +4406,7 @@ fn session_export_document(session_id: &str, info: &Value, messages: Vec<Value>)
 fn stored_transcript_page(
     session_id: &str,
     params: &Value,
-    messages: Vec<Value>,
+    session: &LiveSession,
 ) -> std::result::Result<Value, RpcError> {
     let limit = match params.get("limit") {
         None | Some(Value::Null) => 100usize,
@@ -4459,26 +4443,27 @@ fn stored_transcript_page(
             .parse::<usize>()
             .map_err(|_| RpcError::invalid("cursor was not issued by this read"))?,
     };
-    if offset > messages.len() {
+    let view = lock(&session.view);
+    let total = message_count(&view.history);
+    if offset > total {
         return Err(RpcError::invalid("cursor was not issued by this read"));
     }
-    let mut ordered = messages;
+    let end = offset.saturating_add(limit).min(total);
+    let range = if order == "latest" { total - end..total - offset } else { offset..end };
+    let mut rows = transcript_page::project(session_id, &view.history, Some(&view.authority), range);
+    drop(view);
     if order == "latest" {
-        ordered.reverse();
+        rows.reverse();
     }
-    let end = offset.saturating_add(limit).min(ordered.len());
-    let rows: Vec<Value> = ordered[offset..end]
-        .iter()
-        .map(|message| {
-            let mut row = message.clone();
-            row["row_kind"] = json!("message");
-            row
-        })
-        .collect();
-    let next_cursor = (end < ordered.len()).then(|| end.to_string());
-    let count = rows.len();
-    Ok(json!({"session_id":session_id,"rows":rows.clone(),"messages":rows,"count":count,
-        "next_cursor":next_cursor,"reset":false}))
+    for row in &mut rows {
+        row["row_kind"] = json!("message");
+    }
+    let next_cursor = (end < total).then(|| end.to_string());
+    let mut result = json!({"session_id":session_id,"count":rows.len(),
+        "next_cursor":next_cursor,"reset":false});
+    result["rows"] = Value::Array(rows);
+    result["messages"] = result["rows"].clone();
+    Ok(result)
 }
 
 /// Session counters derived only from the live transcript and `session.info`.

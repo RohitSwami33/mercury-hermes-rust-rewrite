@@ -495,20 +495,6 @@ pub(super) async fn history(
         }
     } else { None };
     let id = summary.id;
-    let live = shared.sessions.lock().await.get(&id).cloned();
-    let messages = if let Some(session) = live {
-        let view = lock(&session.view);
-        transcript(&id, &view.history, Some(&view.authority))
-    } else {
-        let result = shared.library.session_dir(&id).and_then(|directory| {
-            read_record(&directory)
-                .map(|record| transcript(&id, &record.history, record.authority.as_ref()))
-        });
-        match result {
-            Ok(messages) => messages,
-            Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable"),
-        }
-    };
     let limit = query.limit.unwrap_or(500).min(500);
     let offset = query.offset.unwrap_or(0);
     let scope = transcript_page::Scope {
@@ -517,25 +503,30 @@ pub(super) async fn history(
         // Reads without a view flag have always included compacted rows.
         view: transcript_page::View::from_include_compacted(query.include_compacted.unwrap_or(true)),
     };
-    let mut messages = messages;
-    if scope.view == transcript_page::View::Active {
-        messages.retain(|row| row["compacted"] == 0);
-    }
     let request = transcript_page::Request {
         latest: order == "latest",
         limit,
         offset,
         before_cursor: query.before_cursor.as_deref(),
     };
-    let transcript_page::Window { start, end, has_more, next_cursor } =
-        match transcript_page::window(&messages, scope, request) {
-            Ok(window) => window,
+    let live = shared.sessions.lock().await.get(&id).cloned();
+    let result = if let Some(session) = live {
+        let view = lock(&session.view);
+        transcript_page::read(&view.history, Some(&view.authority), scope, request)
+    } else {
+        let record = shared.library.session_dir(&id).and_then(|directory| read_record(&directory));
+        let Ok(record) = record else {
+            return error(StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable");
+        };
+        transcript_page::read(&record.history, record.authority.as_ref(), scope, request)
+    };
+    let (transcript_page::Window { start, end, has_more, next_cursor }, messages) =
+        match result {
+            Ok(page) => page,
             Err(detail) => return error(StatusCode::BAD_REQUEST, detail),
         };
     let page: Vec<_> = messages
         .into_iter()
-        .skip(start)
-        .take(end - start)
         .map(|mut message| {
             message["id"] = message["row_id"].clone();
             message["session_id"] = json!(id);

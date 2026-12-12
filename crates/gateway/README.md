@@ -601,6 +601,19 @@ Obsolete generic body-only signatures (`X-Webhook-Signature` or `X-Hermes-Signat
 
 ## Verification
 
+For long chats, `session.transcript` and `GET /api/sessions/{id}/messages` turn only the selected rows into message JSON. A REST request with `before_cursor` also projects the cursor row to verify its content. Hidden turns keep their original row numbers. Reads of a closed chat still load the saved history from disk. Native pages use decimal offsets and reverse the rows for `order=latest`. REST pages keep chronological order within each page.
+
+Run the paging checks with the following commands.
+
+```sh
+cargo test --locked -p mercury-gateway-core --lib transcript_page::tests
+cargo test --locked -p mercury-gateway-core --lib rest::listing_tests
+cargo test --locked -p mercury-gateway --test websocket session_transcript_and_stats_match_history_and_refuse_unknown_sessions
+cargo test --locked -p mercury-gateway --test http_runs evicted_active_run_replay_returns_its_native_transcript_snapshot
+```
+
+To compare full and paged JSON projection for the latest 120 rows of a 30,000-row in-memory fixture, run `cargo test --locked -p mercury-gateway-core --lib compare_transcript_projection -- --ignored --nocapture`. The benchmark checks that both paths return the same rows and cursor before timing them. It excludes SQLite reads, network transfer and rendering.
+
 The launcher integration test allows a discovery probe to time out while the local owner starts. Subsequent probes share the original startup deadline. A permanent discovery error ends the test immediately. [Launcher integration tests](../providers/cliproxyapi-launcher/tests/gateway.rs)
 
 ```sh
