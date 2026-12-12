@@ -64,6 +64,65 @@ fn kanban_assignee_matches(
 }
 
 impl Shared {
+    /// Settle one admitted claim from its background receipt: watch
+    /// `request_id` on `session` until the receipt is terminal, then complete
+    /// the stored claim (receipt outcome `complete`) or fail it (any other
+    /// terminal outcome). Exactly one tracked watcher per admission; it exits
+    /// quietly on shutdown, and claim expiry plus lazy reclaim on the next
+    /// claim cover a watcher that never ran. The store CAS makes a second
+    /// settler a harmless stale claim.
+    fn spawn_kanban_settler(
+        self: &Arc<Self>,
+        store: mercury_library::kanban::KanbanStore,
+        board: String,
+        task_id: String,
+        run_id: i64,
+        claim_lock: String,
+        session: Arc<LiveSession>,
+        request_id: String,
+    ) {
+        let shared = self.clone();
+        self.gateway_tasks.spawn(async move {
+            loop {
+                if let Some(receipt) = shared.submission_receipt(&session, &request_id)
+                    && receipt["status"] == "terminal"
+                {
+                    let now = chrono::Utc::now().timestamp();
+                    if receipt["outcome"] == "complete" {
+                        let _ = store.complete_claim(
+                            &board,
+                            &task_id,
+                            run_id,
+                            &claim_lock,
+                            &receipt["result"],
+                            now,
+                        );
+                    } else {
+                        let reason = receipt["result"]["error"]
+                            .as_str()
+                            .or_else(|| receipt["result"]["reason"].as_str())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| {
+                                format!(
+                                    "kanban run ended {}",
+                                    receipt["outcome"].as_str().unwrap_or("unknown")
+                                )
+                            });
+                        let _ = store.fail_claim(
+                            &board, &task_id, run_id, &claim_lock, &reason, now,
+                        );
+                    }
+                    return;
+                }
+                tokio::select! {
+                    biased;
+                    _ = shared.shutdown.cancelled() => return,
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {}
+                }
+            }
+        });
+    }
+
     /// Upstream `kanban.run` (`session_kanban.run_task`): admit the dispatcher's
     /// current claim on a kanban task into one background session and submit its
     /// finite unattended turn. Native-owner only, gated like `cron.submit`;
@@ -249,8 +308,11 @@ impl Shared {
             .ok_or_else(|| RpcError::internal("Kanban admission did not build a prompt"))?;
         let session = self.session(&summary.id).await?;
         let receipt = self
-            .submit_background(session, prompt, request_id, true, false)
+            .submit_background(session.clone(), prompt, request_id.clone(), true, false)
             .await?;
+        // One tracked watcher settles the stored claim when this turn ends;
+        // a retry that returns the original receipt above already has one.
+        self.spawn_kanban_settler(store, board, task_id, run_id, claim_lock, session, request_id);
         Ok(json!({"session_id": summary.id, "receipt": kanban_receipt(receipt)}))
     }
 }

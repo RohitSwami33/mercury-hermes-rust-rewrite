@@ -337,9 +337,14 @@ async fn native_kanban_run_admits_a_claim_once_and_refuses_stale_or_foreign_clai
                 claimed_at,
             )
             .unwrap();
-        let claimed = store.claim_next_due("default", assignee, claimed_at).unwrap().unwrap();
-        assert_eq!(claimed.task.id, created.id);
-        (created.id, claimed.run_id, claimed.claim_lock)
+        // claim_next_due lazily reclaims lapsed claims first, and an older
+        // reclaimed task outranks this one; claim through them until ours.
+        loop {
+            let claimed = store.claim_next_due("default", assignee, claimed_at).unwrap().unwrap();
+            if claimed.task.id == created.id {
+                break (created.id, claimed.run_id, claimed.claim_lock);
+            }
+        }
     };
     let run_params = |board: &str, task_id: &str, run_id: i64, claim_lock: &str| {
         json!({"board":board, "task_id":task_id, "run_id":run_id, "claim_lock":claim_lock})
@@ -465,6 +470,90 @@ async fn native_kanban_run_admits_a_claim_once_and_refuses_stale_or_foreign_clai
     let (task_id2, run_id2, lock2) = claim("Second", None, &profile, now);
     let refused = gateway.shared.dispatch("kanban.run", &run_params("default", &task_id2, run_id2, &lock2), &other).await.unwrap_err();
     assert_eq!(refused.code, 4403, "{}", refused.message);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn native_kanban_run_settles_the_claim_when_its_turn_ends() {
+    use mercury_library::kanban::{KanbanStore, NewTask};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    let local = peer(true);
+    let root = gateway.shared.library.root().to_owned();
+    let store = KanbanStore::for_profile(&root, None).unwrap();
+    let profile = gateway.shared.profile_name.clone();
+    let now = chrono::Utc::now().timestamp();
+    let created = store
+        .create_task(
+            &NewTask { board: "default", title: "Settle me", body: None, assignee: Some(&profile), priority: 0, created_by: None },
+            now,
+        )
+        .unwrap();
+    let claimed = store.claim_next_due("default", &profile, now).unwrap().unwrap();
+    assert_eq!(claimed.task.id, created.id);
+    gateway
+        .shared
+        .dispatch(
+            "kanban.run",
+            &json!({"board":"default","task_id":created.id,"run_id":claimed.run_id,"claim_lock":claimed.claim_lock}),
+            &local,
+        )
+        .await
+        .unwrap();
+
+    // The tracked watcher settles the stored claim once the turn ends: poll
+    // the task row until it leaves `running`, with a generous bound.
+    let db = store.db_path().to_owned();
+    let task_id = created.id.clone();
+    let run_id = claimed.run_id;
+    let read_row = |sql: &str| {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.query_row(sql, rusqlite::params![task_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))
+        })
+        .unwrap()
+    };
+    let settled = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let (status, _) = read_row("SELECT status, NULL FROM tasks WHERE id = ?");
+            if status != "running" {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("kanban claim settles promptly after its turn ends");
+
+    let (run_status, ended_at) = {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.query_row("SELECT status, ended_at FROM task_runs WHERE id = ?", rusqlite::params![run_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))
+        })
+        .unwrap()
+    };
+    assert!(ended_at.is_some(), "the run ended: {run_status}");
+    let event: String = {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.query_row(
+            "SELECT kind FROM task_events WHERE task_id = ? AND run_id = ? AND kind IN ('completed', 'failed') ORDER BY id DESC LIMIT 1",
+            rusqlite::params![task_id, run_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    match (settled.as_str(), run_status.as_str(), event.as_str()) {
+        ("done", "completed", "completed") => {}
+        ("blocked", "failed", "failed") => {}
+        other => panic!("task, run, and settle event disagree: {other:?}"),
+    }
+    // The settled claim no longer validates as running.
+    let error = store
+        .validate_running_claim("default", &task_id, run_id, &claimed.claim_lock, chrono::Utc::now().timestamp())
+        .unwrap_err();
+    assert!(matches!(error, mercury_library::kanban::KanbanError::StaleClaim(_)), "{error}");
     gateway.shutdown().await.unwrap();
 }
 

@@ -13,7 +13,9 @@
 //!   no links, comments, attachments, gates or workflow routing.
 //! - No dispatcher loop. [`KanbanStore::claim_next_due`] is the claim primitive
 //!   (assigned task only, highest priority then oldest, one `BEGIN IMMEDIATE`
-//!   transaction, upstream's 15-minute claim TTL); nothing polls it yet.
+//!   transaction, upstream's 15-minute claim TTL). Expired claims are reclaimed
+//!   lazily at the start of every claim, and the gateway settles its admitted
+//!   claims (see `complete_claim` / `fail_claim`) when their turns end.
 //! - Claim expiry is enforced on every validation: a running claim whose
 //!   `claim_expires` has passed (either row) is stale, even though upstream's
 //!   admission path leaves reclamation to its dispatcher sweep.
@@ -500,6 +502,9 @@ impl KanbanStore {
     /// then oldest. Only `ready` tasks assigned to `assignee` are eligible, and
     /// the pick, the run row and the task update share one write transaction,
     /// so a task is claimed exactly once. Returns `None` when nothing is due.
+    /// Expired `running` claims on the board are reclaimed to `ready` first
+    /// (see [`KanbanStore::reclaim_expired`]), so a lapsed claim is due again
+    /// here instead of sticking in `running` forever.
     pub fn claim_next_due(
         &self,
         board: &str,
@@ -508,6 +513,7 @@ impl KanbanStore {
     ) -> Result<Option<ClaimedTask>, KanbanError> {
         let board = normalize_board_slug(board)?;
         let assignee = assignee.trim();
+        self.reclaim_expired(&board, now)?;
         let mut conn = open_write(&self.path)?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -663,6 +669,190 @@ impl KanbanStore {
         )?;
         tx.commit().map_err(|error| storage(error.to_string()))?;
         Ok(())
+    }
+
+    /// Settle one running claim inside a single `BEGIN IMMEDIATE` transaction,
+    /// guarded by the same checks as validation (task and run `running`, the
+    /// run is current, both claim locks match the caller's, neither expiry
+    /// has passed). The winner ends the run, moves the task to `task_status`
+    /// with its claim fields cleared, and records the settle event; the loser
+    /// of a settle race — already settled, reclaimed, or expired — gets
+    /// `StaleClaim` and changes nothing.
+    fn settle_claim(
+        &self,
+        board: &str,
+        task_id: &str,
+        run_id: i64,
+        claim_lock: &str,
+        task_status: &str,
+        run_status: &str,
+        event_kind: &str,
+        payload: serde_json::Value,
+        now: i64,
+    ) -> Result<(), KanbanError> {
+        let board = normalize_board_slug(board)?;
+        let mut conn = open_write(&self.path)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| storage(error.to_string()))?;
+        check_running_claim(&tx, &board, task_id, run_id, claim_lock, now)?;
+        let ended_run = tx
+            .execute(
+                "UPDATE task_runs SET status = ?, ended_at = ? \
+                 WHERE id = ? AND status = 'running' AND claim_lock = ?",
+                params![run_status, now, run_id, claim_lock],
+            )
+            .map_err(|error| storage(error.to_string()))?;
+        let updated_task = tx
+            .execute(
+                "UPDATE tasks SET status = ?, claim_lock = NULL, claim_expires = NULL, \
+                 current_run_id = NULL \
+                 WHERE id = ? AND status = 'running' AND claim_lock = ? AND current_run_id = ?",
+                params![task_status, task_id, claim_lock, run_id],
+            )
+            .map_err(|error| storage(error.to_string()))?;
+        if ended_run != 1 || updated_task != 1 {
+            return Err(stale("kanban claim is no longer current"));
+        }
+        append_event(&tx, task_id, Some(run_id), event_kind, &payload, now)?;
+        tx.commit().map_err(|error| storage(error.to_string()))?;
+        Ok(())
+    }
+
+    /// Complete a running claim: the task becomes `done`, its run ends as
+    /// `completed`, and `result` is recorded in the `completed` event payload
+    /// (the schema has no result column). A stale lock, run, or expired claim
+    /// refuses as `StaleClaim`, like validation.
+    pub fn complete_claim(
+        &self,
+        board: &str,
+        task_id: &str,
+        run_id: i64,
+        claim_lock: &str,
+        result: &serde_json::Value,
+        now: i64,
+    ) -> Result<(), KanbanError> {
+        self.settle_claim(
+            board,
+            task_id,
+            run_id,
+            claim_lock,
+            "done",
+            "completed",
+            "completed",
+            serde_json::json!({"result": result}),
+            now,
+        )
+    }
+
+    /// Fail a running claim: the task becomes `blocked` (never back to
+    /// `ready`, so a failing task cannot hot-loop through the dispatcher),
+    /// its run ends as `failed`, and `error` is recorded in the `failed`
+    /// event payload. A stale lock, run, or expired claim refuses as
+    /// `StaleClaim`, like validation.
+    pub fn fail_claim(
+        &self,
+        board: &str,
+        task_id: &str,
+        run_id: i64,
+        claim_lock: &str,
+        error: &str,
+        now: i64,
+    ) -> Result<(), KanbanError> {
+        self.settle_claim(
+            board,
+            task_id,
+            run_id,
+            claim_lock,
+            "blocked",
+            "failed",
+            "failed",
+            serde_json::json!({"error": error}),
+            now,
+        )
+    }
+
+    /// Reclaim every expired `running` claim on one board: the task returns
+    /// to `ready` with its claim fields cleared, its run ends as `reclaimed`,
+    /// and a `reclaimed` event is recorded. A claim is expired when either
+    /// row's `claim_expires` has passed (or is missing), mirroring validation.
+    /// Returns how many tasks were reclaimed. `claim_next_due` calls this
+    /// first, so expiry alone makes a stuck task due again; it is also safe
+    /// to call on its own. Settled tasks (`done` / `blocked`) are untouched.
+    pub fn reclaim_expired(&self, board: &str, now: i64) -> Result<usize, KanbanError> {
+        let board = normalize_board_slug(board)?;
+        let mut conn = open_write(&self.path)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| storage(error.to_string()))?;
+        let running: Vec<(String, Option<i64>, Option<i64>)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, claim_expires, current_run_id FROM tasks \
+                     WHERE board = ? AND status = 'running'",
+                )
+                .map_err(|error| storage(error.to_string()))?;
+            let rows = stmt
+                .query_map(params![board], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .map_err(|error| storage(error.to_string()))?;
+            let mut collected = Vec::new();
+            for row in rows {
+                collected.push(row.map_err(|error| storage(error.to_string()))?);
+            }
+            collected
+        };
+        let mut reclaimed = 0;
+        for (task_id, task_expires, current_run_id) in running {
+            let run_expires: Option<i64> = match current_run_id {
+                Some(run_id) => tx
+                    .query_row(
+                        "SELECT claim_expires FROM task_runs WHERE id = ?",
+                        params![run_id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|error| storage(error.to_string()))?
+                    .flatten(),
+                None => None,
+            };
+            let run_expired =
+                current_run_id.is_some() && run_expires.is_none_or(|expires| expires <= now);
+            if !task_expires.is_none_or(|expires| expires <= now) && !run_expired {
+                continue;
+            }
+            if let Some(run_id) = current_run_id {
+                tx.execute(
+                    "UPDATE task_runs SET status = 'reclaimed', ended_at = ? \
+                     WHERE id = ? AND status = 'running'",
+                    params![now, run_id],
+                )
+                .map_err(|error| storage(error.to_string()))?;
+            }
+            let updated = tx
+                .execute(
+                    "UPDATE tasks SET status = 'ready', claim_lock = NULL, \
+                     claim_expires = NULL, current_run_id = NULL \
+                     WHERE id = ? AND status = 'running'",
+                    params![task_id],
+                )
+                .map_err(|error| storage(error.to_string()))?;
+            if updated != 1 {
+                continue;
+            }
+            append_event(
+                &tx,
+                &task_id,
+                current_run_id,
+                "reclaimed",
+                &serde_json::json!({"reason": "claim_expired"}),
+                now,
+            )?;
+            reclaimed += 1;
+        }
+        tx.commit().map_err(|error| storage(error.to_string()))?;
+        Ok(reclaimed)
     }
 }
 
@@ -908,5 +1098,204 @@ mod tests {
         let missing = dir.path().join("missing.db");
         let refused = KanbanStore::for_profile(dir.path(), Some(missing.to_str().unwrap())).unwrap_err();
         assert!(matches!(refused, KanbanError::InvalidClaim(_)), "{refused}");
+    }
+
+    fn task_row(
+        store: &KanbanStore,
+        task_id: &str,
+    ) -> (String, Option<String>, Option<i64>, Option<i64>) {
+        let conn = Connection::open(store.db_path()).unwrap();
+        conn.query_row(
+            "SELECT status, claim_lock, claim_expires, current_run_id FROM tasks WHERE id = ?",
+            params![task_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap()
+    }
+
+    fn run_row(store: &KanbanStore, run_id: i64) -> (String, Option<i64>) {
+        let conn = Connection::open(store.db_path()).unwrap();
+        conn.query_row(
+            "SELECT status, ended_at FROM task_runs WHERE id = ?",
+            params![run_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    }
+
+    fn event_rows(store: &KanbanStore, task_id: &str) -> Vec<(i64, String, String)> {
+        let conn = Connection::open(store.db_path()).unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT COALESCE(run_id, -1), kind, COALESCE(payload, '') \
+                 FROM task_events WHERE task_id = ? ORDER BY id",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map(params![task_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .unwrap();
+        rows.map(|row| row.unwrap()).collect()
+    }
+
+    #[test]
+    fn complete_and_fail_settle_the_claim_exactly_once() {
+        let (_dir, store) = temp_store();
+        let created = store.create_task(&task("default", "card", Some("worker"), 0), 100).unwrap();
+        let claimed = store.claim_next_due("default", "worker", 1_000).unwrap().unwrap();
+        let now = 1_100;
+
+        store
+            .complete_claim(
+                "default",
+                &created.id,
+                claimed.run_id,
+                &claimed.claim_lock,
+                &serde_json::json!({"text": "shipped"}),
+                now,
+            )
+            .unwrap();
+        assert_eq!(
+            task_row(&store, &created.id),
+            ("done".to_owned(), None, None, None),
+            "completion clears the claim"
+        );
+        assert_eq!(run_row(&store, claimed.run_id), ("completed".to_owned(), Some(now)));
+        let events = event_rows(&store, &created.id);
+        let completed = events
+            .iter()
+            .find(|(_, kind, _)| kind == "completed")
+            .unwrap();
+        assert_eq!(completed.0, claimed.run_id);
+        assert_eq!(completed.2, r#"{"result":{"text":"shipped"}}"#);
+
+        // The loser of a double settle is stale, whichever way it tries.
+        for error in [
+            store
+                .complete_claim("default", &created.id, claimed.run_id, &claimed.claim_lock, &serde_json::json!({}), now)
+                .unwrap_err(),
+            store
+                .fail_claim("default", &created.id, claimed.run_id, &claimed.claim_lock, "late failure", now)
+                .unwrap_err(),
+        ] {
+            assert!(matches!(error, KanbanError::StaleClaim(_)), "{error}");
+        }
+        // A settled task is never reclaimed and never due again.
+        assert_eq!(store.reclaim_expired("default", claimed.claim_expires + 60).unwrap(), 0);
+        assert_eq!(task_row(&store, &created.id).0, "done");
+        assert!(store.claim_next_due("default", "worker", now).unwrap().is_none());
+
+        // Failure blocks the task instead of returning it to `ready`.
+        let created2 = store.create_task(&task("default", "fragile", Some("worker"), 0), 200).unwrap();
+        let claimed2 = store.claim_next_due("default", "worker", 2_000).unwrap().unwrap();
+        assert_eq!(claimed2.task.id, created2.id);
+        store
+            .fail_claim("default", &created2.id, claimed2.run_id, &claimed2.claim_lock, "boom", 2_100)
+            .unwrap();
+        assert_eq!(
+            task_row(&store, &created2.id),
+            ("blocked".to_owned(), None, None, None)
+        );
+        assert_eq!(run_row(&store, claimed2.run_id), ("failed".to_owned(), Some(2_100)));
+        let failed = event_rows(&store, &created2.id)
+            .into_iter()
+            .find(|(_, kind, _)| kind == "failed")
+            .unwrap();
+        assert_eq!(failed.0, claimed2.run_id);
+        assert_eq!(failed.2, r#"{"error":"boom"}"#);
+        let error = store
+            .fail_claim("default", &created2.id, claimed2.run_id, &claimed2.claim_lock, "again", 2_200)
+            .unwrap_err();
+        assert!(matches!(error, KanbanError::StaleClaim(_)), "{error}");
+        assert!(
+            store.claim_next_due("default", "worker", 2_200).unwrap().is_none(),
+            "a blocked task does not hot-loop back to ready"
+        );
+    }
+
+    #[test]
+    fn settle_refuses_stale_lock_run_board_and_expired_claims() {
+        let (_dir, store) = temp_store();
+        let created = store.create_task(&task("default", "card", Some("worker"), 0), 100).unwrap();
+        let claimed = store.claim_next_due("default", "worker", 1_000).unwrap().unwrap();
+        let now = 1_100;
+
+        for (label, board, task_id, run_id, lock) in [
+            ("wrong lock", "default", created.id.as_str(), claimed.run_id, "nope"),
+            ("wrong run", "default", created.id.as_str(), claimed.run_id + 1, claimed.claim_lock.as_str()),
+            ("unknown task", "default", "t-missing", claimed.run_id, claimed.claim_lock.as_str()),
+            ("other board", "other", created.id.as_str(), claimed.run_id, claimed.claim_lock.as_str()),
+        ] {
+            let error = store
+                .complete_claim(board, task_id, run_id, lock, &serde_json::json!({}), now)
+                .unwrap_err();
+            assert!(matches!(error, KanbanError::StaleClaim(_)), "{label}: {error}");
+            let error = store.fail_claim(board, task_id, run_id, lock, "boom", now).unwrap_err();
+            assert!(matches!(error, KanbanError::StaleClaim(_)), "{label}: {error}");
+        }
+        // Refusals changed nothing: still running under the original claim.
+        assert_eq!(task_row(&store, &created.id).0, "running");
+        assert_eq!(run_row(&store, claimed.run_id), ("running".to_owned(), None));
+
+        // Expiry is part of currency for settling too.
+        for error in [
+            store
+                .complete_claim("default", &created.id, claimed.run_id, &claimed.claim_lock, &serde_json::json!({}), claimed.claim_expires)
+                .unwrap_err(),
+            store
+                .fail_claim("default", &created.id, claimed.run_id, &claimed.claim_lock, "boom", claimed.claim_expires + 1)
+                .unwrap_err(),
+        ] {
+            assert!(matches!(error, KanbanError::StaleClaim(_)), "{error}");
+        }
+        assert_eq!(task_row(&store, &created.id).0, "running");
+    }
+
+    #[test]
+    fn reclaim_expired_returns_lapsed_claims_to_ready() {
+        let (_dir, store) = temp_store();
+        let created = store.create_task(&task("default", "card", Some("worker"), 0), 100).unwrap();
+        let claimed = store.claim_next_due("default", "worker", 1_000).unwrap().unwrap();
+        let expires = claimed.claim_expires;
+
+        assert_eq!(store.reclaim_expired("default", expires - 1).unwrap(), 0);
+        assert_eq!(task_row(&store, &created.id).0, "running");
+
+        assert_eq!(store.reclaim_expired("default", expires).unwrap(), 1);
+        assert_eq!(
+            task_row(&store, &created.id),
+            ("ready".to_owned(), None, None, None)
+        );
+        assert_eq!(run_row(&store, claimed.run_id), ("reclaimed".to_owned(), Some(expires)));
+        let reclaimed = event_rows(&store, &created.id)
+            .into_iter()
+            .find(|(_, kind, _)| kind == "reclaimed")
+            .unwrap();
+        assert_eq!(reclaimed.0, claimed.run_id);
+        assert_eq!(reclaimed.2, r#"{"reason":"claim_expired"}"#);
+        // Reclaiming again finds nothing, and the old claim can no longer settle.
+        assert_eq!(store.reclaim_expired("default", expires + 60).unwrap(), 0);
+        let error = store
+            .complete_claim("default", &created.id, claimed.run_id, &claimed.claim_lock, &serde_json::json!({}), expires - 1)
+            .unwrap_err();
+        assert!(matches!(error, KanbanError::StaleClaim(_)), "{error}");
+
+        // The task is due again under a fresh run and lock.
+        let again = store.claim_next_due("default", "worker", expires + 1).unwrap().unwrap();
+        assert_eq!(again.task.id, created.id);
+        assert_ne!(again.run_id, claimed.run_id);
+        assert_ne!(again.claim_lock, claimed.claim_lock);
+        assert_eq!(again.claim_expires, expires + 1 + CLAIM_TTL_SECONDS);
+
+        // Lazy reclaim: letting this claim lapse is enough for the next claim
+        // to pick the same task up, ending the lapsed run as reclaimed.
+        let third = store
+            .claim_next_due("default", "worker", again.claim_expires + 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(third.task.id, created.id);
+        assert_ne!(third.run_id, again.run_id);
+        assert_eq!(run_row(&store, again.run_id).0, "reclaimed");
     }
 }
