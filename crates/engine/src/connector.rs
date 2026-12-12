@@ -303,6 +303,43 @@ pub fn set_server_api_key_if_url_matches(root:&Path,name:&str,value:&str,expecte
     Ok(if matched{written.into_iter().find(|server|server.name==name)}else{None})
 }
 
+/// Snapshot `name`'s stored credential shape exactly as a conditional
+/// write inside the store lock will see it: the raw store entries when
+/// a store file exists, else the effective (migrated) view the store
+/// lock's fallback base produces. Environment tokens are deliberately
+/// not materialized here — the snapshot must compare equal to the raw
+/// stored entry, whose environment-sourced token is never pinned.
+pub fn credential_snapshot(root:&Path,name:&str)->Result<Option<crate::mcp_store::CredentialSnapshot>>{
+    let entries=if crate::mcp_store::exists(root){crate::mcp_store::read(root)?}else{servers(root)?};
+    Ok(entries.into_iter().find(|server|server.name==name).map(|server|crate::mcp_store::CredentialSnapshot::of(&server)))
+}
+
+/// Set `name`'s sealed credential only if the entry currently stored
+/// under that name still matches `snapshot` exactly (URL, sealed token,
+/// env-sourced flag, enabled flag, Authorization header), decided
+/// inside the store lock together with the write. A credential
+/// installed after the snapshot — same URL or not — is a different
+/// credential shape and is left untouched. Returns `None` — having
+/// written nothing — on a snapshot mismatch or a missing entry.
+pub fn set_server_api_key_if_snapshot_matches(root:&Path,name:&str,value:&str,snapshot:&crate::mcp_store::CredentialSnapshot)->Result<Option<crate::mcp_store::Server>>{
+    let token=crate::mcp_store::normalize_credential(value)?;
+    let lock=crate::mcp_store::lock_store(root)?;
+    let mut matched=false;
+    let written=crate::mcp_store::mutate_locked_conditional(root,&lock,||servers(root),|servers|{
+        match servers.iter_mut().find(|server|server.name==name){
+            Some(entry) if snapshot.matches(entry)=>{
+                entry.token=Some(token);
+                entry.env_token=false;
+                entry.headers.retain(|header,_|!header.eq_ignore_ascii_case("authorization"));
+                matched=true;
+                Ok(true)
+            },
+            _=>Ok(false),
+        }
+    })?;
+    Ok(if matched{written.into_iter().find(|server|server.name==name)}else{None})
+}
+
 pub fn set_server_api_key(root:&Path,name:&str,value:&str)->Result<crate::mcp_store::Server>{
     let token=crate::mcp_store::normalize_credential(value)?;
     let base=servers(root)?;

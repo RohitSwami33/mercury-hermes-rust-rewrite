@@ -40,22 +40,95 @@ pub fn random(bytes: usize) -> String {
 pub fn s256(v: &str) -> String { base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ring::digest::digest(&ring::digest::SHA256, v.as_bytes())) }
 fn https(url: &str) -> Result<Url> {
     let url = Url::parse(url).context("Invalid OAuth URL")?;
-    ensure!(url.scheme() == "https" || matches!(url.host_str(), Some("127.0.0.1" | "localhost")), "OAuth endpoints must use HTTPS");
+    ensure!(
+        url.scheme() == "https" || (url.scheme() == "http" && is_loopback_url(&url)),
+        "OAuth endpoints must use HTTPS"
+    );
     Ok(url)
 }
 
-/// Whether `url` points at a loopback host (name or address form).
+/// Whether `url` points at a loopback host (name or address form). The
+/// single loopback definition for this module: every HTTPS-or-loopback
+/// allowance goes through here so `::1`, `*.localhost`, and
+/// IPv4-mapped loopback forms classify identically everywhere.
 fn is_loopback_url(url: &Url) -> bool {
     let Some(host) = url.host_str() else { return false };
     let host = host.trim_matches(|c| c == '[' || c == ']');
     if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
         return true;
     }
-    host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    host.parse::<std::net::IpAddr>().is_ok_and(ip_is_loopback)
+}
+
+/// The IPv4 address embedded in an IPv4-mapped (`::ffff:a.b.c.d`),
+/// IPv4-compatible (`::a.b.c.d`), or 6to4 (`2002:<v4>::/16`) IPv6
+/// address, when present. Classification must look through these
+/// forms: the embedded IPv4 decides reachability, not the v6 wrapper.
+fn embedded_ipv4(v6: &std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
+    let s = v6.segments();
+    if s[..5] == [0; 5] && (s[5] == 0xffff || s[5] == 0) {
+        return Some(std::net::Ipv4Addr::new(
+            (s[6] >> 8) as u8,
+            (s[6] & 0xff) as u8,
+            (s[7] >> 8) as u8,
+            (s[7] & 0xff) as u8,
+        ));
+    }
+    if s[0] == 0x2002 {
+        return Some(std::net::Ipv4Addr::new(
+            (s[1] >> 8) as u8,
+            (s[1] & 0xff) as u8,
+            (s[2] >> 8) as u8,
+            (s[2] & 0xff) as u8,
+        ));
+    }
+    None
+}
+
+fn ip_is_loopback(ip: std::net::IpAddr) -> bool {
+    ip.is_loopback()
+        || embedded_ipv4(&match ip {
+            std::net::IpAddr::V6(v6) => v6,
+            std::net::IpAddr::V4(_) => return false,
+        })
+        .is_some_and(|v4| v4.is_loopback())
+}
+
+/// Whether `ip` is anything other than a public unicast destination:
+/// loopback, private, link-local, multicast, unspecified, broadcast,
+/// documentation, benchmarking, CGNAT, or reserved space, looking
+/// through IPv4-mapped/compatible/6to4 IPv6 forms to the embedded IPv4.
+fn ip_is_non_public(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, c, ..] = v4.octets();
+            // 100.64.0.0/10 (CGNAT) is not covered by `is_private`.
+            v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_multicast()
+                || v4.is_unspecified() || v4.is_broadcast() || v4.is_documentation()
+                || a == 0 // 0.0.0.0/8 "this host on this network"
+                || (a == 100 && (64..128).contains(&b))
+                || (a == 192 && b == 0 && c == 0) // 192.0.0.0/24 IETF special (≈2 excepted addrs)
+                || (a == 198 && (b == 18 || b == 19)) // 198.18.0.0/15 benchmarking
+                || a >= 240 // 240.0.0.0/4 reserved (incl. broadcast)
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = embedded_ipv4(&v6) {
+                return ip_is_non_public(std::net::IpAddr::V4(v4));
+            }
+            let s = v6.segments();
+            v6.is_loopback() || v6.is_multicast() || v6.is_unspecified()
+                || s[0] & 0xfe00 == 0xfc00 // unique-local fc00::/7
+                || s[0] & 0xffc0 == 0xfe80 // link-local fe80::/10
+                || (s[0] == 0x2001 && s[1] == 0x0db8) // documentation 2001:db8::/32
+        }
+    }
 }
 
 /// Whether `url`'s host is private, link-local, loopback, or otherwise not a
-/// public destination a discovered endpoint may be steered to.
+/// public destination a discovered endpoint may be steered to. Hostname
+/// hosts are refused only for the never-public name suffixes here; DNS
+/// resolution ([`validate_dns_targets`]) classifies the addresses a
+/// hostname actually resolves to.
 fn host_is_non_public(url: &Url) -> bool {
     let Some(host) = url.host_str() else { return true };
     let host = host.trim_matches(|c| c == '[' || c == ']');
@@ -67,22 +140,69 @@ fn host_is_non_public(url: &Url) -> bool {
     {
         return true;
     }
-    match host.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(v4)) => {
-            let [a, b, ..] = v4.octets();
-            // 100.64.0.0/10 (CGNAT) is not covered by `is_private`.
-            v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_multicast()
-                || v4.is_unspecified() || v4.is_broadcast() || v4.is_documentation()
-                || (a == 100 && (64..128).contains(&b))
-        }
-        Ok(std::net::IpAddr::V6(v6)) => {
-            let first = v6.segments()[0];
-            v6.is_loopback() || v6.is_multicast() || v6.is_unspecified()
-                || first & 0xfe00 == 0xfc00 // unique-local fc00::/7
-                || first & 0xffc0 == 0xfe80 // link-local fe80::/10
-        }
-        Err(_) => false,
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(ip_is_non_public)
+}
+
+async fn resolve_host_addrs(
+    host: String,
+    port: u16,
+) -> std::result::Result<Vec<std::net::IpAddr>, anyhow::Error> {
+    let addrs = tokio::net::lookup_host((host.as_str(), port)).await?;
+    Ok(addrs.into_iter().map(|addr| addr.ip()).collect())
+}
+
+/// Resolve every non-literal candidate host and refuse the set when any
+/// address is non-public, so a public server's discovered endpoints
+/// cannot be steered by DNS (rebinding, split-horizon) to loopback or
+/// private space. Configured loopback servers keep their loopback
+/// allowance and skip resolution entirely. The resolver is a parameter
+/// so tests can stub resolution without a controllable DNS.
+async fn validate_dns_targets<F, Fut>(
+    targets: &[Url],
+    configured: &Url,
+    resolve: F,
+) -> Result<()>
+where
+    F: Fn(String, u16) -> Fut,
+    Fut: std::future::Future<
+        Output = std::result::Result<Vec<std::net::IpAddr>, anyhow::Error>,
+    >,
+{
+    if is_loopback_url(configured) {
+        return Ok(());
     }
+    let mut checked: Vec<String> = Vec::new();
+    for url in targets {
+        let Some(host) = url.host_str() else { continue };
+        let host = host.trim_matches(|c| c == '[' || c == ']');
+        if host.parse::<std::net::IpAddr>().is_ok() {
+            continue; // literals are classified synchronously
+        }
+        let key = host.to_ascii_lowercase();
+        if checked.contains(&key) {
+            continue;
+        }
+        checked.push(key);
+        let port = url
+            .port()
+            .unwrap_or(if url.scheme() == "https" { 443 } else { 80 });
+        let addrs = resolve(host.to_owned(), port)
+            .await
+            .with_context(|| format!("OAuth endpoint host '{host}' could not be resolved"))?;
+        ensure!(
+            !addrs.is_empty() && addrs.iter().all(|ip| !ip_is_non_public(*ip)),
+            "OAuth endpoint host '{host}' does not resolve to a public address"
+        );
+    }
+    Ok(())
+}
+
+async fn validate_dns_real(targets: &[Url], configured: &Url) -> Result<()> {
+    validate_dns_targets(targets, configured, |host, port| {
+        resolve_host_addrs(host, port)
+    })
+    .await
 }
 
 /// Whether a metadata-derived endpoint may be used. Same-origin with the
@@ -152,6 +272,41 @@ fn remaining(deadline: std::time::Instant) -> Result<Duration> {
     Ok(deadline - std::time::Instant::now())
 }
 
+/// Issuer identity for exact `iss` binding: the full normalized issuer
+/// URL (scheme, host, and path), with trailing slashes dropped. URL
+/// parsing itself normalizes case and default ports, so string equality
+/// after this normalization is exact issuer equality.
+fn normalized_issuer(url: &Url) -> String {
+    url.as_str().trim_end_matches('/').to_owned()
+}
+
+/// Largest OAuth JSON body read into memory. Discovery, registration,
+/// and token responses are small documents; anything bigger is refused
+/// instead of buffered unboundedly.
+const MAX_OAUTH_JSON_BYTES: usize = 128 * 1024;
+
+/// Read a response body under [`MAX_OAUTH_JSON_BYTES`] and parse it as
+/// JSON. The declared content length is refused up front and the
+/// streamed chunks are counted, so chunked or misdeclared oversized
+/// bodies never materialize in memory either.
+async fn json_capped(mut response: reqwest::Response) -> Result<Value> {
+    ensure!(
+        response
+            .content_length()
+            .is_none_or(|len| len <= MAX_OAUTH_JSON_BYTES as u64),
+        "OAuth response too large"
+    );
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(
+            body.len() + chunk.len() <= MAX_OAUTH_JSON_BYTES,
+            "OAuth response too large"
+        );
+        body.extend_from_slice(&chunk);
+    }
+    Ok(serde_json::from_slice(&body)?)
+}
+
 pub(crate) fn token_path(data: &Path, server: &str) -> PathBuf {
     let safe: String = server.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
     data.join(format!("oauth-{safe}.json"))
@@ -173,10 +328,6 @@ const DISCOVERY_BUDGET: Duration = Duration::from_secs(30);
 /// Authorization-server metadata for an MCP server URL (RFC 9728 → RFC 8414),
 /// with the validated discovered issuer. Endpoints in the metadata are
 /// refused at discovery time when they fail [`endpoint_allowed`].
-async fn discover(client: &Client, server: &Url) -> Result<(Value, Url)> {
-    discover_until(client, server, std::time::Instant::now() + DISCOVERY_BUDGET).await
-}
-
 async fn discover_until(
     client: &Client,
     server: &Url,
@@ -187,10 +338,11 @@ async fn discover_until(
     let mut issuer = Url::parse(&origin).context("Invalid OAuth issuer")?;
     for candidate in [format!("{origin}/.well-known/oauth-protected-resource{path}"), format!("{origin}/.well-known/oauth-protected-resource")] {
         check_deadline(deadline)?;
-        if let Ok(r) = client.get(&candidate).timeout(remaining(deadline)?).send().await && r.status().is_success() && let Ok(meta) = r.json::<Value>().await
+        if let Ok(r) = client.get(&candidate).timeout(remaining(deadline)?).send().await && r.status().is_success() && let Ok(meta) = json_capped(r).await
             && let Some(first) = meta["authorization_servers"].as_array().and_then(|a| a.first()).and_then(Value::as_str) {
             let discovered = Url::parse(first.trim_end_matches('/')).context("Invalid OAuth issuer")?;
             ensure!(issuer_allowed(&discovered, server), "OAuth discovery returned an unacceptable issuer");
+            validate_dns_real(std::slice::from_ref(&discovered), server).await?;
             issuer = discovered;
             break;
         }
@@ -199,8 +351,22 @@ async fn discover_until(
     let issuer_text = issuer.as_str().trim_end_matches('/');
     for candidate in [format!("{o}/.well-known/oauth-authorization-server{p}"), format!("{o}/.well-known/openid-configuration{p}"), format!("{issuer_text}/.well-known/openid-configuration")] {
         check_deadline(deadline)?;
-        if let Ok(r) = client.get(&candidate).timeout(remaining(deadline)?).send().await && r.status().is_success() && let Ok(meta) = r.json::<Value>().await && meta["token_endpoint"].is_string() {
+        if let Ok(r) = client.get(&candidate).timeout(remaining(deadline)?).send().await && r.status().is_success() && let Ok(meta) = json_capped(r).await && meta["token_endpoint"].is_string() {
             validate_metadata_endpoints(&meta, &issuer, server)?;
+            if let Some(given) = meta["issuer"].as_str() {
+                let given = Url::parse(given).context("Invalid OAuth issuer in metadata")?;
+                ensure!(
+                    normalized_issuer(&given) == normalized_issuer(&issuer),
+                    "OAuth metadata issuer does not match the discovered issuer"
+                );
+            }
+            let mut targets = vec![issuer.clone()];
+            for field in ["authorization_endpoint", "token_endpoint", "registration_endpoint"] {
+                if let Some(value) = meta[field].as_str() {
+                    targets.push(Url::parse(value).context("Invalid OAuth endpoint")?);
+                }
+            }
+            validate_dns_real(&targets, server).await?;
             return Ok((meta, issuer));
         }
     }
@@ -210,19 +376,35 @@ async fn discover_until(
 
 /// Dynamically register a public client for `redirect`; returns the client
 /// id and any client secret the provider issued (held in memory by the
-/// caller, never persisted beside the plugin grant or echoed).
-async fn register_client(client: &Client, meta: &Value, redirect: &str) -> Result<(String, Option<String>)> {
+/// caller, never persisted beside the plugin grant or echoed). The
+/// request shares the caller's aggregate `deadline` and its response is
+/// read under the body cap; the registration endpoint is re-validated
+/// at this point of use against the discovered issuer.
+async fn register_client(
+    client: &Client,
+    meta: &Value,
+    issuer: &Url,
+    configured: &Url,
+    redirect: &str,
+    deadline: std::time::Instant,
+) -> Result<(String, Option<String>)> {
     let registration = meta["registration_endpoint"].as_str().context("This server does not allow app registration (no registration_endpoint)")?;
-    let registered: Value = client.post(https(registration)?.as_str()).json(&json!({"client_name":"Mercury","redirect_uris":[redirect],
+    let endpoint = validate_discovered_endpoint(registration, issuer, configured, "registration")?;
+    let registered = json_capped(client.post(endpoint.as_str()).timeout(remaining(deadline)?).json(&json!({"client_name":"Mercury","redirect_uris":[redirect],
         "grant_types":["authorization_code","refresh_token"],"response_types":["code"],"token_endpoint_auth_method":"none"})).send().await?
-        .error_for_status().context("Client registration was refused")?.json().await?;
+        .error_for_status().context("Client registration was refused")?).await?;
     let client_id = registered["client_id"].as_str().context("Registration returned no client_id")?.to_owned();
     let secret = registered["client_secret"].as_str().filter(|v| !v.is_empty()).map(str::to_owned);
     Ok((client_id, secret))
 }
 
-fn authorization_url(meta: &Value, client_id: &str, redirect: &str, verifier: &str, state: &str, resource: &str) -> Result<Url> {
-    let mut authorize = https(meta["authorization_endpoint"].as_str().context("No authorization endpoint")?)?;
+fn authorization_url(meta: &Value, issuer: &Url, configured: &Url, client_id: &str, redirect: &str, verifier: &str, state: &str, resource: &str) -> Result<Url> {
+    let mut authorize = validate_discovered_endpoint(
+        meta["authorization_endpoint"].as_str().context("No authorization endpoint")?,
+        issuer,
+        configured,
+        "authorization",
+    )?;
     authorize.query_pairs_mut().append_pair("response_type", "code").append_pair("client_id", client_id).append_pair("redirect_uri", redirect)
         .append_pair("code_challenge", &s256(verifier)).append_pair("code_challenge_method", "S256").append_pair("state", state).append_pair("resource", resource);
     if let Some(scopes) = meta["scopes_supported"].as_array().filter(|s| !s.is_empty()) {
@@ -239,12 +421,15 @@ fn validated_client_redirect(uri: &str) -> std::result::Result<String, FlowError
         "client_redirect_uri must be a loopback http URL like http://127.0.0.1:<port>/callback".to_owned());
     let parsed = Url::parse(uri.trim()).map_err(|_| invalid())?;
     let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
-    if parsed.scheme() != "http" || !matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1")
+    if parsed.scheme() != "http" || !is_loopback_url(&parsed)
         || parsed.port().is_none() || !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(invalid());
     }
     let path = if parsed.path().is_empty() { "/callback" } else { parsed.path() };
-    let host = if host.contains(':') { format!("[{host}]") } else { host };
+    // `host_str` for an IPv6 host includes the brackets; strip them so
+    // the re-bracketing below does not double them.
+    let host = host.trim_matches(|c| c == '[' || c == ']');
+    let host = if host.contains(':') { format!("[{host}]") } else { host.to_owned() };
     Ok(format!("http://{host}:{}{path}", parsed.port().unwrap()))
 }
 
@@ -252,16 +437,26 @@ fn validated_client_redirect(uri: &str) -> std::result::Result<String, FlowError
 pub async fn sign_in(data: &Path, server: &str, url: &str, open: impl Fn(&str)) -> Result<()> {
     let client = client()?;
     let server_url = https(url)?;
-    let (meta, _issuer) = discover(&client, &server_url).await?;
+    // One aggregate deadline bounds discovery, registration, and the
+    // token exchange of this sign-in.
+    let deadline = std::time::Instant::now() + DISCOVERY_BUDGET;
+    let (meta, issuer) = discover_until(&client, &server_url, deadline).await?;
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let redirect = format!("http://127.0.0.1:{}/callback", listener.local_addr()?.port());
-    let (client_id, client_secret) = register_client(&client, &meta, &redirect).await?;
+    let (client_id, client_secret) = register_client(&client, &meta, &issuer, &server_url, &redirect, deadline).await?;
     let (verifier, state) = (random(32), random(16));
-    let authorize = authorization_url(&meta, &client_id, &redirect, &verifier, &state, server_url.as_str())?;
+    let authorize = authorization_url(&meta, &issuer, &server_url, &client_id, &redirect, &verifier, &state, server_url.as_str())?;
     open(authorize.as_str());
     let expected = state.clone();
     let code = tokio::task::spawn_blocking(move || wait_for_code(listener, &expected)).await??;
-    let token_endpoint = https(meta["token_endpoint"].as_str().context("No token endpoint")?)?;
+    // Re-validate at the point of use against the discovered issuer.
+    let token_endpoint = validate_discovered_endpoint(
+        meta["token_endpoint"].as_str().context("No token endpoint")?,
+        &issuer,
+        &server_url,
+        "token",
+    )?;
+    validate_dns_real(std::slice::from_ref(&token_endpoint), &server_url).await?;
     // A secret the provider issued at registration is presented with
     // client_secret_post; with no registered secret none is sent.
     let mut form: Vec<(&str, &str)> = vec![("grant_type", "authorization_code"), ("code", code.as_str()), ("redirect_uri", redirect.as_str()),
@@ -270,7 +465,8 @@ pub async fn sign_in(data: &Path, server: &str, url: &str, open: impl Fn(&str)) 
         form.push(("client_secret", secret));
         form.push(("token_endpoint_auth_method", "client_secret_post"));
     }
-    let tokens: Value = client.post(token_endpoint.as_str()).form(&form).send().await?.error_for_status().context("Token exchange failed")?.json().await?;
+    let exchange_deadline = std::time::Instant::now() + DISCOVERY_BUDGET;
+    let tokens: Value = json_capped(client.post(token_endpoint.as_str()).timeout(remaining(exchange_deadline)?).form(&form).send().await?.error_for_status().context("Token exchange failed")?).await?;
     let access = tokens["access_token"].as_str().context("No access token")?;
     let path = token_path(data, server);
     std::fs::create_dir_all(data)?;
@@ -399,7 +595,15 @@ struct PendingFlow {
     verifier: String,
     expected_state: String,
     auth_url: String,
-    issuer_origin: String,
+    /// Full normalized discovered issuer (path included) for exact
+    /// `iss` binding at callback time.
+    issuer: String,
+    /// Stored credential shape captured at start; the persist CAS
+    /// requires the live store entry to still match it exactly.
+    credential_snapshot: crate::mcp_store::CredentialSnapshot,
+    /// Whether the caller explicitly authorized replacing an existing
+    /// credential when this flow was reserved.
+    replace: bool,
     expires_at: i64,
     status: FlowStatus,
     error: Option<String>,
@@ -410,9 +614,16 @@ struct PendingFlow {
 
 impl PendingFlow {
     fn clear_secrets(&mut self) {
+        // The engine has no zeroize dependency, so secret material is
+        // dropped here rather than scrubbed; `clear` also releases the
+        // authorization URL (which carries PKCE/state material in its
+        // query) on every terminal transition.
         self.verifier.clear();
         self.client_secret = None;
         self.expected_state.clear();
+        self.auth_url.clear();
+        self.credential_snapshot.token = None;
+        self.credential_snapshot.authorization_header = None;
     }
 
     fn fail(&mut self, message: String) {
@@ -436,9 +647,15 @@ fn attempt_failure(flow: &mut PendingFlow, error: FlowError) -> FlowError {
     error
 }
 
-/// Whether a callback `iss` binds to the discovered issuer by origin.
-fn iss_matches(iss: &str, issuer_origin: &str) -> bool {
-    Url::parse(iss).is_ok_and(|url| url.origin().ascii_serialization() == issuer_origin)
+/// Whether a callback `iss` binds exactly to the discovered issuer:
+/// full normalized URL equality (path included, trailing slash and
+/// default port normalized away by parsing), never origin-only.
+fn iss_matches(iss: &str, issuer: &str) -> bool {
+    Url::parse(iss).is_ok_and(|url| {
+        url.username().is_empty()
+            && url.password().is_none()
+            && normalized_issuer(&url) == issuer.trim_end_matches('/')
+    })
 }
 
 /// Bounded in-memory registry of named-server OAuth flows. See the module
@@ -467,8 +684,17 @@ impl Flows {
     /// session-not-found at the flow's expires_at. Called on start, like
     /// the stock registry.
     fn purge(&self, now: i64) {
+        self.purge_except(now, None);
+    }
+
+    /// [`Flows::purge`] keeping one flow (the poll/cancel/callback
+    /// target) so entry-point purges never remove the flow being
+    /// operated on before its own expiry handling runs.
+    fn purge_except(&self, now: i64, keep: Option<&str>) {
         let mut flows = self.lock();
-        flows.retain(|_, flow| flow.status.is_terminal() || flow.expires_at > now);
+        flows.retain(|id, flow| {
+            Some(id.as_str()) == keep || flow.status.is_terminal() || flow.expires_at > now
+        });
         self.evict_terminal(&mut flows);
         while flows.len() >= MAX_RETAINED_FLOWS {
             if self.evict_oldest_terminal(&mut flows).is_none() {
@@ -510,6 +736,8 @@ impl Flows {
         &self,
         server_name: &str,
         resource: String,
+        credential_snapshot: crate::mcp_store::CredentialSnapshot,
+        replace: bool,
         now: i64,
     ) -> std::result::Result<String, FlowError> {
         let mut flows = self.lock();
@@ -542,7 +770,9 @@ impl Flows {
                 verifier: String::new(),
                 expected_state: String::new(),
                 auth_url: String::new(),
-                issuer_origin: String::new(),
+                issuer: String::new(),
+                credential_snapshot,
+                replace,
                 expires_at: now + FLOW_TTL_SECONDS,
                 status: FlowStatus::Starting,
                 error: None,
@@ -573,6 +803,31 @@ impl Flows {
                 true
             }
             _ => false,
+        }
+    }
+}
+
+/// Removes a still-`Starting` placeholder when the owning start future
+/// is dropped mid-discovery or mid-registration, so an abandoned start
+/// cannot leak the server's one-flow slot or a pending-capacity slot
+/// until expiry. Disarmed once the flow reaches `Pending` (the rollback
+/// it performs is a no-op for any non-`Starting` flow regardless).
+struct StartingGuard<'a> {
+    flows: &'a Flows,
+    session_id: String,
+    armed: bool,
+}
+
+impl StartingGuard<'_> {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StartingGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flows.rollback_placeholder(&self.session_id);
         }
     }
 }
@@ -617,45 +872,65 @@ impl Flows {
                 ));
             }
         };
-        if !replace && (!server.enabled || server.has_token() || server.env_token) {
+        // `auth() == "bearer"` also covers a credential held only as a
+        // stored Authorization header (Basic, or a `Bearer ${VAR}`
+        // template), which `has_token`/`env_token` alone would miss and
+        // the persist would silently strip.
+        if !replace && (!server.enabled || server.has_token() || server.env_token || server.auth() == "bearer") {
             return Err(FlowError::CredentialClobber);
         }
         let server_url = https(&server.url).map_err(|error| FlowError::Discovery(error.to_string()))?;
+        // Snapshot the stored credential shape before reserving, from
+        // the same raw view the persist CAS will compare against.
+        let credential_snapshot = crate::connector::credential_snapshot(root, name)
+            .map_err(|error| FlowError::Discovery(error.to_string()))?
+            .ok_or_else(|| FlowError::ServerNotFound(name.to_owned()))?;
         self.purge(now);
         // Atomic reserve: the placeholder is visible to concurrent starts
         // (and counts against the caps) from this lock acquisition on.
-        let session_id = self.reserve(name, server_url.to_string(), now)?;
+        let session_id = self.reserve(name, server_url.to_string(), credential_snapshot, replace, now)?;
+        // If this future is dropped mid-discovery, the guard removes
+        // the still-`Starting` placeholder instead of leaking it.
+        let mut guard = StartingGuard { flows: self, session_id: session_id.clone(), armed: true };
         let prepared = async {
             let http = client().map_err(|error| FlowError::Discovery(error.to_string()))?;
-            let (meta, issuer) = discover(&http, &server_url)
+            // Discovery and registration share one aggregate deadline.
+            let deadline = began + DISCOVERY_BUDGET;
+            let (meta, issuer) = discover_until(&http, &server_url, deadline)
                 .await
                 .map_err(|error| FlowError::Discovery(error.to_string()))?;
-            let token_endpoint = meta["token_endpoint"]
-                .as_str()
-                .filter(|endpoint| https(endpoint).is_ok())
-                .map(str::to_owned)
-                .context("No token endpoint")
-                .map_err(|error: anyhow::Error| FlowError::Discovery(error.to_string()))?;
-            let (client_id, client_secret) = register_client(&http, &meta, &redirect)
+            // Re-validate the token endpoint at this point of use
+            // against the discovered issuer (not merely "usable URL").
+            let token_endpoint = validate_discovered_endpoint(
+                meta["token_endpoint"].as_str().context("No token endpoint").map_err(|error: anyhow::Error| FlowError::Discovery(error.to_string()))?,
+                &issuer,
+                &server_url,
+                "token",
+            )
+            .map_err(|error| FlowError::Discovery(error.to_string()))?;
+            validate_dns_real(std::slice::from_ref(&token_endpoint), &server_url)
+                .await
+                .map_err(|error| FlowError::Discovery(error.to_string()))?;
+            let (client_id, client_secret) = register_client(&http, &meta, &issuer, &server_url, &redirect, deadline)
                 .await
                 .map_err(|error| FlowError::Discovery(error.to_string()))?;
             let (verifier, state) = (random(32), random(32));
-            let auth_url = authorization_url(&meta, &client_id, &redirect, &verifier, &state, server_url.as_str())
+            let auth_url = authorization_url(&meta, &issuer, &server_url, &client_id, &redirect, &verifier, &state, server_url.as_str())
                 .map(|url| url.to_string())
                 .map_err(|error| FlowError::Discovery(error.to_string()))?;
             Ok::<_, FlowError>((
                 client_id,
                 client_secret,
-                token_endpoint,
+                token_endpoint.to_string(),
                 redirect,
                 verifier,
                 state,
                 auth_url,
-                issuer.origin().ascii_serialization(),
+                normalized_issuer(&issuer),
             ))
         }
         .await;
-        let (client_id, client_secret, token_endpoint, redirect, verifier, state, auth_url, issuer_origin) =
+        let (client_id, client_secret, token_endpoint, redirect, verifier, state, auth_url, issuer) =
             match prepared {
                 Ok(prepared) => prepared,
                 Err(error) => {
@@ -683,9 +958,10 @@ impl Flows {
         flow.verifier = verifier;
         flow.expected_state = state;
         flow.auth_url = auth_url.clone();
-        flow.issuer_origin = issuer_origin;
+        flow.issuer = issuer;
         flow.expires_at = expires_at;
         flow.status = FlowStatus::Pending;
+        guard.disarm();
         Ok(StartedFlow { session_id, auth_url, expires_at })
     }
 
@@ -696,6 +972,7 @@ impl Flows {
     }
 
     fn poll_at(&self, session_id: &str, name: &str, now: i64) -> FlowSnapshot {
+        self.purge_except(now, Some(session_id));
         let mut flows = self.lock();
         let Some(flow) = flows.get_mut(session_id) else {
             return FlowSnapshot {
@@ -746,6 +1023,7 @@ impl Flows {
     }
 
     fn cancel_at(&self, session_id: &str, name: &str, now: i64) -> CancelOutcome {
+        self.purge_except(now, Some(session_id));
         let mut flows = self.lock();
         let Some(flow) = flows.get_mut(session_id) else {
             return CancelOutcome {
@@ -782,17 +1060,18 @@ impl Flows {
     /// the state and issuer bindings and expiry, exchange the code at the
     /// provider's token endpoint, and on success persist the access token
     /// as the named server's single sealed store credential
-    /// ([`crate::connector::set_server_api_key_if_url_matches`], which also
-    /// drops any stored Authorization header and only writes when the
-    /// stored server URL is still the flow's snapshot). A wrong state or
+    /// ([`crate::connector::set_server_api_key_if_snapshot_matches`],
+    /// which also drops any stored Authorization header and only writes
+    /// when the stored entry still matches the flow's credential
+    /// snapshot exactly). A wrong state or
     /// issuer is refused without consuming the flow, but counts toward a
     /// small attempt budget that fails the flow. A well-formed callback
     /// moves the flow to `Exchanging` before the network exchange, so a
     /// replay is refused even when the exchange itself fails; a cancel or
-    /// expiry landing during the exchange wins — the flow is re-checked
-    /// under the lock before persisting and the token is never saved for a
-    /// flow that is no longer exchanging. Authorized is finalized only
-    /// from `Exchanging` after a successful persist.
+    /// expiry landing during the exchange wins — the status and expiry
+    /// re-check, the persist, and the Authorized transition are atomic
+    /// under one lock acquisition, so the token is never saved for a
+    /// flow that is no longer exchanging.
     pub async fn callback(
         &self,
         root: &Path,
@@ -817,6 +1096,8 @@ impl Flows {
         iss: Option<&str>,
         now: i64,
     ) -> std::result::Result<(), FlowError> {
+        let began = std::time::Instant::now();
+        self.purge_except(now, Some(session_id));
         // Phase one (under the lock): bind the callback to this flow. The
         // flow is consumed and moved to Exchanging before any network
         // exchange so a replay loses and a mid-exchange cancel is visible.
@@ -843,7 +1124,7 @@ impl Flows {
                 return Err(FlowError::AlreadyReceived);
             }
             if let Some(given) = iss.filter(|value| !value.is_empty())
-                && !iss_matches(given, &flow.issuer_origin)
+                && !iss_matches(given, &flow.issuer)
             {
                 return Err(attempt_failure(flow, FlowError::IssMismatch));
             }
@@ -869,21 +1150,52 @@ impl Flows {
                 flow.fail(message.clone());
                 return Err(FlowError::ProviderError(message));
             };
+            // Re-validate the stored token endpoint at this point of
+            // use against the discovered issuer and the configured
+            // server URL before any network exchange.
+            let issuer_url = Url::parse(&flow.issuer).ok();
+            let configured_url = Url::parse(&flow.resource).ok();
+            let validated_endpoint = match (issuer_url, configured_url) {
+                (Some(issuer_url), Some(configured_url)) => {
+                    validate_discovered_endpoint(&flow.token_endpoint, &issuer_url, &configured_url, "token").ok()
+                }
+                _ => None,
+            };
+            let Some(validated_endpoint) = validated_endpoint else {
+                flow.fail(FlowError::ExchangeFailed.to_string());
+                return Err(FlowError::ExchangeFailed);
+            };
             flow.status = FlowStatus::Exchanging;
             (
-                flow.token_endpoint.clone(),
+                validated_endpoint,
                 flow.client_id.clone(),
                 flow.client_secret.clone(),
                 flow.redirect_uri.clone(),
                 flow.verifier.clone(),
                 flow.resource.clone(),
+                flow.credential_snapshot.clone(),
+                flow.replace,
                 code.to_owned(),
             )
         };
-        let (token_endpoint, client_id, client_secret, redirect_uri, verifier, resource, code) = exchange;
+        let (token_endpoint, client_id, client_secret, redirect_uri, verifier, resource, credential_snapshot, _flow_replace, code) = exchange;
         // Phase two: exchange the code. Failures land in the flow as the
         // static exchange message while it is still exchanging; provider
         // bodies are never surfaced.
+        // Point-of-use DNS re-check of the validated endpoint host for
+        // public configured servers (a no-op allowance for loopback).
+        let dns_ok = match Url::parse(&resource) {
+            Ok(configured_url) => {
+                validate_dns_real(std::slice::from_ref(&token_endpoint), &configured_url).await.is_ok()
+            }
+            Err(_) => false,
+        };
+        if !dns_ok {
+            if self.fail_if_exchanging(session_id, FlowError::ExchangeFailed.to_string()) {
+                return Err(FlowError::ExchangeFailed);
+            }
+            return Err(FlowError::Ended);
+        }
         let access_token = exchange_code(
             &token_endpoint,
             &client_id,
@@ -892,6 +1204,7 @@ impl Flows {
             &verifier,
             &resource,
             &code,
+            began + DISCOVERY_BUDGET,
         )
         .await;
         let access_token = match access_token {
@@ -903,15 +1216,6 @@ impl Flows {
                 return Err(FlowError::Ended);
             }
         };
-        // Before persisting, re-lock and require the flow to still be
-        // exchanging: a cancel or expiry that landed mid-exchange aborts
-        // here and the token is not persisted.
-        {
-            let flows = self.lock();
-            if !flows.get(session_id).is_some_and(|flow| flow.status == FlowStatus::Exchanging) {
-                return Err(FlowError::Ended);
-            }
-        }
         // Pre-validate token normalization at finalize time so a token the
         // store would refuse fails the flow instead of authorizing it.
         let access_token = match crate::mcp_store::normalize_credential(&access_token) {
@@ -923,46 +1227,45 @@ impl Flows {
                 return Err(FlowError::Ended);
             }
         };
-        // Persist through the compare-and-set store path: the token is
-        // written only if the named entry's URL is still the flow's
-        // snapshot resource, decided inside the store lock.
-        let root = root.to_owned();
-        let name = name.to_owned();
-        let resource_for_store = resource.clone();
-        let saved = tokio::task::spawn_blocking(move || {
-            crate::connector::set_server_api_key_if_url_matches(&root, &name, &access_token, &resource_for_store)
-        })
-        .await;
-        let persisted = match saved {
-            Ok(Ok(Some(_))) => true,
-            Ok(Ok(None)) => {
-                if self.fail_if_exchanging(session_id, FlowError::ServerChanged.to_string()) {
-                    return Err(FlowError::ServerChanged);
-                }
-                return Err(FlowError::Ended);
-            }
-            _ => {
-                if self.fail_if_exchanging(session_id, FlowError::PersistFailed.to_string()) {
-                    return Err(FlowError::PersistFailed);
-                }
-                return Err(FlowError::Ended);
-            }
+        // Atomic finalize: the status check, a fresh expiry check, the
+        // synchronous snapshot CAS persist, and the Authorized
+        // transition all happen under one Flows lock acquisition, so a
+        // cancel or expiry cannot land between check and persist. A
+        // cancel attempted during the persist blocks on this lock and
+        // then observes the authorized flow; an exchange that crossed
+        // the flow expiry fails here with the token unpersisted. The
+        // snapshot CAS is exact whether or not `replace` authorized
+        // overwriting the credential present at start: anything
+        // installed after the snapshot is a different credential shape.
+        let persist_now = now + began.elapsed().as_secs() as i64;
+        let mut flows = self.lock();
+        let Some(flow) = flows.get_mut(session_id) else {
+            return Err(FlowError::Ended);
         };
-        debug_assert!(persisted);
-        // Finalize Authorized only from Exchanging after the persist.
-        let finalized = {
-            let mut flows = self.lock();
-            match flows.get_mut(session_id) {
-                Some(flow) if flow.status == FlowStatus::Exchanging => {
-                    flow.status = FlowStatus::Authorized;
-                    flow.error = None;
-                    flow.clear_secrets();
-                    true
-                }
-                _ => false,
+        if flow.status != FlowStatus::Exchanging {
+            return Err(FlowError::Ended);
+        }
+        if flow.expired(persist_now) {
+            flow.fail(FlowError::Expired.to_string());
+            return Err(FlowError::Expired);
+        }
+        debug_assert_eq!(flow.credential_snapshot, credential_snapshot);
+        match crate::connector::set_server_api_key_if_snapshot_matches(root, name, &access_token, &credential_snapshot) {
+            Ok(Some(_)) => {
+                flow.status = FlowStatus::Authorized;
+                flow.error = None;
+                flow.clear_secrets();
+                Ok(())
             }
-        };
-        if finalized { Ok(()) } else { Err(FlowError::Ended) }
+            Ok(None) => {
+                flow.fail(FlowError::ServerChanged.to_string());
+                Err(FlowError::ServerChanged)
+            }
+            Err(_) => {
+                flow.fail(FlowError::PersistFailed.to_string());
+                Err(FlowError::PersistFailed)
+            }
+        }
     }
 }
 
@@ -972,15 +1275,15 @@ fn provider_error_message(error: &str) -> String {
 }
 
 async fn exchange_code(
-    token_endpoint: &str,
+    endpoint: &Url,
     client_id: &str,
     client_secret: Option<&str>,
     redirect_uri: &str,
     verifier: &str,
     resource: &str,
     code: &str,
+    deadline: std::time::Instant,
 ) -> std::result::Result<String, ()> {
-    let endpoint = https(token_endpoint).map_err(|_| ())?;
     let mut form: Vec<(&str, &str)> = vec![
         ("grant_type", "authorization_code"),
         ("code", code),
@@ -998,6 +1301,7 @@ async fn exchange_code(
     let response = client()
         .map_err(|_| ())?
         .post(endpoint.as_str())
+        .timeout(remaining(deadline).map_err(|_| ())?)
         .form(&form)
         .send()
         .await
@@ -1005,7 +1309,7 @@ async fn exchange_code(
     if !response.status().is_success() {
         return Err(());
     }
-    let tokens: Value = response.json().await.map_err(|_| ())?;
+    let tokens: Value = json_capped(response).await.map_err(|_| ())?;
     tokens["access_token"]
         .as_str()
         .filter(|token| !token.is_empty())
@@ -1111,7 +1415,7 @@ pub(crate) async fn authorization(data: &Path, server: &str) -> Result<Option<Au
     let response = client()?.post(endpoint.as_str()).form(&[("grant_type", "refresh_token"), ("refresh_token", refresh.as_str()),
         ("client_id", state["client_id"].as_str().unwrap_or_default()), ("resource", state["resource"].as_str().unwrap_or_default())]).send().await?;
     if !response.status().is_success() { return Ok(None); }
-    let tokens: Value = response.json().await?;
+    let tokens: Value = json_capped(response).await?;
     // A reply without a token leaves the saved refresh token to be tried again next time.
     if !tokens["access_token"].is_string() { return Ok(None); }
     state["access_token"] = tokens["access_token"].clone();
@@ -1531,6 +1835,10 @@ mod tests {
             "https://169.254.169.254/latest/token",
             "https://[fd00::1]/token",
             "https://[fe80::1]/token",
+            "https://[::ffff:127.0.0.1]/token",
+            "https://[::ffff:10.0.0.1]/token",
+            "https://[::ffff:169.254.169.254]/token",
+            "https://[2001:db8::1]/token",
             "http://auth.example.com/token",
             "https://user@auth.example.com/token",
         ] {
@@ -1653,7 +1961,15 @@ mod tests {
                 verifier: String::new(),
                 expected_state: String::new(),
                 auth_url: "http://127.0.0.1/authorize".to_owned(),
-                issuer_origin: String::new(),
+                issuer: String::new(),
+                credential_snapshot: crate::mcp_store::CredentialSnapshot {
+                    url: String::new(),
+                    token: None,
+                    env_token: false,
+                    enabled: true,
+                    authorization_header: None,
+                },
+                replace: false,
                 expires_at,
                 status,
                 error: None,
@@ -1753,9 +2069,18 @@ mod tests {
         assert!(matches!(refused, FlowError::IssMismatch), "{refused:?}");
         assert_eq!(flows.poll(&started.session_id, "files").status, "pending");
         assert!(!crate::connector::server(data.path(), "files").unwrap().unwrap().has_token());
-        // The matching issuer origin (path ignored) completes the flow.
-        flows
+        // Same origin but a different path is a different issuer: exact
+        // `iss` binding refuses it without consuming the flow.
+        let wrong_path = flows
             .callback(data.path(), &started.session_id, "files", Some("code-1"), Some(&state), None, Some(&format!("{base}/some/path")))
+            .await
+            .unwrap_err();
+        assert!(matches!(wrong_path, FlowError::IssMismatch), "{wrong_path:?}");
+        assert_eq!(flows.poll(&started.session_id, "files").status, "pending");
+        // The exact discovered issuer (trailing slash normalized away)
+        // completes the flow.
+        flows
+            .callback(data.path(), &started.session_id, "files", Some("code-1"), Some(&state), None, Some(&format!("{base}/")))
             .await
             .unwrap();
         assert_eq!(flows.poll(&started.session_id, "files").status, "approved");
@@ -1891,6 +2216,499 @@ mod tests {
             "{snapshot:?}"
         );
         assert!(!crate::connector::server(data.path(), "files").unwrap().unwrap().has_token());
+    }
+
+    #[tokio::test]
+    async fn oauth_header_only_credential_is_refused_without_replace_and_never_clobbered() {
+        let data = tempfile::tempdir().unwrap();
+        std::fs::write(data.path().join(".sealed-in-tests"), "").unwrap();
+        let (base, _exchanges) = oauth_stub_provider().await;
+        let root = data.path();
+        // Authorization-header-only credentials: a Basic header and a
+        // Bearer template. Neither has a stored/env token, yet both
+        // present a credential (`auth() == "bearer"`) the persist step
+        // would strip, so start must refuse without `replace`.
+        for (name, header) in [
+            ("basic", "Basic basic-secret"),
+            ("template", "Bearer ${MERCURY_TEST_TOKEN}"),
+        ] {
+            let headers = std::collections::BTreeMap::from([( "authorization".to_owned(), header.to_owned())]);
+            crate::connector::add_server(root, name, &format!("{base}/mcp"), headers, None, true).unwrap();
+            let stored = crate::connector::server(root, name).unwrap().unwrap();
+            assert!(!stored.has_token() && !stored.env_token, "{name} has no token credential");
+            assert_eq!(stored.auth(), "bearer", "{name} presents a header credential");
+            let flows = Flows::default();
+            let refused = flows
+                .start(root, name, Some("http://127.0.0.1:40123/callback"), false)
+                .await
+                .unwrap_err();
+            assert!(matches!(refused, FlowError::CredentialClobber), "{name}: {refused:?}");
+            assert_eq!(flows.lock().len(), 0, "{name}: refused starts reserve no flow");
+            // The header survived the refused start untouched.
+            let after = crate::connector::server(root, name).unwrap().unwrap();
+            assert_eq!(
+                crate::secret::unseal(&after.headers["authorization"]).unwrap(),
+                header,
+                "{name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn oauth_credential_installed_mid_flow_is_not_clobbered_by_callback() {
+        let data = tempfile::tempdir().unwrap();
+        std::fs::write(data.path().join(".sealed-in-tests"), "").unwrap();
+        let (base, _exchanges) = oauth_stub_provider().await;
+        let root = data.path();
+        oauth_named_server(root, &format!("{base}/mcp"));
+        crate::connector::add_server(root, "header2", &format!("{base}/mcp"), std::collections::BTreeMap::new(), None, true).unwrap();
+        let flows = Flows::default();
+        let redirect = Some("http://127.0.0.1:40123/callback");
+
+        // A token installed at the same URL after start survives the
+        // callback: the snapshot CAS refuses the stale persist.
+        let started = flows.start(root, "files", redirect, false).await.unwrap();
+        let state = oauth_state(&started.auth_url);
+        crate::connector::set_server_api_key(root, "files", "installed-mid-flow").unwrap();
+        let refused = flows
+            .callback(root, &started.session_id, "files", Some("code-1"), Some(&state), None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(refused, FlowError::ServerChanged), "{refused:?}");
+        let stored = crate::connector::server(root, "files").unwrap().unwrap();
+        assert_eq!(
+            crate::secret::unseal(stored.token.as_deref().unwrap()).unwrap(),
+            "installed-mid-flow",
+            "the mid-flow credential must not be clobbered"
+        );
+        assert_eq!(flows.poll(&started.session_id, "files").status, "error");
+
+        // Same for an Authorization header installed mid-flow.
+        let started = flows.start(root, "header2", redirect, false).await.unwrap();
+        let state = oauth_state(&started.auth_url);
+        crate::mcp_store::mutate(root, || crate::connector::servers(root), |servers| {
+            let entry = servers.iter_mut().find(|server| server.name == "header2").unwrap();
+            entry.headers.insert("authorization".to_owned(), "Basic mid-flow-secret".to_owned());
+            Ok(())
+        })
+        .unwrap();
+        let refused = flows
+            .callback(root, &started.session_id, "header2", Some("code-1"), Some(&state), None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(refused, FlowError::ServerChanged), "{refused:?}");
+        let stored = crate::connector::server(root, "header2").unwrap().unwrap();
+        assert!(!stored.has_token(), "no OAuth token may replace the mid-flow header");
+        assert_eq!(
+            crate::secret::unseal(&stored.headers["authorization"]).unwrap(),
+            "Basic mid-flow-secret",
+            "the mid-flow header must not be stripped by the stale persist"
+        );
+    }
+
+    #[test]
+    fn oauth_loopback_classification_is_unified() {
+        // `https()` (point-of-use scheme gate) and the client redirect
+        // validation share the one loopback definition.
+        for url in [
+            "http://127.0.0.1:9999/token",
+            "http://[::1]:9999/token",
+            "http://localhost:9999/token",
+            "http://app.localhost:9999/token",
+            "http://[::ffff:127.0.0.1]:9999/token",
+        ] {
+            assert!(https(url).is_ok(), "{url} must be accepted as loopback");
+        }
+        for url in ["ftp://127.0.0.1/token", "http://[::ffff:10.0.0.1]/token"] {
+            assert!(https(url).is_err(), "{url} must be refused");
+        }
+        assert_eq!(
+            validated_client_redirect("http://[::1]:40123/callback").unwrap(),
+            "http://[::1]:40123/callback"
+        );
+        assert!(validated_client_redirect("http://[::ffff:10.0.0.1]:40123/callback").is_err());
+    }
+
+    #[tokio::test]
+    async fn oauth_dns_steering_to_non_public_addresses_is_refused() {
+        use std::net::IpAddr;
+        let configured = Url::parse("https://mcp.example.com/mcp").unwrap();
+        let targets = vec![Url::parse("https://sneaky.example.com/token").unwrap()];
+        let loopback: Vec<IpAddr> = vec![IpAddr::from([127, 0, 0, 1])];
+        let refused = validate_dns_targets(&targets, &configured, |_host: String, _port: u16| {
+            let loopback = loopback.clone();
+            async move { Ok(loopback) }
+        })
+        .await;
+        assert!(refused.is_err(), "a hostname resolving to 127.0.0.1 must be refused");
+        let mapped: Vec<IpAddr> =
+            vec!["::ffff:127.0.0.1".parse().unwrap(), IpAddr::from([8, 8, 8, 8])];
+        let refused = validate_dns_targets(&targets, &configured, |_host: String, _port: u16| {
+            let mapped = mapped.clone();
+            async move { Ok(mapped) }
+        })
+        .await;
+        assert!(refused.is_err(), "any non-public address in the set refuses the host");
+        let public: Vec<IpAddr> = vec![
+            IpAddr::from([93, 184, 216, 34]),
+            "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap(),
+        ];
+        validate_dns_targets(&targets, &configured, |_host: String, _port: u16| {
+            let public = public.clone();
+            async move { Ok(public) }
+        })
+        .await
+        .unwrap();
+        // Mapped/ULA/link-local literals classify non-public directly.
+        for literal in [
+            "https://[::ffff:127.0.0.1]/token",
+            "https://[::ffff:10.0.0.1]/token",
+            "https://[fd00::1]/token",
+            "https://[fe80::1]/token",
+            "https://[2001:db8::1]/token",
+        ] {
+            assert!(
+                host_is_non_public(&Url::parse(literal).unwrap()),
+                "{literal} must be non-public"
+            );
+        }
+        assert!(!host_is_non_public(&Url::parse("https://[::ffff:8.8.8.8]/token").unwrap()));
+        // A loopback-configured server keeps its allowance: the resolver
+        // is never consulted.
+        let local = Url::parse("http://127.0.0.1:1234/mcp").unwrap();
+        validate_dns_targets(&targets, &local, |_host: String, _port: u16| async move {
+            std::result::Result::<Vec<IpAddr>, anyhow::Error>::Err(anyhow::anyhow!("must not be called"))
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn oauth_cancel_during_atomic_persist_cannot_split_token_and_status() {
+        let data = tempfile::tempdir().unwrap();
+        std::fs::write(data.path().join(".sealed-in-tests"), "").unwrap();
+        let (base, exchanges) = oauth_stub_provider().await;
+        oauth_named_server(data.path(), &format!("{base}/mcp"));
+        let flows = std::sync::Arc::new(Flows::default());
+        let started = flows
+            .start(data.path(), "files", Some("http://127.0.0.1:40123/callback"), false)
+            .await
+            .unwrap();
+        let state = oauth_state(&started.auth_url);
+        // Hold the store lock so the callback's persist blocks inside
+        // the CAS while holding the Flows lock.
+        let store_lock = crate::mcp_store::lock_store(data.path()).unwrap();
+        let root = data.path().to_owned();
+        let session_id = started.session_id.clone();
+        let exchanging = {
+            let flows = flows.clone();
+            let state = state.clone();
+            tokio::spawn(async move {
+                flows
+                    .callback(&root, &session_id, "files", Some("code-1"), Some(&state), None, None)
+                    .await
+            })
+        };
+        // Wait until the token endpoint answered, then let the callback
+        // reach the blocked persist.
+        for _ in 0..200 {
+            if exchanges.lock().unwrap().len() >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel_flows = flows.clone();
+        let cancel_session = started.session_id.clone();
+        std::thread::spawn(move || {
+            let outcome = cancel_flows.cancel(&cancel_session, "files");
+            let _ = tx.send((outcome.ok, outcome.status.map(str::to_owned)));
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            rx.try_recv().is_err(),
+            "cancel must block on the atomic persist instead of racing it"
+        );
+        drop(store_lock);
+        let result = exchanging.await.unwrap();
+        assert!(result.is_ok(), "{result:?}");
+        let (ok, status) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(ok && status.as_deref() == Some("approved"), "cancel observes the authorized flow");
+        let stored = crate::connector::server(data.path(), "files").unwrap().unwrap();
+        assert_eq!(
+            crate::secret::unseal(stored.token.as_deref().unwrap()).unwrap(),
+            "oauth-access",
+            "token stored and poll approved must agree"
+        );
+        assert_eq!(flows.poll(&started.session_id, "files").status, "approved");
+    }
+
+    #[tokio::test]
+    async fn oauth_exchange_crossing_expiry_finalizes_expired_without_persisting() {
+        let data = tempfile::tempdir().unwrap();
+        std::fs::write(data.path().join(".sealed-in-tests"), "").unwrap();
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let app = Router::new()
+            .route("/.well-known/oauth-protected-resource/mcp", get({ let i = base.clone(); move || async move { Json(json!({"authorization_servers":[i]})) } }))
+            .route("/.well-known/oauth-authorization-server", get({ let i = base.clone(); move || async move { Json(json!({"authorization_endpoint":format!("{i}/authorize"),"token_endpoint":format!("{i}/token"),"registration_endpoint":format!("{i}/register")})) } }))
+            .route("/register", post(|| async { Json(json!({"client_id":"c-1"})) }))
+            .route("/token", post({
+                let entered = entered.clone();
+                let release = release.clone();
+                move |_body: String| {
+                    let entered = entered.clone();
+                    let release = release.clone();
+                    async move {
+                        entered.notify_one();
+                        release.notified().await;
+                        Json(json!({"access_token":"oauth-access","expires_in":3600}))
+                    }
+                }
+            }));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        oauth_named_server(data.path(), &format!("{base}/mcp"));
+        let flows = std::sync::Arc::new(Flows::default());
+        // Flow expires at 1000 + TTL; the callback enters at 1899 and
+        // the gated exchange runs past the boundary.
+        let started = flows.start_at(data.path(), "files", Some("http://127.0.0.1:40123/callback"), false, 1_000).await.unwrap();
+        let state = oauth_state(&started.auth_url);
+        let root = data.path().to_owned();
+        let session_id = started.session_id.clone();
+        let exchanging = {
+            let flows = flows.clone();
+            tokio::spawn(async move {
+                flows
+                    .callback_at(&root, &session_id, "files", Some("code-1"), Some(&state), None, None, 1_000 + FLOW_TTL_SECONDS - 1)
+                    .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("token endpoint entered");
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        release.notify_one();
+        let result = exchanging.await.unwrap();
+        assert!(matches!(result, Err(FlowError::Expired)), "{result:?}");
+        assert!(
+            !crate::connector::server(data.path(), "files").unwrap().unwrap().has_token(),
+            "an exchange finalized after expiry must not persist"
+        );
+        let snapshot = flows.poll_at(&started.session_id, "files", 1_000 + FLOW_TTL_SECONDS + 5);
+        assert_eq!(snapshot.status, "error", "{snapshot:?}");
+        assert!(snapshot.error_message.as_deref().is_some_and(|m| m.contains("expired")), "{snapshot:?}");
+    }
+
+    #[tokio::test]
+    async fn oauth_oversized_bodies_are_refused_without_unbounded_reads() {
+        // The capped reader itself: a declared-oversized body is
+        // refused up front.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let huge = "x".repeat(MAX_OAUTH_JSON_BYTES + 1);
+        let small_huge = huge.clone();
+        let app = Router::new()
+            .route("/huge", get(move || { let h = small_huge.clone(); async move { h } }))
+            .route("/small", get(|| async { Json(json!({"ok": true})) }));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let http = client().unwrap();
+        let response = http.get(format!("{base}/huge")).send().await.unwrap();
+        let error = json_capped(response).await.unwrap_err();
+        assert!(error.to_string().contains("too large"), "{error}");
+        let response = http.get(format!("{base}/small")).send().await.unwrap();
+        assert_eq!(json_capped(response).await.unwrap()["ok"], true);
+
+        // End to end: an oversized token body fails the exchange and
+        // persists nothing.
+        let data = tempfile::tempdir().unwrap();
+        std::fs::write(data.path().join(".sealed-in-tests"), "").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base2 = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let huge2 = "x".repeat(MAX_OAUTH_JSON_BYTES + 1);
+        let app = Router::new()
+            .route("/.well-known/oauth-protected-resource/mcp", get({ let i = base2.clone(); move || async move { Json(json!({"authorization_servers":[i]})) } }))
+            .route("/.well-known/oauth-authorization-server", get({ let i = base2.clone(); move || async move { Json(json!({"authorization_endpoint":format!("{i}/authorize"),"token_endpoint":format!("{i}/token"),"registration_endpoint":format!("{i}/register")})) } }))
+            .route("/register", post(|| async { Json(json!({"client_id":"c-1"})) }))
+            .route("/token", post(move || { let h = huge2.clone(); async move { h } }));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        oauth_named_server(data.path(), &format!("{base2}/mcp"));
+        let flows = Flows::default();
+        let started = flows.start(data.path(), "files", Some("http://127.0.0.1:40123/callback"), false).await.unwrap();
+        let state = oauth_state(&started.auth_url);
+        let refused = flows
+            .callback(data.path(), &started.session_id, "files", Some("code-1"), Some(&state), None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(refused, FlowError::ExchangeFailed), "{refused:?}");
+        assert!(!crate::connector::server(data.path(), "files").unwrap().unwrap().has_token());
+    }
+
+    #[tokio::test]
+    async fn oauth_oversized_discovery_body_is_refused() {
+        let data = tempfile::tempdir().unwrap();
+        std::fs::write(data.path().join(".sealed-in-tests"), "").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let huge = "x".repeat(MAX_OAUTH_JSON_BYTES + 1);
+        let app = Router::new().route(
+            "/.well-known/oauth-protected-resource/mcp",
+            get(move || { let h = huge.clone(); async move { h } }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        oauth_named_server(data.path(), &format!("{base}/mcp"));
+        let flows = Flows::default();
+        let refused = flows
+            .start(data.path(), "files", Some("http://127.0.0.1:40123/callback"), false)
+            .await
+            .unwrap_err();
+        assert!(matches!(refused, FlowError::Discovery(_)), "{refused:?}");
+        assert_eq!(flows.lock().len(), 0, "a refused start reserves no flow");
+    }
+
+    #[tokio::test]
+    async fn oauth_metadata_issuer_mismatch_is_refused() {
+        let data = tempfile::tempdir().unwrap();
+        std::fs::write(data.path().join(".sealed-in-tests"), "").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let app = Router::new()
+            .route("/.well-known/oauth-protected-resource/mcp", get({ let i = base.clone(); move || async move { Json(json!({"authorization_servers":[i]})) } }))
+            .route("/.well-known/oauth-authorization-server", get({ let i = base.clone(); move || async move {
+                Json(json!({"issuer":format!("{i}/elsewhere"),"authorization_endpoint":format!("{i}/authorize"),"token_endpoint":format!("{i}/token"),"registration_endpoint":format!("{i}/register")}))
+            } }))
+            .route("/register", post(|| async { Json(json!({"client_id":"c-1"})) }));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        oauth_named_server(data.path(), &format!("{base}/mcp"));
+        let flows = Flows::default();
+        let refused = flows
+            .start(data.path(), "files", Some("http://127.0.0.1:40123/callback"), false)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(refused, FlowError::Discovery(ref message) if message.contains("issuer")),
+            "{refused:?}"
+        );
+        assert_eq!(flows.lock().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn oauth_dropped_start_releases_the_reserved_placeholder() {
+        let data = tempfile::tempdir().unwrap();
+        std::fs::write(data.path().join(".sealed-in-tests"), "").unwrap();
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let app = Router::new()
+            .route("/.well-known/oauth-protected-resource/mcp", get({
+                let i = base.clone();
+                let entered = entered.clone();
+                let release = release.clone();
+                move || {
+                    let i = i.clone();
+                    let entered = entered.clone();
+                    let release = release.clone();
+                    async move {
+                        entered.notify_one();
+                        release.notified().await;
+                        Json(json!({"authorization_servers":[i]}))
+                    }
+                }
+            }))
+            .route("/.well-known/oauth-authorization-server", get({ let i = base.clone(); move || async move { Json(json!({"authorization_endpoint":format!("{i}/authorize"),"token_endpoint":format!("{i}/token"),"registration_endpoint":format!("{i}/register")})) } }))
+            .route("/register", post(|| async { Json(json!({"client_id":"c-1"})) }));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        oauth_named_server(data.path(), &format!("{base}/mcp"));
+        let flows = std::sync::Arc::new(Flows::default());
+        let first = {
+            let flows = flows.clone();
+            let root = data.path().to_owned();
+            tokio::spawn(async move {
+                flows.start(&root, "files", Some("http://127.0.0.1:40123/callback"), false).await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("discovery entered");
+        assert_eq!(flows.lock().len(), 1, "the Starting placeholder is reserved");
+        first.abort();
+        // The dropped start future's guard removes the placeholder.
+        for _ in 0..200 {
+            if flows.lock().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(flows.lock().len(), 0, "a dropped start must not leak its reservation");
+        release.notify_one();
+        let second = {
+            let flows = flows.clone();
+            let root = data.path().to_owned();
+            tokio::spawn(async move {
+                flows.start(&root, "files", Some("http://127.0.0.1:40123/callback"), false).await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("second discovery entered");
+        release.notify_one();
+        let started = second.await.unwrap().unwrap();
+        assert_eq!(flows.poll(&started.session_id, "files").status, "pending");
+    }
+
+    #[test]
+    fn oauth_entry_points_purge_expired_flows_and_terminal_flows_drop_secrets() {
+        fn flow(status: FlowStatus, expires_at: i64, seq: u64) -> PendingFlow {
+            PendingFlow {
+                server_name: "files".to_owned(),
+                resource: String::new(),
+                client_id: "c-1".to_owned(),
+                client_secret: Some("client-secret".to_owned()),
+                token_endpoint: "https://auth.example.com/token".to_owned(),
+                redirect_uri: String::new(),
+                verifier: "verifier-secret".to_owned(),
+                expected_state: "state-secret".to_owned(),
+                auth_url: "https://auth.example.com/authorize?state=state-secret".to_owned(),
+                issuer: String::new(),
+                credential_snapshot: crate::mcp_store::CredentialSnapshot {
+                    url: String::new(),
+                    token: Some("sealed-token".to_owned()),
+                    env_token: false,
+                    enabled: true,
+                    authorization_header: Some("sealed-header".to_owned()),
+                },
+                replace: false,
+                expires_at,
+                status,
+                error: None,
+                consumed: false,
+                attempts: 0,
+                seq,
+            }
+        }
+        let flows = Flows::default();
+        {
+            let mut held = flows.lock();
+            held.insert("old".to_owned(), flow(FlowStatus::Pending, 100, 1));
+            held.insert("live".to_owned(), flow(FlowStatus::Pending, 10_000, 2));
+        }
+        // Polling the live flow purges the expired bystander (entry-point
+        // purge), without touching the polled flow itself.
+        assert_eq!(flows.poll_at("live", "files", 5_000).status, "pending");
+        assert!(!flows.lock().contains_key("old"), "expired flow purged on poll entry");
+        // Cancelling drops the authorization URL and held secrets.
+        let outcome = flows.cancel_at("live", "files", 5_001);
+        assert!(outcome.ok);
+        let held = flows.lock();
+        let cancelled = held.get("live").unwrap();
+        assert!(cancelled.auth_url.is_empty(), "terminal flows retain no auth URL");
+        assert!(cancelled.verifier.is_empty() && cancelled.expected_state.is_empty());
+        assert!(cancelled.client_secret.is_none());
+        assert!(cancelled.credential_snapshot.token.is_none());
+        assert!(cancelled.credential_snapshot.authorization_header.is_none());
     }
 
     mod reqwest { pub fn blocking_get(url: &str) -> std::io::Result<()> {

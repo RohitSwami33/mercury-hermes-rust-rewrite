@@ -182,6 +182,62 @@ impl Server {
     }
 }
 
+/// The stored credential shape of one server entry, captured before a
+/// flow that may replace the credential begins. A conditional write
+/// compares the live entry against this snapshot inside the store lock,
+/// so a credential installed (or an entry disabled, re-pointed, or
+/// re-headed) after the snapshot is never clobbered by a stale writer
+/// that only checked the URL. Values are the at-rest stored forms
+/// (sealed token / sealed or template Authorization header), exactly as
+/// a raw store read presents them.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CredentialSnapshot {
+    pub url: String,
+    pub token: Option<String>,
+    pub env_token: bool,
+    pub enabled: bool,
+    pub authorization_header: Option<String>,
+}
+
+impl std::fmt::Debug for CredentialSnapshot {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CredentialSnapshot")
+            .field("url", &self.url)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("env_token", &self.env_token)
+            .field("enabled", &self.enabled)
+            .field(
+                "authorization_header",
+                &self.authorization_header.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+impl CredentialSnapshot {
+    pub fn of(server: &Server) -> Self {
+        Self {
+            url: server.url.clone(),
+            token: server.token.clone(),
+            env_token: server.env_token,
+            enabled: server.enabled,
+            authorization_header: server
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                .map(|(_, value)| value.clone()),
+        }
+    }
+
+    /// Whether `server` still carries exactly the snapshotted stored
+    /// credential shape (URL, sealed token, env-sourced flag, enabled
+    /// flag, and Authorization header presence and stored value).
+    pub fn matches(&self, server: &Server) -> bool {
+        *self == Self::of(server)
+    }
+}
+
 /// A server name becomes part of exposed tool names (`{name}__{tool}`), so it
 /// is restricted to a short tool-safe token.
 pub fn validate_name(name: &str) -> Result<String> {
