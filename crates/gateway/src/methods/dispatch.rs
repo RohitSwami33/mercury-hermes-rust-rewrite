@@ -463,10 +463,9 @@ impl Shared {
                     let calls = history.turns.iter().flat_map(|turn| &turn.entries).filter(|entry| matches!(entry, Entry::Assistant { .. })).count();
                     let compressions = history.active_summary().map_or(0, |summary| summary.compressions.max(1));
                     let dir = session.dir.clone();
-                    let records = blocking(move || mercury_engine::usage::read(&dir)).await?;
-                    let mut usage = usage_fields(model, &mercury_engine::usage::total(&records));
-                    // The lifetime the latest marked request asked for; later requests start from it.
-                    if let Some(tier) = records.iter().rev().find_map(|record| record.cache_ttl) {
+                    let summary = blocking(move || mercury_engine::usage::summary(&dir)).await?;
+                    let mut usage = usage_fields(model, &summary.total);
+                    if let Some(tier) = summary.latest_mark {
                         usage["cache_ttl"] = json!(tier);
                     }
                     for (key, value) in [("calls", json!(calls)), ("compressions", json!(compressions)), ("context_used", json!(used)),

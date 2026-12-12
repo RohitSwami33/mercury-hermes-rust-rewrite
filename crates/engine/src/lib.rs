@@ -589,10 +589,10 @@ impl Session {
             let machine_paced = self.scheduled || self.child;
             // Only adaptive chats need history. A missing or damaged ledger starts at five minutes.
             let earlier = match (self.settings.prompt_cache_ttl.as_str(), machine_paced) {
-                ("auto", false) => usage::read(&self.directory).unwrap_or_default(),
-                _ => Vec::new(),
+                ("auto", false) => usage::summary(&self.directory).unwrap_or_default(),
+                _ => usage::Summary::default(),
             };
-            options.cache_tier = prompt_cache::Tier::choose(&self.settings.prompt_cache_ttl, machine_paced, &earlier, chrono::Utc::now().timestamp_millis());
+            options.cache_tier = prompt_cache::Tier::from_summary(&self.settings.prompt_cache_ttl, machine_paced, &earlier, chrono::Utc::now().timestamp_millis());
             let skipped = self.history.summary.as_ref().map_or(0, |s| s.through).min(self.history.turns.len());
             let history_has_images = self.history.turns[skipped..].iter().any(|turn| {
                 turn.attachments.iter().any(|a| a.media_type.starts_with("image/"))

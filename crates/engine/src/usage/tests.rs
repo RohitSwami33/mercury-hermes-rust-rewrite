@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::json;
+use std::{fs, io::Write};
 
 fn record(turn: usize, input: u64, cache_read: u64) -> Record {
     Record {
@@ -181,5 +182,106 @@ fn a_ledger_that_cannot_be_read_is_an_error_not_an_empty_history() {
             .unwrap_err()
             .to_string()
             .contains("Could not read token usage")
+    );
+}
+
+#[test]
+fn summaries_stream_once_and_apply_local_appends_without_redecoding_the_ledger() {
+    use crate::prompt_cache::Tier;
+    let dir = tempfile::tempdir().unwrap();
+    let mut history = Vec::new();
+    let path = dir.path().join(LEDGER);
+    let mut file = fs::File::create(&path).unwrap();
+    for i in 0..4000 {
+        let mut row = record(i, 300, 70);
+        if i == 100 {
+            row.cache_ttl = Some(Tier::OneHour);
+        }
+        serde_json::to_writer(&mut file, &row).unwrap();
+        file.write_all(b"\n").unwrap();
+        history.push(row);
+    }
+    drop(file);
+    let decoded = || ledger::DECODED.with(|c| c.get());
+    let start = decoded();
+    let first = summary(dir.path()).unwrap();
+    assert_eq!(first.total, total(&history));
+    assert_eq!(decoded() - start, history.len());
+    assert_eq!(first.latest_mark, Some(Tier::OneHour));
+    assert!(first.used_hour);
+    let mut next = record(4000, 40, 60);
+    next.cache_ttl = Some(Tier::FiveMinutes);
+    append(dir.path(), &next).unwrap();
+    history.push(next);
+    append(dir.path(), &record(4001, 30, 70)).unwrap();
+    history.push(record(4001, 30, 70));
+    let now = summary(dir.path()).unwrap();
+    assert_eq!(now.total, total(&history));
+    assert_eq!(now.last_at_ms, Some(5001));
+    assert_eq!(now.latest_mark, Some(Tier::FiveMinutes));
+    assert_eq!(Tier::from_summary("auto", false, &now, 5100), Tier::OneHour);
+    assert_eq!(summary(dir.path()).unwrap(), now);
+    // A platform without stable file stamps can always use the streaming fallback.
+    #[cfg(unix)]
+    assert_eq!(decoded() - start, 4000);
+    assert_eq!(read(dir.path()).unwrap(), history);
+}
+
+#[test]
+fn a_second_writer_replacement_torn_tail_and_corruption_never_reuse_stale_totals() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(LEDGER);
+    let first = record(0, 12, 4);
+    append(dir.path(), &first).unwrap();
+    assert_eq!(summary(dir.path()).unwrap().total.input, 12);
+    let second = record(1, 15, 9);
+    let mut other = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    writeln!(other, "{}", serde_json::to_string(&second).unwrap()).unwrap();
+    other.write_all(&vec![0xC3; 20000]).unwrap();
+    drop(other);
+    assert_eq!(summary(dir.path()).unwrap().total.input, 27);
+    append(dir.path(), &record(2, 2, 3)).unwrap();
+    assert_eq!(summary(dir.path()).unwrap().total.input, 29);
+    assert_eq!(read(dir.path()).unwrap().len(), 3);
+    fs::write(&path, b"bad row\n").unwrap();
+    assert!(summary(dir.path()).is_err());
+    fs::write(&path, b"").unwrap();
+    assert_eq!(summary(dir.path()).unwrap(), Summary::default());
+    append(dir.path(), &first).unwrap();
+    let replacement = dir.path().join("replacement");
+    fs::write(
+        &replacement,
+        format!("{}\n", serde_json::to_string(&second).unwrap()),
+    )
+    .unwrap();
+    assert_eq!(
+        fs::metadata(&replacement).unwrap().len(),
+        fs::metadata(&path).unwrap().len()
+    );
+    fs::rename(replacement, &path).unwrap();
+    assert_eq!(summary(dir.path()).unwrap().total, second.usage);
+    fs::remove_file(&path).unwrap();
+    assert_eq!(summary(dir.path()).unwrap(), Summary::default());
+}
+
+#[test]
+fn concurrent_profiles_keep_independent_usage_without_lost_appends() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    std::thread::scope(|scope| {
+        for (dir, tokens) in [(a.path(), 2), (b.path(), 9), (a.path(), 3)] {
+            scope.spawn(move || {
+                for i in 0..36 {
+                    append(dir, &record(i, tokens, i as u64)).unwrap();
+                    assert!(summary(dir).unwrap().total.input >= tokens);
+                }
+            });
+        }
+    });
+    assert_eq!(summary(a.path()).unwrap().total.input, 180);
+    assert_eq!(summary(b.path()).unwrap().total.input, 324);
+    assert_eq!(
+        summary(a.path()).unwrap().total,
+        total(&read(a.path()).unwrap())
     );
 }

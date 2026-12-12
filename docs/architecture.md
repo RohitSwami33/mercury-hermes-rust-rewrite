@@ -36,6 +36,7 @@ The [engine route resolver](../crates/engine/src/inference.rs) keeps endpoint, m
 
 ## Reconnect and recover
 
+- Each conversation keeps its request history in `usage.jsonl`. The [usage reader](../crates/engine/src/usage/ledger.rs) keeps up to 128 summaries in memory for token totals and adaptive prompt caching. It checks file metadata under the ledger lock. After a restart, replacement or external write, it rebuilds totals one complete record at a time. A crash can leave an unfinished final line. Readers ignore it and the next append removes only that tail.
 - When replaying a saved Responses turn, the engine preserves the phase of each assistant message, including a progress update before a tool call. Older turns that lack phase information can still be replayed.
 - A client disconnect releases its connection. The gateway can continue a turn and serve a reconnecting client. Fetch a current session snapshot if the event cursor falls out of the replay window or belongs to a previous gateway instance.
 - Reopening a chat loads saved native admissions and turn history. A retry of a completed submission can return the original admission ID and terminal receipt. If the gateway can no longer prove the outcome of an in-flight admission, it marks it `unknown` and holds queued work. The attached native client can settle it using the admission and execution generation after checking any external effects. [Recovery procedure](local-runtime.md#recover-a-chat-without-resending)
