@@ -157,3 +157,24 @@ impl Shared {
         self.readiness.snapshot(!self.is_accepting_work())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugins_hub_drain_predicate() {
+        // Reads (including the absent action, which defaults to `list`)
+        // start no operation; every mutation does, so a drain waits for
+        // an install or removal already admitted.
+        for action in [None, Some("list"), Some("check"), Some("inspect"), Some(" list ")] {
+            assert!(!starts_operation("plugins.manage", action), "{action:?}");
+        }
+        for action in ["toggle", "install", "update", "remove"] {
+            assert!(starts_operation("plugins.manage", Some(action)), "{action}");
+        }
+        assert!(!starts_operation("plugins.catalog.lookup", Some("install")));
+        assert!(!starts_operation("skills.manage", Some("install")));
+        assert!(!starts_operation("plugins.list", None));
+    }
+}

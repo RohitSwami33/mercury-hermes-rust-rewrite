@@ -1743,3 +1743,204 @@ async fn plugins_hub_toggle_mutates_through_the_engine_gate() {
 
     gateway.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn plugins_hub_remote_install_update_remove_denied() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    let remote = peer(false);
+
+    // Reads stay open to a canonical non-local peer...
+    let read = gateway.shared.dispatch("plugins.manage", &json!({"action": "list"}), &remote).await.unwrap();
+    assert_eq!(read["user_count"], 0);
+
+    // ...but every mutation is refused before the handler runs, so no
+    // repository is cloned and no record is touched.
+    for params in [
+        json!({"action": "install", "identifier": "https://example.invalid/org/x-plugin", "ref": "a".repeat(40)}),
+        json!({"action": "update", "name": "x-plugin"}),
+        json!({"action": "remove", "name": "x-plugin"}),
+    ] {
+        let refused = gateway.shared.dispatch("plugins.manage", &params, &remote).await.unwrap_err();
+        assert_eq!(refused.code, 4403, "{params}: {refused:?}");
+        assert_eq!(refused.data["reason"], "permission_denied", "{params}");
+    }
+
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn plugins_hub_remote_row_withholds_config_and_install_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    // A manual install with a manifest schema and saved config, written
+    // exactly as the engine persists them.
+    let record = plugins::Installed {
+        name: "manual-fixture".into(),
+        sha: "a".repeat(40),
+        enabled: true,
+        ..Default::default()
+    };
+    let plugin_dir = dir.path().join("plugins").join("manual-fixture");
+    fs::create_dir_all(&plugin_dir).unwrap();
+    fs::write(dir.path().join("plugins").join("installed.json"), serde_json::to_vec(&[record]).unwrap()).unwrap();
+    fs::write(
+        plugin_dir.join("plugin.json"),
+        r#"{"extensions":{"com.nousresearch.hermes":{"config_schema":{"endpoint":{"type":"str","description":"Endpoint"},"api_token":{"type":"str","secret":true,"description":"Token"}}}}}"#,
+    )
+    .unwrap();
+    let data_dir = dir.path().join("plugin-data").join("manual-fixture");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::write(data_dir.join("config.json"), r#"{"endpoint":"https://saved.example","api_token":"saved-secret-value"}"#).unwrap();
+
+    fn field<'a>(row: &'a Value, key: &str) -> &'a Value {
+        row["settings_schema"].as_array().unwrap().iter().find(|field| field["key"] == key).expect("schema field")
+    }
+
+    // The private local peer sees the install path and the saved
+    // non-secret value; the secret value stays nulled, as upstream.
+    let local_row = gateway.shared.dispatch("plugins.manage", &json!({"action": "list"}), &peer(true)).await.unwrap()["plugins"][0].clone();
+    assert_eq!(
+        local_row["install_dir"],
+        json!(fs::canonicalize(&plugin_dir).unwrap().display().to_string()),
+        "{local_row}"
+    );
+    assert_eq!(field(&local_row, "endpoint")["value"], json!("https://saved.example"), "{local_row}");
+    assert_eq!(field(&local_row, "api_token")["value"], Value::Null, "{local_row}");
+    assert_eq!(field(&local_row, "api_token")["has_value"], true, "{local_row}");
+
+    // A canonical non-local peer reads the same row shape with the host
+    // path and every saved value withheld.
+    let remote = peer(false);
+    let remote_row = gateway.shared.dispatch("plugins.manage", &json!({"action": "list"}), &remote).await.unwrap()["plugins"][0].clone();
+    assert_eq!(remote_row["name"], "manual-fixture", "{remote_row}");
+    assert_eq!(remote_row["install_dir"], Value::Null, "{remote_row}");
+    assert_eq!(field(&remote_row, "endpoint")["value"], Value::Null, "{remote_row}");
+    assert_eq!(field(&remote_row, "api_token")["value"], Value::Null, "{remote_row}");
+    let inspected = gateway.shared.dispatch("plugins.manage", &json!({"action": "inspect", "identifier": "manual-fixture"}), &remote).await.unwrap();
+    assert_eq!(inspected["plugin"]["install_dir"], Value::Null, "{inspected}");
+    assert_eq!(field(&inspected["plugin"], "endpoint")["value"], Value::Null, "{inspected}");
+
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn plugins_hub_install_rejects_non_boolean_enable() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    let local = peer(true);
+
+    // A present non-boolean `enable` is invalid params, like `toggle`:
+    // never silently ignored while the install proceeds enabled.
+    for enable in [json!("yes"), json!(1), json!({"on": true})] {
+        let refused = gateway
+            .shared
+            .dispatch("plugins.manage", &json!({"action": "install", "catalog_name": "definitely-not-a-plugin-xyz", "enable": enable}), &local)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, -32602, "{enable}: {refused:?}");
+        assert!(refused.message.contains("boolean 'enable'"), "{enable}: {}", refused.message);
+    }
+
+    // A boolean `enable` passes validation and reaches entry resolution,
+    // which then refuses the unknown catalog name on its own terms.
+    let refused = gateway
+        .shared
+        .dispatch("plugins.manage", &json!({"action": "install", "catalog_name": "definitely-not-a-plugin-xyz", "enable": true}), &local)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, 4021, "{refused:?}");
+    assert!(refused.message.contains("not in the local catalog"), "{}", refused.message);
+
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn plugins_hub_member_mutations_denied() {
+    use reliquary_governance::{Assignment, MemberId, MembershipSource, Permission, PolicyChange, PolicyMutation, RequestId, RoleDefinition, RoleId};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = GatewayConfig::new(
+        dir.path(),
+        Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() },
+    );
+    config.teams_plugin = Some(crate::stock_plugins::TEST_TEAMS);
+    let gateway = Gateway::start(config).await.unwrap();
+    let shared = gateway.shared.clone();
+    let identity = crate::auth::mercury::VerifiedIdentity {
+        issuer: "https://accounts.google.com".into(),
+        subject: "hub-member-fixture".into(),
+    };
+    let catalog = shared
+        .auth
+        .teams
+        .initialize(
+            &identity.issuer,
+            reliquary_governance::VerifiedIdentity::from_verified_claims(&identity.issuer, "owner-fixture"),
+        )
+        .unwrap();
+    let owner = catalog.trusted_recovery_actor().unwrap();
+    let scope = crate::teams::general_scope(catalog.profile());
+    let member = MemberId::new();
+    let role = RoleId::new();
+    let assignment = Assignment { member, role, scope };
+    catalog
+        .apply(
+            &owner,
+            &PolicyMutation {
+                request_id: RequestId::new(),
+                expected_revision: catalog.revision().unwrap(),
+                changes: vec![
+                    PolicyChange::AddMember {
+                        member,
+                        source: MembershipSource::Teams,
+                        identity: identity.policy_binding(),
+                    },
+                    PolicyChange::CreateRole {
+                        role,
+                        definition: RoleDefinition {
+                            name: "Participate".into(),
+                            tier: 0,
+                            permissions: [Permission::Access].into(),
+                            scopes: [scope].into(),
+                        },
+                    },
+                    PolicyChange::AssignRole(assignment),
+                    PolicyChange::SetTeamsEnabled(true),
+                ],
+            },
+        )
+        .unwrap();
+    let actor = shared.auth.teams.admit(&identity.policy_binding()).unwrap();
+    let member_peer = Peer {
+        id: new_id(),
+        events: Arc::default(),
+        stop: CancellationToken::new(),
+        canonical: true,
+        local_native: false,
+        provider_admin: false,
+        verified_identity: Some(crate::auth::mercury::VerifiedLogin::fixture(identity)),
+        member: Some(actor),
+        principal: None,
+        allow_unattached: false,
+    };
+
+    // Hub mutations stay native-owner only for members: no member
+    // capability names them, so authorization refuses every one.
+    for params in [
+        json!({"action": "install", "catalog_name": "x-plugin"}),
+        json!({"action": "update", "name": "x-plugin"}),
+        json!({"action": "remove", "name": "x-plugin"}),
+        json!({"action": "toggle", "name": "x-plugin", "enable": false}),
+    ] {
+        let refused = gateway.shared.dispatch("plugins.manage", &params, &member_peer).await.unwrap_err();
+        assert_eq!(refused.code, 4403, "{params}: {refused:?}");
+        assert_eq!(refused.data["reason"], "permission_denied", "{params}");
+    }
+
+    drop(shared);
+    gateway.shutdown().await.unwrap();
+}

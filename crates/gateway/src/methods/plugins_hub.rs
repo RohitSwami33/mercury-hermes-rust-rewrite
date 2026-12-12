@@ -76,9 +76,11 @@ fn hub_install_dir(root: &Path, name: &str) -> PathBuf {
 }
 
 /// One manifest `config_schema` field as a hub settings field. Secrets
-/// carry no value, only whether one is saved, as upstream does.
-fn hub_settings_schema(root: &Path, plugin: &plugins::Installed) -> Vec<Value> {
-    let saved = plugins::config(root, &plugin.name);
+/// carry no value, only whether one is saved, as upstream does. Saved
+/// values of non-secret fields are gated to the private local peer too:
+/// a canonical non-local peer keeps the schema shape, with null values.
+fn hub_settings_schema(root: &Path, plugin: &plugins::Installed, private: bool) -> Vec<Value> {
+    let saved = private.then(|| plugins::config(root, &plugin.name)).unwrap_or_default();
     let secrets = plugins::secret_states(root, &plugin.name);
     plugins::config_schema(root, &plugin.name)
         .into_iter()
@@ -100,7 +102,7 @@ fn hub_settings_schema(root: &Path, plugin: &plugins::Installed) -> Vec<Value> {
                 "label": field.key,
                 "description": field.description,
                 "required": false,
-                "value": if field.secret {
+                "value": if field.secret || !private {
                     Value::Null
                 } else {
                     saved.get(&field.key).cloned().unwrap_or(Value::Null)
@@ -130,6 +132,7 @@ fn hub_plugin_row(
     plugin: &plugins::Installed,
     provenance: &plugins::ProvenanceStatus,
     catalog: Option<&plugins::updates::Row>,
+    private: bool,
 ) -> Value {
     let install_dir = hub_install_dir(root, &plugin.name);
     let trusted = provenance.state == plugins::ProvenanceState::Trusted;
@@ -153,10 +156,16 @@ fn hub_plugin_row(
         "source": "user",
         "status": status,
         "portable": install_dir.join("plugin.json").is_file(),
-        "install_dir": install_dir.display().to_string(),
+        // The host path is private-local detail, like saved config values:
+        // `plugins.list` never exposed it to non-local peers.
+        "install_dir": if private {
+            json!(install_dir.display().to_string())
+        } else {
+            Value::Null
+        },
         "has_desktop_half": install_dir.join("desktop/plugin.js").is_file(),
         "servers": servers,
-        "settings_schema": hub_settings_schema(root, plugin),
+        "settings_schema": hub_settings_schema(root, plugin, private),
         "tools": [],
     });
     if !plugin.sha.is_empty() {
@@ -185,13 +194,13 @@ fn hub_catalog_map(root: &Path) -> BTreeMap<String, plugins::updates::Row> {
         .collect()
 }
 
-fn hub_list_document(root: &Path) -> anyhow::Result<Value> {
+fn hub_list_document(root: &Path, private: bool) -> anyhow::Result<Value> {
     let catalog = hub_catalog_map(root);
     let records = plugin_records(root)?;
     let plugins: Vec<Value> = records
         .iter()
         .map(|(plugin, provenance)| {
-            hub_plugin_row(root, plugin, provenance, catalog.get(&plugin.name))
+            hub_plugin_row(root, plugin, provenance, catalog.get(&plugin.name), private)
         })
         .collect();
     let user_count = plugins.len();
@@ -202,27 +211,27 @@ fn hub_list_document(root: &Path) -> anyhow::Result<Value> {
     }))
 }
 
-fn hub_row_for(root: &Path, name: &str) -> anyhow::Result<Option<Value>> {
+fn hub_row_for(root: &Path, name: &str, private: bool) -> anyhow::Result<Option<Value>> {
     let catalog = hub_catalog_map(root);
     Ok(plugin_records(root)?
         .into_iter()
         .find(|(plugin, _)| plugin.name == name)
         .map(|(plugin, provenance)| {
-            hub_plugin_row(root, &plugin, &provenance, catalog.get(&plugin.name))
+            hub_plugin_row(root, &plugin, &provenance, catalog.get(&plugin.name), private)
         }))
 }
 
 /// The read-only update check over the local catalog only: refreshed rows
 /// plus one check result per installed plugin, in upstream's check shape.
 /// Nothing is fetched and nothing is installed.
-fn hub_check_document(root: &Path) -> anyhow::Result<Value> {
+fn hub_check_document(root: &Path, private: bool) -> anyhow::Result<Value> {
     let catalog = hub_catalog_map(root);
     let records = plugin_records(root)?;
     let mut rows = Vec::new();
     let mut check_results = Vec::new();
     for (plugin, provenance) in &records {
         let entry = catalog.get(&plugin.name);
-        rows.push(hub_plugin_row(root, plugin, provenance, entry));
+        rows.push(hub_plugin_row(root, plugin, provenance, entry, private));
         let (latest, available, reason) = match (plugin.provenance.as_ref(), entry) {
             (None, _) => (None, None, "no provenance; not auto-updatable"),
             (Some(_), None) => (
@@ -261,7 +270,7 @@ fn hub_check_document(root: &Path) -> anyhow::Result<Value> {
 /// from its own files and provenance; a catalog name from its local pin.
 /// A source Mercury cannot read answers `ok: false` with the reason,
 /// never a guess at its halves.
-fn hub_inspect_document(root: &Path, target: &str, reference: Option<&str>) -> Value {
+fn hub_inspect_document(root: &Path, target: &str, reference: Option<&str>, private: bool) -> Value {
     let records = plugin_records(root).unwrap_or_default();
     if let Some((plugin, provenance)) = records.iter().find(|(plugin, _)| plugin.name == target) {
         let install_dir = hub_install_dir(root, target);
@@ -290,7 +299,7 @@ fn hub_inspect_document(root: &Path, target: &str, reference: Option<&str>) -> V
             "warnings": warnings,
             "insecure": provenance.state != plugins::ProvenanceState::Trusted,
             "enabled": plugin.enabled,
-            "plugin": hub_plugin_row(root, plugin, provenance, catalog.get(target)),
+            "plugin": hub_plugin_row(root, plugin, provenance, catalog.get(target), private),
         });
     }
     let catalog = hub_catalog_map(root);
@@ -329,6 +338,14 @@ fn hub_inspect_document(root: &Path, target: &str, reference: Option<&str>) -> V
     }
 }
 
+/// The plugin name a direct repository install derives from `repo`: its
+/// last path segment, with an optional `.git` suffix stripped. Both
+/// `https://host/org/my-plugin` and `.../my-plugin.git` name `my-plugin`.
+fn hub_repo_name(repo: &str) -> &str {
+    let segment = repo.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
+    segment.strip_suffix(".git").unwrap_or(segment)
+}
+
 /// The exact pin an `install` installs: the local catalog entry for a
 /// catalog name (or a bare identifier naming one), else the repository
 /// and commit the caller pinned with `ref`. The engine's `install` is
@@ -358,13 +375,7 @@ fn hub_install_entry(
                 "plugins.install from a repository requires 'ref' as the exact 40-character commit in Mercury"
             )
         })?;
-    let name = repo
-        .trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .unwrap_or_default()
-        .strip_suffix(".git")
-        .unwrap_or_default();
+    let name = hub_repo_name(repo);
     anyhow::ensure!(
         hub_catalog_name_valid(name),
         "cannot derive a valid plugin name from repository '{repo}'"
@@ -486,13 +497,17 @@ impl Shared {
     pub(super) async fn plugins_manage(
         self: &Arc<Self>,
         params: &Value,
-        _peer: &Peer,
+        peer: &Peer,
     ) -> RpcResult {
         let action = hub_action(params, "plugins")?;
+        // Rows carry saved config values and the host install path only to
+        // the private local peer; other canonical peers read the same
+        // verbs with those fields nulled (see `hub_plugin_row`).
+        let private = peer.local_native;
         let root = self.library.root().to_owned();
         match action.as_str() {
-            "list" => blocking(move || hub_list_document(&root)).await,
-            "check" => blocking(move || hub_check_document(&root)).await,
+            "list" => blocking(move || hub_list_document(&root, private)).await,
+            "check" => blocking(move || hub_check_document(&root, private)).await,
             "inspect" => {
                 let target = hub_string(params, "catalog_name")?
                     .or(hub_string(params, "identifier")?)
@@ -506,7 +521,7 @@ impl Shared {
                     })?;
                 let reference = hub_string(params, "ref")?;
                 let root = self.library.root().to_owned();
-                blocking(move || Ok(hub_inspect_document(&root, &target, reference.as_deref())))
+                blocking(move || Ok(hub_inspect_document(&root, &target, reference.as_deref(), private)))
                     .await
             }
             "toggle" => {
@@ -545,7 +560,7 @@ impl Shared {
                 })
                 .await?;
                 let ident_row = ident.clone();
-                let row = blocking(move || hub_row_for(&root, &ident_row)).await?;
+                let row = blocking(move || hub_row_for(&root, &ident_row, private)).await?;
                 Ok(json!({
                     "ok": true,
                     "unchanged": was_enabled == enable,
@@ -566,7 +581,15 @@ impl Shared {
                     ));
                 }
                 let force = params["force"].as_bool().unwrap_or(false);
-                let enable = params.get("enable").and_then(Value::as_bool);
+                // Like `toggle`, a present non-boolean `enable` is invalid
+                // params, never silently ignored; absent or null leaves
+                // the installed state as-is.
+                let enable = match params.get("enable") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => Some(value.as_bool().ok_or_else(|| {
+                        RpcError::invalid("plugins.install requires a boolean 'enable'")
+                    })?),
+                };
                 let reference = hub_string(params, "ref")?;
                 let inspected = hub_string(params, "inspected_sha")?;
                 let root_entry = root.clone();
@@ -616,36 +639,82 @@ impl Shared {
                     plugins::install(&root_install, &entry_for_install)
                 })
                 .await?;
+                // The install has landed; what follows only adjusts its
+                // enabled state. If that adjustment fails, the honest
+                // reply reports the state actually on disk with a warning
+                // instead of failing an install that succeeded (a client
+                // retrying on that error would only meet "already
+                // installed"). Rolling back via uninstall is not contained
+                // either: it destroys the successful install -- and on a
+                // forced reinstall, the prior plugin -- to satisfy a
+                // post-step, and it writes the same record whose failure
+                // likely just stopped `set_enabled`.
+                let mut warnings: Vec<Value> = Vec::new();
+                let mut state_uncertain = false;
                 if enable == Some(false) && installed.enabled {
                     let root_disable = root.clone();
                     let name_disable = installed.name.clone();
-                    hub_blocking(move || {
+                    match hub_blocking(move || {
                         plugins::set_enabled(&root_disable, &name_disable, false)
                     })
-                    .await?;
-                    installed.enabled = false;
+                    .await
+                    {
+                        Ok(()) => installed.enabled = false,
+                        Err(error) => {
+                            state_uncertain = true;
+                            warnings.push(json!(format!(
+                                "plugin '{}' was installed and remains enabled; disabling it failed: {}",
+                                installed.name, error.message
+                            )));
+                        }
+                    }
                 } else if enable == Some(true) && !installed.enabled {
                     // A forced reinstall preserves the prior disabled state;
                     // honour an explicit enable through the same engine
                     // gate `toggle` uses, never by echoing the request.
                     let root_enable = root.clone();
                     let name_enable = installed.name.clone();
-                    hub_blocking(move || {
+                    match hub_blocking(move || {
                         plugins::set_enabled(&root_enable, &name_enable, true)
                     })
-                    .await?;
-                    installed.enabled = true;
+                    .await
+                    {
+                        Ok(()) => installed.enabled = true,
+                        Err(error) => {
+                            state_uncertain = true;
+                            warnings.push(json!(format!(
+                                "plugin '{}' was installed and remains disabled; enabling it failed: {}",
+                                installed.name, error.message
+                            )));
+                        }
+                    }
+                }
+                if state_uncertain {
+                    // Report the enabled flag the engine actually
+                    // persisted, so the reply and the row below agree.
+                    let root_actual = root.clone();
+                    let name_actual = installed.name.clone();
+                    if let Ok(Some(actual_enabled)) = blocking(move || {
+                        Ok(plugins::installed(&root_actual)?
+                            .into_iter()
+                            .find(|plugin| plugin.name == name_actual)
+                            .map(|plugin| plugin.enabled))
+                    })
+                    .await
+                    {
+                        installed.enabled = actual_enabled;
+                    }
                 }
                 let enabled = installed.enabled;
                 let row_name = installed.name.clone();
-                let row = blocking(move || hub_row_for(&root, &row_name)).await?;
+                let row = blocking(move || hub_row_for(&root, &row_name, private)).await?;
                 Ok(json!({
                     "ok": true,
                     "name": installed.name,
                     "plugin_name": installed.name,
                     "enabled": enabled,
                     "sha": installed.sha,
-                    "warnings": [],
+                    "warnings": warnings,
                     "restart_required": false,
                     "gateway_reloaded": false,
                     "plugin": row,
@@ -713,7 +782,7 @@ impl Shared {
                     plugins::install(&root_update, &entry_update)
                 })
                 .await?;
-                let row = blocking(move || hub_row_for(&root, &name)).await?;
+                let row = blocking(move || hub_row_for(&root, &name, private)).await?;
                 Ok(json!({
                     "ok": true,
                     "unchanged": false,
@@ -840,6 +909,50 @@ impl Shared {
             }
             _ => Err(RpcError::invalid(format!("unknown skills action: {action}"))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugins_hub_repo_name_derivation() {
+        // The last path segment, with an optional `.git` suffix:
+        // a URL without the suffix names the plugin just the same.
+        for repo in [
+            "https://github.com/org/my-plugin",
+            "https://github.com/org/my-plugin.git",
+            "https://github.com/org/my-plugin/",
+            "https://github.com/org/my-plugin.git/",
+            "git@github.com:org/my-plugin",
+            "git@github.com:org/my-plugin.git",
+        ] {
+            assert_eq!(hub_repo_name(repo), "my-plugin", "{repo}");
+        }
+        assert_eq!(hub_repo_name(""), "");
+        assert_eq!(hub_repo_name("https://github.com/org/.git"), "");
+    }
+
+    #[test]
+    fn plugins_hub_install_entry_accepts_non_git_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let sha = "a".repeat(40);
+        for repo in [
+            "https://github.com/org/my-plugin",
+            "https://github.com/org/my-plugin.git",
+            "https://github.com/org/my-plugin/",
+            "git@github.com:org/my-plugin.git",
+        ] {
+            let entry = hub_install_entry(dir.path(), Some(repo), None, Some(&sha)).unwrap();
+            assert_eq!(entry.name, "my-plugin", "{repo}");
+            assert_eq!(entry.repo, repo);
+            assert_eq!(entry.sha, sha);
+        }
+        // A repository with no derivable name is refused by shape, and a
+        // repository install still requires the exact 40-character ref.
+        assert!(hub_install_entry(dir.path(), Some("https://github.com/org/.git"), None, Some(&sha)).is_err());
+        assert!(hub_install_entry(dir.path(), Some("https://github.com/org/my-plugin"), None, None).is_err());
     }
 }
 
