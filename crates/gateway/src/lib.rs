@@ -698,6 +698,16 @@ async fn restore_authority_host(
 fn new_id() -> String {
     Uuid::new_v4().simple().to_string()
 }
+/// Token counts under the names stock Hermes uses in `usage`. `prompt` counts every prompt token,
+/// and `cache_hit_pct` is left out when nothing was read from the cache, as Hermes does.
+fn usage_fields(model: &str, usage: &hermes_engine::usage::Usage) -> Value {
+    let mut fields = json!({"model":model,"input":usage.input,"output":usage.output,"cache_read":usage.cache_read,
+        "cache_write":usage.cache_write,"prompt":usage.prompt(),"completion":usage.output,"total":usage.prompt().saturating_add(usage.output)});
+    if let Some(percent) = usage.cache_hit_percent() {
+        fields["cache_hit_pct"] = json!(percent);
+    }
+    fields
+}
 fn lock<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -4019,6 +4029,8 @@ impl Shared {
         match event {
             Event::Subagent(progress) => self.emit(session, "subagent.progress", serde_json::to_value(&progress).unwrap_or_default()),
             Event::MemoryRecall(status) => self.emit(session, "memory.recall", serde_json::to_value(status).unwrap_or_default()),
+            // Stock Hermes sends `session.usage` with a `usage` object; this one describes the latest request.
+            Event::Usage(record) => self.emit(session, "session.usage", json!({"usage": usage_fields(&record.model, &record.usage), "latest": true})),
             Event::Warning(message) => self.emit(session, "message.warning", json!({"message":message})),
             Event::Clarification { question, choices, answer } => {
                 if stream.unattended {

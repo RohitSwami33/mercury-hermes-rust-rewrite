@@ -469,8 +469,15 @@ impl Shared {
                     // Each model response is saved as an assistant entry; a summary counts its compressions.
                     let calls = history.turns.iter().flat_map(|turn| &turn.entries).filter(|entry| matches!(entry, Entry::Assistant { .. })).count();
                     let compressions = history.active_summary().map_or(0, |summary| summary.compressions.max(1));
-                    return Ok(json!({"model":model,"calls":calls,"compressions":compressions,
-                        "context_used":used,"context_max":window,"context_percent":percent,"context_source":"estimate","context_estimated":true}));
+                    let dir = session.dir.clone();
+                    let spent = hermes_engine::usage::total(&blocking(move || hermes_engine::usage::read(&dir)).await?);
+                    let mut usage = usage_fields(model, &spent);
+                    for (key, value) in [("calls", json!(calls)), ("compressions", json!(compressions)), ("context_used", json!(used)),
+                        ("context_max", json!(window)), ("context_percent", json!(percent)), ("context_source", json!("estimate")),
+                        ("context_estimated", json!(true))] {
+                        usage[key] = value;
+                    }
+                    return Ok(usage);
                 }
                 let category = |id: &str, label: &str, color: &str, tokens: usize| json!({"id":id,"label":label,"color":color,"tokens":tokens});
                 Ok(json!({"categories":[category("messages", "Messages", "blue", messages), category("tools", "Tool results", "green", results),

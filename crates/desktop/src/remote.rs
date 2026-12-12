@@ -843,6 +843,8 @@ impl Connection {
                                                 | "message.error"
                                                 | "message.warning"
                                                 | "subagent.progress"
+                                                | "memory.recall"
+                                                | "session.usage"
                                         )
                                     {
                                         if out.send(Update::Event(event.clone())).await.is_err() {
