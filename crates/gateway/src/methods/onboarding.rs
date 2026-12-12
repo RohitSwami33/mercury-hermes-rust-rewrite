@@ -76,4 +76,14 @@ impl Shared {
         Ok(json!({"skipped":skipped}))
     }
 
+
+    /// Whether a first chat can run here: a provider is configured, or the
+    /// welcome trial carries inference or can still be claimed on this machine.
+    fn onboarding_eligible(&self) -> bool {
+        if self.provider().validate().is_ok() {
+            return true;
+        }
+        let install = self.free_tier_install();
+        FreeTier::local().is_ok_and(|tier| tier.active() || tier.blocker(install).is_none())
+    }
 }
