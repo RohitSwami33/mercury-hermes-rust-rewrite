@@ -1226,10 +1226,160 @@
     fn foreign_session_verbs_have_no_member_profile_read() {
         // Foreign Claude Code/Codex discovery reads host files outside every
         // profile scope; members are refused list, preview, and import at
-        // the profile-read gate (import is additionally PRIVATE-gated).
+        // the profile-read gate (all three are additionally PRIVATE-gated).
         for method in ["session.foreign.list", "session.foreign.preview", "session.foreign.import"] {
             assert!(!member_profile_read(method), "{method} must stay member-refused");
             let operation = actions::classify(method, &json!({})).unwrap();
             assert_eq!(operation.target, Target::Profile, "{method}");
         }
+    }
+
+    #[tokio::test]
+    async fn foreign_imported_session_is_hidden_from_general_member() {
+        use reliquary_governance::{Assignment, MembershipSource};
+        let home = tempfile::tempdir().unwrap();
+        let mut config = GatewayConfig::new(
+            home.path().join("data"),
+            Config {
+                base_url: "http://127.0.0.1:1/v1".into(),
+                model: "fixture".into(),
+                api_key: String::new(),
+                ..Default::default()
+            },
+        );
+        config.teams_plugin = Some(stock_plugins::TEST_TEAMS);
+        let gateway = Gateway::start(config).await.unwrap();
+        let shared = gateway.shared.clone();
+        let identity = auth::mercury::VerifiedIdentity {
+            issuer: "https://accounts.google.com".into(),
+            subject: "foreign-visibility-fixture".into(),
+        };
+        let catalog = shared
+            .auth
+            .teams
+            .initialize(
+                &identity.issuer,
+                reliquary_governance::VerifiedIdentity::from_verified_claims(
+                    &identity.issuer,
+                    "owner-fixture",
+                ),
+            )
+            .unwrap();
+        let owner = catalog.trusted_recovery_actor().unwrap();
+        let scope = general_scope(catalog.profile());
+        let member = MemberId::new();
+        let role = RoleId::new();
+        catalog
+            .apply(
+                &owner,
+                &PolicyMutation {
+                    request_id: RequestId::new(),
+                    expected_revision: catalog.revision().unwrap(),
+                    changes: vec![
+                        PolicyChange::AddMember {
+                            member,
+                            source: MembershipSource::Teams,
+                            identity: identity.policy_binding(),
+                        },
+                        PolicyChange::CreateRole {
+                            role,
+                            definition: RoleDefinition {
+                                name: "General viewer".into(),
+                                tier: 0,
+                                permissions: [
+                                    Permission::Access,
+                                    permission("view_session").unwrap(),
+                                ]
+                                .into(),
+                                scopes: [scope].into(),
+                            },
+                        },
+                        PolicyChange::AssignRole(Assignment {
+                            member,
+                            role,
+                            scope,
+                        }),
+                        PolicyChange::SetTeamsEnabled(true),
+                    ],
+                },
+            )
+            .unwrap();
+        let actor = shared.auth.teams.admit(&identity.policy_binding()).unwrap();
+        let peer = Peer {
+            id: new_id(),
+            events: Arc::default(),
+            stop: CancellationToken::new(),
+            canonical: true,
+            local_native: false,
+            provider_admin: false,
+            verified_identity: Some(auth::mercury::VerifiedLogin::fixture(identity)),
+            member: Some(actor.clone()),
+            principal: None,
+            allow_unattached: false,
+        };
+        // A general member with view_session reads an ordinary chat…
+        let ordinary = shared
+            .library
+            .create_session(None, Some("Ordinary chat"))
+            .unwrap();
+        assert_eq!(ordinary.member_readable, Some(true));
+        assert!(shared.member_views_session(&actor, &ordinary));
+        // …but not a host-owned imported transcript, through the same gate
+        // `session.history` authorizes against.
+        let mut history = mercury_engine::History::default();
+        history.turns.push(mercury_engine::Turn {
+            attachments: vec![],
+            prompt: "imported prompt".into(),
+            context: String::new(),
+            model: "imported-foreign".into(),
+            entries: vec![mercury_engine::Entry::Assistant {
+                continuation: None,
+                text: "imported reply".into(),
+                calls: vec![],
+            }],
+            status: mercury_engine::Status::Complete,
+            message_times: vec![None, None],
+        });
+        let imported = shared
+            .library
+            .create_background_session_with_member_readable(
+                "Imported chat",
+                "foreign-session:test:visibility",
+                false,
+                |summary| mercury_engine::create_conversation(&summary.directory, &history),
+            )
+            .unwrap();
+        assert_eq!(imported.member_readable, Some(false));
+        assert!(!shared.member_views_session(&actor, &imported));
+        assert!(
+            shared
+                .dispatch("session.history", &json!({"session_id": imported.id}), &peer)
+                .await
+                .is_err(),
+            "the general member must not read the imported transcript"
+        );
+        // The owner (no member actor) still reads it.
+        let owner_peer = Peer {
+            id: new_id(),
+            events: Arc::default(),
+            stop: CancellationToken::new(),
+            canonical: true,
+            local_native: true,
+            provider_admin: false,
+            verified_identity: None,
+            member: None,
+            principal: None,
+            allow_unattached: false,
+        };
+        let seen = shared
+            .dispatch("session.history", &json!({"session_id": imported.id}), &owner_peer)
+            .await
+            .unwrap();
+        let messages = seen["messages"].as_array().unwrap();
+        assert!(
+            messages.iter().any(|message| message["content"].as_str().is_some_and(|text| text.contains("imported prompt"))),
+            "owner history must carry the imported turn: {seen}"
+        );
+        drop(shared);
+        gateway.shutdown().await.unwrap();
     }

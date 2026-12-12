@@ -1105,3 +1105,29 @@ fn background_session_request_key_lookup_roundtrips() {
         .session_for_request_key("kanban:[\"default\",\"t-1\",8]")
         .is_none());
 }
+
+#[test]
+fn create_background_session_member_readable_override_is_opt_in() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("library");
+    let library = Library::open(&root).unwrap();
+    // The default background path stays member-readable…
+    let ordinary = library
+        .create_background_session("Ordinary run", "background:ordinary", |_| Ok(()))
+        .unwrap();
+    assert_eq!(ordinary.member_readable, Some(true));
+    // …while the explicit override retains host ownership, idempotently.
+    let retained = library
+        .create_background_session_with_member_readable("Imported", "background:imported", false, |_| Ok(()))
+        .unwrap();
+    assert_eq!(retained.member_readable, Some(false));
+    let retry = library
+        .create_background_session_with_member_readable("Imported", "background:imported", false, |_| Ok(()))
+        .unwrap();
+    assert_eq!(retry.id, retained.id);
+    assert_eq!(retry.member_readable, Some(false));
+    assert_eq!(
+        library.session_for_request_key("background:imported").unwrap().member_readable,
+        Some(false)
+    );
+}

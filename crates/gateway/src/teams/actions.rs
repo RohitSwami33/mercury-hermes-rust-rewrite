@@ -60,8 +60,10 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         // Foreign Claude Code/Codex discovery reads host files outside every
         // profile scope, so no member resource boundary exists for it: the
         // reads sit at profile level but stay off `member_profile_read`, and
-        // the import (a profile write, PRIVATE-gated like projects.create)
-        // needs edit_profile. Members are refused all three.
+        // all three verbs are PRIVATE-gated like projects.create (private
+        // local client only), so canonical non-local peers cannot read the
+        // host-local roots either. The import needs edit_profile. Members
+        // are refused all three.
         "session.foreign.list" | "session.foreign.preview" => on(Profile, &["view_profile"]),
         "session.foreign.import" => on(Profile, &["edit_profile"]),
         "session.resume"
