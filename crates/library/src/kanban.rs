@@ -952,6 +952,9 @@ mod tests {
     #[test]
     fn configure_sets_the_busy_timeout() {
         let conn = Connection::open_in_memory().unwrap();
+        // rusqlite itself defaults busy_timeout to 5s on open; zero it first
+        // so this assertion can only pass if configure() sets it.
+        conn.busy_timeout(std::time::Duration::ZERO).unwrap();
         configure(&conn).unwrap();
         let timeout: i64 = conn.query_row("PRAGMA busy_timeout", [], |row| row.get(0)).unwrap();
         assert_eq!(timeout, 5_000);
@@ -1023,5 +1026,12 @@ mod tests {
         assert_eq!(inserted.unwrap(), true);
         let card = store.get_task_card("t-manual-1").unwrap().unwrap();
         assert_eq!(card.title, "manual");
+
+        // A non-UNIQUE failure is a storage error, never a silent collision.
+        let mut broken = Connection::open_in_memory().unwrap();
+        broken.execute_batch(SCHEMA).unwrap();
+        broken.execute_batch("DROP TABLE tasks").unwrap();
+        let error = try_insert_task(&mut broken, "t-x", "default", "x", None, None, 0, None, 200).unwrap_err();
+        assert!(matches!(error, KanbanError::Storage(_)), "{error}");
     }
 }
