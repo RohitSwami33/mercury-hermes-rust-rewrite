@@ -374,6 +374,33 @@ async fn native_kanban_run_admits_a_claim_once_and_refuses_stale_or_foreign_clai
     assert_eq!(again["session_id"], session_id);
     assert_eq!(again["receipt"]["admission_id"], receipt["admission_id"]);
 
+    // Recorded-but-never-admitted crash recovery revalidates the claim: a
+    // marker recorded while the claim was live must not resurrect it after
+    // expiry. Build that state directly (session + marker, no receipt).
+    let (late_task, late_run, late_lock) = claim("Late retry", None, &profile, now - 2_000);
+    let late_request = request_id_for("default", &late_task, late_run);
+    let late_session = gateway
+        .shared
+        .library
+        .create_background_session("Kanban · Late retry", &late_request, |_| Ok(()))
+        .unwrap();
+    store
+        .record_owner_admitted(
+            "default",
+            &late_task,
+            late_run,
+            &late_lock,
+            &late_session.id,
+            &late_request,
+            now - 2_000,
+        )
+        .unwrap();
+    let refused = call("kanban.run", run_params("default", &late_task, late_run, &late_lock))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, 4001, "{}", refused.message);
+    assert_eq!(refused.data["reason"], "stale_kanban_claim");
+
     // Same attempt under a different claim lock: saved-claim mismatch.
     let mismatched = call("kanban.run", run_params("default", &task_id, run_id, "different-lock")).await.unwrap_err();
     assert_eq!(mismatched.code, 4403, "{}", mismatched.message);

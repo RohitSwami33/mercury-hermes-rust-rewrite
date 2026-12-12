@@ -1849,7 +1849,7 @@ impl Shared {
     /// marker is created.
     async fn native_kanban_run(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
         use hermes_library::kanban::{KanbanStore, request_id_for};
-        if peer.grant().is_some() || !peer.local_native {
+        if peer.grant().is_some() || peer.member.is_some() || !peer.local_native {
             return Err(RpcError::new(
                 4403,
                 "permission_denied",
@@ -1872,7 +1872,7 @@ impl Shared {
         let required_text = |name: &str| -> Result<String, RpcError> {
             params[name]
                 .as_str()
-                .filter(|value| !value.is_empty())
+                .filter(|value| !value.trim().is_empty())
                 .map(str::to_owned)
                 .ok_or_else(|| RpcError::invalid(format!("{name} must be a non-empty string")))
         };
@@ -1882,7 +1882,8 @@ impl Shared {
         // A float (even integral) or string run_id is a parameter error, as upstream.
         let run_id = params["run_id"]
             .as_i64()
-            .ok_or_else(|| RpcError::invalid("run_id must be an integer"))?;
+            .filter(|run_id| *run_id > 0)
+            .ok_or_else(|| RpcError::invalid("run_id must be a positive integer"))?;
         let db = match params.get("db") {
             None | Some(Value::Null) => None,
             Some(Value::String(value)) if !value.is_empty() => Some(value.clone()),
@@ -1925,15 +1926,40 @@ impl Shared {
                     }));
                 }
                 // Recorded but never admitted (crash between marker and submit):
-                // rebuild the prompt from the stored card and submit below. The
-                // marker implies the length check already passed once.
-                let card = store
-                    .get_task_card(&task_id)
-                    .map_err(kanban_rpc_error)?
-                    .ok_or_else(|| {
-                        RpcError::new(4001, "stale_kanban_claim", "kanban task does not exist on this board")
-                    })?;
-                prompt = Some(kanban_prompt(&task_id, &card.title, card.body.as_deref()));
+                // rebuild and submit below, but only after full revalidation.
+                // The marker alone proves nothing about the claim today: since
+                // it was recorded the claim may have expired, been reclaimed,
+                // or been reassigned to another profile.
+                let validated = store
+                    .validate_running_claim(
+                        &board,
+                        &task_id,
+                        run_id,
+                        &claim_lock,
+                        chrono::Utc::now().timestamp(),
+                    )
+                    .map_err(kanban_rpc_error)?;
+                if !kanban_assignee_matches(
+                    validated.task.assignee.as_deref(),
+                    &self.profile_name,
+                    &self.profile_id,
+                    &root,
+                ) {
+                    return Err(RpcError::new(
+                        4403,
+                        "profile_mismatch",
+                        "This task is assigned to another profile",
+                    ));
+                }
+                let text = kanban_prompt(
+                    &task_id,
+                    &validated.task.title,
+                    validated.task.body.as_deref(),
+                );
+                if text.len() > MAX_PROMPT_BYTES || request_id.len() > 256 {
+                    return Err(RpcError::invalid("Kanban task prompt exceeds the prompt limit"));
+                }
+                prompt = Some(text);
             }
         }
 
@@ -1968,6 +1994,9 @@ impl Shared {
                 }
                 let _guard = self.creates.lock().await;
                 let _admissions = lock(&self.admissions);
+                // Re-sample the clock: the creates-lock wait above is unbounded,
+                // and the record transaction revalidates expiry against `now`.
+                let now = chrono::Utc::now().timestamp();
                 self.require_admission()?;
                 let settings = Settings {
                     source: "kanban".into(),
