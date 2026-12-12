@@ -132,7 +132,12 @@ async fn concurrent_delegation_pauses_leave_flag_and_ledgers_agreed() {
             shared.dispatch("delegation.pause", &params, &peer).await
         });
         // Give the spawned dispatch bounded chances to run up to the
-        // lock while we hold it, checking the flag each time.
+        // lock while we hold it, checking the flag each time. On this
+        // current-thread runtime each yield lets the spawned dispatch
+        // run to the lock await and park there, which the checks
+        // above witness (flag unmoved, dispatch unfinished); if the
+        // deadline expires first, fail loudly instead of proceeding
+        // without that witness.
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         for _ in 0..100 {
             assert_eq!(
@@ -145,7 +150,9 @@ async fn concurrent_delegation_pauses_leave_flag_and_ledgers_agreed() {
                 "pause dispatch finished while the sessions lock was held"
             );
             if tokio::time::Instant::now() >= deadline {
-                break;
+                panic!(
+                    "spawned delegation.pause dispatch did not reach the sessions lock await within the bounded yields while the lock was held"
+                );
             }
             tokio::task::yield_now().await;
         }

@@ -138,7 +138,19 @@ impl DelegationControls {
     /// unpause wakeup makes it recheck and keep waiting for the slot.
     pub(crate) fn adopt_paused_from(&self, other: &DelegationControls) {
         let shared = other.0.state.lock().unwrap().paused.clone();
-        self.0.state.lock().unwrap().paused = shared;
+        let previous = {
+            let mut state = self.0.state.lock().unwrap();
+            let previous = state.paused.clone();
+            state.paused = shared.clone();
+            previous
+        };
+        // Wake waiters parked on the previous handle so they loop,
+        // see the adoption, and re-register on the adopted handle;
+        // also notify the adopted handle for waiters that enabled on
+        // it after the swap. At child open (before execute) no
+        // waiters exist on this ledger yet, so this is a no-op there.
+        previous.1.notify_waiters();
+        shared.1.notify_waiters();
     }
 
     pub fn cancel(&self, id: Option<&str>) -> Result<usize> {
@@ -267,10 +279,11 @@ impl DelegationControls {
                     let started = row.clone();
                     persist(&self.0.path, &updated)?;
                     // Recheck after persisting: an ancestor's pause
-                    // store does not take this ledger's lock and may
-                    // have landed while the file was written. No await
-                    // sits between this recheck and the insert below.
-                    if state.paused.0.load(Ordering::SeqCst) {
+                    // store does not take this ledger's lock and a
+                    // cancellation may likewise land while the file
+                    // was written. No await sits between this
+                    // recheck and the insert below.
+                    if cancel.is_cancelled() || state.paused.0.load(Ordering::SeqCst) {
                         return Ok(false);
                     }
                     *progress = started;
