@@ -54,10 +54,12 @@ fn read_own(path: &Path) -> Result<Option<Tokens>> {
         Err(e) => Err(e.into())
     }
 }
-fn cli_session() -> Option<Tokens> {
+fn cli_session() -> Option<Tokens> { cli_session_at(store_path().ok()?.parent()?.to_owned()) }
+
+fn cli_session_at(dir: PathBuf) -> Option<Tokens> {
     // A desktop disconnect never signs another installation out or silently
     // borrows that installation's account again.
-    if store_path().ok()?.with_file_name("portal-disconnected").exists() { return None; }
+    if dir.join("portal-disconnected").exists() { return None; }
     let home = std::env::var_os("HERMES_HOME").map(PathBuf::from).or_else(|| directories::BaseDirs::new().map(|dirs| dirs.home_dir().join(".hermes")))?;
     let store: Value = serde_json::from_reader(File::open(home.join("auth.json")).ok()?).ok()?;
     let state = store.pointer("/providers/nous")?;
@@ -387,20 +389,144 @@ mod tests {
     }
 }
 
+/// Portal base for billing reads: the operator's `MERCURY_PORTAL_BASE_URL`
+/// override (staging/dev, mirroring upstream's env escape hatch) or the
+/// production Portal origin the desktop billing screen has always used.
+pub fn portal_base_url() -> String {
+    let raw = std::env::var("MERCURY_PORTAL_BASE_URL").unwrap_or_default();
+    let raw = raw.trim().trim_end_matches('/');
+    if !raw.is_empty()
+        && reqwest::Url::parse(raw).is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+    {
+        return raw.to_owned();
+    }
+    PORTAL.into()
+}
+
+/// Outcome of one structured Portal billing read. Fail-open by construction:
+/// no account or a rejected credential is `LoggedOut`, transport/HTTP/shape
+/// failures are `Failed` — callers map both to a valid empty view instead of
+/// erroring. `Ready` carries the raw Portal payload object plus the
+/// absolutized deep link (`portalUrl` from the server, else the caller's
+/// fallback on `base`).
+pub enum PortalStateFetch {
+    Ready { payload: Value, portal_url: Option<String> },
+    LoggedOut,
+    Failed(String),
+}
+
+/// The Nous free tier (a claimed guest with no Portal account) for `dir`:
+/// answered locally, never from a Portal round-trip.
+pub fn has_free_tier_account_at(dir: &Path) -> bool {
+    crate::free_tier::FreeTier::at(dir, PORTAL).is_ok_and(|tier| tier.active())
+}
+
+pub fn has_free_tier_account() -> bool {
+    Session::default_dir().is_ok_and(|dir| has_free_tier_account_at(&dir))
+}
+
+/// A billing-capable Portal access token for `dir`'s own session, or the
+/// Python CLI's still-valid token when this installation has none. Unlike
+/// inference credentials this never falls through to the free-tier guest:
+/// a guest token has no billing account to read. A present-but-unreadable
+/// or expired-without-refresh own session yields `None` (logged out), never
+/// a sibling installation's account.
+async fn account_access_token(dir: &Path) -> Option<String> {
+    let path = dir.join("portal-oauth.json");
+    match read_own(&path) {
+        Ok(Some(previous)) => {
+            if previous.usable() { return Some(previous.access_token); }
+            if previous.refresh_token.as_deref().is_some_and(|token| !token.is_empty()) {
+                return credential_tokens(&path).await.ok().map(|(token, _)| token.access_token);
+            }
+            None
+        }
+        Ok(None) => cli_session_at(dir.to_owned()).map(|token| token.access_token),
+        Err(_) => None,
+    }
+}
+
+fn absolutize_portal_url(base: &str, raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() { return None; }
+    if reqwest::Url::parse(raw).is_ok_and(|url| matches!(url.scheme(), "http" | "https")) {
+        return Some(raw.to_owned());
+    }
+    reqwest::Url::parse(&format!("{}/", base.trim_end_matches('/')))
+        .ok()?.join(raw).ok().map(|url| url.to_string())
+}
+
+async fn portal_state(dir: &Path, base: &str, segment: &str, label: &str, fallback: &str) -> PortalStateFetch {
+    let Some(token) = account_access_token(dir).await else { return PortalStateFetch::LoggedOut };
+    let base = base.trim_end_matches('/');
+    let response = match client() {
+        Ok(client) => client.get(format!("{base}/api/billing/{segment}"))
+            .bearer_auth(&token).header("Accept", "application/json").send().await,
+        Err(_) => return PortalStateFetch::Failed("Could not reach Nous Portal".into()),
+    };
+    let mut response = match response {
+        Ok(response) => response,
+        Err(_) => return PortalStateFetch::Failed("Could not reach Nous Portal".into()),
+    };
+    if matches!(response.status().as_u16(), 401 | 403) { return PortalStateFetch::LoggedOut; }
+    if !response.status().is_success() {
+        return PortalStateFetch::Failed(format!("{label} is unavailable (HTTP {}).", response.status()));
+    }
+    let mut bytes = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if bytes.len() + chunk.len() > 256 * 1024 {
+                    return PortalStateFetch::Failed(format!("{label} response exceeded the size limit."));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => return PortalStateFetch::Failed("Could not reach Nous Portal".into()),
+        }
+    }
+    let payload: Value = match serde_json::from_slice(&bytes) {
+        Ok(value @ Value::Object(_)) => value,
+        _ => return PortalStateFetch::Failed(format!("Invalid {} response", label.to_lowercase())),
+    };
+    let portal_url = payload["portalUrl"].as_str()
+        .and_then(|raw| absolutize_portal_url(base, raw))
+        .or_else(|| Some(fallback.replace("{base}", base)));
+    PortalStateFetch::Ready { payload, portal_url }
+}
+
+/// Structured `GET {portal}/api/billing/state` for profile directory `dir`.
+pub async fn billing_state_at(dir: &Path, base: &str) -> PortalStateFetch {
+    portal_state(dir, base, "state", "Billing", "{base}/billing?topup=open").await
+}
+
+/// Structured `GET {portal}/api/billing/subscription` for profile directory `dir`.
+pub async fn subscription_state_at(dir: &Path, base: &str) -> PortalStateFetch {
+    portal_state(dir, base, "subscription", "Subscription", "{base}").await
+}
+
+pub async fn billing_state() -> PortalStateFetch {
+    match Session::default_dir() {
+        Ok(dir) => billing_state_at(&dir, &portal_base_url()).await,
+        Err(_) => PortalStateFetch::Failed("could not load billing state".into()),
+    }
+}
+
+pub async fn subscription_state() -> PortalStateFetch {
+    match Session::default_dir() {
+        Ok(dir) => subscription_state_at(&dir, &portal_base_url()).await,
+        Err(_) => PortalStateFetch::Failed("could not load subscription state".into()),
+    }
+}
+
 /// The stock desktop resolves billing on the Portal origin, independently of
 /// the chosen inference provider. Only summarized display fields leave here.
 pub async fn billing_overview() -> Result<Vec<(String,String)>> {
-    let token=credentials().await?;
-    let mut response=client()?.get(format!("{PORTAL}/api/billing/state"))
-        .bearer_auth(&token.access_token).header("Accept","application/json").send().await?;
-    ensure!(response.status().is_success(),"Billing is unavailable (HTTP {}).",response.status());
-    let mut bytes=Vec::new();
-    while let Some(chunk)=response.chunk().await?{
-        ensure!(bytes.len()+chunk.len()<=256*1024,"Billing response exceeded the size limit.");
-        bytes.extend_from_slice(&chunk);
-    }
-    let data:Value=serde_json::from_slice(&bytes).context("Invalid billing response")?;
-    ensure!(data.is_object(),"Invalid billing response");
+    let data = match billing_state().await {
+        PortalStateFetch::Ready { payload, .. } => payload,
+        PortalStateFetch::LoggedOut => bail!("Sign in with Nous Portal in Provider settings"),
+        PortalStateFetch::Failed(message) => bail!("{message}"),
+    };
     let mut rows=Vec::new();
     for (label,path) in [("Organization","/org/name"),("Role","/org/role"),("Credit balance (USD)","/balanceUsd"),
         ("Monthly spending cap (USD)","/monthlyCap/limitUsd"),("Auto-reload","/autoReload/enabled"),
@@ -503,5 +629,104 @@ mod cloud_tests {
         assert_eq!(agents[2].dashboard_url, None, "only https dashboards are offered");
         let orgs = cloud_orgs(&json!({"error":"org_selection_required","orgs":[{"id":"o1","slug":"team","name":"Team","role":"OWNER"},{"bad":1}]}));
         assert_eq!(orgs, vec![CloudOrg { id: "o1".into(), slug: Some("team".into()), name: "Team".into(), role: "OWNER".into() }]);
+    }
+}
+
+#[cfg(test)]
+mod billing_fetch_tests {
+    use super::*;
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Raw loopback HTTP stub: answers every request with the same status/body
+    /// and captures each request line for assertions.
+    async fn stub_portal(status: u16, body: &'static str) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { break };
+                let captured = captured.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let read = socket.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..read]).into_owned();
+                    captured.lock().unwrap().push(request);
+                    let response = format!(
+                        "HTTP/1.1 {status} Stub\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    fn write_session(dir: &Path) {
+        let token = json!({
+            "access_token": "fixture-access",
+            "refresh_token": "fixture-refresh",
+            "inference_base_url": INFERENCE,
+            "expires_at": Utc::now().timestamp() + 3600,
+            "scope": SCOPE,
+        });
+        // Plain JSON passes `secret::unseal` through, as in the fixture test above.
+        std::fs::write(dir.join("portal-oauth.json"), token.to_string()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn billing_and_subscription_reads_return_structured_payloads() {
+        let dir = tempfile::tempdir().unwrap();
+        write_session(dir.path());
+        let (base, seen) = stub_portal(200, r#"{"org":{"id":"o1","slug":"acme","name":"Acme","role":"OWNER"},"balanceUsd":"12.50","portalUrl":"/billing?topup=open"}"#).await;
+        match billing_state_at(dir.path(), &base).await {
+            PortalStateFetch::Ready { payload, portal_url } => {
+                assert_eq!(payload["org"]["name"], "Acme");
+                assert_eq!(payload["balanceUsd"], "12.50");
+                assert_eq!(portal_url.as_deref(), Some(format!("{base}/billing?topup=open").as_str()));
+            }
+            _ => panic!("expected Ready billing payload"),
+        }
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("GET /api/billing/state "), "{}", requests[0]);
+        assert!(requests[0].to_lowercase().contains("authorization: bearer fixture-access"), "{}", requests[0]);
+
+        let (base, _) = stub_portal(200, r#"{"org":{"id":"o1"},"current":null,"tiers":[]}"#).await;
+        match subscription_state_at(dir.path(), &base).await {
+            PortalStateFetch::Ready { payload, portal_url } => {
+                assert!(payload["current"].is_null());
+                assert_eq!(portal_url.as_deref(), Some(base.as_str()));
+            }
+            _ => panic!("expected Ready subscription payload"),
+        }
+    }
+
+    #[tokio::test]
+    async fn billing_reads_fail_open_logged_out_and_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        // Disconnected marker: the Python CLI session must not be borrowed, so
+        // logged-out is deterministic even on a machine with a CLI sign-in.
+        std::fs::write(dir.path().join("portal-disconnected"), b"disconnected").unwrap();
+        assert!(matches!(billing_state_at(dir.path(), "http://127.0.0.1:1").await, PortalStateFetch::LoggedOut));
+        assert!(matches!(subscription_state_at(dir.path(), "http://127.0.0.1:1").await, PortalStateFetch::LoggedOut));
+
+        write_session(dir.path());
+        let (base, _) = stub_portal(401, r#"{"error":"invalid_token"}"#).await;
+        assert!(matches!(billing_state_at(dir.path(), &base).await, PortalStateFetch::LoggedOut));
+
+        let (base, _) = stub_portal(500, r#"{"error":"boom"}"#).await;
+        match billing_state_at(dir.path(), &base).await {
+            PortalStateFetch::Failed(message) => assert!(message.contains("HTTP 500"), "{message}"),
+            _ => panic!("expected Failed on HTTP 500"),
+        }
+        let (base, _) = stub_portal(200, "not json").await;
+        assert!(matches!(
+            subscription_state_at(dir.path(), &base).await,
+            PortalStateFetch::Failed(_)
+        ));
     }
 }

@@ -1298,6 +1298,9 @@ impl Shared {
                 blocking(move || insights_counts(&library, days)
                     .map(|(sessions, messages)| json!({"days":days,"sessions":sessions,"messages":messages}))).await
             }
+            // Read-only Portal billing views (fail-open; see methods/billing.rs).
+            "billing.state" => self.billing_state(params).await,
+            "subscription.state" => self.subscription_state(params).await,
             "usage.bars" => {
                 // Contract ProfileParams: this gateway serves its own profile
                 // library, as insights.get does. `days` mirrors insights.get.

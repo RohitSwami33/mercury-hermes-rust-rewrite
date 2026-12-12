@@ -5,6 +5,7 @@ use mercury_engine::{bot_desktop, cron, free_tier::{self, FreeTier}, plugins, se
 
 pub(super) const METHODS: &[&str] = &[
     "agents.list",
+    "billing.state",
     "bot_delivery.list",
     "bot_relay.cancel",
     "bot_relay.deliver",
@@ -101,6 +102,7 @@ pub(super) const METHODS: &[&str] = &[
     "spawn_tree.list",
     "spawn_tree.load",
     "spawn_tree.save",
+    "subscription.state",
     "system.battery",
     "tools.configure",
     "tools.list",
@@ -1324,6 +1326,7 @@ fn unlink_profile_assets(dir: &Path, asset: &str) -> Result<usize> {
     Ok(removed)
 }
 
+mod billing;
 mod dispatch;
 mod kanban;
 mod plugins_hub;
