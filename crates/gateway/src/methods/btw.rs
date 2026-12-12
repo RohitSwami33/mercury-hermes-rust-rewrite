@@ -12,9 +12,16 @@ Rules:\n\
 - If the transcript does not contain enough information to answer, say so plainly instead of guessing.\n\
 - Be concise and direct.";
 
-/// Plain-text snapshot of recent conversation for `prompt.btw`: newest-biased
-/// fit to a fixed budget, each message capped, tool calls summarized by
-/// name. Read-only over a cloned history; the live session is untouched.
+/// The side-question bundle cap, enforced on instruction, transcript and
+/// question lengths before the input is formatted.
+const BTW_MAX_INPUT: usize = 256 * 1024;
+
+/// Plain-text snapshot of recent conversation for `prompt.btw`: the active
+/// summary pinned first, then the newest turns that fit the remaining
+/// budget, each message capped and tool calls summarized by name.
+/// Attachments are not rendered: the snapshot is text-only, as the stock
+/// fallback renderer is. Read-only over a cloned history; the live session
+/// is untouched.
 fn btw_snapshot(history: &mercury_engine::History) -> String {
     const PER_MESSAGE_CAP: usize = 2000;
     const BUDGET: usize = 24_000;
@@ -25,11 +32,11 @@ fn btw_snapshot(history: &mercury_engine::History) -> String {
             text.to_owned()
         }
     };
-    let mut lines: Vec<String> = Vec::new();
+    // The summary is pinned: oldest turns drop before it ever does.
+    let summary_line = history.active_summary().map(|summary| format!("SUMMARY: {}", clip(&summary.text)));
+    let budget = BUDGET.saturating_sub(summary_line.as_ref().map_or(0, |line| line.len() + 1));
     let through = history.active_summary().map_or(0, |summary| summary.through);
-    if let Some(summary) = history.active_summary() {
-        lines.push(format!("SUMMARY: {}", clip(&summary.text)));
-    }
+    let mut lines: Vec<String> = Vec::new();
     for turn in &history.turns[through..] {
         lines.push(format!("USER: {}", clip(&turn.prompt)));
         if !turn.context.trim().is_empty() {
@@ -54,63 +61,106 @@ fn btw_snapshot(history: &mercury_engine::History) -> String {
     let mut kept: Vec<&String> = Vec::new();
     let mut used = 0usize;
     for line in lines.iter().rev() {
-        if used + line.len() + 1 > BUDGET && !kept.is_empty() {
+        if used + line.len() + 1 > budget && !kept.is_empty() {
             break;
         }
         used += line.len() + 1;
         kept.push(line);
     }
-    if kept.is_empty() {
-        return "(no prior conversation)".to_owned();
-    }
     let omitted = kept.len() < lines.len();
     kept.reverse();
-    let body: Vec<&str> = kept.iter().map(|line| line.as_str()).collect();
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(summary) = summary_line {
+        parts.push(summary);
+    }
     if omitted {
-        format!("[...older conversation omitted...]\n{}", body.join("\n"))
+        parts.push("[...older conversation omitted...]".to_owned());
+    }
+    parts.extend(kept.iter().map(|line| line.to_string()));
+    if parts.is_empty() {
+        "(no prior conversation)".to_owned()
     } else {
-        body.join("\n")
+        parts.join("\n")
+    }
+}
+
+/// Answer one side question on the detached task. Every failure is the
+/// stock `error: ...` text, delivered as the event payload rather than an
+/// RPC error: a blank (whitespace-only) question, an over-cap bundle, a
+/// provider failure, and the stock 180-second bound all land the same way.
+async fn btw_answer(
+    shared: Arc<Shared>,
+    config: Config,
+    options: mercury_engine::models::GenerationOptions,
+    transcript: &str,
+    raw: &str,
+) -> String {
+    let question = raw.trim();
+    if question.is_empty() {
+        return "error: a side question is required".to_owned();
+    }
+    const OVERHEAD: usize = 128;
+    if BTW_INSTRUCTIONS.len() + transcript.len() + question.len() + OVERHEAD > BTW_MAX_INPUT {
+        return "error: prompt.btw input exceeds 256 KiB".to_owned();
+    }
+    let input = format!(
+        "Conversation transcript (snapshot):\n-----\n{transcript}\n-----\n\nSide question: {question}"
+    );
+    let _foreground = shared.skill_foreground();
+    let call = mercury_engine::oneshot_with_options(config, BTW_INSTRUCTIONS, &input, options, None);
+    match tokio::time::timeout(std::time::Duration::from_secs(180), call).await {
+        Ok(Ok(text)) => text,
+        Ok(Err(error)) => format!("error: {error}"),
+        Err(_) => "error: side question timed out".to_owned(),
     }
 }
 
 impl Shared {
     /// `prompt.btw`: answer a side question over a read-only snapshot of the
     /// live conversation, without interrupting the running turn and without
-    /// writing the exchange into session history. The stock gateway spawns a
-    /// detached side agent and delivers the answer later as a `btw.complete`
-    /// event; Mercury answers synchronously on the session's own model route
-    /// through the tool-free one-shot path (like `llm.oneshot`, but with the
-    /// snapshot as context), so the RPC result carries the answer directly.
-    /// Nothing here queues under, steers, or cancels the live turn: no
-    /// transcript entry, receipt, or queue state is touched.
+    /// writing the exchange into session history. The stock contract is
+    /// asynchronous: this RPC replies `{task_id}` at once, the side question
+    /// runs detached on the session's own model route through the tool-free
+    /// one-shot path, and the answer lands on the session's event stream as
+    /// `btw.complete {task_id, question, text}` (failures as `error: ...`
+    /// text, never an RPC error). The route is snapshotted with the config
+    /// under one settings lock hold, mirroring `session.compress`: the
+    /// session's provider group, native route (protocol and reasoning
+    /// preserved through its generation options) and OpenCode session id
+    /// travel with the call. An unknown session, a missing or non-string
+    /// `text`, and an empty `text` are refused before the spawn; a
+    /// whitespace-only question spawns and completes with the error text,
+    /// as the stock empty-question check does.
     pub(super) async fn prompt_btw(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
         let session = self.attached(params, peer).await?;
-        let question = optional_string(params, "text")?.unwrap_or_default();
-        let question = question.trim();
-        if question.is_empty() {
-            return Err(RpcError::invalid("text is required"));
-        }
+        let raw = match optional_string(params, "text")? {
+            Some(text) if !text.is_empty() => text.to_owned(),
+            _ => return Err(RpcError::invalid("text is required")),
+        };
         let history = lock(&session.view).history.clone();
         let transcript = btw_snapshot(&history);
-        let input = format!(
-            "Conversation transcript (snapshot):\n-----\n{transcript}\n-----\n\nSide question: {question}"
-        );
-        if input.len() > 256 * 1024 {
-            return Err(RpcError::invalid("prompt.btw input exceeds 256 KiB"));
+        let (config, mut options) = {
+            let settings = lock(&session.settings);
+            let config = lock(&session.config).clone();
+            (config, settings.generation_options.clone())
+        };
+        if let Ok(engine) = session.engine.try_lock() {
+            options.session_id = engine.opencode_session_id();
         }
-        let _foreground = self.skill_foreground();
-        let config = lock(&session.config).clone();
-        let group = lock(&session.settings).generation_options.provider_group.clone();
-        let route = mercury_engine::inference::ProviderRoute::new(config, group)
-            .with_native(self.provider_route());
-        let (text, route) = mercury_engine::oneshot_on_route(route, BTW_INSTRUCTIONS, &input)
-            .await
-            .map_err(RpcError::internal)?;
-        let sid = lock(&session.summary).id.clone();
-        let mut result = json!({"session_id": sid, "question": question, "text": text});
-        if peer.member.is_none() {
-            result["route"] = serde_json::to_value(&route).map_err(RpcError::internal)?;
-        }
-        Ok(result)
+        let task_id = format!("btw_{}", &new_id()[..6]);
+        let event_task_id = task_id.clone();
+        let shared = self.clone();
+        let side_session = session.clone();
+        self.gateway_tasks.spawn(async move {
+            let text = btw_answer(shared.clone(), config, options, &transcript, &raw).await;
+            let id = lock(&side_session.summary).id.clone();
+            let mut view = lock(&side_session.view);
+            shared.emit_scoped_locked(
+                &side_session, &id, &mut view, "btw.complete",
+                json!({"task_id": event_task_id, "question": raw, "text": text}),
+                EventScope::Session,
+            );
+        });
+        Ok(json!({"task_id": task_id}))
     }
 }

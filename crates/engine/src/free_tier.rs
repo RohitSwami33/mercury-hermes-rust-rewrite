@@ -47,8 +47,18 @@ pub const TRIAL_OFFER: &str = "trial";
 /// model key. Mercury's guest carries no connected-app signal, so this offer
 /// is never eligible here; the kind stays claimable in shape only.
 pub const CONNECTOR_OFFER: &str = "connector";
-const TRIAL_OFFER_FILE: &str = "sign-in-offer.json";
+const TRIAL_OFFER_FILE: &str = "sign_in_offer.json";
+/// The trial record's former name: read as a fallback and removed on the
+/// next write (rename-on-write migration).
+const LEGACY_TRIAL_OFFER_FILE: &str = "sign-in-offer.json";
 const CONNECTOR_OFFER_FILE: &str = "connector-offer.json";
+
+/// The offer kind a caller named: blank (after trimming) means the trial
+/// offer, as the stock handlers treat a missing kind.
+fn offer_kind(kind: &str) -> &str {
+    let kind = kind.trim();
+    if kind.is_empty() { TRIAL_OFFER } else { kind }
+}
 /// Seconds from a finished task until its sign-in offer comes due.
 pub const OFFER_DELAY_S: f64 = 180.0;
 const REOFFER_AFTER_S: [f64; 3] = [60.0 * 60.0, 4.0 * 60.0 * 60.0, 24.0 * 60.0 * 60.0];
@@ -185,6 +195,10 @@ pub struct Status {
     pub enabled: bool,
     pub available: bool,
     pub notice_pending: bool,
+    /// Seconds until the trial sign-in offer comes due, when one is pending.
+    pub nudge_due_in: Option<u64>,
+    /// Seconds until the connector sign-in offer comes due, when pending.
+    pub connector_nudge_due_in: Option<u64>,
     pub failure: Option<Failure>,
     pub challenge: Option<Challenge>,
 }
@@ -192,6 +206,8 @@ impl Status {
     pub fn to_json(&self) -> Value {
         let mut out = json!({"has_guest":self.has_guest,"enabled":self.enabled,"available":self.available,
             "notice_pending":self.notice_pending,"model":MODEL,"label":LABEL});
+        if let Some(due) = self.nudge_due_in { out["nudge_due_in"] = json!(due); }
+        if let Some(due) = self.connector_nudge_due_in { out["connector_nudge_due_in"] = json!(due); }
         if let Some(failure) = &self.failure
             && let (Some(map), Ok(Value::Object(extra))) = (out.as_object_mut(), serde_json::to_value(failure)) {
             map.extend(extra);
@@ -254,6 +270,8 @@ impl FreeTier {
         Status {
             has_guest, enabled, available,
             notice_pending: available && guest.as_ref().is_some_and(|guest| !guest.notice_shown),
+            nudge_due_in: self.offer_due_in(TRIAL_OFFER).ok().flatten(),
+            connector_nudge_due_in: self.offer_due_in(CONNECTOR_OFFER).ok().flatten(),
             failure: (enabled && !has_guest).then(last_failure).flatten(),
             challenge: pending_challenge(),
         }
@@ -333,14 +351,11 @@ impl FreeTier {
     /// one caller claims each time an offer comes due. False when none is due;
     /// an unclaimed read writes nothing.
     pub fn claim_offer(&self, kind: &str) -> Result<bool> {
-        let now = offer_now();
-        let record = self.offer_read(kind)?;
-        let due = self.offer_due_at(&record, kind);
-        if !due.is_some_and(|due| due <= now) {
-            return Ok(false);
-        }
+        // The clock is read inside the locked edit, against the record the
+        // lock actually holds, so two callers cannot both claim one offer.
         let mut claimed = false;
         self.offer_update(kind, |record| {
+            let now = offer_now();
             if self.offer_due_at(record, kind).is_some_and(|due| due <= now) {
                 record.offers += 1;
                 record.last_offered_at = now;
@@ -351,6 +366,7 @@ impl FreeTier {
     }
 
     fn offer_path(&self, kind: &str) -> Result<PathBuf> {
+        let kind = offer_kind(kind);
         let file = match kind {
             TRIAL_OFFER => TRIAL_OFFER_FILE,
             CONNECTOR_OFFER => CONNECTOR_OFFER_FILE,
@@ -360,12 +376,19 @@ impl FreeTier {
     }
 
     fn offer_read(&self, kind: &str) -> Result<OfferRecord> {
+        fn read(path: &std::path::Path) -> Option<OfferRecord> {
+            std::fs::read_to_string(path).ok()
+                .and_then(|text| serde_json::from_str::<OfferRecord>(&text).ok())
+                .filter(|record: &OfferRecord| record.first_task_at > 0.0)
+        }
         let path = self.offer_path(kind)?;
-        let record = std::fs::read_to_string(&path).ok()
-            .and_then(|text| serde_json::from_str::<OfferRecord>(&text).ok())
-            .filter(|record: &OfferRecord| record.first_task_at > 0.0)
-            .unwrap_or_default();
-        Ok(record)
+        if let Some(record) = read(&path) { return Ok(record); }
+        // The trial record's former name still reads, until a write migrates it.
+        if offer_kind(kind) == TRIAL_OFFER
+            && let Some(record) = read(&self.dir.join(LEGACY_TRIAL_OFFER_FILE)) {
+            return Ok(record);
+        }
+        Ok(OfferRecord::default())
     }
 
     fn offer_update(&self, kind: &str, edit: impl FnOnce(&mut OfferRecord)) -> Result<()> {
@@ -382,6 +405,11 @@ impl FreeTier {
             out.write_all(serde_json::to_string(&record)?.as_bytes())?;
             out.as_file().sync_all()?;
             out.persist(&path).context("Could not save the sign-in offer record")?;
+            // Rename-on-write migration: the record now lives under its
+            // current name, so the former name is dropped.
+            if offer_kind(kind) == TRIAL_OFFER {
+                let _ = std::fs::remove_file(self.dir.join(LEGACY_TRIAL_OFFER_FILE));
+            }
         }
         Ok(())
     }
@@ -408,7 +436,7 @@ impl FreeTier {
         // The trial offer shows while the welcome trial carries inference.
         // The connector offer needs a guest that connected an app on its own
         // key, a signal Mercury's guest does not carry, so it never shows.
-        kind == TRIAL_OFFER && self.active()
+        offer_kind(kind) == TRIAL_OFFER && self.active()
     }
 
     /// Mark the availability notice shown on this identity, so it dies with the identity.

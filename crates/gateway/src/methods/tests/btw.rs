@@ -1,5 +1,6 @@
 use super::*;
 use axum::Json;
+use std::time::{Duration, Instant};
 
 /// Fake chat-completions endpoint answering one streamed chunk, capturing
 /// the last request body so tests can prove the snapshot reached the model.
@@ -26,6 +27,30 @@ async fn btw_model(
         "text/event-stream".parse().unwrap(),
     );
     response
+}
+
+/// The `btw.complete` event for `task_id`, observed on the session's event
+/// stream (the replay buffer `session.events.since` reads).
+async fn wait_btw_complete(shared: &Arc<Shared>, sid: &str, task_id: &str) -> Value {
+    let live = shared.session(sid).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let mut found = None;
+        {
+            let view = lock(&live.view);
+            for event in &view.replay {
+                if event["type"] == "btw.complete" && event["payload"]["task_id"] == task_id {
+                    found = Some(event.clone());
+                    break;
+                }
+            }
+        }
+        if let Some(event) = found {
+            return event;
+        }
+        assert!(Instant::now() < deadline, "no btw.complete event for {task_id}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 #[tokio::test]
@@ -76,16 +101,25 @@ async fn btw_answers_from_snapshot_without_touching_history() {
         }],
         status: mercury_engine::Status::Complete,
     });
+    // The session's generation options travel with the side route.
+    lock(&live.settings).generation_options.reasoning_effort = Some("high".to_owned());
     let turns_before = lock(&live.view).history.turns.clone();
     let history_before = shared.dispatch("session.history", &json!({"session_id":sid}), &local).await.unwrap();
 
-    let answer = shared
+    // The async contract: the RPC replies the task id at once, with no
+    // synchronous answer in the result.
+    let reply = shared
         .dispatch("prompt.btw", &json!({"session_id":sid,"text":"what did I ask?"}), &local)
         .await
         .unwrap();
-    assert_eq!(answer["session_id"], sid);
-    assert_eq!(answer["question"], "what did I ask?");
-    assert_eq!(answer["text"], "side answer");
+    let task_id = reply["task_id"].as_str().unwrap().to_owned();
+    assert!(task_id.starts_with("btw_"), "{task_id}");
+    assert!(reply.get("text").is_none(), "the answer rides the event, not the result: {reply}");
+
+    let event = wait_btw_complete(shared, &sid, &task_id).await;
+    assert_eq!(event["session_id"], sid);
+    assert_eq!(event["payload"]["question"], "what did I ask?");
+    assert_eq!(event["payload"]["text"], "side answer");
 
     // The exchange is nowhere in history: turns and transcript unchanged.
     assert_eq!(lock(&live.view).history.turns, turns_before);
@@ -101,6 +135,7 @@ async fn btw_answers_from_snapshot_without_touching_history() {
     assert!(messages[1]["content"].as_str().unwrap().contains("ASSISTANT: original answer"));
     assert!(messages[1]["content"].as_str().unwrap().contains("Side question: what did I ask?"));
     assert!(sent.get("tools").is_none_or(|tools| tools.as_array().is_some_and(|t| t.is_empty())));
+    assert_eq!(sent["reasoning_effort"], "high", "session reasoning preserved on the side route");
 
     gateway.shutdown().await.unwrap();
     server.abort();
@@ -123,16 +158,114 @@ async fn btw_refuses_unknown_session_and_empty_prompt() {
 
     let sid = shared.dispatch("session.create", &json!({"title":"Btw"}), &local).await.unwrap()["session_id"].as_str().unwrap().to_owned();
     shared.dispatch("session.resume", &json!({"session_id":sid}), &local).await.unwrap();
+    // Missing, empty, and non-string text are refused before the spawn.
     for params in [
-        json!({"session_id":sid,"text":"   "}),
         json!({"session_id":sid,"text":""}),
         json!({"session_id":sid}),
+        json!({"session_id":sid,"text":42}),
     ] {
         let refused = shared.dispatch("prompt.btw", &params, &local).await.unwrap_err();
         assert_eq!(refused.code, -32602, "{params} -> {refused:?}");
         assert_eq!(refused.data["reason"], "invalid_params");
     }
+    // A whitespace-only question spawns and completes with the error text,
+    // as the stock empty-question check does inside the detached task.
+    let reply = shared
+        .dispatch("prompt.btw", &json!({"session_id":sid,"text":"   "}), &local)
+        .await
+        .unwrap();
+    let task_id = reply["task_id"].as_str().unwrap().to_owned();
+    let event = wait_btw_complete(shared, &sid, &task_id).await;
+    assert_eq!(event["payload"]["question"], "   ");
+    assert!(event["payload"]["text"].as_str().unwrap().starts_with("error:"), "{event}");
     gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn btw_provider_failure_delivers_an_error_event_not_an_rpc_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let sid = shared.dispatch("session.create", &json!({"title":"Btw"}), &local).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+    shared.dispatch("session.resume", &json!({"session_id":sid}), &local).await.unwrap();
+
+    let reply = shared
+        .dispatch("prompt.btw", &json!({"session_id":sid,"text":"anything?"}), &local)
+        .await
+        .unwrap();
+    let task_id = reply["task_id"].as_str().unwrap().to_owned();
+    let event = wait_btw_complete(shared, &sid, &task_id).await;
+    assert!(event["payload"]["text"].as_str().unwrap().starts_with("error:"), "{event}");
+    assert!(lock(&shared.session(&sid).await.unwrap().view).history.turns.is_empty());
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn btw_snapshot_keeps_the_summary_when_turns_overflow_the_budget() {
+    use axum::{Router, routing::post};
+    use tokio::net::TcpListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let captured = Arc::new(std::sync::Mutex::new(Value::Null));
+    let server_captured = captured.clone();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            Router::new()
+                .route("/v1/chat/completions", post(btw_model))
+                .with_state(server_captured),
+        )
+        .await
+        .unwrap();
+    });
+    let config = Config { base_url: base, model: "fixture".into(), api_key: String::new(), ..Default::default() };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let sid = shared.dispatch("session.create", &json!({"title":"Btw"}), &local).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+    shared.dispatch("session.resume", &json!({"session_id":sid}), &local).await.unwrap();
+
+    // One summarized turn plus enough long later turns to overflow the
+    // snapshot budget several times over: the summary stays pinned.
+    let live = shared.session(&sid).await.unwrap();
+    let turn = |prompt: &str| mercury_engine::Turn {
+        message_times: vec![],
+        context: String::new(),
+        attachments: vec![],
+        prompt: prompt.to_owned(),
+        model: "fixture".to_owned(),
+        entries: vec![mercury_engine::Entry::Assistant {
+            text: "x".repeat(1500),
+            calls: vec![],
+            continuation: None,
+        }],
+        status: mercury_engine::Status::Complete,
+    };
+    let mut history = lock(&live.view).history.clone();
+    history.turns.push(turn("summarized question"));
+    for index in 0..16 {
+        history.turns.push(turn(&format!("later question {index}")));
+    }
+    let mut value = serde_json::to_value(&history).unwrap();
+    value["summary"] = json!({"through":1,"text":"pinned summary text","compressions":1});
+    lock(&live.view).history = serde_json::from_value(value).unwrap();
+
+    let reply = shared
+        .dispatch("prompt.btw", &json!({"session_id":sid,"text":"what was summarized?"}), &local)
+        .await
+        .unwrap();
+    let task_id = reply["task_id"].as_str().unwrap().to_owned();
+    wait_btw_complete(shared, &sid, &task_id).await;
+    let sent = captured.lock().unwrap().clone();
+    let content = sent["messages"][1]["content"].as_str().unwrap();
+    assert!(content.contains("SUMMARY: pinned summary text"), "{content}");
+    assert!(content.contains("later question 15"), "the newest turns survive: {content}");
+    gateway.shutdown().await.unwrap();
+    server.abort();
 }
 
 #[tokio::test]

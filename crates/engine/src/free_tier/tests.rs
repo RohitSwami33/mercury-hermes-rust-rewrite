@@ -185,7 +185,7 @@ fn the_sign_in_offer_comes_due_once_per_finished_task() {
     assert!(!tier.claim_offer(TRIAL_OFFER).unwrap(), "not due yet");
 
     // Backdate the record past the delay: exactly one caller claims it.
-    let path = dir.path().join("sign-in-offer.json");
+    let path = dir.path().join("sign_in_offer.json");
     let mut record: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     let past = Utc::now().timestamp() as f64 - OFFER_DELAY_S - 5.0;
     record["first_task_at"] = json!(past);
@@ -205,6 +205,38 @@ fn the_sign_in_offer_comes_due_once_per_finished_task() {
     assert_eq!(tier.offer_due_in(CONNECTOR_OFFER).unwrap(), None);
     assert!(!tier.claim_offer(CONNECTOR_OFFER).unwrap());
     assert!(tier.claim_offer("billing").is_err());
+}
+
+#[test]
+fn status_surfaces_the_offer_due_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let tier = FreeTier::at(dir.path(), "http://127.0.0.1:1").unwrap();
+    assert!(tier.status(FRESH).to_json().get("nudge_due_in").is_none(), "nothing pending");
+    tier.save(&Guest { token: "anon_fixture".into(), welcome_claim: true, ..Guest::default() }).unwrap();
+    tier.record_task_done(TRIAL_OFFER).unwrap();
+    let status = tier.status(FRESH).to_json();
+    let due = status["nudge_due_in"].as_u64().expect("the trial offer is pending");
+    assert!(due > 0 && (due as f64) <= OFFER_DELAY_S, "due in {due}s");
+    assert!(status.get("connector_nudge_due_in").is_none(), "the connector offer never shows here");
+}
+
+#[test]
+fn a_blank_kind_means_the_trial_and_the_former_filename_migrates_on_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let tier = FreeTier::at(dir.path(), "http://127.0.0.1:1").unwrap();
+    tier.save(&Guest { token: "anon_fixture".into(), welcome_claim: true, ..Guest::default() }).unwrap();
+    tier.record_task_done("").unwrap();
+    assert_eq!(tier.offer_due_in("  ").unwrap(), tier.offer_due_in(TRIAL_OFFER).unwrap());
+    assert!(dir.path().join("sign_in_offer.json").exists());
+
+    // A record under the former name still reads, and the next write moves it.
+    let legacy = dir.path().join("sign-in-offer.json");
+    let current = dir.path().join("sign_in_offer.json");
+    std::fs::rename(&current, &legacy).unwrap();
+    assert!(tier.offer_due_in(TRIAL_OFFER).unwrap().is_some(), "the former name still reads");
+    tier.record_task_done(TRIAL_OFFER).unwrap();
+    assert!(current.exists(), "the write lands under the current name");
+    assert!(!legacy.exists(), "the former name is dropped on write");
 }
 
 #[test]

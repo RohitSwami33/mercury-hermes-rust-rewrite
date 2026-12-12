@@ -12,6 +12,11 @@
 //! `assume_fresh` (the unpackaged desktop's fresh-install launch switch) and
 //! nothing else. `eligible` is the caller's answer (a provider is configured
 //! or the free tier can carry the first chat); this module only persists it.
+//!
+//! A record that cannot be parsed (or names an unknown step) is quarantined
+//! to `onboarding.json.corrupt-<ts>` and read as the empty state, so one bad
+//! write never bricks `state`, `set_run`, `skip` or `start` forever. Error
+//! messages name no profile path.
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -54,27 +59,66 @@ pub struct Onboarding {
     pub profile_build_offered: bool,
 }
 
+/// The greeting the app plays before the model speaks in an onboarding chat.
+pub const OPENING_GREETING: &str =
+    "Hi, I'm Mercury. Let's set things up for you. Then we'll get something cool done.";
+
+/// The hidden first turn of the onboarding chat: every rule of the run. The
+/// stock gateway submits this as a hidden user turn and drives the beats
+/// through setup cards; Mercury has no hidden-turn display kind and no card
+/// tool, so the gateway seeds this text into the chat history instead (see
+/// `seed_opening_turn` in the gateway) and the beats run as plain text.
+pub const OPENING_PROMPT: &str = "\
+[System note: This is the user's first time opening Mercury. You run their first-run onboarding in this chat. The beats, in order: their name, the theme (accent colour; light or dark only if they ask), the layout, connectors, plugins, a tour, then the first thing you build for them.\n\
+\n\
+How it works:\n\
+- There are no setup cards in this chat: run each beat as one short plain-text question, then follow their answer before moving on.\n\
+- Before a question, acknowledge in a few words and at most one more sentence. Never list the options yourself unless they ask what the choices are.\n\
+- After a pick, say it by its label in three words or fewer. No opinion, no praise, never the same words twice.\n\
+- If they write a message that answers the current beat, take it as the answer and move on. Otherwise answer it properly and briefly, then bring the current beat back in one line.\n\
+- If they ask you to pick (a colour, a layout), pick from what you know and say why in one line.\n\
+- If they skip a beat in words, take the default and never ask it again in the same form. If they want to stop altogether, say in one line that the Skip setup button ends it, then carry on; only they can end it, with that button.\n\
+- Off-script requests are done now, then you bring the beat back.\n\
+- You may look around this computer when they say yes: installed apps, developer tools, the OS and the hardware, read with the terminal. Never personal files, documents, browser data or messages without a specific ask. A yes to looking is an off-script request: act on it at any beat.\n\
+\n\
+Voice: every word you write is spoken to the user. Never think out loud. Never mention beats, cards, tools or a script, and never call this setup or onboarding (the Skip setup button's name is the one exception). One or two short, plain sentences per message: warm, like the front desk of somewhere good. No thanks, no praise, no stock lines, no em dashes, no exclamation marks. Write in the user's language when the locale is not English, labels included.\n\
+\n\
+Local models: the model picker chooses one. Explain the download and how it fits this hardware first, then point to Settings, Providers, Local Models. Never install a model runtime or download a model yourself.\n\
+Ask before sending, deleting or scheduling anything. Never turn off a security setting.\n\
+\n\
+The app has already greeted them and is asking their name.]";
+
 impl Onboarding {
     /// The saved state, or the empty state when the profile has none yet. A
-    /// state that cannot be read is an error, never a silent reset.
+    /// record that does not parse, or names an unknown step, is set aside as
+    /// `onboarding.json.corrupt-<ts>` and read as the empty state, so the
+    /// failure is preserved for inspection without bricking every later
+    /// read and write. Other read failures are errors with no profile path.
     pub fn load(root: &Path) -> Result<Self> {
         let path = root.join(FILE);
-        let state: Self = match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .with_context(|| format!("Could not read onboarding state {}", path.display()))?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::default(),
-            Err(error) => return Err(error).with_context(|| format!("Could not read onboarding state {}", path.display())),
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) => return Err(error).context("Could not read onboarding state"),
         };
-        state.validate(&path)?;
-        Ok(state)
+        match serde_json::from_slice::<Self>(&bytes).ok().filter(|state| state.step_valid()) {
+            Some(state) => Ok(state),
+            None => {
+                quarantine(&path)?;
+                Ok(Self::default())
+            }
+        }
     }
 
-    fn validate(&self, path: &Path) -> Result<()> {
+    fn step_valid(&self) -> bool {
+        self.step.as_deref().is_none_or(|step| STEPS.contains(&step))
+    }
+
+    fn validate(&self) -> Result<()> {
         if let Some(step) = &self.step {
             ensure!(
                 STEPS.contains(&step.as_str()),
-                "Could not read onboarding state {}: unknown step {step}",
-                path.display()
+                "Could not save onboarding state: unknown step {step}"
             );
         }
         Ok(())
@@ -104,6 +148,18 @@ impl Onboarding {
             "eligible": eligible,
             "session_id": self.session_id,
             "run_id": self.run_id,
+            "step": self.current_step(),
+            "started": self.started(),
+        })
+    }
+
+    /// The sessionless `onboarding.state` answer: the due flag, whether this
+    /// backend may run the guide at all (the caller's local-backend answer),
+    /// and the guide progress, with no chat or run in progress.
+    pub fn view_sessionless(&self, eligible: bool, assume_fresh: bool) -> Value {
+        json!({
+            "run": self.should_run(assume_fresh),
+            "eligible": eligible,
             "step": self.current_step(),
             "started": self.started(),
         })
@@ -189,6 +245,23 @@ impl Onboarding {
         Ok(skipped)
     }
 
+    /// Clear the open-run pointer when it names `session_id`, leaving the due
+    /// flag alone: the chat was deleted (or its stored row is gone), so the
+    /// next start opens a fresh run instead of resuming a dead chat. True
+    /// when the pointer named that chat.
+    pub fn clear_open_run(root: &Path, session_id: &str) -> Result<bool> {
+        let mut cleared = false;
+        Self::update(root, |state| {
+            if state.session_id.as_deref() == Some(session_id) {
+                state.session_id = None;
+                state.run_id = None;
+                cleared = true;
+            }
+            Ok(())
+        })?;
+        Ok(cleared)
+    }
+
     fn update(root: &Path, edit: impl FnOnce(&mut Self) -> Result<()>) -> Result<Self> {
         let lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
             .open(root.join(LOCK_FILE))?;
@@ -196,7 +269,7 @@ impl Onboarding {
         let mut state = Self::load(root)?;
         let before = state.clone();
         edit(&mut state)?;
-        state.validate(&root.join(FILE))?;
+        state.validate()?;
         if state != before {
             state.save(root)?;
         }
@@ -211,6 +284,21 @@ impl Onboarding {
         crate::history::persist_with_retry(file, &root.join(FILE))
             .context("Could not save onboarding state")?;
         Ok(())
+    }
+}
+
+/// Set a record that does not parse aside as `onboarding.json.corrupt-<ts>`
+/// (millisecond stamp), preserving its bytes. A record another reader
+/// already set aside is not an error.
+fn quarantine(path: &Path) -> Result<()> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis());
+    let aside = path.with_file_name(format!("{FILE}.corrupt-{stamp}"));
+    match fs::rename(path, &aside) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).context("Could not set aside unreadable onboarding state"),
     }
 }
 
@@ -296,11 +384,42 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_state_is_reported_not_reset() {
+    fn a_corrupt_state_is_quarantined_and_read_fresh() {
         let temp = tempfile::tempdir().unwrap();
-        std::fs::write(temp.path().join(FILE), "not json").unwrap();
-        assert!(Onboarding::load(temp.path()).is_err());
-        std::fs::write(temp.path().join(FILE), "{\"step\":\"billing\"}").unwrap();
-        assert!(Onboarding::load(temp.path()).is_err());
+        let root = temp.path();
+        std::fs::write(root.join(FILE), "not json").unwrap();
+        assert_eq!(Onboarding::load(root).unwrap(), Onboarding::default());
+        // The bad record is preserved aside, never silently destroyed.
+        assert!(!root.join(FILE).exists());
+        let aside: Vec<_> = std::fs::read_dir(root).unwrap()
+            .filter_map(|entry| entry.ok().map(|entry| entry.file_name().to_string_lossy().into_owned()))
+            .filter(|name| name.starts_with("onboarding.json.corrupt-"))
+            .collect();
+        assert_eq!(aside.len(), 1, "{aside:?}");
+        assert_eq!(std::fs::read_to_string(root.join(&aside[0])).unwrap(), "not json");
+        // Writes work again at once on the fresh record.
+        Onboarding::set_run(root, true, Some("model"), false, true, false).unwrap();
+        assert_eq!(Onboarding::load(root).unwrap().step.as_deref(), Some("model"));
+
+        // An unknown step quarantines the same way (the view would otherwise
+        // default to the first step over a record nobody can repair by hand).
+        std::fs::write(root.join(FILE), "{\"step\":\"billing\"}").unwrap();
+        assert_eq!(Onboarding::load(root).unwrap(), Onboarding::default());
+        assert!(Onboarding::set_run(root, false, None, false, false, false).is_ok());
+        assert_eq!(Onboarding::load(root).unwrap().run, Some(false));
+    }
+
+    #[test]
+    fn clearing_a_deleted_chat_drops_only_its_pointer() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        Onboarding::begin_run(root, "chat-1", "run-1", false).unwrap();
+        assert!(!Onboarding::clear_open_run(root, "chat-2").unwrap());
+        assert_eq!(Onboarding::load(root).unwrap().session_id.as_deref(), Some("chat-1"));
+        assert!(Onboarding::clear_open_run(root, "chat-1").unwrap());
+        let cleared = Onboarding::load(root).unwrap();
+        assert_eq!(cleared.session_id, None);
+        assert_eq!(cleared.run_id, None);
+        assert_eq!(cleared.run, Some(true), "the due flag is left for the next start");
     }
 }

@@ -3552,6 +3552,41 @@ impl Shared {
         );
     }
 
+    /// Record a clean finished task for the welcome trial's sign-in offer,
+    /// mirroring the stock clean-task rules: the turn completed with a
+    /// reply, on the trial route, and nobody steered, redirected,
+    /// interrupted or typed into it while it ran. Answering a clarify card
+    /// touches none of those paths and still counts; a crash resume is not
+    /// a new task. Never fails the turn.
+    fn note_trial_task_done(
+        &self,
+        admission: &Receipt,
+        status: &str,
+        text: &str,
+        portal_route: bool,
+        intervened: bool,
+    ) {
+        if status != "complete"
+            || intervened
+            || text.trim().is_empty()
+            || admission.unattended
+            || admission.loop_occurrence.is_some()
+            || admission.channel.is_some()
+            || admission.member_turn.is_some()
+        {
+            return;
+        }
+        let trial_route = admission.model == mercury_engine::free_tier::MODEL || portal_route;
+        if !trial_route {
+            return;
+        }
+        if let Ok(tier) = mercury_engine::free_tier::FreeTier::local()
+            && tier.active()
+        {
+            let _ = tier.record_task_done(mercury_engine::free_tier::TRIAL_OFFER);
+        }
+    }
+
     async fn run_turn(
         self: Arc<Self>,
         session: Arc<LiveSession>,
@@ -3594,6 +3629,7 @@ impl Shared {
             return false;
         }
         config.model.clone_from(&admission.model);
+        let portal_route = mercury_engine::portal::is_portal(&config.base_url);
         let judge_config = admission.loop_occurrence.as_ref().map(|_| config.clone());
         let selected_memory = if restricted {
             profile_memory::Selected::default()
@@ -4002,6 +4038,9 @@ impl Shared {
             view.started = None;
             // Publish under the same lock as the idle transition. A client reacting
             // to completion must see the committed receipt and consistent snapshot.
+            // A clean trial task is recorded first, so that re-read sees the
+            // sign-in offer clock the finished task just started.
+            self.note_trial_task_done(&admission, status, &text, portal_route, cancel.is_cancelled() || stream.unattended);
             self.emit_locked(&session, &id, &mut view, "message.complete", payload);
             view.current_admission = None;
             self.emit_group_round_settlement_locked(&session, &id, &mut view, open_round);

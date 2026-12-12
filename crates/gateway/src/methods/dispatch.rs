@@ -428,6 +428,11 @@ impl Shared {
                     self.catalog_edit("catalog.session.set", &json!({"session_id":id,"archived":true}), peer).await?;
                 }
                 self.catalog_edit("catalog.session.delete", &json!({"session_id":id}), peer).await?;
+                // A deleted onboarding chat must not leave a stale pointer
+                // wedging the next start's resume.
+                let root = library.root().to_owned();
+                let deleted = id.to_owned();
+                let _ = blocking(move || Onboarding::clear_open_run(&root, &deleted)).await;
                 Ok(json!({"deleted":id}))
             }
             "session.branch_stored" => self.session_branch_stored(params, peer).await,
@@ -1091,15 +1096,18 @@ impl Shared {
                 Ok(json!({"accepted": free_tier::record_challenge_outcome(url, attempt, outcome)}))
             }
             "free_tier.claim_nudge" => {
-                let kind = optional_string(params, "kind")?.unwrap_or(free_tier::TRIAL_OFFER).to_owned();
+                // A blank kind means the trial offer, as the stock handler's
+                // missing-kind default does.
+                let named = optional_string(params, "kind")?.unwrap_or_default().trim().to_owned();
+                let kind = if named.is_empty() { free_tier::TRIAL_OFFER.to_owned() } else { named };
                 if !matches!(kind.as_str(), free_tier::TRIAL_OFFER | free_tier::CONNECTOR_OFFER) {
                     return Err(RpcError::invalid("kind must be 'trial' or 'connector'"));
                 }
                 let claimed = blocking(move || FreeTier::local()?.claim_offer(&kind)).await?;
                 Ok(json!({"claimed":claimed}))
             }
-            "onboarding.state" => self.onboarding_state(params).await,
-            "onboarding.set_run" => self.onboarding_set_run(params).await,
+            "onboarding.state" => self.onboarding_state(params, peer).await,
+            "onboarding.set_run" => self.onboarding_set_run(params, peer).await,
             "onboarding.start" => self.onboarding_start(params, peer).await,
             "onboarding.skip" => self.onboarding_skip(params).await,
             "setup.status" => {
