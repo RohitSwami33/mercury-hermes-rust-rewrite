@@ -14,6 +14,7 @@ pub(super) const METHODS: &[&str] = &[
     "bot_relay.settle",
     "browser.manage",
     "command.complete",
+    "command.dispatch",
     "command.resolve",
     "complete.path",
     "complete.slash",

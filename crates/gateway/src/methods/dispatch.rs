@@ -1258,6 +1258,7 @@ impl Shared {
             }
             "command.complete" => self.command_complete(params, peer).await,
             "complete.slash" => self.complete_slash(params, peer).await,
+            "command.dispatch" => self.command_dispatch(params, peer).await,
             "command.resolve" => self.command_resolve(params, peer).await,
             "skill.curator.consolidate" => self.consolidate_skills(params).await,
             "skill.protect" | "skill.review.approve" | "skill.review.get" | "skill.review.list" | "skill.review.reject"
