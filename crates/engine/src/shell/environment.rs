@@ -257,15 +257,16 @@ pub fn dotenv_values(home: &Path) -> BTreeMap<String, String> {
         Ok(metadata) if metadata.is_file() && metadata.len() <= DOTENV_BYTES => {}
         _ => return BTreeMap::new(),
     }
+    fs::File::open(path).map(read_dotenv).unwrap_or_default()
+}
+
+fn read_dotenv(file: impl Read) -> BTreeMap<String, String> {
+    // The file may grow after the metadata check. Never parse a truncated value.
     let mut text = String::new();
-    let read = fs::File::open(&path)
-        .map(|file| file.take(DOTENV_BYTES + 1).read_to_string(&mut text))
-        .and_then(|result| result)
-        .is_ok();
-    if !read || text.len() as u64 > DOTENV_BYTES {
-        return BTreeMap::new();
+    match file.take(DOTENV_BYTES + 1).read_to_string(&mut text) {
+        Ok(bytes) if bytes as u64 <= DOTENV_BYTES => dotenv_parse(&text),
+        _ => BTreeMap::new(),
     }
-    dotenv_parse(&text)
 }
 
 fn dotenv_variable(name: &str) -> bool {
@@ -345,6 +346,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dotenv_loads_a_complete_mebibyte_and_refuses_larger_or_invalid_files() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join(".env");
+        let load = || dotenv_values(home.path());
+        assert!(load().is_empty());
+        let mut content = format!("#{}\nOK=1", " ".repeat(1_048_576 - 6));
+        fs::write(&file, &content).unwrap();
+        assert_eq!(load(), BTreeMap::from([("OK".to_owned(), "1".to_owned())]));
+        content.push('2');
+        assert!(read_dotenv(content.as_bytes()).is_empty());
+        fs::write(&file, content).unwrap();
+        assert!(load().is_empty());
+        fs::write(&file, "OK=short").unwrap();
+        assert_eq!(load().get("OK").unwrap(), "short");
+        fs::write(&file, b"OK=1\nBAD=\xff").unwrap();
+        assert!(load().is_empty());
+    }
+
+    #[test]
     fn parses_dotenv_values_with_the_profile_loader_rules() {
         let values = dotenv_parse(
             "\u{feff}export FOO=one # note\nBAR='two'\nEMPTY=\nQUOTED=\"a b\"\n\"BAD\"=x\n1NOPE=x\nNO_EQUALS\n",
@@ -356,6 +376,12 @@ mod tests {
         assert!(!values.contains_key("BAD"));
         assert!(!values.contains_key("1NOPE"));
         assert_eq!(values.len(), 4);
+        assert!(dotenv_variable(&format!("_{}", "x".repeat(127))));
+        assert!(!dotenv_variable(&"x".repeat(129)));
+        assert!(!dotenv_variable("A-1"));
+        assert_eq!(dotenv_parse("A=x#y\nB=one # comment\nC='open"), BTreeMap::from([
+            ("A".into(), "x#y".into()), ("B".into(), "one".into()),
+        ]));
     }
 
     #[test]

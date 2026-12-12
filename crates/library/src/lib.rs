@@ -440,9 +440,11 @@ impl Library {
             let source_dir = self.checked_directory(source_id)?;
             let (mut history, _) = hermes_engine::saved_conversation(&source_dir)?
                 .context("nothing to branch — send a message first")?;
-            history
-                .turns
-                .retain(|turn| !turn.prompt.trim().is_empty() || !turn.entries.is_empty());
+            history.turns.retain(|turn| {
+                !turn.prompt.trim().is_empty()
+                    || !turn.entries.is_empty()
+                    || !turn.attachments.is_empty()
+            });
             ensure!(
                 !history.turns.is_empty(),
                 "nothing to branch — send a message first"
@@ -453,7 +455,7 @@ impl Library {
             let title = title
                 .map(normalize_title)
                 .filter(|title| !title.is_empty())
-                .unwrap_or_else(|| next_lineage_title(catalog, &source.title));
+                .map_or_else(|| next_lineage_title(catalog, &source.title), Ok)?;
             let mut record = self.new_record(
                 source.project_id.as_deref(),
                 Some(&title),
@@ -469,7 +471,15 @@ impl Library {
             });
             record.member_readable = source.member_readable;
             record.last_active = source.last_active.clone();
-            let directory = self.create_directory(&record.id)?;
+            let directory = self.create_directory(&record.id).map_err(|error| {
+                let kind = error.downcast_ref::<std::io::Error>().map(std::io::Error::kind);
+                match (request_key, kind) {
+                    (Some(_), Some(std::io::ErrorKind::AlreadyExists)) => error.context(
+                        "Unpublished branch directory exists. Retry with a new branch request ID",
+                    ),
+                    _ => error,
+                }
+            })?;
             // Attachments are stored beside their conversation and addressed by
             // content digest, so re-capturing the same bytes keeps every
             // reference in the copied history valid. Checked before the chat
@@ -1028,7 +1038,7 @@ fn missing_session(catalog: &Catalog, id: &str) -> anyhow::Error {
 /// The next title in `base`'s lineage ("my session" -> "my session #2"),
 /// mirroring upstream `next_title_in_lineage`: strip any " #N" suffix, then
 /// increment the highest existing number (the unnumbered original counts as #1).
-fn next_lineage_title(catalog: &Catalog, base: &str) -> String {
+fn next_lineage_title(catalog: &Catalog, base: &str) -> Result<String> {
     fn numbered(title: &str) -> (String, Option<u64>) {
         match title.rsplit_once(" #") {
             Some((head, digits))
@@ -1049,8 +1059,11 @@ fn next_lineage_title(catalog: &Catalog, base: &str) -> String {
         }
     }
     match highest {
-        Some(highest) => format!("{root} #{}", highest + 1),
-        None => root,
+        Some(highest) => {
+            let next = highest.checked_add(1).context("Choose a title for this branch")?;
+            Ok(format!("{root} #{next}"))
+        }
+        None => Ok(root),
     }
 }
 fn normalize_title(title: &str) -> String {

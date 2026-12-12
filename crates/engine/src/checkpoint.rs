@@ -759,6 +759,27 @@ mod tests {
     }
 
     #[test]
+    fn earliest_uses_the_first_ready_write_in_the_requested_workspace() {
+        let (home, workspace, _) = fixture();
+        let store = Store::open(home.path(), 3).unwrap();
+        let file = Path::new("note.txt");
+        assert_eq!(store.earliest(&workspace).unwrap(), None);
+        for (before, after) in [("before", "middle"), ("middle", "after")] {
+            let token = store.capture(&workspace, file, Some(before), Some(after)).unwrap();
+            if before == "before" {
+                assert_eq!(store.earliest(&workspace).unwrap(), None);
+            }
+            fs::write(workspace.join(file), after).unwrap();
+            token.mark_applied();
+            store.commit(&token).unwrap();
+        }
+        assert_eq!(store.earliest(home.path()).unwrap(), None);
+        assert_eq!(store.earliest(&workspace).unwrap(), Some((file.into(), Some("before".into()), Some("after".into()))));
+        fs::remove_file(workspace.join(file)).unwrap();
+        assert_eq!(store.earliest(&workspace).unwrap(), Some((file.into(), Some("before".into()), None)));
+    }
+
+    #[test]
     fn a_replacement_workspace_cannot_use_the_previous_checkpoint() {
         let (directory, workspace, store) = fixture();
         let token = store.capture(&workspace, Path::new("note.txt"), Some("before"), Some("after")).unwrap();

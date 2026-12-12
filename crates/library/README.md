@@ -99,6 +99,8 @@ copied into the catalog once. Its source file is retained unchanged.
 
 The branch records where it came from. `branch_origin(id)` returns the parent and the number of turns copied, and `branches(id)` lists a conversation's branches, oldest first. Both survive a restart. A branch pins its own system instructions when its first new turn starts, so it reads the project instructions of its own workspace.
 
+The gateway uses `Library::branch_session_keyed(source_id, title, count, request_key)`. An omitted or zero count copies the whole transcript. A positive count selects the first turns with a prompt, transcript entries, or attachments. Retrying with the same source and request key returns the published branch. Use a new request key if an earlier attempt left an unpublished branch directory. Supply a title if the automatic numeric suffix has reached its limit.
+
 ## Roster transcripts
 
 Creating a named profile reports an occupied name when another profile owns the destination. A storage failure such as denied write access includes the operating system error.

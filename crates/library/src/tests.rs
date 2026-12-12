@@ -589,7 +589,7 @@ fn branch_copies_transcript_and_keeps_source_under_same_project() {
         .create_session(Some(&project.id), Some("Release notes"))
         .unwrap();
     let mut history = History::default();
-    for prompt in ["first question", "second question"] {
+    for prompt in ["first question", "second question", " ", "", " "] {
         history.turns.push(Turn {
             message_times: vec![],
             context: String::new(),
@@ -604,6 +604,13 @@ fn branch_copies_transcript_and_keeps_source_under_same_project() {
             status: Status::Complete,
         });
     }
+    history.turns[1].entries.clear();
+    history.turns[3].entries.clear();
+    history.turns[4].entries.clear();
+    history.turns[3].attachments.push(
+        hermes_engine::Attachment::capture_bytes(&source.directory, "notes.txt".into(), b"notes")
+            .unwrap(),
+    );
     save_history(&source.directory, &history);
     library.touch_session(&source.id).unwrap();
 
@@ -615,14 +622,22 @@ fn branch_copies_transcript_and_keeps_source_under_same_project() {
     let (copied, _) = hermes_engine::saved_conversation(&branch.directory)
         .unwrap()
         .unwrap();
-    assert_eq!(copied.turns.len(), 2);
+    assert_eq!(copied.turns.len(), 4);
     assert_eq!(copied.turns[0].prompt, "first question");
     assert_eq!(copied.turns[1].prompt, "second question");
+    assert!(copied.turns[1].entries.is_empty());
+    assert!(copied.turns[2].prompt.trim().is_empty());
+    assert_eq!(copied.turns[2].entries.len(), 1);
+    assert!(copied.turns[3].entries.is_empty());
+    assert_eq!(
+        copied.turns[3].attachments[0].data(&branch.directory).unwrap(),
+        b"notes"
+    );
     // The original is untouched.
     let (original, _) = hermes_engine::saved_conversation(&source.directory)
         .unwrap()
         .unwrap();
-    assert_eq!(original.turns.len(), 2);
+    assert_eq!(original.turns.len(), 5);
     assert_eq!(library.session(&source.id).unwrap().parent_id, None);
 
     // The branch is listed under the same project and the linkage persists.
@@ -654,10 +669,65 @@ fn branch_copies_transcript_and_keeps_source_under_same_project() {
         .unwrap();
     assert_eq!(retry.id, named.id);
 
+    // Simulate a crash after saving the branch but before publishing it.
+    let orphan_history = hermes_engine::conversation_json(&named.directory).unwrap();
+    let marker = named.directory.join("marker");
+    fs::write(&marker, b"existing data").unwrap();
+    reopened
+        .with_catalog(true, |catalog| {
+            catalog.sessions.retain(|record| record.id != named.id);
+            catalog.active_session = Some(source.id.clone());
+            Ok(())
+        })
+        .unwrap();
+    let error = reopened
+        .branch_session_keyed(&source.id, Some("Fork"), None, Some("retry-1"))
+        .unwrap_err();
+    assert!(error.to_string().contains("Retry with a new branch request ID"));
+    assert_eq!(fs::read(marker).unwrap(), b"existing data");
+    assert_eq!(
+        hermes_engine::conversation_json(&named.directory).unwrap(),
+        orphan_history
+    );
+    let recovered = reopened
+        .branch_session_keyed(&source.id, Some("Fork"), None, Some("retry-2"))
+        .unwrap();
+    assert_ne!(recovered.id, named.id);
+
     // A chat with no turns has nothing to branch.
     let empty = reopened.create_session(None, None).unwrap();
     assert!(reopened.branch_session_keyed(&empty.id, None, None, None).is_err());
     assert!(reopened.branch_session_keyed("missing", None, None, None).is_err());
+}
+
+#[test]
+fn branch_with_an_exhausted_title_suffix_requires_an_explicit_title() {
+    let temporary = tempfile::tempdir().unwrap();
+    let library = Library::open(temporary.path()).unwrap();
+    let source = library
+        .create_session(None, Some(&format!("Topic #{}", u64::MAX)))
+        .unwrap();
+    let mut history = History::default();
+    history.turns.push(Turn {
+        message_times: vec![],
+        context: String::new(),
+        attachments: vec![],
+        prompt: "question".into(),
+        model: "test".into(),
+        entries: vec![],
+        status: Status::Complete,
+    });
+    save_history(&source.directory, &history);
+
+    let error = library
+        .branch_session_keyed(&source.id, None, None, None)
+        .unwrap_err();
+    assert_eq!(error.to_string(), "Choose a title for this branch");
+    assert!(library.branches(&source.id).unwrap().is_empty());
+    let branch = library
+        .branch_session_keyed(&source.id, Some("Follow-up"), None, None)
+        .unwrap();
+    assert_eq!(branch.title, "Follow-up");
 }
 
 pub(crate) fn save_history(directory: &Path, history: &History) {

@@ -445,9 +445,9 @@ impl DmChain {
             if self.no_reply_from.as_deref() == Some(target.as_str()) {
                 return Err(format!("@{target}'s message was marked {NO_REPLY_MARKER}, so do not message them back about it. Nothing was sent."));
             }
-            self.asks.insert(key.clone());
             admitted.asks.push(key);
         }
+        self.asks.extend(admitted.asks.iter().cloned());
         self.sent = std::cmp::max(self.sent, hop);
         Ok(admitted)
     }
@@ -485,7 +485,6 @@ pub fn wants_reply(value: &Value) -> bool {
     match value {
         Value::Bool(flag) => *flag,
         Value::String(text) => !matches!(text.trim().to_lowercase().as_str(), "false" | "0" | "no"),
-        Value::Null => true,
         _ => true,
     }
 }
@@ -822,15 +821,98 @@ mod tests {
     }
 
     #[test]
+    fn hermes_alias_yields_to_a_named_profile() {
+        let (_dir, root) = install_with(&["work"]);
+        let profiles = list_profiles(&root);
+        assert!(resolve_profile(&profiles, "  @  ").is_none());
+        assert!(resolve_profile(&profiles, " @HERMES ").unwrap().is_default);
+
+        std::fs::create_dir(root.join("profiles/hermes")).unwrap();
+        let profiles = list_profiles(&root);
+        assert_eq!(resolve_profile(&profiles, "@HERMES").unwrap().name, "hermes");
+        assert!(resolve_profile(&profiles, "@default").unwrap().is_default);
+    }
+
+    #[test]
+    fn expects_reply_accepts_model_boolean_spellings() {
+        for value in [json!(false), json!(" FALSE "), json!("0"), json!(" No ")] {
+            assert!(!wants_reply(&value), "{value}");
+        }
+        for value in [json!(true), json!("true"), json!("yes"), Value::Null, json!(0)] {
+            assert!(wants_reply(&value), "{value}");
+        }
+    }
+
+    #[test]
+    fn dm_counts_body_characters_and_caps_raw_fan_out() {
+        let (_dir, root) = install_with(&["other"]);
+        let mut chain = DmChain::default();
+        let message = "🦀".repeat(MAX_MESSAGE_CHARS);
+        let targets = vec!["other"; FAN_OUT_MAX].join(",");
+        let too_many = format!("{targets},other");
+        let refused = send_dm(&root, &mut chain, &too_many, &message, "", "", true);
+        assert_eq!(refused["reason"], "too_many_targets", "{refused}");
+
+        let refused = send_dm(&root, &mut chain, &targets, &message, "short", "", true);
+        assert_eq!(refused["reason"], "message_too_long", "{refused}");
+        let ack = send_dm(&root, &mut chain, &targets, &message, "", "", true);
+        assert_eq!(ack["status"], "queued", "{ack}");
+        assert!(ack.get("deliveries").is_none(), "{ack}");
+        let claimed = claim_inbox(&root.join("profiles/other"));
+        assert_eq!(claimed.len(), 1);
+        assert!(claimed[0].get("hops").is_none());
+        assert!(claimed[0]["message"].as_str().unwrap().ends_with(&message));
+        let receipt = find_receipt(&root, ack["delivery_id"].as_str().unwrap(), None).unwrap();
+        assert!(receipt.receipt["author"].get("hops").is_none());
+    }
+
+    #[test]
+    fn reply_only_turn_preserves_hops_and_clears_the_inbound_sender() {
+        let mut chain = DmChain::default();
+        chain.on_turn(&[json!({"from_profile":"other","message":NO_REPLY_MARKER,"hops":1})], false);
+        assert!(chain.admit(&["other".to_owned()], "response").is_err());
+        assert_eq!(chain.admit(&["third".to_owned()], "question").unwrap().hop, 2);
+        chain.on_turn(&[], true);
+        assert!(chain.origin.is_none());
+        assert!(chain.no_reply_from.is_none());
+        assert!(chain.admit(&["third".to_owned()], "question").is_err());
+
+        chain.on_turn(&[json!({"from_profile":"other","hops":1})], false);
+        assert_eq!(chain.admit(&["third".to_owned()], "next").unwrap().hop, MAX_HOPS);
+        assert!(chain.admit(&["third".to_owned()], "one more").is_err());
+
+        chain.on_turn(&[], false);
+        assert_eq!(chain.admit(&["third".to_owned()], "question").unwrap().hop, 1);
+    }
+
+    #[test]
+    fn refused_fan_out_does_not_reserve_an_ask_for_an_earlier_target() {
+        let (_dir, root) = install_with(&["first", "second"]);
+        let mut chain = DmChain::default();
+        let first = send_dm(&root, &mut chain, "second", "question", "", "", true);
+        assert_eq!(first["status"], "queued", "{first}");
+        let refused = send_dm(&root, &mut chain, "first,second", "question", "", "", true);
+        assert_eq!(refused["reason"], "chain_refused", "{refused}");
+        assert!(claim_inbox(&root.join("profiles/first")).is_empty());
+
+        let retry = send_dm(&root, &mut chain, "first", "question", "", "", true);
+        assert_eq!(retry["status"], "queued", "{retry}");
+        assert_eq!(claim_inbox(&root.join("profiles/first")).len(), 1);
+    }
+
+    #[test]
     fn roster_section_lists_teammates_but_not_self() {
-        let (_dir, root) = install_with(&["work", "other"]);
+        let (_dir, root) = install_with(&["work", "other", "plain"]);
         std::fs::write(root.join("bots.json"), json!({"bots":[
             {"name":"work","display_name":"Work Bot","description":"does chores"},
-            {"name":"other","display_name":"Other Bot","description":"writes things"}]}).to_string()).unwrap();
+            {"name":"other","display_name":"Other Bot","description":"writes things"},
+            {"name":"default","display_name":"default","description":"the default agent"},
+            {"name":"plain","display_name":"","description":"plain profile"}]}).to_string()).unwrap();
         let section = roster_section(&root.join("profiles/work"));
         assert!(section.contains("## Messaging other agents"), "{section}");
         assert!(section.contains("- `@other` — Other Bot — writes things"), "{section}");
-        assert!(section.contains("- `@hermes`"), "{section}");
+        assert!(section.contains("- `@hermes` — the default agent"), "{section}");
+        assert!(section.contains("- `@plain` — plain profile"), "{section}");
         assert!(section.contains("You are `@work`"), "{section}");
         assert!(section.contains("final response"), "{section}");
         assert!(section.contains("[SILENT]"), "{section}");
@@ -913,12 +995,20 @@ mod tests {
         // The target's turn settled the delivery, as Session::execute does.
         write_reply(&root.join("bot_relay"), &id, "the report says done", "", "").unwrap();
         settle_receipt(&root.join("profiles/other"), &id, "the report says done");
+        let receipt = find_receipt(&root, &id, None).unwrap().receipt;
+        assert_eq!(receipt["status"], "settled");
+        assert_eq!(receipt["reply"], "the report says done");
+        assert!(receipt["settled_at"].as_i64().unwrap() > 0);
+
+        let unrelated = root.join("bot_relay/replies").join(format!("{id}.txt"));
+        std::fs::write(&unrelated, json!({"id":id,"reply":"unrelated"}).to_string()).unwrap();
         let surfaced = claim_replies(&sender, "work");
         assert_eq!(surfaced.len(), 1, "{surfaced:?}");
         assert_eq!(surfaced[0]["reply"], "the report says done");
         assert_eq!(surfaced[0]["target_handle"], "other");
         assert!(root.join("bot_relay/replies/surfaced").join(format!("{id}.json")).is_file());
         assert!(claim_replies(&sender, "work").is_empty());
+        assert!(unrelated.is_file());
         assert!(format_replies_context(&surfaced).contains("the report says done"));
     }
 
@@ -981,12 +1071,33 @@ mod tests {
             root.join("profiles/other/bot_relay/inbox").join(format!("{id}.json"))).unwrap()).unwrap();
         assert!(inbox["message"].as_str().unwrap().contains(&format!(": {NO_REPLY_MARKER} pong")), "{inbox}");
         assert_eq!(inbox["hops"], 2);
+        let receipt = find_receipt(&root, id, None).unwrap();
+        assert_eq!(receipt.receipt["author"]["hops"], 2);
 
         let mut refused_chain = DmChain::default();
         refused_chain.on_turn(&[json!({"from_profile":"other","message":format!("Message from 🤖 Other (@other): {NO_REPLY_MARKER} fyi"),"hops":1})], false);
         let refused = send_dm(&sender, &mut refused_chain, "other", "butting in", "", "", true);
         assert_eq!(refused["reason"], "chain_refused", "{refused}");
         assert!(refused["error"].as_str().unwrap().contains("do not message them back"), "{refused}");
+    }
+
+    #[test]
+    fn relay_claims_inbox_by_modified_time_before_filename() {
+        let (_dir, root) = install_with(&["other"]);
+        let target = root.join("profiles/other");
+        let newer = "a".repeat(32);
+        let older = "b".repeat(32);
+        for (id, seconds) in [(&newer, 1_700_000_010), (&older, 1_700_000_000)] {
+            write_delivery(&target, "other", "other", None, id, "hello", &json!({"id":id})).unwrap();
+            let path = target.join(format!("bot_relay/inbox/{id}.json"));
+            let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds)).unwrap();
+        }
+
+        let claimed = claim_inbox(&target);
+        assert_eq!(claimed.len(), 2);
+        assert_eq!(claimed[0]["id"], older);
+        assert_eq!(claimed[1]["id"], newer);
     }
 
     #[test]
@@ -1052,6 +1163,15 @@ mod tests {
         assert!(!again.settled_now);
         assert_eq!(again.receipt["reason"], HELD_NOT_SENT_REASON);
         assert!(settle_delivery(&root, &"f".repeat(64), None, None).is_none());
+        let ack = send_dm(&sender, &mut chain, "other", "held again", "", "", true);
+        let third = ack["delivery_id"].as_str().unwrap();
+        let settled = settle_delivery(&root, third, Some("  \t "), None).unwrap().unwrap();
+        assert_eq!(settled.receipt["reason"], HELD_NOT_SENT_REASON);
+
+        let ack = send_dm(&sender, &mut chain, "other", "held for maintenance", "", "", true);
+        let fourth = ack["delivery_id"].as_str().unwrap();
+        let settled = settle_delivery(&root, fourth, Some(" maintenance "), None).unwrap().unwrap();
+        assert_eq!(settled.receipt["reason"], "maintenance");
     }
 
     #[test]

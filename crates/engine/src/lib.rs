@@ -705,8 +705,8 @@ impl Session {
         // expecting-reply delivery with its final response (upstream v3
         // single-reply contract); a silence token settles nothing.
         if completed && !bot_claimed.is_empty() {
-            let answer = self.history.turns[index].entries.iter().rev().find_map(|entry| match entry {
-                Entry::Assistant { text, .. } if !text.trim().is_empty() && !bot_relay::is_silence_token(text) => Some(text.clone()),
+            let answer = self.history.turns[index].entries.last().and_then(|entry| match entry {
+                Entry::Assistant { text, .. } if !text.trim().is_empty() && !bot_relay::is_silence_token(text) => Some(text.as_str()),
                 _ => None,
             });
             if let Some(answer) = answer {
@@ -716,8 +716,13 @@ impl Session {
                         continue;
                     }
                     if let Some(id) = env["id"].as_str() {
-                        let _ = bot_relay::write_reply(&base, id, &answer, "", "");
-                        bot_relay::settle_receipt(&self.profile_root, id, &answer);
+                        if bot_relay::write_reply(&base, id, answer, "", "").is_ok() {
+                            bot_relay::settle_receipt(&self.profile_root, id, answer);
+                        } else {
+                            let _ = events.try_send(Event::Warning(format!(
+                                "Could not publish the Bot Chat reply for delivery {id}."
+                            )));
+                        }
                     }
                 }
             }
@@ -771,6 +776,7 @@ impl Session {
         let text_only = input == SessionInput::TextOnly;
         let channel_policy = (input == SessionInput::Channel).then_some(&controls.channel_policy);
         let allow_tools = input == SessionInput::Native || (channel_policy.is_some() && controls.channel_tools);
+        let bot_dm = input == SessionInput::Native && self.bot_chat.is_some() && !self.child;
         let scoped_memory = controls.restricted && self.native_query.is_some();
         let scope = match input {
             SessionInput::Native if self.child => "child",
@@ -892,7 +898,7 @@ impl Session {
                 prompt_snapshot::add_tools(&mut live, "delegate", [subagents::spec()]);
             }
             // message_agent exists only in a canonical Bot Chat (upstream gate).
-            if self.bot_chat.is_some() && !self.child {
+            if bot_dm {
                 prompt_snapshot::add_tools(&mut live, "bot-dm", [bot_relay::spec()]);
             }
             if self.settings.memory_tool {
@@ -1371,6 +1377,7 @@ impl Session {
                             #[cfg(feature = "warlock")]
                             Some("native-warlock") => warlock.as_ref().is_some_and(|turn| turn.allowed(&current)),
                             Some("stock" | "delegate" | "processes") => true,
+                            Some("bot-dm") => bot_dm,
                             _ => external.is_some_and(|server| server.current(&self.profile_root, &current)),
                         }
                     });
