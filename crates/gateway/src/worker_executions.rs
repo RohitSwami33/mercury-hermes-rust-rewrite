@@ -386,6 +386,13 @@ struct ExecutionRow {
     status: String,
     adoption_digest: String,
     last_sequence: u64,
+    /// The claiming process, so a dead worker's row can be reaped instead
+    /// of bricking its session forever. Zero in rows written before this
+    /// field existed; those skip liveness checks.
+    #[serde(default)]
+    pid: u32,
+    #[serde(default)]
+    birth: f64,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -471,6 +478,11 @@ impl Registry {
         use fs2::FileExt;
         let dir = self.dir();
         std::fs::create_dir_all(&dir).map_err(RpcError::internal)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
         let lock = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -492,8 +504,23 @@ impl Registry {
 
     fn load(&self) -> Result<RegistryFile, RpcError> {
         match std::fs::read_to_string(self.data_path()) {
-            Ok(raw) if raw.trim().is_empty() => Ok(RegistryFile::default()),
-            Ok(raw) => serde_json::from_str(&raw).map_err(RpcError::internal),
+            // An existing but empty file means the registry was truncated
+            // outside the atomic save: forgetting terminal fences and
+            // sequence state would silently reopen settled writes.
+            Ok(raw) if raw.trim().is_empty() => Err(RpcError::internal(
+                "Worker registry file is empty",
+            )),
+            Ok(raw) => {
+                let file: RegistryFile =
+                    serde_json::from_str(&raw).map_err(RpcError::internal)?;
+                if file.version > 1 {
+                    return Err(RpcError::internal(format!(
+                        "Worker registry format {} is newer than this build supports",
+                        file.version
+                    )));
+                }
+                Ok(file)
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 Ok(RegistryFile::default())
             }
@@ -558,6 +585,8 @@ impl Registry {
         generation: Option<u64>,
         kind: &str,
         adoption_digest: &str,
+        pid: u32,
+        birth: f64,
     ) -> Result<Value, RpcError> {
         self.locked(true, |file| {
             if epoch != current_epoch {
@@ -576,7 +605,7 @@ impl Registry {
                     && old.generation == generation
                     && old.kind == kind
                     && old.owner_epoch == epoch
-                    && old.adoption_digest == adoption_digest;
+                    && same_secret(&old.adoption_digest, adoption_digest);
                 if !identical {
                     return Err(refusal(
                         "admission_conflict",
@@ -584,6 +613,18 @@ impl Registry {
                     ));
                 }
                 return Ok(old.public());
+            }
+            // Reap this session's executions whose worker process has died:
+            // only the claim holder's finish terminal-izes a row, so a
+            // SIGKILLed worker would otherwise brick the session forever.
+            for row in &mut file.executions {
+                if row.session_id == session_id
+                    && row.status != "terminal"
+                    && row.pid > 0
+                    && prove_live(row.pid, row.birth).is_err()
+                {
+                    row.status = "terminal".to_owned();
+                }
             }
             if session_busy
                 || file
@@ -605,6 +646,8 @@ impl Registry {
                 status: "registered".to_owned(),
                 adoption_digest: adoption_digest.to_owned(),
                 last_sequence: 0,
+                pid,
+                birth,
             };
             let public = row.public();
             file.executions.push(row);
@@ -745,7 +788,7 @@ impl Registry {
                 return Err(refusal("stale_epoch", "Authority epoch is stale"));
             }
             let epoch = epoch.unwrap_or_default();
-            let (owner_epoch, status, last_sequence) = {
+            let (owner_epoch, status, last_sequence, pid, birth) = {
                 let row = Self::assignment(
                     file,
                     execution_id,
@@ -753,7 +796,13 @@ impl Registry {
                     generation,
                     session_generation,
                 )?;
-                (row.owner_epoch, row.status.clone(), row.last_sequence)
+                (
+                    row.owner_epoch,
+                    row.status.clone(),
+                    row.last_sequence,
+                    row.pid,
+                    row.birth,
+                )
             };
             if owner_epoch != epoch {
                 return Err(refusal("stale_epoch", "Worker epoch is stale"));
@@ -761,7 +810,7 @@ impl Registry {
             if let Some(old) = file.receipts.iter().find(|receipt| {
                 receipt.execution_id == execution_id && receipt.sequence == sequence
             }) {
-                if old.payload_digest != digest {
+                if !same_secret(&old.payload_digest, &digest) {
                     return Err(refusal(
                         "admission_conflict",
                         "Sequence was already settled with another payload",
@@ -778,8 +827,13 @@ impl Registry {
             if !matches!(status.as_str(), "registered" | "running") {
                 return Err(refusal("stale_generation", "Worker execution is finished"));
             }
-            if sequence != last_sequence + 1 {
+            if last_sequence.checked_add(1) != Some(sequence) {
                 return Err(invalid("Sequence is not the next in the receipt stream"));
+            }
+            // The process proved live in the handler may have died during
+            // the await before this lock; a dead worker settles nothing.
+            if pid > 0 && prove_live(pid, birth).is_err() {
+                return Err(refusal("worker_not_live", "Worker process is not live"));
             }
             let context = EffectContext {
                 executions: file
@@ -824,7 +878,11 @@ impl Registry {
                 let descendants: Vec<String> = file
                     .executions
                     .iter()
-                    .filter(|row| row.execution_id.starts_with(&prefix) && row.status != "terminal")
+                    .filter(|row| {
+                        row.execution_id.starts_with(&prefix)
+                            && row.session_id == session_id
+                            && row.status != "terminal"
+                    })
                     .map(|row| row.execution_id.clone())
                     .collect();
                 for descendant in descendants {
@@ -873,6 +931,8 @@ struct WorkerClaim {
     execution_id: String,
     generation: Option<u64>,
     adoption_digest: String,
+    pid: u32,
+    birth: f64,
 }
 
 fn worker_principal(peer: &Peer) -> String {
@@ -962,6 +1022,8 @@ impl Shared {
             execution_id,
             generation: generation_of(params),
             adoption_digest: digest,
+            pid: pid as u32,
+            birth,
         })
     }
 
@@ -987,30 +1049,35 @@ impl Shared {
             ));
         }
         let session = self.worker_open_session(&claim.session_id).await?;
-        let (session_generation, busy) = {
-            let view = lock(&session.view);
-            (
-                view.generation,
-                view.running
-                    || view
-                        .authority
-                        .receipts
-                        .iter()
-                        .any(|r| r.status != "terminal"),
-            )
-        };
         let registry = self.worker_registry();
-        let epoch = self.authority_epoch;
-        let (sid, eid, claim_gen, digest) = (
+        let shared = self.clone();
+        let (sid, eid, claim_gen, digest, pid, birth) = (
             claim.session_id.clone(),
             claim.execution_id.clone(),
             claim.generation,
             claim.adoption_digest.clone(),
+            claim.pid,
+            claim.birth,
         );
         worker_blocking(move || {
+            // Snapshot generation/idle and the authority epoch inside the
+            // locked section: the handler's awaits above can span a
+            // generation bump or a busy transition.
+            let (session_generation, busy) = {
+                let view = lock(&session.view);
+                (
+                    view.generation,
+                    view.running
+                        || view
+                            .authority
+                            .receipts
+                            .iter()
+                            .any(|r| r.status != "terminal"),
+                )
+            };
             registry.register(
-                epoch,
-                epoch,
+                shared.authority_epoch,
+                shared.authority_epoch,
                 session_generation,
                 busy,
                 &eid,
@@ -1018,6 +1085,8 @@ impl Shared {
                 claim_gen,
                 "compute",
                 &digest,
+                pid,
+                birth,
             )
         })
         .await
@@ -1026,9 +1095,8 @@ impl Shared {
     pub(crate) async fn worker_adopt(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
         let claim = self.worker_claim(peer, params, &[])?;
         let session = self.worker_open_session(&claim.session_id).await?;
-        let session_generation = lock(&session.view).generation;
         let registry = self.worker_registry();
-        let epoch = self.authority_epoch;
+        let shared = self.clone();
         let (sid, eid, claim_gen, digest) = (
             claim.session_id.clone(),
             claim.execution_id.clone(),
@@ -1036,10 +1104,11 @@ impl Shared {
             claim.adoption_digest.clone(),
         );
         worker_blocking(move || {
+            let session_generation = lock(&session.view).generation;
             registry.verify_claim(&eid, &sid, claim_gen, &digest)?;
             registry.adopt(
-                epoch,
-                epoch,
+                shared.authority_epoch,
+                shared.authority_epoch,
                 session_generation,
                 &eid,
                 &sid,
@@ -1057,10 +1126,6 @@ impl Shared {
             return Err(refusal("stale_epoch", "Authority is no longer serving"));
         }
         let session = self.worker_open_session(&claim.session_id).await?;
-        let (session_generation, turns) = {
-            let view = lock(&session.view);
-            (view.generation, view.history.turns.clone())
-        };
         let epoch_param = params["epoch"].as_u64();
         let sequence = params["sequence"].as_u64();
         let operation = params["operation"].as_str().unwrap_or_default().to_owned();
@@ -1068,21 +1133,29 @@ impl Shared {
         let library = self.library.clone();
         let sid = claim.session_id.clone();
         let registry = self.worker_registry();
-        let current_epoch = self.authority_epoch;
+        let shared = self.clone();
         let (eid, claim_gen, digest) = (
             claim.execution_id.clone(),
             claim.generation,
             claim.adoption_digest.clone(),
         );
         let (sid_after, operation_after) = (sid.clone(), operation.clone());
+        let registry_session = session.clone();
         let result = worker_blocking(move || {
+            // Generation, history snapshot, and epoch are read here, after
+            // the handler's awaits: the registry fences must compare live
+            // state, not a pre-await snapshot.
+            let (session_generation, turns) = {
+                let view = lock(&registry_session.view);
+                (view.generation, view.history.turns.clone())
+            };
             registry.verify_claim(&eid, &sid, claim_gen, &digest)?;
             let mut effect = |ctx: &EffectContext, op: &str, body: &Value| {
                 worker_effect(&library, &sid, &turns, ctx, op, body)
             };
             registry.persist(
                 epoch_param,
-                current_epoch,
+                shared.authority_epoch,
                 session_generation,
                 &eid,
                 &sid,
@@ -1166,10 +1239,13 @@ fn worker_title_effect(
     if title.trim().is_empty() || title.chars().count() > 200 {
         return Ok(refused(&json!(title)));
     }
-    match library.rename_session(session_id, title) {
-        Ok(_) => Ok(json!({"value": true})),
-        Err(_) => Ok(refused(&json!(title))),
-    }
+    // A catalog IO failure is not a refused title: surface it as an
+    // internal error so no receipt is committed and the write stays
+    // retryable after the fault clears.
+    library
+        .rename_session(session_id, title)
+        .map(|_| json!({"value": true}))
+        .map_err(RpcError::internal)
 }
 
 fn split_numbered(title: &str) -> (String, Option<u64>) {
@@ -1240,9 +1316,13 @@ fn worker_next_title_effect(
         }
     }
     let value = if !any {
-        root
+        root.to_owned()
     } else {
-        format!("{root} #{}", highest.unwrap_or(1).max(1) + 1)
+        match highest.unwrap_or(1).max(1).checked_add(1) {
+            Some(next) => format!("{root} #{next}"),
+            // A title already at u64::MAX has no successor; keep the root.
+            None => root.to_owned(),
+        }
     };
     Ok(json!({"value": value}))
 }
@@ -1459,6 +1539,81 @@ mod worker_tests {
         (dir, registry)
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn register_reaps_a_dead_workers_execution() {
+        let (_dir, registry) = temp_registry();
+        let secret = digest("s".repeat(32).as_str());
+        let mut sleeper = std::process::Command::new("sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = sleeper.id();
+        let birth = live_birth(pid).expect("live child birth");
+        registry
+            .register(
+                1,
+                1,
+                0,
+                false,
+                "exec-dead",
+                "session-1",
+                Some(0),
+                "compute",
+                &secret,
+                pid,
+                birth,
+            )
+            .unwrap();
+        sleeper.kill().unwrap();
+        sleeper.wait().unwrap();
+        // The dead execution no longer bricks the session: a new worker
+        // registers where the stale row previously refused as busy.
+        let replacement = registry
+            .register(
+                1,
+                1,
+                0,
+                false,
+                "exec-new",
+                "session-1",
+                Some(0),
+                "compute",
+                &secret,
+                0,
+                0.0,
+            )
+            .unwrap();
+        assert_eq!(replacement["status"], "registered");
+    }
+
+    #[test]
+    fn empty_registry_file_is_an_error_not_a_fresh_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("workers")).unwrap();
+        std::fs::write(dir.path().join("workers").join("executions.json"), "").unwrap();
+        let registry = Registry::new(dir.path().to_path_buf());
+        let error = registry
+            .register(
+                1,
+                1,
+                0,
+                false,
+                "exec-1",
+                "session-1",
+                Some(0),
+                "compute",
+                &digest("s".repeat(32).as_str()),
+                0,
+                0.0,
+            )
+            .unwrap_err();
+        assert_eq!(error.code, -32603, "{}", error.message);
+    }
+
     #[test]
     fn registry_register_is_idempotent_conflicts_and_requires_idle() {
         let (_dir, registry) = temp_registry();
@@ -1473,8 +1628,7 @@ mod worker_tests {
                 "session-1",
                 Some(0),
                 "compute",
-                &secret,
-            )
+                &secret, 0, 0.0)
             .unwrap();
         assert_eq!(first["status"], "registered");
         assert_eq!(first["last_sequence"], 0);
@@ -1489,8 +1643,7 @@ mod worker_tests {
                 "session-1",
                 Some(0),
                 "compute",
-                &secret,
-            )
+                &secret, 0, 0.0)
             .unwrap();
         assert_eq!(again, first);
         // A different claim on the same id conflicts.
@@ -1507,8 +1660,7 @@ mod worker_tests {
                         "session-1",
                         Some(0),
                         "compute",
-                        &other
-                    )
+                        &other, 0, 0.0)
                     .unwrap_err()
             ),
             "admission_conflict"
@@ -1526,8 +1678,7 @@ mod worker_tests {
                         "session-1",
                         Some(0),
                         "compute",
-                        &other
-                    )
+                        &other, 0, 0.0)
                     .unwrap_err()
             ),
             "stale_generation"
@@ -1545,8 +1696,7 @@ mod worker_tests {
                         "session-9",
                         Some(0),
                         "compute",
-                        &other
-                    )
+                        &other, 0, 0.0)
                     .unwrap_err()
             ),
             "stale_epoch"
@@ -1563,8 +1713,7 @@ mod worker_tests {
                         "session-9",
                         Some(1),
                         "compute",
-                        &other
-                    )
+                        &other, 0, 0.0)
                     .unwrap_err()
             ),
             "stale_generation"
@@ -1582,8 +1731,7 @@ mod worker_tests {
                         "session-1",
                         Some(0),
                         "compute",
-                        &secret
-                    )
+                        &secret, 0, 0.0)
                     .unwrap_err()
             ),
             "stale_generation"
@@ -1604,8 +1752,7 @@ mod worker_tests {
                 "session-1",
                 Some(0),
                 "compute",
-                &secret,
-            )
+                &secret, 0, 0.0)
             .unwrap();
         assert_eq!(
             reason(
@@ -1676,8 +1823,7 @@ mod worker_tests {
                 "session-1",
                 Some(0),
                 "compute",
-                &admission_secret,
-            )
+                &admission_secret, 0, 0.0)
             .unwrap_err();
         // (exec-1 is live on session-1, so registration above refused; finish
         // is covered elsewhere. Use a fresh registry for the fence itself.)
@@ -1692,8 +1838,7 @@ mod worker_tests {
                 "session-1",
                 Some(0),
                 "compute",
-                &admission_secret,
-            )
+                &admission_secret, 0, 0.0)
             .unwrap();
         assert_eq!(
             reason(
@@ -1739,8 +1884,7 @@ mod worker_tests {
                 "session-1",
                 Some(0),
                 "compute",
-                &secret,
-            )
+                &secret, 0, 0.0)
             .unwrap();
         registry
             .adopt(1, 1, 0, "exec-1", "session-1", Some(0), &secret)
@@ -1864,8 +2008,7 @@ mod worker_tests {
                 "session-1",
                 Some(0),
                 "compute",
-                &secret,
-            )
+                &secret, 0, 0.0)
             .unwrap();
         let fail = std::cell::Cell::new(true);
         let mut effect = |_ctx: &EffectContext, _op: &str, _body: &Value| {
