@@ -1088,3 +1088,20 @@ fn open_sets_the_library_root_owner_only() {
         0o700
     );
 }
+
+#[test]
+fn background_session_request_key_lookup_roundtrips() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("library");
+    let library = Library::open(&root).unwrap();
+    let key = "kanban:[\"default\",\"t-1\",7]";
+    assert!(library.session_for_request_key(key).is_none());
+    let created = library
+        .create_background_session("Kanban run", key, |_| Ok(()))
+        .unwrap();
+    let found = library.session_for_request_key(key).unwrap();
+    assert_eq!(found.id, created.id);
+    assert!(library
+        .session_for_request_key("kanban:[\"default\",\"t-1\",8]")
+        .is_none());
+}

@@ -905,4 +905,41 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"finished":true}}'"#;
         assert!(calls.iter().any(|(_, text, session)| text == "fresh" && session == "fixture-2"));
         server.abort();
     }
+
+    #[tokio::test]
+    async fn tool_summaries_project_names_descriptions_and_schema_sizes() {
+        let schema = json!({"type": "object", "properties": {"x": {"type": "string"}}});
+        let schema_chars = serde_json::to_string(&schema).unwrap().len() as u64;
+        let mut tools = BTreeMap::new();
+        tools.insert(
+            "mcp__t__alpha".to_string(),
+            json!({"name": "alpha", "description": "Alpha tool", "inputSchema": schema}),
+        );
+        tools.insert("mcp__t__beta".to_string(), json!({}));
+        let server = Mcp {
+            transport: Transport::Http(Http::new(
+                Client::new(),
+                "http://127.0.0.1:9".parse().unwrap(),
+                None,
+                vec![],
+            )),
+            admission: None,
+            version: VERSION.into(),
+            next_id: 0,
+            tools,
+            prefix: "t".into(),
+            hooks: vec![],
+            authority: None,
+            filter: Default::default(),
+            capabilities: Value::Null,
+        };
+        let summaries = server.tool_summaries();
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0]["name"], "alpha");
+        assert_eq!(summaries[0]["description"], "Alpha tool");
+        assert_eq!(summaries[0]["schema_chars"].as_u64(), Some(schema_chars));
+        assert_eq!(summaries[1]["name"], "mcp__t__beta");
+        assert_eq!(summaries[1]["description"], "External MCP tool");
+        assert_eq!(summaries[1]["schema_chars"].as_u64(), Some(4));
+    }
 }

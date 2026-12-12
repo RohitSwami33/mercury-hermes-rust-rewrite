@@ -1,6 +1,6 @@
 //! Minimal in-profile kanban store backing `kanban.run`.
 //!
-//! Upstream Hermes keeps one SQLite board per slug under a shared kanban home
+//! Upstream keeps one SQLite board per slug under a shared kanban home
 //! (`<root>/kanban.db` for `default`, `<root>/kanban/boards/<slug>/kanban.db`
 //! otherwise) and a dispatcher claims tasks across profiles. Mercury's store is
 //! deliberately smaller:
@@ -400,6 +400,44 @@ pub struct KanbanStore {
     root: PathBuf,
 }
 
+/// Insert one `ready` task plus its `created` event in one immediate
+/// transaction. `Ok(false)` means the generated id collided with an existing
+/// row (UNIQUE constraint), so the caller retries with a fresh id.
+fn try_insert_task(
+    conn: &mut Connection,
+    id: &str,
+    board: &str,
+    title: &str,
+    body: Option<&str>,
+    assignee: Option<&str>,
+    priority: i64,
+    created_by: Option<&str>,
+    now: i64,
+) -> Result<bool, KanbanError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| storage(error.to_string()))?;
+    match tx.execute(
+        "INSERT INTO tasks(id, board, title, body, assignee, status, priority, created_by, created_at) VALUES (?, ?, ?, ?, ?, 'ready', ?, ?, ?)",
+        params![id, board, title, body, assignee, priority, created_by, now],
+    ) {
+        Ok(_) => {
+            append_event(
+                &tx,
+                id,
+                None,
+                "created",
+                &serde_json::json!({"assignee": assignee, "status": "ready"}),
+                now,
+            )?;
+            tx.commit().map_err(|error| storage(error.to_string()))?;
+            Ok(true)
+        }
+        Err(error) if error.to_string().contains("UNIQUE constraint failed") => Ok(false),
+        Err(error) => Err(storage(error.to_string())),
+    }
+}
+
 impl KanbanStore {
     /// A store over an explicit file (tests, and the profile constructor below).
     pub fn new(path: impl Into<PathBuf>) -> Self {
@@ -450,47 +488,30 @@ impl KanbanStore {
         // Retry once on the unlikely id collision, like upstream.
         for _ in 0..2 {
             let id = format!("t-{}", unique_suffix());
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|error| storage(error.to_string()))?;
-            let inserted = tx.execute(
-                "INSERT INTO tasks(id, board, title, body, assignee, status, priority, created_by, created_at) \
-                 VALUES (?, ?, ?, ?, ?, 'ready', ?, ?, ?)",
-                params![id, board, title, body, assignee, new.priority, new.created_by, now],
-            );
-            match inserted {
-                Ok(_) => {
-                    append_event(
-                        &tx,
-                        &id,
-                        None,
-                        "created",
-                        &serde_json::json!({"assignee": assignee, "status": "ready"}),
-                        now,
-                    )?;
-                    tx.commit().map_err(|error| storage(error.to_string()))?;
-                    return Ok(Task {
-                        id,
-                        board,
-                        title: title.to_owned(),
-                        body,
-                        assignee: assignee.map(str::to_owned),
-                        status: "ready".to_owned(),
-                        priority: new.priority,
-                        created_at: now,
-                        claim_lock: None,
-                        claim_expires: None,
-                        current_run_id: None,
-                    });
-                }
-                Err(error)
-                    if error
-                        .to_string()
-                        .contains("UNIQUE constraint failed") =>
-                {
-                    continue;
-                }
-                Err(error) => return Err(storage(error.to_string())),
+            if try_insert_task(
+                &mut conn,
+                &id,
+                &board,
+                title,
+                body.as_deref(),
+                assignee,
+                new.priority,
+                new.created_by,
+                now,
+            )? {
+                return Ok(Task {
+                    id,
+                    board,
+                    title: title.to_owned(),
+                    body,
+                    assignee: assignee.map(str::to_owned),
+                    status: "ready".to_owned(),
+                    priority: new.priority,
+                    created_at: now,
+                    claim_lock: None,
+                    claim_expires: None,
+                    current_run_id: None,
+                });
             }
         }
         Err(invalid("could not allocate a task id"))
@@ -908,5 +929,109 @@ mod tests {
         let missing = dir.path().join("missing.db");
         let refused = KanbanStore::for_profile(dir.path(), Some(missing.to_str().unwrap())).unwrap_err();
         assert!(matches!(refused, KanbanError::InvalidClaim(_)), "{refused}");
+    }
+
+    fn claimed_store() -> (tempfile::TempDir, KanbanStore, Task, ClaimedTask) {
+        let (dir, store) = temp_store();
+        let created = store.create_task(&task("default", "card", Some("worker"), 0), 100).unwrap();
+        let claimed = store.claim_next_due("default", "worker", 1_000).unwrap().unwrap();
+        (dir, store, created, claimed)
+    }
+
+    fn tamper(store: &KanbanStore, sql: &str) {
+        Connection::open(&store.path).unwrap().execute_batch(sql).unwrap();
+    }
+
+    fn assert_stale(store: &KanbanStore, created: &Task, claimed: &ClaimedTask, now: i64) {
+        let error = store
+            .validate_running_claim("default", &created.id, claimed.run_id, &claimed.claim_lock, now)
+            .unwrap_err();
+        assert!(matches!(error, KanbanError::StaleClaim(_)), "{error}");
+    }
+
+    #[test]
+    fn configure_sets_the_busy_timeout() {
+        let conn = Connection::open_in_memory().unwrap();
+        // rusqlite itself defaults busy_timeout to 5s on open; zero it first
+        // so this assertion can only pass if configure() sets it.
+        conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+        configure(&conn).unwrap();
+        let timeout: i64 = conn.query_row("PRAGMA busy_timeout", [], |row| row.get(0)).unwrap();
+        assert_eq!(timeout, 5_000);
+    }
+
+    #[test]
+    fn get_task_card_reads_the_stored_card_and_misses_unknown_ids() {
+        let (_dir, store) = temp_store();
+        let created = store.create_task(&task("default", "card", Some("worker"), 0), 100).unwrap();
+        let card = store.get_task_card(&created.id).unwrap().unwrap();
+        assert_eq!(card.title, "card");
+        assert_eq!(card.body.as_deref(), Some("body text"));
+        assert_eq!(card.assignee.as_deref(), Some("worker"));
+        assert!(store.get_task_card("t-missing").unwrap().is_none());
+    }
+
+    #[test]
+    fn validate_rejects_each_single_broken_claim_condition() {
+        // Untouched claim validates.
+        let (_dir, store, created, claimed) = claimed_store();
+        assert!(store
+            .validate_running_claim("default", &created.id, claimed.run_id, &claimed.claim_lock, 1_100)
+            .is_ok());
+
+        // Only the task is no longer running.
+        let (_dir, store, created, claimed) = claimed_store();
+        tamper(&store, &format!("UPDATE tasks SET status = 'ready' WHERE id = '{}'", created.id));
+        assert_stale(&store, &created, &claimed, 1_100);
+
+        // Only the run is no longer running.
+        let (_dir, store, created, claimed) = claimed_store();
+        tamper(&store, &format!("UPDATE task_runs SET status = 'done' WHERE id = {}", claimed.run_id));
+        assert_stale(&store, &created, &claimed, 1_100);
+
+        // Only the task's current-run pointer moved.
+        let (_dir, store, created, claimed) = claimed_store();
+        tamper(&store, &format!("UPDATE tasks SET current_run_id = 999999 WHERE id = '{}'", created.id));
+        assert_stale(&store, &created, &claimed, 1_100);
+
+        // Only the run row names a different task.
+        let (_dir, store, created, claimed) = claimed_store();
+        tamper(&store, &format!("UPDATE task_runs SET task_id = 't-other' WHERE id = {}", claimed.run_id));
+        assert_stale(&store, &created, &claimed, 1_100);
+
+        // Only the run's claim lock differs from the task's.
+        let (_dir, store, created, claimed) = claimed_store();
+        tamper(&store, &format!("UPDATE task_runs SET claim_lock = 'other-lock' WHERE id = {}", claimed.run_id));
+        assert_stale(&store, &created, &claimed, 1_100);
+
+        // Only the task expiry has passed.
+        let (_dir, store, created, claimed) = claimed_store();
+        tamper(&store, &format!("UPDATE tasks SET claim_expires = 1099 WHERE id = '{}'", created.id));
+        assert_stale(&store, &created, &claimed, 1_100);
+
+        // Only the run expiry has passed.
+        let (_dir, store, created, claimed) = claimed_store();
+        tamper(&store, &format!("UPDATE task_runs SET claim_expires = 1099 WHERE id = {}", claimed.run_id));
+        assert_stale(&store, &created, &claimed, 1_100);
+    }
+
+    #[test]
+    fn try_insert_task_reports_id_collision_without_error() {
+        let (_dir, store) = temp_store();
+        let created = store.create_task(&task("default", "card", Some("worker"), 0), 100).unwrap();
+        let mut conn = open_write(&store.path).unwrap();
+        let collision = try_insert_task(&mut conn, &created.id, "default", "dup", None, None, 0, None, 200);
+        assert_eq!(collision.unwrap(), false);
+        let inserted = try_insert_task(&mut conn, "t-manual-1", "default", "manual", Some("body"), Some("worker"), 3, None, 200);
+        assert_eq!(inserted.unwrap(), true);
+        let card = store.get_task_card("t-manual-1").unwrap().unwrap();
+        assert_eq!(card.title, "manual");
+
+        // A non-UNIQUE failure is a storage error, never a silent collision.
+        let mut broken = Connection::open_in_memory().unwrap();
+        broken.execute_batch(SCHEMA).unwrap();
+        broken.execute_batch("DROP TABLE tasks").unwrap();
+        let error = try_insert_task(&mut broken, "t-x", "default", "x", None, None, 0, None, 200).unwrap_err();
+        assert!(matches!(error, KanbanError::Storage(_)), "{error}");
     }
 }
