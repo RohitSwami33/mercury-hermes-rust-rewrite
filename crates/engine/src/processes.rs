@@ -976,12 +976,12 @@ pub(crate) fn process_leader(child: &mut dyn ChildWrapper) -> &mut dyn ChildWrap
     {
         // Peel layers (our drop guard, then the JobObject) until the
         // native child, whose `inner_mut` returns itself. The wrapper
-        // chain is acyclic and ends in the native child.
+        // chain is acyclic and ends in the native child. Capture the
+        // outer pointer before the mutable borrow so the identity
+        // check does not reborrow `child` while `inner` is live.
+        let child_ptr: *const dyn ChildWrapper = child;
         let inner = child.inner_mut();
-        if std::ptr::addr_eq(
-            inner as *const dyn ChildWrapper,
-            child as *const dyn ChildWrapper,
-        ) {
+        if std::ptr::addr_eq(inner as *const dyn ChildWrapper, child_ptr) {
             inner
         } else {
             process_leader(inner)
