@@ -87,29 +87,36 @@ pub(super) async fn add(root: PathBuf, params: &Value) -> RpcResult {
             let Some(value) = value.as_str() else {
                 return Err(invalid_config("config.headers values must be strings"));
             };
-            headers.insert(header.clone(), value.to_owned());
+            // Header names are case-insensitive; normalize to lowercase so
+            // two spellings of one header cannot both persist.
+            let lowered = header.to_ascii_lowercase();
+            if headers.insert(lowered.clone(), value.to_owned()).is_some() {
+                return Err(invalid_config(format!(
+                    "duplicate header '{lowered}' (case-insensitive)"
+                )));
+            }
         }
     } else if !config["headers"].is_null() {
         return Err(invalid_config("config.headers must be an object"));
     }
-    mcp_store::validate_headers(&headers).map_err(|error| invalid_config(error.to_string()))?;
+    mcp_store::validate_new_headers(&headers).map_err(|error| invalid_config(error.to_string()))?;
 
     // A bearer credential travels sealed in the store, never as a plain
     // header value; a `${VAR}` template stays a template for connect time.
+    // The scheme match is case-insensitive (`BEARER`, `Bearer`, ...). Any
+    // other scheme (Basic, Token, ...) stays an Authorization header: the
+    // store seals secret-named header values and connect unseals them
+    // verbatim, while a token extracted here would be re-presented as
+    // Bearer and silently change the wire scheme.
     let mut bearer = optional_string(params, "bearer_token")?.map(str::to_owned);
     if bearer.is_none()
-        && let Some(header) = headers
-            .keys()
-            .find(|header| header.eq_ignore_ascii_case("authorization"))
-            .cloned()
+        && let Some(value) = headers.get("authorization").cloned()
+        && let Some((scheme, rest)) = value.split_once(' ')
     {
-        let value = headers[&header].clone();
-        let presented = value
-            .strip_prefix("Bearer ")
-            .or_else(|| value.strip_prefix("bearer "));
-        if let Some(rest) = presented.filter(|rest| !rest.contains("${")) {
-            bearer = Some(rest.trim().to_owned());
-            headers.remove(&header);
+        let rest = rest.trim();
+        if scheme.eq_ignore_ascii_case("bearer") && !rest.is_empty() && !rest.contains("${") {
+            bearer = Some(rest.to_owned());
+            headers.remove("authorization");
         }
     }
     let bearer = bearer
@@ -150,18 +157,23 @@ pub(super) async fn add(root: PathBuf, params: &Value) -> RpcResult {
     })?;
 
     if let Some(tools) = tools {
-        blocking(move || {
-            let mut settings = ProfileSettings::load(&root)?;
-            settings
-                .mcp_server_settings
-                .entry(canonical)
-                .or_default()
-                .tools = tools;
-            let changes = json!({"mcp_server_settings":settings.mcp_server_settings});
-            ProfileSettings::update(&root, changes.as_object().unwrap())?;
-            Ok(())
-        })
-        .await?;
+        // The filter is written through the locked settings path. If that
+        // write fails after the store commit above, remove the just-added
+        // entry again so the profile is not left half-configured.
+        let write_tools = {
+            let root = root.clone();
+            let canonical = canonical.clone();
+            move || ProfileSettings::set_mcp_server_tools(&root, &canonical, tools)
+        };
+        if let Err(error) = blocking(write_tools).await {
+            let rollback = {
+                let root = root.clone();
+                let name = name.clone();
+                move || mercury_engine::connector::remove_server(&root, &name)
+            };
+            let _ = blocking(rollback).await;
+            return Err(error);
+        }
     }
     Ok(json!({"ok":true,"name":name,"server":summary_row(&entry)}))
 }
@@ -171,16 +183,19 @@ pub(super) async fn remove(root: PathBuf, params: &Value) -> RpcResult {
     if name.is_empty() {
         return Err(RpcError::invalid("name is required"));
     }
-    let known = blocking({
+    // The engine decides under the store lock whether an entry was
+    // actually removed (and clears a corrupt store as the repair path);
+    // a false here — including a removal that lost a race — is a 4064,
+    // never a fabricated success.
+    let removed = blocking({
         let root = root.clone();
         let name = name.clone();
-        move || mercury_engine::connector::servers(&root).map(|servers| servers.iter().any(|server| server.name == name))
+        move || mercury_engine::connector::remove_server(&root, &name)
     })
     .await?;
-    if !known {
+    if !removed {
         return Err(not_found(&name));
     }
-    blocking(move || mercury_engine::connector::remove_server(&root, &name).map(|_| ())).await?;
     Ok(json!({"ok":true,"removed":true}))
 }
 
@@ -195,16 +210,18 @@ pub(super) async fn set_api_key(root: PathBuf, params: &Value) -> RpcResult {
         Some(value) => mcp_store::validate_env_var(value).map_err(|error| RpcError::invalid(error.to_string()))?,
         None => mcp_store::env_var_for(&name),
     };
-    let known = blocking({
-        let root = root.clone();
-        let name = name.clone();
-        move || mercury_engine::connector::servers(&root).map(|servers| servers.iter().any(|server| server.name == name))
-    })
-    .await?;
-    if !known {
-        return Err(not_found(&name));
-    }
     let key_name = name.clone();
-    let entry = blocking(move || mercury_engine::connector::set_server_api_key(&root, &key_name, &value)).await?;
+    // The engine re-checks existence under the store lock; a server that
+    // vanished since any earlier look maps to the same 4064 as a name
+    // that never existed.
+    let entry = blocking(move || mercury_engine::connector::set_server_api_key(&root, &key_name, &value))
+        .await
+        .map_err(|error| {
+            if error.message.contains("not found") {
+                not_found(&name)
+            } else {
+                error
+            }
+        })?;
     Ok(json!({"ok":true,"name":name,"env_var":env_var,"server":summary_row(&entry)}))
 }

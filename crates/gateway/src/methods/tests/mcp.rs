@@ -267,3 +267,127 @@ async fn legacy_default_rows_survive_beside_named_servers() {
 
     assert_eq!(call("mcp.servers.test", json!({"name":"mcp"})).await.unwrap()["ok"], true);
 }
+
+#[tokio::test]
+async fn authorization_schemes_and_secret_headers_round_trip_without_echo() {
+    let dir = tempfile::tempdir().unwrap();
+    // Sealing at rest is pinned by the engine tests (the test key only
+    // exists in that crate's own test build); here we pin extraction
+    // placement, round-trip values, and no-echo in responses.
+    let gateway = start_gateway(dir.path()).await;
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+
+    let url = fixture_mcp_server().await;
+    let stored = |name: &str| {
+        mercury_engine::connector::servers(dir.path()).unwrap()
+            .into_iter().find(|server| server.name == name).expect("stored row")
+    };
+    let unsealed = |value: &str| mercury_engine::secret::unseal(value).unwrap();
+
+    // Non-bearer schemes stay Authorization headers (sealed, presented
+    // verbatim); extracting them into the token would re-present Bearer.
+    let basic = call("mcp.servers.add", json!({"name":"basic1","config":{"url":url,"headers":{"Authorization":"Basic basic-secret"}}})).await.unwrap();
+    assert!(!basic.to_string().contains("basic-secret"), "{basic}");
+    let row = stored("basic1");
+    assert_eq!(row.token, None);
+    assert_eq!(unsealed(&row.headers["authorization"]), "Basic basic-secret");
+
+    let token_scheme = call("mcp.servers.add", json!({"name":"tokscheme","config":{"url":url,"headers":{"Authorization":"Token token-secret"}}})).await.unwrap();
+    assert!(!token_scheme.to_string().contains("token-secret"), "{token_scheme}");
+    let row = stored("tokscheme");
+    assert_eq!(row.token, None);
+    assert_eq!(unsealed(&row.headers["authorization"]), "Token token-secret");
+
+    // The Bearer scheme match is case-insensitive in name and scheme.
+    for (name, header, value, want) in [
+        ("upper", "AUTHORIZATION", "BEARER upper-secret", "upper-secret"),
+        ("lower", "authorization", "bearer lower-secret", "lower-secret"),
+        ("mixed", "Authorization", "BeArEr mixed-secret", "mixed-secret"),
+    ] {
+        let added = call("mcp.servers.add", json!({"name":name,"config":{"url":url,"headers":{header:value}}})).await.unwrap();
+        assert!(!added.to_string().contains(want), "{added}");
+        let row = stored(name);
+        assert_eq!(unsealed(row.token.as_deref().unwrap()), want, "{name}");
+        assert!(!row.headers.contains_key("authorization"), "{name}");
+    }
+
+    // Other secret-named headers are sealed as headers, never plaintext.
+    let keyed = call("mcp.servers.add", json!({"name":"keyed","config":{"url":url,"headers":{"X-Api-Key":"keyed-secret"}}})).await.unwrap();
+    assert!(!keyed.to_string().contains("keyed-secret"), "{keyed}");
+    let row = stored("keyed");
+    assert_eq!(row.token, None);
+    assert_eq!(unsealed(&row.headers["x-api-key"]), "keyed-secret");
+
+    // Case-duplicate header names cannot both persist.
+    let duplicate = call("mcp.servers.add", json!({"name":"dup","config":{"url":url,"headers":{"X-Key":"one","x-key":"two"}}})).await.unwrap_err();
+    assert_eq!(duplicate.code, 4063);
+    assert!(duplicate.message.contains("duplicate"), "{}", duplicate.message);
+    // A credential already carrying the sealed prefix is refused outright.
+    let sealed = call("mcp.servers.add", json!({"name":"sealed","config":{"url":url},"bearer_token":"mercury-sealed:1:AAAA"})).await.unwrap_err();
+    assert_eq!(sealed.code, 4063);
+
+    // Summary and status rows leak nothing either.
+    for method in ["mcp.servers.list", "mcp.servers.status"] {
+        let view = call(method, json!({})).await.unwrap();
+        for secret in ["basic-secret", "token-secret", "upper-secret", "lower-secret", "mixed-secret", "keyed-secret"] {
+            assert!(!view.to_string().contains(secret), "{method} leaked {secret}: {view}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn add_with_tools_rolls_back_when_the_settings_write_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = start_gateway(dir.path()).await;
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+
+    let url = fixture_mcp_server().await;
+    let added = call("mcp.servers.add", json!({"name":"tooled","config":{"url":url,"tools":{"include":["read_file"]}}})).await.unwrap();
+    assert_eq!(added["ok"], true);
+    let tested = call("mcp.servers.test", json!({"name":"tooled"})).await.unwrap();
+    let tools = tested["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], "read_file");
+
+    // Corrupt the settings file: the store commit succeeds, the locked
+    // settings write fails, and the add must roll its entry back.
+    fs::write(dir.path().join("agent-settings.json"), "not json").unwrap();
+    let failed = call("mcp.servers.add", json!({"name":"doomed","config":{"url":url,"tools":{"include":["read_file"]}}})).await.unwrap_err();
+    assert_ne!(failed.code, -32601);
+    let names: Vec<String> = mercury_engine::connector::servers(dir.path()).unwrap()
+        .into_iter().map(|server| server.name).collect();
+    assert!(!names.iter().any(|name| name == "doomed"), "{names:?}");
+    assert!(names.iter().any(|name| name == "tooled"), "{names:?}");
+    assert_eq!(call("mcp.servers.remove", json!({"name":"doomed"})).await.unwrap_err().code, 4064);
+    fs::remove_file(dir.path().join("agent-settings.json")).unwrap();
+}
+
+#[tokio::test]
+async fn remove_clears_a_corrupt_store_but_add_refuses_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = start_gateway(dir.path()).await;
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+
+    let store = dir.path().join("mcp-servers.json");
+    fs::write(&store, "{broken").unwrap();
+    let url = fixture_mcp_server().await;
+    // Add and set_api_key refuse a corrupt store and leave it untouched.
+    assert!(call("mcp.servers.add", json!({"name":"repaired","config":{"url":url}})).await.is_err());
+    assert_eq!(fs::read_to_string(&store).unwrap(), "{broken");
+    assert!(call("mcp.servers.set_api_key", json!({"name":"repaired","value":"x"})).await.is_err());
+    assert_eq!(fs::read_to_string(&store).unwrap(), "{broken");
+    // Remove is the repair path: it clears the file and reports removed.
+    let removed = call("mcp.servers.remove", json!({"name":"repaired"})).await.unwrap();
+    assert_eq!(removed, json!({"ok": true, "removed": true}));
+    assert!(!store.exists());
+    assert_eq!(call("mcp.servers.remove", json!({"name":"repaired"})).await.unwrap_err().code, 4064);
+    // The profile is usable again afterwards.
+    let added = call("mcp.servers.add", json!({"name":"repaired","config":{"url":url}})).await.unwrap();
+    assert_eq!(added["ok"], true);
+}

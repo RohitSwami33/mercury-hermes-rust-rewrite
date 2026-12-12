@@ -384,6 +384,17 @@ impl ProfileSettings {
         })
     }
 
+    /// Set one MCP server's tool filter against the settings re-read inside
+    /// the settings lock, so sibling edits made concurrently are never
+    /// overwritten by a load taken outside the lock.
+    pub fn set_mcp_server_tools(root: &Path, url: &str, tools: McpToolFilter) -> Result<Self> {
+        Self::update_locked(root, |previous| {
+            let mut next = previous.clone();
+            next.mcp_server_settings.entry(url.to_owned()).or_default().tools = tools;
+            Ok(next)
+        })
+    }
+
     /// Retain the saved choice while invalidating deliveries admitted under a removed activation.
     pub fn invalidate_plugin_memory(root: &Path, plugin_id: &str) -> Result<Self> {
         Self::update_locked(root, |previous| {
