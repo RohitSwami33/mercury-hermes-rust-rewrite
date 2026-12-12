@@ -126,7 +126,7 @@
             .await
             .unwrap();
         let text = tree.to_string();
-        assert!(text.contains(&visible.id), "{tree}");
+        assert!(text.contains(&visible.id), "tree mismatch");
         assert!(!text.contains(&hidden.id), "hidden project leaked: {tree}");
         assert!(
             !text.contains(&hidden_chat.id),
@@ -138,7 +138,7 @@
             .await
             .unwrap();
         let text = discovered.to_string();
-        assert!(text.contains("Visible"), "{discovered}");
+        assert!(text.contains("Visible"), "discovered mismatch");
         assert!(!text.contains("Hidden"), "hidden repo leaked: {discovered}");
         drop(shared);
         gateway.shutdown().await.unwrap();
@@ -256,7 +256,7 @@
             .route("/v1/models", get(|| async { Json(json!({"data":[{"id":"fixture"}]})) }))
             .route("/v1/chat/completions", post(
                 |State(model): State<Arc<Model>>, Json(request): Json<Value>| async move {
-                    assert!(request["tools"].as_array().is_none_or(Vec::is_empty), "{request}");
+                    assert!(request["tools"].as_array().is_none_or(Vec::is_empty), "request mismatch");
                     assert!(request["messages"].as_array().unwrap().iter().any(|message| {
                         message["content"].as_str().is_some_and(|text| text.contains("governed prompt"))
                     }));
@@ -702,20 +702,20 @@
         // IDOR: authorized on the Site chat, smuggling the Docs chat as
         // session_key must not move it.
         let smuggled = call("session.workspace.move", json!({"session_id":site_parent.id,"session_key":docs_chat.id,"cwd":site})).await.unwrap_err();
-        assert_eq!(smuggled.code, 4403, "{smuggled:?}");
+        assert_eq!(smuggled.code, 4403, "smuggled refusal");
         assert_eq!(library.session(&docs_chat.id).unwrap().project_id.as_deref(), Some(docs_project.id.as_str()));
         assert_eq!(library.workspace_for_session(&docs_chat.id).unwrap(), Some(fs::canonicalize(&docs).unwrap()));
 
         // Destination scope: moving the Site chat into Docs needs Docs too.
         let dest = call("session.workspace.move", json!({"session_id":site_parent.id,"cwd":docs})).await.unwrap_err();
-        assert_eq!(dest.code, 4403, "{dest:?}");
+        assert_eq!(dest.code, 4403, "dest refusal");
         assert_eq!(library.session(&site_parent.id).unwrap().project_id.as_deref(), Some(site_project.id.as_str()));
         // Moving within Site (source and destination scope agree) works.
         call("session.workspace.move", json!({"session_id":site_parent.id,"cwd":site})).await.unwrap();
 
         // Hiding flips the lineage, whose Docs child the member cannot see.
         let hide = call("session.set_hidden", json!({"session_id":site_parent.id,"hidden":true})).await.unwrap_err();
-        assert_eq!(hide.code, 4403, "{hide:?}");
+        assert_eq!(hide.code, 4403, "hide refusal");
         assert!(!library.session(&site_parent.id).unwrap().hidden);
         assert!(!library.session(&docs_child.id).unwrap().hidden);
 
@@ -723,14 +723,14 @@
         // any live session is opened for it.
         assert!(!shared.sessions.lock().await.contains_key(&docs_parent.id));
         let branch = call("session.branch_stored", json!({"parent_session_id":docs_parent.id})).await.unwrap_err();
-        assert_eq!(branch.code, 4403, "{branch:?}");
+        assert_eq!(branch.code, 4403, "branch refusal");
         assert!(!shared.sessions.lock().await.contains_key(&docs_parent.id), "the refused branch opens no live slot");
         assert_eq!(library.branches(&docs_parent.id).unwrap().len(), 0);
 
         // Branching into a Docs cwd from a Site parent is refused too, and
         // copies nothing.
         let dest_branch = call("session.branch_stored", json!({"parent_session_id":site_parent.id,"cwd":docs})).await.unwrap_err();
-        assert_eq!(dest_branch.code, 4403, "{dest_branch:?}");
+        assert_eq!(dest_branch.code, 4403, "dest branch refusal");
         assert_eq!(library.branches(&site_parent.id).unwrap().len(), 1);
 
         // Granting Docs opens the same calls.
@@ -849,7 +849,7 @@
             async move { shared.dispatch(&method, &params, &peer).await }
         };
         let refused = call1("session.branch_stored", json!({"parent_session_id":site_parent.id,"cwd":docs})).await.unwrap_err();
-        assert_eq!(refused.code, 4403, "{refused:?}");
+        assert_eq!(refused.code, 4403, "refusal");
         assert_eq!(library.branches(&site_parent.id).unwrap().len(), 0, "the refused branch copies nothing");
         assert!(
             !library.sessions(Some(&docs_project.id)).unwrap().iter().any(|s| s.parent_id.as_deref() == Some(site_parent.id.as_str())),
@@ -906,7 +906,7 @@
             .dispatch("session.branch", &json!({"session_id":docs_parent.id,"project_id":site_project.id}), &peer2)
             .await
             .unwrap_err();
-        assert_eq!(smuggled.code, 4403, "{smuggled:?}");
+        assert_eq!(smuggled.code, 4403, "smuggled refusal");
         assert_eq!(library.branches(&docs_parent.id).unwrap().len(), 0, "the refused branch copies nothing");
         // Branching the Site parent works on the parent's own scope.
         let before = library.branches(&site_parent.id).unwrap().len();
@@ -1124,9 +1124,9 @@
         let text = tree.to_string();
         assert!(!text.contains(&hidden_one.id), "hidden project leaked: {tree}");
         assert!(!text.contains(&hidden_one_chat.id), "hidden chat leaked: {tree}");
-        assert!(!text.contains("Hidden one chat"), "{tree}");
+        assert!(!text.contains("Hidden one chat"), "tree mismatch");
         assert!(!text.contains(&hidden_two_parent.id), "parent leaked: {tree}");
-        assert!(!text.contains(&visible_two_chat.id), "{tree}");
+        assert!(!text.contains(&visible_two_chat.id), "tree mismatch");
         assert!(
             tree["projects"]
                 .as_array()
@@ -1136,7 +1136,7 @@
             "no Home bucket may appear: {tree}"
         );
         let scoped = tree["scoped_session_ids"].as_array().unwrap();
-        assert_eq!(scoped.len(), 2, "{tree}");
+        assert_eq!(scoped.len(), 2, "tree mismatch");
         assert!(scoped.iter().any(|id| id == &json!(visible_chat.id)));
         assert!(scoped.iter().any(|id| id == &json!(child.id)));
         let visible_node = tree["projects"]
@@ -1186,8 +1186,8 @@
             .await
             .unwrap();
         let text = discovered.to_string();
-        assert!(!text.contains("HiddenOne"), "{discovered}");
-        assert!(!text.contains("HiddenTwo"), "{discovered}");
+        assert!(!text.contains("HiddenOne"), "discovered mismatch");
+        assert!(!text.contains("HiddenTwo"), "discovered mismatch");
         let rows = discovered["repos"].as_array().unwrap();
         let row_ending = |suffix: &str| {
             rows.iter()
