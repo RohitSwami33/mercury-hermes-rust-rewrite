@@ -8,14 +8,19 @@
 //! [`crate::connector::save`]): `crate::secret::seal` unless already sealed.
 //! Values of secret-named headers (authorization, cookie, token, secret,
 //! key, password — the same patterns the prompt snapshot scrubs) are sealed
-//! the same way and unsealed at connect time; a `${VAR}` template is never
-//! sealed because the value it resolves to never touches disk. The file,
-//! when present, is authoritative: the legacy single endpoint in
+//! the same way and unsealed at connect time; a whole-value `${VAR}`
+//! template is never sealed because the value it resolves to never touches
+//! disk, while a mixed literal-plus-template value is sealed like any other
+//! secret (unsealing precedes expansion at connect). The file, when
+//! present, is authoritative: the legacy single endpoint in
 //! `mcp-endpoint.json` and the `MERCURY_MCP_URL` environment fallback are
 //! migrated into this shape by the connector on read, and persisted here on
-//! the first mutation, so reads never write. An emptied store deletes the
-//! file under the lock, so the legacy/environment fallback resumes instead
-//! of an empty file shadowing it forever.
+//! the first mutation, so reads never write. Emptying the store writes an
+//! empty store file under the lock: its presence shadows the legacy and
+//! environment fallback, so removing the last server never resurrects an
+//! endpoint the user already replaced. A remove against an already-empty
+//! store is the repair path for pre-existing empty files: it clears the
+//! file (and the fallback then resumes, by design).
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -56,6 +61,22 @@ pub(crate) fn is_secret_header(name: &str) -> bool {
     ]
     .iter()
     .any(|pattern| name.contains(pattern))
+}
+
+/// Whether the whole value is one `${VAR}` template (and nothing else).
+/// Only that shape skips sealing: a mixed literal-plus-template secret is
+/// sealed at rest and unsealed before expansion at connect time.
+fn is_whole_template(value: &str) -> bool {
+    let Some(inner) = value
+        .strip_prefix("${")
+        .and_then(|rest| rest.strip_suffix('}'))
+    else {
+        return false;
+    };
+    !inner.is_empty()
+        && inner
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// One configured HTTP MCP server. `token` is stored sealed (or plain where
@@ -139,14 +160,16 @@ impl Server {
     }
 
     /// Seal secret-named header values in place, exactly like the token.
-    /// A `${VAR}` template stays a template (its resolved value never
-    /// touches disk) and an already-sealed value is left byte-identical so
+    /// A whole-value `${VAR}` template stays a template (its resolved
+    /// value never touches disk); a mixed literal-plus-template value is
+    /// sealed like any other secret and unsealed before expansion at
+    /// connect time. An already-sealed value is left byte-identical so
     /// unrelated mutations do not churn stored credentials.
     pub fn seal_headers(&mut self, root: &Path) -> Result<()> {
         for (name, value) in &mut self.headers {
             if is_secret_header(name)
                 && !value.is_empty()
-                && !value.contains("${")
+                && !is_whole_template(value)
                 && !crate::secret::is_sealed(value)
             {
                 let sealed = crate::secret::seal(root, value)?;
@@ -209,14 +232,20 @@ pub fn validate_env_var(name: &str) -> Result<String> {
     Ok(name.to_owned())
 }
 
-/// Strip one optional `Bearer ` scheme prefix, as upstream does for HTTP
-/// servers, and reject empty or control-bearing credentials.
+/// Strip any `Bearer ` scheme prefix (matched case-insensitively, and
+/// repeated so a double-prefixed credential can never be stored and then
+/// presented as `Bearer Bearer ...`), as upstream does for HTTP servers,
+/// and reject empty or control-bearing credentials.
 pub fn normalize_credential(value: &str) -> Result<String> {
-    let trimmed = value.trim();
-    let value = trimmed
-        .strip_prefix("Bearer ")
-        .or_else(|| trimmed.strip_prefix("bearer "))
-        .map_or(trimmed, str::trim);
+    let mut value = value.trim();
+    loop {
+        match value.get(..7) {
+            Some(prefix) if prefix.eq_ignore_ascii_case("bearer ") => {
+                value = value[7..].trim();
+            }
+            _ => break,
+        }
+    }
     ensure!(
         !value.is_empty()
             && !value.eq_ignore_ascii_case("bearer")
@@ -410,12 +439,59 @@ pub(crate) fn lock_store(root: &Path) -> Result<fs::File> {
     Ok(lock)
 }
 
-/// Sync the profile directory so a rename (or unlink) of the store file is
-/// durable, mirroring the checkpoint store.
-fn sync_parent_dir(root: &Path) -> Result<()> {
+/// Best-effort sync of the profile directory so a rename (or unlink) of
+/// the store file is durable, mirroring the checkpoint store. This runs
+/// only after the mutation itself has committed (the rename or unlink
+/// already happened), so a sync failure is logged and swallowed: it must
+/// never fail an already-committed mutation.
+pub(crate) fn sync_parent_dir(root: &Path) {
     #[cfg(unix)]
-    fs::File::open(root)?.sync_all()?;
-    Ok(())
+    if let Err(error) = fs::File::open(root).and_then(|dir| dir.sync_all()) {
+        eprintln!(
+            "MCP servers: could not sync profile directory {} after committing a store change: {error}",
+            root.display()
+        );
+    }
+}
+
+/// Normalize an a844-pinned environment token on the default entry: an
+/// early migration copied the then-current `MERCURY_MCP_TOKEN` value into
+/// the store as an ordinary sealed token. When the stored token unseals
+/// to exactly the current environment value, flip the entry to
+/// env-sourced (`env_token`, no stored token) so rotation is seen again.
+/// This is a cheap equality heuristic: it cannot recognize the pinned
+/// value after the environment token has rotated away from it (the old
+/// pinned token then wins), and an explicit key that happens to equal the
+/// environment value is flipped too. The next mutation persists the
+/// normalized shape, after which rotation is tracked permanently.
+pub(crate) fn normalize_pinned_env_token(servers: &mut Vec<Server>) {
+    let Ok(Some(env_token)) = crate::environment::var("MERCURY_MCP_TOKEN") else {
+        return;
+    };
+    if env_token.is_empty() {
+        return;
+    }
+    let Some(default) = servers
+        .iter_mut()
+        .find(|server| server.name == DEFAULT_NAME)
+    else {
+        return;
+    };
+    if default.env_token {
+        return;
+    }
+    let Some(token) = default.token.as_deref() else {
+        return;
+    };
+    if token.is_empty() {
+        return;
+    }
+    if let Ok(unsealed) = crate::secret::unseal(token)
+        && unsealed == env_token
+    {
+        default.token = None;
+        default.env_token = true;
+    }
 }
 
 /// Apply `change` under the store lock and persist the result atomically
@@ -448,6 +524,9 @@ pub(crate) fn mutate_locked(
     let mut servers = if exists(root) { read(root)? } else { base()? };
     change(&mut servers)?;
     ensure!(servers.len() <= MAX_SERVERS, "Too many MCP servers");
+    // Any mutation is also a load: flip an a844-pinned environment token
+    // on the default entry to env-sourced so it is not re-pinned below.
+    normalize_pinned_env_token(&mut servers);
     for server in &mut servers {
         normalize_header_names(&mut server.headers)?;
         validate_headers(&server.headers)?;
@@ -460,18 +539,12 @@ pub(crate) fn mutate_locked(
         server.seal_headers(root)?;
     }
     let path = store_path(root);
-    if servers.is_empty() {
-        // Delete under the lock instead of writing an empty store: the
-        // legacy endpoint and environment fallback resume, exactly as if
-        // the store had never been created. Removing a symlink here
-        // removes the link itself, never its target.
-        match fs::remove_file(&path) {
-            Ok(()) => sync_parent_dir(root)?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-        return Ok(servers);
-    }
+    // An emptied store is written as an empty file under the lock, never
+    // deleted: its presence shadows the legacy endpoint and the
+    // environment fallback, so emptying the store cannot resurrect a
+    // server the user already replaced. The repair path for a
+    // pre-existing empty file is [`clear_empty_store`], reached only
+    // through an explicit remove against the empty store.
     reject_link(&path)?;
     #[derive(Serialize)]
     struct StoreFile<'a> {
@@ -487,8 +560,37 @@ pub(crate) fn mutate_locked(
     }
     temp.as_file().sync_all()?;
     crate::history::persist_with_retry(temp, &path)?;
-    sync_parent_dir(root)?;
+    // The rename has committed; a directory-sync failure is logged by
+    // the helper and must not fail the mutation.
+    sync_parent_dir(root);
     Ok(servers)
+}
+
+/// Clear an already-empty parsed store file under the lock, so the
+/// remove verb can repair a pre-existing empty store (one written by an
+/// older build) that would otherwise shadow the legacy and environment
+/// fallback forever. Returns `true` only when an empty file was actually
+/// deleted; a non-empty store is left untouched. Clearing resumes the
+/// fallback by design — that is the repair.
+pub fn clear_empty_store(root: &Path) -> Result<bool> {
+    let _lock = lock_store(root)?;
+    if !exists(root) {
+        return Ok(false);
+    }
+    if !read(root)?.is_empty() {
+        return Ok(false);
+    }
+    // Removing a symlink removes the link itself, never its target; an
+    // empty-but-unreadable path propagates the read error above instead
+    // of being deleted blind.
+    match fs::remove_file(store_path(root)) {
+        Ok(()) => {
+            sync_parent_dir(root);
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Clear a store file that cannot be read (corrupt JSON, invalid entries)
@@ -500,24 +602,33 @@ pub(crate) fn mutate_locked(
 pub fn remove_corrupt(root: &Path) -> Result<bool> {
     let _lock = lock_store(root)?;
     let path = store_path(root);
-    if !exists(root) {
-        return Ok(false);
+    // Probe with `symlink_metadata` and require a regular file before
+    // anything opens the path: a directory or FIFO planted at the store
+    // path must be refused outright, never opened (opening a FIFO would
+    // block here, holding the lock).
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) => ensure!(
+            metadata.is_file() && !metadata.file_type().is_symlink(),
+            "MCP servers storage path must be a regular file"
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
     }
-    match read(root) {
+    // Only a regular file we can open but not parse/validate counts as
+    // corrupt; an I/O failure must not delete a healthy store.
+    let read_error = match read(root) {
         Ok(_) => return Ok(false),
-        Err(error) => {
-            // Only a file we can open but not parse/validate counts as
-            // corrupt; an I/O failure must not delete a healthy store.
-            match fs::File::open(&path) {
-                Ok(_) => {}
-                Err(_) => return Err(error),
-            }
-        }
+        Err(error) => error,
+    };
+    if fs::File::open(&path).is_err() {
+        return Err(read_error);
     }
     // Removing a symlink removes the link itself, never its target.
     match fs::remove_file(&path) {
         Ok(()) => {
-            sync_parent_dir(root)?;
+            // The unlink has committed; a directory-sync failure is
+            // logged by the helper and must not fail the repair.
+            sync_parent_dir(root);
             Ok(true)
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -552,6 +663,11 @@ mod tests {
         assert_eq!(validate_env_var("MY_KEY1").unwrap(), "MY_KEY1");
         assert!(validate_env_var("1BAD").is_err());
         assert_eq!(normalize_credential("  Bearer abc ").unwrap(), "abc");
+        // The scheme match is case-insensitive, and repeated prefixes can
+        // never survive to become a double-Bearer on the wire.
+        assert_eq!(normalize_credential("BEARER abc").unwrap(), "abc");
+        assert_eq!(normalize_credential("bEaReR abc").unwrap(), "abc");
+        assert_eq!(normalize_credential("Bearer Bearer abc").unwrap(), "abc");
         assert_eq!(normalize_credential("abc").unwrap(), "abc");
         assert!(normalize_credential("Bearer").is_err());
         assert!(normalize_credential("  ").is_err());
@@ -604,9 +720,15 @@ mod tests {
         }).unwrap();
         assert!(emptied.is_empty());
         assert!(
-            !exists(root),
-            "an emptied store is deleted so legacy and env fallback resumes"
+            exists(root),
+            "an emptied store is written empty so its presence shadows legacy and env fallback"
         );
+        assert!(read(root).unwrap().is_empty());
+        // The repair path for the empty file is an explicit clear, after
+        // which the fallback view (no store) is back.
+        assert!(clear_empty_store(root).unwrap());
+        assert!(!exists(root));
+        assert!(!clear_empty_store(root).unwrap());
     }
 
     #[cfg(unix)]
@@ -682,6 +804,10 @@ mod tests {
             ),
             ("Cookie".to_owned(), "session=cookie-secret".to_owned()),
             ("X-Auth-Token".to_owned(), "${MY_TOKEN}".to_owned()),
+            (
+                "X-Mixed-Token".to_owned(),
+                "Bearer ${MY_TOKEN} mixed-secret".to_owned(),
+            ),
             ("X-Trace".to_owned(), "on".to_owned()),
         ]
         .into_iter()
@@ -719,6 +845,15 @@ mod tests {
             "session=cookie-secret"
         );
         assert_eq!(headers["x-auth-token"], "${MY_TOKEN}");
+        // A mixed literal-plus-template secret does not skip sealing (only
+        // a whole-value template does); unsealing before expansion at
+        // connect recovers the template-bearing literal.
+        assert!(crate::secret::is_sealed(&headers["x-mixed-token"]));
+        assert_eq!(
+            crate::secret::unseal(&headers["x-mixed-token"]).unwrap(),
+            "Bearer ${MY_TOKEN} mixed-secret"
+        );
+        assert!(!text.contains("mixed-secret"), "{text}");
         assert_eq!(headers["x-trace"], "on");
     }
 
@@ -828,5 +963,49 @@ mod tests {
             .is_err()
         );
         assert_eq!(fs::read_to_string(&target).unwrap(), "untouched");
+    }
+
+    #[test]
+    fn directory_sync_after_commit_is_best_effort() {
+        // The helper logs and swallows failures (here: a directory that
+        // does not exist): it runs after the rename/unlink committed, so
+        // it must never surface as a mutation failure. Returning at all
+        // without panicking is the assertion; the failure is logged.
+        let dir = tempfile::tempdir().unwrap();
+        sync_parent_dir(&dir.path().join("missing"));
+        sync_parent_dir(dir.path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn corrupt_repair_refuses_a_directory_at_the_store_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(store_path(root)).unwrap();
+        // Refused by the symlink_metadata probe before any open, so it
+        // neither blocks nor deletes the directory.
+        assert!(remove_corrupt(root).is_err());
+        assert!(store_path(root).is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn corrupt_repair_refuses_a_fifo_at_the_store_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let fifo = store_path(root);
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .is_ok_and(|status| status.success());
+        if !made {
+            return;
+        }
+        // Opening a FIFO for reading would block holding the lock; the
+        // metadata probe must refuse it first (this test returning at
+        // all proves it did not block).
+        assert!(remove_corrupt(root).is_err());
+        use std::os::unix::fs::FileTypeExt;
+        assert!(fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
     }
 }

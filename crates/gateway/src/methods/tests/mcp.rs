@@ -225,6 +225,11 @@ async fn catalog_and_named_server_management_round_trip() {
     let removed = call("mcp.servers.remove", json!({"name":"files"})).await.unwrap();
     assert_eq!(removed, json!({"ok": true, "removed": true}));
     assert_eq!(call("mcp.servers.test", json!({"name":"files"})).await.unwrap_err().code, 4064);
+    // Emptying the store wrote it empty (shadowing any fallback); a
+    // second remove against the already-empty store clears that file
+    // and reports success — the repair path — and only a third remove
+    // is a genuine not-found.
+    assert_eq!(call("mcp.servers.remove", json!({"name":"files"})).await.unwrap(), json!({"ok": true, "removed": true}));
     assert_eq!(call("mcp.servers.remove", json!({"name":"files"})).await.unwrap_err().code, 4064);
     let listed = call("mcp.servers.list", json!({})).await.unwrap();
     assert!(listed["servers"].as_array().unwrap().iter().all(|row| row["name"] != "files"));
@@ -313,6 +318,15 @@ async fn authorization_schemes_and_secret_headers_round_trip_without_echo() {
         assert!(!row.headers.contains_key("authorization"), "{name}");
     }
 
+    // An explicit bearer_token wins over an Authorization header of any
+    // scheme: the header is dropped, never stored beside the token.
+    let both = call("mcp.servers.add", json!({"name":"both","config":{"url":url,"headers":{"Authorization":"Basic both-basic"}},"bearer_token":"both-secret"})).await.unwrap();
+    assert!(!both.to_string().contains("both-secret"), "{both}");
+    assert!(!both.to_string().contains("both-basic"), "{both}");
+    let row = stored("both");
+    assert_eq!(unsealed(row.token.as_deref().unwrap()), "both-secret");
+    assert!(!row.headers.contains_key("authorization"), "token wins, header dropped");
+
     // Other secret-named headers are sealed as headers, never plaintext.
     let keyed = call("mcp.servers.add", json!({"name":"keyed","config":{"url":url,"headers":{"X-Api-Key":"keyed-secret"}}})).await.unwrap();
     assert!(!keyed.to_string().contains("keyed-secret"), "{keyed}");
@@ -331,7 +345,7 @@ async fn authorization_schemes_and_secret_headers_round_trip_without_echo() {
     // Summary and status rows leak nothing either.
     for method in ["mcp.servers.list", "mcp.servers.status"] {
         let view = call(method, json!({})).await.unwrap();
-        for secret in ["basic-secret", "token-secret", "upper-secret", "lower-secret", "mixed-secret", "keyed-secret"] {
+        for secret in ["basic-secret", "token-secret", "upper-secret", "lower-secret", "mixed-secret", "keyed-secret", "both-secret", "both-basic"] {
             assert!(!view.to_string().contains(secret), "{method} leaked {secret}: {view}");
         }
     }
@@ -382,12 +396,48 @@ async fn remove_clears_a_corrupt_store_but_add_refuses_it() {
     assert_eq!(fs::read_to_string(&store).unwrap(), "{broken");
     assert!(call("mcp.servers.set_api_key", json!({"name":"repaired","value":"x"})).await.is_err());
     assert_eq!(fs::read_to_string(&store).unwrap(), "{broken");
-    // Remove is the repair path: it clears the file and reports removed.
-    let removed = call("mcp.servers.remove", json!({"name":"repaired"})).await.unwrap();
+    // Remove is the repair path, but only for the default name: the
+    // repair deletes the whole store, so any other name refuses and
+    // leaves the corrupt file untouched.
+    let refused = call("mcp.servers.remove", json!({"name":"repaired"})).await.unwrap_err();
+    assert!(refused.message.contains("mcp"), "{}", refused.message);
+    assert_eq!(fs::read_to_string(&store).unwrap(), "{broken");
+    let removed = call("mcp.servers.remove", json!({"name":"mcp"})).await.unwrap();
     assert_eq!(removed, json!({"ok": true, "removed": true}));
     assert!(!store.exists());
     assert_eq!(call("mcp.servers.remove", json!({"name":"repaired"})).await.unwrap_err().code, 4064);
     // The profile is usable again afterwards.
     let added = call("mcp.servers.add", json!({"name":"repaired","config":{"url":url}})).await.unwrap();
     assert_eq!(added["ok"], true);
+}
+
+#[test]
+fn rollback_identity_requires_the_just_added_url_and_token() {
+    use mercury_engine::mcp_store::Server;
+    let entry = |name: &str, url: &str, token: Option<&str>| Server {
+        name: name.to_owned(),
+        url: url.to_owned(),
+        headers: Default::default(),
+        token: token.map(str::to_owned),
+        env_token: false,
+        enabled: true,
+    };
+    let matches = super::super::mcp::rollback_identity_matches;
+    let snapshot = "sealed-snapshot";
+    // The just-added entry itself matches: rollback may remove it.
+    let current = vec![entry("doomed", "https://mcp.example/mcp", Some(snapshot))];
+    assert!(matches(&current, "doomed", "https://mcp.example/mcp", Some(snapshot)));
+    // Same name, replaced URL or rotated token: a different server now
+    // owns the name, and rollback must leave it alone.
+    let current = vec![entry("doomed", "https://other.example/mcp", Some(snapshot))];
+    assert!(!matches(&current, "doomed", "https://mcp.example/mcp", Some(snapshot)));
+    let current = vec![entry("doomed", "https://mcp.example/mcp", Some("sealed-other"))];
+    assert!(!matches(&current, "doomed", "https://mcp.example/mcp", Some(snapshot)));
+    let current = vec![entry("doomed", "https://mcp.example/mcp", None)];
+    assert!(!matches(&current, "doomed", "https://mcp.example/mcp", Some(snapshot)));
+    // Absent (already removed by someone else): nothing to roll back.
+    assert!(!matches(&[], "doomed", "https://mcp.example/mcp", Some(snapshot)));
+    // Tokenless snapshots match tokenless entries.
+    let current = vec![entry("doomed", "https://mcp.example/mcp", None)];
+    assert!(matches(&current, "doomed", "https://mcp.example/mcp", None));
 }

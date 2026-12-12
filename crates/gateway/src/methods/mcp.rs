@@ -43,6 +43,21 @@ pub(super) fn status_row(server: &mcp_store::Server, profile_disabled: bool) -> 
         "source":source,"plugin":Value::Null,"needs_auth":false})
 }
 
+/// Whether the entry currently stored under `name` is still the snapshot
+/// an in-flight add just committed (same URL and same sealed token), so
+/// its rollback may remove it. A same-named entry with a different URL
+/// or token is a different server that happens to share the name.
+pub(super) fn rollback_identity_matches(
+    current: &[mcp_store::Server],
+    name: &str,
+    url: &str,
+    token: Option<&str>,
+) -> bool {
+    current
+        .iter()
+        .any(|server| server.name == name && server.url == url && server.token.as_deref() == token)
+}
+
 /// Always empty: Mercury ships no curated MCP catalog, the honest answer
 /// upstream kept for older clients after removing theirs.
 pub(super) fn catalog() -> Value {
@@ -119,6 +134,12 @@ pub(super) async fn add(root: PathBuf, params: &Value) -> RpcResult {
             headers.remove("authorization");
         }
     }
+    // One credential only: an explicit bearer_token wins over any
+    // Authorization header, whatever its scheme, so the wire never
+    // carries two different principals for one server.
+    if bearer.is_some() {
+        headers.remove("authorization");
+    }
     let bearer = bearer
         .map(|value| mcp_store::normalize_credential(&value).map_err(|e| invalid_config(e.to_string())))
         .transpose()?;
@@ -166,12 +187,29 @@ pub(super) async fn add(root: PathBuf, params: &Value) -> RpcResult {
             move || ProfileSettings::set_mcp_server_tools(&root, &canonical, tools)
         };
         if let Err(error) = blocking(write_tools).await {
+            // Roll back only the entry this call just added: if it was
+            // concurrently replaced (same name, different URL or token),
+            // removing by name would delete someone else's server.
             let rollback = {
                 let root = root.clone();
                 let name = name.clone();
-                move || mercury_engine::connector::remove_server(&root, &name)
+                let snapshot_url = entry.url.clone();
+                let snapshot_token = entry.token.clone();
+                move || {
+                    let current = mercury_engine::mcp_store::read(&root)?;
+                    if rollback_identity_matches(&current, &name, &snapshot_url, snapshot_token.as_deref()) {
+                        mercury_engine::connector::remove_server(&root, &name)
+                    } else {
+                        Ok(false)
+                    }
+                }
             };
-            let _ = blocking(rollback).await;
+            if let Err(rollback_error) = blocking(rollback).await {
+                eprintln!(
+                    "MCP server '{name}' rollback after a failed tools write failed: {}",
+                    rollback_error.message
+                );
+            }
             return Err(error);
         }
     }
