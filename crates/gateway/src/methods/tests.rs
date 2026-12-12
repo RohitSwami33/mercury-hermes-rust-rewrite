@@ -1644,7 +1644,7 @@ async fn plugins_hub_reads_and_refusals_on_an_empty_profile() {
     // ok:false with the reason, never a guess.
     let inspected = call("plugins.manage", json!({"action": "inspect", "identifier": "definitely-not-a-plugin-xyz"})).await.unwrap();
     assert_eq!(inspected["ok"], false);
-    assert!(inspected["error"].as_str().unwrap().contains("not in the local catalog"), "{inspected}");
+    assert!(inspected["error"].as_str().unwrap().contains("not in the local catalog"), "inspected mismatch");
 
     // Catalog lookup: an invalid bare name is refused by shape; a valid
     // unknown name is unknown against the local (bundled) snapshot.
@@ -1805,23 +1805,23 @@ async fn plugins_hub_remote_row_withholds_config_and_install_dir() {
     assert_eq!(
         local_row["install_dir"],
         json!(fs::canonicalize(&plugin_dir).unwrap().display().to_string()),
-        "{local_row}"
+        "local row mismatch"
     );
-    assert_eq!(field(&local_row, "endpoint")["value"], json!("https://saved.example"), "{local_row}");
-    assert_eq!(field(&local_row, "api_token")["value"], Value::Null, "{local_row}");
-    assert_eq!(field(&local_row, "api_token")["has_value"], true, "{local_row}");
+    assert_eq!(field(&local_row, "endpoint")["value"], json!("https://saved.example"), "local row mismatch");
+    assert_eq!(field(&local_row, "api_token")["value"], Value::Null, "local row mismatch");
+    assert_eq!(field(&local_row, "api_token")["has_value"], true, "local row mismatch");
 
     // A canonical non-local peer reads the same row shape with the host
     // path and every saved value withheld.
     let remote = peer(false);
     let remote_row = gateway.shared.dispatch("plugins.manage", &json!({"action": "list"}), &remote).await.unwrap()["plugins"][0].clone();
-    assert_eq!(remote_row["name"], "manual-fixture", "{remote_row}");
-    assert_eq!(remote_row["install_dir"], Value::Null, "{remote_row}");
-    assert_eq!(field(&remote_row, "endpoint")["value"], Value::Null, "{remote_row}");
-    assert_eq!(field(&remote_row, "api_token")["value"], Value::Null, "{remote_row}");
+    assert_eq!(remote_row["name"], "manual-fixture", "remote row mismatch");
+    assert_eq!(remote_row["install_dir"], Value::Null, "remote row mismatch");
+    assert_eq!(field(&remote_row, "endpoint")["value"], Value::Null, "remote row mismatch");
+    assert_eq!(field(&remote_row, "api_token")["value"], Value::Null, "remote row mismatch");
     let inspected = gateway.shared.dispatch("plugins.manage", &json!({"action": "inspect", "identifier": "manual-fixture"}), &remote).await.unwrap();
-    assert_eq!(inspected["plugin"]["install_dir"], Value::Null, "{inspected}");
-    assert_eq!(field(&inspected["plugin"], "endpoint")["value"], Value::Null, "{inspected}");
+    assert_eq!(inspected["plugin"]["install_dir"], Value::Null, "inspected mismatch");
+    assert_eq!(field(&inspected["plugin"], "endpoint")["value"], Value::Null, "inspected mismatch");
 
     gateway.shutdown().await.unwrap();
 }

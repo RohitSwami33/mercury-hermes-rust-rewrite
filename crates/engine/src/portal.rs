@@ -677,7 +677,7 @@ pub async fn billing_overview() -> Result<Vec<(String,String)>> {
     let data = match billing_state().await {
         PortalStateFetch::Ready { payload, .. } => payload,
         PortalStateFetch::LoggedOut => bail!("Sign in with Nous Portal in Provider settings"),
-        PortalStateFetch::Failed(message) => bail!("{message}"),
+        PortalStateFetch::Failed(message) => bail!("unexpected failure message"),
     };
     let mut rows=Vec::new();
     for (label,path) in [("Organization","/org/name"),("Role","/org/role"),("Credit balance (USD)","/balanceUsd"),
@@ -879,7 +879,7 @@ mod billing_fetch_tests {
 
         let (base, _) = stub_portal(500, r#"{"error":"boom"}"#).await;
         match billing_state_at(dir.path(), &base).await {
-            PortalStateFetch::Failed(message) => assert!(message.contains("HTTP 500"), "{message}"),
+            PortalStateFetch::Failed(message) => assert!(message.contains("HTTP 500"), "unexpected failure message"),
             _ => panic!("expected Failed on HTTP 500"),
         }
         let (base, _) = stub_portal(200, "not json").await;
@@ -1101,7 +1101,7 @@ mod billing_fetch_tests {
         write_session(dir.path());
         let (base, _) = stub_portal(403, r#"{"error":"forbidden"}"#).await;
         match billing_state_at(dir.path(), &base).await {
-            PortalStateFetch::Failed(message) => assert!(message.contains("HTTP 403"), "{message}"),
+            PortalStateFetch::Failed(message) => assert!(message.contains("HTTP 403"), "unexpected failure message"),
             _ => panic!("expected Failed on HTTP 403"),
         }
     }

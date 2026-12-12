@@ -349,7 +349,7 @@ async fn authorization_schemes_and_secret_headers_round_trip_without_echo() {
     for method in ["mcp.servers.list", "mcp.servers.status"] {
         let view = call(method, json!({})).await.unwrap();
         for secret in ["basic-secret", "token-secret", "upper-secret", "lower-secret", "mixed-secret", "keyed-secret", "both-secret", "both-basic"] {
-            assert!(!view.to_string().contains(secret), "{method} leaked {secret}: {view}");
+            assert!(!view.to_string().contains(secret), "{method} leaked secret");
         }
     }
 }

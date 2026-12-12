@@ -638,10 +638,10 @@ mod tests {
             });
             let fetch = PortalStateFetch::Ready { payload, portal_url: None };
             let out = serialize_billing_state(&fetch, false);
-            assert!(out["card"].is_null(), "card for last4 {bad:?}: {}", out["card"]);
-            assert_eq!(out["payment_method"]["kind"], "unknown", "payment_method for {bad:?}");
-            assert!(out["payment_method"].get("last4").is_none_or(Value::is_null), "{}", out["payment_method"]);
-            assert!(out["auto_reload"]["card"].is_null(), "auto_reload card for {bad:?}: {}", out["auto_reload"]["card"]);
+            assert!(out["card"].is_null());
+            assert_eq!(out["payment_method"]["kind"], "unknown", "payment_method mismatch");
+            assert!(out["payment_method"].get("last4").is_none_or(Value::is_null));
+            assert!(out["auto_reload"]["card"].is_null());
         }
         assert!(valid_last4("4242"));
         // A non-string last4 never reaches serialize_card either.

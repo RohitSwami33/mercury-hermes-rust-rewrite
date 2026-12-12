@@ -791,7 +791,7 @@ mod tests {
         .unwrap();
         assert!(exists(root));
         let text = fs::read_to_string(store_path(root)).unwrap();
-        assert!(!text.contains("fixture-secret"), "{text}");
+        assert!(!text.contains("fixture-secret"), "store text mismatch");
         assert!(written[0].has_token());
         assert_eq!(written[0].auth(), "bearer");
         assert_eq!(
@@ -821,8 +821,8 @@ mod tests {
         assert!(read(root).unwrap().is_empty());
         // The empty file tombstones the removal that emptied it.
         let text = fs::read_to_string(store_path(root)).unwrap();
-        assert!(text.contains("\"cleared_by\""), "{text}");
-        assert!(text.contains("\"files\""), "{text}");
+        assert!(text.contains("\"cleared_by\""), "store text mismatch");
+        assert!(text.contains("\"files\""), "store text mismatch");
         // Only that name may clear it (a legitimate retry); a ghost name
         // is refused and the tombstone survives.
         assert!(!clear_empty_store(root, "ghost").unwrap());
@@ -922,14 +922,14 @@ mod tests {
         .unwrap();
         let text = fs::read_to_string(store_path(root)).unwrap();
         for secret in ["api-key-secret", "basic-secret", "cookie-secret"] {
-            assert!(!text.contains(secret), "{secret} leaked into {text}");
+            assert!(!text.contains(secret), "secret leaked into store text");
         }
         // Header names are normalized to lowercase; the template and the
         // plain header stay literal.
-        assert!(text.contains("\"x-api-key\""), "{text}");
-        assert!(text.contains("\"authorization\""), "{text}");
-        assert!(text.contains("${MY_TOKEN}"), "{text}");
-        assert!(text.contains("\"on\""), "{text}");
+        assert!(text.contains("\"x-api-key\""), "store text mismatch");
+        assert!(text.contains("\"authorization\""), "store text mismatch");
+        assert!(text.contains("${MY_TOKEN}"), "store text mismatch");
+        assert!(text.contains("\"on\""), "store text mismatch");
         let stored = read(root).unwrap();
         let headers = &stored[0].headers;
         assert_eq!(
@@ -954,7 +954,7 @@ mod tests {
             crate::secret::unseal(&headers["x-mixed-token"]).unwrap(),
             "Bearer ${MY_TOKEN} mixed-secret"
         );
-        assert!(!text.contains("mixed-secret"), "{text}");
+        assert!(!text.contains("mixed-secret"), "store text mismatch");
         assert_eq!(headers["x-trace"], "on");
     }
 
