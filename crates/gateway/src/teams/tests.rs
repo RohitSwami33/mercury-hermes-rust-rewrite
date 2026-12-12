@@ -151,7 +151,7 @@
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 241);
+        assert_eq!(methods.len(), 242);
         assert!(!member_profile_read("profiles.configure"));
         assert!(member_profile_read("spawn_tree.list"));
         assert!(member_profile_read("spawn_tree.load"));
@@ -168,6 +168,14 @@
         );
         assert_eq!(
             actions::classify("session.context.refresh", &json!({}))
+                .unwrap()
+                .target,
+            Target::UnscopedProfile
+        );
+        // `request.answer` settles prompts by bare id across sessions, so it
+        // has no session scope to authorize: members stay refused.
+        assert_eq!(
+            actions::classify("request.answer", &json!({}))
                 .unwrap()
                 .target,
             Target::UnscopedProfile

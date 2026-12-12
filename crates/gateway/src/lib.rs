@@ -161,6 +161,7 @@ pub const METHODS: &[&str] = &[
     "session.steer",
     "session.redirect",
     "clarify.respond",
+    "request.answer",
     "session.control",
     "session.control.read",
     "catalog.session.set",
@@ -2141,6 +2142,7 @@ impl Shared {
                 Ok(json!({"acknowledged":acknowledged}))
             }
             "approval.respond" => self.respond(params, peer).await,
+            "request.answer" => self.request_answer(params, peer).await,
             method if method.starts_with("messaging.") && !peer.local_native => {
                 Err(RpcError::new(4403, "permission_denied", "Messaging operations require the private profile client"))
             }

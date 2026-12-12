@@ -1,6 +1,39 @@
 use super::session_loop::LoopCommand;
 use super::*;
 
+/// The single-question answer inside a `request.answer` result: the native
+/// `answer` string, or a one-entry stock `answers` map. Stock batches answers
+/// by question id; Mercury questions carry no id, so a wider batch cannot
+/// collapse to one answer honestly and is refused. The prompt limits match
+/// `clarify.respond`.
+fn clarification_answer(result: &Value) -> Result<String, RpcError> {
+    let answer = match result.get("answer").and_then(Value::as_str) {
+        Some(answer) => answer.to_owned(),
+        None => {
+            let mut values = result
+                .get("answers")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flat_map(|answers| answers.values())
+                .filter_map(Value::as_str);
+            match (values.next(), values.next()) {
+                (Some(answer), None) => answer.to_owned(),
+                _ => {
+                    return Err(RpcError::invalid(
+                        "result must carry the single clarification answer",
+                    ));
+                }
+            }
+        }
+    };
+    if answer.trim().is_empty() || answer.len() > MAX_PROMPT_BYTES {
+        return Err(RpcError::invalid(
+            "Enter a clarification answer within the prompt limit",
+        ));
+    }
+    Ok(answer)
+}
+
 impl Shared {
     pub(super) async fn control_http_run(
         &self,
@@ -624,6 +657,100 @@ impl Shared {
             }
         }
         Ok(false)
+    }
+
+    /// Upstream `request.answer`: deliver a result to an open server request
+    /// by id, for a client that never received the request frame. The lookup
+    /// crosses sessions because the params carry no session: the live session
+    /// holding the id settles it, with no attachment or generation fence (the
+    /// frame that carried those is the one the client missed). An unknown,
+    /// settled, or expired id answers `expired` as a result, never an error.
+    /// Owner-only: members are refused by classification (`UnscopedProfile`)
+    /// before dispatch and scoped peers at the grant gate, and both are
+    /// refused here as well, so no scoped caller settles another scope's
+    /// prompt by guessing its id. Identity-review approvals stay bound to
+    /// the peer that opened them (see `respond`): they are not open server
+    /// requests and do not settle by id.
+    pub(super) async fn request_answer(&self, params: &Value, peer: &Peer) -> RpcResult {
+        if !peer.canonical {
+            return Err(RpcError::unsupported(
+                "This turn control requires the native gateway protocol",
+            ));
+        }
+        if peer.member.is_some() || peer.scoped() {
+            return Err(RpcError::new(
+                4403,
+                "permission_denied",
+                "Only the profile owner can answer requests by id",
+            ));
+        }
+        let id = required_string(params, "id")?.to_owned();
+        let result = params
+            .get("result")
+            .filter(|value| value.is_object())
+            .ok_or_else(|| RpcError::invalid("result must be an object"))?;
+        let settler = peer.effect_actor();
+        let sessions: Vec<_> = self.sessions.lock().await.values().cloned().collect();
+        for session in sessions {
+            let sid = lock(&session.summary).id.clone();
+            let mut view = lock(&session.view);
+            if view.clarifications.contains_key(&id) {
+                peer.check_native_route(&view)?;
+                let now = chrono::Utc::now().timestamp_millis();
+                let live = view
+                    .clarifications
+                    .get(&id)
+                    .is_some_and(|ask| !ask.answer.is_closed() && ask.expires_ms > now);
+                if !live {
+                    return Ok(json!({"status": "expired"}));
+                }
+                let answer = clarification_answer(result)?;
+                let settled = view
+                    .clarifications
+                    .remove(&id)
+                    .is_some_and(|ask| ask.answer.try_send(answer).is_ok());
+                if settled {
+                    self.emit_locked(
+                        &session,
+                        &sid,
+                        &mut view,
+                        "clarify.settled",
+                        json!({"request_id": id, "prompt_id": id, "status": "resolved"}),
+                    );
+                    return Ok(json!({"status": "ok"}));
+                }
+                return Ok(json!({"status": "expired"}));
+            }
+            if view
+                .approvals
+                .get(&id)
+                .is_some_and(|approval| matches!(approval.action, ApprovalAction::Tool(_)))
+            {
+                peer.check_native_route(&view)?;
+                if !view.approvals.get(&id).is_some_and(Approval::tool_is_live) {
+                    return Ok(json!({"status": "expired"}));
+                }
+                let choice = result
+                    .get("choice")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| RpcError::invalid("result.choice must be a string"))?;
+                if !matches!(choice, "once" | "deny") {
+                    return Err(RpcError::invalid(
+                        "Only the offered once and deny choices are supported",
+                    ));
+                }
+                let settled = self.answer_tool_approval(
+                    &session,
+                    &sid,
+                    &mut view,
+                    &id,
+                    choice == "once",
+                    &settler,
+                )?;
+                return Ok(json!({"status": if settled { "ok" } else { "expired" }}));
+            }
+        }
+        Ok(json!({"status": "expired"}))
     }
 
     fn check_generation(view: &View, generation: u64) -> Result<(), RpcError> {

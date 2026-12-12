@@ -8,6 +8,7 @@ mod model;
 mod images;
 mod onboarding;
 mod profile;
+mod request_answer;
 mod small_verbs;
 mod stored_sessions;
 

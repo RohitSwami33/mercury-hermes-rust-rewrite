@@ -1,0 +1,254 @@
+use super::*;
+use crate::permissions::{Principal, SessionGrant, SessionOperation};
+use crate::{Approval, ApprovalAction, Clarification};
+
+async fn started_gateway() -> (tempfile::TempDir, RunningGateway) {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        base_url: "http://127.0.0.1:1/v1".into(),
+        model: "fixture".into(),
+        api_key: String::new(),
+        ..Default::default()
+    };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path().join("data"), config))
+        .await
+        .unwrap();
+    (dir, gateway)
+}
+
+async fn created_session(shared: &std::sync::Arc<Shared>) -> String {
+    let local = peer(true);
+    shared
+        .dispatch("session.create", &json!({"title": "Prompt session"}), &local)
+        .await
+        .unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn request_answer_settles_clarification_by_id_across_sessions() {
+    let (_dir, gateway) = started_gateway().await;
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+    created_session(shared).await;
+    let holder = created_session(shared).await;
+
+    let (send, recv) = async_channel::bounded(1);
+    {
+        let session = shared.session(&holder).await.unwrap();
+        lock(&session.view).clarifications.insert(
+            "req-clarify".into(),
+            Clarification {
+                payload: json!({"kind": "clarification", "request_id": "req-clarify"}),
+                expires_ms: i64::MAX,
+                answer: send,
+            },
+        );
+    }
+
+    // A scoped peer is refused at the grant gate and the prompt stays open.
+    let grant = SessionGrant {
+        actor: "delegated".into(),
+        sessions: [holder.clone()].into(),
+        operations: [SessionOperation::Control].into(),
+    };
+    let scoped = Peer {
+        principal: Some(Principal::scoped(shared.profile_id.clone(), grant)),
+        ..peer(true)
+    };
+    let refused = shared
+        .dispatch(
+            "request.answer",
+            &json!({"id": "req-clarify", "result": {"answer": "scoped"}}),
+            &scoped,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, 4403);
+    assert!(recv.try_recv().is_err(), "refused settle must not answer");
+
+    // A non-canonical peer cannot use the native turn-control door.
+    let legacy = Peer {
+        canonical: false,
+        ..peer(true)
+    };
+    let refused = shared
+        .dispatch(
+            "request.answer",
+            &json!({"id": "req-clarify", "result": {"answer": "legacy"}}),
+            &legacy,
+        )
+        .await
+        .unwrap_err();
+    assert!(refused.message.contains("native gateway protocol"), "{refused:?}");
+
+    // Unknown ids answer expired as a result, never an RPC error.
+    let unknown = call("request.answer", json!({"id": "req-missing", "result": {"answer": "x"}}))
+        .await
+        .unwrap();
+    assert_eq!(unknown, json!({"status": "expired"}));
+
+    // Malformed results refuse without settling: the prompt stays open.
+    for result in [
+        json!({}),
+        json!({"answer": ""}),
+        json!({"answer": 7}),
+        json!({"answers": {"q1": "one", "q2": "two"}}),
+        json!({"answers": {"q1": null}}),
+    ] {
+        assert!(
+            call("request.answer", json!({"id": "req-clarify", "result": result}))
+                .await
+                .is_err()
+        );
+        assert!(recv.try_recv().is_err(), "malformed result settled the prompt");
+    }
+
+    // A one-entry stock answers map settles the single Mercury question.
+    let settled = call(
+        "request.answer",
+        json!({"id": "req-clarify", "result": {"answers": {"q1": "batch answer"}}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(settled, json!({"status": "ok"}));
+    assert_eq!(recv.try_recv(), Ok("batch answer".to_owned()));
+
+    // Settled ids are expired from then on.
+    let again = call("request.answer", json!({"id": "req-clarify", "result": {"answer": "late"}}))
+        .await
+        .unwrap();
+    assert_eq!(again, json!({"status": "expired"}));
+
+    // An expired pending entry also answers expired, never an error.
+    let (send, _recv) = async_channel::bounded(1);
+    {
+        let session = shared.session(&holder).await.unwrap();
+        lock(&session.view).clarifications.insert(
+            "req-stale".into(),
+            Clarification {
+                payload: json!({}),
+                expires_ms: 0,
+                answer: send,
+            },
+        );
+    }
+    let stale = call("request.answer", json!({"id": "req-stale", "result": {"answer": "late"}}))
+        .await
+        .unwrap();
+    assert_eq!(stale, json!({"status": "expired"}));
+
+    // Missing or mistyped params are RPC errors, checked before any lookup.
+    assert!(call("request.answer", json!({"result": {}})).await.is_err());
+    assert!(call("request.answer", json!({"id": "req-stale"})).await.is_err());
+    assert!(
+        call("request.answer", json!({"id": "req-stale", "result": ["answer"]}))
+            .await
+            .is_err()
+    );
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn request_answer_settles_tool_approval_by_choice() {
+    let (_dir, gateway) = started_gateway().await;
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+    let sid = created_session(shared).await;
+
+    let (once_send, once_recv) = async_channel::bounded(1);
+    let (deny_send, deny_recv) = async_channel::bounded(1);
+    let (keep_send, keep_recv) = async_channel::bounded(1);
+    {
+        let session = shared.session(&sid).await.unwrap();
+        let mut view = lock(&session.view);
+        for (id, send) in [
+            ("tool-once", once_send),
+            ("tool-deny", deny_send),
+            ("tool-keep", keep_send),
+        ] {
+            view.approvals.insert(
+                id.into(),
+                Approval {
+                    payload: json!({"prompt_id": id}),
+                    action: ApprovalAction::Tool(send),
+                    tool: Some("fixture_tool".into()),
+                    expires_ms: i64::MAX,
+                    timeout: CancellationToken::new(),
+                    identity: None,
+                },
+            );
+        }
+        view.approvals.insert(
+            "identity-review".into(),
+            Approval {
+                payload: json!({"prompt_id": "identity-review"}),
+                action: ApprovalAction::Identity {
+                    peer: "other-peer".into(),
+                    apply: Box::new(|| Ok(())),
+                },
+                tool: None,
+                expires_ms: i64::MAX,
+                timeout: CancellationToken::new(),
+                identity: None,
+            },
+        );
+    }
+
+    // A result without a choice, or with a choice this gateway does not
+    // offer, refuses and leaves the approval pending.
+    assert!(
+        call("request.answer", json!({"id": "tool-once", "result": {}}))
+            .await
+            .is_err()
+    );
+    let refused = call(
+        "request.answer",
+        json!({"id": "tool-keep", "result": {"choice": "always"}}),
+    )
+    .await
+    .unwrap_err();
+    assert!(refused.message.contains("once and deny"), "{refused:?}");
+    assert!(once_recv.try_recv().is_err());
+    assert!(keep_recv.try_recv().is_err());
+
+    let settled = call(
+        "request.answer",
+        json!({"id": "tool-once", "result": {"choice": "once"}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(settled, json!({"status": "ok"}));
+    assert_eq!(once_recv.try_recv(), Ok(true));
+
+    let declined = call(
+        "request.answer",
+        json!({"id": "tool-deny", "result": {"choice": "deny"}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(declined, json!({"status": "ok"}));
+    assert_eq!(deny_recv.try_recv(), Ok(false));
+
+    // Identity-review approvals are bound to the peer that opened them, so
+    // they do not settle by id and stay pending for their owner.
+    let review = call(
+        "request.answer",
+        json!({"id": "identity-review", "result": {"choice": "once"}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(review, json!({"status": "expired"}));
+    {
+        let session = shared.session(&sid).await.unwrap();
+        let view = lock(&session.view);
+        assert!(view.approvals.contains_key("identity-review"));
+        assert!(view.approvals.contains_key("tool-keep"));
+        assert!(!view.approvals.contains_key("tool-once"));
+    }
+    gateway.shutdown().await.unwrap();
+}
