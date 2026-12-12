@@ -1,9 +1,9 @@
-use super::{Session, admin, chat, client::resolve_token, discover};
+use super::{admin, chat, client::resolve_token, discover, existing_dir};
 use crate::client::{ClientError, ClientOptions, GatewayClient};
 use anyhow::{Context, Result, ensure};
-use hermes_library::profiles;
+use mercury_library::profiles;
 use serde_json::{Value, json};
-use std::{env, fmt, path::{Path, PathBuf}};
+use std::{fmt, path::{Path, PathBuf}};
 
 pub(super) enum Command {
     Chat,
@@ -71,7 +71,10 @@ impl Target {
         let url = if local_selected {
             None
         } else {
-            url.or_else(|| env::var("HERMES_GATEWAY_URL").ok().filter(|url| !url.trim().is_empty()))
+            match url {
+                Some(url) => Some(url),
+                None => mercury_engine::environment::nonempty("MERCURY_GATEWAY_URL")?,
+            }
         };
         let target = if let Some(url) = url {
             Self::Remote { url, token_file: token_file.map(PathBuf::from), tls_ca: tls_ca.map(PathBuf::from) }
@@ -90,7 +93,7 @@ impl Target {
                 let owner = discover(&home).await
                     .and_then(|owner| owner.context("No running gateway owns this profile"))
                     .and_then(|owner| {
-                        ensure!(owner.is_native(), "The profile owner is not a native Hermes Rust gateway");
+                        ensure!(owner.is_native(), "The profile owner is not a native Mercury gateway");
                         Ok(owner)
                     })
                     .map_err(|error| Failure::at("discovery", error))?;
@@ -112,7 +115,7 @@ impl Target {
 fn profile_home(data_dir: Option<&Path>, name: Option<&str>) -> Result<PathBuf> {
     let current = match data_dir {
         Some(path) => path.canonicalize(),
-        None => Session::default_dir()?.canonicalize(),
+        None => existing_dir()?.canonicalize(),
     }.context("Could not open profile directory")?;
     ensure!(current.is_dir(), "Profile path is not a directory");
     let Some(name) = name else { return Ok(current) };

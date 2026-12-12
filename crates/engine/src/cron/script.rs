@@ -139,7 +139,9 @@ pub(super) async fn run(profile: &Path, script: &str, workdir: Option<&Path>, ti
     let mut command = CommandWrap::with_new(&argv[0], |command| {
         command.args(&argv[1..]).current_dir(directory).env("HERMES_HOME", profile)
             // The app's own provider credential is not the script's.
-            .env_remove("HERMES_RUST_API_KEY")
+            .env_remove("MERCURY_API_KEY")
+            .env_remove(crate::environment::legacy("MERCURY_API_KEY").unwrap())
+            .env_remove(crate::environment::legacy(crate::cliproxyapi::SETTINGS_ENV).unwrap())
             .env_remove(crate::cliproxyapi::SETTINGS_ENV);
         for key in crate::models::cliproxyapi_credential_variables(profile) {
             command.env_remove(key);

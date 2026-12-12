@@ -1,6 +1,6 @@
 use super::*;
 use crate::tests::save_history;
-use hermes_engine::{Attachment, History, Status, Turn};
+use mercury_engine::{Attachment, History, Status, Turn};
 
 fn turn(prompt: &str, status: Status, attachments: Vec<Attachment>) -> Turn {
     Turn {
@@ -36,7 +36,7 @@ fn a_branch_keeps_its_own_turns_files_and_lineage_and_the_parent_is_unchanged() 
     history.turns.push(turn("third", Status::Complete, vec![]));
     save_history(&parent.directory, &history);
     library.touch_session(&parent.id).unwrap();
-    let before = hermes_engine::read_history(&parent.directory).unwrap();
+    let before = mercury_engine::read_history(&parent.directory).unwrap();
 
     let branch = library.branch_session(&parent.id, 2, None).unwrap();
     assert!(
@@ -45,7 +45,7 @@ fn a_branch_keeps_its_own_turns_files_and_lineage_and_the_parent_is_unchanged() 
     );
     assert_eq!(branch.title, "Plan the launch · branch");
     assert_eq!(branch.project_id.as_deref(), Some(project.id.as_str()));
-    let mut copied = hermes_engine::read_history(&branch.directory).unwrap();
+    let mut copied = mercury_engine::read_history(&branch.directory).unwrap();
     assert_eq!(
         copied
             .turns
@@ -80,11 +80,11 @@ fn a_branch_keeps_its_own_turns_files_and_lineage_and_the_parent_is_unchanged() 
     drop(library);
     let reopened = Library::open(temporary.path().join("profile")).unwrap();
     assert_eq!(
-        hermes_engine::read_history(&parent.directory).unwrap(),
+        mercury_engine::read_history(&parent.directory).unwrap(),
         before
     );
     assert_eq!(
-        hermes_engine::read_history(&branch.directory)
+        mercury_engine::read_history(&branch.directory)
             .unwrap()
             .turns[2]
             .prompt,
@@ -127,7 +127,7 @@ fn a_branch_keeps_its_own_turns_files_and_lineage_and_the_parent_is_unchanged() 
     assert_eq!(grandchild.title, "Start over");
     assert_eq!(grandchild.last_active, None, "an empty branch is a draft");
     assert!(
-        hermes_engine::read_history(&grandchild.directory)
+        mercury_engine::read_history(&grandchild.directory)
             .unwrap()
             .turns
             .is_empty()
@@ -189,7 +189,7 @@ fn a_branch_is_refused_past_the_end_through_a_running_turn_or_from_a_missing_cha
 
     let finished = library.branch_session(&parent.id, 1, None).unwrap();
     assert_eq!(
-        hermes_engine::read_history(&finished.directory)
+        mercury_engine::read_history(&finished.directory)
             .unwrap()
             .turns
             .len(),

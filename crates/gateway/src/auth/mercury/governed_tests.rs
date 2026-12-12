@@ -1,5 +1,5 @@
 use super::*;
-use hermes_reliquary_plugin::{
+use mercury_reliquary_plugin::{
     ConfiguredRuntime, CoreEmbeddingNormalization, EmbeddingEndpoint, EmbeddingEndpointError,
     GeneralEndpoint, GeneralEndpointError, GovernedClient, GovernedDaemon, GovernedRelOperation,
     GovernedRelTarget, GovernedService, HostCredentialBinding, HostHandoffKey,

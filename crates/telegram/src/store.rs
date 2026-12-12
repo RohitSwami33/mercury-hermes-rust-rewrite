@@ -4,7 +4,7 @@ mod inbox;
 pub use inbox::{CpaReply, DeliveryOutcome, DeliveryResolution, TurnOutcome, Work, WorkStage, incoming_identity};
 use super::telegram::{Identity, Token};
 use fs2::FileExt;
-use hermes_engine::secret;
+use mercury_engine::secret;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -329,8 +329,8 @@ mod tests {
     #[test]
     #[ignore = "uses the real system credential store with a temporary profile"]
     fn managed_gateway_preserves_saved_ciphertext() {
-        const CHILD: &str = "HERMES_TELEGRAM_CREDENTIAL_TEST_CHILD";
-        let data_dir = hermes_engine::Session::default_dir().unwrap();
+        const CHILD: &str = "MERCURY_TELEGRAM_CREDENTIAL_TEST_CHILD";
+        let data_dir = mercury_engine::Session::default_dir().unwrap();
         let token = Token::parse("123456:abcdefghijklmnopqrstuvwxyz1234567890").unwrap();
 
         if std::env::var_os(CHILD).is_some() {
@@ -369,7 +369,7 @@ mod tests {
         let run_gateway = || {
             let child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--ignored", "--exact", "store::tests::managed_gateway_preserves_saved_ciphertext"])
-                .env("HERMES_RUST_DATA_DIR", profile.path())
+                .env("MERCURY_DATA_DIR", profile.path())
                 .env(CHILD, "1")
                 .output()
                 .unwrap();

@@ -112,7 +112,7 @@ async fn tls_post_keeps_the_stamp_out_of_the_url_and_refuses_redirects() {
     assert_eq!(request.headers["content-type"], "application/json");
     assert_eq!(
         request.headers["user-agent"],
-        "hermes-gateway-status-report/1"
+        "mercury-gateway-status-report/1"
     );
     request
         .answer
@@ -133,7 +133,7 @@ async fn failed_beat_reuses_its_bytes_and_drain_finishes_with_a_stalled_receiver
     let home = tempfile::tempdir().unwrap();
     let gateway = crate::Gateway::start(crate::GatewayConfig::new(
         home.path(),
-        hermes_engine::Config::from_env(),
+        mercury_engine::Config::from_env(),
     ))
     .await
     .unwrap();

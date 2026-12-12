@@ -22,7 +22,7 @@ fn portal_sidebar_keeps_stock_profiles_separate_from_local_agents() {
     use crate::interaction_tests::{element_texts, isolated_ui_test};
 
     isolated_ui_test(|| {
-        let (mut app, _) = Hermes::new();
+        let (mut app, _) = Mercury::new();
         let root = app.library.as_ref().unwrap().root().to_owned();
         let dashboard = "https://stock.example";
         let local = profiles::current_name();
@@ -89,14 +89,14 @@ fn portal_sidebar_keeps_new_sessions_and_routines_in_their_own_context() {
     use crate::interaction_tests::{click_label, element_texts, isolated_ui_test};
 
     isolated_ui_test(|| {
-        let (mut app, _) = Hermes::new();
-        let can_start = |app: &Hermes| click_label(app.portal_sidebar(), "New session")
+        let (mut app, _) = Mercury::new();
+        let can_start = |app: &Mercury| click_label(app.portal_sidebar(), "New session")
             .iter().any(|message| matches!(message, Message::NewChat));
         assert!(can_start(&app));
         app.running = true;
         assert!(!can_start(&app));
 
-        let shows_cron = |app: &Hermes| element_texts(app.portal_sidebar())
+        let shows_cron = |app: &Mercury| element_texts(app.portal_sidebar())
             .iter().any(|label| label == "CRON JOBS");
         assert!(!shows_cron(&app));
         let job = serde_json::from_value(serde_json::json!({
@@ -133,7 +133,7 @@ fn a_folder_fold_closes_its_chats_until_a_search_or_a_click_opens_it() {
     use serde_json::json;
 
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let root = app.library.as_ref().unwrap().root().to_owned();
         let summary = |id: &str| crate::remote::remote_summary(&root, "fixture", &json!({"id": id, "title": id})).unwrap();
         let (alpha, unfiled) = (summary("chat-a"), summary("unfiled"));
@@ -191,7 +191,7 @@ fn chats_group_under_the_workspace_folder_and_keep_unfiled_ones_last() {
     use serde_json::json;
 
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let root = app.library.as_ref().unwrap().root().to_owned();
         let summary = |id: &str| crate::remote::remote_summary(&root, "fixture", &json!({"id": id, "title": id})).unwrap();
         let (alpha, beta, unfiled) = (summary("alpha"), summary("beta"), summary("unfiled"));
@@ -221,7 +221,7 @@ fn portal_chat_rows_show_elapsed_time_since_the_latest_activity() {
     use crate::interaction_tests::{element_texts, isolated_ui_test};
 
     isolated_ui_test(|| {
-        let (app, _) = Hermes::new();
+        let (app, _) = Mercury::new();
         let root = app.library.as_ref().unwrap().root();
         let summary = remote::remote_summary(root, "fixture", &serde_json::json!({
             "id": "fixture", "started_at": "2026-12-01T00:00:00Z", "last_active_at": "2026-12-08T00:00:00Z"
@@ -246,8 +246,8 @@ mod sidebar_click_tests {
     use super::*;
     use crate::interaction_tests::{element_texts, isolated_ui_test};
 
-    fn remote_app() -> (Hermes, remote::Route) {
-        let (mut app, _boot) = Hermes::new();
+    fn remote_app() -> (Mercury, remote::Route) {
+        let (mut app, _boot) = Mercury::new();
         let root = app.library.as_ref().unwrap().root().to_owned();
         app.connections.config.mode = connections::Mode::Remote;
         let origin = "http://127.0.0.1:1";
@@ -258,7 +258,7 @@ mod sidebar_click_tests {
         (app, route)
     }
 
-    fn chat(app: &Hermes, route: &remote::Route, id: &str, title: &str) -> SessionSummary {
+    fn chat(app: &Mercury, route: &remote::Route, id: &str, title: &str) -> SessionSummary {
         let root = app.library.as_ref().unwrap().root().to_owned();
         let key = route.view_key().unwrap();
         remote::remote_summary(&root, &key, &serde_json::json!({"id": id, "title": title})).unwrap()
@@ -368,7 +368,7 @@ mod sidebar_click_tests {
     #[test]
     fn a_fresh_local_draft_is_not_drawn_when_the_listing_omits_it() {
         isolated_ui_test(|| {
-            let (mut app, _boot) = crate::Hermes::new();
+            let (mut app, _boot) = crate::Mercury::new();
             let draft = app.library.as_ref().unwrap().create_session(None, Some("Draft row")).unwrap();
             app.open_gateway_chat(draft);
             app.fresh_draft = true;
@@ -419,7 +419,7 @@ fn search_shows_matches_inside_folded_sections_and_a_fold_belongs_to_its_agent()
     use crate::interaction_tests::{element_texts, isolated_ui_test};
 
     isolated_ui_test(|| {
-        let (mut app, _) = Hermes::new();
+        let (mut app, _) = Mercury::new();
         let root = app.library.as_ref().unwrap().root().to_owned();
         let agent = profiles::current_name();
         let chats: Vec<SessionSummary> = [("pinned chat", true), ("plain chat", false)].into_iter().map(|(title, pinned)| {
@@ -428,7 +428,7 @@ fn search_shows_matches_inside_folded_sections_and_a_fold_belongs_to_its_agent()
             summary
         }).collect();
         app.sessions = chats.clone();
-        let shown = |app: &Hermes, label: &str| element_texts(app.portal_sidebar()).iter().any(|text| text == label);
+        let shown = |app: &Mercury, label: &str| element_texts(app.portal_sidebar()).iter().any(|text| text == label);
         assert!(shown(&app, "Pinned") && shown(&app, "pinned chat") && shown(&app, "plain chat"));
 
         let _ = app.update(Message::TogglePinnedSection);
@@ -576,7 +576,7 @@ fn sign_in_square<'a>() -> Element<'a, Message> {
     tooltip(face, text("Sign in").size(11), tooltip::Position::Right).gap(RAIL_LABEL_GAP).into()
 }
 
-impl Hermes {
+impl Mercury {
     /// The whole portal window: rails, the workspace frame around `stage`, the status band. A page
     /// (Settings, Capabilities, Library…) fills the frame itself; only chat shows the chat sidebar.
     /// `panel` is a page's own list at the frame's leading edge (Routines), in place of the chat
@@ -723,10 +723,11 @@ impl Hermes {
                     border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() }), text(label).size(11), tooltip::Position::Bottom).into()
         };
         let head = row![
-            column![text("Hermes Agent").size(30).font(appearance::DISPLAY_FONT).line_height(1.2),
-                text(caption("// Nous Research")).size(11).font(mono()).color(muted)].spacing(4).width(Fill),
+            iced::widget::image(ui::static_image(include_bytes!("../../../assets/icon.png").as_slice()))
+                .width(32).height(32),
+            text("Mercury").size(30).font(appearance::DISPLAY_FONT).line_height(1.2).width(Fill),
             head_button("search", "Search chats", Message::ToggleChatSearch),
-        ].spacing(6).align_y(Alignment::Start);
+        ].spacing(10).align_y(Alignment::Center);
 
         let stock = self.connections.config.mode == connections::Mode::Cloud
             || self.chat.connection().is_some_and(|conn| conn.is_stock());
@@ -763,7 +764,7 @@ impl Hermes {
         // Search filters every list below it, so it sits above Pinned.
         let mut lists = column![].spacing(0);
         if self.chat_search {
-            lists = lists.push(container(row![icon("search", 13, muted), text_input("Search chats…", &self.search).id("hermes-session-search").on_input(Message::Search).size(13).padding([6, 0])
+            lists = lists.push(container(row![icon("search", 13, muted), text_input("Search chats…", &self.search).id("mercury-session-search").on_input(Message::Search).size(13).padding([6, 0])
                 .style(move |theme, status| { let mut s = iced::widget::text_input::default(theme, status); s.background = Color::TRANSPARENT.into(); s.border = Border::default(); s })]
                 .spacing(8).align_y(Alignment::Center)).padding([2, 12]));
         }
@@ -1332,8 +1333,8 @@ mod role_tests {
     #[test]
     fn the_tray_opens_below_the_rail_at_its_settings_buttons() {
         // The anchor is the rail's width and the foot of the Settings button, not of the bell.
-        assert_eq!(Hermes::tray_anchor(), (RAIL, 22.0 + 2.0 * (RAIL_BUTTON + RAIL_GAP)));
-        let (x, y) = Hermes::tray_anchor();
+        assert_eq!(Mercury::tray_anchor(), (RAIL, 22.0 + 2.0 * (RAIL_BUTTON + RAIL_GAP)));
+        let (x, y) = Mercury::tray_anchor();
         assert_eq!(x, 72.0);
         assert_eq!(y, 110.0);
         assert!(y > RAIL_BUTTON, "the tray clears the first buttons");

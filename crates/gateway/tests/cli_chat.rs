@@ -5,12 +5,12 @@ use axum::{
     http::header,
     routing::{get, post},
 };
-use hermes_engine::settings::ProfileSettings;
-use hermes_gateway::{
+use mercury_engine::settings::ProfileSettings;
+use mercury_gateway::{
     client::{ClientMessage, ClientOptions, GatewayClient},
     owner,
 };
-use hermes_library::Library;
+use mercury_library::Library;
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -145,7 +145,7 @@ impl Process {
 }
 
 fn binary(root: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_hermes-gateway"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mercury-gateway"));
     command
         .current_dir(root)
         .env("HERMES_HOME", root)
@@ -170,13 +170,13 @@ async fn start_owner(home: &Path, base_url: &str, token_file: &Path) -> Result<(
             .arg(home)
             .arg("--token-file")
             .arg(token_file)
-            .env_remove("HERMES_RUST_GATEWAY_TOKEN")
-            .env_remove("HERMES_RUST_PROVIDER_KIND")
-            .env_remove("HERMES_RUST_API_KEY")
-            .env("HERMES_RUST_BASE_URL", base_url)
-            .env("HERMES_RUST_MODEL", MODEL),
+            .env_remove("MERCURY_GATEWAY_SERVER_TOKEN")
+            .env_remove("MERCURY_PROVIDER_KIND")
+            .env_remove("MERCURY_API_KEY")
+            .env("MERCURY_BASE_URL", base_url)
+            .env("MERCURY_MODEL", MODEL),
     )?;
-    let ready = gateway.record("implementation", "hermes-rust").await?;
+    let ready = gateway.record("implementation", "mercury").await?;
     let origin = ready["http_url"].as_str().context("owner HTTP URL")?;
     Ok((gateway, origin.to_owned()))
 }
@@ -228,7 +228,7 @@ async fn fixture_model(
         )
     };
     let system = messages[0]["content"].as_str().unwrap_or_default();
-    let group_reply = if system.contains("You are Ada, a named Hermes agent") {
+    let group_reply = if system.contains("You are Ada, a named Mercury agent") {
         let prompt = last["content"].as_str().unwrap();
         if prompt.starts_with(GROUP_INTERRUPT_PROMPT) {
             requests.interruptible_ada_started.notify_one();
@@ -241,7 +241,7 @@ async fn fixture_model(
         assert!(prompt.starts_with(GROUP_PROMPT));
         requests.finish_ada.notified().await;
         Some(ADA_ANSWER)
-    } else if system.contains("You are Grace, a named Hermes agent") {
+    } else if system.contains("You are Grace, a named Mercury agent") {
         let interrupted_plan = messages.iter().any(|message| {
             message["role"] == "user"
                 && message["content"].as_str().is_some_and(|text| text.starts_with(GROUP_INTERRUPT_PROMPT))
@@ -721,14 +721,14 @@ async fn chat_prints_one_group_round_in_order_before_queued_work() -> Result<()>
 
     let replies: Vec<_> = records.iter().filter(|record| record["type"] == "message.complete")
         .map(|record| record["payload"]["text"].as_str().unwrap()).collect();
-    let history = hermes_engine::read_history(&chat.directory)?;
+    let history = mercury_engine::read_history(&chat.directory)?;
     // The unrelated queued admission is already running and can have a draft assistant entry.
     // Compare the CLI with every durably completed turn; the held admission is checked below.
     let saved: Vec<_> = history.turns.iter()
-        .filter(|turn| matches!(turn.status, hermes_engine::Status::Complete))
+        .filter(|turn| matches!(turn.status, mercury_engine::Status::Complete))
         .flat_map(|turn| &turn.entries)
         .filter_map(|entry| {
-            if let hermes_engine::Entry::Assistant { text, .. } = entry { Some(text.as_str()) } else { None }
+            if let mercury_engine::Entry::Assistant { text, .. } = entry { Some(text.as_str()) } else { None }
         })
         .collect();
     assert_eq!(saved, [ADA_ANSWER, GRACE_ANSWER]);

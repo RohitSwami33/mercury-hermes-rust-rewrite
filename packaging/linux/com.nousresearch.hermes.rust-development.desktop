@@ -1,9 +1,0 @@
-[Desktop Entry]
-Type=Application
-Name=Hermes
-Exec=hermes %u
-Icon=com.nousresearch.hermes.rust-development
-Terminal=false
-MimeType=x-scheme-handler/mercury;
-Categories=Office;Utility;
-StartupWMClass=com.nousresearch.hermes.rust-development

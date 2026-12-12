@@ -1,9 +1,9 @@
-//! First-run "Welcome to Hermes" splash (discovery/first-time-splash.tsx):
+//! First-run "Welcome to Mercury" splash (discovery/first-time-splash.tsx):
 //! step 1 lists the places in the nav, step 2 is "Make it yours" and the way in.
 //! Shown once per library; reopened from the command palette. Someone who already had chats when
-//! the library first met this splash gets "Hermes got a new look" (rename-splash.tsx) instead: each
+//! the library first met this splash gets "Mercury got a new look" (rename-splash.tsx) instead: each
 //! classic name beside its new one, what it is for and their own count of it.
-use super::{Hermes, Message, ui};
+use super::{Mercury, Message, ui};
 use crate::appearance::{DISPLAY_FONT, text};
 use iced::{Alignment, Color, Element, Fill, Padding, widget::{Space, button, column, container, opaque, row}};
 use std::path::Path;
@@ -35,12 +35,12 @@ impl State {
 }
 
 /// The splash was seen to its end on this library, so the tray offers it again.
-pub(super) fn completed(app: &Hermes) -> bool { app.library.as_ref().is_some_and(|library| library.root().join(DONE).exists()) }
+pub(super) fn completed(app: &Mercury) -> bool { app.library.as_ref().is_some_and(|library| library.root().join(DONE).exists()) }
 
 /// Someone the first-time splash welcomed (not one the rename splash met), once it is done.
-pub(super) fn newcomer(app: &Hermes) -> bool { completed(app) && app.onboarding.kind == Kind::Welcome }
+pub(super) fn newcomer(app: &Mercury) -> bool { completed(app) && app.onboarding.kind == Kind::Welcome }
 
-pub(super) fn update(app: &mut Hermes, action: Action) -> iced::Task<Message> {
+pub(super) fn update(app: &mut Mercury, action: Action) -> iced::Task<Message> {
     match action {
         Action::Next => app.onboarding.step = Step::Style,
         Action::Back => app.onboarding.step = Step::Places,
@@ -69,7 +69,7 @@ const RENAMED_PLACES: [(&str, &str, &str, &str, super::Screen); 5] = [
 ];
 
 /// Each renamed place's count, where the app knows it.
-fn renamed_count(app: &Hermes, index: usize) -> Option<usize> {
+fn renamed_count(app: &Mercury, index: usize) -> Option<usize> {
     match index {
         0 => Some(app.sessions.len()),
         1 => Some(app.profiles.agents().len()).filter(|n| *n > 0),
@@ -79,7 +79,7 @@ fn renamed_count(app: &Hermes, index: usize) -> Option<usize> {
     }
 }
 
-fn rename_body(app: &Hermes) -> Element<'_, Message> {
+fn rename_body(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark);
     let mut rows = column![].spacing(0);
     for (index, (glyph, classic, current, line, screen)) in RENAMED_PLACES.into_iter().enumerate() {
@@ -92,7 +92,7 @@ fn rename_body(app: &Hermes) -> Element<'_, Message> {
     }
     column![
         text("WELCOME BACK / WHAT MOVED").size(11).font(ui::medium()).color(p.ink(0.6)),
-        column![text("Hermes got a new look").size(40).font(DISPLAY_FONT).line_height(1.1),
+        column![text("Mercury got a new look").size(40).font(DISPLAY_FONT).line_height(1.1),
             text("New names, familiar concepts. Select a row to find its new home.").size(14).color(p.muted)].spacing(8),
         container(rows).width(Fill).style(move |_| ui::panel(p.ink(0.04), 4.0, Some(p.ink(0.06)))),
         text("Select a row or press Esc to close. Reopen from Notifications.").size(12).color(p.ink(0.5)),
@@ -104,11 +104,11 @@ fn rename_body(app: &Hermes) -> Element<'_, Message> {
 const PLACES: [(&str, &str, &str, &str); 4] = [
     ("comment-discussion", "Chats", "Don’t just ask, assign.", "e.g. “research my 5 biggest competitors, compare their pricing, cite sources”"),
     ("hubot", "Agents", "A team of experts. Each one gets smarter over time.", "e.g. a research agent that knows your industry"),
-    ("watch", "Scheduled jobs", "Set it once. Hermes keeps checking.", "e.g. a table for 2 opening up, a sold-out item back in stock"),
+    ("watch", "Scheduled jobs", "Set it once. Mercury keeps checking.", "e.g. a table for 2 opening up, a sold-out item back in stock"),
     ("files", "Library", "Everything your agents make, in one place.", "e.g. every brief, report and doc it made, from every chat"),
 ];
 
-pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
+pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark);
     let eyebrow = |label: &'static str| text(label.to_uppercase()).size(11).font(ui::medium()).color(p.ink(0.6));
     let title = |label: &'static str| text(label).size(40).font(DISPLAY_FONT).line_height(1.1);
@@ -125,15 +125,15 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
                     .spacing(14).align_y(Alignment::Start)).padding([12, 16]));
             }
             column![
-                eyebrow("Hermes Agent"),
-                column![title("Welcome to Hermes"), subtitle("Give it a task. It learns how you work and keeps going while you’re away.")].spacing(8),
+                eyebrow("Mercury"),
+                column![title("Welcome to Mercury"), subtitle("Give it a task. It learns how you work and keeps going while you’re away.")].spacing(8),
                 card(places.into()),
-                column![text("Select your style").size(15).font(ui::medium()), text("Theme and choose your Hermes artwork.").size(13).color(p.muted)].spacing(4),
+                column![text("Select your style").size(15).font(ui::medium()), text("Theme and choose your Mercury artwork.").size(13).color(p.muted)].spacing(4),
                 row![Space::new().width(Fill), action("Make it yours", Message::Onboarding(Action::Next))],
             ].spacing(20).into()
         }
         Step::Style => column![
-            row![eyebrow("Your Hermes"), Space::new().width(Fill),
+            row![eyebrow("Your Mercury"), Space::new().width(Fill),
                 button(row![ui::icon("arrow-left", 12, p.muted), text("Back").size(12).color(p.muted)].spacing(4).align_y(Alignment::Center))
                     .padding([2, 4]).style(ui::quiet_button).on_press(Message::Onboarding(Action::Back))].align_y(Alignment::Center),
             column![title("Make it yours"), subtitle("Give it a task. It learns how you work and keeps going while you’re away.")].spacing(8),
@@ -163,7 +163,7 @@ mod tests {
         }
     }
 
-    fn click(app: &Hermes, renderer: &mut iced::Renderer, label: Option<&str>) -> Vec<Message> {
+    fn click(app: &Mercury, renderer: &mut iced::Renderer, label: Option<&str>) -> Vec<Message> {
         let background = button(Space::new()).width(Fill).height(Fill)
             .on_press(Message::Navigate(super::super::Screen::Provider));
         let mut layers = stack![background].width(Fill).height(Fill);
@@ -186,7 +186,7 @@ mod tests {
     #[test]
     fn splash_dims_the_background_without_hiding_it() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (app, _boot) = Hermes::new();
+            let (app, _boot) = Mercury::new();
             let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
                 super::super::appearance::UI_FONT,
                 16.into(),
@@ -220,7 +220,7 @@ mod tests {
     #[test]
     fn splash_blocks_background_clicks_and_keeps_its_own_actions() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
                 super::super::appearance::UI_FONT, 16.into(), None)).unwrap();
             app.onboarding.open = false;

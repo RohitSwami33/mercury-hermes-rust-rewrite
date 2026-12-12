@@ -3,7 +3,7 @@ use crate::{
     intake::{MediaDescription, MediaReader, MediaStream},
 };
 use futures_util::TryStreamExt;
-use hermes_gateway_core::messaging::{AdapterFuture, ConnectionFailure, GatewayError, Ingress};
+use mercury_gateway_core::messaging::{AdapterFuture, ConnectionFailure, GatewayError, Ingress};
 use reqwest::{Client, Method, Response, StatusCode, Url, header, multipart};
 use serde::Deserialize;
 use serde_json::{Value, json};

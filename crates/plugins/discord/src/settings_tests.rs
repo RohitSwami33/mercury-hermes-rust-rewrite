@@ -9,7 +9,7 @@ use axum::{
     http::{Method, StatusCode, header::AUTHORIZATION},
     response::{IntoResponse, Response},
 };
-use hermes_engine::Config;
+use mercury_engine::Config;
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tempfile::tempdir;

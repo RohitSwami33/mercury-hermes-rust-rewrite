@@ -1,10 +1,10 @@
 //! Native keyboard-shortcut settings and dispatch, ported from clean official
-//! Hermes 0284ce17: store/keybinds.ts, lib/keybinds/{actions,combo}.ts,
+//! Mercury 0284ce17: store/keybinds.ts, lib/keybinds/{actions,combo}.ts,
 //! app/settings/keybind-settings.tsx, app/hooks/use-keybinds.ts and i18n/en.ts.
 //! Only implemented native actions are registered. The reference is read-only.
 
 use crate::appearance::text;
-use crate::{Hermes, Message as AppMessage, commands, ui};
+use crate::{Mercury, Message as AppMessage, commands, ui};
 use iced::{
     Alignment, Border, Element, Fill, Padding, Task, keyboard,
     widget::{self, Space, button, column, container, row, scrollable, text_input},
@@ -380,7 +380,7 @@ impl State {
                 } else {
                     Some(action)
                 };
-                return widget::operation::focus("hermes-shortcut-capture");
+                return widget::operation::focus("mercury-shortcut-capture");
             }
             Message::Capture(event) => {
                 let Some(action) = self.capture else {
@@ -711,7 +711,7 @@ fn shortcut_labels_use_platform_key_names() {
     }
 }
 
-pub fn view(app: &Hermes) -> Element<'_, AppMessage> {
+pub fn view(app: &Mercury) -> Element<'_, AppMessage> {
     let state = &app.shortcuts;
     let p = ui::palette(app.dark);
     let hint = if let Some(opener) = state.shortcut_label(Action::Shortcuts) {

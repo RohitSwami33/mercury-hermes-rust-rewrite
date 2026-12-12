@@ -1,6 +1,6 @@
 use axum::{Json, Router, extract::State, http::{HeaderMap, StatusCode}, response::{IntoResponse, Response, Sse, sse::Event as SseEvent}, routing::post};
 use futures_util::stream;
-use hermes_engine::{CancellationToken, Config, Entry, Event, Session, Status};
+use mercury_engine::{CancellationToken, Config, Entry, Event, Session, Status};
 use serde_json::{Value, json};
 use std::{convert::Infallible, sync::{Arc, Mutex}, time::Duration};
 use tempfile::tempdir;
@@ -10,7 +10,7 @@ type Requests = Arc<Mutex<Vec<Value>>>;
 
 #[tokio::test]
 async fn external_connector_revocation_keeps_the_advertised_prefix_until_refresh() {
-    use hermes_engine::{connector, settings::ProfileSettings};
+    use mercury_engine::{connector, settings::ProfileSettings};
 
     async fn mcp(State(requests): State<Requests>, Json(request): Json<Value>) -> Json<Value> {
         requests.lock().unwrap().push(request.clone());
@@ -127,7 +127,7 @@ async fn a_chat_turn_continues_when_its_mcp_server_is_unavailable() {
     let server = tokio::spawn(async move { axum::serve(listener, server).await.unwrap(); });
     let profile = tempdir().unwrap();
     let dir = tempdir().unwrap();
-    hermes_engine::connector::save(profile.path(), &format!("{origin}/mcp"), "", false).unwrap();
+    mercury_engine::connector::save(profile.path(), &format!("{origin}/mcp"), "", false).unwrap();
     let mut session = Session::open_for_profile(dir.path(), None, profile.path()).unwrap();
     let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: format!("{origin}/v1"), model: "fixture".into(), api_key: String::new() };
     let (events, received) = async_channel::unbounded();
@@ -145,9 +145,9 @@ async fn a_chat_turn_continues_when_its_mcp_server_is_unavailable() {
 
 #[tokio::test]
 async fn plugin_prompt_and_context_contributions_follow_the_session_snapshot_and_live_owner() {
-    use hermes_engine::native_memory::{MemoryQuery, MemoryRequest, MemorySelection, MemoryTool};
-    use hermes_engine::plugins::{self, CatalogEntry, Installed, PluginProvenance, PluginSource};
-    use hermes_engine::settings::ProfileSettings;
+    use mercury_engine::native_memory::{MemoryQuery, MemoryRequest, MemorySelection, MemoryTool};
+    use mercury_engine::plugins::{self, CatalogEntry, Installed, PluginProvenance, PluginSource};
+    use mercury_engine::settings::ProfileSettings;
     use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
@@ -268,7 +268,7 @@ def register(ctx):
     let mut restricted = Session::open_for_profile(&path, Some(profile.path()), profile.path()).unwrap();
     restricted.run_controlled_turn(
         config.clone(), Default::default(), "Read @guide:restricted".into(), vec![],
-        events.clone(), CancellationToken::new(), hermes_engine::TurnControls { restricted: true, ..Default::default() },
+        events.clone(), CancellationToken::new(), mercury_engine::TurnControls { restricted: true, ..Default::default() },
     ).await.unwrap();
     assert!(!requests.lock().unwrap()[4]["messages"].to_string().contains("second-frozen-section"));
     assert!(!restricted.history().turns[0].context.contains("doc-second:restricted"));
@@ -389,9 +389,9 @@ async fn mcp_turn_fixture(
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
     let profile = tempdir().unwrap();
-    hermes_engine::connector::save(profile.path(), &format!("{origin}/mcp"), "", false).unwrap();
+    mercury_engine::connector::save(profile.path(), &format!("{origin}/mcp"), "", false).unwrap();
     let changes = json!({"approval_mode":"off", "max_turns":max_turns});
-    hermes_engine::settings::ProfileSettings::update(profile.path(), changes.as_object().unwrap()).unwrap();
+    mercury_engine::settings::ProfileSettings::update(profile.path(), changes.as_object().unwrap()).unwrap();
     (Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: format!("{origin}/v1"), model:"mcp-turn-fixture".into(), api_key:String::new() }, profile, state, server)
 }
 
@@ -484,12 +484,12 @@ async fn run_mcp_pair(
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
     let profile = tempdir().unwrap();
     let url = format!("{origin}/mcp");
-    hermes_engine::connector::save(profile.path(), &url, "", false).unwrap();
+    mercury_engine::connector::save(profile.path(), &url, "", false).unwrap();
     let mut changes = json!({"approval_mode": if deny_first { "smart" } else { "off" }});
     if let Some(options) = options {
         changes["mcp_server_settings"] = json!({(url):options});
     }
-    hermes_engine::settings::ProfileSettings::update(profile.path(), changes.as_object().unwrap()).unwrap();
+    mercury_engine::settings::ProfileSettings::update(profile.path(), changes.as_object().unwrap()).unwrap();
     let mut session = Session::open(profile.path()).unwrap();
     let (events, messages) = async_channel::unbounded();
     let config = Config {
@@ -733,7 +733,7 @@ async fn a_clock_revoked_while_approval_is_pending_stays_advertised_but_never_ru
     });
     while let Ok(event) = rx.recv().await {
         if let Event::Approval { answer, .. } = event {
-            hermes_engine::settings::ProfileSettings::update(
+            mercury_engine::settings::ProfileSettings::update(
                 dir.path(), json!({"clock_tools":false}).as_object().unwrap(),
             ).unwrap();
             answer.send(true).await.unwrap();
@@ -813,7 +813,7 @@ async fn profile_memory_write_is_reviewed_and_context_is_frozen_until_reopen() {
     assert_eq!(session.history().turns[0].status,Status::Complete);
     let mut changes = serde_json::Map::new();
     changes.insert("skill_tools".into(), serde_json::json!(false));
-    hermes_engine::settings::ProfileSettings::update(profile.path(), &changes).unwrap();
+    mercury_engine::settings::ProfileSettings::update(profile.path(), &changes).unwrap();
     let mut reopened=Session::open_for_profile(second.path(),None,profile.path()).unwrap();
     let (tx,_rx)=async_channel::unbounded();
     reopened.turn(config,"Recall my preference".into(),tx,CancellationToken::new()).await.unwrap();
@@ -848,7 +848,7 @@ async fn profile_memory_write_is_reviewed_and_context_is_frozen_until_reopen() {
 fn manual(dir: &std::path::Path) {
     let mut changes = serde_json::Map::new();
     changes.insert("approval_mode".into(), serde_json::json!("manual"));
-    hermes_engine::settings::ProfileSettings::update(dir, &changes).unwrap();
+    mercury_engine::settings::ProfileSettings::update(dir, &changes).unwrap();
 }
 
 /// A group round as the desktop runs it: one transcript, each member's turn in
@@ -994,7 +994,7 @@ async fn background_delegation_uses_its_role_route_recovers_results_and_cancels_
             "max_concurrent":1,"max_turns":2,"timeout_seconds":10,"max_output_tokens":128,
             "terminal_tools":false}}
     }});
-    hermes_engine::settings::ProfileSettings::update(profile.path(), changes.as_object().unwrap()).unwrap();
+    mercury_engine::settings::ProfileSettings::update(profile.path(), changes.as_object().unwrap()).unwrap();
     let directory = profile.path().join("parent");
     let mut session = Session::open_for_profile(&directory, Some(profile.path()), profile.path()).unwrap();
     let controls = session.delegation_controls();
@@ -1067,7 +1067,7 @@ async fn background_delegation_uses_its_role_route_recovers_results_and_cancels_
             Session::open_for_profile(&directory, Some(profile.path()), profile.path()).unwrap()
         };
         let (events, _receiver) = async_channel::unbounded();
-        let policy = hermes_engine::TurnControls { unattended, ..Default::default() };
+        let policy = mercury_engine::TurnControls { unattended, ..Default::default() };
         tokio::time::timeout(Duration::from_secs(5), rejected.run_controlled_turn(
             config.clone(), Default::default(), "Start background work.".into(), vec![],
             events, CancellationToken::new(), policy,
@@ -1141,7 +1141,7 @@ async fn provider_fallback_uses_the_same_prompt_and_ordered_tools() {
         model_reply(json!({"content":"Finished on fallback"}), "stop")
     }
     let dir = tempdir().unwrap();
-    hermes_engine::settings::ProfileSettings::update(dir.path(), json!({
+    mercury_engine::settings::ProfileSettings::update(dir.path(), json!({
         "fallback_providers":[{"provider":"chat","model":"secondary"}],
     }).as_object().unwrap()).unwrap();
     let seen = Requests::default();
@@ -1169,7 +1169,7 @@ async fn provider_fallback_uses_the_same_prompt_and_ordered_tools() {
 
 #[tokio::test]
 async fn a_tool_free_channel_can_use_a_fallback_without_tools() {
-    hermes_cliproxyapi_plugin::register();
+    mercury_cliproxyapi_plugin::register();
     async fn model(State(seen): State<Requests>, Json(body): Json<Value>) -> Response {
         let fallback = body["model"] == "secondary";
         seen.lock().unwrap().push(body);
@@ -1184,7 +1184,7 @@ async fn a_tool_free_channel_can_use_a_fallback_without_tools() {
     }
 
     let profile = tempdir().unwrap();
-    hermes_engine::settings::ProfileSettings::update(profile.path(), json!({
+    mercury_engine::settings::ProfileSettings::update(profile.path(), json!({
         "fallback_providers":[{"provider":"chat","model":"secondary"}],
     }).as_object().unwrap()).unwrap();
     let seen = Requests::default();
@@ -1198,13 +1198,13 @@ async fn a_tool_free_channel_can_use_a_fallback_without_tools() {
         .route("/v1/chat/completions", post(model)).with_state(seen.clone());
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let config = Config {
-        kind: hermes_engine::ProviderKind::CliProxyApi,
+        kind: mercury_engine::ProviderKind::CliProxyApi,
         model: "primary".into(), api_key: "fixture-token".into(),
         base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
         ..Default::default()
     };
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
-    let models = hermes_engine::models::discover(config.clone()).await.unwrap();
+    let models = mercury_engine::models::discover(config.clone()).await.unwrap();
     let secondary = models.iter().find(|row| row.id == "secondary").unwrap();
     assert_eq!(secondary.supports_tools, Some(false));
     assert_eq!(secondary.supports_vision, Some(false));
@@ -1229,7 +1229,7 @@ async fn a_tool_free_channel_can_use_a_fallback_without_tools() {
     assert!(seen.lock().unwrap().is_empty());
 
     let mut tool_channel = Session::open_channel(&profile.path().join("tool-channel"), profile.path()).unwrap();
-    let controls = hermes_engine::TurnControls { channel_tools: true, ..Default::default() };
+    let controls = mercury_engine::TurnControls { channel_tools: true, ..Default::default() };
     tool_channel.run_controlled_turn(
         config.clone(), Default::default(), "Use a tool if needed".into(), vec![],
         tx.clone(), CancellationToken::new(), controls,
@@ -1247,7 +1247,7 @@ async fn a_tool_free_channel_can_use_a_fallback_without_tools() {
         &base64::engine::general_purpose::STANDARD,
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
     ).unwrap();
-    let image = hermes_engine::Attachment::capture_bytes(&image_dir, "fixture.png".into(), &png).unwrap();
+    let image = mercury_engine::Attachment::capture_bytes(&image_dir, "fixture.png".into(), &png).unwrap();
     let image_config = Config { model: "vision-primary".into(), ..config };
     image_session.turn_with_attachments(
         image_config.clone(), "Inspect the image".into(), vec![image.clone()], tx.clone(), CancellationToken::new(),
@@ -1286,7 +1286,7 @@ async fn fallback_preflights_the_smaller_reported_context_window() {
         model_reply(json!({"content": if summary { "Earlier turns mention heron." } else { "ok" }}), "stop")
     }
     let dir = tempdir().unwrap();
-    hermes_engine::settings::ProfileSettings::update(dir.path(), json!({
+    mercury_engine::settings::ProfileSettings::update(dir.path(), json!({
         "fallback_providers":[{"provider":"chat","model":"secondary"}],
     }).as_object().unwrap()).unwrap();
     let seen = Requests::default();
@@ -1418,9 +1418,9 @@ async fn a_channel_turn_does_not_delegate_past_its_limits() {
     let (config, seen) = delegating_server().await;
     let dir = tempdir().unwrap();
     let mut session = Session::open_channel(&dir.path().join("chat"), dir.path()).unwrap();
-    let controls = hermes_engine::TurnControls {
+    let controls = mercury_engine::TurnControls {
         channel_tools: true,
-        channel_policy: hermes_engine::ChannelTurnPolicy {
+        channel_policy: mercury_engine::ChannelTurnPolicy {
             prompt: Some("Authorized room instructions".into()), ..Default::default()
         },
         ..Default::default()
@@ -1481,13 +1481,13 @@ async fn ineligible_turns_refuse_forced_managed_skill_proposals() {
         let profile = tempdir().unwrap();
         let chat = tempdir().unwrap();
         let settings = json!({"approval_mode":"off","skill_tools":mode != "disabled"});
-        hermes_engine::settings::ProfileSettings::update(profile.path(), settings.as_object().unwrap()).unwrap();
+        mercury_engine::settings::ProfileSettings::update(profile.path(), settings.as_object().unwrap()).unwrap();
         let mut session = match mode {
             "scheduled" => Session::open_scheduled(chat.path(), chat.path(), profile.path()),
             "channel" => Session::open_channel(chat.path(), profile.path()),
             _ => Session::open_for_profile(chat.path(), None, profile.path()),
         }.unwrap();
-        let controls = hermes_engine::TurnControls {
+        let controls = mercury_engine::TurnControls {
             unattended: mode == "unattended",
             restricted: mode == "restricted",
             channel_tools: mode == "channel",
@@ -1509,7 +1509,7 @@ async fn ineligible_turns_refuse_forced_managed_skill_proposals() {
                 matches!(entry, Entry::Tool { name, approved: false, .. } if name == "skill_manage")
             }), "{mode}: forced proposal should be refused");
         }
-        assert!(hermes_engine::managed_skills::Store::new(profile.path()).reviews().unwrap().is_empty());
+        assert!(mercury_engine::managed_skills::Store::new(profile.path()).reviews().unwrap().is_empty());
     }
     assert!(requests.lock().unwrap().iter().all(|request| {
         request["tools"].as_array().is_none_or(|tools| {
@@ -1569,7 +1569,7 @@ async fn conversations_pin_the_instructions_of_their_own_worktree() {
 
 #[tokio::test]
 async fn only_native_bot_chat_claims_mail_and_settles_a_visible_answer() {
-    use hermes_engine::{TurnControls, bot_relay};
+    use mercury_engine::{TurnControls, bot_relay};
 
     const PARTIAL_REPLY: &str = "Partial reply";
 

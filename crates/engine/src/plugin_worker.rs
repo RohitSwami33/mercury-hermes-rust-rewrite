@@ -123,6 +123,7 @@ impl Worker {
         let mut child = tokio::process::Command::new(&spec.command)
             .args(&spec.args)
             .envs(spec.env)
+            .env_remove(crate::environment::legacy(crate::cliproxyapi::SETTINGS_ENV).unwrap())
             .env_remove(crate::cliproxyapi::SETTINGS_ENV)
             .current_dir(spec.cwd)
             .stdin(Pipe::piped())
@@ -585,8 +586,8 @@ mod tests {
                 command: std::env::current_exe().unwrap().to_string_lossy().into_owned(),
                 args,
                 env: vec![
-                    ("HERMES_TEST_WORKER_LOCK".into(), lock_path.to_string_lossy().into_owned()),
-                    ("HERMES_TEST_WORKER_READY".into(), ready_path.to_string_lossy().into_owned()),
+                    ("MERCURY_TEST_WORKER_LOCK".into(), lock_path.to_string_lossy().into_owned()),
+                    ("MERCURY_TEST_WORKER_READY".into(), ready_path.to_string_lossy().into_owned()),
                 ],
                 cwd: directory.path().to_owned(),
             },
@@ -613,8 +614,8 @@ mod tests {
     #[test]
     fn child_holds_file_lock_until_killed() {
         let (Ok(lock_path), Ok(ready_path)) = (
-            std::env::var("HERMES_TEST_WORKER_LOCK"),
-            std::env::var("HERMES_TEST_WORKER_READY"),
+            std::env::var("MERCURY_TEST_WORKER_LOCK"),
+            std::env::var("MERCURY_TEST_WORKER_READY"),
         ) else {
             return;
         };

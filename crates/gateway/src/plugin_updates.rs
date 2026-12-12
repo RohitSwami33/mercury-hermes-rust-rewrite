@@ -1,9 +1,9 @@
-//! Plugin catalog refresh and updates for this gateway's profile (`hermes_engine::plugins::updates`):
+//! Plugin catalog refresh and updates for this gateway's profile (`mercury_engine::plugins::updates`):
 //! once when the gateway starts, then daily. The gateway runs while the desktop window is closed,
 //! so updates land on schedule; the run time is kept in the profile, so a computer that slept
 //! through the day catches up soon after it wakes.
 use super::*;
-use hermes_engine::{plugins::updates, settings::ProfileSettings};
+use mercury_engine::{plugins::updates, settings::ProfileSettings};
 
 /// How often the loop looks whether a run is due.
 const POLL: Duration = Duration::from_secs(60 * 60);

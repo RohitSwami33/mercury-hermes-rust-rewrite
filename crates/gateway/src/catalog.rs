@@ -317,7 +317,7 @@ mod bot_deletion_tests {
     #[tokio::test]
     async fn private_bot_delete_fences_active_target_and_preserves_other_bots() {
         let home = tempfile::tempdir().unwrap();
-        let config = hermes_engine::Config {
+        let config = mercury_engine::Config {
             kind: Default::default(),
             commandcode_env_zdr: None,
             cliproxyapi: None,
@@ -354,7 +354,7 @@ mod bot_deletion_tests {
     #[tokio::test]
     async fn deleting_a_bot_detaches_its_viewers_without_closing_their_connections() {
         let home = tempfile::tempdir().unwrap();
-        let config = hermes_engine::Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let config = mercury_engine::Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
         let gateway = Gateway::start(GatewayConfig::new(home.path(), config)).await.unwrap();
         let bot = gateway.shared.library.create_bot("Ada", "", "", "").unwrap();
         let chat = gateway.shared.library.bot_chat(&bot.name).unwrap();
@@ -372,7 +372,7 @@ mod bot_deletion_tests {
     #[tokio::test]
     async fn bot_delete_requires_private_local_client() {
         let home = tempfile::tempdir().unwrap();
-        let config = hermes_engine::Config {
+        let config = mercury_engine::Config {
             kind: Default::default(),
             commandcode_env_zdr: None,
             cliproxyapi: None,
@@ -392,7 +392,7 @@ mod bot_deletion_tests {
     #[tokio::test]
     async fn legacy_bot_detach_preserves_profile_data_without_plugin_cleanup() {
         let home = tempfile::tempdir().unwrap();
-        let config = hermes_engine::Config {
+        let config = mercury_engine::Config {
             kind: Default::default(),
             commandcode_env_zdr: None,
             cliproxyapi: None,
@@ -405,7 +405,7 @@ mod bot_deletion_tests {
         let bot = library.create_bot("Legacy Helper", "", "", "").unwrap();
         let chat = library.bot_chat(&bot.name).unwrap();
         let profile = library.bot_profile(&bot.name).unwrap();
-        std::fs::remove_file(profile.join(".hermes-bot-owner.json")).unwrap();
+        std::fs::remove_file(profile.join(".mercury-bot-owner.json")).unwrap();
         let roster_path = library.root().join("bots.json");
         let mut roster: Value = serde_json::from_slice(&std::fs::read(&roster_path).unwrap()).unwrap();
         roster.as_object_mut().unwrap().remove("profile_owners");
@@ -446,7 +446,7 @@ impl Shared {
             tokio::task::spawn_blocking(move || -> Result<_> {
                 let rename_fence = owner::lock_profile_renames(&lock_path)?;
                 let home = library.canonical_bot_profile(&bot_name)?;
-                let install_fence = hermes_engine::plugins::lock_profile_plugin_deletion(&lock_path)?;
+                let install_fence = mercury_engine::plugins::lock_profile_plugin_deletion(&lock_path)?;
                 // Close the owner file before removal. The rename fence still
                 // prevents a separate Gateway from starting in the bot's home.
                 let already_owned = match &home {

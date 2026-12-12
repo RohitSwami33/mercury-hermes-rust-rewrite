@@ -319,7 +319,7 @@ async fn native_cron_submit_status_and_cancel_match_the_admission_contract() {
 
 #[tokio::test]
 async fn native_kanban_run_admits_a_claim_once_and_refuses_stale_or_foreign_claims() {
-    use hermes_library::kanban::{KanbanStore, NewTask, request_id_for};
+    use mercury_library::kanban::{KanbanStore, NewTask, request_id_for};
 
     let dir = tempfile::tempdir().unwrap();
     let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
@@ -517,7 +517,7 @@ async fn native_cron_submit_applies_extra_prompt_once_and_recover_refuses_a_mism
 
 #[tokio::test]
 async fn native_cron_cancel_settles_a_queued_run_and_leaves_terminal_runs() {
-    use hermes_engine::cron::{Outcome, RunStatus};
+    use mercury_engine::cron::{Outcome, RunStatus};
     let dir = tempfile::tempdir().unwrap();
     let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
     let mut gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
@@ -556,7 +556,7 @@ async fn native_cron_cancel_settles_a_queued_run_and_leaves_terminal_runs() {
 #[tokio::test]
 async fn native_cron_recover_settles_stuck_runs_and_skips_uncertain_admissions() {
     use axum::{Json, Router, routing::post};
-    use hermes_engine::cron::RunStatus;
+    use mercury_engine::cron::RunStatus;
     use tokio::net::TcpListener;
 
     async fn model(Json(_request): Json<Value>) -> Json<Value> {
@@ -615,12 +615,12 @@ async fn native_cron_recover_settles_stuck_runs_and_skips_uncertain_admissions()
     let path = session.dir.clone();
     gateway.shared.sessions.lock().await.remove(&chat.id);
     drop(session);
-    let mut record = hermes_engine::conversation_json(&path).unwrap().unwrap();
+    let mut record = mercury_engine::conversation_json(&path).unwrap().unwrap();
     record["authority"]["receipts"][0]["status"] = json!("started");
     record["authority"]["receipts"][0]["outcome"] = Value::Null;
     record["authority"]["receipts"][0]["result"] = Value::Null;
     record["turns"][0]["status"] = json!({"state":"running"});
-    hermes_engine::restore_conversation(&path, record.clone()).unwrap();
+    mercury_engine::restore_conversation(&path, record.clone()).unwrap();
 
     let recovered = gateway.shared.dispatch("cron.recover", &json!({}), &local).await.unwrap();
     assert_eq!(recovered["recovered"], 2);
@@ -634,7 +634,7 @@ async fn native_cron_recover_settles_stuck_runs_and_skips_uncertain_admissions()
     assert_eq!(unbound_run.status, RunStatus::Failed);
     assert!(unbound_run.error.unwrap().contains("before this run's chat was bound"));
     assert_eq!(store.runs(&uncertain_job.id).unwrap()[0].status, RunStatus::Running, "uncertain admission untouched");
-    assert_eq!(hermes_engine::conversation_json(&path).unwrap().unwrap(), record);
+    assert_eq!(mercury_engine::conversation_json(&path).unwrap().unwrap(), record);
 
     // Upstream form: re-observe by request identity, or answer missing.
     let observed = gateway.shared.dispatch("cron.recover",
@@ -713,7 +713,20 @@ async fn the_chat_list_says_which_chats_are_pinned() {
 
 #[tokio::test]
 async fn every_advertised_method_answers_in_its_published_shape() {
-    use hermes_engine::managed_skills::{FileEdit, Operation, SkillAction, Store};
+    // Free-tier RPCs use the installation directory even with a temporary gateway.
+    // Keep them off the user's profile and any pending native upgrade.
+    const CHILD: &str = "MERCURY_TEST_RPC_HOME";
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "methods::tests::every_advertised_method_answers_in_its_published_shape"])
+            .env(CHILD, "1")
+            .env("MERCURY_DATA_DIR", home.path())
+            .status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    use mercury_engine::managed_skills::{FileEdit, Operation, SkillAction, Store};
 
     let dir = tempfile::tempdir().unwrap();
     let folder = dir.path().join("Design");
@@ -1166,23 +1179,23 @@ async fn session_branch_forks_a_live_session() {
     // Seed a stored parent with two turns before the gateway opens it.
     let library = Library::open(&root).unwrap();
     let parent = library.create_session(None, Some("Parent chat")).unwrap();
-    let mut history = hermes_engine::History::default();
+    let mut history = mercury_engine::History::default();
     for prompt in ["first question", "second question"] {
-        history.turns.push(hermes_engine::Turn {
+        history.turns.push(mercury_engine::Turn {
             message_times: vec![],
             context: String::new(),
             attachments: vec![],
             prompt: prompt.to_owned(),
             model: "fixture".to_owned(),
-            entries: vec![hermes_engine::Entry::Assistant {
+            entries: vec![mercury_engine::Entry::Assistant {
                 text: "answer".to_owned(),
                 calls: vec![],
                 continuation: None,
             }],
-            status: hermes_engine::Status::Complete,
+            status: mercury_engine::Status::Complete,
         });
     }
-    hermes_engine::restore_conversation(&parent.directory, serde_json::to_value(&history).unwrap()).unwrap();
+    mercury_engine::restore_conversation(&parent.directory, serde_json::to_value(&history).unwrap()).unwrap();
     drop(library);
 
     let gateway = Gateway::start(GatewayConfig::new(&root, config)).await.unwrap();

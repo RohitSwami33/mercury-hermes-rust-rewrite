@@ -4,8 +4,8 @@ use anyhow::ensure;
 #[cfg(windows)]
 use futures_util::SinkExt;
 use futures_util::StreamExt;
-use hermes_engine::Config;
-use hermes_gateway::{Gateway, GatewayConfig, RunningGateway};
+use mercury_engine::Config;
+use mercury_gateway::{Gateway, GatewayConfig, RunningGateway};
 use serde_json::Value;
 use std::{path::Path, time::Duration};
 use tempfile::tempdir;
@@ -132,7 +132,7 @@ async fn host_ticket_is_scoped_single_use_and_requires_auth() -> Result<()> {
         g.address()
     );
     let (mut cancel, _) = connect_async(&url).await?;
-    let core = hermes_engine::herdr::Core::new(dir.path())?;
+    let core = mercury_engine::herdr::Core::new(dir.path())?;
     let id = core.shell_launch_id(&key);
     let reply = meta(&mut cancel).await?;
     assert_eq!(reply["terminalId"], id);
@@ -150,7 +150,7 @@ async fn host_ticket_is_scoped_single_use_and_requires_auth() -> Result<()> {
     ));
     g.shutdown().await
 }
-/// Set HERMES_HERDR_CORE to the verified executable from scripts/prepare-herdr.ps1.
+/// Set MERCURY_HERDR_CORE to the verified executable from scripts/prepare-herdr.ps1.
 #[cfg(windows)]
 #[tokio::test]
 #[ignore = "requires pinned native Herdr Core 0.1.22 and Python on PATH"]
@@ -175,7 +175,7 @@ async fn windows_child_survives_gateway_restart() -> Result<()> {
     // Disconnect without receiving the launch metadata. A retry must adopt the first shell.
     let lost = connect(&g, form.query().unwrap()).await?;
     drop(lost);
-    let core = hermes_engine::herdr::Core::new(dir.path())?;
+    let core = mercury_engine::herdr::Core::new(dir.path())?;
     let reserved = core.shell_launch_id(&launch_key);
     let original_pid = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
@@ -208,7 +208,7 @@ async fn windows_child_survives_gateway_restart() -> Result<()> {
         .await?;
     first
         .send(Message::Binary(
-            b"set HERMES_NATIVE_CONTINUITY=persisted\r".to_vec().into(),
+            b"set MERCURY_NATIVE_CONTINUITY=persisted\r".to_vec().into(),
         ))
         .await?;
     first
@@ -244,7 +244,7 @@ async fn windows_child_survives_gateway_restart() -> Result<()> {
     output(&mut resumed, &format!("RESULT={pid}:continued")).await?;
     resumed
         .send(Message::Binary(
-            b"echo STATE=%HERMES_NATIVE_CONTINUITY%\r".to_vec().into(),
+            b"echo STATE=%MERCURY_NATIVE_CONTINUITY%\r".to_vec().into(),
         ))
         .await?;
     output(&mut resumed, "STATE=persisted").await?;
@@ -271,7 +271,7 @@ except KeyboardInterrupt:
     pass
 Path('console-result.json').write_text(json.dumps({
     'keys': keys, 'cols': w, 'rows': h,
-    'private_env': any(k in os.environ for k in ('HERMES_RUST_API_KEY','HERMES_MCP_TEST_TOKEN'))
+    'private_env': any(k in os.environ for k in ('MERCURY_API_KEY','MERCURY_MCP_TEST_TOKEN'))
 }))
 print('CONSOLE-INPUT-COMPLETE', flush=True)
 "#;

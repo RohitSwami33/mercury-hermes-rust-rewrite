@@ -9,13 +9,13 @@ mod updates;
 
 pub use settings::{IntakeMode, Settings};
 
-use hermes_gateway_core::messaging::{
+use mercury_gateway_core::messaging::{
     Adapter, AdapterFactory, AdapterFuture, CONTRACT_VERSION, Capabilities, ConnectionFailure,
     DeliveryIntent, DeliveryPart, DeliveryResult, Descriptor, EffectCapabilities,
     EnrollmentCredential, Ingress, PreparationFailure, SendAttempt, StockAdapter, VerifiedAdapter,
     VerifiedInstallation,
 };
-use hermes_telegram::{Client, Error, ErrorKind, Token, telegram::Bot};
+use mercury_telegram::{Client, Error, ErrorKind, Token, telegram::Bot};
 use regex::RegexSet;
 use serde_json::{Value, json};
 use std::{

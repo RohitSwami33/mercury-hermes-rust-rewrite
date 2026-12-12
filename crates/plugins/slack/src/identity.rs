@@ -1,4 +1,4 @@
-use hermes_gateway_core::messaging::{Room, RoomKind, VerifiedInstallation};
+use mercury_gateway_core::messaging::{Room, RoomKind, VerifiedInstallation};
 use serde_json::Value;
 
 pub(crate) fn id(value: &str, prefixes: &[u8]) -> bool {

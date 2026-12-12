@@ -2,7 +2,7 @@ use super::*;
 use iced::futures::StreamExt;
 
 /// A remote chat that is not connected: the route is remote, nothing is listening.
-fn offline_remote_chat(app: &mut Hermes) -> SessionSummary {
+fn offline_remote_chat(app: &mut Mercury) -> SessionSummary {
     let root = app.library.as_ref().unwrap().root().to_owned();
     app.connections.config.mode = connections::Mode::Remote;
     let origin = "http://127.0.0.1:1";
@@ -22,7 +22,7 @@ fn snapshot() -> remote::Update {
 #[test]
 fn a_draft_typed_while_a_remote_chat_connects_survives_its_first_snapshot() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let chat = offline_remote_chat(&mut app);
         std::fs::create_dir_all(&chat.directory).unwrap();
         std::fs::write(chat.directory.join("draft.txt"), "saved draft").unwrap();
@@ -50,10 +50,10 @@ fn a_draft_typed_while_a_remote_chat_connects_survives_its_first_snapshot() {
 #[test]
 fn a_new_remote_window_uses_the_chosen_chats_scope() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let mut selected = offline_remote_chat(&mut app);
         app.chat.scope = Some("current-project".into());
-        app.chat.roster_audience = Some(hermes_library::RosterAudience::Group { group_id: "current-group".into() });
+        app.chat.roster_audience = Some(mercury_library::RosterAudience::Group { group_id: "current-group".into() });
         selected.project_id = Some("chosen-project".into());
         app.sessions = vec![selected.clone()];
         assert_eq!(app.window_scope(&selected.id), WindowScope { project: selected.project_id, roster: None });
@@ -66,14 +66,14 @@ fn a_new_remote_window_uses_the_chosen_chats_scope() {
 fn the_remote_catalog_drives_context_and_the_reasoning_menu_handles_no_efforts() {
     crate::interaction_tests::isolated_ui_test(|| {
         use iced::keyboard::{self, key::Named};
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         offline_remote_chat(&mut app);
         let _ = app.gateway_update(snapshot());
         app.config.model = "local-model".into();
-        app.chat.remote_provider_kind = Some(hermes_engine::ProviderKind::Auto);
+        app.chat.remote_provider_kind = Some(mercury_engine::ProviderKind::Auto);
         app.models.catalog = vec![
-            hermes_engine::models::Model { id: "local-model".into(), context_length: Some(8_000), ..Default::default() },
-            hermes_engine::models::Model {
+            mercury_engine::models::Model { id: "local-model".into(), context_length: Some(8_000), ..Default::default() },
+            mercury_engine::models::Model {
                 id: "remote-model".into(), context_length: Some(32_000),
                 supported_parameters: vec!["reasoning_effort".into()],
                 reasoning_efforts: vec!["none".into()],
@@ -86,14 +86,14 @@ fn the_remote_catalog_drives_context_and_the_reasoning_menu_handles_no_efforts()
 
         app.chat.remote_options.reasoning_effort = Some("ultra".into());
         assert_eq!(reasoning::label(&app), "Ultra→Max");
-        app.chat.remote_provider_kind = Some(hermes_engine::ProviderKind::CliProxyApi);
-        assert_eq!(app.composer_config().kind, hermes_engine::ProviderKind::CliProxyApi);
+        app.chat.remote_provider_kind = Some(mercury_engine::ProviderKind::CliProxyApi);
+        assert_eq!(app.composer_config().kind, mercury_engine::ProviderKind::CliProxyApi);
         assert_eq!(reasoning::label(&app), "Ultra");
         app.chat.remote_options.reasoning_effort = Some("high".into());
         assert_eq!(reasoning::label(&app), "High");
         app.chat.remote_options.reasoning_effort = None;
         assert_eq!(reasoning::effective(&app), "default");
-        app.chat.remote_provider_kind = Some(hermes_engine::ProviderKind::Auto);
+        app.chat.remote_provider_kind = Some(mercury_engine::ProviderKind::Auto);
         assert_eq!(reasoning::effective(&app), "medium");
 
         assert!(reasoning::supports(&app));
@@ -118,10 +118,10 @@ fn the_remote_catalog_drives_context_and_the_reasoning_menu_handles_no_efforts()
 fn remote_chat_settings_describe_and_change_the_remote_session() {
     crate::interaction_tests::isolated_ui_test(|| {
         tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             let root = app.library.as_ref().unwrap().root().to_owned();
             let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "remote-model".into(), api_key: String::new(), ..Default::default() };
-            let gateway = hermes_gateway::Gateway::start(hermes_gateway::GatewayConfig::new(&root, config.clone())).await.unwrap();
+            let gateway = mercury_gateway::Gateway::start(mercury_gateway::GatewayConfig::new(&root, config.clone())).await.unwrap();
             let origin = gateway.http_url();
             connections::save_test_token(&root, &origin, gateway.token()).unwrap();
             let connection = remote::Connection::new(root, remote::Route::remote(&app.library.as_ref().unwrap().root().to_owned(), &origin, "").unwrap(), config.clone());
@@ -162,7 +162,7 @@ fn remote_chat_settings_describe_and_change_the_remote_session() {
             assert!(app.banner.is_none(), "nothing is applied while a prompt is being acknowledged");
             app.chat.submitting = false;
             assert!(iced_runtime::task::into_stream(app.sync_selected_settings(None)).is_none());
-            app.models.catalog = vec![hermes_engine::models::Model {
+            app.models.catalog = vec![mercury_engine::models::Model {
                 id: "local-model".into(), name: "Local model".into(),
                 supported_parameters: vec!["max_completion_tokens".into(), "reasoning".into()],
                 ..Default::default()
@@ -182,7 +182,7 @@ fn remote_chat_settings_describe_and_change_the_remote_session() {
             assert_eq!(info["generation_options"]["max_completion_tokens"], false);
             assert_eq!(info["model"], "remote-model", "the remote session keeps its own model");
 
-            app.models.catalog = vec![hermes_engine::models::Model {
+            app.models.catalog = vec![mercury_engine::models::Model {
                 id: "remote-model".into(), name: "Gateway model".into(),
                 supported_parameters: vec!["reasoning".into(), "service_tier".into()],
                 ..Default::default()
@@ -288,9 +288,9 @@ fn remote_chat_settings_describe_and_change_the_remote_session() {
 #[test]
 fn a_local_settings_draft_leaves_the_session_alone_until_settings_are_saved() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let root = app.library.as_ref().unwrap().root().to_owned();
-        app.config.kind = hermes_engine::ProviderKind::Auto;
+        app.config.kind = mercury_engine::ProviderKind::Auto;
         app.config.base_url = "http://127.0.0.1:1/v1".into();
         app.config.api_key.clear();
         app.connections.config.mode = connections::Mode::Local;
@@ -305,7 +305,7 @@ fn a_local_settings_draft_leaves_the_session_alone_until_settings_are_saved() {
         assert!(app.chat.settings_explicit);
         assert_eq!(app.chat.settings_revision, 0);
 
-        app.models.catalog = vec![hermes_engine::models::Model {
+        app.models.catalog = vec![mercury_engine::models::Model {
             id: "draft-model".into(), supported_parameters: vec!["max_tokens".into()],
             ..Default::default()
         }];

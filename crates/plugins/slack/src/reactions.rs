@@ -4,7 +4,7 @@ use crate::{
     identity::{string, ts},
     intake,
 };
-use hermes_gateway_core::messaging::{
+use mercury_gateway_core::messaging::{
     GatewayError, InboundBody, InboundEvent, Ingress, Message, ResourceSource, Sender,
     runtime::{MAX_TEXT, blocking, db, now},
     storage,

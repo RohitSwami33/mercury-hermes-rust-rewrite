@@ -34,15 +34,15 @@ pub fn fixture_adapter(
     })
 }
 
-use hermes_gateway_core::messaging;
+use mercury_gateway_core::messaging;
 
 #[cfg(test)]
-use hermes_gateway_core::{GatewayConfig, RunningGateway};
+use mercury_gateway_core::{GatewayConfig, RunningGateway};
 
 #[cfg(test)]
 async fn start_test_gateway(mut config: GatewayConfig) -> anyhow::Result<RunningGateway> {
     config.stock_adapters.push(STOCK_ADAPTER);
-    hermes_gateway_core::Gateway::start(config).await
+    mercury_gateway_core::Gateway::start(config).await
 }
 
 use messaging::{

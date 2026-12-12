@@ -113,24 +113,24 @@ impl Config {
     }
 
     pub fn from_profile_env(profile: Option<&std::path::Path>) -> Self {
-        if std::env::var_os("HERMES_RUST_PROVIDER_KIND").is_none()
-            && std::env::var_os("HERMES_RUST_BASE_URL").is_none()
+        if crate::environment::var_os("MERCURY_PROVIDER_KIND").is_none()
+            && crate::environment::var_os("MERCURY_BASE_URL").is_none()
             && let Some(entry) = profile.into_iter().flat_map(crate::models::configured_cliproxyapi)
                 .find(|entry| entry.preferred)
         {
             let mut config = entry.config;
-            if let Ok(model) = std::env::var("HERMES_RUST_MODEL") {
+            if let Some(model) = crate::environment::var("MERCURY_MODEL").ok().flatten() {
                 config.model = model;
             }
             return config;
         }
-        let kind = match std::env::var("HERMES_RUST_PROVIDER_KIND").as_deref() {
-            Ok("cliproxyapi") => ProviderKind::CliProxyApi,
-            Ok("opencode_go") => ProviderKind::OpenCodeGo,
-            Ok("commandcode") => ProviderKind::CommandCode,
+        let kind = match crate::environment::var("MERCURY_PROVIDER_KIND").ok().flatten().as_deref() {
+            Some("cliproxyapi") => ProviderKind::CliProxyApi,
+            Some("opencode_go") => ProviderKind::OpenCodeGo,
+            Some("commandcode") => ProviderKind::CommandCode,
             _ => ProviderKind::Auto,
         };
-        let base_url = std::env::var("HERMES_RUST_BASE_URL").unwrap_or_else(|_| match kind {
+        let base_url = crate::environment::var("MERCURY_BASE_URL").ok().flatten().unwrap_or_else(|| match kind {
             ProviderKind::Auto => crate::portal::INFERENCE.into(),
             ProviderKind::CliProxyApi => CLIPROXYAPI.into(),
             ProviderKind::OpenCodeGo => OPENCODE_GO.into(),
@@ -138,7 +138,7 @@ impl Config {
         });
         // A custom endpoint must explicitly opt into its own credential. In
         // particular, never forward an official service's key to a local proxy.
-        let mut key = std::env::var("HERMES_RUST_API_KEY").ok();
+        let mut key = crate::environment::var("MERCURY_API_KEY").ok().flatten();
         if key.is_none() && (kind.is_auto() || kind.is_opencode_go() || kind.is_commandcode()) {
             key = official_key_env(&base_url)
                 .and_then(|name| std::env::var(name).ok())
@@ -161,7 +161,7 @@ impl Config {
         };
         Self {
             base_url,
-            model: std::env::var("HERMES_RUST_MODEL").unwrap_or_else(|_| default_model.into()),
+            model: crate::environment::var("MERCURY_MODEL").ok().flatten().unwrap_or_else(|| default_model.into()),
             api_key: key.unwrap_or_default(),
             kind,
             commandcode_env_zdr: kind.is_commandcode().then(commandcode_zdr_env).flatten(),
@@ -491,7 +491,7 @@ pub(crate) fn messages(history: &History, directory: &std::path::Path) -> Result
     conversation_messages(history, directory, None)
 }
 
-pub(crate) const SYSTEM_PROMPT: &str = "You are Hermes, a helpful desktop agent. Use available tools when needed to answer accurately or complete the user's request. Report actual tool results. Respect a tool denial and do not request the denied action again in the same turn. Do not claim to have read or changed files without a successful tool result.";
+pub(crate) const SYSTEM_PROMPT: &str = "You are Mercury, a helpful desktop agent. Use available tools when needed to answer accurately or complete the user's request. Report actual tool results. Respect a tool denial and do not request the denied action again in the same turn. Do not claim to have read or changed files without a successful tool result.";
 
 pub(crate) fn conversation_messages(history: &History, directory: &std::path::Path, route: Option<&str>) -> Result<Vec<Value>> {
     let mut messages = vec![
@@ -1447,15 +1447,15 @@ fn commandcode_protocol_id(protocol: Protocol) -> &'static str {
     }
 }
 
-/// Headless ZDR parity: `HERMES_RUST_COMMANDCODE_ZDR` wins over the CLI's `CMD_ZDR`. Returns
+/// Headless ZDR parity: `MERCURY_COMMANDCODE_ZDR` wins over the CLI's `CMD_ZDR`. Returns
 /// `None` when neither is set, so the endpoint default (on) applies.
 fn commandcode_zdr_env() -> Option<bool> {
-    let parse = |name: &str| match std::env::var(name).ok()?.trim() {
+    let parse = |name: &str| match crate::environment::var(name).ok()??.trim() {
         "1" | "true" | "on" => Some(true),
         "0" | "false" | "off" => Some(false),
         _ => None,
     };
-    parse("HERMES_RUST_COMMANDCODE_ZDR").or_else(|| parse("CMD_ZDR"))
+    parse("MERCURY_COMMANDCODE_ZDR").or_else(|| parse("CMD_ZDR"))
 }
 
 /// Command Code's disable value is `"off"`, not `"none"`. The strongest level is `max`.
@@ -1703,7 +1703,7 @@ impl Provider {
             .user_agent(if config.kind.uses_catalog_route() {
                 concat!("Mercury/", env!("CARGO_PKG_VERSION"))
             } else {
-                concat!("HermesRust/", env!("CARGO_PKG_VERSION"))
+                concat!("Mercury/", env!("CARGO_PKG_VERSION"))
             })
             .redirect(reqwest::redirect::Policy::none());
         let ca_bundle = (endpoint.scheme() == "https")

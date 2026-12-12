@@ -1,7 +1,7 @@
-//! Settings › About › Updates. Hermes looks for a newer release when asked, or, if that was turned
+//! Settings › About › Updates. Mercury looks for a newer release when asked, or, if that was turned
 //! on, at startup and every few hours while it runs. It downloads when asked. Nothing is installed
 //! by itself.
-use super::{Hermes, Message, Session};
+use super::{Mercury, Message, Session};
 use iced::Task;
 use serde::{Deserialize, Serialize};
 use std::{io::Write, path::PathBuf, time::Duration};
@@ -20,7 +20,7 @@ pub(super) enum Action {
     Checked(bool, Result<Option<Update>, String>),
     Download,
     Downloaded(Update, Result<PathBuf, String>),
-    /// Open what was downloaded and close Hermes so it can be replaced.
+    /// Open what was downloaded and close Mercury so it can be replaced.
     Install,
     AtStartup(bool),
     /// The periodic look while the app runs (only when checking automatically is on).
@@ -75,11 +75,11 @@ impl State {
 }
 
 /// The build number CI stamps into a build of main (its run number); 0 for any other build.
-fn build() -> u64 { option_env!("HERMES_BUILD").and_then(|build| build.parse().ok()).unwrap_or(0) }
+fn build_number(value: Option<&str>) -> u64 { value.and_then(|build| build.parse().ok()).unwrap_or(0) }
 
 /// This app's version as its release is tagged: `0.2.0`, or `0.2.0-main.57` for a build of main.
 pub(super) fn current() -> String {
-    match build() { 0 => env!("CARGO_PKG_VERSION").to_owned(), build => format!("{}-main.{build}", env!("CARGO_PKG_VERSION")) }
+    match build_number(option_env!("MERCURY_BUILD")) { 0 => env!("CARGO_PKG_VERSION").to_owned(), build => format!("{}-main.{build}", env!("CARGO_PKG_VERSION")) }
 }
 
 /// `(1, 2, 3, 0)` from `v1.2.3`, `(1, 2, 3, 57)` from `v1.2.3-main.57`: a build of main orders by
@@ -95,10 +95,14 @@ fn version(text: &str) -> Option<(u64, u64, u64, u64)> {
 
 /// The file to offer on this system.
 fn asset_name() -> Option<&'static str> {
-    Some(match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", "aarch64") => "Hermes-macOS.dmg",
-        ("windows", "x86_64") => "Hermes-windows-AMD64-setup.exe",
-        ("linux", "x86_64") => "Hermes-linux-x86_64.tar.gz",
+    platform_asset(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+fn platform_asset(os: &str, arch: &str) -> Option<&'static str> {
+    Some(match (os, arch) {
+        ("macos", "aarch64") => "Mercury-macOS.dmg",
+        ("windows", "x86_64") => "Mercury-windows-AMD64-setup.exe",
+        ("linux", "x86_64") => "Mercury-linux-x86_64.tar.gz",
         _ => return None,
     })
 }
@@ -132,17 +136,18 @@ fn newer(release: Release, current: &str, wanted: &str) -> Option<Update> {
     if version(&release.tag_name)? <= version(current)? {
         return None;
     }
-    let asset = release.assets.into_iter().find(|asset| asset.name == wanted);
-    let (name, url, sha256) = asset.and_then(|asset| {
-        let sha256 = asset.digest?.strip_prefix("sha256:")?.to_ascii_lowercase();
+    let legacy = wanted.strip_prefix("Mercury-").map(|suffix| format!("Hermes-{suffix}"));
+    let (name, url, sha256) = [Some(wanted), legacy.as_deref()].into_iter().flatten().find_map(|name| {
+        let asset = release.assets.iter().find(|asset| asset.name == name)?;
+        let sha256 = asset.digest.as_deref()?.strip_prefix("sha256:")?.to_ascii_lowercase();
         let valid = sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_hexdigit()) && is_download(&asset.browser_download_url);
-        valid.then_some((asset.name, asset.browser_download_url, sha256))
+        valid.then(|| (asset.name.clone(), asset.browser_download_url.clone(), sha256))
     }).unwrap_or_default();
     Some(Update { version: release.tag_name.trim_start_matches('v').to_owned(), page: release.html_url, name, url, sha256 })
 }
 
 fn client() -> reqwest::Result<reqwest::Client> {
-    reqwest::Client::builder().user_agent(concat!("HermesRust/", env!("CARGO_PKG_VERSION"))).connect_timeout(Duration::from_secs(15)).read_timeout(Duration::from_secs(60)).build()
+    reqwest::Client::builder().user_agent(concat!("Mercury/", env!("CARGO_PKG_VERSION"))).connect_timeout(Duration::from_secs(15)).read_timeout(Duration::from_secs(60)).build()
 }
 
 async fn check() -> Result<Option<Update>, String> {
@@ -192,7 +197,7 @@ async fn download(update: Update, folder: PathBuf) -> Result<PathBuf, String> {
     Ok(target)
 }
 
-/// Start the downloaded installer. Returns whether Hermes must close for it.
+/// Start the downloaded installer. Returns whether Mercury must close for it.
 fn open_installer(path: &std::path::Path) -> std::io::Result<bool> {
     use std::process::Command;
     if cfg!(windows) {
@@ -202,7 +207,7 @@ fn open_installer(path: &std::path::Path) -> std::io::Result<bool> {
         return Ok(true);
     }
     if cfg!(target_os = "macos") {
-        // Shows Hermes beside the Applications folder.
+        // Shows Mercury beside the Applications folder.
         Command::new("/usr/bin/open").arg(path).spawn()?;
         return Ok(true);
     }
@@ -214,11 +219,11 @@ fn open_installer(path: &std::path::Path) -> std::io::Result<bool> {
 /// How often a running app looks again when checking automatically.
 pub(super) const RECHECK: Duration = Duration::from_secs(6 * 60 * 60);
 
-pub(super) fn at_startup(app: &mut Hermes) -> Task<Message> {
+pub(super) fn at_startup(app: &mut Mercury) -> Task<Message> {
     update(app, Action::Recheck)
 }
 
-pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
+pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
     let state = &mut app.updates;
     match action {
         Action::Check if !state.busy => {
@@ -233,7 +238,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             state.busy = false;
             match result {
                 Ok(Some(update)) => {
-                    let text = format!("Hermes {} is available.", update.version);
+                    let text = format!("Mercury {} is available.", update.version);
                     // A periodic look that finds the same release again says nothing new.
                     let fresh = state.update.as_ref().is_none_or(|known| known.version != update.version);
                     if !state.update.as_ref().is_some_and(|known| known.same_download(&update)) {
@@ -308,7 +313,7 @@ mod tests {
     #[test]
     fn repeated_manual_checks_share_the_pending_request() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _boot) = super::Hermes::new();
+            let (mut app, _boot) = super::Mercury::new();
             app.updates.busy = false;
             let pending = super::update(&mut app, super::Action::Check);
             assert!(iced_runtime::task::into_stream(pending).is_some());
@@ -332,7 +337,7 @@ mod tests {
     #[test]
     fn a_verified_installer_survives_failed_and_unchanged_rechecks() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             let offered = offered_update();
             let file = tempfile::NamedTempFile::new_in(app.library.as_ref().unwrap().root()).unwrap();
             let saved = file.path().to_owned();
@@ -371,7 +376,7 @@ mod tests {
     #[test]
     fn a_different_release_or_asset_requires_its_own_verified_download() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             let offered = offered_update();
             let folder = tempfile::tempdir().unwrap();
             let old_path = folder.path().join("old-installer");
@@ -400,27 +405,99 @@ mod tests {
         });
     }
 
+    #[test]
+    fn build_number_matches_the_compiled_version() {
+        assert_eq!(build_number(None), 0);
+        assert_eq!(build_number(Some("0")), 0);
+        assert_eq!(build_number(Some("57")), 57);
+        let build = build_number(option_env!("MERCURY_BUILD"));
+        assert_eq!(version(&current()).unwrap().3, build);
+    }
+
+    #[test]
+    fn select_the_exact_installer_for_each_supported_platform() {
+        assert_eq!(platform_asset("macos", "aarch64"), Some("Mercury-macOS.dmg"));
+        assert_eq!(platform_asset("windows", "x86_64"), Some("Mercury-windows-AMD64-setup.exe"));
+        assert_eq!(platform_asset("linux", "x86_64"), Some("Mercury-linux-x86_64.tar.gz"));
+        assert_eq!(platform_asset("macos", "x86_64"), None);
+        assert_eq!(platform_asset("freebsd", "x86_64"), None);
+    }
+
+    #[test]
+    fn a_release_only_offers_the_installer_for_this_machine() {
+        let digest = "b".repeat(64);
+        let mut build = release("v0.2.0", &format!("sha256:{digest}"), &format!("{RELEASES}/download/v0.2.0/Mercury-macOS.dmg"));
+        for name in ["Mercury-windows-AMD64-setup.exe", "Mercury-linux-x86_64.tar.gz"] {
+            build.assets.push(Asset {
+                name: name.into(), digest: Some(format!("sha256:{digest}")),
+                browser_download_url: format!("{RELEASES}/download/v0.2.0/{name}"),
+            });
+        }
+        let wanted = asset_name().unwrap_or_default();
+        let found = newer(build, "0.1.0", wanted).unwrap();
+        if let Some(expected) = platform_asset(std::env::consts::OS, std::env::consts::ARCH) {
+            assert_eq!(found.name, expected);
+            assert_eq!(found.url, format!("{RELEASES}/download/v0.2.0/{wanted}"));
+            assert_eq!(found.sha256, digest);
+        } else {
+            assert!(found.url.is_empty());
+        }
+    }
+
     fn release(tag: &str, digest: &str, url: &str) -> Release {
         serde_json::from_value(serde_json::json!({"tag_name":tag,"html_url":"https://github.com/x","assets":[
-            {"name":"Hermes-macOS.dmg","browser_download_url":url,"digest":digest}]})).unwrap()
+            {"name":"Mercury-macOS.dmg","browser_download_url":url,"digest":digest}]})).unwrap()
+    }
+
+    #[test]
+    fn prefer_valid_mercury_assets_even_when_legacy_is_first() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let current = "Mercury-macOS.dmg";
+        let legacy = "Hermes-macOS.dmg";
+        let url = format!("{RELEASES}/download/v0.2.0/{current}");
+        let bridge = || {
+            let mut build = release("v0.2.0", &digest, &url);
+            build.assets.insert(0, Asset {
+                name: legacy.into(), digest: Some(digest.clone()),
+                browser_download_url: format!("{RELEASES}/download/v0.2.0/{legacy}"),
+            });
+            build
+        };
+        let selected = |build| newer(build, "0.1.0", current).unwrap().name;
+        // Shipped updaters request exactly the old filename from this same release.
+        assert_eq!(newer(bridge(), "0.1.0", legacy).unwrap().name, legacy);
+        assert_eq!(selected(bridge()), current);
+        let mut invalid_url = bridge();
+        invalid_url.assets[1].browser_download_url = "https://example.com".into();
+        assert_eq!(selected(invalid_url), legacy);
+        let mut missing_digest = bridge();
+        missing_digest.assets[1].digest = None;
+        assert_eq!(selected(missing_digest), legacy);
+        let mut legacy_only = bridge();
+        legacy_only.assets.pop();
+        assert_eq!(selected(legacy_only), legacy);
+        let mut invalid = bridge();
+        invalid.assets[0].digest = Some("sha256:invalid".into());
+        invalid.assets[1].digest = None;
+        assert!(selected(invalid).is_empty());
     }
 
     #[test]
     fn only_newer_verifiable_releases_are_offered() {
         let digest = format!("sha256:{}", "a".repeat(64));
-        let url = format!("{RELEASES}/download/v0.2.0/Hermes-macOS.dmg");
-        let found = newer(release("v0.2.0", &digest, &url), "0.1.0", "Hermes-macOS.dmg").unwrap();
+        let url = format!("{RELEASES}/download/v0.2.0/Mercury-macOS.dmg");
+        let found = newer(release("v0.2.0", &digest, &url), "0.1.0", "Mercury-macOS.dmg").unwrap();
         assert_eq!((found.version.as_str(), found.sha256.len()), ("0.2.0", 64));
-        assert!(newer(release("v0.1.0", &digest, &url), "0.1.0", "Hermes-macOS.dmg").is_none());
-        assert!(newer(release("v0.0.9", &digest, &url), "0.1.0", "Hermes-macOS.dmg").is_none());
-        assert!(newer(release("nightly", &digest, &url), "0.1.0", "Hermes-macOS.dmg").is_none());
+        assert!(newer(release("v0.1.0", &digest, &url), "0.1.0", "Mercury-macOS.dmg").is_none());
+        assert!(newer(release("v0.0.9", &digest, &url), "0.1.0", "Mercury-macOS.dmg").is_none());
+        assert!(newer(release("nightly", &digest, &url), "0.1.0", "Mercury-macOS.dmg").is_none());
         // Without a checksum, or from another address, only the release page is offered.
-        for (digest, url) in [("", url.as_str()), ("sha256:zz", &url), (&digest, "https://example.com/Hermes-macOS.dmg")] {
-            assert!(newer(release("v0.2.0", digest, url), "0.1.0", "Hermes-macOS.dmg").unwrap().url.is_empty());
+        for (digest, url) in [("", url.as_str()), ("sha256:zz", &url), (&digest, "https://example.com/Mercury-macOS.dmg")] {
+            assert!(newer(release("v0.2.0", digest, url), "0.1.0", "Mercury-macOS.dmg").unwrap().url.is_empty());
         }
         // A renamed repository keeps working; another owner or path does not.
-        assert!(is_download("https://github.com/itsflownium/renamed-again/releases/download/v1.0.0/Hermes-macOS.dmg"));
-        for url in ["https://github.com/someone/mercury-hermes-rust-rewrite/releases/download/v1.0.0/x", "https://github.com/itsflownium/x/raw/main/x",
+        assert!(is_download("https://github.com/itsflownium/renamed-again/releases/download/v1.0.0/Mercury-macOS.dmg"));
+        for url in ["https://github.com/someone/mercury/releases/download/v1.0.0/x", "https://github.com/itsflownium/x/raw/main/x",
             "https://github.com/itsflownium/../other/x/releases/download/x", "https://github.com/itsflownium/x/releases/download/../../x"] {
             assert!(!is_download(url), "{url}");
         }
@@ -431,7 +508,7 @@ mod tests {
     #[test]
     fn every_merge_to_main_is_an_update_and_the_newest_build_wins() {
         let digest = format!("sha256:{}", "a".repeat(64));
-        let at = |tag: &str| release(tag, &digest, &format!("{RELEASES}/download/{tag}/Hermes-macOS.dmg"));
+        let at = |tag: &str| release(tag, &digest, &format!("{RELEASES}/download/{tag}/Mercury-macOS.dmg"));
         // Builds of main order by run number, after the release they build on.
         assert!(version("v0.2.0-main.58") > version("v0.2.0-main.57"));
         assert!(version("v0.2.0-main.1") > version("v0.2.0"));
@@ -440,35 +517,37 @@ mod tests {
         let mut draft = at("v9.0.0"); draft.draft = true;
         let pick = newest(vec![at("v0.2.0"), at("v0.2.0-main.58"), at("v0.3.0-rc.1"), draft, at("v0.2.0-main.57"), at("linux-v0.2.0")]).unwrap();
         assert_eq!(pick.tag_name, "v0.2.0-main.58");
-        let found = newer(pick, "0.2.0-main.57", "Hermes-macOS.dmg").unwrap();
+        let found = newer(pick, "0.2.0-main.57", "Mercury-macOS.dmg").unwrap();
         assert_eq!((found.version.as_str(), found.url.is_empty()), ("0.2.0-main.58", false));
-        assert!(newer(at("v0.2.0-main.57"), "0.2.0-main.57", "Hermes-macOS.dmg").is_none(), "the build already installed");
-        assert!(newer(at("v0.2.0-main.3"), "0.2.0", "Hermes-macOS.dmg").is_some(), "a release install takes later merges");
+        assert!(newer(at("v0.2.0-main.57"), "0.2.0-main.57", "Mercury-macOS.dmg").is_none(), "the build already installed");
+        assert!(newer(at("v0.2.0-main.3"), "0.2.0", "Mercury-macOS.dmg").is_some(), "a release install takes later merges");
     }
 
     /// A published file is fetched, checked against its SHA-256 and kept; a file that does not match
     /// is thrown away. A local server stands in for GitHub's download address.
     #[test]
     fn a_downloaded_update_is_kept_only_when_it_matches_its_published_checksum() {
-        use std::io::{Read, Write};
+        use std::io::{BufRead, BufReader, Write};
         let body = b"pretend installer bytes".repeat(4096);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let served = body.clone();
         std::thread::spawn(move || for stream in listener.incoming().take(2) {
             let mut stream = stream.unwrap();
-            let mut request = [0; 1024];
-            let _ = stream.read(&mut request);
+            let headers: Vec<_> = BufReader::new(&stream).lines().map_while(Result::ok)
+                .take_while(|line| !line.is_empty()).collect();
+            let agent = concat!("user-agent: Mercury/", env!("CARGO_PKG_VERSION"));
+            assert!(headers.iter().any(|line| line.eq_ignore_ascii_case(agent)), "{headers:?}");
             let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", served.len());
             let _ = stream.write_all(&served);
         });
         let digest: String = ring::digest::digest(&ring::digest::SHA256, &body).as_ref().iter().map(|b| format!("{b:02x}")).collect();
         let folder = tempfile::tempdir().unwrap();
-        let update = |sha256: String| Update { version: "0.2.0-main.58".into(), page: String::new(), name: "Hermes-macOS.dmg".into(), url: format!("http://{address}/Hermes-macOS.dmg"), sha256 };
+        let update = |sha256: String| Update { version: "0.2.0-main.58".into(), page: String::new(), name: "Mercury-macOS.dmg".into(), url: format!("http://{address}/Mercury-macOS.dmg"), sha256 };
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
 
         let saved = runtime.block_on(download(update(digest), folder.path().to_owned())).unwrap();
-        assert_eq!(saved, folder.path().join("0.2.0-main.58-Hermes-macOS.dmg"));
+        assert_eq!(saved, folder.path().join("0.2.0-main.58-Mercury-macOS.dmg"));
         assert_eq!(std::fs::read(&saved).unwrap(), body, "the whole file is kept");
 
         std::fs::remove_file(&saved).unwrap();

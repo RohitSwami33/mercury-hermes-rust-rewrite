@@ -4,20 +4,20 @@ mod store;
 mod telegram;
 
 use crate::appearance::text;
-use hermes_library::Library;
+use mercury_library::Library;
 use iced::{
     Alignment, Border, Color, Element, Fill, Font, Length, Padding, Task,
     widget::{Space, button, column, container, row, rule, scrollable, svg, text_input},
 };
 use std::{collections::BTreeMap, fmt, sync::Arc, time::Duration};
-use hermes_gateway::client::{ClientOptions, GatewayClient};
+use mercury_gateway::client::{ClientOptions, GatewayClient};
 use serde_json::{Value, json};
 use store::{Inbox, Settings, Store};
 pub(super) use telegram::Incoming;
 use telegram::{Error, ErrorKind, Identity, Token};
 use tokio_util::sync::CancellationToken;
 
-type GatewayProfile = (std::path::PathBuf, hermes_engine::Config);
+type GatewayProfile = (std::path::PathBuf, mercury_engine::Config);
 
 async fn gateway_call(endpoint: GatewayProfile, method: &str, params: Value) -> Result<Value, String> {
     let client = GatewayClient::new(ClientOptions {
@@ -26,7 +26,7 @@ async fn gateway_call(endpoint: GatewayProfile, method: &str, params: Value) -> 
         ..ClientOptions::default()
     });
     let result = async {
-        let owner = hermes_gateway::owner::ensure_local(&endpoint.0, &endpoint.1).await.map_err(|e| e.to_string())?;
+        let owner = mercury_gateway::owner::ensure_local(&endpoint.0, &endpoint.1).await.map_err(|e| e.to_string())?;
         owner.connect(&client).await.map_err(|e| e.to_string())?;
         client.request(method, params).await.map_err(|error| error.to_string())
     }.await;

@@ -78,7 +78,7 @@ if grep -q -e 'Unable to authenticate' -e 'private output from the probe' "$work
 fi
 
 # In package-macos.sh the check runs before any build, and only for a signed, notarized build.
-package="PYO3_CONFIG_FILE=/dev/null scripts/package-macos.sh $work/Hermes.app"
+package="PYO3_CONFIG_FILE=/dev/null scripts/package-macos.sh $work/Mercury.app"
 check "a signed build checks before compiling" 1 "HTTP 401" xcrun XCRUN_REPLY=401 CODESIGN_IDENTITY=Dummy sh -c "$package"
 check "a signed build compiles after a passing check" 1 "" "xcrun cargo" CODESIGN_IDENTITY=Dummy sh -c "$package"
 check "an unsigned build skips the check" 1 "" cargo CODESIGN_IDENTITY= sh -c "$package"

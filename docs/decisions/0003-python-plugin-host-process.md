@@ -16,7 +16,7 @@ Python plugins have their own imports, dependency sets, callbacks, and shutdown 
 
 ## Decision
 
-Start a dedicated `hermes-python-host` process for each loaded plugin. The host owns CPython and callback execution. The engine owns the MCP client, with the gateway controlling which profile services the plugin can invoke. Keep PyO3 within the host crate. Exchange version and capability information in the MCP initialization request.
+Start a dedicated `mercury-python-host` process for each loaded plugin. The host owns CPython and callback execution. The engine owns the MCP client, with the gateway controlling which profile services the plugin can invoke. Keep PyO3 within the host crate. Exchange version and capability information in the MCP initialization request.
 
 ## Consequences
 

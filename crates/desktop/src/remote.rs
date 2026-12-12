@@ -1,7 +1,7 @@
 //! A window subscribes to the selected gateway even when another client owns the active turn.
 use super::{Message, connections};
-use hermes_engine::{CancellationToken, Config, Entry, History, Status, ToolCall, Turn};
-use hermes_gateway::client::{ClientError, ClientMessage, ClientOptions, ConnectionState, GatewayClient};
+use mercury_engine::{CancellationToken, Config, Entry, History, Status, ToolCall, Turn};
+use mercury_gateway::client::{ClientError, ClientMessage, ClientOptions, ConnectionState, GatewayClient};
 use iced::{Task, futures::SinkExt};
 use serde_json::{Map, Value, json};
 use std::{
@@ -21,10 +21,10 @@ pub(super) enum Audience {
     Retired,
 }
 impl Audience {
-    pub fn for_roster(roster: &hermes_library::RosterAudience) -> Self {
+    pub fn for_roster(roster: &mercury_library::RosterAudience) -> Self {
         match roster {
-            hermes_library::RosterAudience::Bot { registration_id, profile_name } => Self::Bot { registration_id: registration_id.clone(), profile_name: profile_name.clone() },
-            hermes_library::RosterAudience::Group { group_id } => Self::Group { group_id: group_id.clone() },
+            mercury_library::RosterAudience::Bot { registration_id, profile_name } => Self::Bot { registration_id: registration_id.clone(), profile_name: profile_name.clone() },
+            mercury_library::RosterAudience::Group { group_id } => Self::Group { group_id: group_id.clone() },
         }
     }
 }
@@ -37,7 +37,7 @@ pub(super) fn in_project_scope(value: &Value, scope: Option<&str>) -> bool {
         _ => false,
     }
 }
-pub(super) fn snapshot_in_scope(value:&Value, scope:Option<&str>, roster:Option<&hermes_library::RosterAudience>, advertised:bool)->bool {
+pub(super) fn snapshot_in_scope(value:&Value, scope:Option<&str>, roster:Option<&mercury_library::RosterAudience>, advertised:bool)->bool {
     let expected=roster.map(Audience::for_roster).unwrap_or_else(||scope.map(|id|Audience::Project{project_id:id.into()}).unwrap_or(Audience::General));
     match audience(value) {
         Some(actual)=>actual==expected,
@@ -321,7 +321,7 @@ impl Connection {
         match &self.route {
             Route::Local => {
                 let provider = self.provider.lock().unwrap().clone();
-                let owner = hermes_gateway::owner::ensure_local(&self.root, &provider)
+                let owner = mercury_gateway::owner::ensure_local(&self.root, &provider)
                     .await
                     .map_err(|e| format!("{e:#}"))?;
                 owner
@@ -339,7 +339,7 @@ impl Connection {
                     }
                 }
                 if origin.starts_with("https://") && tls_ca.is_none() {
-                    let certificate = hermes_gateway::client::probe_tls(origin)
+                    let certificate = mercury_gateway::client::probe_tls(origin)
                         .await
                         .map_err(|e| e.to_string())?;
                     if tls_pin.as_deref() != Some(certificate.der.as_slice()) {
@@ -379,7 +379,7 @@ impl Connection {
         builder = match (tls_ca.as_deref(), tls_pin.as_deref()) {
             (None, None) => builder,
             (ca, pin) => builder.use_preconfigured_tls(
-                hermes_gateway::client::tls_client_config(ca, pin).map_err(|error| error.to_string())?,
+                mercury_gateway::client::tls_client_config(ca, pin).map_err(|error| error.to_string())?,
             ),
         };
         #[derive(serde::Deserialize)]
@@ -626,10 +626,10 @@ impl Connection {
         })
     }
     async fn selected_settings(
-        &self, sid: &str, provider: &Config, options: &hermes_engine::models::GenerationOptions, selection: u64,
+        &self, sid: &str, provider: &Config, options: &mercury_engine::models::GenerationOptions, selection: u64,
     ) -> Result<Value, String> {
         self.selection_is_current(selection)?;
-        let owner = hermes_gateway::owner::ensure_configured(&self.root, provider)
+        let owner = mercury_gateway::owner::ensure_configured(&self.root, provider)
             .await.map_err(|e| format!("Could not apply provider settings: {e:#}"))?;
         self.selection_is_current(selection)?;
         let same_owner = self.owner_instance.lock().unwrap().as_deref() == Some(owner.instance_id());
@@ -697,20 +697,20 @@ impl Connection {
         Err("Session settings changed in another client; retry your selection".into())
     }
     pub async fn configure_session(
-        &self, sid: &str, provider: &Config, options: &hermes_engine::models::GenerationOptions, selection: u64,
+        &self, sid: &str, provider: &Config, options: &mercury_engine::models::GenerationOptions, selection: u64,
     ) -> Result<Value, String> {
         let _configuration = self.configuration.lock().await;
         let _connecting = self.connecting.lock().await;
         self.selected_settings(sid, provider, options, selection).await
     }
     pub async fn submit_selected(
-        &self, sid: &str, mut params: Value, provider: &Config, options: &hermes_engine::models::GenerationOptions, selection: u64,
+        &self, sid: &str, mut params: Value, provider: &Config, options: &mercury_engine::models::GenerationOptions, selection: u64,
         explicit: bool, text_only_endpoint: Option<&str>,
     ) -> Result<Value, String> {
         let _configuration = self.configuration.lock().await;
         let _connecting = self.connecting.lock().await;
         self.selection_is_current(selection)?;
-        let owner = hermes_gateway::owner::ensure_local(&self.root, provider).await.map_err(|e| format!("{e:#}"))?;
+        let owner = mercury_gateway::owner::ensure_local(&self.root, provider).await.map_err(|e| format!("{e:#}"))?;
         if !owner.is_native() {
             if explicit { return Err("Apply model and provider changes through this gateway's own controls".into()); }
             let same_owner = self.owner_instance.lock().unwrap().as_deref() == Some(owner.instance_id());
@@ -723,8 +723,8 @@ impl Connection {
             return self.client.request("prompt.submit", params).await.map_err(|e| format!("prompt.submit: {e}"));
         }
         if text_only_endpoint.is_some_and(|endpoint| super::models::image_endpoint(provider).as_deref() == Some(endpoint))
-            && let Ok(settings) = hermes_engine::settings::ProfileSettings::load(&self.root)
-            && !hermes_engine::fallback::has_primary_fallbacks(&self.root, &settings)
+            && let Ok(settings) = mercury_engine::settings::ProfileSettings::load(&self.root)
+            && !mercury_engine::fallback::has_primary_fallbacks(&self.root, &settings)
         {
             self.selection_is_current(selection)?;
             return Err("This model does not support image attachments. Choose an image-capable model or remove the image before sending.".into());
@@ -967,7 +967,7 @@ pub fn remote_summary(
     root: &Path,
     origin: &str,
     row: &Value,
-) -> Option<hermes_library::SessionSummary> {
+) -> Option<mercury_library::SessionSummary> {
     let id = row["session_id"].as_str().or_else(|| row["id"].as_str())?;
     if id.is_empty() || id.len() > 256 {
         return None;
@@ -983,7 +983,7 @@ pub fn remote_summary(
     let last_active = session_timestamp(&row["last_active_at"])
         .or_else(|| session_timestamp(&row["last_active"]));
     let updated_at = last_active.clone().unwrap_or_else(|| created_at.clone());
-    Some(hermes_library::SessionSummary {
+    Some(mercury_library::SessionSummary {
         id: id.into(),
         title,
         project_id: row["project_id"].as_str().map(Into::into),
@@ -992,7 +992,7 @@ pub fn remote_summary(
         updated_at,
         last_active,
         bot: None,
-        source: hermes_library::SessionSource::Native,
+        source: mercury_library::SessionSource::Native,
         archived: row["archived"].as_bool().unwrap_or(false),
         pinned: row["pinned"].as_bool().unwrap_or(false),
         parent_id: row["parent_id"].as_str().map(Into::into),
@@ -1001,7 +1001,7 @@ pub fn remote_summary(
     })
 }
 
-pub(super) fn scoped_sessions(sessions: Vec<hermes_library::SessionSummary>, scope: Option<&str>) -> Vec<hermes_library::SessionSummary> {
+pub(super) fn scoped_sessions(sessions: Vec<mercury_library::SessionSummary>, scope: Option<&str>) -> Vec<mercury_library::SessionSummary> {
     sessions.into_iter().filter(|session| session.roster_audience.is_none() && session.project_id.as_deref() == scope).collect()
 }
 

@@ -22,7 +22,7 @@ fn key(character: &str, modifiers: keyboard::Modifiers) -> Message {
     )
 }
 
-fn floating_chat(app: &mut Hermes) -> (iced::window::Id, iced::window::Id) {
+fn floating_chat(app: &mut Mercury) -> (iced::window::Id, iced::window::Id) {
     let main = app.webview.window.unwrap();
     let hud = iced::window::Id::unique();
     app.hud.on = true;
@@ -35,7 +35,7 @@ fn floating_chat(app: &mut Hermes) -> (iced::window::Id, iced::window::Id) {
 }
 
 async fn settings_are_visible(
-    app: &mut Hermes,
+    app: &mut Mercury,
     task: Task<Message>,
     main: iced::window::Id,
     hud: iced::window::Id,
@@ -92,7 +92,7 @@ async fn keyboard_shortcuts_from_hud_restore_the_main_window() {
     if !interaction_tests::in_isolated_profile() {
         return;
     }
-    let (mut app, boot) = Hermes::new();
+    let (mut app, boot) = Mercury::new();
     drop(boot);
     let (main, hud) = floating_chat(&mut app);
     let task = app.update(key("/", keyboard::Modifiers::COMMAND));
@@ -104,7 +104,7 @@ async fn palette_settings_from_hud_restore_the_requested_page() {
     if !interaction_tests::in_isolated_profile() {
         return;
     }
-    let (mut app, boot) = Hermes::new();
+    let (mut app, boot) = Mercury::new();
     drop(boot);
     // Catalog loading is independent of selecting which window shows the Model page.
     app.models.loading = true;
@@ -126,7 +126,7 @@ async fn palette_settings_from_hud_restore_the_requested_page() {
 #[test]
 fn the_composer_model_picker_stays_in_hud() {
     interaction_tests::isolated_ui_test(|| {
-        let (mut app, boot) = Hermes::new();
+        let (mut app, boot) = Mercury::new();
         drop(boot);
         let (_, hud) = floating_chat(&mut app);
         let _ = app.update(key(
@@ -142,7 +142,7 @@ fn the_composer_model_picker_stays_in_hud() {
 #[test]
 fn settings_from_the_app_window_leave_the_floating_chat_closed() {
     interaction_tests::isolated_ui_test(|| {
-        let (mut app, boot) = Hermes::new();
+        let (mut app, boot) = Mercury::new();
         drop(boot);
         app.onboarding.open = false;
         assert!(!app.hud.on);

@@ -6,7 +6,7 @@ use crate::{
     identity::{channel, string, ts},
     intake,
 };
-use hermes_gateway_core::messaging::{
+use mercury_gateway_core::messaging::{
     Control, DeliveryBody, DeliveryIntent, DeliveryPart, Effect, GatewayError, InboundBody,
     InboundEvent, Ingress, MarkerRef, Message, PreparationFailure, Room, RoomKind, SendAttempt,
     Sender,
@@ -510,7 +510,7 @@ pub(crate) async fn stop(
     };
     let result = ingress.submit(vec![input], None).await?;
     if result.receipts.first().is_some_and(|receipt| {
-        receipt.disposition == hermes_gateway_core::messaging::Disposition::Accepted
+        receipt.disposition == mercury_gateway_core::messaging::Disposition::Accepted
     }) {
         ingress
             .retire_marker(MarkerRef {

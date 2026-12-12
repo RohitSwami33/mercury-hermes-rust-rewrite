@@ -1,22 +1,22 @@
 //! Opt-in headless screen captures for visual parity review.
-//! Run: HERMES_RUST_DATA_DIR=<empty dir> HERMES_HOME=<empty dir> HERMES_SHOTS=<out dir>
-//!      cargo test -p hermes-desktop screens:: -- --ignored --nocapture
+//! Run: MERCURY_DATA_DIR=<empty dir> HERMES_HOME=<empty dir> MERCURY_SHOTS=<out dir>
+//!      cargo test -p mercury-desktop screens:: -- --ignored --nocapture
 use super::*;
 use iced_core::renderer::Headless;
 
-async fn shoot(app: &Hermes, renderer: &mut iced::Renderer, name: &str) { shoot_element(app.view(), app, renderer, name).await }
-async fn shoot_element(element: Element<'_, Message>, app: &Hermes, renderer: &mut iced::Renderer, name: &str) {
+async fn shoot(app: &Mercury, renderer: &mut iced::Renderer, name: &str) { shoot_element(app.view(), app, renderer, name).await }
+async fn shoot_element(element: Element<'_, Message>, app: &Mercury, renderer: &mut iced::Renderer, name: &str) {
     shoot_at_width(element, app, renderer, name, 1220).await;
 }
 
 async fn shoot_at_width(
     element: Element<'_, Message>,
-    app: &Hermes,
+    app: &Mercury,
     renderer: &mut iced::Renderer,
     name: &str,
     width: u32,
 ) {
-    let out = PathBuf::from(std::env::var_os("HERMES_SHOTS").expect("Set HERMES_SHOTS"));
+    let out = PathBuf::from(std::env::var_os("MERCURY_SHOTS").expect("Set MERCURY_SHOTS"));
     let size = iced::Size::new(width as f32, 800.0);
     let theme = ui::theme_for(app.dark);
     let cache = iced_runtime::user_interface::Cache::new();
@@ -40,7 +40,7 @@ async fn capture_screens() {
             fonts.load_font(std::borrow::Cow::Borrowed(bytes));
         }
     }
-    let (mut app, _) = Hermes::new();
+    let (mut app, _) = Mercury::new();
     let mut renderer = <iced::Renderer as Headless>::new(appearance::UI_FONT, 16.into(), None).await.unwrap();
     assert!(app.onboarding.open, "a new library opens the welcome splash");
     shoot(&app, &mut renderer, "00-welcome").await;
@@ -53,8 +53,8 @@ async fn capture_screens() {
         for prompt in ["hi", "second chat", "third chat"] {
             let session = library.create_session(None, None).unwrap();
             let mut history = History::default();
-            history.turns.push(hermes_engine::Turn { message_times: vec![], context: String::new(), attachments: vec![], prompt: prompt.into(), model: "m".into(), entries: vec![], status: hermes_engine::Status::Complete });
-            hermes_engine::restore_conversation(&session.directory, serde_json::to_value(&history).unwrap()).unwrap();
+            history.turns.push(mercury_engine::Turn { message_times: vec![], context: String::new(), attachments: vec![], prompt: prompt.into(), model: "m".into(), entries: vec![], status: mercury_engine::Status::Complete });
+            mercury_engine::restore_conversation(&session.directory, serde_json::to_value(&history).unwrap()).unwrap();
             library.touch_session(&session.id).unwrap();
         }
         let first = library.sessions(None).unwrap().into_iter().find(|s| s.title == "hi").unwrap();
@@ -65,13 +65,13 @@ async fn capture_screens() {
     app.refresh_sessions();
     shoot(&app, &mut renderer, "02-sidebar").await;
     let _ = app.update(Message::Navigate(Screen::Tools));
-    let count = hermes_engine::skill_catalog::entries().len();
+    let count = mercury_engine::skill_catalog::entries().len();
     let _ = app.update(Message::Capability(capabilities::Action::Loaded(Ok(count))));
     shoot(&app, &mut renderer, "03-capabilities").await;
     let notes = "NousResearch/hermes-agent/skills/apple/apple-notes".to_owned();
     let _ = app.update(Message::Capability(capabilities::Action::Enable(notes.clone(), false)));
     let root = app.library.as_ref().unwrap().root().to_owned();
-    assert!(hermes_engine::skill_catalog::status(&root).unwrap().disabled.contains(&notes), "switching a skill off is saved for the agent");
+    assert!(mercury_engine::skill_catalog::status(&root).unwrap().disabled.contains(&notes), "switching a skill off is saved for the agent");
     let _ = app.update(Message::Capability(capabilities::Action::Search("apple".into())));
     shoot(&app, &mut renderer, "03b-capabilities-search").await;
     let _ = app.update(Message::Capability(capabilities::Action::Open(notes.clone())));
@@ -80,7 +80,7 @@ async fn capture_screens() {
     shoot(&app, &mut renderer, "03d-capabilities-plugins").await;
     let _ = app.update(Message::Capability(capabilities::Action::Show(capabilities::Page::Toolsets)));
     let _ = app.update(Message::Capability(capabilities::Action::Toolset("file_tools", false)));
-    assert!(!hermes_engine::settings::ProfileSettings::load(&root).unwrap().file_tools, "toolset switch is saved");
+    assert!(!mercury_engine::settings::ProfileSettings::load(&root).unwrap().file_tools, "toolset switch is saved");
     shoot(&app, &mut renderer, "03e-capabilities-tools").await;
     let _ = app.update(Message::Capability(capabilities::Action::Toolset("file_tools", true)));
     let _ = app.update(Message::Capability(capabilities::Action::Show(capabilities::Page::Connectors)));
@@ -91,7 +91,7 @@ async fn capture_screens() {
     let _ = app.update(Message::Navigate(Screen::Chat));
     // Reasoning picker: a catalog model with an effort control shows the pill;
     // a pick is saved and survives a restart.
-    let reasoning_model = hermes_engine::models::Model { id: app.config.model.clone(), name: "Reasoner".into(),
+    let reasoning_model = mercury_engine::models::Model { id: app.config.model.clone(), name: "Reasoner".into(),
         supported_parameters: vec!["reasoning".into()], free: true, ..Default::default() };
     app.models.catalog = vec![reasoning_model.clone()];
     shoot(&app, &mut renderer, "05-reasoning-pill").await;
@@ -104,7 +104,7 @@ async fn capture_screens() {
     shoot(&app, &mut renderer, "06-reasoning-open").await;
     let _ = app.update(Message::Reasoning(reasoning::Action::Close));
     drop(app);
-    let (mut app, _) = Hermes::new();
+    let (mut app, _) = Mercury::new();
     app.models.catalog = vec![reasoning_model];
     assert_eq!(app.models.options.reasoning_effort.as_deref(), Some("high"), "effort survives restart");
     shoot(&app, &mut renderer, "07-reasoning-restart").await;
@@ -124,7 +124,7 @@ async fn capture_screens() {
     let _ = app.update(Message::Statusbar(statusbar::Action::Close));
     let _ = app.update(Message::Statusbar(statusbar::Action::SetApproval("off")));
     let root = app.library.as_ref().unwrap().root().to_owned();
-    assert_eq!(hermes_engine::settings::ProfileSettings::load(&root).unwrap().approval_mode, "off", "approval choice is saved for the agent");
+    assert_eq!(mercury_engine::settings::ProfileSettings::load(&root).unwrap().approval_mode, "off", "approval choice is saved for the agent");
     let _ = app.update(Message::Statusbar(statusbar::Action::Customize));
     shoot(&app, &mut renderer, "09-statusbar-customize").await;
     let _ = app.update(Message::Statusbar(statusbar::Action::Close));
@@ -166,7 +166,7 @@ async fn capture_screens() {
     assert_eq!(slash::items(&app).first().map(|i| i.name.as_str()), Some("/approvals"));
     app.composer = text_editor::Content::with_text("/approvals manual");
     let _ = app.update(Message::Send);
-    assert_eq!(hermes_engine::settings::ProfileSettings::load(app.library.as_ref().unwrap().root()).unwrap().approval_mode, "manual", "/approvals sets the mode");
+    assert_eq!(mercury_engine::settings::ProfileSettings::load(app.library.as_ref().unwrap().root()).unwrap().approval_mode, "manual", "/approvals sets the mode");
     assert!(app.composer.text().trim().is_empty(), "a command clears the composer");
     app.composer = text_editor::Content::with_text("/nonsense");
     let _ = app.update(Message::Send);
@@ -216,18 +216,18 @@ async fn capture_screens() {
     let _ = app.update(Message::Connection(connections::Action::Mode(connections::Mode::Local)));
     let _ = app.update(Message::Navigate(Screen::Chat));
     if let Some(id) = app.sessions.iter().find(|s| s.title == "third chat").map(|s| s.id.clone()) { let _ = app.update(Message::SelectChat(id)); }
-    app.history.turns = vec![hermes_engine::Turn { message_times: vec![], context: String::new(), attachments: vec![], prompt: "Plan a three-day trip to Kyoto in spring".into(), model: "m".into(),
-        entries: vec![hermes_engine::Entry::Assistant { continuation: None, calls: vec![], text: "Here's a relaxed plan.\n\n**Day 1 — Higashiyama.** Kiyomizu-dera at opening, then the lanes down to Yasaka Shrine. Evening walk along the Shirakawa canal.\n\n**Day 2 — Arashiyama.** The bamboo grove early, Tenryū-ji's garden, and a boat on the Hozu river.\n\n**Day 3 — North.** Kinkaku-ji, then the Philosopher's Path while the cherries are out.".into() }],
-        status: hermes_engine::Status::Complete }];
+    app.history.turns = vec![mercury_engine::Turn { message_times: vec![], context: String::new(), attachments: vec![], prompt: "Plan a three-day trip to Kyoto in spring".into(), model: "m".into(),
+        entries: vec![mercury_engine::Entry::Assistant { continuation: None, calls: vec![], text: "Here's a relaxed plan.\n\n**Day 1 — Higashiyama.** Kiyomizu-dera at opening, then the lanes down to Yasaka Shrine. Evening walk along the Shirakawa canal.\n\n**Day 2 — Arashiyama.** The bamboo grove early, Tenryū-ji's garden, and a boat on the Hozu river.\n\n**Day 3 — North.** Kinkaku-ji, then the Philosopher's Path while the cherries are out.".into() }],
+        status: mercury_engine::Status::Complete }];
     app.rebuild_markdown();
     shoot(&app, &mut renderer, "26-dark-conversation").await;
     // A pinned chat in its own section, and a turn whose tool calls fold into one line.
     if let Some(chat) = app.sessions.iter_mut().find(|s| s.title == "second chat") { chat.pinned = true; }
-    let tool = |name: &str, result: &str| hermes_engine::Entry::Tool { id: name.into(), name: name.into(), approved: true, result: result.into(), content: None };
-    app.history.turns = vec![hermes_engine::Turn { context: String::new(), attachments: vec![], message_times: vec![], prompt: "What time is it, and what's in my notes?".into(), model: "m".into(),
+    let tool = |name: &str, result: &str| mercury_engine::Entry::Tool { id: name.into(), name: name.into(), approved: true, result: result.into(), content: None };
+    app.history.turns = vec![mercury_engine::Turn { context: String::new(), attachments: vec![], message_times: vec![], prompt: "What time is it, and what's in my notes?".into(), model: "m".into(),
         entries: vec![tool("get_current_time", r#"{"local":"2026-12-09T07:58:00-07:00"}"#), tool("list_directory", "notes/"), tool("read_file", "Kyoto: book the Hozu boat."),
-            hermes_engine::Entry::Assistant { continuation: None, calls: vec![], text: "It's 7:58 AM. Your notes have one open item: **book the Hozu river boat** for Kyoto.".into() }],
-        status: hermes_engine::Status::Complete }];
+            mercury_engine::Entry::Assistant { continuation: None, calls: vec![], text: "It's 7:58 AM. Your notes have one open item: **book the Hozu river boat** for Kyoto.".into() }],
+        status: mercury_engine::Status::Complete }];
     app.rebuild_markdown();
     shoot(&app, &mut renderer, "26c-dark-tool-run").await;
     let _ = app.update(Message::ToggleToolRun(app.run_id, 0, 0, true));
@@ -235,7 +235,7 @@ async fn capture_screens() {
     let _ = app.update(Message::ToggleToolRun(app.run_id, 0, 0, false));
     if let Some(chat) = app.sessions.iter_mut().find(|s| s.title == "second chat") { chat.pinned = false; }
     let before = app.free_tier.status.clone();
-    app.free_tier.status = before.clone().map(|status| hermes_engine::free_tier::Status { has_guest: true, available: true, ..status });
+    app.free_tier.status = before.clone().map(|status| mercury_engine::free_tier::Status { has_guest: true, available: true, ..status });
     shoot(&app, &mut renderer, "26b-dark-free-tier-rail").await;
     app.free_tier.status = before;
     for (screen, name) in [(Screen::Profiles, "agents"), (Screen::Cron, "routines"), (Screen::Starmap, "starmap"), (Screen::Files, "files-pane")] {
@@ -249,7 +249,7 @@ async fn capture_screens() {
         shoot(&app, &mut renderer, &format!("27j-dark-agent-settings-{name}")).await;
     }
     let _ = app.update(Message::Profile(profiles::Action::Settings(None)));
-    let job = |id: &str, name: &str, display: &str, enabled: bool, state: &str, last: Option<&str>| -> hermes_engine::cron::Job {
+    let job = |id: &str, name: &str, display: &str, enabled: bool, state: &str, last: Option<&str>| -> mercury_engine::cron::Job {
         serde_json::from_value(serde_json::json!({ "id": id, "name": name, "prompt": name, "enabled": enabled, "state": state, "last_status": last,
             "schedule": { "kind": "cron", "expr": "0 8 * * *", "display": display }, "next_run_at": "2099-01-01T08:00:00Z" })).unwrap()
     };
@@ -272,7 +272,7 @@ async fn capture_screens() {
     let _ = app.update(Message::Tray(tray::Action::Toggle));
     shoot(&app, &mut renderer, "27i-dark-notifications-tray").await;
     let _ = app.update(Message::Tray(tray::Action::Close));
-    let library = |app: &mut Hermes, message: artifacts::PortalMsg| { let _ = app.update(Message::Artifacts(artifacts::Message::Portal(message))); app.artifacts.portal_settle(); };
+    let library = |app: &mut Mercury, message: artifacts::PortalMsg| { let _ = app.update(Message::Artifacts(artifacts::Message::Portal(message))); app.artifacts.portal_settle(); };
     library(&mut app, artifacts::PortalMsg::Tab(artifacts::Filter::Images));
     shoot(&app, &mut renderer, "27e-dark-library-images").await;
     let first = app.artifacts.first_image().unwrap();
@@ -293,7 +293,7 @@ async fn capture_screens() {
 }
 
 /// A chat whose replies left images, files and links behind, so Library has something to show.
-pub(super) fn seed_library(app: &Hermes) {
+pub(super) fn seed_library(app: &Mercury) {
     let library = app.library.as_ref().unwrap();
     let out = library.root().join("seeded-output");
     std::fs::create_dir_all(&out).unwrap();
@@ -315,22 +315,22 @@ pub(super) fn seed_library(app: &Hermes) {
     reply.push_str("\n\nSources: [Kyoto City guide](https://kyoto.travel/en/), [JR West rail passes](https://www.westjr.co.jp/global/en/), [Japan weather](https://www.jma.go.jp/jma/indexe.html)");
     let session = library.create_session(None, Some("Kyoto trip files")).unwrap();
     let mut history = History::default();
-    history.turns.push(hermes_engine::Turn { message_times: vec![], context: String::new(), attachments: vec![], prompt: "Put together the trip files".into(), model: "m".into(),
-        entries: vec![Entry::Assistant { continuation: None, text: reply, calls: vec![] }], status: hermes_engine::Status::Complete });
-    hermes_engine::restore_conversation(&session.directory, serde_json::to_value(&history).unwrap()).unwrap();
+    history.turns.push(mercury_engine::Turn { message_times: vec![], context: String::new(), attachments: vec![], prompt: "Put together the trip files".into(), model: "m".into(),
+        entries: vec![Entry::Assistant { continuation: None, text: reply, calls: vec![] }], status: mercury_engine::Status::Complete });
+    mercury_engine::restore_conversation(&session.directory, serde_json::to_value(&history).unwrap()).unwrap();
     library.touch_session(&session.id).unwrap();
 }
 
-/// Seeds HERMES_RUST_DATA_DIR with one chat whose reply produced an HTML page,
+/// Seeds MERCURY_DATA_DIR with one chat whose reply produced an HTML page,
 /// for verifying the native preview on a real window (webview.rs).
 #[test]
 #[ignore = "writes a demo library for manual webview verification"]
 fn seed_html_artifact() {
-    let data = PathBuf::from(std::env::var_os("HERMES_RUST_DATA_DIR").expect("Set HERMES_RUST_DATA_DIR"));
+    let data = PathBuf::from(std::env::var_os("MERCURY_DATA_DIR").expect("Set MERCURY_DATA_DIR"));
     let site = data.join("site"); std::fs::create_dir_all(&site).unwrap();
     std::fs::write(data.join("outside.html"), "<h1>OUTSIDE — should never load</h1>").unwrap();
     std::fs::write(site.join("report.html"), r#"<!doctype html><html><body style="background:#0e0e23;color:#e8e8f0;font:16px -apple-system;padding:32px">
-<h1 style="color:#8585ff">Hermes HTML preview</h1><p id="js">JavaScript: not run</p>
+<h1 style="color:#8585ff">Mercury HTML preview</h1><p id="js">JavaScript: not run</p>
 <p><a href="https://example.com/">External link (offered, not loaded)</a></p>
 <p><a href="../outside.html">Link outside the folder (blocked)</a></p>
 <script>document.getElementById('js').textContent='JavaScript: running inside the sandboxed preview';
@@ -338,9 +338,9 @@ setTimeout(()=>{ try { window.open('https://popup.example/'); } catch(e) {} }, 3
     let library = Library::open(&data).unwrap();
     let session = library.create_session(None, Some("HTML report")).unwrap();
     let mut history = History::default();
-    history.turns.push(hermes_engine::Turn { message_times: vec![], context: String::new(), attachments: vec![], prompt: "make a report".into(), model: "m".into(),
-        entries: vec![Entry::Assistant { continuation: None, text: format!("Here it is: [report.html]({})", site.join("report.html").display()), calls: vec![] }], status: hermes_engine::Status::Complete });
-    hermes_engine::restore_conversation(&session.directory, serde_json::to_value(&history).unwrap()).unwrap();
+    history.turns.push(mercury_engine::Turn { message_times: vec![], context: String::new(), attachments: vec![], prompt: "make a report".into(), model: "m".into(),
+        entries: vec![Entry::Assistant { continuation: None, text: format!("Here it is: [report.html]({})", site.join("report.html").display()), calls: vec![] }], status: mercury_engine::Status::Complete });
+    mercury_engine::restore_conversation(&session.directory, serde_json::to_value(&history).unwrap()).unwrap();
     library.touch_session(&session.id).unwrap();
 }
 
@@ -354,7 +354,7 @@ async fn capture_round_two() {
             fonts.load_font(std::borrow::Cow::Borrowed(bytes));
         }
     }
-    let (mut app, _) = Hermes::new();
+    let (mut app, _) = Mercury::new();
     let mut renderer = <iced::Renderer as Headless>::new(appearance::UI_FONT, 16.into(), None).await.unwrap();
     let _ = app.update(Message::Onboarding(onboarding::Action::Close));
     app.screen = Screen::Provider; app.settings_view = settings::View::Accounts;
@@ -394,7 +394,7 @@ async fn capture_round_three() {
             fonts.load_font(std::borrow::Cow::Borrowed(bytes));
         }
     }
-    let (mut app, _) = Hermes::new();
+    let (mut app, _) = Mercury::new();
     let mut renderer = <iced::Renderer as Headless>::new(appearance::UI_FONT, 16.into(), None).await.unwrap();
     let _ = app.update(Message::Onboarding(onboarding::Action::Close));
     let _ = app.update(Message::Navigate(Screen::Webhooks));
@@ -411,7 +411,7 @@ async fn capture_round_three() {
     shoot(&app, &mut renderer, "41-profiles").await;
     let root = app.library.as_ref().unwrap().root().to_owned();
     std::fs::create_dir_all(root.join("memories")).unwrap();
-    std::fs::write(root.join("memories/MEMORY.md"), "Prefers concise answers\n§\nBuilding the Rust Hermes desktop").unwrap();
+    std::fs::write(root.join("memories/MEMORY.md"), "Prefers concise answers\n§\nBuilding the Rust Mercury desktop").unwrap();
     let _ = app.update(Message::Navigate(Screen::Starmap));
     let first = app.starmap_first();
     let _ = app.update(Message::Starmap(starmap::Action::Select(first)));
@@ -428,7 +428,7 @@ async fn capture_routines() {
             fonts.load_font(std::borrow::Cow::Borrowed(bytes));
         }
     }
-    let (mut app, _) = Hermes::new();
+    let (mut app, _) = Mercury::new();
     let mut renderer = <iced::Renderer as Headless>::new(appearance::UI_FONT, 16.into(), None).await.unwrap();
     let _ = app.update(Message::Onboarding(onboarding::Action::Close));
     app.screen = Screen::Cron;
@@ -499,7 +499,7 @@ async fn model_id_remains_usable_when_settings_shrink() {
         }
     }
 
-    let (mut app, _) = Hermes::new();
+    let (mut app, _) = Mercury::new();
     app.onboarding.open = false;
     app.screen = Screen::Provider;
     app.config.model = "original-model".into();
@@ -585,7 +585,7 @@ async fn hud_band_takes_clicks_and_typing() {
         return;
     }
     use iced::{Point, keyboard, mouse, Event as E};
-    let (mut app, _) = Hermes::new();
+    let (mut app, _) = Mercury::new();
     app.onboarding.open = false;
     app.hud.on = true;
     let id = iced::window::Id::unique();
@@ -594,7 +594,7 @@ async fn hud_band_takes_clicks_and_typing() {
     let size = iced::Size::new(super::hud::WIDTH, super::hud::HEIGHT);
     let mut cache = iced_runtime::user_interface::Cache::new();
     let mut clipboard = iced_core::clipboard::Null;
-    let mut send = |app: &mut Hermes, cache: &mut iced_runtime::user_interface::Cache, renderer: &mut iced::Renderer, at: Point, events: Vec<E>| -> Vec<Message> {
+    let mut send = |app: &mut Mercury, cache: &mut iced_runtime::user_interface::Cache, renderer: &mut iced::Renderer, at: Point, events: Vec<E>| -> Vec<Message> {
         let mut ui = iced_runtime::UserInterface::build(app.view_window(id), size, std::mem::take(cache), renderer);
         let mut out = vec![];
         let _ = ui.update(&events, mouse::Cursor::Available(at), renderer, &mut clipboard, &mut out);
@@ -628,8 +628,8 @@ async fn hud_band_takes_clicks_and_typing() {
     eprintln!("typed -> {:?} composer={:?}", typed, app.composer.text());
     assert_eq!(app.composer.text().trim(), "hi", "typing lands in the HUD composer");
     // Find the + button and the model control by pressing along the composer row.
-    let shots = std::env::var_os("HERMES_SHOTS").map(PathBuf::from);
-    let shot = |app: &Hermes, renderer: &mut iced::Renderer, name: &str| {
+    let shots = std::env::var_os("MERCURY_SHOTS").map(PathBuf::from);
+    let shot = |app: &Mercury, renderer: &mut iced::Renderer, name: &str| {
         let Some(out) = &shots else { return };
         let theme = ui::theme_for(app.dark);
         let mut ui = iced_runtime::UserInterface::build(app.view_window(id), size, iced_runtime::user_interface::Cache::new(), renderer);

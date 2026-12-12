@@ -368,7 +368,7 @@ fn updating_a_disabled_plugin_preserves_its_preferences_and_failed_publication_r
 #[tokio::test]
 async fn revocation_blocks_resident_python_handle_and_does_not_restart_registration() {
     if python_host().is_none() {
-        eprintln!("skipping embedded Python provenance test: build hermes-python-host first");
+        eprintln!("skipping embedded Python provenance test: build mercury-python-host first");
         return;
     }
     let fixture = tempfile::tempdir().unwrap();

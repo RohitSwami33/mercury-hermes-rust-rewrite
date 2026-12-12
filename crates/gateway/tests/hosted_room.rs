@@ -10,8 +10,8 @@ use axum::{
     response::IntoResponse,
     routing::post,
 };
-use hermes_engine::Config;
-use hermes_gateway::{
+use mercury_engine::Config;
+use mercury_gateway::{
     GatewayConfig, GatewayHost, SessionGrant, SessionOperation,
     client::{ClientOptions, GatewayClient},
     owner::OwnerConnection,
@@ -184,7 +184,7 @@ async fn try_handoff(
     expected_route_generation: u64,
     request_id: &str,
     identity: Option<Value>,
-) -> Result<Value, hermes_gateway::client::ClientError> {
+) -> Result<Value, mercury_gateway::client::ClientError> {
     native
         .request(
             "session.handoff",
@@ -205,7 +205,7 @@ async fn peer_submit(
     request_id: &str,
     identity: &Value,
     text: &str,
-) -> Result<Value, hermes_gateway::client::ClientError> {
+) -> Result<Value, mercury_gateway::client::ClientError> {
     client
         .request(
             "peer.submit",
@@ -225,7 +225,7 @@ async fn peer_result(
     session_id: &str,
     route_generation: u64,
     request_id: &str,
-) -> Result<Value, hermes_gateway::client::ClientError> {
+) -> Result<Value, mercury_gateway::client::ClientError> {
     client
         .request(
             "peer.result",
@@ -303,7 +303,7 @@ async fn wait_for_hosted_lease_expiry(client: &GatewayClient, session_id: &str, 
     .expect("hosted room lease did not expire")
 }
 
-fn assert_reason(error: hermes_gateway::client::ClientError, expected: &[&str]) {
+fn assert_reason(error: mercury_gateway::client::ClientError, expected: &[&str]) {
     let reason = error.reason().unwrap_or_default();
     assert!(
         expected.contains(&reason),
@@ -318,7 +318,7 @@ async fn hosted_handoff(
     request: &str,
     identity: &Value,
     seconds: u64,
-) -> Result<Value, hermes_gateway::client::ClientError> {
+) -> Result<Value, mercury_gateway::client::ClientError> {
     native
         .request(
             "room.handoff",
@@ -505,10 +505,10 @@ async fn unacknowledged_hosted_mcp_effect_stays_unknown_until_operator_resolutio
         .unwrap();
     let home = sandbox.path().join("owner");
     std::fs::create_dir_all(&home).unwrap();
-    hermes_engine::connector::save(&home, &format!("http://{}/mcp", model.address), "", false)
+    mercury_engine::connector::save(&home, &format!("http://{}/mcp", model.address), "", false)
         .unwrap();
     let settings = json!({"approval_mode":"off"});
-    hermes_engine::settings::ProfileSettings::update(&home, settings.as_object().unwrap()).unwrap();
+    mercury_engine::settings::ProfileSettings::update(&home, settings.as_object().unwrap()).unwrap();
     let mut config = model.config(&home);
     config.hosted_rooms = true;
     let owner = host.start_profile(config).await.unwrap();

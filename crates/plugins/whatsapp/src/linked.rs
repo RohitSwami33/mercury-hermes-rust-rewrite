@@ -6,7 +6,7 @@ use crate::{
     intake, outbound,
 };
 use anyhow::{Context, Result, ensure};
-use hermes_gateway_core::messaging::{
+use mercury_gateway_core::messaging::{
     AccessPolicy, Adapter, AdapterFactory, AdapterFuture, CONTRACT_VERSION, Capabilities,
     ConnectionFailure, DeliveryIntent, DeliveryPart, DeliveryResult, Descriptor,
     EnrollmentCredential, EnrollmentLease, EnrollmentPrompt, GatewayError, Ingress,
@@ -160,7 +160,7 @@ impl Settings {
             .ok_or(ConnectionFailure::Configuration)?;
         let candidates = [
             dir.join("whatsapp-bridge"),
-            dir.join("../share/hermes/whatsapp-bridge"),
+            dir.join("../share/mercury/whatsapp-bridge"),
             dir.join("../Resources/whatsapp-bridge"),
             Path::new(env!("CARGO_MANIFEST_DIR")).join("bridge"),
         ];
@@ -211,11 +211,11 @@ pub fn fixture_linked_adapter(
     name: &str,
     settings: Value,
     fixture: PathBuf,
-) -> Result<hermes_gateway_core::messaging::AdapterConfig> {
+) -> Result<mercury_gateway_core::messaging::AdapterConfig> {
     let mut settings: Settings = serde_json::from_value(settings)?;
     settings.fixture_script = Some(fixture);
     let config = configuration(root, settings)?;
-    Ok(hermes_gateway_core::messaging::AdapterConfig {
+    Ok(mercury_gateway_core::messaging::AdapterConfig {
         name: name.into(),
         policy: config.policy,
         factory: config.factory,
@@ -481,7 +481,7 @@ impl AdapterFactory for Factory {
             }
             let encrypted =
                 std::fs::read_to_string(&auth_file).map_err(|_| ConnectionFailure::Credentials)?;
-            let authentication = hermes_engine::secret::unseal(&encrypted)
+            let authentication = mercury_engine::secret::unseal(&encrypted)
                 .map_err(|_| ConnectionFailure::Credentials)?;
             let auth: Value = serde_json::from_str(&authentication)
                 .map_err(|_| ConnectionFailure::Credentials)?;
@@ -516,7 +516,7 @@ fn save_auth(root: &Path, path: &Path, auth: &Value) -> Result<()> {
         us.len() <= 6 * 1024 * 1024,
         "WhatsApp credential state exceeds the bridge limit"
     );
-    let secret = hermes_engine::secret::seal(root, &us)?;
+    let secret = mercury_engine::secret::seal(root, &us)?;
     let directory = path.parent().context("WhatsApp credential directory")?;
     std::fs::create_dir_all(directory)?;
     let mut temporary = tempfile::NamedTempFile::new_in(directory)?;

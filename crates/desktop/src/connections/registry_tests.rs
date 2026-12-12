@@ -1,17 +1,55 @@
 #[cfg(all(test, unix))]
 mod probe_tests {
     #[test]
-    fn the_probe_runs_a_hermes_path_with_spaces_and_runs_nothing_else() {
+    fn ssh_probe_uses_the_selected_identity_and_reports_a_missing_agent() {
+        use std::os::unix::fs::PermissionsExt;
+        // Only this test's child sees the fake ssh. No real SSH client or host is used.
+        const CHILD: &str = "MERCURY_TEST_SSH_PATH";
+        if let Some(path) = std::env::var_os(CHILD) {
+            assert_eq!(std::env::var_os("PATH"), Some(path));
+            let probe = |host: &str, key: &str| super::super::test_ssh(super::super::Ssh {
+                host: host.into(), key: key.into(), ..Default::default()
+            });
+            assert_eq!(probe("ready", "  /my keys/id  ").unwrap(), "Reachable: ready (Linux) — Agent found · Agent v1");
+            for host in ["empty", "missing", "absent"] {
+                assert_eq!(probe(host, " ").unwrap_err(),
+                    format!("Reachable: {host} (Linux), but the remote agent was not found. Set the agent path."));
+            }
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = dir.path().join("ssh");
+        std::fs::write(&ssh, r#"#!/bin/sh
+shift 6
+case "$1:$2:$3:$4" in
+    "-i:/my keys/id:--:ready") version="Agent v1" ;;
+    --:empty:*) version="" ;;
+    --:missing:*) version="agent: not found" ;;
+    --:absent:*) version="agent: No such file" ;;
+    *) exit 1 ;;
+esac
+printf 'Linux\n%s\n' "$version"
+"#).unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+            .env(CHILD, dir.path()).env("PATH", dir.path()).output().unwrap();
+        assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}", String::from_utf8_lossy(&output.stderr));
+    }
+
+    #[test]
+    fn the_probe_runs_an_agent_path_with_spaces_and_runs_nothing_else() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("My Tools");
         std::fs::create_dir(&folder).unwrap();
-        let hermes = folder.join("hermes; touch pwned");
-        std::fs::write(&hermes, "#!/bin/sh\necho 'Hermes Agent v9'\n").unwrap();
-        std::fs::set_permissions(&hermes, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mercury = folder.join("mercury; touch pwned");
+        std::fs::write(&mercury, "#!/bin/sh\necho 'Mercury v9'\n").unwrap();
+        std::fs::set_permissions(&mercury, std::fs::Permissions::from_mode(0o755)).unwrap();
         let output = std::process::Command::new("sh").current_dir(dir.path())
-            .arg("-c").arg(super::super::probe_script(hermes.to_str().unwrap())).output().unwrap();
-        assert!(String::from_utf8_lossy(&output.stdout).contains("Hermes Agent v9"), "{output:?}");
+            .arg("-c").arg(super::super::probe_script(&super::super::Ssh { agent_path: mercury.display().to_string(), ..Default::default() })).output().unwrap();
+        assert!(String::from_utf8_lossy(&output.stdout).contains("Mercury v9"), "{output:?}");
         assert!(!dir.path().join("pwned").exists());
     }
 }
@@ -232,7 +270,7 @@ mod connections_registry_tests {
     fn removal_retires_the_token_only_after_the_row_is_gone() {
         use crate::interaction_tests::{element_texts, isolated_ui_test};
         isolated_ui_test(|| {
-            let (mut app, _) = Hermes::new();
+            let (mut app, _) = Mercury::new();
             let root = app.library.as_ref().unwrap().root().to_owned();
             version_one_file(&root);
             app.connections = State::load(&root);
@@ -522,7 +560,7 @@ mod gateway_helper_tests {
 
     #[test]
     fn the_row_saved_from_the_form_carries_every_field_the_person_typed() {
-        let ssh = Ssh { host: "box".into(), user: "deploy".into(), port: "2222".into(), key: "~/.ssh/id".into(), hermes_path: "/opt/hermes".into(), profile: "work".into() };
+        let ssh = Ssh { host: "box".into(), user: "deploy".into(), port: "2222".into(), key: "~/.ssh/id".into(), agent_path: "/opt/agent".into(), profile: "work".into() };
         let row = gateway_from_form("  Builder  ", Mode::Ssh, "https://ignored.example", &ssh, "/tmp/ca.pem");
         assert_eq!(row.label, "Builder");
         assert_eq!(row.mode, Mode::Ssh);

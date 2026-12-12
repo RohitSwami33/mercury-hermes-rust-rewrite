@@ -1,7 +1,7 @@
 use axum::{Json, Router, http::header, response::Response, routing::post};
-use hermes_engine::Config;
+use mercury_engine::Config;
 use hermes_gateway::{Gateway, GatewayConfig, RunningGateway};
-use hermes_library::Library;
+use mercury_library::Library;
 use serde_json::{Value, json};
 use std::{
     net::SocketAddr,

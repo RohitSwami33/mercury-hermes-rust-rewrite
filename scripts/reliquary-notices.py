@@ -34,8 +34,8 @@ def notices():
         return Path(package(name)["manifest_path"]).parent
 
     sources = {
-        "Hermes-Rust-LICENSE": Path("LICENSE"),
-        "Hermes-LICENSE": Path("LICENSE-HERMES-AGENT"),
+        "Mercury-LICENSE": Path("LICENSE"),
+        "Upstream-LICENSE": Path("LICENSE-UPSTREAM-AGENT"),
         "Reliquary-NOTICE": notice,
         "Reliquary-MPL-2.0": root("reliquary-memory") / "LICENSE",
         "Lodestone-MIT": root("lodestone-core").parents[1] / "LICENSE.md",

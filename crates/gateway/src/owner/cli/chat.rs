@@ -6,13 +6,13 @@ use serde_json::{Value, json};
 use std::io::{self, Write};
 use tokio::sync::broadcast::{Receiver, error::RecvError};
 
-const USAGE: &str = "Usage: hermes-gateway chat [TARGET] [--title TITLE] [--model MODEL] MESSAGE
-       hermes-gateway chat [TARGET] --session ID [--expected-route-generation N] MESSAGE
-       hermes-gateway chat [TARGET] --session ID --resume [--after N [--epoch E]]
-       hermes-gateway chat [TARGET] --session ID --respond PROMPT_ID --generation N --choice once|deny [--after N [--epoch E]]
+const USAGE: &str = "Usage: mercury-gateway chat [TARGET] [--title TITLE] [--model MODEL] MESSAGE
+       mercury-gateway chat [TARGET] --session ID [--expected-route-generation N] MESSAGE
+       mercury-gateway chat [TARGET] --session ID --resume [--after N [--epoch E]]
+       mercury-gateway chat [TARGET] --session ID --respond PROMPT_ID --generation N --choice once|deny [--after N [--epoch E]]
 
 Target: --data-dir PATH [--profile NAME] or --url URL [--token-file PATH] [--tls-ca PATH].
-Without a target selector, HERMES_GATEWAY_URL can select a remote owner; --data-dir or --profile selects a local owner.
+Without a target selector, MERCURY_GATEWAY_URL can select a remote owner; --data-dir or --profile selects a local owner.
 Use the route generation from session.handoff or the owner-only session.route, not the approval --generation.
 Output is JSON Lines. Keep the latest seq and replay_epoch for --resume or --respond.
 Disconnecting does not cancel a turn. Resume never submits a message or decides an approval.";

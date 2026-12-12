@@ -1,6 +1,6 @@
 //! Workspace recovery through the attached session's private authority.
 use super::*;
-use hermes_engine::{checkpoint::Store, settings::ProfileSettings};
+use mercury_engine::{checkpoint::Store, settings::ProfileSettings};
 
 enum Request {
     List,

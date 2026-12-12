@@ -1,8 +1,8 @@
 use super::*;
 use std::{path::{Path, PathBuf}, sync::Arc};
 
-fn local_composer() -> (Hermes, PathBuf) {
-    let (mut app, _boot) = Hermes::new();
+fn local_composer() -> (Mercury, PathBuf) {
+    let (mut app, _boot) = Mercury::new();
     let session = app
         .library
         .as_ref()
@@ -15,12 +15,12 @@ fn local_composer() -> (Hermes, PathBuf) {
     (app, workspace)
 }
 
-async fn expand(app: &Hermes, prompt: &str, workspace: &Path) -> String {
+async fn expand(app: &Mercury, prompt: &str, workspace: &Path) -> String {
     let profile = app.library.as_ref().unwrap().root();
-    hermes_engine::references::expand(prompt, workspace, profile).await
+    mercury_engine::references::expand(prompt, workspace, profile).await
 }
 
-fn pick(app: &mut Hermes, typed: &str, expected: &str) {
+fn pick(app: &mut Mercury, typed: &str, expected: &str) {
     app.composer = text_editor::Content::with_text(typed);
     let index = items(app)
         .iter()

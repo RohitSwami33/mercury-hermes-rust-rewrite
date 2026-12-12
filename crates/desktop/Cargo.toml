@@ -1,24 +1,28 @@
 [package]
-name = "hermes-desktop"
+name = "mercury-desktop"
 version.workspace = true
 edition.workspace = true
 publish = false
 
+[[bin]]
+name = "mercury"
+path = "src/main.rs"
+
 [features]
-warlock = ["hermes-gateway/warlock", "hermes-engine/warlock"]
+warlock = ["mercury-gateway/warlock", "mercury-engine/warlock"]
 default = ["reliquary"]
-reliquary = ["hermes-gateway/reliquary", "dep:hermes-reliquary-plugin"]
-embedded-herdr = ["hermes-engine/embedded-herdr"]
+reliquary = ["mercury-gateway/reliquary", "dep:mercury-reliquary-plugin"]
+embedded-herdr = ["mercury-engine/embedded-herdr"]
 ui-test = []
 
 [dependencies]
 global-hotkey = "0.10"
 anyhow.workspace = true
-hermes-engine = { path = "../engine" }
-hermes-library = { path = "../library" }
-hermes-telegram = { path = "../telegram" }
-hermes-gateway = { path = "../gateway", default-features = false }
-hermes-reliquary-plugin = { path = "../plugins/reliquary", features = ["native"], optional = true }
+mercury-engine = { path = "../engine" }
+mercury-library = { path = "../library" }
+mercury-telegram = { path = "../telegram" }
+mercury-gateway = { path = "../gateway", default-features = false }
+mercury-reliquary-plugin = { path = "../plugins/reliquary", features = ["native"], optional = true }
 iced = { version = "0.14", default-features = false, features = ["advanced", "wgpu", "tiny-skia", "tokio", "x11", "wayland", "linux-theme-detection", "markdown", "image-without-codecs", "svg", "canvas"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 async-channel.workspace = true
@@ -53,8 +57,8 @@ raw-window-handle = "0.6"
 # call, so a mutant of it cannot be told apart from the real thing in CI.
 mutants = "0.0.3"
 # Exercise the optional Warlock path in tests and mutation checks.
-hermes-desktop = { path = ".", features = ["warlock"] }
-hermes-cliproxyapi-plugin = { path = "../providers/cliproxyapi" }
+mercury-desktop = { path = ".", features = ["warlock"] }
+mercury-cliproxyapi-plugin = { path = "../providers/cliproxyapi" }
 iced_core = "0.14"
 iced_runtime = "0.14"
 iced_tiny_skia = "0.14"

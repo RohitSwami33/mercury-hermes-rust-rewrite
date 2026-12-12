@@ -1,5 +1,5 @@
 //! Saved gateways (connections-registry.tsx): the durable list of machines this
-//! profile can open, one Local entry, any number of Remote, Hermes Cloud and SSH
+//! profile can open, one Local entry, any number of Remote, Cloud and SSH
 //! entries, and which one new chats use.
 //!
 //! Version one of `connection.json` kept a single live selection (`mode`, `url`,
@@ -9,7 +9,7 @@
 //! removing a row left its sealed session token on disk forever.
 //!
 //! This registry gives every saved gateway a stable id and a validated, unique
-//! label, refuses duplicates by the same keys the Hermes Agent desktop uses (one
+//! label, refuses duplicates by the same keys the upstream desktop uses (one
 //! Local; Remote and Cloud by normalized URL; SSH by `user@host:port`), and keeps
 //! the live selection as a projection of the active row. `Config` still carries
 //! `mode`/`url`/`ssh`/`tls_ca` because the rest of the app routes from them; the
@@ -33,7 +33,7 @@ pub(super) struct Gateway {
     #[serde(alias = "name")]
     pub label: String,
     pub mode: Mode,
-    /// Remote and Hermes Cloud gateways.
+    /// Remote and Cloud gateways.
     pub url: String,
     pub ssh: Ssh,
     #[serde(alias = "tlsCa")]
@@ -428,7 +428,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicates_are_refused_by_the_hermes_keys_not_by_label() {
+    fn duplicates_are_refused_by_gateway_key_not_by_label() {
         let mut registry = Registry::default();
         registry.add(remote("Work", "https://work.example/mercury")).unwrap();
         let (message, existing) = registry.insert(remote("Other", "HTTPS://WORK.example/mercury/")).unwrap_err();
@@ -593,11 +593,18 @@ mod tests {
 
     #[test]
     fn a_version_one_saved_array_still_reads() {
-        let stored = serde_json::json!({"saved": [{"name": "Work", "mode": "remote", "url": "https://work.example"}]});
+        let stored = serde_json::json!({"saved": [
+            {"name": "Work", "mode": "remote", "url": "https://work.example"},
+            {"name": "Box", "mode": "ssh", "ssh": {"host": "box", "profile": "lab", "hermes_path": "/opt/My Tools/agent"}}
+        ]});
         let read: Vec<Gateway> = serde_json::from_value(stored["saved"].clone()).unwrap();
         assert_eq!(read[0].label, "Work");
         assert_eq!(read[0].url, "https://work.example");
         assert!(read[0].id.is_empty(), "the migration assigns the id");
+        assert_eq!(read[1].target(), "box:22 / lab");
+        let saved = serde_json::to_value(&read[1]).unwrap();
+        assert_eq!(saved["ssh"]["agent_path"], "/opt/My Tools/agent");
+        assert_eq!(saved["ssh"]["profile"], "lab");
     }
 }
 

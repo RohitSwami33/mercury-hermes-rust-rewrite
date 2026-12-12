@@ -1,7 +1,7 @@
 #[path = "../../../gateway/tests/support/mod.rs"]
 mod support;
 
-use hermes_gateway::{
+use mercury_gateway::{
     client::{ClientOptions, GatewayClient},
     owner,
 };
@@ -14,17 +14,17 @@ use std::{
 use tempfile::TempDir;
 use tokio::process::{Child, Command};
 
-const BINARY: &str = env!("CARGO_BIN_EXE_hermes-cliproxyapi-gateway");
+const BINARY: &str = env!("CARGO_BIN_EXE_mercury-cliproxyapi-gateway");
 
 async fn start_owner(root: &Path) -> (Child, owner::OwnerConnection) {
     let process = Command::new(BINARY)
         .args(["gateway", "run", "--ephemeral-token", "--port", "0", "--data-dir"])
         .arg(root)
-        .env("HERMES_RUST_PROVIDER_KIND", "auto")
-        .env("HERMES_RUST_BASE_URL", "http://127.0.0.1:1/v1")
-        .env("HERMES_RUST_MODEL", "operator-model")
-        .env_remove("HERMES_RUST_API_KEY")
-        .env_remove("HERMES_RUST_CLIPROXYAPI_SETTINGS")
+        .env("MERCURY_PROVIDER_KIND", "auto")
+        .env("MERCURY_BASE_URL", "http://127.0.0.1:1/v1")
+        .env("MERCURY_MODEL", "operator-model")
+        .env_remove("MERCURY_API_KEY")
+        .env_remove("MERCURY_CLIPROXYAPI_SETTINGS")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .kill_on_drop(true)
@@ -43,7 +43,7 @@ async fn invoke(command: &mut Command) -> Output {
 
 #[tokio::test]
 async fn gateway_environment_overrides_a_preferred_profile_endpoint() {
-    hermes_cliproxyapi_plugin::register();
+    mercury_cliproxyapi_plugin::register();
     let profile = TempDir::new().unwrap();
     let root = profile.path();
     std::fs::write(
@@ -58,7 +58,7 @@ model: {provider: cpa-work, default: saved-model}
     .unwrap();
     std::fs::write(root.join(".env"), "MERCURY_CPA_FIXTURE_KEY=fixture-client\n").unwrap();
     assert!(
-        hermes_engine::models::configured_cliproxyapi(root)
+        mercury_engine::models::configured_cliproxyapi(root)
             .iter()
             .any(|entry| entry.preferred && entry.config.model == "saved-model")
     );

@@ -3,7 +3,7 @@ use crate::{
     identity::{channel, string, ts},
     intake,
 };
-use hermes_gateway_core::messaging::{
+use mercury_gateway_core::messaging::{
     ActorKind, Control, Disposition, GatewayError, InboundBody, InboundEvent, Ingress, Prompt,
     Response, Room, SendAttempt, Sender,
     runtime::{db, now},

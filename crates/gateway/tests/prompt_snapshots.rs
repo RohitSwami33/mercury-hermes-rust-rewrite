@@ -1,8 +1,8 @@
 mod support;
 
 use axum::{Json, Router, extract::State, http::header, routing::post};
-use hermes_engine::settings::ProfileSettings;
-use hermes_gateway::client::{ClientMessage, ClientOptions, GatewayClient};
+use mercury_engine::settings::ProfileSettings;
+use mercury_gateway::client::{ClientMessage, ClientOptions, GatewayClient};
 use serde_json::{Value, json};
 use std::{
     future::IntoFuture,
@@ -22,7 +22,7 @@ impl Drop for Process {
 }
 fn launch(root: &Path, base_url: &str) -> Process {
     Process(
-        Command::new(env!("CARGO_BIN_EXE_hermes-gateway"))
+        Command::new(env!("CARGO_BIN_EXE_mercury-gateway"))
             .args([
                 "gateway",
                 "run",
@@ -32,9 +32,9 @@ fn launch(root: &Path, base_url: &str) -> Process {
                 "--data-dir",
             ])
             .arg(root)
-            .env("HERMES_RUST_BASE_URL", base_url)
-            .env("HERMES_RUST_MODEL", "snapshot-fixture")
-            .env_remove("HERMES_RUST_API_KEY")
+            .env("MERCURY_BASE_URL", base_url)
+            .env("MERCURY_MODEL", "snapshot-fixture")
+            .env_remove("MERCURY_API_KEY")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .spawn()

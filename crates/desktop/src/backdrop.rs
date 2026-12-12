@@ -14,7 +14,7 @@ pub(super) fn texture() -> Result<image::Handle,String> {
 
 pub(super) fn enabled(directory:&Path) -> bool {
     std::fs::read_to_string(directory.join("chat-backdrop")).ok().map(|s|s.trim()=="on")
-        .unwrap_or_else(||std::env::var_os("HERMES_RUST_BACKDROP").as_deref()==Some(std::ffi::OsStr::new("1")))
+        .unwrap_or_else(||mercury_engine::environment::var_os("MERCURY_BACKDROP").as_deref()==Some(std::ffi::OsStr::new("1")))
 }
 pub(super) fn save(directory:&Path,enabled:bool)->Result<(),String>{
     use std::io::Write;
@@ -22,4 +22,16 @@ pub(super) fn save(directory:&Path,enabled:bool)->Result<(),String>{
     temp.write_all(if enabled {b"on\n"} else {b"off\n"}).map_err(|e|e.to_string())?;
     temp.persist(directory.join("chat-backdrop")).map_err(|e|e.to_string())?;
     Ok(())
+}
+
+#[test]
+fn saved_backdrop_beats_both_environment_aliases() {
+    let old = mercury_engine::environment::legacy("MERCURY_BACKDROP").unwrap();
+    if !super::interaction_tests::in_profile_with(&[(old, "0"), ("MERCURY_BACKDROP", "1")]) { return; }
+    let root = tempfile::tempdir().unwrap();
+    assert!(enabled(root.path()));
+    save(root.path(), false).unwrap();
+    assert!(!enabled(root.path()));
+    save(root.path(), true).unwrap();
+    assert!(enabled(root.path()));
 }

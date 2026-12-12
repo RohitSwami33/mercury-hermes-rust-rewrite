@@ -3,7 +3,7 @@
 use crate::fixtures::{FIRST, Fixture, Peer, event, until};
 use crate::{receiver, setup};
 use axum::http::StatusCode;
-use hermes_gateway_core::messaging::test_support::Model;
+use mercury_gateway_core::messaging::test_support::Model;
 use serde_json::{Value, json};
 use std::time::Duration;
 

@@ -6,7 +6,7 @@ use serde::{Deserialize,Serialize};
 use serde_json::{Value,json};
 use std::{collections::{BTreeMap,BTreeSet},fs,io::Write,path::Path,sync::LazyLock};
 
-static DOCUMENTS:LazyLock<BTreeMap<String,String>>=LazyLock::new(||serde_json::from_reader(GzDecoder::new(include_bytes!("../assets/catalog/documents.json.gz").as_slice())).expect("bundled Hermes skills"));
+static DOCUMENTS:LazyLock<BTreeMap<String,String>>=LazyLock::new(||serde_json::from_reader(GzDecoder::new(include_bytes!("../assets/catalog/documents.json.gz").as_slice())).expect("bundled Mercury skills"));
 #[derive(Clone,Default,Deserialize,Serialize,PartialEq)]
 #[serde(default)]
 struct Store{disabled:BTreeSet<String>,installed:BTreeMap<String,String>}

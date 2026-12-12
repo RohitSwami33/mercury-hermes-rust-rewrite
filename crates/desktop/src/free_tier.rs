@@ -1,9 +1,9 @@
 //! The Nous free tier in the desktop: the first launch reserves and claims the welcome trial, the
 //! rail carries the standing Sign in (portal-free-tier-sign-in.tsx), the availability notice shows
 //! once, and a browser check the account service asks for opens in the user's browser.
-//! The engine (`hermes_engine::free_tier`) owns the identity; this is only its chrome.
-use super::{Hermes, Message, Screen, settings};
-use hermes_engine::{Config, free_tier::{FreeTier, Install, Status}, portal};
+//! The engine (`mercury_engine::free_tier`) owns the identity; this is only its chrome.
+use super::{Mercury, Message, Screen, settings};
+use mercury_engine::{Config, free_tier::{FreeTier, Install, Status}, portal};
 use iced::{Subscription, Task};
 use serde_json::{Value, json};
 use std::{fmt, time::Duration};
@@ -56,7 +56,7 @@ pub fn install(config: &Config) -> Install {
 /// This OS user's first launch (an empty data directory): reserve the trial before the app writes
 /// anything there.
 pub fn reserve_on_first_launch() {
-    let Ok(dir) = hermes_engine::Session::default_dir() else { return };
+    let Ok(dir) = mercury_engine::Session::default_dir() else { return };
     if std::fs::read_dir(&dir).map_or(true, |mut entries| entries.next().is_none())
         && let Ok(tier) = FreeTier::local() {
         let _ = tier.reserve();
@@ -69,7 +69,7 @@ pub fn boot(config: &Config) -> (State, Task<Message>) {
     let Ok(tier) = FreeTier::local() else { return (State::default(), Task::none()) };
     let install = install(config);
     let status = tier.status(install);
-    let captured = cfg!(feature = "ui-test") && std::env::var_os("HERMES_RUST_TEST_CAPTURE").is_some();
+    let captured = cfg!(feature = "ui-test") && std::env::var_os("MERCURY_TEST_CAPTURE").is_some();
     let claim = if status.enabled && !status.has_guest && !captured {
         Task::perform(async move {
             let tier = FreeTier::local().map_err(|error| error.to_string())?;
@@ -81,7 +81,18 @@ pub fn boot(config: &Config) -> (State, Task<Message>) {
     (State { status: Some(status), opened: None }, claim)
 }
 
-pub fn update(app: &mut Hermes, action: Action) -> Task<Message> {
+#[test]
+fn capture_flag_only_suppresses_the_trial_in_ui_test_builds() {
+    if !crate::interaction_tests::in_profile_with(&[("MERCURY_TEST_CAPTURE", "1")]) { return; }
+    FreeTier::local().unwrap().reserve().unwrap();
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None,
+        base_url: portal::INFERENCE.into(), model: portal::AUTO_MODEL.into(), api_key: String::new() };
+    let (state, task) = boot(&config);
+    assert!(state.status.unwrap().enabled);
+    assert_eq!(iced_runtime::task::into_stream(task).is_none(), cfg!(feature = "ui-test"));
+}
+
+pub fn update(app: &mut Mercury, action: Action) -> Task<Message> {
     match action {
         Action::Claimed(Ok(status)) => settle(app, status),
         // A refused claim is reported by `free_tier.status`; the chat shows the provider's own error.
@@ -115,7 +126,7 @@ pub fn update(app: &mut Hermes, action: Action) -> Task<Message> {
 }
 
 /// Keep the answer, and show the availability notice once per identity.
-fn settle(app: &mut Hermes, status: Status) -> Task<Message> {
+fn settle(app: &mut Mercury, status: Status) -> Task<Message> {
     if status.notice_pending && FreeTier::local().and_then(|tier| tier.ack_notice()).unwrap_or(false) {
         app.note(NOTICE);
     }

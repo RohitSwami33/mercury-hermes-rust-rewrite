@@ -2,7 +2,7 @@
 //! Typing "/" opens a completion list above the composer: desktop commands and
 //! installed skills, filtered as you type. Sending a command runs it here;
 //! "/<skill> …" sends the prompt with that skill loaded.
-use super::{Hermes, Message, Screen, models, reasoning, settings, ui};
+use super::{Mercury, Message, Screen, models, reasoning, settings, ui};
 use crate::appearance::text;
 use iced::{Alignment, Element, Fill, Task, widget::{Space, button, column, container, row, scrollable, text_editor}};
 use std::sync::Arc;
@@ -30,7 +30,7 @@ const COMMANDS: &[(&str, &[&str], &str, bool)] = &[
     ("/egress", &[], "Show Docker egress proxy status", false),
     ("/export", &[], "Export a profile (config, skills, theme) to a shareable archive", false),
     ("/focus", &[], "Toggle focus view — show only your prompt and the final response", false),
-    ("/goal", &[], "Set a standing goal Hermes works on across turns until achieved", true),
+    ("/goal", &[], "Set a standing goal Mercury works on across turns until achieved", true),
     ("/handoff", &[], "Hand off this session to a messaging platform", true),
     ("/hatch", &["/generate-pet"], "Generate a new pet (opens the pet generator)", false),
     ("/heartbeat", &["/hb"], "Set a recurring prompt that re-enters this session when idle", true),
@@ -47,9 +47,9 @@ const COMMANDS: &[(&str, &[&str], &str, bool)] = &[
     ("/pause", &[], "Pause new work globally (emergency stop); '/pause off' resumes", false),
     ("/personality", &[], "Set a predefined personality", true),
     ("/pet", &[], "Toggle or adopt a petdex mascot (/pet, /pet list, /pet boba)", false),
-    ("/plan", &[], "Write a markdown implementation plan to .hermes/plans/ without executing anything", true),
+    ("/plan", &[], "Write a markdown implementation plan to .mercury/plans/ without executing anything", true),
     ("/platform", &[], "Pause, resume, or list a failing gateway platform", false),
-    ("/profile", &[], "Switch the active Hermes profile", true),
+    ("/profile", &[], "Switch the active Mercury profile", true),
     ("/prompt", &[], "Compose your next prompt in $EDITOR (markdown), then send it", false),
     ("/queue", &["/q"], "Queue a prompt for the next turn, or list/edit/rm/move/clear queued prompts", true),
     ("/reasoning", &[], "Reasoning effort or display [<level> [--global]|show|hide|full|clamp]", true),
@@ -75,13 +75,13 @@ const COMMANDS: &[(&str, &[&str], &str, bool)] = &[
     ("/topup", &[], "Show your Nous balance and manage billing on the portal", false),
     ("/undo", &[], "Back up N user turns and re-prompt (default 1)", true),
     ("/usage", &[], "Show token usage and rate limits; `reset` redeems a banked Codex limit reset", false),
-    ("/version", &["/v"], "Show Hermes Agent version", false),
+    ("/version", &["/v"], "Show Mercury version", false),
     ("/wake", &[], "Control the desktop wake-word listener [on|off|status]", true),
     ("/whoami", &[], "Show your slash command access (admin / user)", false),
     ("/yolo", &[], "Toggle YOLO — auto-approve dangerous commands", false),
     ("/model", &[], "Switch the model for this session", false),
 ];
-/// Registry entries marked "terminal": they belong to the Hermes CLI.
+/// Registry entries marked "terminal": they belong to the upstream CLI.
 const TERMINAL_ONLY: &[&str] = &["/busy", "/clear", "/copy", "/cron", "/exit", "/footer", "/gateway", "/image", "/indicator", "/paste", "/platforms", "/plugins", "/quit", "/redraw", "/reload", "/restart", "/rewind", "/sb", "/set-home", "/sethome", "/snap", "/snapshot", "/statusbar", "/toolsets", "/update", "/verbose", "/worktree"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -130,7 +130,7 @@ impl State {
     }
 }
 
-pub(super) fn refresh(app: &mut Hermes) -> Task<Message> {
+pub(super) fn refresh(app: &mut Mercury) -> Task<Message> {
     let Ok(conn) = app.chat_connection() else { return Task::none() };
     let root=app.library.as_ref().map(|l|l.root().to_string_lossy().into_owned()).unwrap_or_default();
     let profile=match &conn.route { super::remote::Route::Local=>format!("{root}:local"), route=>format!("{root}:{}", route.view_key().unwrap_or_default()) };
@@ -140,7 +140,7 @@ pub(super) fn refresh(app: &mut Hermes) -> Task<Message> {
 }
 
 /// The completion list for the composer's text, or empty when no popup should show.
-pub(super) fn items(app: &Hermes) -> Vec<Item> {
+pub(super) fn items(app: &Mercury) -> Vec<Item> {
     let text = app.composer.text();
     let line = text.trim_end_matches('\n');
     if app.slash.dismissed_for.as_deref() != Some(line) && let Some(refs) = reference_items(app, line) { return refs; }
@@ -149,7 +149,7 @@ pub(super) fn items(app: &Hermes) -> Vec<Item> {
     let mut out: Vec<Item> = COMMANDS.iter().filter(|(name, _, _, _)| *name != "/model").filter(|(name, aliases, _, _)| name[1..].starts_with(&query) || aliases.iter().any(|a| a[1..].starts_with(&query)))
         .map(|(name, _, description, _)| Item { name: (*name).into(), description: (*description).into(), group: "Commands" }).collect();
     out.extend(app.slash.catalog.iter().filter(|item| item.name[1..].to_lowercase().starts_with(&query)).cloned());
-    if let Some(library) = &app.library && let Ok(status) = hermes_engine::skill_catalog::status(library.root()) {
+    if let Some(library) = &app.library && let Ok(status) = mercury_engine::skill_catalog::status(library.root()) {
         let mut skills: Vec<Item> = status.installed.iter().filter(|id| !status.disabled.contains(*id))
             .filter_map(|id| { let slug = id.rsplit('/').next()?; slug.to_lowercase().contains(&query).then(|| Item { name: format!("/{slug}"), description: "Skill".into(), group: "Skills" }) })
             .collect();
@@ -199,7 +199,7 @@ fn reference_path_value(path: &str) -> Option<(String, bool)> {
 const UNSUPPORTED_REFERENCE_NAME: &str = "This name cannot be used in a reference. Rename it to remove newlines or one of its quote styles.";
 
 /// `@` completions (app/chat/composer: kinds, then workspace paths for @file:/@folder:).
-fn reference_items(app: &Hermes, line: &str) -> Option<Vec<Item>> {
+fn reference_items(app: &Mercury, line: &str) -> Option<Vec<Item>> {
     let token = reference_token(line)?;
     let item = |name: String, description: &str| Item { name, description: description.into(), group: "References" };
     let Some((kind, partial)) = token[1..].split_once(':') else {
@@ -232,7 +232,7 @@ fn reference_items(app: &Hermes, line: &str) -> Option<Vec<Item>> {
 #[derive(Clone)]
 pub(super) enum Action { Up, Down, Pick(usize), Accept, Dismiss, CatalogLoaded(String,Result<serde_json::Value,String>), PluginFinished(std::sync::Arc<super::remote::Connection>,String,u64,Result<serde_json::Value,String>), SkillFinished(Arc<super::remote::Connection>,String,u64,String,Result<serde_json::Value,String>) }
 
-pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
+pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
     let action = match action {
     Action::CatalogLoaded(profile,result) => {
         if app.slash.catalog_profile.as_deref()==Some(profile.as_str()) && let Ok(value) = result {
@@ -343,17 +343,41 @@ fn skill_result_text(value: &serde_json::Value) -> String {
 mod skill_tests;
 
 /// Runs a "/command args" line. Returns None when the text is not a slash command.
-pub(super) fn run(app: &mut Hermes, line: &str) -> Option<Task<Message>> {
+pub(super) fn run(app: &mut Mercury, line: &str) -> Option<Task<Message>> {
     run_with_origin(app, line, true)
 }
 
-pub(super) fn run_with_origin(app: &mut Hermes, line: &str, from_composer: bool) -> Option<Task<Message>> {
+#[test]
+fn native_commands_show_the_installed_version_and_save_a_mercury_transcript() {
+    let home = tempfile::tempdir().unwrap();
+    let downloads = home.path().join("Downloads");
+    std::fs::create_dir(&downloads).unwrap();
+    if !super::interaction_tests::in_profile_with(&[("HOME", home.path().to_str().unwrap())]) { return; }
+    let (mut app, _) = Mercury::new();
+    app.current = None;
+    for (command, prefix) in [
+        ("/version", format!("Mercury {} · native Rust build", crate::updates::current())),
+        ("/debug", "Debug report copied".into()),
+        ("/pause", "No active gateway turn".into()),
+        ("/save", "Saved the transcript to".into()),
+    ] {
+        let _ = run_with_origin(&mut app, command, false).unwrap();
+        let note = app.banner.take().unwrap();
+        assert!(!note.error && note.text.starts_with(&prefix), "{command}: {}", note.text);
+    }
+    let file = std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join("Downloads/mercury-chat.json");
+    assert_eq!(std::fs::read(file).unwrap(), serde_json::to_vec_pretty(&app.history).unwrap());
+    let _ = run_with_origin(&mut app, "/bg", false).unwrap();
+    assert!(app.screen == Screen::Cron);
+}
+
+pub(super) fn run_with_origin(app: &mut Mercury, line: &str, from_composer: bool) -> Option<Task<Message>> {
     let line = line.trim();
     if !line.starts_with('/') || line.starts_with("//") { return None; }
     let (word, arg) = line.split_once(char::is_whitespace).map_or((line, ""), |(w, a)| (w, a.trim()));
     let word = word.to_lowercase();
     let canonical = COMMANDS.iter().find(|(name, aliases, _, _)| *name == word || aliases.contains(&word.as_str())).map(|c| c.0);
-    let clear = |app: &mut Hermes| {
+    let clear = |app: &mut Mercury| {
         if from_composer {
             app.composer = text_editor::Content::new(); let _ = app.save_draft(); app.slash.reset_picker();
         }
@@ -441,8 +465,8 @@ pub(super) fn run_with_origin(app: &mut Hermes, line: &str, from_composer: bool)
         Some("/personality") => {
             clear(app);
             let name = if arg.is_empty() { "default" } else { arg };
-            if name != "default" && !hermes_engine::settings::PERSONALITIES.contains_key(name) {
-                app.error(format!("Unknown personality. Try: {}", hermes_engine::settings::PERSONALITIES.keys().cloned().collect::<Vec<_>>().join(", "))); return Some(Task::none());
+            if name != "default" && !mercury_engine::settings::PERSONALITIES.contains_key(name) {
+                app.error(format!("Unknown personality. Try: {}", mercury_engine::settings::PERSONALITIES.keys().cloned().collect::<Vec<_>>().join(", "))); return Some(Task::none());
             }
             app.update(Message::ProfileSetting(super::profile_settings::Action::Set("personality", name.into(), settings::View::Chat)))
         }
@@ -477,7 +501,7 @@ pub(super) fn run_with_origin(app: &mut Hermes, line: &str, from_composer: bool)
         Some(name @ ("/learn" | "/refine")) => app.run_skill_command(name[1..].to_owned(),arg.to_owned(),from_composer),
         Some("/plan") | Some("/init") | Some("/review") | Some("/btw") | Some("/goal") | Some("/subgoal") => {
             let instruction = match canonical.unwrap() {
-                "/plan" => format!("Write a markdown implementation plan for the following and save it under .hermes/plans/. Do not execute anything else.\n\n{arg}"),
+                "/plan" => format!("Write a markdown implementation plan for the following and save it under .mercury/plans/. Do not execute anything else.\n\n{arg}"),
                 "/init" => "Scan this project and generate or update AGENTS.md with concise project instructions for agents.".to_owned(),
                 "/review" => format!("Independently review the work just discussed (code, docs or PR). Report concrete issues, most severe first.{}", if arg.is_empty() { String::new() } else { format!("\n\nFocus: {arg}") }),
                 "/btw" => format!("Side question — answer it without changing the current task:\n\n{arg}"),
@@ -497,7 +521,7 @@ pub(super) fn run_with_origin(app: &mut Hermes, line: &str, from_composer: bool)
         }
         Some("/debug") => {
             clear(app);
-            let report = format!("Hermes Desktop {} (native Rust)\n{} / {}\nmodel {}\napprovals {}\nturns {}", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH,
+            let report = format!("Mercury {} (native Rust)\n{} / {}\nmodel {}\napprovals {}\nturns {}", crate::updates::current(), std::env::consts::OS, std::env::consts::ARCH,
                 app.config.model, app.profile_settings.saved.approval_mode, app.history.turns.len());
             app.note("Debug report copied. It has versions and settings only — no message text.");
             iced::clipboard::write(report)
@@ -516,23 +540,23 @@ pub(super) fn run_with_origin(app: &mut Hermes, line: &str, from_composer: bool)
                 app.update(Message::QueuePause)
             }
         }
-        Some("/version") => { clear(app); app.note(format!("Hermes Desktop {} · native Rust build", crate::updates::current())); Task::none() }
+        Some("/version") => { clear(app); app.note(format!("Mercury {} · native Rust build", crate::updates::current())); Task::none() }
         Some("/whoami") => { clear(app); app.note("You are the local owner of this desktop: all commands are available."); Task::none() }
         Some("/save") => {
             clear(app);
             let title = app.current.as_ref().map_or("chat".to_owned(), |c| c.title.clone());
             let safe: String = title.chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
             let dir = std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join("Downloads")).unwrap_or_else(std::env::temp_dir);
-            let path = dir.join(format!("hermes-{safe}.json"));
+            let path = dir.join(format!("mercury-{safe}.json"));
             match serde_json::to_vec_pretty(&app.history).map_err(|e| e.to_string()).and_then(|b| std::fs::write(&path, b).map_err(|e| e.to_string())) {
                 Ok(()) => app.note(format!("Saved the transcript to {}", path.display())), Err(e) => app.error(format!("Could not save: {e}")),
             }
             Task::none()
         }
-        Some(name @ ("/bg" | "/loop" | "/heartbeat")) => { clear(app); app.note(format!("{name} runs recurring or background prompts in the Hermes backend; use Scheduled jobs here.")); app.update(Message::Navigate(Screen::Cron)) }
+        Some(name @ ("/bg" | "/loop" | "/heartbeat")) => { clear(app); app.note(format!("Use Scheduled jobs in Mercury for recurring or background prompts like {name}.")); app.update(Message::Navigate(Screen::Cron)) }
         Some(name) if !matches!(name, "/help") => {
             clear(app);
-            app.note(format!("{name} needs a part of the Hermes backend this native build does not run yet."));
+            app.note(format!("{name} is unavailable in this build of Mercury."));
             Task::none()
         }
         Some("/help") => {
@@ -543,9 +567,9 @@ pub(super) fn run_with_origin(app: &mut Hermes, line: &str, from_composer: bool)
         _ => {
             // "/<skill> …": send the request with that skill loaded.
             let slug = &word[1..];
-            let installed = app.library.as_ref().and_then(|l| hermes_engine::skill_catalog::status(l.root()).ok())
+            let installed = app.library.as_ref().and_then(|l| mercury_engine::skill_catalog::status(l.root()).ok())
                 .and_then(|s| s.installed.iter().find(|id| id.rsplit('/').next() == Some(slug) && !s.disabled.contains(*id)).cloned());
-            if TERMINAL_ONLY.contains(&word.as_str()) { app.note(format!("{word} is a Hermes terminal (CLI) command.")); return Some(Task::none()); }
+            if TERMINAL_ONLY.contains(&word.as_str()) { app.note(format!("{word} is available only in the upstream CLI.")); return Some(Task::none()); }
             match installed {
                 Some(id) => {
                     let request = if arg.is_empty() { "Follow this skill's instructions.".to_owned() } else { arg.to_owned() };
@@ -558,7 +582,7 @@ pub(super) fn run_with_origin(app: &mut Hermes, line: &str, from_composer: bool)
     Some(task)
 }
 
-fn send_command_prompt(app: &mut Hermes, prompt: String, from_composer: bool, queued: bool) -> Task<Message> {
+fn send_command_prompt(app: &mut Mercury, prompt: String, from_composer: bool, queued: bool) -> Task<Message> {
     if from_composer {
         app.composer = text_editor::Content::with_text(&prompt);
         app.slash.reset_picker();
@@ -572,7 +596,7 @@ fn send_command_prompt(app: &mut Hermes, prompt: String, from_composer: bool, qu
 
 /// The popup above the composer (ComposerTriggerPopover): grouped rows,
 /// the command in medium weight, its description muted, the active row tinted.
-pub(super) fn popup(app: &Hermes) -> Option<Element<'_, Message>> {
+pub(super) fn popup(app: &Mercury) -> Option<Element<'_, Message>> {
     let list = items(app);
     if list.is_empty() { return None; }
     let p = ui::palette(app.dark);

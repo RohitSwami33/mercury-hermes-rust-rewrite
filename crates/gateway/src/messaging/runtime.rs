@@ -298,7 +298,7 @@ impl Ingress {
         }
         let scope = self.clone();
         blocking(move || {
-            let value = db(hermes_engine::secret::seal(
+            let value = db(mercury_engine::secret::seal(
                 scope.root(),
                 credential.secret(),
             ))?;
@@ -1031,7 +1031,7 @@ impl Host {
         let binding = AccountBinding::new(verified.account, proof.as_ref());
         drop(verified.adapter);
         let descriptor = factory.descriptor();
-        let value = hermes_engine::secret::seal(owner.library.root(), credential.secret())?;
+        let value = mercury_engine::secret::seal(owner.library.root(), credential.secret())?;
         let mut slots = self.slots.lock().await;
         ensure!(!owner.shutdown.is_cancelled(), "Gateway is shutting down");
         let saved = self

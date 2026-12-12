@@ -109,5 +109,5 @@ pub(super) fn client() -> reqwest::ClientBuilder {
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .pool_max_idle_per_host(0)
-        .user_agent("hermes-gateway-status-report/1")
+        .user_agent("mercury-gateway-status-report/1")
 }

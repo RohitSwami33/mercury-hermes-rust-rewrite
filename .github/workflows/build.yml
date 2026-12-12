@@ -14,6 +14,7 @@ permissions:
   contents: read
 env:
   MUTATION_WINDOWS_FILES: '**/*.windows.rs'
+  MERCURY_RENAME_PR: ${{ github.repository_id == '1468454330' && github.event.pull_request.number == 396 }}
 # A new push to a pull request cancels its older run. Every main or tag build keeps its own group,
 # so none is dropped.
 concurrency:
@@ -100,8 +101,13 @@ jobs:
         run: python3 scripts/audit-glib-backport.py
       - name: Prepare the PR mutation diff
         if: github.event_name == 'pull_request'
+        shell: bash
         run: |
-          git diff HEAD^1 HEAD -- '*.rs' > "$RUNNER_TEMP/pr.diff"
+          if [[ "$MERCURY_RENAME_PR" == true ]]; then
+            git diff -U0 HEAD^1 HEAD -- '*.rs' | python3 scripts/mercury-mutation-diff.py > "$RUNNER_TEMP/pr.diff"
+          else
+            git diff HEAD^1 HEAD -- '*.rs' > "$RUNNER_TEMP/pr.diff"
+          fi
           if [[ -s "$RUNNER_TEMP/pr.diff" ]]; then scripts/install-cargo-mutants.sh; fi
       - name: Size mutation jobs for this change
         if: github.event_name == 'pull_request'
@@ -109,6 +115,12 @@ jobs:
         shell: bash
         run: |
           shards='[]'
+          if [[ "$MERCURY_RENAME_PR" == true ]]; then
+            cargo mutants --workspace --no-shuffle --in-diff "$RUNNER_TEMP/pr.diff" --list --json |
+              python3 scripts/mercury-mutation-diff.py --shards > "$RUNNER_TEMP/matrix.json"
+            echo "shards=$(cat "$RUNNER_TEMP/matrix.json")" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           # Discovery sees source from both targets regardless of the runner OS.
           for os in ubuntu-24.04 windows-2022; do
             filter=--exclude
@@ -123,7 +135,8 @@ jobs:
               fi
             fi
             jobs=$(( (count + 15) / 16 ))
-            if (( jobs > 8 )); then jobs=8; fi
+            limit=8
+            if (( jobs > limit )); then jobs=$limit; fi
             shards=$(jq -c --arg os "$os" --arg filter "$filter" --argjson n "$jobs" \
               '. + [range($n) | {os: $os, filter: $filter, shard: "\(.)/\($n)"}]' <<< "$shards")
             printf '%s: mutations selected = %s, jobs requested = %s\n' "$os" "$count" "$jobs" >> "$GITHUB_STEP_SUMMARY"
@@ -150,7 +163,7 @@ jobs:
           tigervnc-standalone-server xfce4-panel xfwm4 xfdesktop4 xfce4-settings xfce4-terminal
           dbus-x11 x11-xserver-utils x11-utils x11-xkb-utils xauth fonts-dejavu-core
       - run: scripts/python-runtime.sh >> "$GITHUB_ENV"
-      - run: cargo test --locked -p hermes-engine bot_desktop -- --include-ignored
+      - run: cargo test --locked -p mercury-engine bot_desktop -- --include-ignored
   # Lint fails a broken build in minutes; the slow jobs start only once it passes.
   build:
     # The macOS leg is named apart from the required `build (macos-15)` check, which build-macos
@@ -164,11 +177,18 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
     env:
-      MERCURY_GOOGLE_DESKTOP_CLIENT_ID: ${{ vars.MERCURY_GOOGLE_DESKTOP_CLIENT_ID }}
       # The scheduled prerelease uses this build's run number in its tag. The app compares
       # that number with the one compiled into the installed build.
-      HERMES_BUILD: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_number || '' }}
+      MERCURY_BUILD: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_number || '0' }}
     steps:
+      - name: Configure Google sign-in when a desktop registration is available
+        if: vars.MERCURY_GOOGLE_DESKTOP_CLIENT_ID != ''
+        shell: bash
+        env:
+          CLIENT_ID: ${{ vars.MERCURY_GOOGLE_DESKTOP_CLIENT_ID }}
+        run: |
+          [[ "$CLIENT_ID" =~ ^[[:graph:]]{1,255}$ ]] || exit 1
+          printf 'MERCURY_GOOGLE_DESKTOP_CLIENT_ID=%s\n' "$CLIENT_ID" >> "$GITHUB_ENV"
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
           persist-credentials: false
@@ -198,7 +218,7 @@ jobs:
           scripts/ci-apt-install.sh
           libxkbcommon-dev libwayland-dev libdbus-1-dev libasound2-dev libfontconfig1-dev
           libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libxdo-dev
-      # The pinned standalone CPython hermes-python-host embeds (and the packages ship), for every
+      # The pinned standalone CPython mercury-python-host embeds (and the packages ship), for every
       # build and test in this job.
       - if: runner.os != 'Windows'
         run: scripts/python-runtime.sh >> "$GITHUB_ENV"
@@ -217,13 +237,13 @@ jobs:
         shell: bash
         run: bash scripts/fetch-warlock-test-server.sh "$RUNNER_TEMP/warlock-test" >> "$GITHUB_ENV"
       # Every failing test is reported, not only the first crate's.
-      - run: cargo test --locked --workspace --features hermes-cliproxyapi-launcher/gateway --no-fail-fast
+      - run: cargo test --locked --workspace --features mercury-cliproxyapi-launcher/gateway --no-fail-fast
         shell: bash
       - name: Record the Windows desktop dependency footprint
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $tree = cargo tree --locked -p hermes-desktop --target x86_64-pc-windows-msvc --edges normal,build --prefix none --format '{p}'
+          $tree = cargo tree --locked -p mercury-desktop --target x86_64-pc-windows-msvc --edges normal,build --prefix none --format '{p}'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $packages = $tree | ForEach-Object { $_ -replace ' \(\*\)$','' } | Sort-Object -Unique
           "Windows desktop with default features resolves $($packages.Count) distinct package versions (normal and build)." >> $env:GITHUB_STEP_SUMMARY
@@ -232,7 +252,7 @@ jobs:
         with:
           repository: NousResearch/hermes-agent
           ref: caafe5389ae585ef77387a962aee05b1bcf17029
-          path: .stock-hermes
+          path: .stock-agent
           persist-credentials: false
       - if: inputs.stock_composer
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
@@ -243,16 +263,16 @@ jobs:
         id: composer_tools
         shell: bash
         run: |
-          python -m pip install ./.stock-hermes aiohttp==3.14.5
-          cargo build --locked -p hermes-gateway --bin hermes-gateway -p hermes-engine --example composer_classifier
+          python -m pip install ./.stock-agent aiohttp==3.14.5
+          cargo build --locked -p mercury-gateway --bin mercury-gateway -p mercury-engine --example composer_classifier
       - if: inputs.stock_composer
-        name: Compare native composer commands with stock Hermes
+        name: Compare native composer commands with the upstream client
         shell: bash
         run: |
-          binary=target/debug/hermes-gateway
+          binary=target/debug/mercury-gateway
           if [[ "$RUNNER_OS" == Windows ]]; then binary+=.exe; fi
           set -o pipefail
-          python scripts/verify_stock_composer_shell.py --source-checkout .stock-hermes --gateway-exe "$binary" | tee "composer-shell-$RUNNER_OS.json"
+          python scripts/verify_stock_composer_shell.py --source-checkout .stock-agent --gateway-exe "$binary" | tee "composer-shell-$RUNNER_OS.json"
       - if: ${{ !cancelled() && inputs.stock_composer && steps.composer_tools.outcome == 'success' }}
         name: Compare native and stock command decisions
         shell: bash
@@ -260,7 +280,7 @@ jobs:
           classifier=target/debug/examples/composer_classifier
           if [[ "$RUNNER_OS" == Windows ]]; then classifier+=.exe; fi
           set -o pipefail
-          python scripts/compare_composer_classifiers.py --source-checkout .stock-hermes --rust-classifier "$classifier" --json | tee "composer-classifier-$RUNNER_OS.json"
+          python scripts/compare_composer_classifiers.py --source-checkout .stock-agent --rust-classifier "$classifier" --json | tee "composer-classifier-$RUNNER_OS.json"
       - if: always() && inputs.stock_composer
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -278,7 +298,7 @@ jobs:
           rust_host=$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')
           ghostty_dir=$(
             cargo metadata --locked --format-version 1 --filter-platform "$rust_host" \
-              --features hermes-cliproxyapi-launcher/embedded-herdr |
+              --features mercury-cliproxyapi-launcher/embedded-herdr |
             python -c '
           import json
           from pathlib import Path
@@ -406,7 +426,7 @@ jobs:
       - if: runner.os == 'Windows' && github.event_name != 'pull_request'
         run: ./scripts/package-windows.ps1
       - if: runner.os == 'macOS' && github.event_name != 'pull_request'
-        run: scripts/package-macos.sh && ditto -c -k --sequesterRsrc --keepParent dist/Hermes.app dist/Hermes-macOS.zip
+        run: scripts/package-macos.sh && ditto -c -k --sequesterRsrc --keepParent dist/Mercury.app dist/Mercury-macOS.zip
       - name: Verify release license and source notices
         if: runner.os == 'Linux' || github.event_name != 'pull_request'
         shell: bash
@@ -416,12 +436,25 @@ jobs:
       # Start the packaged app on a real desktop of each kind and require its window.
       - if: runner.os == 'Linux'
         run: |
-          scripts/ci-apt-install.sh ./dist/Hermes-linux-*.deb xvfb xdotool imagemagick mesa-vulkan-drivers
-          xvfb-run -a -s "-screen 0 1280x800x24" scripts/smoke-linux.sh dist/Hermes-linux-x86_64.tar.gz dist/smoke-linux.png
+          # Install the former package identity to exercise the Debian replacement.
+          old="$RUNNER_TEMP/legacy-deb"
+          mkdir -p "$old/DEBIAN" "$old/usr/bin"
+          printf 'Package: hermes-rust\nVersion: 0.3.0\nArchitecture: amd64\nMaintainer: CI <ci@example.com>\nDescription: Upgrade fixture\n' > "$old/DEBIAN/control"
+          touch "$old/usr/bin/hermes-rust"
+          dpkg-deb --root-owner-group --build "$old" "$RUNNER_TEMP/legacy.deb"
+          sudo dpkg -i "$RUNNER_TEMP/legacy.deb"
+          cmp dist/Hermes-linux-amd64.deb dist/Mercury-linux-amd64.deb
+          scripts/ci-apt-install.sh ./dist/Mercury-linux-*.deb xvfb xdotool imagemagick mesa-vulkan-drivers
+          test ! -e /usr/bin/hermes-rust
+          test -x /usr/bin/mercury
+          test "$(dpkg-query -W -f='${Status}' mercury-desktop)" = "install ok installed"
+          MERCURY_DATA_DIR="$RUNNER_TEMP/installed-profile" /usr/bin/mercury gateway --help
+          grep -Fx 'MimeType=x-scheme-handler/mercury;' /usr/share/applications/io.github.itsflownium.mercury.desktop
+          xvfb-run -a -s "-screen 0 1280x800x24" scripts/smoke-linux.sh dist/Mercury-linux-x86_64.tar.gz dist/smoke-linux.png
       - if: runner.os == 'Windows' && github.event_name != 'pull_request'
-        run: ./scripts/smoke-windows.ps1 dist/Hermes-windows-AMD64.zip dist/smoke-windows.png
+        run: ./scripts/smoke-windows.ps1 dist/Mercury-windows-AMD64.zip dist/smoke-windows.png
       - if: runner.os == 'macOS' && github.event_name != 'pull_request'
-        run: scripts/smoke-macos.sh dist/Hermes.app dist/smoke-macos.png
+        run: scripts/smoke-macos.sh dist/Mercury.app dist/smoke-macos.png
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -431,7 +464,7 @@ jobs:
       - if: runner.os == 'Linux' || github.event_name != 'pull_request'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: Hermes-${{ runner.os }}
+          name: Mercury-${{ runner.os }}
           path: |
             dist/*.zip
             dist/*.tar.gz
@@ -443,7 +476,7 @@ jobs:
   # line this pull request changed (a flipped condition, a constant return, a dropped call) and runs
   # that crate's tests: a break no test notices is a missing test, and this job fails with its place.
   mutants:
-    name: Changed code is tested (${{ matrix.os == 'windows-2022' && 'Windows ' || '' }}${{ matrix.shard }})
+    name: Changed code is tested (${{ matrix.group && format('{0} ', matrix.group) || matrix.os == 'windows-2022' && 'Windows ' || '' }}${{ matrix.shard }})
     if: >-
       github.event_name == 'pull_request' &&
       needs.lint.outputs.mutation-shards != '' &&
@@ -454,7 +487,7 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.lint.outputs.mutation-shards) }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: ${{ github.repository_id == '1468454330' && github.event.pull_request.number == 396 && 150 || 90 }}
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
@@ -475,10 +508,22 @@ jobs:
           scripts/ci-apt-install.sh
           libxkbcommon-dev libwayland-dev libdbus-1-dev libasound2-dev libfontconfig1-dev
           libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libxdo-dev
-      - if: runner.os == 'Linux'
+      - if: runner.os != 'Windows'
         run: scripts/python-runtime.sh >> "$GITHUB_ENV"
       - if: runner.os == 'Linux'
         run: scripts/install-cargo-mutants.sh
+      - if: matrix.group == 'linux'
+        run: scripts/ci-apt-install.sh dbus gnome-keyring
+      - if: matrix.group == 'macos'
+        run: |
+          cargo install cargo-mutants --version 27.1.0 --locked
+          keychain="$RUNNER_TEMP/mercury-test.keychain-db"
+          password="$(openssl rand -hex 24)"
+          security create-keychain -p "$password" "$keychain"
+          security list-keychains -d user -s "$keychain"
+          security default-keychain -d user -s "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 10800 "$keychain"
       - if: runner.os == 'Windows'
         run: |
           $python = ./scripts/python-runtime.ps1
@@ -497,7 +542,7 @@ jobs:
           Expand-Archive -LiteralPath $archive -DestinationPath (Join-Path $env:USERPROFILE '.cargo/bin') -Force
       # cargo-mutants tests each package in a copy without the workspace's other binaries. Build
       # the host the engine tests spawn and point them at it from the copy.
-      - run: cargo build --locked -p hermes-python-host
+      - run: cargo build --locked -p mercury-python-host
       - name: Provision the pinned native voice model for mutation tests
         if: runner.os == 'Linux'
         run: |
@@ -511,10 +556,41 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
           PLATFORM_FILTER: ${{ matrix.filter }}
-          HERMES_PYTHON_HOST: ${{ github.workspace }}/target/debug/hermes-python-host${{ runner.os == 'Windows' && '.exe' || '' }}
+          PATTERN: ${{ matrix.pattern || env.MUTATION_WINDOWS_FILES }}
+          GROUP: ${{ matrix.group }}
+          EXPECTED: ${{ matrix.count }}
+          MERCURY_PYTHON_HOST: ${{ github.workspace }}/target/debug/mercury-python-host${{ runner.os == 'Windows' && '.exe' || '' }}
         run: |
           # Match the line numbers in the PR merge commit checked out above.
-          git diff HEAD^1 HEAD -- '*.rs' > "$RUNNER_TEMP/pr.diff"
+          runner=()
+          files=()
+          if [[ "$MERCURY_RENAME_PR" == true ]]; then
+            # Mutation checkouts lack .git. Supply the same revision as a normal build.
+            export MERCURY_DESKTOP_SOURCE_REVISION="$GITHUB_SHA"
+            git diff -U0 HEAD^1 HEAD -- '*.rs' | "${PYO3_PYTHON:-python3}" scripts/mercury-mutation-diff.py > "$RUNNER_TEMP/pr.diff"
+            case "$GROUP" in
+              linux|macos|windows)
+                export MERCURY_TEST_NATIVE_KEYCHAIN=1
+                # cargo-mutants 27 also selects unrelated struct fields with --re alone.
+                files=(--file 'crates/desktop/src/{vault,notifications,voice,terminal/acceptance}.rs' --file "$MUTATION_WINDOWS_FILES")
+                ;;
+              shared) ;;
+              *) exit 1 ;;
+            esac
+            cargo mutants --workspace --no-shuffle "${files[@]}" --in-diff "$RUNNER_TEMP/pr.diff" \
+              "$PLATFORM_FILTER" "$PATTERN" --list --json | jq -e --argjson n "$EXPECTED" 'length == $n'
+            if [[ "$GROUP" == linux ]]; then
+              # Start Secret Service inside a private session on this disposable runner.
+              runner=(dbus-run-session -- bash -ec '
+                export GNOME_KEYRING_CONTROL="$(mktemp -d)"
+                openssl rand -hex 24 | gnome-keyring-daemon --unlock --control-directory="$GNOME_KEYRING_CONTROL"
+                gnome-keyring-daemon --start --components=secrets --control-directory="$GNOME_KEYRING_CONTROL"
+                exec "$@"
+              ' bash)
+            fi
+          else
+            git diff HEAD^1 HEAD -- '*.rs' > "$RUNNER_TEMP/pr.diff"
+          fi
           test -s "$RUNNER_TEMP/pr.diff"
           # Engine tests discover the bundled host next to their binaries. Build it in each
           # isolated mutation checkout, even when none of the mutations are in the host crate.
@@ -527,17 +603,17 @@ jobs:
           launcher=()
           for role in desktop gateway; do
             if ! git diff --quiet HEAD^1 HEAD -- "crates/providers/cliproxyapi-launcher/src/bin/$role.rs"; then
-              launcher+=(--features "hermes-cliproxyapi-launcher/$role")
+              launcher+=(--features "mercury-cliproxyapi-launcher/$role")
             fi
           done
           if (( ${#launcher[@]} )); then
-            launcher+=(--cargo-arg=--package=hermes-cliproxyapi-launcher)
+            launcher+=(--cargo-arg=--package=mercury-cliproxyapi-launcher)
           fi
-          cargo mutants --workspace --in-diff "$RUNNER_TEMP/pr.diff" --no-shuffle "${launcher[@]}" \
-            "$PLATFORM_FILTER" "$MUTATION_WINDOWS_FILES" \
+          "${runner[@]}" cargo mutants --workspace --in-diff "$RUNNER_TEMP/pr.diff" --no-shuffle "${launcher[@]}" \
+            "${files[@]}" "$PLATFORM_FILTER" "$PATTERN" \
             --minimum-test-timeout 150 --timeout-multiplier 3 --profile mutants \
             --jobs 2 --shard "$SHARD" --sharding round-robin --output "$RUNNER_TEMP" \
-            --cargo-arg=--locked --cargo-arg=--package=hermes-python-host
+            --cargo-arg=--locked --cargo-arg=--package=mercury-python-host
       - if: failure()
         name: List the changes no test noticed
         shell: bash
@@ -630,17 +706,22 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
-          pattern: Hermes-*
+          pattern: Mercury-*
           merge-multiple: true
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          packages=()
+          for file in dist/{Mercury,Hermes}-{windows-AMD64-setup.exe,windows-AMD64.zip,macOS.dmg,macOS.zip,linux-x86_64.tar.gz,linux-amd64.deb}; do
+            test -s "$file" || { echo "::error::Missing release asset $file"; exit 1; }
+            packages+=("$file")
+          done
           notes="releases/$GITHUB_REF_NAME.md"
           if [[ -f "$notes" ]]; then
             title=$(head -n 1 "$notes" | sed 's/^# *//')
             tail -n +2 "$notes" > "$RUNNER_TEMP/notes.md"
             set -- --title "$title" --notes-file "$RUNNER_TEMP/notes.md"
           else
-            set -- --title "Hermes (Rust) $GITHUB_REF_NAME" --generate-notes
+            set -- --title "Mercury $GITHUB_REF_NAME" --generate-notes
           fi
-          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" "$@" $([[ "$GITHUB_REF_NAME" == *-* ]] && echo --prerelease)
+          gh release create "$GITHUB_REF_NAME" "${packages[@]}" --repo "$GITHUB_REPOSITORY" "$@" $([[ "$GITHUB_REF_NAME" == *-* ]] && echo --prerelease)

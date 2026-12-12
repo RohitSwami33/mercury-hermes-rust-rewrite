@@ -1,7 +1,7 @@
-"""Serve one Python Hermes plugin's tools over MCP stdio for the native desktop.
+"""Serve one upstream Python plugin's tools over MCP stdio for the native desktop.
 
-Run with the installed Hermes interpreter: ``python -I bridge.py <hermes-agent root> <plugin dir> [<packages dir>]``.
-The plugin is loaded by Hermes's own PluginManager (so its register(ctx), config and plugin-host
+Run with the installed upstream interpreter: ``python -I bridge.py <hermes-agent root> <plugin dir> [<packages dir>]``.
+The plugin is loaded by the upstream PluginManager (so its register(ctx), config and plugin-host
 isolation behave as in the Python agent) and the tools it registered are listed and dispatched
 through tools.registry. stdout carries the protocol; anything a plugin prints goes to stderr.
 """
@@ -17,13 +17,16 @@ def add_compatible_packages(directory):
     suffix = sysconfig.get_config_var("EXT_SUFFIX")
     if sys.implementation.name != "cpython" or not suffix:
         return
-    try:
-        with (Path(directory) / ".hermes-python-abi").open(encoding="ascii") as marker:
-            embedded_suffix = marker.read(256)
-    except (OSError, UnicodeError):
-        return
-    if embedded_suffix == suffix:
-        sys.path.insert(0, directory)
+    for name in (".mercury-python-abi", ".hermes-python-abi"):
+        try:
+            with (Path(directory) / name).open(encoding="ascii") as marker:
+                if marker.read(256) == suffix:
+                    sys.path.insert(0, directory)
+                return
+        except FileNotFoundError:
+            continue
+        except (OSError, UnicodeError):
+            return
 
 
 def main() -> int:

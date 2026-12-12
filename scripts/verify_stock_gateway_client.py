@@ -1,14 +1,14 @@
-"""Opt-in Windows interoperability smoke for the pinned stock Hermes GatewayClient.
+"""Opt-in Windows interoperability smoke for the pinned stock GatewayClient.
 
 Run from the rewrite repo with the stock checkout containing commit caafe538:
-  <installed-Hermes-python.exe> scripts/verify_stock_gateway_client.py --source-checkout C:\\!bin\\workspace\\hermes-agent --gateway-exe <integrated-hermes-gateway.exe>
+  <installed-agent-python.exe> scripts/verify_stock_gateway_client.py --source-checkout C:\\!bin\\workspace\\hermes-agent --gateway-exe <integrated-mercury-gateway.exe>
 
-The script archives the pinned stock source into a temporary directory under ignored target/, starts the local Rust
+The script archives the pinned stock source into a temporary directory, starts the local Rust
 gateway and an in-process deterministic OpenAI-compatible mock, then drives a manual approval,
 disconnect/reconnect, retry, and history read through the stock Python client module.
 
 The fixture starts the integrated Rust gateway owner with an isolated HERMES_HOME and
-HERMES_RUST_DATA_DIR, then uses the stock runtime discovery, Windows control pipe, one-use ticket,
+MERCURY_DATA_DIR, then uses the stock runtime discovery, Windows control pipe, one-use ticket,
 and connect_gateway path without monkeypatches.
 """
 from __future__ import annotations
@@ -103,8 +103,8 @@ async def _next_event(client, event_type: str, timeout_seconds: float = 20):
 
 
 async def _exercise(gateway_client, profile_home: Path, temp_root: Path) -> dict:
-    os.environ["HERMES_HOME"] = str(temp_root / "hermes-home")
-    os.environ["HERMES_RUST_DATA_DIR"] = str(profile_home)
+    os.environ["HERMES_HOME"] = str(temp_root / "mercury-home")
+    os.environ["MERCURY_DATA_DIR"] = str(profile_home)
     from hermes_cli.gateway_runtime import ensure_gateway_runtime
 
     discovery = await asyncio.to_thread(
@@ -186,11 +186,11 @@ def _start_gateway(gateway_exe: Path, data_dir: Path, provider_url: str):
     env_names = ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "LOCALAPPDATA", "APPDATA", "USERPROFILE")
     env = {name: os.environ[name] for name in env_names if name in os.environ}
     env.update(
-        HERMES_RUST_BASE_URL=provider_url,
-        HERMES_RUST_MODEL="fixture-model",
-        HERMES_RUST_API_KEY="local-fixture-key",
+        MERCURY_BASE_URL=provider_url,
+        MERCURY_MODEL="fixture-model",
+        MERCURY_API_KEY="local-fixture-key",
         HERMES_HOME=str(data_dir),
-        HERMES_RUST_DATA_DIR=str(data_dir),
+        MERCURY_DATA_DIR=str(data_dir),
     )
     process = subprocess.Popen(
         [
@@ -241,7 +241,6 @@ def main() -> int:
     parser.add_argument("--source-checkout", type=Path, required=True)
     parser.add_argument("--gateway-exe", type=Path, required=True)
     args = parser.parse_args()
-    repo_root = Path(__file__).resolve().parents[1]
     gateway_exe = args.gateway_exe.resolve()
     if not gateway_exe.is_file():
         raise SystemExit(f"Rust gateway executable not found: {gateway_exe}")
@@ -251,12 +250,10 @@ def main() -> int:
     provider = ThreadingHTTPServer(("127.0.0.1", 0), ProviderHandler)
     provider_thread = threading.Thread(target=provider.serve_forever, daemon=True)
     provider_thread.start()
-    ignored_target = repo_root / "target"
-    ignored_target.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="herdr-stock-gateway-", dir=ignored_target) as temp:
+    with tempfile.TemporaryDirectory(prefix="stock-gateway-") as temp:
         temp_root = Path(temp)
         gateway_client = _import_pinned_gateway_client(args.source_checkout.resolve(), temp_root)
-        profile_home = temp_root / "hermes-home"
+        profile_home = temp_root / "mercury-home"
         profile_home.mkdir()
         (profile_home / "agent-settings.json").write_text('{"approval_mode":"manual"}\n', encoding="utf-8")
         process = None

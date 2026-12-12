@@ -47,7 +47,7 @@ fn needs_recovery(directory: &Path, hosted_rooms: bool) -> Result<bool> {
     if settings.channel_route.is_some() || settings.is_telegram_session() {
         return Ok(false);
     }
-    let (_, authority) = hermes_engine::read_conversation(directory)?;
+    let (_, authority) = mercury_engine::read_conversation(directory)?;
     let Some(authority) = authority
         .map(serde_json::from_value::<Authority>)
         .transpose()?

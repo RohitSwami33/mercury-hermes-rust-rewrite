@@ -1,9 +1,9 @@
 use super::address::{Destination, actor_id, chat_id};
-use hermes_gateway_core::messaging::{
+use mercury_gateway_core::messaging::{
     ActorKind, Command, Control, InboundBody, InboundEvent, Message, Room, RoomKind, Sender,
     SpokenReplyChange, SpokenReplyMode,
 };
-use hermes_telegram::telegram::Bot;
+use mercury_telegram::telegram::Bot;
 use regex::RegexSet;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -174,7 +174,7 @@ pub(super) fn message(
     if text.is_empty() && files.is_empty() {
         return None;
     }
-    if text.len() > hermes_gateway_core::messaging::runtime::MAX_TEXT {
+    if text.len() > mercury_gateway_core::messaging::runtime::MAX_TEXT {
         return None;
     }
     let body = if edited && !text.is_empty() && files.is_empty() {
@@ -324,7 +324,7 @@ fn command(text: &str, username: &str) -> Option<InboundBody> {
                 input: input.trim().to_owned(),
             }
         }
-        "mute" => Command::Mute { change: hermes_gateway_core::messaging::MuteChange::parse(argument) },
+        "mute" => Command::Mute { change: mercury_gateway_core::messaging::MuteChange::parse(argument) },
         "voice" => Command::SpokenReplies {
             change: match argument {
                 "on" => SpokenReplyChange::Set(SpokenReplyMode::Always),

@@ -178,6 +178,7 @@ pub(crate) enum LiveRefusal {
 /// The birth a live proof compares against for `pid`, in the form a worker
 /// reports: Linux monotonic seconds since boot (never re-anchored by a
 /// `btime` step, upstream `worker_birth`), macOS and Windows epoch seconds.
+#[cfg(test)]
 pub(crate) fn live_birth(pid: u32) -> Option<f64> {
     #[cfg(target_os = "linux")]
     {
@@ -1190,9 +1191,9 @@ fn empty_payload(payload: &Value) -> Result<(), RpcError> {
 /// history snapshot the handler took. Runs inside the registry lock on a
 /// blocking thread; refusals here commit no receipt.
 fn worker_effect(
-    library: &hermes_library::Library,
+    library: &mercury_library::Library,
     session_id: &str,
-    turns: &[hermes_engine::Turn],
+    turns: &[mercury_engine::Turn],
     context: &EffectContext,
     operation: &str,
     payload: &Value,
@@ -1220,7 +1221,7 @@ fn worker_effect(
 /// over the catalog bound) is the receipt `value: false` with its candidate,
 /// upstream's title-store refusal shape, never an error.
 fn worker_title_effect(
-    library: &hermes_library::Library,
+    library: &mercury_library::Library,
     session_id: &str,
     payload: &Value,
 ) -> Result<Value, RpcError> {
@@ -1263,7 +1264,7 @@ fn split_numbered(title: &str) -> (String, Option<u64>) {
 /// receipted `title_candidate` of a running execution on the session
 /// authorizes the dedupe, as upstream.
 fn worker_next_title_effect(
-    library: &hermes_library::Library,
+    library: &mercury_library::Library,
     session_id: &str,
     context: &EffectContext,
     payload: &Value,
@@ -1329,13 +1330,13 @@ fn worker_next_title_effect(
 
 /// Upstream `classify_session_status` over Mercury's newest row: the last
 /// entry of the last turn, or its prompt row when the turn has no entries.
-fn lifecycle_value(turns: &[hermes_engine::Turn]) -> &'static str {
+fn lifecycle_value(turns: &[mercury_engine::Turn]) -> &'static str {
     let Some(turn) = turns.last() else {
         return "empty";
     };
     let finish: Option<&str> = match &turn.status {
-        hermes_engine::Status::Failed(_) => Some("error"),
-        hermes_engine::Status::Interrupted => Some("interrupted"),
+        mercury_engine::Status::Failed(_) => Some("error"),
+        mercury_engine::Status::Interrupted => Some("interrupted"),
         _ => None,
     };
     match finish {
@@ -1357,7 +1358,7 @@ fn lifecycle_value(turns: &[hermes_engine::Turn]) -> &'static str {
 
 /// The newest conversation role excluding system/meta rows, which Mercury
 /// history never carries as entries.
-fn tail_role_value(turns: &[hermes_engine::Turn]) -> Option<&'static str> {
+fn tail_role_value(turns: &[mercury_engine::Turn]) -> Option<&'static str> {
     let turn = turns.last()?;
     match turn.entries.last() {
         Some(Entry::User { .. }) => Some("user"),

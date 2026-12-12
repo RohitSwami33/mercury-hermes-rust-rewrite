@@ -48,8 +48,8 @@ def check(metadata: dict) -> tuple[int, int, list[str]]:
     for name, package in packages.items():
         for dependency in package["dependencies"]:
             target_name = dependency["name"]
-            if target_name in PYTHON_FFI and name != "hermes-python-host":
-                findings.add(f"{name}: only hermes-python-host can declare {target_name}")
+            if target_name in PYTHON_FFI and name != "mercury-python-host":
+                findings.add(f"{name}: only mercury-python-host can declare {target_name}")
             if dependency["kind"] == "dev":
                 continue
             local_path = dependency.get("path")

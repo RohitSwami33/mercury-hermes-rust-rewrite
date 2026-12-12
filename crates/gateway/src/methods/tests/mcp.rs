@@ -37,7 +37,7 @@ async fn status_derives_from_the_saved_connector_and_settings() {
     assert_eq!(empty["servers"], json!([]));
     assert!(empty["checked_at"].as_i64().is_some_and(|at| at > 0));
 
-    hermes_engine::connector::save(dir.path(), "http://127.0.0.1:1234/mcp", "", false).unwrap();
+    mercury_engine::connector::save(dir.path(), "http://127.0.0.1:1234/mcp", "", false).unwrap();
     let status = call("mcp.servers.status", json!({})).await.unwrap();
     let row = &status["servers"][0];
     assert_eq!(row["name"], "mcp");
@@ -64,7 +64,7 @@ async fn test_probes_the_connector_with_a_real_handshake() {
     let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
 
     let url = fixture_mcp_server().await;
-    hermes_engine::connector::save(dir.path(), &url, "", false).unwrap();
+    mercury_engine::connector::save(dir.path(), &url, "", false).unwrap();
     for params in [json!({"name":"mcp"}), json!({"name":"mcp","refresh":true})] {
         let tested = call("mcp.servers.test", params).await.unwrap();
         assert_eq!(tested["ok"], true, "{tested}");
@@ -86,7 +86,7 @@ async fn test_reports_transport_failure_and_unknown_servers() {
     let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
 
     // Nothing listens on port 1: a precise failure, never a fake success.
-    hermes_engine::connector::save(dir.path(), "http://127.0.0.1:1/mcp", "", false).unwrap();
+    mercury_engine::connector::save(dir.path(), "http://127.0.0.1:1/mcp", "", false).unwrap();
     let tested = call("mcp.servers.test", json!({"name":"mcp"})).await.unwrap();
     assert_eq!(tested["ok"], false);
     assert_eq!(tested["tools"], json!([]));
@@ -104,7 +104,7 @@ async fn test_reports_transport_failure_and_unknown_servers() {
 
 #[tokio::test]
 async fn plugin_servers_report_status_and_refuse_a_named_probe() {
-    use hermes_engine::plugins::{CatalogEntry, Installed, PluginProvenance, PluginSource};
+    use mercury_engine::plugins::{CatalogEntry, Installed, PluginProvenance, PluginSource};
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let checkout = root.join("plugins/portable-fixture");

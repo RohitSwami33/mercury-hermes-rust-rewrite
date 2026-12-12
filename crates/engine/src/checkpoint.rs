@@ -677,7 +677,7 @@ fn verify_current(directory: &Dir, path: &Path, expected_hash: Option<&str>) -> 
     let actual_hash = current.as_ref().map(|text| hash(text.as_bytes()));
     ensure!(
         actual_hash.as_deref() == expected_hash,
-        "File changed after Hermes wrote it. Later edits were left untouched"
+        "File changed after Mercury wrote it. Later edits were left untouched"
     );
     Ok(())
 }
@@ -699,7 +699,7 @@ fn atomic_write(
 ) -> Result<()> {
     let parent = open_parent(directory, path)?;
     let destination = path.file_name().context("Invalid checkpoint file")?;
-    let name = format!(".hermes-rollback-{}.tmp", identifier());
+    let name = format!(".mercury-rollback-{}.tmp", identifier());
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     let mut file = parent.open_with(&name, &options)?;
@@ -917,12 +917,12 @@ mod tests {
     // running the capture guard's normal cleanup.
     #[test]
     fn interrupted_write_fixture() {
-        let Some(root) = std::env::var_os("HERMES_CHECKPOINT_TEST_ROOT") else { return; };
+        let Some(root) = std::env::var_os("MERCURY_CHECKPOINT_TEST_ROOT") else { return; };
         let root = PathBuf::from(root);
         let workspace = root.join("workspace");
         let store = Store::open(&root, 1).unwrap();
         let _token = store.capture(&workspace, Path::new("note.txt"), Some("before"), Some("after")).unwrap();
-        if std::env::var("HERMES_CHECKPOINT_TEST_MODE").as_deref() == Ok("applied") {
+        if std::env::var("MERCURY_CHECKPOINT_TEST_MODE").as_deref() == Ok("applied") {
             fs::write(workspace.join("note.txt"), "after").unwrap();
         }
         std::process::exit(0);
@@ -931,8 +931,8 @@ mod tests {
     fn interrupt(root: &Path, mode: &str) {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "checkpoint::tests::interrupted_write_fixture"])
-            .env("HERMES_CHECKPOINT_TEST_ROOT", root)
-            .env("HERMES_CHECKPOINT_TEST_MODE", mode)
+            .env("MERCURY_CHECKPOINT_TEST_ROOT", root)
+            .env("MERCURY_CHECKPOINT_TEST_MODE", mode)
             .stdout(std::process::Stdio::null())
             .status().unwrap();
         assert!(status.success());

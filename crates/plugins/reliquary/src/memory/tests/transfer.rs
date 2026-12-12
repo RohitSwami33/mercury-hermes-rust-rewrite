@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn copied_source_move_checks_ownership_and_replays_only_the_exact_receipt() -> Result<()> {
     let temp = tempfile::tempdir()?;
-    let library = hermes_library::Library::open(temp.path().join("profile"))?;
+    let library = mercury_library::Library::open(temp.path().join("profile"))?;
     let workspace = temp.path().join("workspace");
     fs::create_dir(&workspace)?;
     let project = library.add_project(&workspace)?;
@@ -34,7 +34,7 @@ fn copied_source_move_checks_ownership_and_replays_only_the_exact_receipt() -> R
         "input_type_handling":"shared"
     }))?;
     memory.check_move_source(&from, &to, chat)?;
-    let scope = HermesCopyScope::new(from.profile_id.clone(), chat.clone())?;
+    let scope = CopyScope::new(from.profile_id.clone(), chat.clone())?;
     assert!(reader.read_hermes_copy_source(source, &scope, head, &message, &message)?.is_some());
     let moved = memory.move_source(&from, &to, chat, head, "transfer")?;
     assert!(reader.read_hermes_copy_source(source, &scope, head, &message, &message)?.is_none());

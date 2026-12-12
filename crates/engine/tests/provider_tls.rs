@@ -5,7 +5,7 @@ use axum::{
 };
 use axum_server::tls_rustls::RustlsConfig;
 use futures_util::stream;
-use hermes_engine::{CancellationToken, Config, Entry, Session, Status};
+use mercury_engine::{CancellationToken, Config, Entry, Session, Status};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use serde_json::{Value, json};
 use std::{
@@ -205,7 +205,7 @@ async fn ssl_cert_file_controls_native_provider_https_and_keeps_hostname_verific
     {
         let _env = SslCertFileGuard::set(None);
         assert!(
-            hermes_engine::models::discover(good_config.clone())
+            mercury_engine::models::discover(good_config.clone())
                 .await
                 .is_err(),
             "private CA should be refused when SSL_CERT_FILE is absent"
@@ -221,7 +221,7 @@ async fn ssl_cert_file_controls_native_provider_https_and_keeps_hostname_verific
     {
         let _env = SslCertFileGuard::set(Some(Path::new("   ")));
         assert!(
-            hermes_engine::models::discover(good_config.clone())
+            mercury_engine::models::discover(good_config.clone())
                 .await
                 .is_err(),
             "blank SSL_CERT_FILE should behave like unset"
@@ -231,7 +231,7 @@ async fn ssl_cert_file_controls_native_provider_https_and_keeps_hostname_verific
     // Configured SSL_CERT_FILE: both discovery and inference succeed against the fixture CA.
     {
         let _env = SslCertFileGuard::set(Some(&ca_path));
-        let catalog = hermes_engine::models::discover(good_config.clone())
+        let catalog = mercury_engine::models::discover(good_config.clone())
             .await
             .expect("discovery should trust fixture CA from SSL_CERT_FILE");
         assert!(
@@ -243,7 +243,7 @@ async fn ssl_cert_file_controls_native_provider_https_and_keeps_hostname_verific
 
         // Wrong hostname is STILL refused even though the CA is trusted.
         assert!(
-            hermes_engine::models::discover(wrong_config.clone())
+            mercury_engine::models::discover(wrong_config.clone())
                 .await
                 .is_err(),
             "wrong hostname must still be refused when CA is trusted"
@@ -259,7 +259,7 @@ async fn ssl_cert_file_controls_native_provider_https_and_keeps_hostname_verific
     {
         let missing = dir.path().join("does-not-exist.pem");
         let _env = SslCertFileGuard::set(Some(&missing));
-        let err = hermes_engine::models::discover(good_config.clone())
+        let err = mercury_engine::models::discover(good_config.clone())
             .await
             .unwrap_err()
             .to_string();
@@ -274,7 +274,7 @@ async fn ssl_cert_file_controls_native_provider_https_and_keeps_hostname_verific
         let invalid = dir.path().join("invalid.pem");
         std::fs::write(&invalid, "not a pem certificate").unwrap();
         let _env = SslCertFileGuard::set(Some(&invalid));
-        let err = hermes_engine::models::discover(good_config.clone())
+        let err = mercury_engine::models::discover(good_config.clone())
             .await
             .unwrap_err()
             .to_string();
@@ -293,7 +293,7 @@ async fn ssl_cert_file_controls_native_provider_https_and_keeps_hostname_verific
         )
         .unwrap();
         let _env = SslCertFileGuard::set(Some(&bad_der));
-        let err = hermes_engine::models::discover(good_config.clone())
+        let err = mercury_engine::models::discover(good_config.clone())
             .await
             .unwrap_err()
             .to_string();
@@ -314,7 +314,7 @@ async fn ssl_cert_file_controls_native_provider_https_and_keeps_hostname_verific
         };
         let missing = dir.path().join("missing-for-http.pem");
         let _env = SslCertFileGuard::set(Some(&missing));
-        let catalog = hermes_engine::models::discover(http_config.clone())
+        let catalog = mercury_engine::models::discover(http_config.clone())
             .await
             .expect("plain-HTTP loopback discovery must ignore unavailable SSL_CERT_FILE");
         assert!(

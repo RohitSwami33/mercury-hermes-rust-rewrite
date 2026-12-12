@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn stock_refresh_keeps_the_live_suffix_and_continues_after_a_correction() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _) = Hermes::new();
+        let (mut app, _) = Mercury::new();
         let mut rows: Vec<_> = (0..100).map(|i| json!({"role":"user","content":"repeat",
             "display_metadata":{"submission_id":i.to_string()}})).collect();
         rows.extend([

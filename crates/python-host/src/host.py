@@ -180,7 +180,7 @@ _SDK_CONTRACT = {
     "unsupported": ["model_provider", "terminal_provider", "browser_provider",
                     "secret_store", "cron", "delegation", "desktop"],
 }
-# Roots of the stock Hermes package a plugin may import. Naming one in a compatibility result
+# Roots of the upstream package a plugin may import. Naming one in a compatibility result
 # tells an author the package targeted the upstream agent rather than this contract.
 _UPSTREAM_ROOTS = {"agent", "hermes_cli", "hermes_constants", "hermes_state"}
 class DuplicateContribution(ValueError):
@@ -259,7 +259,7 @@ def compatibility_note(exc, provided):
         f"{', '.join(accepted)}; it declares "
         f"{', '.join(contract['unsupported'])} unsupported. Stock modules available here: "
         f"{', '.join(provided) if provided else 'none'}. Target the contract, or run the plugin "
-        "through the installed Hermes agent."
+        "through the installed upstream agent."
     )
 
 
@@ -787,7 +787,7 @@ def install(target, requirements):
 
         suffix = sysconfig.get_config_var("EXT_SUFFIX")
         if sys.implementation.name == "cpython" and suffix:
-            marker_path = Path(target) / ".hermes-python-abi"
+            marker_path = Path(target) / ".mercury-python-abi"
             marker_path.unlink(missing_ok=True)
             with marker_path.open("x", encoding="ascii") as marker:
                 marker.write(suffix)

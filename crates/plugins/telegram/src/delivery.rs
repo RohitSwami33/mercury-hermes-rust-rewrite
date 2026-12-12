@@ -4,7 +4,7 @@ use super::{
     intake,
     updates::Tap,
 };
-use hermes_gateway_core::messaging::{
+use mercury_gateway_core::messaging::{
     ActorKind, Advance, Command, Control, DeliveryBody, DeliveryIntent, DeliveryPart,
     DeliveryResult, Disposition, Effect, EffectOperation, GatewayError, InboundBody, InboundEvent,
     Ingress, InvocationOutcome, Message, ModelMenuButton, PreparationFailure, Prompt, Response,
@@ -12,7 +12,7 @@ use hermes_gateway_core::messaging::{
     runtime::{blocking, db, now},
     storage, voice_codec,
 };
-use hermes_telegram::{Error, ErrorKind, Method, telegram::Upload};
+use mercury_telegram::{Error, ErrorKind, Method, telegram::Upload};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::Serialize;
 use serde_json::{Map, Value, json};

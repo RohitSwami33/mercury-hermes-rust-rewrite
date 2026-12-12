@@ -442,7 +442,7 @@ async fn wait_for_turn(
 }
 
 async fn turn_usage(dir: PathBuf, turn_index: Option<usize>) -> Option<Value> {
-    let records = tokio::task::spawn_blocking(move || hermes_engine::usage::read(&dir))
+    let records = tokio::task::spawn_blocking(move || mercury_engine::usage::read(&dir))
         .await
         .ok()?
         .ok()?;
@@ -522,7 +522,7 @@ fn seed_history(
     pairs: &[(String, String)],
 ) -> Result<(), ApiError> {
     for (index, (user, assistant)) in pairs.iter().enumerate() {
-        let turn = hermes_engine::Turn {
+        let turn = mercury_engine::Turn {
             attachments: Vec::new(),
             prompt: user.clone(),
             context: String::new(),

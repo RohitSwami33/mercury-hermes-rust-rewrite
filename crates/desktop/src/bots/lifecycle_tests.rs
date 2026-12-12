@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn refresh_requires_a_valid_bot_name_and_its_idle_chat() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let library = app.library.clone().unwrap();
         let bot = library
             .create_bot("Helper", "", "Instructions", "")
@@ -13,7 +13,7 @@ fn refresh_requires_a_valid_bot_name_and_its_idle_chat() {
         app.open_chat(library.bot_chat(&bot.name).unwrap());
         app.chat.ready = true;
         let _ = update(&mut app, Action::Edit(bot.name));
-        let eligible = |app: &Hermes| app.bots.form.as_ref().unwrap().refresh_profile(app);
+        let eligible = |app: &Mercury| app.bots.form.as_ref().unwrap().refresh_profile(app);
         assert_eq!(eligible(&app), Some(profile));
         app.running = true;
         assert_eq!(eligible(&app), None);
@@ -26,7 +26,7 @@ fn refresh_requires_a_valid_bot_name_and_its_idle_chat() {
 #[test]
 fn groups_remain_readable_and_deletable_after_the_last_bot_is_removed() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let library = app.library.as_ref().unwrap().clone();
         let bots: Vec<_> = ["First", "Second"]
             .into_iter()
@@ -40,19 +40,19 @@ fn groups_remain_readable_and_deletable_after_the_last_bot_is_removed() {
             .unwrap();
         let chat = library.group_chat(&group.id).unwrap();
         {
-            let mut session = hermes_engine::Session::open(&chat.directory).unwrap();
+            let mut session = mercury_engine::Session::open(&chat.directory).unwrap();
             session
-                .record_turn(hermes_engine::Turn {
+                .record_turn(mercury_engine::Turn {
                     context: String::new(),
                     attachments: vec![],
                     prompt: "Keep this discussion".into(),
                     model: "fixture".into(),
-                    entries: vec![hermes_engine::Entry::Assistant {
+                    entries: vec![mercury_engine::Entry::Assistant {
                         continuation: None,
                         text: "Saved discussion".into(),
                         calls: vec![],
                     }],
-                    status: hermes_engine::Status::Complete,
+                    status: mercury_engine::Status::Complete,
                     message_times: vec![],
                 })
                 .unwrap();
@@ -71,7 +71,7 @@ fn groups_remain_readable_and_deletable_after_the_last_bot_is_removed() {
         let _ = update(&mut app, Action::OpenGroup(group.id.clone()));
         assert_eq!(app.current.as_ref().unwrap().id, chat.id);
         assert_eq!(
-            hermes_engine::read_history(&chat.directory).unwrap().turns[0].prompt,
+            mercury_engine::read_history(&chat.directory).unwrap().turns[0].prompt,
             "Keep this discussion"
         );
         let _ = update(&mut app, Action::DeleteGroup(group.id));

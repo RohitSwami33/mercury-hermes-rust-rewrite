@@ -1,5 +1,5 @@
-//! Hermes plugin lifecycle hooks around each tool call, for servers that declare them
-//! (Python plugins in hermes-python-host). Same contracts as the Python agent:
+//! Mercury plugin lifecycle hooks around each tool call, for servers that declare them
+//! (Python plugins in mercury-python-host). Same contracts as the Python agent:
 //! - `pre_tool_call(tool_name, args, tool_call_id)`: `{"action": "block", "message"}` (or the
 //!   `{"decision": "block", "reason"}` shape) stops the call; anything else lets it run. A hook
 //!   server that fails blocks the call (the Python agent fails this policy hook closed).

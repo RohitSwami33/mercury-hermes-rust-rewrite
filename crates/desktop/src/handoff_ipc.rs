@@ -80,10 +80,10 @@ mod tests {
         let args = |list: &[&str]| list.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>().into_iter();
         let first = "mercury://gateway-sign-in?request=first";
         let second = "mercury://gateway-sign-in?request=second";
-        assert_eq!(argument_link(args(&["hermes", first, second])).as_deref(), Some(first));
-        assert_eq!(sign_in_argument(args(&["hermes", first, second])), first);
-        assert_eq!(sign_in_argument(args(&["hermes", first, LAUNCH])), "");
-        assert_eq!(sign_in_argument(args(&["hermes"])), "");
+        assert_eq!(argument_link(args(&["mercury", first, second])).as_deref(), Some(first));
+        assert_eq!(sign_in_argument(args(&["mercury", first, second])), first);
+        assert_eq!(sign_in_argument(args(&["mercury", first, LAUNCH])), "");
+        assert_eq!(sign_in_argument(args(&["mercury"])), "");
     }
 
     #[test]
@@ -102,10 +102,10 @@ mod tests {
 
     #[tokio::test]
     async fn launch_restores_the_existing_window_after_boot_without_changing_the_chat() {
-        use crate::{Hermes, Message, Screen};
+        use crate::{Mercury, Message, Screen};
         use iced::futures::StreamExt;
         if !crate::interaction_tests::in_isolated_profile() { return; }
-        let (mut app, _) = Hermes::new();
+        let (mut app, _) = Mercury::new();
         app.screen = Screen::Starmap;
         let root = app.library.as_ref().unwrap().root().to_owned();
         let main = app.webview.window.unwrap();

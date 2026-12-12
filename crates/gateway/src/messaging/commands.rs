@@ -275,7 +275,7 @@ pub struct FetchAction {
 impl Ingress {
     /// Whether this profile advertises and accepts the CPA operator command.
     pub fn cpa_command_enabled(&self) -> bool {
-        hermes_engine::models::cliproxyapi_command_enabled(self.root())
+        mercury_engine::models::cliproxyapi_command_enabled(self.root())
     }
 
     pub fn commands(

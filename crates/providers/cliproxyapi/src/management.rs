@@ -419,7 +419,7 @@ async fn fetch(client: &Client, root: &Url, key: &str) -> Result<Management, Rea
         remaining: MAX_CALLS,
         deadline: Instant::now() + BUDGET,
     };
-    let url = |path: &str| hermes_engine::cliproxyapi::url(root, path);
+    let url = |path: &str| mercury_engine::cliproxyapi::url(root, path);
     let (paths, listing) = match pass.get(url(V8.credentials), MANAGEMENT_BYTES).await {
         Err(ReadError::Http(StatusCode::NOT_FOUND)) => {
             (&V0, pass.get(url(V0.credentials), MANAGEMENT_BYTES).await?)

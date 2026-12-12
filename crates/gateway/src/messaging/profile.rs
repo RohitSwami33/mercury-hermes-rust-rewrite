@@ -538,7 +538,7 @@ impl Store {
         value
             .as_deref()
             .map(|text| {
-                EnrollmentCredential::new(hermes_engine::secret::unseal(text)?).map_err(Into::into)
+                EnrollmentCredential::new(mercury_engine::secret::unseal(text)?).map_err(Into::into)
             })
             .transpose()
     }

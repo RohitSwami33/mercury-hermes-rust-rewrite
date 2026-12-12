@@ -2,8 +2,8 @@
 
 use super::{Authority, Entry, History, SessionSummary, Settings, Status, Value, fs, json};
 use anyhow::{Context, Result};
-use hermes_engine::memory_capture::{contains_inline_data, redact_source_text};
-use hermes_library::SessionSource;
+use mercury_engine::memory_capture::{contains_inline_data, redact_source_text};
+use mercury_library::SessionSource;
 
 const MAX_ROWS: usize = 128;
 const MAX_BYTES: usize = 96 * 1024;
@@ -119,7 +119,7 @@ pub(super) fn project_session(
         SessionSource::Native if summary.bot.is_some() => "subagent",
         SessionSource::Native => settings.source.as_str(),
         SessionSource::LegacyRust => "recovered",
-        SessionSource::Hermes { .. } => "import",
+        SessionSource::Upstream { .. } => "import",
     };
     let original = matches!(summary.source, SessionSource::Native)
         && matches!(

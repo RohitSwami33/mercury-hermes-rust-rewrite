@@ -2,11 +2,11 @@
 //! (Local · Remote · Hermes Cloud · SSH), the remote URL and session token,
 //! SSH host details with ~/.ssh/config aliases, saved connections, tests and
 //! diagnostics. Tests are real: the remote test calls the gateway's
-//! `/api/status`, the SSH test runs `ssh` and asks the remote `hermes --version`.
-use super::{Hermes, Message, credential_files, gateway_oauth::{self, Status}, gateway_registry::{Gateway, Registry, MAX_LABEL}, settings, ui};
+//! `/api/status`, the SSH test runs `ssh` and checks the remote agent's version.
+use super::{Mercury, Message, credential_files, gateway_oauth::{self, Status}, gateway_registry::{Gateway, Registry, MAX_LABEL}, settings, ui};
 use crate::appearance::text;
 use iced::{Alignment, Color, Element, Fill, Length, Task, widget::{Space, button, column, container, pick_list, row, text_input}};
-use hermes_engine::secret;
+use mercury_engine::secret;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -16,7 +16,7 @@ pub(super) enum Mode { #[default] Local, Remote, Cloud, Ssh }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub(super) struct Ssh { pub host: String, pub user: String, pub port: String, pub key: String, pub hermes_path: String, pub profile: String }
+pub(super) struct Ssh { pub host: String, pub user: String, pub port: String, pub key: String, #[serde(alias = "hermes_path")] pub agent_path: String, pub profile: String }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -36,14 +36,14 @@ pub(super) struct Config {
 
 #[derive(Clone, Debug)]
 pub(super) enum Action {
-    Mode(Mode), Url(String), Token(String), TlsCa(String), Host(String), User(String), Port(String), Key(String), HermesPath(String), RemoteProfile(String),
+    Mode(Mode), Url(String), Token(String), TlsCa(String), Host(String), User(String), Port(String), Key(String), AgentPath(String), RemoteProfile(String),
     Save, TestRemote, TestSsh, ConnectSsh, SshConnected(uuid::Uuid, Result<super::ssh_tunnel::Tunnel, String>), DisconnectSsh, Tested(u64, Result<String, String>), SaveAs(String), SaveNamed,
     UseSaved(String), ConnectSaved(String), DisconnectSaved(String), ConnectedSaved(String, String, Result<(), String>), RemoveSaved(String), TestSaved(String),
     RenameStart(String), RenameInput(String), RenameCommit, RenameCancel,
     Filter(String),
     OpenLogs,
     GatewaySignIn(String), GatewaySignedIn(uuid::Uuid, String, Result<(), String>), GatewaySignOut, GatewaySignedOut(String, Result<(), String>), CopyEnrollmentCode, HandoffUri(String), HandoffApprove, HandoffApproved(String, Result<(), String>), AskResetGatewaySignIns(bool), ResetUnreadableGatewaySignIns,
-    CloudDiscover(Option<String>), CloudLoaded(u64, Result<hermes_engine::portal::CloudDiscovery, String>), CloudConnect(String), StockProfile(String),
+    CloudDiscover(Option<String>), CloudLoaded(u64, Result<mercury_engine::portal::CloudDiscovery, String>), CloudConnect(String), StockProfile(String),
     ProviderLoad, ProviderLoaded(u64, Result<serde_json::Value, String>),
     ProviderBaseUrl(String), ProviderModel(String), ProviderApiKey(String),
     ProviderSave, ProviderSaved(u64, Result<serde_json::Value, String>),
@@ -54,7 +54,7 @@ pub(super) struct ProviderForm {
     base_url: String,
     model: String,
     api_key: String,
-    kind: hermes_engine::ProviderKind,
+    kind: mercury_engine::ProviderKind,
     protocol: Option<String>,
     api_base_url: Option<String>,
     reasoning_field: Option<String>,
@@ -73,7 +73,7 @@ impl Default for ProviderForm {
             base_url: String::new(),
             model: String::new(),
             api_key: String::new(),
-            kind: hermes_engine::ProviderKind::default(),
+            kind: mercury_engine::ProviderKind::default(),
             protocol: None,
             api_base_url: None,
             reasoning_field: None,
@@ -110,7 +110,7 @@ pub(super) struct State {
     pub tunnel: Option<super::ssh_tunnel::Tunnel>, connecting: bool,
     signing_in: bool, confirm_reset: bool, pub(super) handoff_uri: String,
     pending_enrollment: Option<(String, String)>,
-    cloud: Option<Result<hermes_engine::portal::CloudDiscovery, String>>, cloud_loading: bool, cloud_org: Option<String>,
+    cloud: Option<Result<mercury_engine::portal::CloudDiscovery, String>>, cloud_loading: bool, cloud_org: Option<String>,
     pub stock_profiles: Vec<super::remote::StockProfile>,
     stock_profile: Option<String>,
     provider: ProviderForm, provider_revision: u64,
@@ -481,7 +481,7 @@ async fn test_remote(url: String, token: String, tls_ca: String) -> Result<Strin
     }
     let body: serde_json::Value = response.json().await.unwrap_or_default();
     let version = body["version"].as_str().or_else(|| body["hermes_version"].as_str()).unwrap_or_default();
-    Ok(format!("Connected to {base}{}", if version.is_empty() { String::new() } else { format!(" · Hermes {version}") }))
+    Ok(format!("Connected to {base}{}", if version.is_empty() { String::new() } else { format!(" · {version}") }))
 }
 
 fn provider_set_body(form: &ProviderForm) -> serde_json::Value {
@@ -531,14 +531,11 @@ fn provider_status(form: &mut ProviderForm, value: &serde_json::Value, note: &st
     form.result = Some(Ok(note.to_owned()));
 }
 
-/// The remote probe. The Hermes path is quoted as the tunnel launch quotes it, so the probe tests
-/// the same command: a path with spaces works, and nothing in it runs as another command.
-fn probe_script(hermes_path: &str) -> String {
-    let hermes = if hermes_path.trim().is_empty() { "\"$(command -v hermes || echo $HOME/.local/bin/hermes)\"".to_owned() } else { super::ssh_tunnel::quoted(hermes_path.trim()) };
-    format!("uname -sm; {hermes} --version 2>&1 | head -1")
+fn probe_script(ssh: &Ssh) -> String {
+    format!("uname -sm; {} --version 2>&1 | head -1", super::ssh_tunnel::agent_command(ssh))
 }
 
-/// ssh into the host and look for Hermes, like the desktop's SSH probe.
+/// ssh into the host and look for the agent, like the desktop's SSH probe.
 fn test_ssh(ssh: Ssh) -> Result<String, String> {
     let host = ssh.host.trim();
     if host.is_empty() { return Err("Enter an SSH host before connecting.".into()); }
@@ -549,7 +546,7 @@ fn test_ssh(ssh: Ssh) -> Result<String, String> {
     command.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "StrictHostKeyChecking=accept-new"]);
     if !ssh.port.trim().is_empty() { command.args(["-p", ssh.port.trim()]); }
     if !ssh.key.trim().is_empty() { command.args(["-i", ssh.key.trim()]); }
-    command.arg("--").arg(&target).arg(probe_script(&ssh.hermes_path));
+    command.arg("--").arg(&target).arg(probe_script(&ssh));
     let output = command.output().map_err(|_| "ssh is not available on this computer.".to_owned())?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     if !output.status.success() && stdout.trim().is_empty() {
@@ -562,12 +559,12 @@ fn test_ssh(ssh: Ssh) -> Result<String, String> {
     let platform = lines.next().unwrap_or("unknown").trim().to_owned();
     let version = lines.next().unwrap_or_default().trim();
     if version.is_empty() || version.contains("not found") || version.contains("No such file") {
-        return Err(format!("Reachable: {host} ({platform}), but Hermes was not found. Set the Hermes path."));
+        return Err(format!("Reachable: {host} ({platform}), but the remote agent was not found. Set the agent path."));
     }
-    Ok(format!("Reachable: {host} ({platform}) — Hermes found · {version}"))
+    Ok(format!("Reachable: {host} ({platform}) — Agent found · {version}"))
 }
 
-pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
+pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
     let Some(root) = app.library.as_ref().map(|l| l.root().to_owned()) else { return Task::none() };
     if let Action::ConnectSaved(id) = &action {
         let Some(saved) = app.connections.config.registry.get(id).cloned() else { return Task::none() };
@@ -632,13 +629,13 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         Action::CloudDiscover(org) => {
             state.revision = state.revision.wrapping_add(1); state.cloud_loading = true; state.cloud_org = org.clone();
             let revision = state.revision;
-            return Task::perform(async move { hermes_engine::portal::cloud_agents(org.as_deref()).await.map_err(|e| format!("{e:#}")) },
+            return Task::perform(async move { mercury_engine::portal::cloud_agents(org.as_deref()).await.map_err(|e| format!("{e:#}")) },
                 move |result| Message::Connection(Action::CloudLoaded(revision, result)));
         }
         Action::CloudLoaded(revision, result) if revision == state.revision => {
             changed = false;
             state.cloud_loading = false;
-            if let Ok(hermes_engine::portal::CloudDiscovery::Agents { org: Some(org), .. }) = &result { state.cloud_org = Some(org.clone()); }
+            if let Ok(mercury_engine::portal::CloudDiscovery::Agents { org: Some(org), .. }) = &result { state.cloud_org = Some(org.clone()); }
             state.cloud = Some(result);
         }
         Action::CloudLoaded(..) => changed = false,
@@ -731,7 +728,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         Action::User(v) => state.draft_ssh.user = v,
         Action::Port(v) => state.draft_ssh.port = v.chars().filter(char::is_ascii_digit).take(5).collect(),
         Action::Key(v) => state.draft_ssh.key = v,
-        Action::HermesPath(v) => state.draft_ssh.hermes_path = v,
+        Action::AgentPath(v) => state.draft_ssh.agent_path = v,
         Action::RemoteProfile(v) => state.draft_ssh.profile = v,
         Action::SaveAs(v) => { state.name = v; changed = false; }
         Action::Save => {
@@ -871,7 +868,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             let attempt = state.start_attempt();
             state.selected_mode = Mode::Ssh;
             state.connecting = true;
-            state.result = Some(Ok("Starting Hermes on the remote machine…".into()));
+            state.result = Some(Ok("Starting the agent on the remote machine…".into()));
             let ssh = state.draft_ssh.clone();
             return Task::perform(async move { tokio::task::spawn_blocking(move || super::ssh_tunnel::connect(&root, ssh)).await.map_err(|e| e.to_string()).and_then(|r| r) },
                 move |r| Message::Connection(Action::SshConnected(attempt, r)));
@@ -1117,7 +1114,7 @@ fn provider_card(state: &State, dark: bool) -> Element<'_, Message> {
     card.into()
 }
 
-pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
+pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark); let dark = app.dark; let state = &app.connections; let mode = state.selected_mode;
     let input = |placeholder: &'static str, value: &str, on: fn(String) -> Action| text_input(placeholder, value).size(13).padding([7, 10]).width(280)
         .style(settings::field_style(dark)).on_input(move |v| Message::Connection(on(v)));
@@ -1128,10 +1125,10 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
         segment("SSH", mode == Mode::Ssh, Message::Connection(Action::Mode(Mode::Ssh)), p),
     ].spacing(2)).padding(2).style(move |_| ui::panel(p.ink(0.03), 4.0, Some(p.ink(0.06))));
     let description = match mode {
-        Mode::Local => "Start a private Hermes backend on localhost. This is the default and works offline.",
-        Mode::Remote => "Connect this desktop shell to a remote Hermes backend.",
+        Mode::Local => "Start a private Mercury backend on localhost. This is the default and works offline.",
+        Mode::Remote => "Connect Mercury to a remote gateway.",
         Mode::Cloud => "Sign in once to Hermes Cloud and pick from the agents on your account — no URL to paste.",
-        Mode::Ssh => "Reach a Hermes install on another machine over SSH.",
+        Mode::Ssh => "Connect to an agent on another machine over SSH.",
     };
     let mut body = column![settings::section_title("Connection mode", dark), modes, text(description).size(13).color(p.muted)].spacing(10);
     if mode != Mode::Remote && !state.handoff_uri.is_empty() {
@@ -1142,8 +1139,8 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
         Mode::Remote => {
             let token_hint = if state.has_token { "saved · paste to replace" } else { "Paste session token" };
             body = body.push(Space::new().height(8)).push(settings::card(vec![
-                settings::card_row("Remote URL", "Base URL for the remote dashboard backend. Path prefixes are supported, for example /hermes.",
-                    input("https://hermes.example.com", &state.draft_url, Action::Url).into(), dark),
+                settings::card_row("Remote URL", "Base URL for the remote dashboard backend. Path prefixes are supported, for example /mercury.",
+                    input("https://mercury.example.com", &state.draft_url, Action::Url).into(), dark),
                 settings::card_row("Session token", "The dashboard session token used for REST and WebSocket access. Leave blank to keep the saved token.",
                     text_input(token_hint, &state.token).secure(true).size(13).padding([7, 10]).width(280).style(settings::field_style(dark))
                         .on_input(|v| Message::Connection(Action::Token(v))).into(), dark),
@@ -1183,7 +1180,7 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
                     ("This deletes the sign-ins of every gateway in this profile and cannot be undone. Reset them?",
                         row![ask("Cancel", Action::AskResetGatewaySignIns(false)), ask("Reset all gateway sign-ins", Action::ResetUnreadableGatewaySignIns)].spacing(8))
                 } else {
-                    ("Hermes could not open them. If your system's keychain is locked or Hermes was refused access, unlock it and restart Hermes. Reset them only if the key is lost.",
+                    ("Mercury could not open them. If your system's keychain is locked or Mercury was refused access, unlock it and restart Mercury. Reset them only if the key is lost.",
                         row![ask("Reset…", Action::AskResetGatewaySignIns(true))])
                 };
                 body = body.push(settings::card(vec![settings::card_row("Saved browser sign-ins are unreadable", about, controls.into(), dark)], dark));
@@ -1216,8 +1213,8 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
                 settings::card_row("User", "Blank = ~/.ssh/config or your current user.", input("from ~/.ssh/config", &state.draft_ssh.user, Action::User).into(), dark),
                 settings::card_row("Port", "Blank = 22 or the ~/.ssh/config port.", input("22", &state.draft_ssh.port, Action::Port).into(), dark),
                 settings::card_row("Identity file", "Private key path. Blank = ssh-agent or ~/.ssh/config.", input("~/.ssh/id_ed25519", &state.draft_ssh.key, Action::Key).into(), dark),
-                settings::card_row("Hermes path (optional)", "Full path to the remote hermes binary. Blank = auto-detect.", input("auto-detect", &state.draft_ssh.hermes_path, Action::HermesPath).into(), dark),
-                settings::card_row("Remote profile (optional)", "Run a named Hermes profile on that machine. Blank uses its default profile.", input("default", &state.draft_ssh.profile, Action::RemoteProfile).into(), dark),
+                settings::card_row("Agent path (optional)", "Full path to the remote agent binary. Blank = auto-detect.", input("auto-detect", &state.draft_ssh.agent_path, Action::AgentPath).into(), dark),
+                settings::card_row("Remote profile (optional)", "Run a named profile on the remote machine. Blank uses its default profile.", input("default", &state.draft_ssh.profile, Action::RemoteProfile).into(), dark),
             ], dark)).push(text("The first presented host key is trusted and pinned; later changes fail closed.").size(12).color(p.muted));
             body = body.push(Space::new().height(12)).push(provider_card(state, dark));
         }
@@ -1245,7 +1242,7 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
         body = body.push(actions);
         body = body.push(text(match mode {
             Mode::Remote => "Once saved with a URL and session token, new messages run on this gateway and their replies are kept in your local chat.",
-            _ => "Connect starts Hermes on that machine over SSH and tunnels to it; while connected, new messages run there and their replies are kept in your local chat.",
+            _ => "Connect starts the agent on that machine over SSH and tunnels to it; while connected, new messages run there and their replies are kept in your local chat.",
         }).size(12).color(p.muted));
     }
     // Saved connections (connections-registry.tsx). Every saved gateway is a row
@@ -1312,6 +1309,17 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_connection_probes_the_saved_agent_and_writes_only_agent_path() {
+        let config: Config = serde_json::from_str(r#"{"ssh":{"hermes_path":"/opt/My Tools/agent"}}"#).unwrap();
+        assert_eq!(probe_script(&config.ssh), "uname -sm; '/opt/My Tools/agent' --version 2>&1 | head -1");
+        let saved = serde_json::to_value(config).unwrap();
+        assert_eq!(saved["ssh"]["agent_path"], "/opt/My Tools/agent");
+        assert!(saved["ssh"].get("hermes_path").is_none());
+        let reloaded: Config = serde_json::from_value(saved).unwrap();
+        assert_eq!(reloaded.ssh.agent_path, "/opt/My Tools/agent");
+    }
 
     #[test]
     fn selecting_an_agent_keeps_the_one_the_host_serves() {
@@ -1412,11 +1420,11 @@ mod tests {
         use crate::interaction_tests::{element_texts, isolated_ui_test};
 
         isolated_ui_test(|| {
-            let (mut app, _) = Hermes::new();
+            let (mut app, _) = Mercury::new();
             let waiting = "Browser sign-in is waiting. Open Remote to approve it.";
             let code = "Compare this code with the browser: abcdefgh";
             let other_gateway = "This link approves a browser sign-in to https://example.com/mercury.";
-            let shows = |app: &Hermes, text: &str| element_texts(view(app)).iter().any(|line| line.starts_with(text));
+            let shows = |app: &Mercury, text: &str| element_texts(view(app)).iter().any(|line| line.starts_with(text));
 
             app.connections.selected_mode = Mode::Local;
             assert!(!shows(&app, waiting));
@@ -1441,7 +1449,7 @@ mod tests {
     #[test]
     fn named_ssh_save_refuses_an_invalid_profile_without_replacing_the_saved_row() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _) = Hermes::new();
+            let (mut app, _) = Mercury::new();
             let root = app.library.as_ref().unwrap().root().to_owned();
             app.connections.selected_mode = Mode::Ssh;
             app.connections.draft_ssh.host = "box".into();
@@ -1544,6 +1552,17 @@ mod tests {
         assert!(!path.exists());
     }
 
+    #[tokio::test]
+    async fn remote_probe_rejects_invalid_addresses_before_connecting() {
+        for (url, reason) in [
+            ("  ", "Enter a remote URL first."),
+            ("not a URL", "That URL is not valid."),
+            ("file:///tmp/gateway", "Use an https:// URL."),
+        ] {
+            assert_eq!(test_remote(url.into(), String::new(), String::new()).await.unwrap_err(), reason);
+        }
+    }
+
     #[test]
     fn ssh_rejects_option_injection() {
         assert!(test_ssh(Ssh { host: "-oProxyCommand=x".into(), ..Default::default() }).is_err());
@@ -1571,7 +1590,7 @@ mod tests {
         assert_eq!(state.config.mode, Mode::Local);
 
         // Saving Remote with a URL commits and persists it.
-        state.draft_url = "https://hermes.example.com".into();
+        state.draft_url = "https://mercury.example.com".into();
         state.token = "test-token".into();
         assert!(state.save_selected(dir.path()).is_ok());
         assert_eq!(state.config.mode, Mode::Remote);
@@ -1580,7 +1599,7 @@ mod tests {
         state.draft_url = "https://another.example.com".into();
         assert!(matches!(
             super::super::remote::Route::selected(dir.path(), &state),
-            Ok(super::super::remote::Route::Remote { origin, .. }) if origin == "https://hermes.example.com"
+            Ok(super::super::remote::Route::Remote { origin, .. }) if origin == "https://mercury.example.com"
         ));
         let attempt = state.start_attempt();
 
@@ -1598,7 +1617,7 @@ mod tests {
         std::fs::create_dir(path(dir.path())).unwrap();
         let mut state = State::load(dir.path());
         state.select_mode(dir.path(), Mode::Remote);
-        state.draft_url = "https://hermes.example.com".into();
+        state.draft_url = "https://mercury.example.com".into();
         assert!(state.save_selected(dir.path()).is_err());
         assert_eq!(state.config.mode, Mode::Local);
         assert!(state.config.url.is_empty());
@@ -1610,7 +1629,7 @@ mod tests {
             base_url: " https://opencode.ai/inference/go ".into(),
             model: " kimi-k3 ".into(),
             api_key: " go-fixture-key ".into(),
-            kind: hermes_engine::ProviderKind::OpenCodeGo,
+            kind: mercury_engine::ProviderKind::OpenCodeGo,
             protocol: Some("responses".into()),
             api_base_url: Some("https://opencode.ai/inference/go/openai/v1".into()),
             reasoning_field: Some("reasoning_content".into()),
@@ -1649,7 +1668,7 @@ mod tests {
         }), "Provider saved.");
         assert_eq!(form.base_url, "https://opencode.ai/inference/go");
         assert_eq!(form.model, "kimi-k3");
-        assert_eq!(form.kind, hermes_engine::ProviderKind::OpenCodeGo);
+        assert_eq!(form.kind, mercury_engine::ProviderKind::OpenCodeGo);
         assert_eq!(form.protocol.as_deref(), Some("responses"));
         assert_eq!(form.api_base_url.as_deref(), Some("https://opencode.ai/inference/go/openai/v1"));
         assert_eq!(form.reasoning_field.as_deref(), Some("reasoning_content"));
@@ -1665,7 +1684,7 @@ mod tests {
             base_url: "https://api.commandcode.ai/provider/v1".into(),
             model: "claude-sonnet-5-5".into(),
             api_key: "cc-fixture-key".into(),
-            kind: hermes_engine::ProviderKind::CommandCode,
+            kind: mercury_engine::ProviderKind::CommandCode,
             protocol: Some("messages".into()),
             reasoning_efforts: vec!["low".into(), "high".into()],
             zdr: false,
@@ -1698,7 +1717,7 @@ mod tests {
 
 /// Settings › Gateways › Hermes Cloud: "Your agents".
 fn cloud_agents(state: &State, dark: bool) -> Element<'_, Message> {
-    use hermes_engine::portal::CloudDiscovery;
+    use mercury_engine::portal::CloudDiscovery;
     let p = super::ui::palette(dark);
     let mut header = row![text("Your agents").size(13).font(super::ui::medium()), Space::new().width(Fill)].spacing(6).align_y(iced::Alignment::Center);
     if state.cloud_org.is_some() { header = header.push(button(text("Change org").size(12)).padding([3, 8]).style(super::ui::quiet_button).on_press(Message::Connection(Action::CloudDiscover(None)))); }

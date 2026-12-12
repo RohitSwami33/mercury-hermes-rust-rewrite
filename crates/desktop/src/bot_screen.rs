@@ -1,15 +1,15 @@
-//! A bot's Screen (plugins/hermes-bots screen-hero.tsx, screen-pane.tsx, display/*): the card on
+//! A bot's Screen (plugins/mercury-bots screen-hero.tsx, screen-pane.tsx, display/*): the card on
 //! a bot's page with a thumbnail every four seconds and Start / Open live, and the live pane that
 //! shows its desktop as it changes, where you Take over and Hand back. The screen itself is
-//! `hermes_engine::bot_desktop`: Xvnc + Xfce on a private socket in the bot's own folder, so this
+//! `mercury_engine::bot_desktop`: Xvnc + Xfce on a private socket in the bot's own folder, so this
 //! module reads that socket directly instead of the renderer's observe ticket.
 //!
 //! Input reaches the screen only while this window holds the lease; the thumbnail is never taken
 //! while a person holds it. Screens run on Linux hosts; elsewhere the card says so.
-use super::{Hermes, Message, Screen, ui};
+use super::{Mercury, Message, Screen, ui};
 use crate::appearance::text;
 use crate::portal_shell::{mono, roles};
-use hermes_engine::bot_desktop::{self, Desktop, Status, lease::{self, Lease}, rfb};
+use mercury_engine::bot_desktop::{self, Desktop, Status, lease::{self, Lease}, rfb};
 use iced::{
     Alignment, Border, Color, Element, Fill, Length, Point, Size, Subscription, Task,
     widget::{Space, button, column, container, image, mouse_area, responsive, row, stack},
@@ -109,7 +109,7 @@ impl State {
 
 /// The bot whose screen is on view: the live one, the bot page open in Agents, or the bot whose
 /// chat is open in the roster.
-pub(super) fn target(app: &Hermes) -> Option<(String, PathBuf)> {
+pub(super) fn target(app: &Mercury) -> Option<(String, PathBuf)> {
     if let Some(live) = &app.bot_screen.live { return Some((live.name.clone(), live.home.clone())); }
     if app.screen == Screen::Profiles && let Some(bot) = app.profiles.selected_bot() { return Some((bot.name.clone(), bot.path.clone())); }
     if app.bots.roster && let Some(bot) = app.bots.active(app) { return Some((bot.name.clone(), app.library.as_ref()?.bot_profile(&bot.name).ok()?)); }
@@ -138,7 +138,7 @@ fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> + Send +
     async move { tokio::task::spawn_blocking(work).await.map_err(|e| e.to_string())? }
 }
 
-pub(super) fn subscription(app: &Hermes) -> Subscription<Message> {
+pub(super) fn subscription(app: &Mercury) -> Subscription<Message> {
     let tick = if target(app).is_some() && bot_desktop::supported_host() {
         iced::time::every(THUMBNAIL_EVERY).map(|_| Message::BotScreen(Action::Tick))
     } else { Subscription::none() };
@@ -264,7 +264,7 @@ pub(super) fn keysym(key: &iced::keyboard::Key) -> Option<u32> {
     }
 }
 
-pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
+pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
     let state = &mut app.bot_screen;
     let act = |action| Message::BotScreen(action);
     match action {
@@ -467,7 +467,7 @@ fn action_button<'a>(label: &'a str, message: Option<Message>, dark: bool, prima
 }
 
 /// The Screen card on a bot's page (screen-hero.tsx).
-pub(super) fn hero<'a>(app: &'a Hermes, name: &str, home: &std::path::Path) -> Element<'a, Message> {
+pub(super) fn hero<'a>(app: &'a Mercury, name: &str, home: &std::path::Path) -> Element<'a, Message> {
     let dark = app.dark; let state = &app.bot_screen;
     let snapshot = state.snapshot(home);
     let live = snapshot.is_some_and(|s| s.status.running);
@@ -506,7 +506,7 @@ pub(super) fn hero<'a>(app: &'a Hermes, name: &str, home: &std::path::Path) -> E
 }
 
 /// The live Screen pane over the window (screen-pane.tsx).
-pub(super) fn pane(app: &Hermes) -> Option<Element<'_, Message>> {
+pub(super) fn pane(app: &Mercury) -> Option<Element<'_, Message>> {
     let state = &app.bot_screen;
     let live = state.live.as_ref()?;
     let dark = app.dark;

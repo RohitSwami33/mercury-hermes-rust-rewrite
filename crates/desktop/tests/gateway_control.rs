@@ -1,4 +1,4 @@
-use hermes_gateway::owner::discover;
+use mercury_gateway::owner::discover;
 use std::{
     path::Path,
     process::{Child, Command, Stdio},
@@ -7,14 +7,14 @@ use std::{
 use tokio::time::{sleep, timeout};
 
 fn desktop(profile: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_hermes-desktop"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mercury"));
     command
         .arg("gateway")
         .env("HERMES_HOME", profile)
-        .env("HERMES_RUST_DATA_DIR", profile)
-        .env("HERMES_RUST_BASE_URL", "http://127.0.0.1:1/v1")
-        .env("HERMES_RUST_MODEL", "local-control-fixture")
-        .env_remove("HERMES_RUST_API_KEY");
+        .env("MERCURY_DATA_DIR", profile)
+        .env("MERCURY_BASE_URL", "http://127.0.0.1:1/v1")
+        .env("MERCURY_MODEL", "local-control-fixture")
+        .env_remove("MERCURY_API_KEY");
     command
 }
 

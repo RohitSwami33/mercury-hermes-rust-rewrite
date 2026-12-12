@@ -106,7 +106,7 @@ impl Group {
     pub fn label(self) -> &'static str { match self { Self::Attention => "NEEDS ATTENTION", Self::Running => "RUNNING", Self::Scheduled => "SCHEDULED", Self::Paused => "PAUSED", Self::Finished => "FINISHED" } }
 }
 /// (group, status chip) for a job.
-pub(super) fn classify(job: &hermes_engine::cron::Job, running: bool, now: chrono::DateTime<chrono::Utc>) -> (Group, &'static str) {
+pub(super) fn classify(job: &mercury_engine::cron::Job, running: bool, now: chrono::DateTime<chrono::Utc>) -> (Group, &'static str) {
     if running { return (Group::Running, "Running"); }
     let failed = job.last_status.as_deref().is_some_and(|s| matches!(s, "error" | "failed")) || job.state == "error";
     if failed { return (Group::Attention, "Failed"); }
@@ -144,7 +144,7 @@ mod tests {
         assert_eq!(TEMPLATES.len(), 16);
         for t in TEMPLATES.iter() {
             let (_, schedule, prompt) = fill(t, &defaults(t)).unwrap_or_else(|e| panic!("{}: {e}", t.key));
-            assert!(hermes_engine::cron::Schedule::parse(&schedule, chrono::Utc::now(), "UTC").is_ok(), "{}: {schedule}", t.key);
+            assert!(mercury_engine::cron::Schedule::parse(&schedule, chrono::Utc::now(), "UTC").is_ok(), "{}: {schedule}", t.key);
             assert!(!prompt.contains('{'), "{}", t.key);
         }
         let brief = TEMPLATES.iter().find(|t| t.key == "morning-brief").unwrap();

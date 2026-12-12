@@ -2,7 +2,7 @@ use crate::{
     common::{self, Media, sender},
     outbound,
 };
-use hermes_gateway_core::messaging::{
+use mercury_gateway_core::messaging::{
     AdapterFuture, AttachmentManifest, Command, Control, DeferredInput, Disposition, GatewayError,
     Handoff, HandoffItem, InboundBody, InboundEvent, Ingress, MediaPurpose, MediaSource, Message,
     Preparation, PreparationPurpose, QuoteHydration, QuoteLookup, QuoteReference, Room,
@@ -342,7 +342,7 @@ async fn submit_control(ingress: &Ingress, event: InboundEvent) -> Result<bool, 
 fn save_source(ingress: &Ingress, source: &Source) -> Result<Option<i64>, GatewayError> {
     let fingerprint = db(storage::key("whatsapp-source", source))?;
     let serialized = db(serde_json::to_string(source).map_err(anyhow::Error::from))?;
-    let protected = db(hermes_engine::secret::seal(ingress.root(), &serialized))?;
+    let protected = db(mercury_engine::secret::seal(ingress.root(), &serialized))?;
     ingress.checked_admission(|_| db(ingress.storage().write(|tx| {
         let scope = ingress.connection_name();
         tx.execute(
@@ -360,7 +360,7 @@ fn save_source(ingress: &Ingress, source: &Source) -> Result<Option<i64>, Gatewa
 }
 
 fn decode_source(protected: String) -> Result<Source, GatewayError> {
-    let json = db(hermes_engine::secret::unseal(&protected))?;
+    let json = db(mercury_engine::secret::unseal(&protected))?;
     serde_json::from_str(&json).map_err(|_| GatewayError::Invalid)
 }
 

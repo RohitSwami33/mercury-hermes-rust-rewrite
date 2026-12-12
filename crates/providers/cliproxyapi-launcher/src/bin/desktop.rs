@@ -2,7 +2,7 @@
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // SAFETY: this is the binary entry point, before any worker threads start.
-    unsafe { hermes_desktop::capture_launch_environment() };
-    hermes_cliproxyapi_plugin::register();
-    Ok(hermes_desktop::run()?)
+    unsafe { mercury_desktop::capture_launch_environment() };
+    mercury_cliproxyapi_plugin::register();
+    mercury_desktop::run()
 }

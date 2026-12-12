@@ -4,7 +4,7 @@ use axum::{
     http::StatusCode,
     routing::{get, post},
 };
-use hermes_gateway_core::{
+use mercury_gateway_core::{
     RunningGateway,
     messaging::{
         EnrollmentCredential,
@@ -12,7 +12,7 @@ use hermes_gateway_core::{
         voice_codec,
     },
 };
-use hermes_telegram_plugin::STOCK_ADAPTER;
+use mercury_telegram_plugin::STOCK_ADAPTER;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},

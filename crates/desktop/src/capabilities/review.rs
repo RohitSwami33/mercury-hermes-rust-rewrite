@@ -1,11 +1,11 @@
-//! Skills Hermes proposed for the profile, waiting for the user's review.
+//! Skills Mercury proposed for the profile, waiting for the user's review.
 //!
 //! `/learn` and `skill_manage` stage managed-skill changes in the profile database; none is
 //! active until approved. The store settles an exact review revision in one transaction, so a
 //! proposal that changed after it was opened is refused rather than approved unseen.
-use super::{Action as Capability, Hermes, Message, State as Capabilities, pressed, ui};
+use super::{Action as Capability, Mercury, Message, State as Capabilities, pressed, ui};
 use crate::appearance::text;
-use hermes_engine::managed_skills::{Review, ReviewChange, ReviewStatus, ReviewSummary, Store};
+use mercury_engine::managed_skills::{Review, ReviewChange, ReviewStatus, ReviewSummary, Store};
 use iced::{Alignment, Border, Color, Element, Fill, Task, widget::{Space, button, column, container, row, rule}};
 use std::path::{Path, PathBuf};
 
@@ -16,18 +16,18 @@ impl State {
     pub(super) fn close(&mut self) { self.open = None; }
 }
 
-pub(super) fn local_root(app: &Hermes) -> Option<&Path> {
+pub(super) fn local_root(app: &Mercury) -> Option<&Path> {
     if app.connections.config.mode != super::super::connections::Mode::Local || app.chat.is_remote() { return None; }
     app.library.as_ref().map(|library| library.root())
 }
 
-fn current(app: &Hermes) -> Option<&State> {
+fn current(app: &Mercury) -> Option<&State> {
     let root = local_root(app)?;
     let state = &app.capabilities.review;
     (state.root.as_deref() == Some(root)).then_some(state)
 }
 
-pub(super) fn is_open(app: &Hermes) -> bool { current(app).is_some_and(|state| state.open.is_some()) }
+pub(super) fn is_open(app: &Mercury) -> bool { current(app).is_some_and(|state| state.open.is_some()) }
 
 #[derive(Clone, Debug)]
 pub(crate) enum Action { Open(String), Close, Resolve { id: String, revision: String, approve: bool } }
@@ -69,7 +69,7 @@ pub(super) fn update(state: &mut Capabilities, root: Option<&Path>, action: Acti
             match Store::new(root).resolve(&id, &revision, approve) {
                 Ok(_) => {
                     state.error = None;
-                    state.notice = Some(if approve { format!("Approved {names}. Hermes can use it from your next message.") }
+                    state.notice = Some(if approve { format!("Approved {names}. Mercury can use it from your next message.") }
                         else { format!("Rejected {names}. Nothing was changed.") });
                     state.review.open = None;
                 }
@@ -91,7 +91,7 @@ fn shelf_panel(accent: Color) -> container::Style {
 }
 
 /// "Waiting for your review": one row per pending proposal, above the catalog.
-pub(super) fn shelf(app: &Hermes) -> Option<Element<'_, Message>> {
+pub(super) fn shelf(app: &Mercury) -> Option<Element<'_, Message>> {
     let pending = &current(app)?.pending;
     if pending.is_empty() { return None; }
     let p = ui::palette(app.dark);
@@ -123,7 +123,7 @@ fn block<'a>(label: &'a str, body: &'a str, p: ui::Palette) -> Element<'a, Messa
 }
 
 /// The whole proposal, file by file, with the exact revision the buttons settle.
-pub(super) fn detail(app: &Hermes) -> Element<'_, Message> {
+pub(super) fn detail(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark);
     let Some(open) = current(app).and_then(|state| state.open.as_ref()) else { return Space::new().into() };
     let back = button(row![ui::icon("chevron-left", 12, p.muted), text("Skills").size(12).color(p.muted)].spacing(4).align_y(Alignment::Center))
@@ -135,7 +135,7 @@ pub(super) fn detail(app: &Hermes) -> Element<'_, Message> {
         button(text("Reject").size(12)).padding([5, 14]).on_press(review(settle(false))).style(ui::quiet_button),
     ].spacing(8).align_y(Alignment::Center);
     let mut col = column![back, text(open.skills.join(", ")).size(24).font(ui::medium()),
-        text("Read what Hermes wants to save. Approving makes it available in new messages; rejecting discards it.").size(13).color(p.muted),
+        text("Read what Mercury wants to save. Approving makes it available in new messages; rejecting discards it.").size(13).color(p.muted),
         actions, rule::horizontal(1)].spacing(14);
     for change in &open.changes {
         col = col.push(row![text(verb(change)).size(11).font(ui::medium()).color(p.accent), text(change.name.as_str()).size(15).font(ui::medium())]

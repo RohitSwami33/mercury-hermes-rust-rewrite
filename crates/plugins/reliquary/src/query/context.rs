@@ -3,7 +3,7 @@
 use super::{GatewayMemoryQuery, QUERY_SLOTS};
 use crate::memory::{ensure_directory, read_state, regular_file, save_state};
 use anyhow::{Context, Result, ensure};
-use hermes_engine::{
+use mercury_engine::{
     inference::ProviderRoute,
     native_memory::{
         ContextHandoff, ContextProjection, MemoryRequest, MemorySelection, MemoryTool,

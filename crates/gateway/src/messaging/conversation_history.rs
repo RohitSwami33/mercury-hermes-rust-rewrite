@@ -81,7 +81,7 @@ pub(super) fn resolve(
     if cursor.events.is_empty() {
         return Ok(InvocationOutcome::History { turns: Vec::new() });
     }
-    let library = db(hermes_library::Library::open(scope.root()))?;
+    let library = db(mercury_library::Library::open(scope.root()))?;
     let record = db(crate::read_record(&db(
         library.session_dir(&cursor.session)
     )?))?;

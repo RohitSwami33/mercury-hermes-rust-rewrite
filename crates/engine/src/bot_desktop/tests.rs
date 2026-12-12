@@ -136,7 +136,11 @@ fn the_status_says_where_screens_run_and_what_is_missing() {
     assert_eq!(status.supported, cfg!(target_os = "linux"));
     assert!(!status.running);
     assert_eq!(status.installed, status.missing.is_empty());
-    if !status.supported { assert!(Desktop::new(home.path(), "bot").start(Duration::from_secs(1)).is_err()); }
+    if !status.supported || !status.installed {
+        assert!(Desktop::new(home.path(), "bot").start(Duration::from_secs(1)).is_err());
+    }
+    let invalid = tempfile::NamedTempFile::new().unwrap();
+    assert!(Desktop::new(invalid.path(), "bot").start(Duration::ZERO).is_err());
 }
 
 /// The whole screen on a real host: CI's bot-screen job installs TigerVNC and Xfce and runs it.

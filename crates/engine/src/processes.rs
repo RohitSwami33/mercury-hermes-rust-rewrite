@@ -670,7 +670,7 @@ impl Registry {
             cmd.args(["--noprofile", "--norc", "-c"]);
             if let Some(file) = &state {
                 cmd.arg(FOREGROUND)
-                    .arg("hermes")
+                    .arg("mercury")
                     .arg(&a.command)
                     .arg(bash_path(file.path()));
             } else {
@@ -1027,8 +1027,8 @@ fn bash_path(path: &Path) -> String {
 
 // Pass the user command and state path as separate argv entries. Snapshot only
 // data (cwd and exported variables). Never source a previous command's output.
-const FOREGROUND: &str = r#"readonly __hermes_state="$2"
-__hermes_save() {
+const FOREGROUND: &str = r#"readonly __mercury_state="$2"
+__mercury_save() {
     {
         if [[ -n ${MSYSTEM-} || $OSTYPE == msys* ]]; then
             printf '%s\0' "$(pwd -W)"
@@ -1042,9 +1042,9 @@ __hermes_save() {
             esac
             printf '%s=%s\0' "$name" "${!name}"
         done < <(compgen -e)
-    } > "$__hermes_state"
+    } > "$__mercury_state"
 }
-trap '__hermes_save' EXIT
+trap '__mercury_save' EXIT
 eval "$1"
 "#;
 

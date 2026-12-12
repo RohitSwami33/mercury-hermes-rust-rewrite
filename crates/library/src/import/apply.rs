@@ -3,12 +3,12 @@
 //! Other kept items are reported as still pending.
 use super::stage::Staged;
 use super::*;
-use hermes_engine::managed_skills::ReviewSummary;
+use mercury_engine::managed_skills::ReviewSummary;
 
 /// What one profile import brought into the library.
 #[derive(Debug, Clone)]
 pub struct ProfileImportReport {
-    /// One native project per kept Hermes project folder, new or reused.
+    /// One native project per kept upstream project folder, new or reused.
     pub projects: Vec<Project>,
     pub conversations: Vec<ImportReport>,
     /// The persona and note files now in the Mercury profile, and skills it
@@ -26,31 +26,31 @@ pub struct ProfileImportReport {
 }
 
 impl Library {
-    /// Imports the projects and conversations of the Hermes profile at `root`
+    /// Imports the projects and conversations of the upstream profile at `root`
     /// as `reviewed` describes them.
     ///
     /// The profile is previewed again first and must still match what the
     /// operator reviewed. Running it again reuses the projects and conversations
     /// it created, so later Mercury turns are kept and nothing is duplicated.
-    pub fn import_hermes_profile(
+    pub fn import_upstream_profile(
         &self,
         root: &Path,
         reviewed: &ImportPreview,
     ) -> Result<ProfileImportReport> {
-        self.import_hermes_profile_with_workspaces(root, reviewed, &BTreeMap::new())
+        self.import_upstream_profile_with_workspaces(root, reviewed, &BTreeMap::new())
     }
 
     /// Import the reviewed profile with replacement folders for unavailable workspaces.
-    pub fn import_hermes_profile_with_workspaces(
+    pub fn import_upstream_profile_with_workspaces(
         &self,
         root: &Path,
         reviewed: &ImportPreview,
         replacements: &BTreeMap<PathBuf, PathBuf>,
     ) -> Result<ProfileImportReport> {
-        let current = preview_hermes_profile(root)?;
+        let current = preview_upstream_profile(root)?;
         ensure!(
             &current == reviewed,
-            "The Hermes profile changed after it was previewed. Review the new preview before importing"
+            "The upstream profile changed after it was previewed. Review the new preview before importing"
         );
         let replacements = replacements.iter().map(|(source, target)| {
             ensure!(
@@ -87,18 +87,18 @@ impl Library {
         let mut copied_attachments = HashSet::new();
         let sessions: Vec<&PreviewItem> = kept(&current, PreviewKind::Conversation).collect();
         if !sessions.is_empty() {
-            let history = HermesHistory::open(&root.join("state.db"))?;
+            let history = UpstreamHistory::open(&root.join("state.db"))?;
             for item in sessions {
                 let id = item
                     .origin
-                    .strip_prefix("hermes:session:")
-                    .context("A conversation in the preview has no Hermes session id")?;
+                    .strip_prefix("upstream:session:")
+                    .context("A conversation in the preview has no upstream session id")?;
                 let project = item
                     .workspace
                     .as_ref()
                     .and_then(|folder| by_folder.get(folder))
                     .map(String::as_str);
-                let (mut report, copied) = self.import_hermes_with_attachments(
+                let (mut report, copied) = self.import_upstream_with_attachments(
                     &history, id, project, Some(&current.attachment_digests),
                     item.workspace.as_ref().is_some_and(|folder| remapped.contains(folder)),
                 )?;
@@ -145,7 +145,7 @@ impl Library {
         })
     }
 
-    /// The native project for one Hermes project folder. A folder already in
+    /// The native project for one upstream project folder. A folder already in
     /// the library keeps its project and the name the operator gave it.
     fn import_project_folder(&self, item: &PreviewItem, folder: &Path) -> Result<Project> {
         let canonical = fs::canonicalize(folder).with_context(|| {

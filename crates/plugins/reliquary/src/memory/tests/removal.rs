@@ -2,14 +2,14 @@ use super::*;
 
 fn copy_exists(memory: &EmbeddedMemory, source: &CopiedSource, message: &str) -> bool {
     let (owner, instance) = memory.route(&source.binding).unwrap();
-    let scope = HermesCopyScope::new(source.binding.profile_id.clone(), source.session_id.clone()).unwrap();
+    let scope = CopyScope::new(source.binding.profile_id.clone(), source.session_id.clone()).unwrap();
     instance.read_hermes_copy_source(owner, &scope, source.source_sha256, message, message).unwrap().is_some()
 }
 
 #[test]
 fn removal_requires_a_receipt_for_the_exact_copy_and_is_idempotent() {
     let temp = tempfile::tempdir().unwrap();
-    let library = hermes_library::Library::open(temp.path().join("profile")).unwrap();
+    let library = mercury_library::Library::open(temp.path().join("profile")).unwrap();
     let memory = crate::storage::open(&library, "default", true).unwrap().unwrap();
     let (mut source, message) = copy_chat(&memory, &library);
     let (other, _) = copy_chat(&memory, &library);
@@ -35,7 +35,7 @@ fn removal_requires_a_receipt_for_the_exact_copy_and_is_idempotent() {
 #[test]
 fn moved_copy_is_removed_without_a_local_import_receipt() {
     let temp = tempfile::tempdir().unwrap();
-    let library = hermes_library::Library::open(temp.path().join("profile")).unwrap();
+    let library = mercury_library::Library::open(temp.path().join("profile")).unwrap();
     let memory = crate::storage::open(&library, "default", true).unwrap().unwrap();
     let (mut source, message) = copy_chat(&memory, &library);
     assert!(copy_exists(&memory, &source, &message));
@@ -50,7 +50,7 @@ fn moved_copy_is_removed_without_a_local_import_receipt() {
 #[test]
 fn removal_reports_an_invalid_latest_import_before_deleting() {
     let temp = tempfile::tempdir().unwrap();
-    let library = hermes_library::Library::open(temp.path().join("profile")).unwrap();
+    let library = mercury_library::Library::open(temp.path().join("profile")).unwrap();
     let memory = crate::storage::open(&library, "default", true).unwrap().unwrap();
     let (mut source, message) = copy_chat(&memory, &library);
     source.latest_import = Some("invalid".into());

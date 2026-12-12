@@ -1,4 +1,4 @@
-# Contributing to Hermes Desktop
+# Contributing to Mercury
 
 When you send a message, the desktop shows the conversation, the gateway manages the active chat, and the engine runs the model and its tools. The session library gives the desktop and gateway a shared catalog of chats and projects. The gateway also handles messages from services such as Slack and Telegram.
 
@@ -9,7 +9,7 @@ Start with stable Rust, Git, and the native compiler and linker for your platfor
 From the root of your checkout, run:
 
 ```sh
-cargo test --locked -p hermes-library --lib tests::title_comes_from_first_prompt_and_user_rename_is_retained -- --exact
+cargo test --locked -p mercury-library --lib tests::title_comes_from_first_prompt_and_user_rename_is_retained -- --exact
 ```
 
 On the first run, Cargo may need network access to fetch the locked dependencies before compiling them. Look for `1 passed`. This test uses a temporary data directory and an example transcript, so you can run it before setting up a model account or starting the app. If Cargo reports `0 tests`, check the selector, including the `tests::` prefix. For a missing compiler or linker, check the platform prerequisites above.
@@ -17,7 +17,7 @@ On the first run, Cargo may need network access to fetch the locked dependencies
 To change how chat titles work, open the [title test](crates/library/src/tests.rs) and search for its name from the command. It checks that the title comes from the first prompt and that a manual rename survives later updates. The implementation is in [`Library::touch_session` and `Library::rename_session`](crates/library/src/lib.rs). Add your case to the test, rerun it, then run the session library suite:
 
 ```sh
-cargo test --locked -p hermes-library
+cargo test --locked -p mercury-library
 ```
 
 Looking for a first change? Issues labeled [good first issue](https://github.com/itsflownium/mercury-hermes-rust-rewrite/labels/good%20first%20issue) are small and self-contained.

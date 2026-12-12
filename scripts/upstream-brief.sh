@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Writes the porting brief for one batch of upstream Hermes Agent commits: what changed upstream,
+# Writes the porting brief for one batch of upstream agent commits: what changed upstream,
 # grouped by where it lands in Mercury, for whoever ports it to Rust in the sync PR.
 # Usage: scripts/upstream-brief.sh <upstream-checkout> <from-sha> <to-sha>
 set -euo pipefail

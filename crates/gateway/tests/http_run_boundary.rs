@@ -1,13 +1,13 @@
 //! HTTP run routes use the same published and local authorization boundaries.
-use hermes_engine::Config;
-use hermes_gateway::{Gateway, GatewayConfig};
+use mercury_engine::Config;
+use mercury_gateway::{Gateway, GatewayConfig};
 use reqwest::{Client, Response, StatusCode, header};
 use serde_json::{Value, json};
 use std::fs;
 use tempfile::TempDir;
 
-const HOST: &str = "hermes.example.test";
-const ORIGIN: &str = "https://hermes.example.test";
+const HOST: &str = "mercury.example.test";
+const ORIGIN: &str = "https://mercury.example.test";
 const PASSWORD: &str = "fixture password";
 
 async fn error(response: Response, status: StatusCode, reason: &str) {
@@ -26,7 +26,7 @@ async fn error(response: Response, status: StatusCode, reason: &str) {
 async fn published_auth_and_http_run_error_boundaries() {
     let home = TempDir::new().unwrap();
     fs::write(home.path().join("config.yaml"), format!(
-        "webapp:\n  public_url: {ORIGIN}/hermes\ndashboard:\n  basic_auth:\n    username: fixture\n    password: '{PASSWORD}'\n"
+        "webapp:\n  public_url: {ORIGIN}/mercury\ndashboard:\n  basic_auth:\n    username: fixture\n    password: '{PASSWORD}'\n"
     )).unwrap();
     let gateway = Gateway::start(GatewayConfig::new(home.path(), Config::from_env()))
         .await

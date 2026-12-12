@@ -1,6 +1,6 @@
 use super::*;
 use cap_std::{ambient_authority, fs::Dir};
-use hermes_engine::{Attachment, MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_TOTAL_BYTES};
+use mercury_engine::{Attachment, MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_TOTAL_BYTES};
 use std::path::Component;
 
 pub(super) fn read(root: &Path, relative: &str) -> Result<Vec<u8>> {
@@ -24,7 +24,7 @@ pub(super) fn read(root: &Path, relative: &str) -> Result<Vec<u8>> {
 pub(super) fn capture(
     root: &Path,
     directory: &Path,
-    history: &mut hermes_engine::History,
+    history: &mut mercury_engine::History,
     plan: &BTreeMap<String, String>,
     warnings: &mut Vec<String>,
 ) -> Result<HashSet<String>> {
@@ -71,7 +71,7 @@ pub(super) fn capture(
 }
 
 fn source_paths(prompt: &str) -> impl Iterator<Item = String> {
-    hermes_engine::references::parse(prompt).into_iter()
+    mercury_engine::references::parse(prompt).into_iter()
         .filter(|reference| reference.kind == "file")
         .map(|reference| reference.value.trim_matches(['"', '\'', '`']).replace('\\', "/"))
         .filter(|path| path.starts_with("attachments/"))
@@ -79,7 +79,7 @@ fn source_paths(prompt: &str) -> impl Iterator<Item = String> {
 
 pub(super) fn already_captured(directory: &Path, plan: &BTreeMap<String, String>) -> Result<HashSet<String>> {
     if plan.is_empty() { return Ok(HashSet::new()); }
-    let (history, _) = hermes_engine::read_conversation(directory)?;
+    let (history, _) = mercury_engine::read_conversation(directory)?;
     let mut captured = HashSet::new();
     for turn in history.turns {
         for path in source_paths(&turn.prompt) {
@@ -100,7 +100,7 @@ pub(super) fn already_captured(directory: &Path, plan: &BTreeMap<String, String>
 mod tests {
     use super::*;
     use crate::native_backup::sha256;
-    use hermes_engine::{History, Status, Turn};
+    use mercury_engine::{History, Status, Turn};
 
     fn turn(prompt: impl Into<String>) -> Turn {
         Turn {
@@ -177,7 +177,7 @@ mod tests {
         }).collect();
         let mut history = History::default();
         history.turns.push(saved);
-        hermes_engine::create_conversation(directory.path(), &history).unwrap();
+        mercury_engine::create_conversation(directory.path(), &history).unwrap();
 
         assert_eq!(
             already_captured(directory.path(), &plan).unwrap(),

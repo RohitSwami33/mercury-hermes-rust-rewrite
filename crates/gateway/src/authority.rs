@@ -35,7 +35,7 @@ pub(super) struct ChannelExecution {
     #[serde(skip)]
     pub model_route_pinned: bool,
     #[serde(skip)]
-    pub policy: hermes_engine::ChannelTurnPolicy,
+    pub policy: mercury_engine::ChannelTurnPolicy,
     #[serde(skip)]
     pub first_tool_feedback: Option<messaging::FirstToolFeedback>,
     #[serde(skip)]
@@ -88,7 +88,7 @@ pub(super) struct Receipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) capture: Option<PendingMemoryCapture>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) memory_retention: Option<hermes_engine::memory_capture::MemoryRetentionBinding>,
+    pub(super) memory_retention: Option<mercury_engine::memory_capture::MemoryRetentionBinding>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) ordinary_chat: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -135,16 +135,16 @@ impl Receipt {
         GroupRoundOutcome { status, error }
     }
 
-    pub(super) fn bound_route(&self, home: &Path, mut current: Config) -> Result<hermes_engine::inference::ProviderRoute> {
+    pub(super) fn bound_route(&self, home: &Path, mut current: Config) -> Result<mercury_engine::inference::ProviderRoute> {
         if let Some(endpoint) = &self.admitted_endpoint {
             current = endpoint.load(home, &current)?;
         } else if self.channel.is_none()
-            && (self.options.provider_group.is_some() || current.kind == hermes_engine::ProviderKind::CliProxyApi)
+            && (self.options.provider_group.is_some() || current.kind == mercury_engine::ProviderKind::CliProxyApi)
         {
             anyhow::bail!("The older admission has no saved provider binding. Select a provider and submit it again.");
         }
         current.model.clone_from(&self.model);
-        Ok(hermes_engine::inference::ProviderRoute::new(current, self.options.provider_group.clone()))
+        Ok(mercury_engine::inference::ProviderRoute::new(current, self.options.provider_group.clone()))
     }
 
     fn matches_submission(&self, candidate: &Receipt) -> bool {
@@ -991,7 +991,7 @@ impl Shared {
         &self,
         session: &LiveSession,
         source: &str,
-        turn: &hermes_engine::Turn,
+        turn: &mercury_engine::Turn,
         before_publish: impl FnOnce() -> Result<()>,
     ) -> Result<bool> {
         // Read the workspace before taking the view: `info`/`snapshot` hold settings
@@ -1105,8 +1105,8 @@ impl Shared {
             && accepts_profile_memory && self.prepare_plain_memory(&session, &summary).await;
         let python_selection = if matches!(origin, AdmissionOrigin::Chat { .. })
             && attachments.is_empty()
-            && hermes_engine::references::parse(&text).is_empty()
-            && !hermes_engine::memory_capture::contains_inline_data(&text)
+            && mercury_engine::references::parse(&text).is_empty()
+            && !mercury_engine::memory_capture::contains_inline_data(&text)
             && !config.contains_credential(&text)
             && self.python_source_is_active(&summary, &lock(&session.settings))
         {

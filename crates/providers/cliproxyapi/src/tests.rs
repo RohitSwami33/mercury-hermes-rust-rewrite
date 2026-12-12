@@ -1,5 +1,5 @@
 use super::*;
-use hermes_engine::{
+use mercury_engine::{
     CancellationToken, Entry, Session,
     cliproxyapi::BillingGateway,
     models::{self, GenerationOptions},
@@ -109,7 +109,7 @@ async fn cli_proxy_catalog_reopens_from_disk_without_crossing_client_keys() {
 
 #[tokio::test]
 async fn missing_imported_client_key_cannot_reuse_an_anonymous_listing() {
-    use hermes_engine::cliproxyapi::ImportedProfile;
+    use mercury_engine::cliproxyapi::ImportedProfile;
 
     let requests = Arc::new(AtomicUsize::new(0));
     let app = Router::new().route(
@@ -142,7 +142,7 @@ async fn missing_imported_client_key_cannot_reuse_an_anonymous_listing() {
 
 #[tokio::test]
 async fn model_picker_persists_an_empty_catalog_and_ignores_invalid_listings() {
-    use hermes_gateway::{Gateway, GatewayConfig, messaging::test_support::dispatch};
+    use mercury_gateway::{Gateway, GatewayConfig, messaging::test_support::dispatch};
 
     register();
     let listing = Arc::new(Mutex::new(json!({
@@ -241,7 +241,7 @@ async fn normal_catalog_refreshes_on_expiry_and_group_labels_keep_the_saved_snap
 
 #[test]
 fn provider_preferences_patch_each_disclosed_metadata_field_in_its_own_group() {
-    use hermes_engine::cliproxyapi::CatalogMetadataPreference;
+    use mercury_engine::cliproxyapi::CatalogMetadataPreference;
 
     let id = "shared";
     let mut settings = CliproxyApiOptions::default();
@@ -1281,7 +1281,7 @@ async fn cliproxyapi_groups_catalog_models_and_routes_each_model() {
         ("unlisted-model", "Hello"),
     ] {
         let config = Config { model: model.into(), ..config.clone() };
-        let reply = hermes_engine::oneshot(config, "Be brief.", "Hello").await
+        let reply = mercury_engine::oneshot(config, "Be brief.", "Hello").await
             .unwrap_or_else(|error| panic!("{model}: {error}"));
         assert_eq!(reply, text);
     }
@@ -1289,7 +1289,7 @@ async fn cliproxyapi_groups_catalog_models_and_routes_each_model() {
 
     // A second key at the same URL sees a different owner for the same model.
     let config = Config { model: "shared-model".into(), api_key: "second-test-key".into(), ..config };
-    assert_eq!(hermes_engine::oneshot(config, "Be brief.", "Hello").await.unwrap(), "Hello");
+    assert_eq!(mercury_engine::oneshot(config, "Be brief.", "Hello").await.unwrap(), "Hello");
     assert_eq!(catalog_calls.load(Ordering::SeqCst), 4);
     server.abort();
 }

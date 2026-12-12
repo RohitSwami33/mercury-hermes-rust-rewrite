@@ -90,7 +90,7 @@ fn approved_file_writes_keep_a_restorable_checkpoint() {
 }
 
 #[test]
-fn registry_has_hermes_names_and_closed_json_schemas() {
+fn registry_has_mercury_names_and_closed_json_schemas() {
     let specs = tool_specs();
     assert_eq!(specs.len(), 8);
     for spec in &specs {

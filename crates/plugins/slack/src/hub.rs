@@ -1,5 +1,5 @@
 use crate::{Connection, lock};
-use hermes_gateway_core::messaging::{ConnectionFailure, Ingress};
+use mercury_gateway_core::messaging::{ConnectionFailure, Ingress};
 use serde_json::json;
 use std::{
     collections::BTreeMap,

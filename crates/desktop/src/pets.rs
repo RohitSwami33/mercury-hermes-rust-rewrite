@@ -3,7 +3,7 @@
 //! A pet is a `pet.json` plus a sprite sheet of 192×208 cells — the 9-row Codex
 //! atlas or the older 8-row one — stored at `<library>/pets/<slug>/`. The
 //! active pet animates in the desktop-pet window by agent state.
-use super::{Hermes, Message, ui};
+use super::{Mercury, Message, ui};
 use crate::appearance::text;
 use iced::{Alignment, Color, Element, Fill, Task, widget::{Space, button, column, container, image, row, scrollable, text_input}};
 use std::path::{Path, PathBuf};
@@ -95,14 +95,14 @@ impl State {
     pub fn has_pet(&self) -> bool { self.sheet.is_some() }
     /// Frames already prepared for `state` (the pet window's tick prepares them).
     pub fn cached(&self, state: &str) -> &[image::Handle] { self.frames.get(state).map(Vec::as_slice).unwrap_or(&[]) }
-    /// Frames for a Hermes pet state (idle, wave, run, failed, review, jump, waiting), cached.
+    /// Frames for a Mercury pet state (idle, wave, run, failed, review, jump, waiting), cached.
     pub fn frames_for(&mut self, state: &'static str) -> &[image::Handle] {
         let Some((_, sheet, rows)) = &self.sheet else { return &[] };
         if !self.frames.contains_key(state) {
             let aliases: &[&str] = match state { "wave" => &["waving", "wave"], "jump" => &["jumping", "jump"], "run" => &["running", "run"],
                 "failed" => &["failed"], "review" => &["review"], "waiting" => &["waiting"], _ => &["idle"] };
             let mut row = (aliases.iter().find_map(|a| rows.iter().position(|r| r == a)).unwrap_or(0) as u32).min(sheet.height() / FRAME_H - 1);
-            let limit = |row: u32| if rows.len() == hermes_engine::petgen::ROWS.len() { hermes_engine::petgen::ROWS[row as usize].2 } else { FRAMES };
+            let limit = |row: u32| if rows.len() == mercury_engine::petgen::ROWS.len() { mercury_engine::petgen::ROWS[row as usize].2 } else { FRAMES };
             let mut cols = (sheet.width() / FRAME_W).min(limit(row));
             if self.generated {
                 // The generator can retain fewer poses, or omit an optional row.
@@ -126,7 +126,7 @@ async fn download(url: &str, max: usize) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
+pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
     let Some(root) = app.library.as_ref().map(|l| l.root().to_owned()) else { return Task::none() };
     let state = &mut app.pets;
     match action {
@@ -186,8 +186,8 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             state.hatchery.run += 1; state.hatchery.busy = Some("Drawing four looks… (about a minute)".into()); state.hatchery.drafts.clear(); state.hatchery.pick = None; state.error = None; state.notice = None;
             let (run, concept, style) = (state.hatchery.run, state.hatchery.concept.clone(), if state.hatchery.style.is_empty() { "auto".to_owned() } else { state.hatchery.style.clone() });
             return Task::perform(async move {
-                let config = hermes_engine::petgen::portal_config().await.map_err(|_| "Sign in to Nous Portal (Settings › Accounts) to generate pets.".to_owned())?;
-                hermes_engine::petgen::drafts(&config, hermes_engine::petgen::DEFAULT_MODEL, &concept, &style, 4).await.map_err(|e| format!("{e:#}"))
+                let config = mercury_engine::petgen::portal_config().await.map_err(|_| "Sign in to Nous Portal (Settings › Accounts) to generate pets.".to_owned())?;
+                mercury_engine::petgen::drafts(&config, mercury_engine::petgen::DEFAULT_MODEL, &concept, &style, 4).await.map_err(|e| format!("{e:#}"))
             }, move |r| Message::Pet(Action::Drafted(run, r)));
         }
         Action::Drafted(run, result) if run == state.hatchery.run => {
@@ -215,8 +215,8 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
                 let mut forward = out.clone();
                 let relay = tokio::spawn(async move { while let Ok((d, t)) = rx.recv().await { let _ = forward.send(Message::Pet(Action::HatchProgress(run, d, t))).await; } });
                 let result = async {
-                    let config = hermes_engine::petgen::portal_config().await.map_err(|_| "Sign in to Nous Portal (Settings › Accounts) to generate pets.".to_owned())?;
-                    let sheet = hermes_engine::petgen::hatch(&config, hermes_engine::petgen::DEFAULT_MODEL, &base, &concept, &style, move |d, t| { let _ = tx.try_send((d, t)); }).await.map_err(|e| format!("{e:#}"))?;
+                    let config = mercury_engine::petgen::portal_config().await.map_err(|_| "Sign in to Nous Portal (Settings › Accounts) to generate pets.".to_owned())?;
+                    let sheet = mercury_engine::petgen::hatch(&config, mercury_engine::petgen::DEFAULT_MODEL, &base, &concept, &style, move |d, t| { let _ = tx.try_send((d, t)); }).await.map_err(|e| format!("{e:#}"))?;
                     std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
                     sheet.save(target.join("sprite.png")).map_err(|e| e.to_string())?;
                     let meta = serde_json::json!({"id": slug, "displayName": display, "description": concept, "spritesheetPath": "sprite.png", "generated": true});
@@ -246,11 +246,11 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
     Task::none()
 }
 
-pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
+pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     let state = &app.pets; let p = ui::palette(app.dark);
     let current = state.sheet.as_ref().map(|s| s.0.clone());
     let mut col = column![
-        row![text("Adopt a pet from petdex — it lives on your desktop and reacts while Hermes works.").size(12).color(p.muted).width(Fill),
+        row![text("Adopt a pet from petdex — it lives on your desktop and reacts while Mercury works.").size(12).color(p.muted).width(Fill),
             button(text(if current.is_some() { "Use the egg" } else { "Using the egg" }).size(11)).style(ui::quiet_button).on_press_maybe(current.is_some().then(|| Message::Pet(Action::Use(None))))].align_y(Alignment::Center),
     ].spacing(12);
     if let Some(e) = &state.error { col = col.push(text(e.clone()).size(12).color(Color::from_rgb8(0xd1, 0x43, 0x43))); }
@@ -274,7 +274,7 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
     let busy = hatch.busy.is_some();
     let mut make = column![text("GENERATE A PET").size(10).font(ui::medium()).color(p.muted),
         row![text_input("Describe your pet — e.g. a sleepy fox astronaut with a red scarf", &hatch.concept).on_input(|v| Message::Pet(Action::GenConcept(v))).on_submit_maybe((!busy).then_some(Message::Pet(Action::GenDraft))).size(13).padding([7, 10]).width(Fill),
-            iced::widget::pick_list(hermes_engine::petgen::STYLES.map(str::to_owned).to_vec(), Some(if hatch.style.is_empty() { "auto".to_owned() } else { hatch.style.clone() }), |v| Message::Pet(Action::GenStyle(v))).text_size(12).padding([6, 8]),
+            iced::widget::pick_list(mercury_engine::petgen::STYLES.map(str::to_owned).to_vec(), Some(if hatch.style.is_empty() { "auto".to_owned() } else { hatch.style.clone() }), |v| Message::Pet(Action::GenStyle(v))).text_size(12).padding([6, 8]),
             button(text("Draw looks").size(12)).padding([7, 12]).on_press_maybe((!busy).then_some(Message::Pet(Action::GenDraft)))].spacing(8).align_y(Alignment::Center),
     ].spacing(8);
     if let Some(b) = &hatch.busy { make = make.push(text(b.clone()).size(12).color(p.accent)); }
@@ -328,14 +328,14 @@ mod tests {
     }
 
     fn row_names() -> Vec<&'static str> {
-        hermes_engine::petgen::ROWS.iter().map(|&(name, _, _)| name).collect()
+        mercury_engine::petgen::ROWS.iter().map(|&(name, _, _)| name).collect()
     }
 
     #[test]
     fn generated_atlas_plays_valid_frames_without_transparent_padding() {
         let pose = ::image::RgbaImage::from_pixel(80, 100, ::image::Rgba([20, 40, 200, 255]));
-        let rows = hermes_engine::petgen::ROWS.iter().map(|&(_, row, count)| (row, vec![pose.clone(); count as usize])).collect::<Vec<_>>();
-        let sheet = hermes_engine::petgen::compose(&rows);
+        let rows = mercury_engine::petgen::ROWS.iter().map(|&(_, row, count)| (row, vec![pose.clone(); count as usize])).collect::<Vec<_>>();
+        let sheet = mercury_engine::petgen::compose(&rows);
         assert_eq!(sheet.dimensions(), (FRAME_W * 8, FRAME_H * 9));
         assert_eq!(sheet.get_pixel(FRAME_W * 4 + 96, FRAME_H * 3 + 100)[3], 0, "the waving row has padding after four poses");
         let mut state = State { sheet: Some(("fixture".into(), sheet, row_names())), ..Default::default() };
@@ -351,7 +351,7 @@ mod tests {
     fn standard_imports_preserve_blank_frames_inside_the_animation() {
         let pose = ::image::RgbaImage::from_pixel(80, 100, ::image::Rgba([20, 40, 200, 255]));
         let blank = ::image::RgbaImage::new(80, 100);
-        let sheet = hermes_engine::petgen::compose(&[(3, vec![pose.clone(), blank.clone(), pose, blank])]);
+        let sheet = mercury_engine::petgen::compose(&[(3, vec![pose.clone(), blank.clone(), pose, blank])]);
         let mut state = State { sheet: Some(("import".into(), sheet, row_names())), ..Default::default() };
         assert_eq!(state.frames_for("wave").iter().map(visible).collect::<Vec<_>>(), [true, false, true, false]);
     }
@@ -371,7 +371,7 @@ mod tests {
     #[test]
     fn review_and_waiting_play_their_own_rows() {
         let pose = |shade| ::image::RgbaImage::from_pixel(80, 100, ::image::Rgba([shade, 40, 200, 255]));
-        let sheet = hermes_engine::petgen::compose(&[(0, vec![pose(10)]), (6, vec![pose(120)]), (8, vec![pose(240)])]);
+        let sheet = mercury_engine::petgen::compose(&[(0, vec![pose(10)]), (6, vec![pose(120)]), (8, vec![pose(240)])]);
         let mut state = State { sheet: Some(("rows".into(), sheet, row_names())), ..Default::default() };
         let idle = rgba(&state.frames_for("idle")[0]).to_vec();
         let waiting = rgba(&state.frames_for("waiting")[0]).to_vec();
@@ -410,7 +410,7 @@ mod tests {
         let target = dir(root.path()).join("fixture");
         std::fs::create_dir_all(&target).unwrap();
         let pose = ::image::RgbaImage::from_pixel(80, 100, ::image::Rgba([20, 40, 200, 255]));
-        let sheet = hermes_engine::petgen::compose(&[(0, vec![pose.clone()]), (3, vec![pose; 3])]);
+        let sheet = mercury_engine::petgen::compose(&[(0, vec![pose.clone()]), (3, vec![pose; 3])]);
         sheet.save(target.join("sprite.png")).unwrap();
         std::fs::write(target.join("pet.json"), r#"{"generated":true}"#).unwrap();
         std::fs::write(dir(root.path()).join("active"), "fixture").unwrap();
@@ -457,7 +457,7 @@ mod gallery_tests {
     #[test]
     fn opening_the_gallery_schedules_its_load_and_enter_keeps_the_current_generation() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             let fetch = app.update(Message::Navigate(crate::Screen::Pets));
             assert!(app.pets.loading && fetch.units() > 0);
             app.pets.hatchery.concept = "a fox".into();

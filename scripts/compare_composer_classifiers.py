@@ -1,8 +1,8 @@
 """Run the pinned stock and Rust shell classifiers without executing a command.
 
-Run this with the Python environment that runs the pinned Hermes Agent.
+Run this with the Python environment that runs the pinned upstream agent.
 
-  cargo build -p hermes-engine --example composer_classifier
+  cargo build -p mercury-engine --example composer_classifier
   python scripts/compare_composer_classifiers.py --source-checkout ../hermes-agent \
       --rust-classifier target/debug/examples/composer_classifier
 
@@ -143,7 +143,7 @@ def main():
     parser.add_argument("--rust-classifier", type=Path, required=True)
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="hermes-classifier-") as tempdir:
+    with tempfile.TemporaryDirectory(prefix="mercury-classifier-") as tempdir:
         root = Path(tempdir)
         source = stock_source(args.source_checkout.resolve(strict=True), root)
         cwd = root / "working dir"

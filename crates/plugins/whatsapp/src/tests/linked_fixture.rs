@@ -1,6 +1,6 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use hermes_gateway_core::messaging::{AdapterFuture, AudioService, GatewayError};
+use mercury_gateway_core::messaging::{AdapterFuture, AudioService, GatewayError};
 use std::{
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},

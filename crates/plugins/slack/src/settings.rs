@@ -3,7 +3,7 @@ use crate::{
     identity::{id, room},
 };
 use anyhow::{Context, Result, ensure};
-use hermes_gateway_core::messaging::{AccessPolicy, Room, StockConfiguration};
+use mercury_gateway_core::messaging::{AccessPolicy, Room, StockConfiguration};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

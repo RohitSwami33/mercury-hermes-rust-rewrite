@@ -2,7 +2,7 @@
 //! A saturation/value square, a hue slider and a hex field; the chosen colour is applied to
 //! `shell_art` on Apply and restored to the default preset on Reset. Colours are applied
 //! literally, including combinations that read poorly.
-use super::{Hermes, shell_art, ui};
+use super::{Mercury, shell_art, ui};
 use iced::{
     Alignment, Border, Color, Element, Fill, Length, Point, Rectangle, Theme, mouse,
     widget::{
@@ -86,7 +86,7 @@ impl State {
     }
 }
 
-pub(super) fn update(app: &mut Hermes, action: Action) -> iced::Task<super::Message> {
+pub(super) fn update(app: &mut Mercury, action: Action) -> iced::Task<super::Message> {
     match action {
         Action::Open(which) => {
             let color = match which {
@@ -146,7 +146,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> iced::Task<super::Mess
 }
 
 /// The inline picker panel, shown under the "Make it yours" card when a Custom swatch opens it.
-pub(super) fn view(app: &Hermes, which: Which) -> Element<'_, super::Message> {
+pub(super) fn view(app: &Mercury, which: Which) -> Element<'_, super::Message> {
     let p = ui::palette(app.dark);
     let state = &app.color_picker;
     let title = match which { Which::Accent => "Custom accent", Which::Background => "Custom background" };
@@ -276,7 +276,7 @@ mod tests {
     #[test]
     fn the_picker_edits_its_slot_and_apply_saves_the_picked_colour() {
         isolated_ui_test(|| {
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             let root = app.library.as_ref().unwrap().root().to_owned();
 
             // Opening the accent slot seeds it from the active accent and marks it open.

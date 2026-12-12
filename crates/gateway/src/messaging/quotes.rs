@@ -81,7 +81,7 @@ pub enum QuoteLookup {
     },
     Unavailable,
     Scrollback {
-        messages: Vec<hermes_engine::ChannelHistoryMessage>,
+        messages: Vec<mercury_engine::ChannelHistoryMessage>,
         quote: Option<ScrollbackQuote>,
     },
 }
@@ -115,7 +115,7 @@ struct QuoteContext {
 #[derive(Serialize, Deserialize)]
 struct StoredScrollback {
     reply: Option<String>,
-    messages: Vec<hermes_engine::ChannelHistoryMessage>,
+    messages: Vec<mercury_engine::ChannelHistoryMessage>,
 }
 
 pub(super) struct QuoteCommit {
@@ -646,7 +646,7 @@ impl Ingress {
         state: &State,
         event: &InboundEvent,
         route: &Route,
-    ) -> Result<Option<hermes_engine::ChannelContextSource>, GatewayError> {
+    ) -> Result<Option<mercury_engine::ChannelContextSource>, GatewayError> {
         if self.checked_quote(state, event, route)?.is_none() {
             return Ok(None);
         }
@@ -661,8 +661,8 @@ impl Ingress {
                 Some(history) => (history.reply, history.messages),
                 None => (Some(quote.source.message_id), Vec::new()),
             };
-            Ok(hermes_engine::ChannelContext {
-                quote: reply.map(|message_id| hermes_engine::ChannelQuote {
+            Ok(mercury_engine::ChannelContext {
+                quote: reply.map(|message_id| mercury_engine::ChannelQuote {
                     message_id,
                     text: quote.text,
                 }),

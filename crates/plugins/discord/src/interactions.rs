@@ -391,7 +391,7 @@ impl DiscordAdapter {
             "cpa" => command(Command::Cpa { args: option("args").unwrap_or_default(), private: true }),
             "reset" => command(Command::Reset),
             "mute" => command(Command::Mute {
-                change: hermes_gateway_core::messaging::MuteChange::parse(option("duration").as_deref().unwrap_or_default()),
+                change: mercury_gateway_core::messaging::MuteChange::parse(option("duration").as_deref().unwrap_or_default()),
             }),
             "model" => command(match option("model") {
                 Some(model) => Command::SelectProfileModel { model },

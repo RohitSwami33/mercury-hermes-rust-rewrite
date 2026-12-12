@@ -2,14 +2,14 @@ use super::{
     Connection, intake,
     updates::{File, Incoming},
 };
-use hermes_gateway_core::messaging::{
+use mercury_gateway_core::messaging::{
     Advance, AttachmentManifest, DeferredInput, Disposition, GatewayError, Handoff, HandoffItem,
     InboundBody, Ingress, MediaPurpose, MediaSource, Message, Preparation, PreparationPurpose,
     media::{MAX_ADAPTER_FILE, MAX_ADAPTER_INPUT_BYTES, MAX_FILE, PreparedAudio, valid_name},
     runtime::{db, now},
     storage,
 };
-use hermes_telegram::{Error, ErrorKind, Method, telegram::FileStream};
+use mercury_telegram::{Error, ErrorKind, Method, telegram::FileStream};
 use rusqlite::{OptionalExtension, params};
 use serde_json::json;
 use std::{path::Path, time::Duration};
@@ -94,7 +94,7 @@ pub(super) async fn stage(
     let scope = ingress.clone();
     let event = incoming.event.id.clone();
     let serialized = serde_json::to_string(&incoming.files).map_err(|_| GatewayError::Invalid)?;
-    let (matches, expires_ms) = hermes_gateway_core::messaging::runtime::blocking(move || {
+    let (matches, expires_ms) = mercury_gateway_core::messaging::runtime::blocking(move || {
         scope.checked_admission(|_| db(scope.storage().write(|tx| {
             let time = now();
             tx.execute("DELETE FROM messaging_telegram_media WHERE connection=?1 AND expires<?2",
@@ -329,7 +329,7 @@ async fn hydrate(
 }
 
 fn append(message: &mut Message, content: &str) {
-    if message.text.len() + content.len() < hermes_gateway_core::messaging::runtime::MAX_TEXT {
+    if message.text.len() + content.len() < mercury_gateway_core::messaging::runtime::MAX_TEXT {
         if !message.text.is_empty() {
             message.text.push('\n');
         }
@@ -375,7 +375,7 @@ async fn receive(
                 grant,
                 Some(record_voice),
                 open,
-                hermes_gateway_core::messaging::voice_codec::decode_voice_note,
+                mercury_gateway_core::messaging::voice_codec::decode_voice_note,
             )
             .await
     } else {

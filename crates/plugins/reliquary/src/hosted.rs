@@ -1,8 +1,8 @@
-//! Execute Reliquary Switchboard routes through Hermes' authenticated inference.
+//! Execute Reliquary Switchboard routes through Mercury's authenticated inference.
 
 use super::switchboard::general_decision_route;
 use anyhow::{Context, Result};
-use hermes_engine::{
+use mercury_engine::{
     inference::{CompletionInference, EmbeddingInference, InferenceTarget, ProviderRoute, StructuredTool},
 };
 use reliquary_memory::{
@@ -29,7 +29,7 @@ pub(super) struct EmbeddingIdentity {
     normalization: String,
 }
 
-// Reliquary invokes these endpoints from its workers or Hermes' blocking pool.
+// Reliquary invokes these endpoints from its workers or Mercury's blocking pool.
 struct Completion {
     inference: CompletionInference,
     executor: Handle,
@@ -50,7 +50,7 @@ impl GeneralEndpoint for Completion {
         self.executor
             .block_on(self.inference.complete_json(system, user, name, schema))
             .map_err(|_| {
-                GeneralEndpointError::Failure("Hermes structured completion failed".into())
+                GeneralEndpointError::Failure("Mercury structured completion failed".into())
             })
     }
     fn complete_json_with_tool(
@@ -78,9 +78,29 @@ impl GeneralEndpoint for Completion {
                 &mut |arguments| Ok(run(arguments)?),
             ))
             .map_err(|_| {
-                GeneralEndpointError::Failure("Hermes structured tool completion failed".into())
+                GeneralEndpointError::Failure("Mercury structured tool completion failed".into())
             })
     }
+}
+
+#[test]
+fn invalid_tool_limits_fail_without_invoking_the_callback() {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let config = mercury_engine::Config {
+        base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: "fixture".into(),
+        ..Default::default()
+    };
+    let inference = runtime.block_on(CompletionInference::open(
+        home.path(), &config, &InferenceTarget::Chat, None, None,
+    )).unwrap();
+    let endpoint = Completion { inference, executor: runtime.handle().clone() };
+    let schema = serde_json::json!({"type":"object"});
+    let tool = GeneralTool { name: "lookup", schema: &schema, max_results: 0, max_input_bytes: 1024 };
+    let error = endpoint.complete_json_with_tool("system", "input", "result", &schema, tool,
+        &mut |_| panic!("invalid tool must not run")).unwrap_err();
+    assert!(matches!(error, GeneralEndpointError::Failure(message)
+        if message == "Mercury structured tool completion failed"));
 }
 
 pub(super) struct GeneralDecisionCompletion {
@@ -174,7 +194,7 @@ impl EmbeddingEndpoint for Embedding {
             .executor
             .block_on(self.inference.embed(inputs, max))
             .map_err(|_| {
-                EmbeddingEndpointError::Failure("Hermes embedding request failed".into())
+                EmbeddingEndpointError::Failure("Mercury embedding request failed".into())
             })?;
         if self.normalization == EmbeddingNormalization::L2 {
             for vector in &mut vectors {
@@ -215,7 +235,7 @@ pub(super) fn from_switchboard(
         .embedding
         .as_ref()
         .context("Missing Switchboard embedding settings")?;
-    let executor = Handle::try_current().context("Hermes inference runtime is unavailable")?;
+    let executor = Handle::try_current().context("Mercury inference runtime is unavailable")?;
     let target = InferenceTarget::parse(&route.endpoint)?;
     let inference = executor.block_on(EmbeddingInference::open(
         home,
@@ -251,7 +271,7 @@ pub(super) fn from_switchboard(
         let key = (&route.endpoint, &route.model, &route.reasoning_effort);
         if let Entry::Vacant(binding) = completions.entry(key) {
             let target = InferenceTarget::parse(&route.endpoint)
-                .with_context(|| format!("Invalid Hermes selection for {}", slot.object_key()))?;
+                .with_context(|| format!("Invalid Mercury selection for {}", slot.object_key()))?;
             let inference = executor
                 .block_on(CompletionInference::open_route(
                     home,
@@ -262,7 +282,7 @@ pub(super) fn from_switchboard(
                 ))
                 .with_context(|| {
                     format!(
-                        "Could not resolve Hermes inference for {}",
+                        "Could not resolve Mercury inference for {}",
                         slot.object_key()
                     )
                 })?;
@@ -303,4 +323,58 @@ pub(super) fn from_switchboard(
         embedding: metadata,
         decision,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Json, Router, routing::post};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn hosted_completion_returns_the_local_tool_result_to_inference() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let app = Router::new().route("/v1/chat/completions", post(|Json(request): Json<Value>| async move {
+                let messages = request["messages"].as_array().unwrap();
+                let choice = if messages.len() == 2 {
+                    assert_eq!(request["tools"][0]["function"]["name"], "measure");
+                    json!({"finish_reason":"tool_calls","message":{"content":null,"tool_calls":[
+                        {"id":"measure-1","type":"function","function":{"name":"measure","arguments":"{\"text\":\"mercury\"}"}}
+                    ]}})
+                } else {
+                    let tool = messages.last().unwrap();
+                    assert_eq!(tool["tool_call_id"], "measure-1");
+                    json!({"finish_reason":"stop","message":{"content":tool["content"]}})
+                };
+                Json(json!({"choices":[choice]}))
+            }));
+            axum::serve(listener, app).await.unwrap();
+        });
+        let profile = tempfile::tempdir().unwrap();
+        let config = mercury_engine::Config {
+            base_url: format!("http://{address}/v1"),
+            model: "fixture".into(),
+            api_key: String::new(),
+            ..Default::default()
+        };
+        let inference = CompletionInference::open(profile.path(), &config, &InferenceTarget::Chat, None, None)
+            .await.unwrap();
+        let endpoint = Completion { inference, executor: Handle::current() };
+        let result = tokio::task::spawn_blocking(move || {
+            let schema = json!({"type":"object"});
+            let tool = GeneralTool { name: "measure", schema: &schema, max_results: 1, max_input_bytes: 4096 };
+            let mut calls = 0;
+            let result = endpoint.complete_json_with_tool("system", "input", "result", &schema, tool, &mut |args| {
+                calls += 1;
+                assert_eq!(args, json!({"text":"mercury"}));
+                Ok(json!({"size":7}))
+            }).unwrap();
+            assert_eq!(calls, 1);
+            result
+        }).await.unwrap();
+        assert_eq!(result, json!({"size":7}));
+        server.abort();
+    }
 }

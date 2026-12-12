@@ -1,7 +1,7 @@
 //! Scoped Archive search over settled copies of Mercury chats.
 use super::*;
-use hermes_library::memory_plugin::{MemorySources, UserArchiveHit};
-use hermes_reliquary_plugin::{GovernedRelOperation, ProductErrorKind};
+use mercury_library::memory_plugin::{MemorySources, UserArchiveHit};
+use mercury_reliquary_plugin::{GovernedRelOperation, ProductErrorKind};
 use reliquary_governance::{AccessRequest, Permission};
 
 #[derive(Deserialize)]
@@ -84,7 +84,7 @@ impl Shared {
                 let (client, session) = gateway
                     .open_protected(&route, &login)
                     .map_err(|_| teams::denied())?;
-                let query = hermes_engine::native_memory::redact_text(&query);
+                let query = mercury_engine::native_memory::redact_text(&query);
                 let mut found = Vec::new();
                 for (route, label) in routes {
                     let mut value = match client.operate_rel(
@@ -136,13 +136,13 @@ impl Shared {
                 || sources
                     .copied_source_change_pending(&hit.session_id)
                     .map_err(RpcError::internal)?
-                || hermes_engine::memory_capture::contains_inline_data(&hit.text)
+                || mercury_engine::memory_capture::contains_inline_data(&hit.text)
             {
                 continue;
             }
             hits.push(UserArchiveHit {
                 rel: label,
-                text: hermes_engine::native_memory::redact_text(&hit.text),
+                text: mercury_engine::native_memory::redact_text(&hit.text),
             });
             if hits.len() == 10 {
                 break;
@@ -164,7 +164,7 @@ impl Shared {
         require_capture: bool,
     ) -> Result<(SessionSummary, ProtectedRoute), RpcError> {
         let summary = self.library.session(id).map_err(|_| teams::denied())?;
-        if !matches!(summary.source, hermes_library::SessionSource::Native) {
+        if !matches!(summary.source, mercury_library::SessionSource::Native) {
             return Err(teams::denied());
         }
         let settings = Settings::read(&summary.directory).map_err(RpcError::internal)?;

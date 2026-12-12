@@ -3,7 +3,7 @@
 //! its session, draft, queued messages, or attachments.
 use super::Message;
 use iced::{Rectangle, Task, advanced::widget::{self, Id, Operation, operation::Outcome}};
-use hermes_library::{ArchiveFilter, Library, SessionQuery, SessionSource, SessionSummary};
+use mercury_library::{ArchiveFilter, Library, SessionQuery, SessionSource, SessionSummary};
 use serde::{Deserialize, Serialize};
 use std::{collections::{HashMap, HashSet}, fs, io::Write, path::Path};
 use tempfile::NamedTempFile;
@@ -84,7 +84,7 @@ impl State {
 
 pub(super) fn empty_native(summary:&SessionSummary)->bool {
     if summary.title!="New chat"||!matches!(summary.source,SessionSource::Native|SessionSource::LegacyRust){return false}
-    hermes_engine::saved_conversation(&summary.directory).ok().flatten().is_some_and(|(history,_)|history.turns.is_empty())
+    mercury_engine::saved_conversation(&summary.directory).ok().flatten().is_some_and(|(history,_)|history.turns.is_empty())
 }
 pub(super) fn pristine(summary:&SessionSummary)->bool {
     empty_native(summary)
@@ -96,10 +96,10 @@ pub(super) fn pristine(summary:&SessionSummary)->bool {
 pub(super) const MENU_WIDTH: f32 = 180.0;
 pub(super) const HEADER_PADDING_X: f32 = 12.0;
 pub(super) const PORTAL_HEADER_PADDING_X: f32 = 14.0;
-pub(super) const PORTAL_HEADER_ID: &str = "hermes-portal-chat-header";
+pub(super) const PORTAL_HEADER_ID: &str = "mercury-portal-chat-header";
 
 pub(super) fn portal_tab_id(id: &str) -> Id {
-    Id::from(format!("hermes-portal-session-tab-{id}"))
+    Id::from(format!("mercury-portal-session-tab-{id}"))
 }
 
 struct PortalMenuAnchor {

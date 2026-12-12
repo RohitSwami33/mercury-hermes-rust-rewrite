@@ -5,7 +5,7 @@
 //! This window's own model, voice and keys are never touched.
 use super::{Message, Preferences, credential_files, settings, ui, voice};
 use crate::appearance::text;
-use hermes_engine::{Config, credentials::{EndpointProfile, EndpointStore}, portal};
+use mercury_engine::{Config, credentials::{EndpointProfile, EndpointStore}, portal};
 use iced::{Alignment, Element, Fill, widget::{Space, button, column, container, row, scrollable, slider, text_input}};
 use std::path::{Path, PathBuf};
 

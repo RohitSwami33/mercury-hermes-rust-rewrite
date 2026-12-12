@@ -2,14 +2,14 @@ use super::{
     Connection, IntakeMode, Telegram, address::Destination, connection_failure, delivery, lock,
     media, updates,
 };
-use hermes_gateway_core::messaging::{
+use mercury_gateway_core::messaging::{
     ActorKind, Advance, Command, ConnectionFailure, Control, Disposition, GatewayError,
     InboundBody, InboundEvent, Ingress, InputAlias, MemberEvidence, Message, Response, Room,
     RoomKind, Sender,
     runtime::{db, now},
     storage::{self, Candidate},
 };
-use hermes_telegram::{ErrorKind, Method, Store as PreviousStore};
+use mercury_telegram::{ErrorKind, Method, Store as PreviousStore};
 use ring::rand::{SecureRandom, SystemRandom};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -658,7 +658,7 @@ pub(super) async fn refuse(
     advance: Advance,
 ) -> Result<(), GatewayError> {
     let scope = ingress.clone();
-    hermes_gateway_core::messaging::runtime::blocking(move || {
+    mercury_gateway_core::messaging::runtime::blocking(move || {
         scope.checked(true, |state| {
             let advance = scope.scoped_advance(Some(advance))?;
             db(scope.storage().intake(

@@ -85,7 +85,7 @@ impl Host {
     /// artifact to show (None hides it); `scale` maps Iced units to window points.
     pub fn sync<M: Send + 'static>(&mut self, file: Option<PathBuf>, revision: u64, background: Color, scale: f32, bounds_message: fn(Option<Rectangle>) -> M) -> Task<M> {
         #[cfg(debug_assertions)]
-        if std::env::var_os("HERMES_RUST_WEBVIEW_TRACE").is_some() { eprintln!("webview sync: window={:?} file={:?} bounds={:?} visible={}", self.window, file, self.bounds, self.visible); }
+        if mercury_engine::environment::var_os("MERCURY_WEBVIEW_TRACE").is_some() { eprintln!("webview sync: window={:?} file={:?} bounds={:?} visible={}", self.window, file, self.bounds, self.visible); }
         let Some(id) = self.window else { return Task::none() };
         match file {
             None => {
@@ -196,7 +196,7 @@ mod tests {
         assert_eq!(decide("https://example.com/a?b=1", &root), Decision::External("https://example.com/a?b=1".into()));
         assert_eq!(decide("http://localhost:3000/", &root), Decision::External("http://localhost:3000/".into()));
         // Other schemes are refused.
-        for url in ["javascript:alert(1)", "data:text/html,<b>x</b>", "blob:https://x/1", "ftp://example.com/", "hermes://x", "mailto:a@b.c", "not a url"] {
+        for url in ["javascript:alert(1)", "data:text/html,<b>x</b>", "blob:https://x/1", "ftp://example.com/", "mercury://x", "mailto:a@b.c", "not a url"] {
             assert_eq!(decide(url, &root), Decision::Block, "{url}");
         }
     }

@@ -2,11 +2,11 @@
 //! plugins/platforms/*/plugin.yaml): name, description, required and optional
 //! fields. Settings are kept per library; secret fields go to a 0600 file and
 //! are never shown again. Telegram has its own live native adapter
-//! (messaging.rs); the other adapters run in the Hermes backend.
+//! (messaging.rs); these settings do not start other adapters.
 use super::{credential_files, messaging::Message};
 use crate::appearance::text;
 use iced::{Alignment, Border, Color, Element, Fill, Padding, widget::{Space, button, column, container, row, rule, scrollable, text_input}};
-use hermes_engine::secret;
+use mercury_engine::secret;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{collections::{BTreeMap, BTreeSet}, path::{Path, PathBuf}, sync::LazyLock};
 
@@ -42,7 +42,7 @@ type Secrets = BTreeMap<String, BTreeMap<String, String>>;
 fn read_json<T: Default + DeserializeOwned>(path: &Path) -> Result<T, String> {
     match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| format!(
-            "{} is damaged, so nothing was saved. Move it out of the Hermes data folder and enter these settings again.",
+            "{} is damaged, so nothing was saved. Move it out of the Mercury data folder and enter these settings again.",
             path.file_name().unwrap_or_default().to_string_lossy()
         )),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
@@ -144,7 +144,7 @@ impl State {
                 let on = !self.saved.enabled.contains(&platform.id);
                 // Only Telegram has a native adapter in this gateway. Saying the channel starts would
                 // promise replies nothing here delivers.
-                self.note = Some(self.persist(Some(on)).map(|_| if on { "Saved as enabled for a Hermes backend that runs this channel. This app's gateway runs only Telegram, so no replies are sent from here.".into() } else { "Disabled.".into() }));
+                self.note = Some(self.persist(Some(on)).map(|_| if on { "Settings saved. This channel needs a running adapter before it can reply.".into() } else { "Disabled.".into() }));
             }
         }
     }
@@ -210,7 +210,7 @@ pub(super) fn detail<'a>(state: &'a State, dark: bool) -> Element<'a, Message> {
             body = body.push(block.push(input));
         }
     }
-    body = body.push(text("This platform's adapter runs in the Hermes backend; settings saved here are what it reads. Telegram also has a live native adapter in this build.").size(12).color(p.muted));
+    body = body.push(text("Saving these settings does not start the channel. Run its adapter separately to receive messages.").size(12).color(p.muted));
     if let Some(note) = &state.note {
         body = body.push(text(match note { Ok(s) | Err(s) => s.as_str() }).size(12).color(if note.is_ok() { p.muted } else { Color::from_rgb8(232, 98, 98) }));
     }
@@ -270,7 +270,7 @@ mod tests {
     }
 
     #[test]
-    fn catalog_lists_the_hermes_platforms_and_saves_privately() {
+    fn catalog_lists_the_mercury_platforms_and_saves_privately() {
         assert!(CATALOG.len() >= 25 && CATALOG.iter().any(|p| p.id == "discord") && CATALOG.iter().any(|p| p.id == "slack"));
         let dir = tempfile::tempdir().unwrap();
         let mut state = State::default(); state.load(dir.path());

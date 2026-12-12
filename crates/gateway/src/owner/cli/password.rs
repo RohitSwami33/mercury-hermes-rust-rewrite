@@ -1,7 +1,7 @@
 //! Configure the standalone published listener's password before its next start.
 use super::super::discover;
 use anyhow::{Context, Result, bail, ensure};
-use hermes_engine::Session;
+use super::existing_dir;
 use serde_yaml::{Mapping, Value};
 use std::{
     fs,
@@ -40,7 +40,7 @@ pub(super) async fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let password = read_password(io::stdin().lock())?;
     let root = match root {
         Some(root) => root,
-        None => Session::default_dir()?,
+        None => existing_dir()?,
     };
     // A mounted profile only accepts local tickets. It cannot publish a password.
     let home = root

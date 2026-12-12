@@ -1,4 +1,4 @@
-//! Hermes-owned terminal identities and a private, per-profile Herdr Core.
+//! Mercury-owned terminal identities and a private, per-profile Herdr Core.
 mod wire;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -69,7 +69,7 @@ fn random_id() -> Result<String> {
 }
 impl Core {
     pub fn new(profile_root: &Path) -> Result<Self> {
-        let binary = match std::env::var_os("HERMES_HERDR_CORE") {
+        let binary = match crate::environment::var_os("MERCURY_HERDR_CORE") {
             Some(executable) => PathBuf::from(executable),
             #[cfg(feature="embedded-herdr")]
             None => std::env::current_exe()?,
@@ -79,7 +79,7 @@ impl Core {
         };
         ensure!(
             binary.is_absolute(),
-            "HERMES_HERDR_CORE requires an absolute executable path"
+            "MERCURY_HERDR_CORE requires an absolute executable path"
         );
         let profile = fs::canonicalize(profile_root)?;
         // The session is a unique installation identity and survives gateway restarts.

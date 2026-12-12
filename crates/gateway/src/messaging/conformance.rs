@@ -1,6 +1,6 @@
 use super::{store, test_support::Model, *};
 use crate::{RunningGateway, Settings, lock};
-use hermes_engine::CancellationToken;
+use mercury_engine::CancellationToken;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -369,7 +369,7 @@ fn prompt_id(attempt: &SendAttempt) -> &str {
 #[tokio::test]
 async fn cpa_channel_report_is_operator_only_and_keeps_other_messages_moving() {
     use futures_util::future::BoxFuture;
-    use hermes_engine::{Config, models::{ConfiguredEndpoint, Model as CatalogModel, ModelRoute, ProviderCatalog}};
+    use mercury_engine::{Config, models::{ConfiguredEndpoint, Model as CatalogModel, ModelRoute, ProviderCatalog}};
     use reqwest::Client;
     use std::{path::Path, sync::atomic::{AtomicUsize, Ordering}};
     use tokio::sync::Semaphore;
@@ -414,7 +414,7 @@ async fn cpa_channel_report_is_operator_only_and_keeps_other_messages_moving() {
         started: Semaphore::const_new(0),
         release: Semaphore::const_new(0),
     };
-    hermes_engine::models::register_cliproxyapi(&REPORT);
+    mercury_engine::models::register_cliproxyapi(&REPORT);
 
     let root = TempDir::new().unwrap();
     let model = Model::new().await;
@@ -793,7 +793,7 @@ async fn push_delivery_reconciles_rate_limits_and_uncertainty_in_order() {
 #[tokio::test]
 async fn channel_room_approval_override_is_reported_while_running_then_profile_mode_at_idle() {
     let root = TempDir::new().unwrap();
-    hermes_engine::settings::ProfileSettings::update(
+    mercury_engine::settings::ProfileSettings::update(
         root.path(),
         json!({"approval_mode":"smart"}).as_object().unwrap(),
     )
@@ -872,7 +872,7 @@ async fn channel_room_approval_override_is_reported_while_running_then_profile_m
 #[tokio::test]
 async fn prompt_actions_are_bound_to_actor_route_and_execution() {
     let root = TempDir::new().unwrap();
-    hermes_engine::settings::ProfileSettings::update(
+    mercury_engine::settings::ProfileSettings::update(
         root.path(),
         json!({"approval_mode":"manual"}).as_object().unwrap(),
     )
@@ -1041,8 +1041,8 @@ async fn scoped_account_lease_rejects_second_profile_and_replaced_ingress() {
     let first_summary = first.shared.library.session(first_id).unwrap();
     let second_summary = second.shared.library.session(second_id).unwrap();
     assert_ne!(first_summary.directory, second_summary.directory);
-    let (first_history, _) = hermes_engine::read_conversation(&first_summary.directory).unwrap();
-    let (second_history, _) = hermes_engine::read_conversation(&second_summary.directory).unwrap();
+    let (first_history, _) = mercury_engine::read_conversation(&first_summary.directory).unwrap();
+    let (second_history, _) = mercury_engine::read_conversation(&second_summary.directory).unwrap();
     assert_eq!(first_history.turns[0].prompt, "profile one");
     assert_eq!(second_history.turns[0].prompt, "profile two");
     first.shutdown().await.unwrap();
@@ -1488,7 +1488,7 @@ async fn scheduler_and_signed_webhook_use_the_same_delivery_path() {
         .shared
         .scheduler
         .create(
-            hermes_engine::cron::Draft {
+            mercury_engine::cron::Draft {
                 name: "channel routine".into(),
                 prompt: "scheduled result".into(),
                 schedule: "every 1h".into(),
@@ -1511,7 +1511,7 @@ async fn scheduler_and_signed_webhook_use_the_same_delivery_path() {
     let hook = gateway
         .shared
         .library
-        .create_webhook(hermes_library::webhooks::Webhook {
+        .create_webhook(mercury_library::webhooks::Webhook {
             name: "adapter-webhook".into(),
             prompt: "webhook notification".into(),
             deliver: destination,
@@ -1520,7 +1520,7 @@ async fn scheduler_and_signed_webhook_use_the_same_delivery_path() {
         .unwrap();
     let body = r#"{"event":"fixture"}"#;
     let timestamp = chrono::Utc::now().timestamp();
-    let signature = hermes_library::webhooks::sign_v2(&hook.secret, timestamp, body.as_bytes());
+    let signature = mercury_library::webhooks::sign_v2(&hook.secret, timestamp, body.as_bytes());
     let client = reqwest::Client::new();
     let send = || {
         client
@@ -1547,7 +1547,7 @@ async fn scheduler_and_signed_webhook_use_the_same_delivery_path() {
 
 #[tokio::test]
 async fn scheduled_inbox_and_channel_jobs_isolate_destinations_and_sync_across_clients() {
-    use hermes_engine::cron::{DeliveryStatus, Draft, RunStatus};
+    use mercury_engine::cron::{DeliveryStatus, Draft, RunStatus};
     let root = TempDir::new().unwrap();
     let other_root = TempDir::new().unwrap();
     let model = Model::new().await;
@@ -1697,7 +1697,7 @@ async fn webhook_redelivery_across_restart_produces_one_turn_and_one_routed_effe
     let hook = gateway
         .shared
         .library
-        .create_webhook(hermes_library::webhooks::Webhook {
+        .create_webhook(mercury_library::webhooks::Webhook {
             name: "deploy-events".into(),
             prompt: "deploy event".into(),
             deliver: destination,
@@ -1707,7 +1707,7 @@ async fn webhook_redelivery_across_restart_produces_one_turn_and_one_routed_effe
     let body = r#"{"event":"deploy","release":"v1"}"#;
     let client = reqwest::Client::new();
     let post = |url: String, ts: i64| {
-        let sig = hermes_library::webhooks::sign_v2(&hook.secret, ts, body.as_bytes());
+        let sig = mercury_library::webhooks::sign_v2(&hook.secret, ts, body.as_bytes());
         client
             .post(url)
             .header("x-webhook-timestamp", ts.to_string())
@@ -1760,14 +1760,14 @@ async fn webhook_redelivery_across_restart_produces_one_turn_and_one_routed_effe
         .library
         .session(saved_hook.session_id.as_deref().unwrap())
         .unwrap();
-    let history = hermes_engine::read_history(&session.directory).unwrap();
+    let history = mercury_engine::read_history(&session.directory).unwrap();
     assert_eq!(history.turns.len(), 1, "exactly one admitted turn across restart");
     restarted.shutdown().await.unwrap();
 }
 
 #[tokio::test]
 async fn webhook_filters_coalescing_and_multi_profile_routes_isolate_destinations() {
-    use hermes_library::webhooks::{CoalesceConfig, Webhook, WebhookFilter, sign_v2};
+    use mercury_library::webhooks::{CoalesceConfig, Webhook, WebhookFilter, sign_v2};
     let root_a = TempDir::new().unwrap();
     let root_b = TempDir::new().unwrap();
     let model = Model::new().await;
@@ -1916,7 +1916,7 @@ async fn webhook_filters_coalescing_and_multi_profile_routes_isolate_destination
 
 #[tokio::test]
 async fn scheduler_recovers_a_committed_script_notification_without_rerunning_the_script() {
-    use hermes_engine::cron::{DeliveryStatus, Draft, RunStatus};
+    use mercury_engine::cron::{DeliveryStatus, Draft, RunStatus};
     let root = TempDir::new().unwrap();
     let model = Model::new().await;
     let push = Driver::new(Transport::Push, "script-recovery", false);
@@ -2011,7 +2011,7 @@ fn saved_fixture_route(root: &Path, connection: &str, chat: &str) -> store::Rout
 }
 
 fn set_notification_insert_failure(root: &Path, enabled: bool) {
-    let db = hermes_engine::db::open(root).unwrap();
+    let db = mercury_engine::db::open(root).unwrap();
     if enabled {
         db.execute_batch(
             "CREATE TRIGGER mercury80_fail_notification_insert
@@ -2028,7 +2028,7 @@ fn set_notification_insert_failure(root: &Path, enabled: bool) {
 
 #[tokio::test]
 async fn deleted_saved_routes_keep_script_and_agent_output_and_report_missing_route() {
-    use hermes_engine::cron::{Draft, RunStatus, Store};
+    use mercury_engine::cron::{Draft, RunStatus, Store};
 
     let root = TempDir::new().unwrap();
     fs::create_dir(root.path().join("scripts")).unwrap();
@@ -2120,7 +2120,7 @@ async fn deleted_saved_routes_keep_script_and_agent_output_and_report_missing_ro
 
 #[tokio::test]
 async fn failed_notification_insert_recovers_saved_script_output_once() {
-    use hermes_engine::cron::{Draft, RunStatus, Store};
+    use mercury_engine::cron::{Draft, RunStatus, Store};
 
     let root = TempDir::new().unwrap();
     fs::create_dir(root.path().join("scripts")).unwrap();
@@ -2211,7 +2211,7 @@ async fn failed_notification_insert_recovers_saved_script_output_once() {
 
 #[tokio::test]
 async fn blocked_saved_route_keeps_one_held_notification_intent() {
-    use hermes_engine::cron::{Draft, RunStatus, Store};
+    use mercury_engine::cron::{Draft, RunStatus, Store};
 
     let root = TempDir::new().unwrap();
     fs::create_dir(root.path().join("scripts")).unwrap();
@@ -2289,7 +2289,7 @@ async fn blocked_saved_route_keeps_one_held_notification_intent() {
 
 #[tokio::test]
 async fn scheduler_recovers_only_committed_routine_results_after_handoff() {
-    use hermes_engine::cron::{DeliveryStatus, Draft, RunStatus};
+    use mercury_engine::cron::{DeliveryStatus, Draft, RunStatus};
 
     let root = TempDir::new().unwrap();
     let model = Model::new().await;
@@ -2515,7 +2515,7 @@ async fn lost_mapped_session_waits_for_owner_to_restore_its_route() {
 #[tokio::test]
 async fn attachment_and_reply_artifact_stay_with_the_verified_account() {
     let root = TempDir::new().unwrap();
-    hermes_engine::settings::ProfileSettings::update(
+    mercury_engine::settings::ProfileSettings::update(
         root.path(),
         json!({"approval_mode":"off"}).as_object().unwrap(),
     )
@@ -2657,7 +2657,7 @@ async fn progress_confirmed_after_interruption_retires_the_original_marker() {
 
 #[tokio::test]
 async fn restart_publishes_a_completed_webhook_outside_the_display_log() {
-    use hermes_library::webhooks::{Delivery, Webhook};
+    use mercury_library::webhooks::{Delivery, Webhook};
     let root = TempDir::new().unwrap();
     let model = Model::new().await;
     let push = Driver::new(Transport::Push, "recover-hook", false);

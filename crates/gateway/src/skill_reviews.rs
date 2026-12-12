@@ -1,6 +1,6 @@
 //! Private managed-skill reviews, learning data, and curation controls.
 use super::*;
-use hermes_engine::{
+use mercury_engine::{
     managed_skills::{CuratorPolicy, SkillConflict, SkillRequestConflict, Store},
     skill_catalog,
 };

@@ -9,7 +9,7 @@ use super::{
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use futures_util::{StreamExt, stream};
-use hermes_engine::{
+use mercury_engine::{
     Config,
     cliproxyapi::{root, url},
 };

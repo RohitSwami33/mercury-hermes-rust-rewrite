@@ -14,8 +14,8 @@ impl FixtureHost {
 
 impl Drop for FixtureHost {
     fn drop(&mut self) {
-        let cli = std::env::var_os("HERMES_TEST_HERDR_CLI")
-            .or_else(|| std::env::var_os("HERMES_HERDR_CORE"));
+        let cli = std::env::var_os("MERCURY_TEST_HERDR_CLI")
+            .or_else(|| std::env::var_os("MERCURY_HERDR_CORE"));
         let Some(binary) = cli else {
             return;
         };

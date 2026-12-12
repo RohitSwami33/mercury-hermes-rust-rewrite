@@ -1,9 +1,9 @@
-use hermes_engine::{Config, credentials::EndpointStore};
+use mercury_engine::{Config, credentials::EndpointStore};
 use std::{fs, sync::Arc};
 
 #[test]
 fn a_configured_endpoint_accepts_model_selection_and_rejects_instance_edits() {
-    hermes_cliproxyapi_plugin::register();
+    mercury_cliproxyapi_plugin::register();
     let profile = tempfile::tempdir().unwrap();
     fs::write(
         profile.path().join(".env"),
@@ -65,14 +65,14 @@ fn a_configured_endpoint_accepts_model_selection_and_rejects_instance_edits() {
 #[tokio::test]
 async fn completion_identity_uses_the_selected_cliproxyapi_group_and_wire() {
     use axum::{Json, Router, routing::get};
-    use hermes_engine::{
+    use mercury_engine::{
         ProviderKind,
         cliproxyapi::{CliproxyApiOptions, GroupOverride, Wire},
         inference::{CompletionInference, InferenceTarget},
     };
     use serde_json::json;
 
-    hermes_cliproxyapi_plugin::register();
+    mercury_cliproxyapi_plugin::register();
     let router = Router::new().route("/v1/models", get(|| async {
         Json(json!({"data":[{"id":"model-b","owned_by":"fixture"}]}))
     }));

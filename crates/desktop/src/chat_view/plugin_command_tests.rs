@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn pending_skill_dispatch_stays_with_its_chat_connection_and_epoch() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let summary = app
             .library
             .as_ref()
@@ -54,7 +54,7 @@ fn pending_skill_dispatch_stays_with_its_chat_connection_and_epoch() {
 #[test]
 fn skill_command_during_creation_joins_the_pending_chat() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         app.chat_connection().unwrap();
         app.chat.sid = None;
         app.chat.ready = false;

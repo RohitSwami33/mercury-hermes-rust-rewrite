@@ -64,7 +64,7 @@ async fn a_fresh_install_claims_the_trial_once_and_runs_on_the_welcome_host() {
     let fake = Fake::start().await;
     let dir = tempfile::tempdir().unwrap();
     let used = FreeTier::at(dir.path(), &fake.portal).unwrap();
-    assert_eq!(used.blocker(FRESH), Some("Hermes was used on this machine"), "no first-launch reservation");
+    assert_eq!(used.blocker(FRESH), Some("Mercury was used on this machine"), "no first-launch reservation");
     let tier = fresh(dir.path(), &fake.portal);
     assert!(tier.status(FRESH).enabled && !tier.status(FRESH).available, "claimable before the claim");
     for blocked in [Install { signed_in: true, ..FRESH }, Install { provider_configured: true, ..FRESH }] {
@@ -90,7 +90,7 @@ async fn a_fresh_install_claims_the_trial_once_and_runs_on_the_welcome_host() {
     // Signing in replaces the identity; the claim is never made again for this OS user.
     tier.forget().unwrap();
     assert!(!tier.active() && tier.inference().await.unwrap().is_none());
-    assert_eq!(tier.blocker(FRESH), Some("Hermes was used on this machine"));
+    assert_eq!(tier.blocker(FRESH), Some("Mercury was used on this machine"));
     assert_eq!(fake.calls("create"), 1);
 }
 

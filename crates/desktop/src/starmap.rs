@@ -1,10 +1,10 @@
-//! Star map (app/starmap): a top-down map of what Hermes has learned for this
+//! Star map (app/starmap): a top-down map of what Mercury has learned for this
 //! profile — skills as stars clustered by category around the core, linked by
 //! their related skills, with freeform memories listed beside it. Hover to
 //! read a star, click to inspect it; share codes export or load a map.
-use super::{Hermes, Message, ui};
+use super::{Mercury, Message, ui};
 use crate::appearance::text;
-use hermes_engine::starmap::{Graph, Node};
+use mercury_engine::starmap::{Graph, Node};
 use iced::{Alignment, Color, Element, Fill, Point, Rectangle, Renderer, Task, Theme, Vector, mouse,
     widget::{Space, button, canvas, column, container, row, scrollable, text_input}};
 
@@ -22,7 +22,8 @@ impl State {
 
     fn load_share(&mut self) {
         use base64::Engine;
-        let code = self.share.trim().trim_start_matches("hermes-starmap:");
+        let share = self.share.trim();
+        let code = share.strip_prefix("mercury-starmap:").or_else(|| share.strip_prefix("hermes-starmap:")).unwrap_or(share);
         match base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(code).ok().and_then(|b| serde_json::from_slice::<Graph>(&b).ok()) {
             Some(graph) if graph.nodes.len() <= 20_000 => { self.replace_graph(graph); self.imported = true; self.selected = None; self.share.clear(); self.error = None; }
             _ => self.error = Some("That is not a star map share code.".into()),
@@ -35,16 +36,16 @@ impl State {
 }
 
 #[cfg(test)]
-impl Hermes { pub(super) fn starmap_first(&self) -> Option<String> { self.starmap.graph.nodes.first().map(|n| n.id.clone()) } }
+impl Mercury { pub(super) fn starmap_first(&self) -> Option<String> { self.starmap.graph.nodes.first().map(|n| n.id.clone()) } }
 
-pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
+pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
     use base64::Engine;
     let root = app.library.as_ref().map(|l| l.root().to_owned());
     let state = &mut app.starmap;
     match action {
-        Action::Refresh | Action::Mine => { if let Some(root) = &root { state.replace_graph(hermes_engine::starmap::graph(root)); } state.imported = false; state.error = None; }
+        Action::Refresh | Action::Mine => { if let Some(root) = &root { state.replace_graph(mercury_engine::starmap::graph(root)); } state.imported = false; state.error = None; }
         Action::Select(id) => state.selected = id,
-        Action::CopyShare => { let code = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&state.graph).unwrap_or_default()); return iced::clipboard::write(format!("hermes-starmap:{code}")); }
+        Action::CopyShare => { let code = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&state.graph).unwrap_or_default()); return iced::clipboard::write(format!("mercury-starmap:{code}")); }
         Action::ShareInput(v) => state.share = v,
         Action::LoadShare => state.load_share(),
         Action::OpenCapabilities => return app.update(Message::Navigate(super::Screen::Tools)),
@@ -98,7 +99,7 @@ impl Map<'_> {
 /// An edge is highlighted when the hovered or selected node is one of its ends.
 /// The core's name, centred under it.
 fn core_label(center: Point, color: Color) -> canvas::Text {
-    canvas::Text { content: "Hermes".into(), position: center + Vector::new(0.0, 12.0), color, size: 11.0.into(),
+    canvas::Text { content: "Mercury".into(), position: center + Vector::new(0.0, 12.0), color, size: 11.0.into(),
         align_x: iced::advanced::text::Alignment::Center, ..Default::default() }
 }
 
@@ -168,7 +169,7 @@ impl canvas::Program<Message> for Map<'_> {
     }
 }
 
-pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
+pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     let state = &app.starmap; let p = ui::palette(app.dark);
     let act = Message::Starmap;
     let g = &state.graph;
@@ -177,7 +178,7 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
     header = header.push(button(text("Copy share code").size(11)).style(ui::quiet_button).on_press(act(Action::CopyShare)))
         .push(text_input("Paste a share code…", &state.share).on_input(move |v| act(Action::ShareInput(v))).on_submit(act(Action::LoadShare)).size(12).padding([4, 8]).width(200));
     let map: Element<'_, Message> = if g.nodes.is_empty() {
-        container(column![ui::icon("sparkle", 22, p.muted), text("Nothing learned yet").size(14), text("Enable or install skills and Hermes' map fills in.").size(12).color(p.muted)].spacing(6).align_x(Alignment::Center)).center(Fill).into()
+        container(column![ui::icon("sparkle", 22, p.muted), text("Nothing learned yet").size(14), text("Enable or install skills to fill in your map.").size(12).color(p.muted)].spacing(6).align_x(Alignment::Center)).center(Fill).into()
     } else { canvas(state.map(app.dark)).width(Fill).height(Fill).into() };
     let mut side = column![].spacing(10).width(300);
     if let Some(node) = state.selected.as_ref().and_then(|id| g.nodes.iter().find(|n| &n.id == id)) {
@@ -216,7 +217,7 @@ mod tests {
         let label = super::core_label(super::Point::new(100.0, 50.0), super::Color::WHITE);
         assert!(matches!(label.align_x, iced::advanced::text::Alignment::Center));
         assert_eq!((label.position.x, label.position.y), (100.0, 62.0));
-        assert_eq!(label.content, "Hermes");
+        assert_eq!(label.content, "Mercury");
         assert_eq!(label.color, super::Color::WHITE, "the label takes the colour it is given");
         assert_eq!(label.size, iced::Pixels(11.0));
     }
@@ -255,7 +256,7 @@ mod tests {
     fn load_share(state: &mut State, graph: &Graph) {
         let code = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(serde_json::to_vec(graph).unwrap());
-        state.share = format!("hermes-starmap:{code}");
+        state.share = format!("mercury-starmap:{code}");
         state.load_share();
         assert!(state.imported);
         assert!(state.error.is_none());
@@ -348,12 +349,21 @@ mod tests {
     }
 
     #[test]
+    fn legacy_shares_still_open() {
+        let expected = graph("legacy", 2);
+        let code = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&expected).unwrap());
+        let mut state = State { share: format!("hermes-starmap:{code}"), ..Default::default() };
+        state.load_share();
+        assert_eq!(state.graph, expected);
+    }
+
+    #[test]
     fn oversized_shares_are_refused_and_keep_the_current_map() {
         let mut state = State::default();
         load_share(&mut state, &graph("kept", 2));
         let code = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(serde_json::to_vec(&graph("huge", 20_001)).unwrap());
-        state.share = format!("hermes-starmap:{code}");
+        state.share = format!("mercury-starmap:{code}");
         state.load_share();
         assert!(state.error.is_some());
         assert_eq!(state.graph, graph("kept", 2));

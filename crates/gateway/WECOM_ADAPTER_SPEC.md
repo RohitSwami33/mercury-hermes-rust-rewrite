@@ -4,7 +4,7 @@ Bundle WeCom as one Rust stock plugin with two adapter registrations. `wecom` se
 
 ## Registration and ownership
 
-Put the factories and wire clients in `hermes-gateway::messaging::wecom`, using separate modules for AI Bot and Callback. Keep transport-specific encryption, protocol requests and rendering inside them. Reuse the profile owner's credential storage, leases, durable intake, session policy, command authority, attachments and outbox. Settings and health identify the mode and verified bot or application unambiguously. Verify same-account rotation before preserving a live route. Exposure on one mode grants no permission in the other. [Mercury adapter types](src/messaging/types.rs)
+Put the factories and wire clients in `mercury_gateway::messaging::wecom`, using separate modules for AI Bot and Callback. Keep transport-specific encryption, protocol requests and rendering inside them. Reuse the profile owner's credential storage, leases, durable intake, session policy, command authority, attachments and outbox. Settings and health identify the mode and verified bot or application unambiguously. Verify same-account rotation before preserving a live route. Exposure on one mode grants no permission in the other. [Mercury adapter types](src/messaging/types.rs)
 
 ## AI Bot WebSocket
 

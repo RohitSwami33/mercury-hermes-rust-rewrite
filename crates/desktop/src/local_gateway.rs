@@ -1,8 +1,8 @@
 //! Settings controls for the selected profile’s independent gateway owner.
-use super::{Hermes, Message, ui};
+use super::{Mercury, Message, ui};
 use crate::appearance::text;
-use hermes_engine::Config;
-use hermes_gateway::{
+use mercury_engine::Config;
+use mercury_gateway::{
     client::{ClientOptions, GatewayClient},
     owner::{OwnerConnection, ensure_local},
 };
@@ -277,7 +277,7 @@ pub(super) async fn catalog_request(
     result
 }
 
-pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
+pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark);
     let gateway = &app.local_gateway;
     let state = if gateway.busy {

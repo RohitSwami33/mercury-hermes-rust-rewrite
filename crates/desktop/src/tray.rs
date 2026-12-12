@@ -8,7 +8,7 @@
 //! introduction once it has been seen, a check-in that was dismissed unanswered, and the usage-stats
 //! question until it has an answer. The hosted Portal's sign up and the browser reload have no
 //! counterpart here.
-use super::{Hermes, Message, Session, onboarding, settings, updates};
+use super::{Mercury, Message, Session, onboarding, settings, updates};
 use crate::appearance::{DISPLAY_FONT, text};
 use crate::portal_shell::{mono, roles};
 use crate::ui::{icon, medium};
@@ -65,7 +65,7 @@ impl State {
 }
 
 /// Each item's news while it has any: a newer update is news again.
-fn news(app: &Hermes, item: Item) -> Option<String> {
+fn news(app: &Mercury, item: Item) -> Option<String> {
     match item {
         Item::AppUpdate => app.updates.update.as_ref().map(|update| update.version.clone()),
         Item::Introduction => (!app.onboarding.open && onboarding::completed(app)).then(|| "v1".to_owned()),
@@ -77,21 +77,21 @@ fn news(app: &Hermes, item: Item) -> Option<String> {
 }
 
 /// The rows the tray lists, in order: items with news the person has not cleared.
-fn listed(app: &Hermes) -> Vec<(Item, String)> {
+fn listed(app: &Mercury) -> Vec<(Item, String)> {
     Item::ALL.into_iter().filter_map(|item| {
         let news = news(app, item)?;
         (app.tray.saved.cleared.get(item.id()) != Some(&news)).then_some((item, news))
     }).collect()
 }
 
-fn unseen(app: &Hermes) -> HashSet<Item> {
+fn unseen(app: &Mercury) -> HashSet<Item> {
     listed(app).into_iter().filter(|(item, news)| app.tray.saved.seen.get(item.id()) != Some(news)).map(|(item, _)| item).collect()
 }
 
 /// The dot on the bell.
-pub(super) fn has_news(app: &Hermes) -> bool { !unseen(app).is_empty() }
+pub(super) fn has_news(app: &Mercury) -> bool { !unseen(app).is_empty() }
 
-pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
+pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
     match action {
         Action::Toggle if app.tray.open => app.tray.open = false,
         Action::Toggle => {
@@ -129,7 +129,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
 }
 
 /// The rail's bell: the tray's trigger, with the news dot.
-pub(super) fn bell<'a>(app: &Hermes, face: Element<'a, Message>) -> Element<'a, Message> {
+pub(super) fn bell<'a>(app: &Mercury, face: Element<'a, Message>) -> Element<'a, Message> {
     if !has_news(app) { return face; }
     let (brand, ring) = (crate::shell_art::accent().fill(), roles::sidebar(app.dark));
     let dot = container(Space::new().width(8).height(8)).style(move |_| container::Style {
@@ -143,10 +143,10 @@ pub(super) fn bell<'a>(app: &Hermes, face: Element<'a, Message>) -> Element<'a, 
 fn card<'a>(item: Item, unseen: bool, renamed: bool, dark: bool) -> Element<'a, Message> {
     let (glyph, title, line, action) = match item {
         Item::AppUpdate => ("zap", "Update available", "Install when you’re ready", "Update"),
-        Item::Introduction if renamed => ("sparkle", "Hermes got a new look", "New names, familiar concepts.", "Open"),
-        Item::Introduction => ("sparkle", "Meet Hermes", "See what your agent can do.", "Open"),
-        Item::UsageStats => ("graph-line", "Share usage stats?", "Help improve Hermes. Your chats and files are never shared.", "Review"),
-        Item::CheckIn => ("comment-discussion", "How’s Hermes going so far?", "Keep going with what works, or try something new.", "Open"),
+        Item::Introduction if renamed => ("sparkle", "Mercury got a new look", "New names, familiar concepts.", "Open"),
+        Item::Introduction => ("sparkle", "Meet Mercury", "See what your agent can do.", "Open"),
+        Item::UsageStats => ("graph-line", "Share usage stats?", "Help improve Mercury. Your chats and files are never shared.", "Review"),
+        Item::CheckIn => ("comment-discussion", "How’s Mercury going so far?", "Keep going with what works, or try something new.", "Open"),
     };
     let mut heading = row![text(title).size(14).color(roles::ink(dark, 0.95))].spacing(8).align_y(Alignment::Center);
     if unseen {
@@ -169,8 +169,16 @@ fn card<'a>(item: Item, unseen: bool, renamed: bool, dark: bool) -> Element<'a, 
     ].spacing(16).align_y(Alignment::Center).padding([12, 0]).into()
 }
 
+#[test]
+fn introduction_distinguishes_an_upgrade_from_a_fresh_install() {
+    for (renamed, title) in [(true, "Mercury got a new look"), (false, "Meet Mercury")] {
+        let labels = crate::interaction_tests::element_texts(card(Item::Introduction, false, renamed, false));
+        assert!(labels.iter().any(|label| label == title), "{labels:?}");
+    }
+}
+
 /// The open tray, beside the bell; a press anywhere else closes it.
-pub(super) fn popover(app: &Hermes, left: f32, bottom: f32) -> Option<Element<'_, Message>> {
+pub(super) fn popover(app: &Mercury, left: f32, bottom: f32) -> Option<Element<'_, Message>> {
     if !app.tray.open { return None; }
     let dark = app.dark;
     let rows = listed(app);

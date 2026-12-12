@@ -35,30 +35,30 @@ pub(crate) fn text_labels(element: Element<'_, Message>) -> Vec<String> {
 }
 
 fn pinned_chat(
-    library: &hermes_library::Library,
+    library: &mercury_library::Library,
     name: &str,
-) -> (hermes_library::Bot, hermes_library::SessionSummary) {
+) -> (mercury_library::Bot, mercury_library::SessionSummary) {
     let bot = library
         .create_bot(name, "", "Initial instructions", "")
         .unwrap();
     let chat = library.bot_chat(&bot.name).unwrap();
-    let mut saved = hermes_engine::conversation_json(&chat.directory)
+    let mut saved = mercury_engine::conversation_json(&chat.directory)
         .unwrap()
         .unwrap();
     saved["prompt_snapshots"] =
         json!({"fixture":{"system":"Initial instructions","tools":[],"owners":{}}});
-    hermes_engine::restore_conversation(&chat.directory, saved).unwrap();
+    mercury_engine::restore_conversation(&chat.directory, saved).unwrap();
     (bot, chat)
 }
 
-fn has_snapshot(chat: &hermes_library::SessionSummary) -> bool {
-    hermes_engine::conversation_json(&chat.directory)
+fn has_snapshot(chat: &mercury_library::SessionSummary) -> bool {
+    mercury_engine::conversation_json(&chat.directory)
         .unwrap()
         .unwrap()["prompt_snapshots"]["fixture"]["system"]
         == "Initial instructions"
 }
 
-fn append_bot_instructions(app: &mut Hermes, name: &str) {
+fn append_bot_instructions(app: &mut Mercury, name: &str) {
     let _ = crate::bots::update(app, crate::bots::Action::Edit(name.into()));
     let _ = crate::bots::update(
         app,
@@ -71,7 +71,7 @@ fn append_bot_instructions(app: &mut Hermes, name: &str) {
 #[test]
 fn both_instruction_editors_describe_the_explicit_refresh_boundary() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let library = app.library.as_ref().unwrap().clone();
         let (bot, chat) = pinned_chat(&library, "Helper");
         app.bots.refresh(Some(&library));
@@ -153,7 +153,7 @@ fn refresh_receipts_must_acknowledge_the_requested_chat() {
 #[test]
 fn profile_refresh_notices_follow_the_current_chat_and_selected_profile() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let library = app.library.clone().unwrap();
         let (bot, chat) = pinned_chat(&library, "Helper");
         app.open_chat(chat.clone());
@@ -218,7 +218,7 @@ fn profile_refresh_notices_follow_the_current_chat_and_selected_profile() {
 #[test]
 fn instruction_refresh_requires_the_matching_idle_local_chat() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let library = app.library.as_ref().unwrap().clone();
         let (bot, chat) = pinned_chat(&library, "Helper");
         app.open_chat(chat.clone());
@@ -258,7 +258,7 @@ fn instruction_refresh_requires_the_matching_idle_local_chat() {
     });
 }
 
-async fn finish_refresh(app: &mut Hermes, task: Task<Message>) {
+async fn finish_refresh(app: &mut Mercury, task: Task<Message>) {
     let mut stream = iced_runtime::task::into_stream(task).expect("refresh schedules a request");
     tokio::time::timeout(Duration::from_secs(15), async {
         while let Some(action) = stream.next().await {
@@ -284,22 +284,22 @@ async fn both_editors_refresh_their_attached_chat_only_after_explicit_save_and_r
     if !crate::interaction_tests::in_isolated_profile() {
         return;
     }
-    let (mut app, _boot) = Hermes::new();
+    let (mut app, _boot) = Mercury::new();
     let library = app.library.as_ref().unwrap().clone();
     let (first, first_chat) = pinned_chat(&library, "First");
     let (second, second_chat) = pinned_chat(&library, "Second");
     let root = library.root().to_owned();
-    let host = hermes_gateway::GatewayHost::bind(([127, 0, 0, 1], 0).into())
+    let host = mercury_gateway::GatewayHost::bind(([127, 0, 0, 1], 0).into())
         .await
         .unwrap();
-    let config = hermes_engine::Config {
+    let config = mercury_engine::Config {
         base_url: "http://127.0.0.1:1/v1".into(),
         model: "fixture".into(),
         api_key: String::new(),
         ..Default::default()
     };
     let _owner = host
-        .start_profile(hermes_gateway::GatewayConfig::new(&root, config))
+        .start_profile(mercury_gateway::GatewayConfig::new(&root, config))
         .await
         .unwrap();
     app.bots.refresh(Some(&library));
@@ -350,7 +350,7 @@ async fn both_editors_refresh_their_attached_chat_only_after_explicit_save_and_r
 #[test]
 fn refresh_results_cannot_replace_a_new_chat_notice() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let library = app.library.as_ref().unwrap().clone();
         let chat = library.create_session(None, Some("First chat")).unwrap();
         app.open_chat(chat.clone());

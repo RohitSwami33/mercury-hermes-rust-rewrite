@@ -42,7 +42,7 @@ class Provider(MemoryProvider):
 def register(host):
     host.register_memory_provider(Provider())
 "#).unwrap();
-    crate::install_python_fixture(root, hermes_engine::plugins::Installed {
+    crate::install_python_fixture(root, mercury_engine::plugins::Installed {
         name: FIXTURE_ID.into(), title: "Fixture memory".into(), version: "0.0.1".into(),
         enabled: true, servers: vec!["python".into()], ..Default::default()
     });

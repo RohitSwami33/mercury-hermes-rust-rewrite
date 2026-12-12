@@ -4,8 +4,8 @@ use super::memory::{
     EmbeddedMemory, ensure_directory, read_state, regular_file, save_new_state, save_state,
 };
 use anyhow::{Context, Result, ensure};
-use hermes_engine::settings::ProfileSettings;
-use hermes_library::{Library, Project};
+use mercury_engine::settings::ProfileSettings;
+use mercury_library::{Library, Project};
 use reliquary_memory::{OwnerId, OwnerKind, Phylactery, Rel};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -216,7 +216,7 @@ impl Topology {
     }
 }
 
-/// A locator in the Hermes profile ties the shared store to this profile, even when
+/// A locator in the Mercury profile ties the shared store to this profile, even when
 /// another data directory uses the same display name.
 #[derive(Deserialize, Serialize)]
 struct Location {
@@ -334,14 +334,14 @@ fn load_legacy_relocation(directory: &Path) -> Result<Option<LegacyRelocation>> 
     ensure!(
         relocation.version == 1
             && !relocation.profile_id.is_empty()
-            && hermes_library::profiles::valid_name(&relocation.current_name),
+            && mercury_library::profiles::valid_name(&relocation.current_name),
         "Invalid legacy Reliquary relocation record"
     );
     if let Some(pending) = &relocation.pending {
         ensure!(
             pending.from_home.is_absolute()
                 && pending.to_home.is_absolute()
-                && hermes_library::profiles::valid_name(&pending.to_name)
+                && mercury_library::profiles::valid_name(&pending.to_name)
                 && pending.to_name != relocation.current_name,
             "Invalid legacy Reliquary relocation intent"
         );
@@ -442,6 +442,37 @@ fn relocate_legacy_owner_paths(topology: &mut Topology, from: &Path, to: &Path) 
             }
         }
     }
+}
+
+/// Rebind a private, offline copy. Neither an imported registration nor an
+/// interrupted profile operation can be adopted as part of a root upgrade.
+pub fn relocate_native_profile(staged: &Path, old: &Path, new: &Path) -> Result<()> {
+    if let Some(mut location) = Location::load(staged)? {
+        ensure!(location.home == old && location.root == data_root(old),
+            "Reliquary registration belongs to another profile");
+        ensure!(location.staging_folder.is_none() && location.rename.is_none() && location.deletion.is_none(),
+            "Complete the pending Reliquary operation before upgrading");
+        let directory = data_root(staged).join(&location.folder);
+        let topology = Topology::load(&directory, &location.profile_id(), true)?;
+        for owner in topology.owners.values() {
+            topology.owner_path(&directory, owner)?;
+        }
+        location.home = new.to_owned();
+        location.root = data_root(new);
+        save_state(&location_path(staged), &location, true)?;
+    }
+    let directory = staged.join("reliquary");
+    if regular_file(&directory.join(ENROLLMENT))?.is_some() {
+        let name = mercury_library::profiles::name_for_home(old);
+        let id = legacy_profile_id(&directory, name)?;
+        let mut topology = Topology::load(&directory, &id, false)?;
+        for owner in topology.owners.values() {
+            topology.owner_path(&directory, owner)?;
+        }
+        relocate_legacy_owner_paths(&mut topology, old, new);
+        save_state(&directory.join(TOPOLOGY), &topology, true)?;
+    }
+    Ok(())
 }
 
 fn legacy_comparison_path(path: &Path) -> PathBuf {
@@ -656,7 +687,7 @@ pub(super) fn legacy(home: &Path, name: &str) -> Result<Option<EmbeddedMemory>> 
     .map(Some)
 }
 
-/// The store lives in the Hermes data area, shared by its profiles. Files beside the executable
+/// The store lives in the Mercury data area, shared by its profiles. Files beside the executable
 /// are lost when an update replaces the app folder. Plugin names cannot contain `_`, so no
 /// plugin's own data folder has this name.
 fn data_root(home: &Path) -> PathBuf {
@@ -808,7 +839,7 @@ pub(super) fn rename_profile(library: &Library, from: &str, to: &str) -> Result<
         return Ok(None);
     };
     ensure!(
-        hermes_library::profiles::valid_name(to),
+        mercury_library::profiles::valid_name(to),
         "Invalid new profile name"
     );
     check_directory(&location.root)?;
@@ -848,7 +879,7 @@ fn rename_legacy_profile(
     old_home: &Path,
 ) -> Result<Option<String>> {
     ensure!(
-        hermes_library::profiles::valid_name(to) && to != from,
+        mercury_library::profiles::valid_name(to) && to != from,
         "Invalid new profile name"
     );
     let target = library.profile_path(to)?;
@@ -921,7 +952,7 @@ fn rename_legacy_profile(
     }))
 }
 
-/// The rename intent moves with the Hermes profile. An interrupted move can be
+/// The rename intent moves with the Mercury profile. An interrupted move can be
 /// completed at the next open, using the same owner and copied-source identities.
 fn finish_profile_rename(home: &Path, name: &str, location: &mut Location) -> Result<()> {
     let Some(rename) = &location.rename else {
@@ -937,7 +968,7 @@ fn finish_profile_rename(home: &Path, name: &str, location: &mut Location) -> Re
     );
     ensure!(
         regular_file(&location_path(&location.home))?.is_none(),
-        "The original Hermes profile still holds this Reliquary registration"
+        "The original Mercury profile still holds this Reliquary registration"
     );
     let from = location.profile_directory();
     let to = location.root.join(&rename.folder);

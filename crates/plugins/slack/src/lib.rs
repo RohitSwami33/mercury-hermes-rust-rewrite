@@ -13,7 +13,7 @@ mod socket;
 pub use settings::{PeerBotMode, ReactionTrigger, Settings};
 
 use api::{Api, Credential, Failure};
-use hermes_gateway_core::messaging::{
+use mercury_gateway_core::messaging::{
     Adapter, AdapterFactory, AdapterFuture, CONTRACT_VERSION, Capabilities, ConnectionFailure,
     DeliveryIntent, DeliveryPart, DeliveryResult, Descriptor, EffectCapabilities,
     EnrollmentCredential, Ingress, PreparationFailure, SendAttempt, StockAdapter, VerifiedAdapter,

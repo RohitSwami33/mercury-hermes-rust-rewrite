@@ -14,7 +14,7 @@ def main() -> None:
     destination.mkdir(parents=True, exist_ok=True)
     for asset in ("bridge.mjs", "package.json", "package-lock.json"):
         shutil.copyfile(source / asset, destination / asset)
-    bun = os.environ.get("HERMES_BUN") or shutil.which("bun")
+    bun = os.environ.get("MERCURY_BUN", os.environ.get("HERMES_BUN") or shutil.which("bun"))
     if not bun:
         raise SystemExit("Bun 1.4 or newer is required to package the WhatsApp bridge")
     subprocess.run(

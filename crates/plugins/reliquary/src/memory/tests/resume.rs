@@ -1,5 +1,5 @@
 use super::*;
-use hermes_engine::credentials::EndpointStore;
+use mercury_engine::credentials::EndpointStore;
 use reliquary_memory::{LiveProcessingSelection, ProcessingState};
 use std::time::{Duration, Instant};
 
@@ -22,7 +22,7 @@ fn finished_report(memory: &EmbeddedMemory, owner: OwnerId) -> reliquary_memory:
 async fn resume_move_routes_processing_to_the_private_owner_and_consumes_ready_jobs() {
     tokio::task::spawn_blocking(|| {
         let temp = tempfile::tempdir().unwrap();
-        let library = hermes_library::Library::open(temp.path().join("profile")).unwrap();
+        let library = mercury_library::Library::open(temp.path().join("profile")).unwrap();
         let home = library.root();
         ProfileSettings::update(
             home,

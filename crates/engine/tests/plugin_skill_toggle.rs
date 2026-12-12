@@ -1,4 +1,4 @@
-use hermes_engine::{plugins::{self, CatalogEntry, Installed, PluginProvenance, PluginSource}, skill_catalog};
+use mercury_engine::{plugins::{self, CatalogEntry, Installed, PluginProvenance, PluginSource}, skill_catalog};
 use std::{fs, path::Path};
 
 const FIRST: &str = "plugin/example/first";

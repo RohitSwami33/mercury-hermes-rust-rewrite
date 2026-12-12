@@ -1,5 +1,5 @@
-//! Plugin catalog refresh and updates. A copy of Hermes Agent's plugin catalog ships inside the
-//! app; each launch of the app, and once a day while the gateway runs, the catalog Hermes Agent
+//! Plugin catalog refresh and updates. A copy of the upstream agent's plugin catalog ships inside the
+//! app; each launch of the app, and once a day while the gateway runs, the catalog the upstream agent
 //! publishes is fetched again. New plugins appear on the plugin page and installed plugins move
 //! to their new pins without a new release. An update only ever moves a plugin to a catalog pin,
 //! never to a repository's newest commit. Each update goes through `install`, which keeps the
@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{fs, path::{Path, PathBuf}};
 
-/// The plugin catalog Hermes Agent publishes, regenerated whenever an entry changes.
+/// The plugin catalog the upstream agent publishes, regenerated whenever an entry changes.
 pub const CATALOG_URL: &str = "https://hermes-agent.nousresearch.com/docs/api/plugin-catalog.json";
 /// Hosts the catalog may be served from: the published address and the Pages site it redirects to.
 const CATALOG_HOSTS: &[&str] = &["hermes-agent.nousresearch.com", "nousresearch.github.io"];
@@ -118,7 +118,7 @@ fn host_platform() -> &'static str {
     match std::env::consts::OS { "macos" => "macos", "windows" => "windows", _ => "linux" }
 }
 
-/// Rows from the catalog Hermes Agent publishes, leaving out hidden and withdrawn plugins. Rows for
+/// Rows from the catalog the upstream agent publishes, leaving out hidden and withdrawn plugins. Rows for
 /// every system stay in, so a cache carried to another system in a profile export still offers
 /// that system's plugins. One malformed entry drops that entry only.
 pub fn parse_live(json: &[u8]) -> Result<(Vec<Row>, Vec<Withdrawn>)> {
@@ -614,8 +614,8 @@ mod tests {
     #[test]
     #[ignore]
     fn refresh_the_bundled_catalog_from_a_download() {
-        let body = fs::read(std::env::var("HERMES_CATALOG_JSON").unwrap()).unwrap();
-        let out = std::env::var("HERMES_CATALOG_ASSET").unwrap();
+        let body = fs::read(std::env::var("MERCURY_CATALOG_JSON").unwrap()).unwrap();
+        let out = std::env::var("MERCURY_CATALOG_ASSET").unwrap();
         let (rows, _) = parse_live(&body).unwrap();
         let gz = encode(&rows).unwrap();
         fs::write(&out, &gz).unwrap();

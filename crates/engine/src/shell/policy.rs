@@ -1,6 +1,6 @@
 //! The local subset the composer can classify before invoking the native shell.
 //!
-//! Stock Hermes runs the Python approval detector. This implementation admits specific
+//! The stock agent runs the Python approval detector. This implementation admits specific
 //! command forms and shell operators whose interpretation is known on each platform.
 //! Capture must select the native interpreter and provide a trusted executable search path.
 

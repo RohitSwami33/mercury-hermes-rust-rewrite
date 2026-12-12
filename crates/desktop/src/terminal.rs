@@ -21,7 +21,7 @@ use wire::{Access, Command, Request};
 
 const INITIAL_ROWS: u16 = 24;
 const INITIAL_COLS: u16 = 80;
-const EDITOR_ID: &str = "hermes-terminal-surface";
+const EDITOR_ID: &str = "mercury-terminal-surface";
 
 #[derive(Clone)]
 pub enum Action {
@@ -133,7 +133,7 @@ pub struct TerminalPane {
     cols: u16,
 }
 
-impl crate::Hermes {
+impl crate::Mercury {
     pub(super) fn sync_terminal_context(&mut self) {
         use crate::connections::Mode;
         if self.chat.remote_not_ready() { self.terminal.clear_context(); return; }
@@ -323,7 +323,7 @@ impl TerminalPane {
         self.attach(id, initial)
     }
     fn attach_existing(&mut self, terminal_id: String) -> Task<Action> {
-        if !hermes_engine::herdr::valid_id(&terminal_id) {
+        if !mercury_engine::herdr::valid_id(&terminal_id) {
             self.error = Some("Invalid agent terminal ID.".into());
             return Task::none();
         }
@@ -789,7 +789,7 @@ mod tests {
     #[test]
     fn a_stock_profile_gets_its_own_terminal_scope_and_the_host_sign_in() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _) = crate::Hermes::new();
+            let (mut app, _) = crate::Mercury::new();
             let root = app.library.as_ref().unwrap().root().to_owned();
             let dashboard = "https://stock.example";
             crate::gateway_oauth::save_stock_fixture_login(&root, dashboard);
@@ -820,7 +820,7 @@ mod tests {
         pane.target = Some(Target {
             root: path.clone(),
             scope: Scope { route: "local".into(), workspace: Some(path.clone()) },
-            access: Access::Local { root: path, provider: hermes_engine::Config::from_env() },
+            access: Access::Local { root: path, provider: mercury_engine::Config::from_env() },
         });
         let terminal_id = "A".repeat(43);
         let _task = pane.update(Action::AttachExisting(terminal_id.clone()));

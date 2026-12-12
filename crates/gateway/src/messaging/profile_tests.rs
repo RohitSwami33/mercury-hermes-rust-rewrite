@@ -131,7 +131,7 @@ fn fixture(name: &str, tenant: &str) -> (Fixture, async_channel::Receiver<Ingres
 async fn open(root: &Path, factories: &[Fixture], policy: &AccessPolicy) -> RunningGateway {
     let mut config = GatewayConfig::new(
         root,
-        hermes_engine::Config {
+        mercury_engine::Config {
             kind: Default::default(),
             commandcode_env_zdr: None,
             cliproxyapi: None,

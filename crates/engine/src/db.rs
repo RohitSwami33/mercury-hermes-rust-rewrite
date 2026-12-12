@@ -1,5 +1,5 @@
 //! A profile's chat database, `mercury.db`: chats, the gateway's turn records, the chat and project
-//! catalog, and routines with their runs. Mercury's own file; it never opens a Hermes profile's
+//! catalog, and routines with their runs. Mercury owns this file and never opens the stock profile's
 //! `state.db`. Settings, drafts, attachments and credentials stay in their own files.
 //!
 //! Connections are short-lived, except that an open chat keeps one. Writers hold the same file locks
@@ -137,7 +137,7 @@ fn exists(path: &Path) -> Result<bool> {
         Err(error) => Err(error).context("Could not open the chat database"),
     }
 }
-/// Open an initialized database for inspection without setting up SQLite or any Hermes schema.
+/// Open an initialized database for inspection without setting up SQLite or any Mercury schema.
 pub fn open_current_read_only(root: &Path) -> Result<Option<Connection>> {
     let path = root.join(FILE);
     if !exists(&path)? { return Ok(None) }
@@ -210,7 +210,7 @@ fn connect(path: &Path) -> Result<Connection> {
     db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     // A database from a newer version is refused before anything is written to it.
     let found = version(&db)?;
-    ensure!((0..=SCHEMA_VERSION).contains(&found), "The chat database was made by a newer version of Hermes (format {found})");
+    ensure!((0..=SCHEMA_VERSION).contains(&found), "The chat database was made by a newer version of Mercury (format {found})");
     // A copy made with VACUUM INTO, such as a restored profile's, starts in the rollback journal.
     let journal: String = db.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
     if found != SCHEMA_VERSION || !journal.eq_ignore_ascii_case("wal") {
@@ -229,7 +229,7 @@ fn connect(path: &Path) -> Result<Connection> {
                 change.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             SCHEMA_VERSION => {}
-            newer => anyhow::bail!("The chat database was made by a newer version of Hermes (format {newer})"),
+            newer => anyhow::bail!("The chat database was made by a newer version of Mercury (format {newer})"),
         }
         change.commit()?;
     }

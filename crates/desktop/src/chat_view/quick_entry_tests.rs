@@ -2,7 +2,7 @@ use super::*;
 
 const DRAFT: &str = "Keep this draft for later";
 
-fn draft_chat(app: &mut Hermes, remote: bool) -> SessionSummary {
+fn draft_chat(app: &mut Mercury, remote: bool) -> SessionSummary {
     let library = app.library.as_ref().unwrap().clone();
     let root = library.root().to_owned();
     app.config = Config {
@@ -32,7 +32,7 @@ fn draft_chat(app: &mut Hermes, remote: bool) -> SessionSummary {
     app.chat.draft_loaded = true;
     app.current = Some(summary.clone());
     app.composer = text_editor::Content::with_text(DRAFT);
-    let attachment = hermes_engine::Attachment::capture_bytes(
+    let attachment = mercury_engine::Attachment::capture_bytes(
         &summary.directory,
         "notes.txt".into(),
         b"draft attachment",
@@ -45,7 +45,7 @@ fn draft_chat(app: &mut Hermes, remote: bool) -> SessionSummary {
     summary
 }
 
-fn submit(app: &mut Hermes, prompt: &str, target: quick_entry::Target) {
+fn submit(app: &mut Mercury, prompt: &str, target: quick_entry::Target) {
     app.quick_entry.window = Some(iced::window::Id::unique());
     let _ = app.update(Message::QuickEntry(quick_entry::Action::Text(
         prompt.into(),
@@ -54,7 +54,7 @@ fn submit(app: &mut Hermes, prompt: &str, target: quick_entry::Target) {
     let _ = app.update(Message::QuickEntry(quick_entry::Action::Submit));
 }
 
-fn assert_draft(app: &Hermes, summary: &SessionSummary) {
+fn assert_draft(app: &Mercury, summary: &SessionSummary) {
     assert_eq!(app.composer.text().trim(), DRAFT);
     assert_eq!(app.draft_files.files.len(), 1);
     assert_eq!(app.draft_files.files[0].name, "notes.txt");
@@ -71,7 +71,7 @@ fn assert_draft(app: &Hermes, summary: &SessionSummary) {
     );
 }
 
-fn acknowledge(app: &mut Hermes, prompt: &str) {
+fn acknowledge(app: &mut Mercury, prompt: &str) {
     let pending = app
         .chat
         .pending
@@ -89,11 +89,11 @@ fn acknowledge(app: &mut Hermes, prompt: &str) {
 #[test]
 fn quick_entry_explains_why_sending_is_unavailable_during_submission_or_reply() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         for (running, submitting, expected) in [
             (false, false, "Enter to send · Esc to dismiss"),
-            (true, false, "Hermes is replying — wait for it to finish"),
-            (false, true, "Hermes is replying — wait for it to finish"),
+            (true, false, "Mercury is replying — wait for it to finish"),
+            (false, true, "Mercury is replying — wait for it to finish"),
         ] {
             app.running = running;
             app.chat.submitting = submitting;
@@ -106,7 +106,7 @@ fn quick_entry_explains_why_sending_is_unavailable_during_submission_or_reply() 
 #[test]
 fn slash_prompts_keep_their_command_semantics_outside_the_composer() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         for (line, expected) in [
             ("/queue later", "later"),
             ("/steer now", "now"),
@@ -148,7 +148,7 @@ fn slash_prompts_keep_their_command_semantics_outside_the_composer() {
 #[test]
 fn composer_waits_for_pending_files_and_releases_a_held_prompt_with_its_attachments() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let summary = draft_chat(&mut app, false);
         app.draft_files.pending = 1;
         let _ = app.update(Message::Send);
@@ -173,7 +173,7 @@ fn composer_waits_for_pending_files_and_releases_a_held_prompt_with_its_attachme
 #[test]
 fn current_chat_capture_preserves_the_main_draft_and_its_attachments() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let summary = draft_chat(&mut app, false);
         app.draft_files.pending = 1;
         submit(
@@ -193,7 +193,7 @@ fn current_chat_capture_preserves_the_main_draft_and_its_attachments() {
 #[test]
 fn failed_capture_retries_keep_the_draft_and_submission_identity() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let summary = draft_chat(&mut app, false);
         submit(&mut app, DRAFT, quick_entry::Target::Current);
         let id = app.chat.pending.as_ref().unwrap().id.clone();
@@ -204,7 +204,7 @@ fn failed_capture_retries_keep_the_draft_and_submission_identity() {
         assert_draft(&app, &summary);
         assert!(app.quick_entry.window.is_none(), "sending closed Quick Entry");
         // Reopening offers the rejected capture, so Enter retries it without retyping.
-        let reopen = |app: &mut Hermes| {
+        let reopen = |app: &mut Mercury| {
             let _ = app.update(Message::QuickEntry(quick_entry::Action::Opened(iced::window::Id::unique())));
         };
         reopen(&mut app);
@@ -224,7 +224,7 @@ fn failed_capture_retries_keep_the_draft_and_submission_identity() {
 #[test]
 fn a_failed_composer_send_is_not_offered_in_quick_entry() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         draft_chat(&mut app, false);
         app.composer = text_editor::Content::with_text("Sent from the composer");
         let _ = app.update(Message::Send);
@@ -243,7 +243,7 @@ fn a_failed_composer_send_is_not_offered_in_quick_entry() {
 #[test]
 fn deferred_capture_prompts_preserve_local_and_remote_drafts() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         for remote in [false, true] {
             let summary = draft_chat(&mut app, remote);
             app.chat.ready = false;
@@ -274,7 +274,7 @@ fn deferred_capture_prompts_preserve_local_and_remote_drafts() {
 #[test]
 fn new_chat_capture_keeps_the_old_draft_and_sends_in_the_created_chat() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let old = draft_chat(&mut app, false);
         submit(&mut app, "A new conversation", quick_entry::Target::NewChat);
         assert!(app.chat.creating);
@@ -315,7 +315,7 @@ fn new_chat_capture_keeps_the_old_draft_and_sends_in_the_created_chat() {
 #[test]
 fn a_rejected_new_chat_capture_retries_in_the_chat_it_created() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let old = draft_chat(&mut app, false);
         submit(&mut app, "A new conversation", quick_entry::Target::NewChat);
         let new = app.library.as_ref().unwrap().create_session(None, Some("Capture destination")).unwrap();
@@ -338,14 +338,14 @@ fn a_rejected_new_chat_capture_retries_in_the_chat_it_created() {
 }
 
 /// Open `summary` the way the sidebar does, then let it connect.
-fn navigate(app: &mut Hermes, summary: &SessionSummary) {
+fn navigate(app: &mut Mercury, summary: &SessionSummary) {
     app.open_gateway_chat(summary.clone());
     assert_eq!(app.current.as_ref().map(|current| current.id.as_str()), Some(summary.id.as_str()));
     let _ = app.gateway_update(remote::Update::Snapshot(json!({"messages":[],"info":{},"running":false})));
     app.chat.ready = true;
 }
 
-fn reopen_and_send(app: &mut Hermes) {
+fn reopen_and_send(app: &mut Mercury) {
     let _ = app.update(Message::QuickEntry(quick_entry::Action::Opened(iced::window::Id::unique())));
     let _ = app.update(Message::QuickEntry(quick_entry::Action::Submit));
 }
@@ -353,7 +353,7 @@ fn reopen_and_send(app: &mut Hermes) {
 #[test]
 fn a_rejected_capture_retries_with_its_submission_after_opening_its_chat_again() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let first = draft_chat(&mut app, false);
         submit(&mut app, "Meant for the first chat", quick_entry::Target::Current);
         let id = app.chat.pending.as_ref().unwrap().id.clone();
@@ -383,7 +383,7 @@ fn a_rejected_capture_retries_with_its_submission_after_opening_its_chat_again()
 #[test]
 fn changing_a_rejected_capture_or_choosing_new_chat_starts_a_new_submission() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         draft_chat(&mut app, false);
         submit(&mut app, "Original capture", quick_entry::Target::Current);
         let id = app.chat.pending.as_ref().unwrap().id.clone();
@@ -411,7 +411,7 @@ fn changing_a_rejected_capture_or_choosing_new_chat_starts_a_new_submission() {
 #[test]
 fn a_rejected_capture_waits_for_its_own_gateway() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         draft_chat(&mut app, false);
         submit(&mut app, "Meant for this gateway", quick_entry::Target::Current);
         let id = app.chat.pending.as_ref().unwrap().id.clone();
@@ -439,7 +439,7 @@ fn a_rejected_capture_waits_for_its_own_gateway() {
 #[test]
 fn a_rejected_capture_is_not_retried_into_a_different_chat() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         draft_chat(&mut app, false);
         submit(&mut app, "Meant for the first chat", quick_entry::Target::Current);
         let id = app.chat.pending.as_ref().unwrap().id.clone();
@@ -456,7 +456,7 @@ fn a_rejected_capture_is_not_retried_into_a_different_chat() {
 #[test]
 fn capture_commands_keep_the_main_draft_and_run_their_existing_actions() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let summary = draft_chat(&mut app, false);
         submit(&mut app, "/model", quick_entry::Target::Current);
         assert!(app.models.picker);
@@ -469,7 +469,7 @@ fn capture_commands_keep_the_main_draft_and_run_their_existing_actions() {
         );
         acknowledge(
             &mut app,
-            "Write a markdown implementation plan for the following and save it under .hermes/plans/. Do not execute anything else.\n\ncheck the build",
+            "Write a markdown implementation plan for the following and save it under .mercury/plans/. Do not execute anything else.\n\ncheck the build",
         );
         assert_draft(&app, &summary);
         submit(&mut app, "/help", quick_entry::Target::Current);
@@ -485,7 +485,7 @@ fn capture_commands_keep_the_main_draft_and_run_their_existing_actions() {
 #[test]
 fn deferred_capture_commands_dispatch_after_the_chat_connects() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let summary = draft_chat(&mut app, false);
         app.chat.ready = false;
         submit(
@@ -498,7 +498,7 @@ fn deferred_capture_commands_dispatch_after_the_chat_connects() {
         ));
         acknowledge(
             &mut app,
-            "Write a markdown implementation plan for the following and save it under .hermes/plans/. Do not execute anything else.\n\ncheck the build",
+            "Write a markdown implementation plan for the following and save it under .mercury/plans/. Do not execute anything else.\n\ncheck the build",
         );
         assert_draft(&app, &summary);
     });
@@ -507,7 +507,7 @@ fn deferred_capture_commands_dispatch_after_the_chat_connects() {
 #[test]
 fn a_capture_held_for_sign_in_keeps_its_origin_when_released() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let summary = draft_chat(&mut app, false);
         app.config = app.portal_config();
         app.portal_connected = false;
@@ -527,7 +527,7 @@ fn a_capture_held_for_sign_in_keeps_its_origin_when_released() {
 #[test]
 fn ordinary_composer_commands_still_send_and_clear_their_own_attachments() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let summary = draft_chat(&mut app, false);
         app.composer = text_editor::Content::with_text("/model");
         let _ = app.update(Message::Send);

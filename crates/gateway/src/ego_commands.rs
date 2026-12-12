@@ -1,7 +1,7 @@
 //! Local slash command for reviewing and approving the active PHY Identity.
 
 use super::*;
-use hermes_engine::settings::ProfileSettings;
+use mercury_engine::settings::ProfileSettings;
 
 impl Shared {
     pub(super) fn ego_available(&self) -> bool {
@@ -9,7 +9,7 @@ impl Shared {
             && ProfileSettings::load(self.library.root()).is_ok_and(|settings| {
                 settings.memory_ego_enabled
                     && settings.memory_provider.resolve(self.memory.active())
-                        == hermes_engine::settings::MemoryProvider::Reliquary
+                        == mercury_engine::settings::MemoryProvider::Reliquary
             })
     }
 
@@ -45,9 +45,9 @@ impl Shared {
         }
         let provider_key = lock(&session.config).api_key.clone();
         if text.len() > 8192
-            || hermes_engine::memory_capture::contains_inline_data(text)
+            || mercury_engine::memory_capture::contains_inline_data(text)
             || !provider_key.is_empty() && text.contains(&provider_key)
-            || hermes_engine::native_memory::redact_text(text) != text
+            || mercury_engine::native_memory::redact_text(text) != text
         {
             return Err(RpcError::invalid(
                 "Enter a bounded Identity draft without credentials or attachments.",

@@ -1,7 +1,7 @@
-use super::{Session, discover};
+use super::{default_dir, discover, existing_dir};
 use crate::client::{ClientOptions, GatewayClient};
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use hermes_telegram::{Settings, Store, Token, parse_allowlist};
+use mercury_telegram::{Settings, Store, Token, parse_allowlist};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -12,10 +12,10 @@ use std::{
 
 const HELP: &str = "Headless Telegram for a native profile
 
-hermes-gateway gateway telegram configure [--data-dir PATH] --bot-token-file PATH --allow-id ID [--allow-id ID ...] [--tools --operator-id ID ... | --cpa-operator-id ID ...]
-hermes-gateway gateway telegram status [--data-dir PATH]
-hermes-gateway gateway telegram resolve-delivery [--data-dir PATH] --bot-id ID --update-id ID --attempt N --resolution delivered|discard
-hermes-gateway gateway telegram resolve-execution [--data-dir PATH] --bot-id ID --update-id ID";
+mercury-gateway gateway telegram configure [--data-dir PATH] --bot-token-file PATH --allow-id ID [--allow-id ID ...] [--tools --operator-id ID ... | --cpa-operator-id ID ...]
+mercury-gateway gateway telegram status [--data-dir PATH]
+mercury-gateway gateway telegram resolve-delivery [--data-dir PATH] --bot-id ID --update-id ID --attempt N --resolution delivered|discard
+mercury-gateway gateway telegram resolve-execution [--data-dir PATH] --bot-id ID --update-id ID";
 
 pub(super) async fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let command = args.next().unwrap_or_else(|| "--help".to_owned());
@@ -73,7 +73,8 @@ pub(super) async fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     }
     let root = match root {
         Some(root) => root,
-        None => Session::default_dir()?,
+        None if command == "configure" && !tools => default_dir().await?,
+        None => existing_dir()?,
     };
     if command == "configure" {
         let path = token_path.context("--bot-token-file is required")?;

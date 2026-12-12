@@ -15,11 +15,11 @@ fn check_gateway_startup(binary: &str) {
 #[cfg(feature = "desktop")]
 #[test]
 fn desktop_dispatches_the_gateway_role_with_launch_configuration() {
-    check_gateway_startup(env!("CARGO_BIN_EXE_hermes-cliproxyapi-desktop"));
+    check_gateway_startup(env!("CARGO_BIN_EXE_mercury-cliproxyapi-desktop"));
 }
 
 #[cfg(feature = "gateway")]
 #[test]
 fn gateway_dispatches_with_launch_configuration() {
-    check_gateway_startup(env!("CARGO_BIN_EXE_hermes-cliproxyapi-gateway"));
+    check_gateway_startup(env!("CARGO_BIN_EXE_mercury-cliproxyapi-gateway"));
 }

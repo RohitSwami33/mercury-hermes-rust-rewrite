@@ -8,7 +8,7 @@ fn rgb(value: u32) -> Color {
 fn appearance_marks_only_the_selected_accent_and_background_swatch() {
     crate::interaction_tests::isolated_ui_test(|| {
         use crate::shell_art::{Accent, Ground};
-        let (mut app, _) = Hermes::new();
+        let (mut app, _) = Mercury::new();
         let _ = app.update(Message::PortalAccent(Accent::Green));
         let _ = app.update(Message::PortalBackground(Ground::Espresso));
         let palette = ui::palette(app.dark);
@@ -123,7 +123,7 @@ fn existing_light_and_dark_palettes_are_preserved() {
 #[test]
 fn saved_theme_modes_and_system_changes_repaint_the_selected_brightness() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let root = app.library.as_ref().unwrap().root().to_path_buf();
         for skin in Skin::ALL {
             let _ = app.update(Message::Appearance(Action::Skin(skin)));
@@ -171,19 +171,19 @@ fn saved_theme_modes_and_system_changes_repaint_the_selected_brightness() {
 #[test]
 fn appearance_switches_between_the_current_and_classic_layouts() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _) = Hermes::new();
+        let (mut app, _) = Mercury::new();
         assert!(app.artwork.is_some(), "the current layout is the default");
         let texts = |element| crate::interaction_tests::element_texts(element);
         assert!(texts(super::view(&app)).iter().any(|line| line == "Classic"), "Appearance offers the layouts");
         assert!(!texts(super::make_it_yours(&app)).iter().any(|line| line == "Classic"), "onboarding keeps its own panel");
         let _ = app.update(Message::PortalLayout { classic: true });
         assert_eq!(app.artwork, None, "the classic layout draws no artwork");
-        let (reopened, _) = Hermes::new();
+        let (reopened, _) = Mercury::new();
         assert_eq!(reopened.artwork, None, "the classic layout is remembered");
 
         let _ = app.update(Message::PortalArtwork(crate::shell_art::Artwork::Ascend));
         assert_eq!(app.artwork, Some(crate::shell_art::Artwork::Ascend), "an artwork returns to the current layout");
-        let (reopened, _) = Hermes::new();
+        let (reopened, _) = Mercury::new();
         assert!(reopened.artwork.is_some());
 
         let _ = app.update(Message::PortalLayout { classic: true });

@@ -1,10 +1,10 @@
 Reliquary
 ==========
 
-Hermes embeds portions of Reliquary, Copyright (c) the Reliquary
+Mercury embeds portions of Reliquary, Copyright (c) the Reliquary
 contributors, under the Mozilla Public License, version 2.0 (MPL-2.0).
 
-The exact corresponding Source Code Form used by official Hermes builds is
+The exact corresponding Source Code Form used by official Mercury builds is
 Reliquary commit 1a18e743c86e4b3ce139af8cf2adf2d04bc7479e. It is available at:
 
 https://github.com/Lokee86/Reliquary/tree/1a18e743c86e4b3ce139af8cf2adf2d04bc7479e
@@ -15,7 +15,7 @@ https://github.com/Lokee86/Reliquary/archive/1a18e743c86e4b3ce139af8cf2adf2d04bc
 
 One of its crates, reliquary-project-environment, is modified to leave out
 Lore. The Source Code Form of the modified crate is in
-vendor/reliquary-project-environment of the Hermes source, under the MPL-2.0:
+vendor/reliquary-project-environment of the Mercury source, under the MPL-2.0:
 
 https://github.com/itsflownium/mercury-hermes-rust-rewrite/tree/main/vendor/reliquary-project-environment
 
@@ -24,6 +24,6 @@ The MPL-2.0 license text is available at:
 https://github.com/Lokee86/Reliquary/blob/1a18e743c86e4b3ce139af8cf2adf2d04bc7479e/LICENSE
 https://www.mozilla.org/MPL/2.0/
 
-This notice applies only to the Reliquary files. The surrounding Hermes work
+This notice applies only to the Reliquary files. The surrounding Mercury work
 is distributed under its own license. No source-code rights granted by the
-MPL-2.0 are restricted by the terms applied to the larger Hermes work.
+MPL-2.0 are restricted by the terms applied to the larger Mercury work.

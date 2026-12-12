@@ -7,7 +7,7 @@ use crate::{
     intake::Source,
     outbound,
 };
-use hermes_gateway_core::messaging::{
+use mercury_gateway_core::messaging::{
     DeliveryBlock, DeliveryBody, DeliveryResult, EffectOperation, EffectReceipt, GatewayError,
     Ingress, ReceiptKind, RoomKind, SendAttempt, UploadStep,
     runtime::{db, now},

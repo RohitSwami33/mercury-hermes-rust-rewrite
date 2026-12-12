@@ -1,7 +1,7 @@
 //! Functional native Appearance settings, derived from stock 0284ce17
 //! appearance-settings.tsx, chat-font.ts and chat-text-scale.ts. The palette
 //! asset is the stock shared theme table, exported without hand-edited colors.
-use super::{Hermes, Message, ui};
+use super::{Mercury, Message, ui};
 use iced::{
     Alignment, Border, Color, Element, Fill, Font, Task,
     widget::{
@@ -980,7 +980,7 @@ fn color(value: &str) -> Option<Color> {
     })
 }
 
-pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
+pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark);
     let prefs = &app.appearance.preferences;
     let modes = row![
@@ -1011,7 +1011,7 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
     });
     let make_it_yours = make_it_yours(app);
     // Settings only: onboarding shows the same panel above without this row.
-    let layout = row![column![text("Layout").size(13),text("Classic is the earlier Hermes desktop layout, without artwork. Choosing an artwork returns to the current one.").size(11).color(p.muted)].spacing(3).width(Fill),
+    let layout = row![column![text("Layout").size(13),text("Classic is the earlier Mercury desktop layout, without artwork. Choosing an artwork returns to the current one.").size(11).color(p.muted)].spacing(3).width(Fill),
         row![layout_button("Current", false, app.artwork.is_none()), layout_button("Classic", true, app.artwork.is_none())].spacing(2)].spacing(16).align_y(Alignment::Center);
     let mut content=column![
         make_it_yours,
@@ -1205,7 +1205,7 @@ fn scale_row<'a>(
     .align_y(Alignment::Center)
     .into()
 }
-fn font_row(app: &Hermes, terminal: bool) -> Element<'_, Message> {
+fn font_row(app: &Mercury, terminal: bool) -> Element<'_, Message> {
     let p = ui::palette(app.dark);
     let prefs = &app.appearance.preferences;
     let (value, options, title, description, placeholder, reset) = if terminal {
@@ -1298,7 +1298,7 @@ fn preset_swatch_style<T: PartialEq>(fill: Color, choice: T, current: T, palette
 
 /// "Make it yours" (discovery/make-it-yours.tsx): accent, background, light or dark, artwork.
 /// Shared by Settings › Appearance and the first-run splash.
-pub(super) fn make_it_yours(app: &Hermes) -> Element<'_, Message> {
+pub(super) fn make_it_yours(app: &Mercury) -> Element<'_, Message> {
     use super::color_picker::{Action as Picker, Which};
     let p = ui::palette(app.dark);
     let prefs = &app.appearance.preferences;

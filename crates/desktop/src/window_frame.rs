@@ -369,7 +369,7 @@ mod tests {
     #[test]
     fn the_frame_lies_over_an_open_dialog_and_clear_of_the_developer_rail() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _boot) = crate::Hermes::new();
+            let (mut app, _boot) = crate::Mercury::new();
             assert!(app.onboarding.open, "a first launch opens on the welcome dialog");
             let closes = matches!(press(app.view(), Point::new(WINDOW.width - 16.0, 28.0)).0.as_slice(), [Message::Close]);
             assert_eq!(closes, INTEGRATED);

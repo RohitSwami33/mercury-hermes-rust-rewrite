@@ -1,5 +1,5 @@
 [package]
-name = "hermes-reliquary-plugin"
+name = "mercury-reliquary-plugin"
 version.workspace = true
 edition.workspace = true
 publish = false
@@ -12,8 +12,8 @@ test-support = ["reliquary-memory?/test-support"]
 anyhow.workspace = true
 blake3 = "1"
 tokio.workspace = true
-hermes-engine = { path = "../../engine" }
-hermes-library = { path = "../../library" }
+mercury-engine = { path = "../../engine" }
+mercury-library = { path = "../../library" }
 reliquary-memory = { workspace = true, optional = true }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 serde = { version = "1", features = ["derive"] }

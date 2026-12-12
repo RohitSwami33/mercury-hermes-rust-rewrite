@@ -3,7 +3,7 @@ use super::native_commands::{
     Action, parse_goal_command, parse_loop_command, parse_subgoal_command,
 };
 use super::{LiveSession, Peer, RpcError, RpcResult, Shared, lock, new_id, optional_string};
-use hermes_engine::settings::ProfileSettings;
+use mercury_engine::settings::ProfileSettings;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -129,7 +129,7 @@ impl Shared {
                     "" | "help" => "manual",
                     input => input.strip_prefix("help ").unwrap_or(input).trim(),
                 };
-                let result = hermes_engine::warlock_help(&json!({"topic":topic}));
+                let result = mercury_engine::warlock_help(&json!({"topic":topic}));
                 if let Some(message) = result["error"]["message"].as_str() {
                     return Err(RpcError::invalid(message));
                 }

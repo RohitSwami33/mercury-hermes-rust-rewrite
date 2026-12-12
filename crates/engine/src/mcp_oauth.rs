@@ -10,7 +10,7 @@ use std::{io::{Read, Write}, net::TcpListener, path::{Path, PathBuf}, time::Dura
 
 fn client() -> Result<Client> {
     Ok(Client::builder().timeout(Duration::from_secs(20)).redirect(reqwest::redirect::Policy::none())
-        .user_agent(concat!("HermesRust/", env!("CARGO_PKG_VERSION"))).build()?)
+        .user_agent(concat!("Mercury/", env!("CARGO_PKG_VERSION"))).build()?)
 }
 fn now() -> i64 { chrono::Utc::now().timestamp() }
 pub fn random(bytes: usize) -> String {
@@ -65,7 +65,7 @@ pub async fn sign_in(data: &Path, server: &str, url: &str, open: impl Fn(&str)) 
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let redirect = format!("http://127.0.0.1:{}/callback", listener.local_addr()?.port());
     let registration = meta["registration_endpoint"].as_str().context("This server does not allow app registration (no registration_endpoint)")?;
-    let registered: Value = client.post(https(registration)?.as_str()).json(&json!({"client_name":"Hermes Desktop","redirect_uris":[redirect],
+    let registered: Value = client.post(https(registration)?.as_str()).json(&json!({"client_name":"Mercury","redirect_uris":[redirect],
         "grant_types":["authorization_code","refresh_token"],"response_types":["code"],"token_endpoint_auth_method":"none"})).send().await?
         .error_for_status().context("Client registration was refused")?.json().await?;
     let client_id = registered["client_id"].as_str().context("Registration returned no client_id")?.to_owned();
@@ -122,11 +122,11 @@ fn wait_until(listener: TcpListener, state: &str, deadline: std::time::Instant) 
         let Ok(url) = Url::parse(&format!("http://127.0.0.1{target}")) else { continue };
         if url.path() != "/callback" { let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"); continue; }
         let get = |k: &str| url.query_pairs().find(|(n, _)| n == k).map(|(_, v)| v.into_owned());
-        let body = |msg: &str| format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<html><body style=\"font-family:system-ui;padding:40px\"><h2>{msg}</h2><p>You can close this tab and return to Hermes.</p></body></html>");
+        let body = |msg: &str| format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<html><body style=\"font-family:system-ui;padding:40px\"><h2>{msg}</h2><p>You can close this tab and return to Mercury.</p></body></html>");
         if let Some(error) = get("error") { let _ = stream.write_all(body("Sign-in was not completed").as_bytes()); bail!("Sign-in failed: {error}"); }
         if get("state").as_deref() != Some(state) { let _ = stream.write_all(body("Sign-in state did not match").as_bytes()); bail!("Sign-in state mismatch"); }
         let code = get("code").context("No authorization code")?;
-        let _ = stream.write_all(body("Signed in to Hermes").as_bytes());
+        let _ = stream.write_all(body("Signed in to Mercury").as_bytes());
         return Ok(code);
     }
 }
@@ -205,6 +205,12 @@ pub(crate) async fn authorization(data: &Path, server: &str) -> Result<Option<Au
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn mcp_oauth_requests_identify_mercury_and_refuse_redirects() {
+        crate::accounts::tests::check_oauth_client(client().unwrap()).await;
+    }
+
     use axum::{Json, Router, extract::Query, routing::{get, post}};
 
     async fn token(data: &Path, server: &str) -> Result<Option<String>> {

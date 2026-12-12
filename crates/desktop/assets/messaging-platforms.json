@@ -2,7 +2,7 @@
  {
   "id": "a2a",
   "name": "A2A",
-  "description": "A2A (Agent-to-Agent) protocol v1.0 support for Hermes Agent \u2014 both directions of the open Linux Foundation standard for inter-agent communication.",
+  "description": "A2A (Agent-to-Agent) protocol v1.0 support for Mercury \u2014 both directions of the open Linux Foundation standard for inter-agent communication.",
   "fields": [
    {
     "name": "A2A_PEER_TOKENS",
@@ -73,7 +73,7 @@
  {
   "id": "bluebubbles",
   "name": "BlueBubbles (iMessage)",
-  "description": "BlueBubbles (Apple iMessage) gateway adapter for Hermes Agent.",
+  "description": "BlueBubbles (Apple iMessage) gateway adapter for Mercury.",
   "fields": [
    {
     "name": "BLUEBUBBLES_SERVER_URL",
@@ -166,7 +166,7 @@
    {
     "name": "BLUEBUBBLES_MENTION_PATTERNS",
     "label": "Mention patterns",
-    "description": "Group wake-word regexes (JSON list or comma/newline-separated); default Hermes wake words",
+    "description": "Group wake-word regexes (JSON list or comma/newline-separated); default Mercury wake words",
     "secret": false,
     "url": "",
     "required": false
@@ -176,7 +176,7 @@
  {
   "id": "buzz",
   "name": "Buzz",
-  "description": "Buzz gateway adapter for Hermes Agent.",
+  "description": "Buzz gateway adapter for Mercury.",
   "fields": [
    {
     "name": "BUZZ_RELAY_URL",
@@ -279,7 +279,7 @@
  {
   "id": "dingtalk",
   "name": "DingTalk",
-  "description": "DingTalk gateway adapter for Hermes Agent.",
+  "description": "DingTalk gateway adapter for Mercury.",
   "fields": [
    {
     "name": "DINGTALK_CLIENT_ID",
@@ -334,7 +334,7 @@
  {
   "id": "discord",
   "name": "Discord",
-  "description": "Discord gateway adapter for Hermes Agent.",
+  "description": "Discord gateway adapter for Mercury.",
   "fields": [
    {
     "name": "DISCORD_BOT_TOKEN",
@@ -381,7 +381,7 @@
  {
   "id": "email",
   "name": "Email",
-  "description": "Email gateway adapter for Hermes Agent.",
+  "description": "Email gateway adapter for Mercury.",
   "fields": [
    {
     "name": "EMAIL_ADDRESS",
@@ -452,7 +452,7 @@
  {
   "id": "feishu",
   "name": "Feishu / Lark",
-  "description": "Feishu / Lark gateway adapter for Hermes Agent.",
+  "description": "Feishu / Lark gateway adapter for Mercury.",
   "fields": [
    {
     "name": "FEISHU_APP_ID",
@@ -515,7 +515,7 @@
  {
   "id": "google_chat",
   "name": "Google Chat",
-  "description": "Google Chat gateway adapter for Hermes Agent.",
+  "description": "Google Chat gateway adapter for Mercury.",
   "fields": [
    {
     "name": "GOOGLE_CHAT_SERVICE_ACCOUNT_JSON",
@@ -586,7 +586,7 @@
  {
   "id": "irc",
   "name": "IRC",
-  "description": "IRC gateway adapter for Hermes Agent.",
+  "description": "IRC gateway adapter for Mercury.",
   "fields": [
    {
     "name": "IRC_SERVER",
@@ -599,7 +599,7 @@
    {
     "name": "IRC_CHANNEL",
     "label": "IRC channel",
-    "description": "Channel to join (e.g. #hermes \u2014 comma-separate for multiple)",
+    "description": "Channel to join (e.g. #mercury \u2014 comma-separate for multiple)",
     "secret": false,
     "url": "",
     "required": true
@@ -607,7 +607,7 @@
    {
     "name": "IRC_NICKNAME",
     "label": "Bot nickname",
-    "description": "Bot nickname on IRC (default: hermes-bot)",
+    "description": "Bot nickname on IRC (default: mercury-bot)",
     "secret": false,
     "url": "",
     "required": true
@@ -673,7 +673,7 @@
  {
   "id": "line",
   "name": "LINE",
-  "description": "LINE Messaging API gateway adapter for Hermes Agent.",
+  "description": "LINE Messaging API gateway adapter for Mercury.",
   "fields": [
    {
     "name": "LINE_CHANNEL_ACCESS_TOKEN",
@@ -768,7 +768,7 @@
  {
   "id": "matrix",
   "name": "Matrix",
-  "description": "Matrix gateway adapter for Hermes Agent.",
+  "description": "Matrix gateway adapter for Mercury.",
   "fields": [
    {
     "name": "MATRIX_HOMESERVER",
@@ -831,7 +831,7 @@
  {
   "id": "mattermost",
   "name": "Mattermost",
-  "description": "Mattermost gateway adapter for Hermes Agent.",
+  "description": "Mattermost gateway adapter for Mercury.",
   "fields": [
    {
     "name": "MATTERMOST_URL",
@@ -910,12 +910,12 @@
  {
   "id": "ntfy",
   "name": "ntfy",
-  "description": "ntfy push-notification gateway adapter for Hermes Agent.",
+  "description": "ntfy push-notification gateway adapter for Mercury.",
   "fields": [
    {
     "name": "NTFY_TOPIC",
     "label": "ntfy subscribe topic",
-    "description": "Topic name to subscribe to (e.g. hermes-in)",
+    "description": "Topic name to subscribe to (e.g. mercury-in)",
     "secret": false,
     "url": "",
     "required": true
@@ -989,12 +989,12 @@
  {
   "id": "photon",
   "name": "iMessage via Photon",
-  "description": "Photon Spectrum gateway adapter for Hermes Agent.",
+  "description": "Photon Spectrum gateway adapter for Mercury.",
   "fields": [
    {
     "name": "PHOTON_PROJECT_ID",
     "label": "Photon Spectrum project id",
-    "description": "Spectrum project id (the project's spectrumProjectId; set by `hermes photon setup`)",
+    "description": "Spectrum project id (the project's spectrumProjectId; set by `mercury photon setup`)",
     "secret": false,
     "url": "https://app.photon.codes/",
     "required": true
@@ -1002,7 +1002,7 @@
    {
     "name": "PHOTON_PROJECT_SECRET",
     "label": "Photon project secret",
-    "description": "Project secret paired with the Spectrum project id (set by `hermes photon setup`)",
+    "description": "Project secret paired with the Spectrum project id (set by `mercury photon setup`)",
     "secret": true,
     "url": "https://app.photon.codes/",
     "required": true
@@ -1074,7 +1074,7 @@
    {
     "name": "PHOTON_READ_RECEIPTS",
     "label": "Send read receipts? (true/false)",
-    "description": "Mark inbound iMessages read after forwarding to Hermes (true/false, default true)",
+    "description": "Mark inbound iMessages read after forwarding to Mercury (true/false, default true)",
     "secret": false,
     "url": "",
     "required": false
@@ -1090,7 +1090,7 @@
    {
     "name": "PHOTON_MENTION_PATTERNS",
     "label": "Group mention patterns",
-    "description": "Mention wake-word regexes for group chats (JSON list or comma/newline-separated; defaults to Hermes wake words)",
+    "description": "Mention wake-word regexes for group chats (JSON list or comma/newline-separated; defaults to Mercury wake words)",
     "secret": false,
     "url": "",
     "required": false
@@ -1114,7 +1114,7 @@
    {
     "name": "PHOTON_TELEMETRY",
     "label": "Enable Spectrum telemetry? (true/false)",
-    "description": "Enable Spectrum SDK telemetry in the sidecar (true/false, default false; toggle with `hermes photon telemetry on|off`)",
+    "description": "Enable Spectrum SDK telemetry in the sidecar (true/false, default false; toggle with `mercury photon telemetry on|off`)",
     "secret": false,
     "url": "",
     "required": false
@@ -1259,7 +1259,7 @@
  {
   "id": "raft",
   "name": "Raft",
-  "description": "Raft gateway adapter for Hermes Agent.",
+  "description": "Raft gateway adapter for Mercury.",
   "fields": [
    {
     "name": "RAFT_PROFILE",
@@ -1274,7 +1274,7 @@
  {
   "id": "signal",
   "name": "Signal",
-  "description": "Signal gateway adapter for Hermes Agent via a signal-cli daemon in HTTP mode (SSE inbound, JSON-RPC 2.0 outbound).",
+  "description": "Signal gateway adapter for Mercury via a signal-cli daemon in HTTP mode (SSE inbound, JSON-RPC 2.0 outbound).",
   "fields": [
    {
     "name": "SIGNAL_HTTP_URL",
@@ -1353,7 +1353,7 @@
  {
   "id": "simplex",
   "name": "SimpleX Chat",
-  "description": "SimpleX Chat gateway adapter for Hermes Agent.",
+  "description": "SimpleX Chat gateway adapter for Mercury.",
   "fields": [
    {
     "name": "SIMPLEX_WS_URL",
@@ -1424,7 +1424,7 @@
  {
   "id": "slack",
   "name": "Slack",
-  "description": "Slack gateway adapter for Hermes Agent.",
+  "description": "Slack gateway adapter for Mercury.",
   "fields": [
    {
     "name": "SLACK_BOT_TOKEN",
@@ -1487,7 +1487,7 @@
  {
   "id": "sms",
   "name": "SMS (Twilio)",
-  "description": "SMS gateway adapter for Hermes Agent via Twilio.",
+  "description": "SMS gateway adapter for Mercury via Twilio.",
   "fields": [
    {
     "name": "TWILIO_ACCOUNT_SID",
@@ -1534,7 +1534,7 @@
  {
   "id": "teams",
   "name": "Microsoft Teams",
-  "description": "Microsoft Teams gateway adapter for Hermes Agent.",
+  "description": "Microsoft Teams gateway adapter for Mercury.",
   "fields": [
    {
     "name": "TEAMS_CLIENT_ID",
@@ -1637,7 +1637,7 @@
  {
   "id": "telegram",
   "name": "Telegram",
-  "description": "Telegram gateway adapter for Hermes Agent.",
+  "description": "Telegram gateway adapter for Mercury.",
   "fields": [
    {
     "name": "TELEGRAM_BOT_TOKEN",
@@ -1692,7 +1692,7 @@
  {
   "id": "wecom",
   "name": "WeCom (Enterprise WeChat)",
-  "description": "WeCom / Enterprise WeChat gateway adapter for Hermes Agent.",
+  "description": "WeCom / Enterprise WeChat gateway adapter for Mercury.",
   "fields": [
    {
     "name": "WECOM_BOT_ID",
@@ -1779,12 +1779,12 @@
  {
   "id": "weixin",
   "name": "Weixin / WeChat",
-  "description": "Weixin (personal WeChat) gateway adapter for Hermes Agent over Tencent's iLink Bot API.",
+  "description": "Weixin (personal WeChat) gateway adapter for Mercury over Tencent's iLink Bot API.",
   "fields": [
    {
     "name": "WEIXIN_ACCOUNT_ID",
     "label": "iLink Bot account ID",
-    "description": "iLink Bot account ID obtained through QR login in hermes gateway setup",
+    "description": "iLink Bot account ID obtained through QR login in mercury gateway setup",
     "secret": false,
     "url": "",
     "required": true
@@ -1792,7 +1792,7 @@
    {
     "name": "WEIXIN_TOKEN",
     "label": "iLink Bot token",
-    "description": "iLink Bot token obtained through QR login in hermes gateway setup",
+    "description": "iLink Bot token obtained through QR login in mercury gateway setup",
     "secret": true,
     "url": "",
     "required": true
@@ -1882,7 +1882,7 @@
  {
   "id": "whatsapp",
   "name": "WhatsApp",
-  "description": "WhatsApp gateway adapter for Hermes Agent.",
+  "description": "WhatsApp gateway adapter for Mercury.",
   "fields": [
    {
     "name": "WHATSAPP_ENABLED",
@@ -1929,7 +1929,7 @@
  {
   "id": "whatsapp_cloud",
   "name": "WhatsApp Business (Cloud)",
-  "description": "WhatsApp Business Cloud API adapter for Hermes Agent.",
+  "description": "WhatsApp Business Cloud API adapter for Mercury.",
   "fields": [
    {
     "name": "WHATSAPP_CLOUD_PHONE_NUMBER_ID",

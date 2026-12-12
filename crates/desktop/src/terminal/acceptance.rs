@@ -68,7 +68,7 @@ pub(crate) async fn open(window: &mut Window) -> Probe {
 from pathlib import Path
 def write(name, value):
     Path(name).write_text(json.dumps(value))
-state = dict(pid=os.getpid(), parent=os.getppid(), cwd=os.getcwd(), variable=os.getenv("HERMES_VIEWER_PROBE"))
+state = dict(pid=os.getpid(), parent=os.getppid(), cwd=os.getcwd(), variable=os.getenv("MERCURY_VIEWER_PROBE"))
 if sys.argv[1] == "shell":
     write("shell.json", state)
 else:
@@ -81,9 +81,9 @@ else:
     let tab = &pane.tabs[&pane.current.unwrap()];
     let id = tab.terminal_id.clone().unwrap();
     if tab.name.to_ascii_lowercase().contains("cmd") {
-        type_line(window, "set HERMES_VIEWER_PROBE=retained");
+        type_line(window, "set MERCURY_VIEWER_PROBE=retained");
     } else {
-        type_line(window, "$env:HERMES_VIEWER_PROBE='retained'");
+        type_line(window, "$env:MERCURY_VIEWER_PROBE='retained'");
     }
     type_line(window, "python -u terminal-probe.py child");
     let initial = proof(&workspace.join("start.json")).await;

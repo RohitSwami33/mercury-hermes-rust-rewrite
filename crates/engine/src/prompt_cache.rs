@@ -1,4 +1,4 @@
-//! Which lifetime prompt cache marks ask for, following Hermes `prompt_caching.cache_ttl`.
+//! Which lifetime prompt cache marks ask for, following the stock `prompt_caching.cache_ttl` setting.
 //!
 //! A one-hour entry costs twice the input price to write, against 1.25 times for five minutes,
 //! so `auto` keeps machine-paced work (routines, delegated agents) on five minutes. A person's

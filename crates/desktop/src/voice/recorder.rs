@@ -2,7 +2,7 @@
 //! transcribed on this computer and then discarded.
 use super::Signal;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use hermes_engine::transcribe::Speech;
+use mercury_engine::transcribe::Speech;
 use std::{
     path::PathBuf,
     sync::{

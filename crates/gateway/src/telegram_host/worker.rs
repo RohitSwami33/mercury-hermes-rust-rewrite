@@ -2,7 +2,7 @@
 mod tests;
 
 use super::super::{LiveSession, Settings, Shared, TELEGRAM_ROUTE_PREFIX, TELEGRAM_SOURCE, lock};
-use hermes_telegram::{
+use mercury_telegram::{
     Client, CpaReply, DeliveryOutcome, ErrorKind, Identity, MAX_TEXT_UNITS, Store, Token,
     TurnOutcome, Work, WorkStage, text_units,
 };
@@ -397,7 +397,7 @@ impl Connector {
                             }
                             if !settings.source.is_empty()
                                 || settings.creation_key.is_some()
-                                || hermes_engine::has_conversation(&summary.directory)?
+                                || mercury_engine::has_conversation(&summary.directory)?
                             {
                                 conflict = true;
                                 anyhow::bail!("This conversation is owned by a different route");

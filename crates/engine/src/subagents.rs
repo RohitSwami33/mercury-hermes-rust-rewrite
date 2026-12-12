@@ -90,7 +90,7 @@ fn delegation_tasks_validate_before_normalizing() {
 /// The model wrote the goal and context. Expanded, their @-references would read files outside the
 /// workspace and fetch links without approval; the subagent's tools are confined and approved.
 fn child_prompt(goal: &str, context: &str) -> String {
-    crate::references::inert(&format!("You are a subagent working for Hermes on one task. Work independently with your tools, then end with a concise final answer for the parent agent.\n\nGoal: {goal}{}",
+    crate::references::inert(&format!("You are a subagent working for Mercury on one task. Work independently with your tools, then end with a concise final answer for the parent agent.\n\nGoal: {goal}{}",
         if context.is_empty() { String::new() } else { format!("\n\nContext:\n{context}") }))
 }
 

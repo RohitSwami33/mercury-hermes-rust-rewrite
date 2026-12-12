@@ -12,7 +12,7 @@ The optional `warlock` build feature exposes 58 Rust operations. Native mode is 
 
 ## Set up a profile
 
-Build the desktop with `cargo build --locked -p hermes-desktop --features warlock` or the gateway with `cargo build --locked -p hermes-gateway --features warlock`. Extract the matching Warlock v0.4.0 bundle for the gateway's OS and architecture. Keep the bundle layout so Lexicon can locate adapter runtimes. [Warlock release](https://github.com/Lokee86/warlock-toolchain/releases/tag/v0.4.0)
+Build the desktop with `cargo build --locked -p mercury-desktop --features warlock` or the gateway with `cargo build --locked -p mercury-gateway --features warlock`. Extract the matching Warlock v0.4.0 bundle for the gateway's OS and architecture. Keep the bundle layout so Lexicon can locate adapter runtimes. [Warlock release](https://github.com/Lokee86/warlock-toolchain/releases/tag/v0.4.0)
 
 In **Capabilities → Tools**, enable Warlock and save the bundle directory. A headless operator sets the same values in the gateway profile's `agent-settings.json`.
 
@@ -46,4 +46,4 @@ Use the manual in Capabilities or `/warlock help tools` to look up the tool inve
 
 ## Notes
 
-For local integration verification, set `WARLOCK_MCP_TEST_EXE` to the matching executable and run `cargo test --locked -p hermes-engine --features warlock --test warlock`. The fixture exercises denial, acceptance, and a switch back to native mode.
+For local integration verification, set `WARLOCK_MCP_TEST_EXE` to the matching executable and run `cargo test --locked -p mercury-engine --features warlock --test warlock`. The fixture exercises denial, acceptance, and a switch back to native mode.

@@ -2,7 +2,7 @@ use super::{
     Metadata, key_digest,
     storage::{Disk, Index, index_path, read_index},
 };
-use hermes_engine::cliproxyapi::{self, CliproxyApiOptions, url};
+use mercury_engine::cliproxyapi::{self, CliproxyApiOptions, url};
 use anyhow::{Result, ensure};
 use futures_util::{StreamExt, stream};
 use reqwest::{Client, RequestBuilder, StatusCode, Url};

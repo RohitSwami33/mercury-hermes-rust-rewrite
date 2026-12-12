@@ -1,7 +1,7 @@
 //! Native model/account flows from stock0284ce17 model-picker and model settings.
 use crate::appearance::text;
-use super::{Config, Hermes, Message, Preferences, Screen, Session, connections, settings, ui};
-use hermes_engine::{
+use super::{Config, Mercury, Message, Preferences, Screen, Session, connections, settings, ui};
+use mercury_engine::{
     CLIPROXYAPI, OPENCODE_GO, ProviderKind,
     credentials::{EndpointProfile, EndpointStore, scope_for},
     models::{GenerationOptions, Model, provider_group_label},
@@ -46,7 +46,7 @@ pub(super) enum Action {
     ResetOptions,
     ToggleZdr,
     RefreshUsage,
-    UsageLoaded(Result<hermes_engine::models::GoUsage, String>),
+    UsageLoaded(Result<mercury_engine::models::GoUsage, String>),
     ProviderPushed(Result<serde_json::Value, String>),
 }
 impl std::fmt::Debug for Action {
@@ -82,11 +82,11 @@ impl Preset {
     fn base(self) -> &'static str {
         match self {
             Self::Nous => portal::INFERENCE,
-            Self::OpenRouter => hermes_engine::OPENROUTER,
-            Self::OpenAi => hermes_engine::OPENAI,
-            Self::Anthropic => hermes_engine::ANTHROPIC,
+            Self::OpenRouter => mercury_engine::OPENROUTER,
+            Self::OpenAi => mercury_engine::OPENAI,
+            Self::Anthropic => mercury_engine::ANTHROPIC,
             Self::OpenCodeGo => OPENCODE_GO,
-            Self::CommandCode => hermes_engine::COMMANDCODE,
+            Self::CommandCode => mercury_engine::COMMANDCODE,
             Self::Local => "http://localhost:11434/v1",
             Self::CliProxyApi => CLIPROXYAPI,
         }
@@ -125,7 +125,7 @@ pub(super) struct State {
     pub max_output: String,
     pub reasoning: String,
     pub options: GenerationOptions,
-    pub usage: Option<hermes_engine::models::GoUsage>,
+    pub usage: Option<mercury_engine::models::GoUsage>,
     pub usage_loading: bool,
     pub usage_error: Option<String>,
     pub disconnecting: bool,
@@ -211,7 +211,7 @@ fn restore_endpoint(vault: &EndpointStore, endpoints: &[EndpointProfile], config
     // A chosen account sign-in for this URL keeps authenticating with the account, not with a
     // saved key that happens to share its URL.
     if let Some(id) = endpoint.and_then(|choice| choice.strip_prefix("account:"))
-        && hermes_engine::accounts::for_base_url(&config.base_url).is_some_and(|account| account.id == id)
+        && mercury_engine::accounts::for_base_url(&config.base_url).is_some_and(|account| account.id == id)
     {
         return Ok(None);
     }
@@ -236,8 +236,8 @@ fn restore_endpoint(vault: &EndpointStore, endpoints: &[EndpointProfile], config
     Ok(profile)
 }
 
-fn saved_native_route(profile: &EndpointProfile) -> hermes_engine::models::NativeRoute {
-    profile.native.clone().unwrap_or_else(|| hermes_engine::models::NativeRoute {
+fn saved_native_route(profile: &EndpointProfile) -> mercury_engine::models::NativeRoute {
+    profile.native.clone().unwrap_or_else(|| mercury_engine::models::NativeRoute {
         protocol: profile.protocol.clone(),
         ..Default::default()
     })
@@ -346,7 +346,7 @@ impl State {
         }
     }
     fn restore_catalog(&mut self, config: &Config) {
-        if let Some(models) = hermes_engine::models::cached_catalog(config) {
+        if let Some(models) = mercury_engine::models::cached_catalog(config) {
             self.catalog = models;
             self.catalog_scope = scope_for(&config.base_url, config.kind).ok();
             self.catalog_endpoint.clone_from(&self.catalog_scope);
@@ -490,7 +490,7 @@ pub(super) fn image_endpoint(config: &Config) -> Option<String> {
     Some(scope)
 }
 
-impl Hermes {
+impl Mercury {
     pub(super) fn discover_models(&mut self) -> Task<Message> {
         self.load_model_catalog(true)
     }
@@ -510,7 +510,7 @@ impl Hermes {
         let config = self.config.clone();
         Task::perform(
             async move {
-                hermes_engine::models::list_catalog_with_endpoint(config, refresh)
+                mercury_engine::models::list_catalog_with_endpoint(config, refresh)
                     .await
                     .map_err(|e| format!("{e:#}"))
             },
@@ -572,7 +572,7 @@ impl Hermes {
                 let config = self.config.clone();
                 Task::perform(
                     async move {
-                        hermes_engine::models::opencode_go_usage(config).await
+                        mercury_engine::models::opencode_go_usage(config).await
                             .map_err(|error| format!("{error:#}"))
                     },
                     |result| Message::Models(Action::UsageLoaded(result)),
@@ -584,8 +584,8 @@ impl Hermes {
     fn refresh_perception_runtime(&self) -> Task<Message> {
         #[cfg(feature = "reliquary")]
         if let Some(library) = self.library.as_ref()
-            && hermes_reliquary_plugin::switchboard_config(library.root()).is_ok_and(|config| {
-                config.model(hermes_reliquary_plugin::ModelSlot::GeneralDecision).is_some()
+            && mercury_reliquary_plugin::switchboard_config(library.root()).is_ok_and(|config| {
+                config.model(mercury_reliquary_plugin::ModelSlot::GeneralDecision).is_some()
             })
         {
             return self.sync_workspace_memory(library.root().to_owned());
@@ -757,7 +757,7 @@ impl Hermes {
                     model: if preset == Preset::Nous {
                         portal::AUTO_MODEL.into()
                     } else if preset == Preset::OpenRouter {
-                        hermes_engine::DEFAULT_MODEL.into()
+                        mercury_engine::DEFAULT_MODEL.into()
                     } else {
                         String::new()
                     },
@@ -1061,7 +1061,7 @@ impl Hermes {
     }
 }
 
-pub(super) fn picker(app: &Hermes) -> Element<'_, Message> {
+pub(super) fn picker(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark);
     let head = row![
         text("Select a model").size(16).font(medium()),
@@ -1190,7 +1190,7 @@ fn shows_commandcode_studio_note(kind: ProviderKind) -> bool {
 }
 
 /// The visible ZDR posture beside the provider label: "ZDR enforced" (accent) or "ZDR off".
-fn zdr_badge<'a>(app: &'a Hermes) -> Element<'a, Message> {
+fn zdr_badge<'a>(app: &'a Mercury) -> Element<'a, Message> {
     let p = ui::palette(app.dark);
     if app.models.options.zdr {
         text("ZDR enforced").size(11).color(p.accent).into()
@@ -1201,7 +1201,7 @@ fn zdr_badge<'a>(app: &'a Hermes) -> Element<'a, Message> {
 
 /// The Command Code Zero Data Retention switch. Default on; a labeled control rather than a raw
 /// `x-cmd-zdr` header field, with the plain-language guarantee, cost note, and fail-closed warning.
-fn zdr_control<'a>(app: &'a Hermes) -> Element<'a, Message> {
+fn zdr_control<'a>(app: &'a Mercury) -> Element<'a, Message> {
     let p = ui::palette(app.dark);
     let on = app.models.options.zdr;
     let badge = if on {
@@ -1243,7 +1243,7 @@ fn should_refresh_go_usage(kind: ProviderKind, has_scope: bool) -> bool {
     kind == ProviderKind::OpenCodeGo && has_scope
 }
 
-pub(super) fn model_rows<'a>(app: &'a Hermes, compact: bool) -> Element<'a, Message> {
+pub(super) fn model_rows<'a>(app: &'a Mercury, compact: bool) -> Element<'a, Message> {
     let p = ui::palette(app.dark);
     let fields = responsive(move |size| {
         let stacked = compact || size.width < 460.0;
@@ -1482,7 +1482,7 @@ pub(super) fn model_rows<'a>(app: &'a Hermes, compact: bool) -> Element<'a, Mess
     }
     content.into()
 }
-pub(super) fn endpoint_rows(app: &Hermes) -> Element<'_, Message> {
+pub(super) fn endpoint_rows(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark);
     let mut list = column![].spacing(8);
     for endpoint in &app.models.endpoints {
@@ -1527,7 +1527,7 @@ pub(super) fn endpoint_rows(app: &Hermes) -> Element<'_, Message> {
     }
     list.into()
 }
-pub(super) fn provider_label(app: &Hermes) -> &str {
+pub(super) fn provider_label(app: &Mercury) -> &str {
     app.models
         .endpoints
         .iter()
@@ -1552,7 +1552,7 @@ pub(super) fn provider_label(app: &Hermes) -> &str {
         })
 }
 fn model_button<'a>(
-    app: &Hermes,
+    app: &Mercury,
     id: &str,
     name: &str,
     model: Option<&Model>,
@@ -1643,7 +1643,7 @@ fn group_label<'a>(config: &'a Config, group: &'a str) -> &'a str {
     )
 }
 
-fn catalog_groups(app: &Hermes) -> Vec<(Option<&str>, Vec<&Model>)> {
+fn catalog_groups(app: &Mercury) -> Vec<(Option<&str>, Vec<&Model>)> {
     let mut groups = BTreeMap::<&str, Vec<&Model>>::new();
     let mut default = Vec::new();
     for model in &app.models.catalog {
@@ -1670,7 +1670,7 @@ fn catalog_groups(app: &Hermes) -> Vec<(Option<&str>, Vec<&Model>)> {
 const SEARCH_INPUT: &str = "models-search";
 const FOCUS_TARGETS: [&str; 11] = [
     super::COMPOSER_ID,
-    "hermes-session-search",
+    "mercury-session-search",
     MODEL_ID_INPUT,
     TEMPERATURE_INPUT,
     MAX_OUTPUT_INPUT,
@@ -1679,7 +1679,7 @@ const FOCUS_TARGETS: [&str; 11] = [
     settings::PROVIDER_API_KEY_INPUT,
     settings::PROVIDER_ENDPOINT_NAME_INPUT,
     settings::PROVIDER_BASE_URL_INPUT,
-    "hermes-terminal-surface",
+    "mercury-terminal-surface",
 ];
 
 #[cfg(test)]
@@ -1689,11 +1689,11 @@ mod tests {
     #[test]
     fn presets_keep_their_names_and_bases() {
         assert_eq!((Preset::Nous.name(), Preset::Nous.base()), ("Nous Portal", portal::INFERENCE));
-        assert_eq!((Preset::OpenRouter.name(), Preset::OpenRouter.base()), ("OpenRouter", hermes_engine::OPENROUTER));
-        assert_eq!((Preset::OpenAi.name(), Preset::OpenAi.base()), ("OpenAI", hermes_engine::OPENAI));
-        assert_eq!((Preset::Anthropic.name(), Preset::Anthropic.base()), ("Anthropic", hermes_engine::ANTHROPIC));
+        assert_eq!((Preset::OpenRouter.name(), Preset::OpenRouter.base()), ("OpenRouter", mercury_engine::OPENROUTER));
+        assert_eq!((Preset::OpenAi.name(), Preset::OpenAi.base()), ("OpenAI", mercury_engine::OPENAI));
+        assert_eq!((Preset::Anthropic.name(), Preset::Anthropic.base()), ("Anthropic", mercury_engine::ANTHROPIC));
         assert_eq!((Preset::OpenCodeGo.name(), Preset::OpenCodeGo.base()), ("OpenCode Go", OPENCODE_GO));
-        assert_eq!((Preset::CommandCode.name(), Preset::CommandCode.base()), ("Command Code", hermes_engine::COMMANDCODE));
+        assert_eq!((Preset::CommandCode.name(), Preset::CommandCode.base()), ("Command Code", mercury_engine::COMMANDCODE));
         assert_eq!((Preset::Local.name(), Preset::Local.base()), ("Local / custom endpoint", "http://localhost:11434/v1"));
         assert_eq!((Preset::CliProxyApi.name(), Preset::CliProxyApi.base()), ("CLIProxyAPI", CLIPROXYAPI));
     }
@@ -1703,7 +1703,7 @@ mod tests {
         let model = Model {
             context_length: Some(1_000),
             max_output_tokens: Some(200),
-            go: Some(hermes_engine::models::GoModelInfo {
+            go: Some(mercury_engine::models::GoModelInfo {
                 monthly_usage: std::collections::BTreeMap::from([("go".into(), 3)]),
                 training: Some(true),
                 zdr: Some(false),
@@ -1720,7 +1720,7 @@ mod tests {
             "Availability: limited regions",
         ]);
         let quiet = Model {
-            go: Some(hermes_engine::models::GoModelInfo {
+            go: Some(mercury_engine::models::GoModelInfo {
                 training: Some(false),
                 zdr: Some(true),
                 limited_regions: Some(false),
@@ -1748,7 +1748,7 @@ mod tests {
         assert_eq!(saved_native_route(&profile).protocol.as_deref(), Some("messages"));
         let profile = EndpointProfile {
             protocol: Some("messages".into()),
-            native: Some(hermes_engine::models::NativeRoute {
+            native: Some(mercury_engine::models::NativeRoute {
                 protocol: Some("responses".into()),
                 ..Default::default()
             }),
@@ -1805,7 +1805,7 @@ mod tests {
                 cliproxyapi: None,
             };
             let saved = vault.save(None, "OpenCode Go", &config).unwrap();
-            vault.set_route(&saved.id, Some(&hermes_engine::models::NativeRoute {
+            vault.set_route(&saved.id, Some(&mercury_engine::models::NativeRoute {
                 protocol: Some("responses".into()),
                 base_url: Some("https://opencode.ai/inference/go/openai/v1".into()),
                 reasoning_field: Some("reasoning_content".into()),
@@ -1864,7 +1864,7 @@ mod tests {
             assert_eq!((restored.name.as_str(), config.api_key.as_str()), ("Personal", "personal-fixture-key"));
         }
         // A chosen account sign-in is not swapped for a saved key with the same URL.
-        let account = hermes_engine::accounts::CATALOG.iter().find(|a| hermes_engine::accounts::for_base_url(a.base_url).is_some()).unwrap();
+        let account = mercury_engine::accounts::CATALOG.iter().find(|a| mercury_engine::accounts::for_base_url(a.base_url).is_some()).unwrap();
         vault.save(None, "Shared", &Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: account.base_url.into(), model: "m".into(), api_key: "shared-fixture-key".into() }).unwrap();
         let endpoints = vault.list().unwrap();
         let mut config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: account.base_url.into(), model: "m".into(), api_key: String::new() };
@@ -1885,9 +1885,9 @@ mod tests {
             reasoning_efforts: vec!["low".into(), "high".into()],
             api: std::collections::BTreeMap::from([(
                 "responses".into(),
-                hermes_engine::models::ModelApi {
+                mercury_engine::models::ModelApi {
                     base_url: Some("https://opencode.ai/inference/go/openai/v1".into()),
-                    compatibility: hermes_engine::models::ModelCompatibility {
+                    compatibility: mercury_engine::models::ModelCompatibility {
                         reasoning_field: Some("reasoning_content".into()),
                     },
                 },
@@ -1944,7 +1944,7 @@ mod tests {
             cliproxyapi: None,
         };
         let saved = vault.save(None, "OpenCode Go", &config).unwrap();
-        vault.set_route(&saved.id, Some(&hermes_engine::models::NativeRoute {
+        vault.set_route(&saved.id, Some(&mercury_engine::models::NativeRoute {
             protocol: Some("messages".into()),
             base_url: Some("https://opencode.ai/inference/go/anthropic/v1".into()),
             reasoning_field: Some("reasoning_content".into()),
@@ -2028,7 +2028,7 @@ mod tests {
         Model {
             id: id.into(),
             recommended_api: Some(protocol.into()),
-            api: BTreeMap::from([(protocol.into(), hermes_engine::models::ModelApi {
+            api: BTreeMap::from([(protocol.into(), mercury_engine::models::ModelApi {
                 base_url: Some("https://opencode.ai/inference/go/openai/v1".into()),
                 ..Default::default()
             })]),
@@ -2041,7 +2041,7 @@ mod tests {
     #[test]
     fn provider_label_names_the_selected_endpoint_and_kind() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _) = crate::Hermes::new();
+            let (mut app, _) = crate::Mercury::new();
             app.models.selected_endpoint = None;
             app.portal_connected = false;
             app.config.kind = ProviderKind::OpenCodeGo;
@@ -2068,7 +2068,7 @@ mod tests {
     #[test]
     fn catalog_groups_keep_chat_models_and_group_only_rows() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _) = crate::Hermes::new();
+            let (mut app, _) = crate::Mercury::new();
             app.config.kind = ProviderKind::OpenCodeGo;
             app.models.catalog = vec![
                 Model { id: "chat".into(), provider_groups: vec!["team".into()], ..Default::default() },
@@ -2093,7 +2093,7 @@ mod tests {
     #[test]
     fn a_loaded_catalog_takes_the_go_route_and_records_it() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _) = crate::Hermes::new();
+            let (mut app, _) = crate::Mercury::new();
             app.config = go_config("kimi-k3");
             let directory = tempfile::tempdir().unwrap();
             let vault = EndpointStore::open(directory.path()).unwrap();
@@ -2120,7 +2120,7 @@ mod tests {
     #[test]
     fn a_loaded_non_go_catalog_does_not_take_a_native_route() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _) = crate::Hermes::new();
+            let (mut app, _) = crate::Mercury::new();
             app.config = Config { kind: ProviderKind::Auto, base_url: "https://example.test/v1".into(), model: "kimi-k3".into(), api_key: "fixture-key".into(), commandcode_env_zdr: None, cliproxyapi: None };
             let source = scope_for(&app.config.base_url, app.config.kind).unwrap();
             let generation = app.models.generation;
@@ -2136,7 +2136,7 @@ mod tests {
     #[test]
     fn selecting_a_grouped_go_model_takes_its_native_route() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _) = crate::Hermes::new();
+            let (mut app, _) = crate::Mercury::new();
             app.config = go_config("other");
             app.models.catalog = vec![
                 route_model("kimi-k3", "responses", &["team"]),
@@ -2152,7 +2152,7 @@ mod tests {
     #[test]
     fn selecting_a_go_model_without_a_group_uses_that_models_route() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _) = crate::Hermes::new();
+            let (mut app, _) = crate::Mercury::new();
             app.config = go_config("wanted");
             app.models.catalog = vec![
                 route_model("other", "messages", &[]),
@@ -2167,7 +2167,7 @@ mod tests {
     #[test]
     fn selecting_a_model_outside_go_keeps_the_saved_route() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _) = crate::Hermes::new();
+            let (mut app, _) = crate::Mercury::new();
             app.config = Config { kind: ProviderKind::Auto, base_url: "https://example.test/v1".into(), model: "other".into(), api_key: "fixture-key".into(), commandcode_env_zdr: None, cliproxyapi: None };
             app.models.catalog = vec![route_model("kimi-k3", "responses", &[])];
             let _ = app.update(Message::Models(Action::Select("kimi-k3".into(), None)));
@@ -2184,7 +2184,7 @@ mod tests {
                 (Preset::CommandCode, ProviderKind::CommandCode),
                 (Preset::Local, ProviderKind::Auto),
             ] {
-                let (mut app, _) = crate::Hermes::new();
+                let (mut app, _) = crate::Mercury::new();
                 let _ = app.update(Message::Models(Action::Preset(preset)));
                 assert_eq!(app.config.kind, kind, "{preset:?}");
             }
@@ -2194,10 +2194,10 @@ mod tests {
     #[test]
     fn a_commandcode_preset_starts_with_zdr_on() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _) = crate::Hermes::new();
+            let (mut app, _) = crate::Mercury::new();
             let _ = app.update(Message::Models(Action::Preset(Preset::CommandCode)));
             assert_eq!(app.config.kind, ProviderKind::CommandCode);
-            assert_eq!(app.config.base_url, hermes_engine::COMMANDCODE);
+            assert_eq!(app.config.base_url, mercury_engine::COMMANDCODE);
             assert!(app.models.options.zdr, "a new Command Code endpoint is ZDR-enabled");
         });
     }
@@ -2205,7 +2205,7 @@ mod tests {
     #[test]
     fn commandcode_payload_carries_route_and_zdr() {
         let config = Config {
-            base_url: hermes_engine::COMMANDCODE.into(),
+            base_url: mercury_engine::COMMANDCODE.into(),
             model: "claude-sonnet-5-5".into(),
             api_key: "cc-fixture-key".into(),
             kind: ProviderKind::CommandCode,
@@ -2228,10 +2228,10 @@ mod tests {
     #[test]
     fn commandcode_provider_label_and_studio_note() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _) = crate::Hermes::new();
+            let (mut app, _) = crate::Mercury::new();
             app.models.selected_endpoint = None;
             app.config.kind = ProviderKind::CommandCode;
-            app.config.base_url = hermes_engine::COMMANDCODE.into();
+            app.config.base_url = mercury_engine::COMMANDCODE.into();
             assert_eq!(provider_label(&app), "Command Code");
             assert!(shows_commandcode_studio_note(ProviderKind::CommandCode));
             assert!(!shows_commandcode_studio_note(ProviderKind::OpenCodeGo));
@@ -2242,7 +2242,7 @@ mod tests {
     #[test]
     fn commandcode_catalog_keeps_rows_with_only_supported_endpoints() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _) = crate::Hermes::new();
+            let (mut app, _) = crate::Mercury::new();
             app.config.kind = ProviderKind::CommandCode;
             app.models.catalog = vec![
                 Model { id: "claude-sonnet-5-5".into(), supported_endpoints: vec!["/messages".into()], ..Default::default() },
@@ -2257,11 +2257,11 @@ mod tests {
     #[test]
     fn toggling_zdr_persists_it_to_the_saved_endpoint() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _) = crate::Hermes::new();
+            let (mut app, _) = crate::Mercury::new();
             let directory = tempfile::tempdir().unwrap();
             let vault = EndpointStore::open(directory.path()).unwrap();
             let config = Config {
-                base_url: hermes_engine::COMMANDCODE.into(),
+                base_url: mercury_engine::COMMANDCODE.into(),
                 model: "claude-sonnet-5-5".into(),
                 api_key: "cc-fixture-key".into(),
                 kind: ProviderKind::CommandCode,
@@ -2283,12 +2283,12 @@ mod tests {
     #[test]
     fn opening_a_saved_go_endpoint_restores_its_route() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _) = crate::Hermes::new();
+            let (mut app, _) = crate::Mercury::new();
             let directory = tempfile::tempdir().unwrap();
             let vault = EndpointStore::open(directory.path()).unwrap();
             let config = go_config("kimi-k3");
             let saved = vault.save(None, "Go", &config).unwrap();
-            vault.set_route(&saved.id, Some(&hermes_engine::models::NativeRoute {
+            vault.set_route(&saved.id, Some(&mercury_engine::models::NativeRoute {
                 protocol: Some("messages".into()),
                 ..Default::default()
             })).unwrap();
@@ -2305,7 +2305,7 @@ mod tests {
     #[test]
     fn opening_a_non_go_endpoint_keeps_the_usage_meters() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _) = crate::Hermes::new();
+            let (mut app, _) = crate::Mercury::new();
             let directory = tempfile::tempdir().unwrap();
             let vault = EndpointStore::open(directory.path()).unwrap();
             let config = Config { kind: ProviderKind::Auto, base_url: "https://example.test/v1".into(), model: "fixture-model".into(), api_key: "fixture-key".into(), commandcode_env_zdr: None, cliproxyapi: None };
@@ -2324,9 +2324,9 @@ mod tests {
     #[test]
     fn toggling_zdr_ignores_a_running_turn_and_non_commandcode_kinds() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _) = crate::Hermes::new();
+            let (mut app, _) = crate::Mercury::new();
             app.config = Config {
-                base_url: hermes_engine::COMMANDCODE.into(),
+                base_url: mercury_engine::COMMANDCODE.into(),
                 model: "claude-sonnet-5-5".into(),
                 api_key: "cc-fixture-key".into(),
                 kind: ProviderKind::CommandCode,
@@ -2362,9 +2362,9 @@ mod tests {
     #[test]
     fn saving_and_resetting_model_options_preserves_the_zdr_choice() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _) = crate::Hermes::new();
+            let (mut app, _) = crate::Mercury::new();
             app.config.kind = ProviderKind::CommandCode;
-            app.config.base_url = hermes_engine::COMMANDCODE.into();
+            app.config.base_url = mercury_engine::COMMANDCODE.into();
             app.config.model = "fixture".into();
             app.models.catalog = vec![Model {
                 id: app.config.model.clone(),
@@ -2400,7 +2400,7 @@ mod tests {
     fn selecting_a_model_saves_options_for_catalog_and_cliproxyapi_routes_only() {
         crate::interaction_tests::isolated_ui_test(|| {
             // A kind that is neither catalog-routed nor CliProxyApi must not persist options.
-            let (mut app, _) = crate::Hermes::new();
+            let (mut app, _) = crate::Mercury::new();
             app.running = false;
             app.config = Config {
                 kind: ProviderKind::Auto,
@@ -2422,7 +2422,7 @@ mod tests {
             // Command Code is catalog-routed, so the selection is persisted.
             app.config = Config {
                 kind: ProviderKind::CommandCode,
-                base_url: hermes_engine::COMMANDCODE.into(),
+                base_url: mercury_engine::COMMANDCODE.into(),
                 model: "old-model".into(),
                 api_key: "cc-fixture-key".into(),
                 commandcode_env_zdr: None,
@@ -2436,11 +2436,11 @@ mod tests {
                 "a catalog-routed selection saves its options");
 
             // CliProxyApi is persisted by its own endpoint-scoped branch.
-            let (mut app, _) = crate::Hermes::new();
+            let (mut app, _) = crate::Mercury::new();
             app.running = false;
             app.config = Config {
                 kind: ProviderKind::CliProxyApi,
-                base_url: hermes_engine::CLIPROXYAPI.into(),
+                base_url: mercury_engine::CLIPROXYAPI.into(),
                 model: "old-model".into(),
                 api_key: "cpa-fixture-key".into(),
                 commandcode_env_zdr: None,
@@ -2459,7 +2459,7 @@ mod tests {
     #[test]
     fn resetting_model_defaults_keeps_the_native_route() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _) = crate::Hermes::new();
+            let (mut app, _) = crate::Mercury::new();
             app.config = go_config("kimi-k3");
             app.models.options = GenerationOptions {
                 provider_group: Some("team".into()),
@@ -2481,7 +2481,7 @@ mod tests {
     #[test]
     fn refreshing_usage_honors_go_and_the_running_guard() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _) = crate::Hermes::new();
+            let (mut app, _) = crate::Mercury::new();
             app.config = go_config("kimi-k3");
             app.running = false;
             app.models.usage_loading = false;
@@ -2511,7 +2511,7 @@ mod tests {
     #[test]
     fn saving_a_go_provider_records_its_route() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _) = crate::Hermes::new();
+            let (mut app, _) = crate::Mercury::new();
             app.config = go_config("kimi-k3");
             app.models.options = GenerationOptions {
                 api_protocol: Some("responses".into()),

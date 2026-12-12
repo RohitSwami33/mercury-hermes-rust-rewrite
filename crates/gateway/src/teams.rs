@@ -192,10 +192,10 @@ impl Shared {
             .map_err(|_| denied())?
         {
             let (kind, registration) = match audience {
-                hermes_library::RosterAudience::Bot {
+                mercury_library::RosterAudience::Bot {
                     registration_id, ..
                 } => (ScopeKind::Bot, registration_id),
-                hermes_library::RosterAudience::Group { group_id } => (ScopeKind::Group, group_id),
+                mercury_library::RosterAudience::Group { group_id } => (ScopeKind::Group, group_id),
             };
             return Ok(resource_scope(profile, kind, &registration));
         }
@@ -665,7 +665,7 @@ impl Shared {
     }
 
     fn teams_reliquary_enabled(&self) -> bool {
-        use hermes_engine::settings::{MemoryProvider, ProfileSettings};
+        use mercury_engine::settings::{MemoryProvider, ProfileSettings};
         let Some(plugin) = stock_plugins::memory_plugin() else {
             return false;
         };

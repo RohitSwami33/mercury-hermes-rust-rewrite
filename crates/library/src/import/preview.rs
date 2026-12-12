@@ -1,4 +1,4 @@
-//! Read-only preflight of a whole stock Hermes Agent profile.
+//! Read-only preflight of a whole upstream profile.
 //!
 //! The preview reports what a profile import would preserve, transform, skip or
 //! leave for the operator to sign in to again, and where each item would land.
@@ -45,7 +45,7 @@ pub enum PreviewKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreviewItem {
     pub kind: PreviewKind,
-    /// The same on every preview of the same source item: `hermes:<kind>:<key>`,
+    /// The same on every preview of the same source item: `upstream:<kind>:<key>`,
     /// where the key is the upstream row id or the profile-relative path.
     pub origin: String,
     pub label: String,
@@ -83,23 +83,23 @@ impl ImportPreview {
     }
 }
 
-/// Previews importing the stock Hermes profile at `root` without writing to it
+/// Previews importing the upstream profile at `root` without writing to it
 /// or to any Mercury profile.
 ///
 /// A profile that keeps changing while it is read is retried, then refused with
-/// a request to finish the active turn or close Hermes.
-pub fn preview_hermes_profile(root: &Path) -> Result<ImportPreview> {
-    let root = fs::canonicalize(root).context("Choose an existing Hermes profile folder")?;
-    ensure!(root.is_dir(), "The Hermes profile path must be a folder");
+/// a request to finish the active turn or close the source app.
+pub fn preview_upstream_profile(root: &Path) -> Result<ImportPreview> {
+    let root = fs::canonicalize(root).context("Choose an existing upstream profile folder")?;
+    ensure!(root.is_dir(), "The upstream profile path must be a folder");
     ensure!(
         root.join("state.db").is_file() || root.join("config.yaml").is_file(),
-        "This folder is not a Hermes profile: it has neither state.db nor config.yaml"
+        "This folder is not an upstream profile: it has neither state.db nor config.yaml"
     );
     stable_read(|| profile_stamps(&root), || read_preview(&root))
 }
 
 /// Runs `read` until the inputs `stamps` describes stay the same across it.
-/// A file read while Hermes rewrites it can fail to parse, so only a failure
+/// A file read while the source app rewrites it can fail to parse, so only a failure
 /// on unchanged inputs is reported.
 fn stable_read<S: PartialEq, T>(
     mut stamps: impl FnMut() -> Result<S>,
@@ -113,7 +113,7 @@ fn stable_read<S: PartialEq, T>(
         }
     }
     bail!(
-        "The Hermes profile changed during the preview. Finish the active turn or close Hermes and retry"
+        "The upstream profile changed during the preview. Finish the active turn or close the source app and retry"
     )
 }
 
@@ -122,7 +122,7 @@ fn read_preview(root: &Path) -> Result<ImportPreview> {
     let mut items = vec![];
     let mut schema_version = None;
     if root.join("state.db").is_file() {
-        let history = HermesHistory::open(&root.join("state.db"))?;
+        let history = UpstreamHistory::open(&root.join("state.db"))?;
         schema_version = history
             .connection
             .query_row("SELECT version FROM schema_version LIMIT 1", [], |row| {
@@ -185,16 +185,16 @@ fn profile_stamps(root: &Path) -> Result<BTreeMap<PathBuf, Option<Stamp>>> {
     Ok(stamps)
 }
 
-fn conversation_items(history: &HermesHistory, projects: &[Project]) -> Result<Vec<PreviewItem>> {
+fn conversation_items(history: &UpstreamHistory, projects: &[Project]) -> Result<Vec<PreviewItem>> {
     let sessions = history.sessions()?;
-    let by_id: HashMap<&str, &HermesSession> = sessions
+    let by_id: HashMap<&str, &UpstreamSession> = sessions
         .iter()
         .map(|session| (session.id.as_str(), session))
         .collect();
     let continues = history.compression_continuations()?;
     let mut items = vec![];
     for session in &sessions {
-        let origin = format!("hermes:session:{}", session.id);
+        let origin = format!("upstream:session:{}", session.id);
         if continues.contains(&session.id) {
             let root = conversation_root(&session.id, &by_id, &continues)?;
             let skipped = skip_reason(session).or_else(|| {
@@ -219,7 +219,7 @@ fn conversation_items(history: &HermesHistory, projects: &[Project]) -> Result<V
                     origin,
                     label: session_label(session),
                     disposition: Disposition::Transform,
-                    destination: Some(format!("hermes:session:{root}")),
+                    destination: Some(format!("upstream:session:{root}")),
                     reason:
                         "Continues a compressed conversation; it is joined into that conversation"
                             .into(),
@@ -267,17 +267,17 @@ fn conversation_items(history: &HermesHistory, projects: &[Project]) -> Result<V
 }
 
 /// Why a session is not offered as a conversation, when it is not.
-fn skip_reason(session: &HermesSession) -> Option<&'static str> {
+fn skip_reason(session: &UpstreamSession) -> Option<&'static str> {
     if session.source == "tool" {
         Some("A subagent run, not a conversation of its own")
     } else if session.hidden {
-        Some("Hidden in Hermes, so it is not offered as a conversation")
+        Some("Hidden in the source profile, so it is not offered as a conversation")
     } else {
         None
     }
 }
 
-fn session_label(session: &HermesSession) -> String {
+fn session_label(session: &UpstreamSession) -> String {
     if session.title.trim().is_empty() {
         "Untitled conversation".into()
     } else {
@@ -287,7 +287,7 @@ fn session_label(session: &HermesSession) -> String {
 
 fn conversation_root<'a>(
     id: &'a str,
-    by_id: &HashMap<&'a str, &'a HermesSession>,
+    by_id: &HashMap<&'a str, &'a UpstreamSession>,
     continues: &HashSet<String>,
 ) -> Result<&'a str> {
     let mut current = id;
@@ -299,12 +299,12 @@ fn conversation_root<'a>(
             .get(current)
             .and_then(|session| session.parent_session_id.as_deref())
             .and_then(|parent| by_id.get_key_value(parent).map(|(key, _)| *key))
-            .context("A Hermes compression continuation names a missing conversation")?;
+            .context("An upstream compression continuation names a missing conversation")?;
     }
-    bail!("Invalid or excessively deep Hermes compression lineage")
+    bail!("Invalid or excessively deep upstream compression lineage")
 }
 
-impl HermesHistory {
+impl UpstreamHistory {
     /// Sessions that continue a compressed parent rather than start a
     /// conversation: their parent ended with `compression` and they are not an
     /// explicit branch, delegate or reset.
@@ -332,7 +332,7 @@ impl HermesHistory {
                 "This database has too many compression continuations to preview safely"
             );
             let raw = row_map(row, &["id".into(), "source".into(), "model_config".into()])?;
-            let session = HermesSession {
+            let session = UpstreamSession {
                 id: text(&raw, "id").unwrap_or_default(),
                 title: String::new(),
                 model: None,
@@ -382,7 +382,7 @@ impl Project {
     fn item(&self) -> PreviewItem {
         let existing = self.existing();
         let (disposition, destination, reason) = if self.archived {
-            (Disposition::Skip, None, "Archived in Hermes".to_owned())
+            (Disposition::Skip, None, "Archived in the source profile".to_owned())
         } else if existing.is_empty() {
             (
                 Disposition::Skip,
@@ -414,7 +414,7 @@ impl Project {
             },
             workspace: None,
             kind: PreviewKind::Project,
-            origin: format!("hermes:project:{}", self.id),
+            origin: format!("upstream:project:{}", self.id),
             label: self.name.clone(),
             disposition,
             destination,
@@ -441,13 +441,13 @@ fn read_projects(root: &Path) -> Result<Vec<Project>> {
         snapshot.path().join("state.db"),
         OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
-    .context("Could not open the read-only Hermes projects snapshot")?;
+    .context("Could not open the read-only upstream projects snapshot")?;
     connection.execute_batch("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;")?;
     let columns = table_columns(&connection, "projects")?;
     for column in ["id", "name"] {
         ensure!(
             columns.contains(column),
-            "Unsupported Hermes projects schema: projects.{column} is missing"
+            "Unsupported upstream projects schema: projects.{column} is missing"
         );
     }
     let archived = if columns.contains("archived") {
@@ -515,7 +515,7 @@ fn file_items(root: &Path) -> Result<Vec<PreviewItem>> {
             folders: vec![],
             workspace: None,
             kind,
-            origin: format!("hermes:file:{relative}"),
+            origin: format!("upstream:file:{relative}"),
             label: relative.to_owned(),
             disposition,
             destination: destination.map(str::to_owned),
@@ -561,7 +561,7 @@ fn file_items(root: &Path) -> Result<Vec<PreviewItem>> {
             folders: vec![],
             workspace: None,
             kind: PreviewKind::Credential,
-            origin: format!("hermes:secret:{name}"),
+            origin: format!("upstream:secret:{name}"),
             label: name,
             disposition,
             destination: None,
@@ -573,7 +573,7 @@ fn file_items(root: &Path) -> Result<Vec<PreviewItem>> {
             folders: vec![],
             workspace: None,
             kind: PreviewKind::Settings,
-            origin: format!("hermes:platform:{key}"),
+            origin: format!("upstream:platform:{key}"),
             label: format!("platforms.{key}"),
             disposition: Disposition::Skip,
             destination: None,
@@ -612,7 +612,7 @@ fn file_items(root: &Path) -> Result<Vec<PreviewItem>> {
                 (
                     Disposition::Skip,
                     None,
-                    "It is turned off in Hermes, so it stays behind; turn it on there and import again to bring it",
+                    "This skill is turned off in the source profile. Enable it there and import again.",
                 )
             } else {
                 (
@@ -625,7 +625,7 @@ fn file_items(root: &Path) -> Result<Vec<PreviewItem>> {
                 folders: vec![],
                 workspace: None,
                 kind: PreviewKind::Skill,
-                origin: format!("hermes:skill:{skill}"),
+                origin: format!("upstream:skill:{skill}"),
                 label,
                 disposition,
                 destination,
@@ -660,9 +660,7 @@ fn relative(root: &Path, path: &Path) -> String {
         .join("/")
 }
 
-/// Regular files under `directory`, at most `depth` levels down, in a stable
-/// order. Symbolic links are not followed.
-/// Messaging integrations Hermes moved to its unsupported Labs set, by settings key and the
+/// Unsupported upstream Labs messaging integrations, by settings key and the
 /// prefix of their `.env` variables. Mercury has no adapter for them.
 const LABS_PLATFORMS: [(&str, &str, &str); 4] = [
     ("dingtalk", "DINGTALK_", "DingTalk"),
@@ -699,8 +697,8 @@ fn configured_labs_platforms(root: &Path) -> Vec<(&'static str, &'static str)> {
         .collect()
 }
 
-/// Skills listed under `skills.disabled` in the profile's config.yaml. Hermes takes a list, one
-/// name, or a list written as a string, and never turns off its own `hermes-agent` skill.
+/// The stock profile accepts a list, a name or a stringified list under
+/// `skills.disabled`. Its built-in agent skill always stays enabled.
 fn disabled_skills(root: &Path) -> BTreeSet<String> {
     let Some(config) = fs::read_to_string(root.join("config.yaml"))
         .ok()
@@ -736,6 +734,8 @@ fn skill_names(skill_md: &Path, path: &str) -> Vec<String> {
     vec![declared.unwrap_or(folder), path.to_owned()]
 }
 
+/// Regular files under `directory`, at most `depth` levels down, in a stable
+/// order. Symbolic links are not followed.
 fn walk(directory: &Path, depth: usize) -> Result<Vec<PathBuf>> {
     let mut files = vec![];
     if fs::symlink_metadata(directory).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
@@ -835,7 +835,7 @@ fn routine_items(path: &Path) -> Result<Vec<PreviewItem>> {
                 folders: vec![],
                 workspace: None,
                 kind: PreviewKind::Routine,
-                origin: format!("hermes:routine:{id}"),
+                origin: format!("upstream:routine:{id}"),
                 label: name.clone(),
                 disposition: Disposition::Transform,
                 destination: Some(format!("routine {name} (paused)")),

@@ -295,7 +295,7 @@ async fn run_profile(
         !registration.stop.is_cancelled(),
         "Profile startup was stopped"
     );
-    let name = hermes_library::profiles::name_for_home(&home).to_owned();
+    let name = mercury_library::profiles::name_for_home(&home).to_owned();
     let (runtime, router) = Gateway::build_profile(
         config,
         id,

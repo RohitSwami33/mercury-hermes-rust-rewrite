@@ -1,9 +1,9 @@
-//! Profiles page (app/profiles): "Each one is its own Hermes — own keys, own
+//! Profiles page (app/profiles): "Each one is its own Mercury — own keys, own
 //! memory, own sessions." List, create, rename, delete, edit SOUL.md,
 //! export/import, and open a profile in its own window.
-use super::{Hermes, Message, ui};
+use super::{Mercury, Message, ui};
 use crate::appearance::text;
-use hermes_library::profiles::Profile;
+use mercury_library::profiles::Profile;
 use iced::{Alignment, Color, Element, Fill, Task, widget::{Space, button, column, container, row, scrollable, text_editor, text_input}};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -109,7 +109,7 @@ pub(super) struct State {
 }
 
 pub(super) struct Owner {
-    name: String, pub(super) library: Option<hermes_library::Library>, pub(super) settings: super::profile_settings::State,
+    name: String, pub(super) library: Option<mercury_library::Library>, pub(super) settings: super::profile_settings::State,
     /// Its model, voice and providers, read when one of those sections is first opened.
     prefs: Option<super::agent_prefs::State>,
 }
@@ -127,23 +127,23 @@ impl State {
 
 /// The profile this window runs (its data directory is `<root>/profiles/<name>`), else "default".
 pub(super) fn current_name() -> String {
-    hermes_engine::Session::default_dir().map(|home| hermes_library::profiles::name_for_home(&home).to_owned())
+    mercury_engine::Session::default_dir().map(|home| mercury_library::profiles::name_for_home(&home).to_owned())
         .unwrap_or_else(|_| "default".into())
 }
 
 /// Whether this window's settings pages are drawing another agent's settings right now.
-pub(super) fn owner_active(app: &Hermes) -> bool {
+pub(super) fn owner_active(app: &Mercury) -> bool {
     app.screen == super::Screen::Profiles && app.profiles.settings.is_some_and(Section::in_place)
         && app.profiles.owner.as_ref().is_some_and(|owner| app.profiles.selected.as_deref() == Some(owner.name.as_str()))
 }
 
-pub(super) fn owner_settings(app: &Hermes) -> Option<&super::profile_settings::State> {
+pub(super) fn owner_settings(app: &Mercury) -> Option<&super::profile_settings::State> {
     owner_active(app).then(|| app.profiles.owner.as_ref().map(|owner| &owner.settings)).flatten()
 }
 
 /// Runs a settings change against the viewed agent's folder: its library and settings stand in for
 /// this window's while the change runs, as upstream pins each write to the page's owner.
-pub(super) fn with_owner(app: &mut Hermes, run: impl FnOnce(&mut Hermes) -> Task<Message>) -> Task<Message> {
+pub(super) fn with_owner(app: &mut Mercury, run: impl FnOnce(&mut Mercury) -> Task<Message>) -> Task<Message> {
     if !owner_active(app) { return run(app); }
     let Some(mut owner) = app.profiles.owner.take() else { return run(app) };
     std::mem::swap(&mut app.library, &mut owner.library);
@@ -157,7 +157,7 @@ pub(super) fn with_owner(app: &mut Hermes, run: impl FnOnce(&mut Hermes) -> Task
     task
 }
 
-pub(super) fn can_refresh_instructions(app: &Hermes, profile: &Path) -> bool {
+pub(super) fn can_refresh_instructions(app: &Mercury, profile: &Path) -> bool {
     if app.connections.config.mode != super::connections::Mode::Local || app.chat.is_remote()
         || !app.chat.ready || app.running || app.stopping || app.chat.submitting || !app.chat.pending_queue.is_empty()
         || app.profiles.refreshing.as_ref().is_some_and(|refresh| refresh.epoch == app.run_id)
@@ -174,7 +174,7 @@ pub(super) fn can_refresh_instructions(app: &Hermes, profile: &Path) -> bool {
     acting_profile.as_deref() == Some(profile) && app.chat.connection().is_some()
 }
 
-pub(super) fn refresh_instructions(app: &mut Hermes, profile: PathBuf) -> Task<Message> {
+pub(super) fn refresh_instructions(app: &mut Mercury, profile: PathBuf) -> Task<Message> {
     if !can_refresh_instructions(app, &profile) { return Task::none(); }
     let Some(connection) = app.chat.connection() else { return Task::none() };
     let target = ContextRefresh {
@@ -197,7 +197,7 @@ fn refresh_receipt(session: &str, result: Value) -> Result<Value, String> {
     Ok(result)
 }
 
-pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
+pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
     match action {
         Action::ContextRefreshed(target, result) => {
             if app.profiles.refreshing.as_ref() != Some(&target) { return Task::none(); }
@@ -226,7 +226,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             let Some((section, name)) = section.filter(|s| s.in_place()).zip(viewed) else { return Task::none() };
             if app.profiles.owner.as_ref().is_none_or(|owner| owner.name != name) {
                 let Some(path) = app.profiles.list.iter().find(|p| p.name == name).map(|p| p.path.clone()) else { return Task::none() };
-                match hermes_library::Library::open(&path) {
+                match mercury_library::Library::open(&path) {
                     Ok(library) => app.profiles.owner = Some(Owner { name, settings: super::profile_settings::State::load_for_agent(library.root()), library: Some(library), prefs: None }),
                     Err(error) => { app.profiles.error = Some(format!("Could not open {name}'s settings: {error:#}")); return Task::none(); }
                 }
@@ -300,7 +300,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         Action::Rename => state.renaming = state.selected.clone(),
         Action::RenameValue(v) => state.renaming = Some(v.to_lowercase()),
         Action::RenameSave => if let (Some(from), Some(to)) = (state.selected.clone(), state.renaming.clone()) {
-            match hermes_gateway::stock_plugins::rename_profile(&library, &from, to.trim()) {
+            match mercury_gateway::stock_plugins::rename_profile(&library, &from, to.trim()) {
                 Ok(warning) => {
                     select(state, to.trim().to_owned());
                     state.notice = Some(warning.unwrap_or_else(|| "Renamed.".into()));
@@ -311,7 +311,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         Action::Delete => state.deleting = true,
         Action::ConfirmDelete => if let Some(name) = state.selected.clone() {
             state.deleting = false;
-            match hermes_gateway::stock_plugins::delete_profile(&library, &name) {
+            match mercury_gateway::stock_plugins::delete_profile(&library, &name) {
                 Ok(()) => {
                     state.selected = None;
                     state.error = None;
@@ -333,19 +333,19 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         },
         Action::Export => if let Some(name) = state.selected.clone() {
             match super::picker::choose("Choose a folder for the profile archive", true) {
-                Ok(Some(dir)) => { let dest = dir.join(format!("{name}.hermes-profile.tar.gz"));
+                Ok(Some(dir)) => { let dest = dir.join(format!("{name}.mercury-profile.tar.gz"));
                     match library.export_profile(&name, &dest) { Ok(()) => state.notice = Some(format!("Exported to {}", dest.display())), Err(e) => state.error = Some(format!("{e:#}")) } }
                 Ok(None) => {}
                 Err(e) => state.error = Some(e),
             }
         },
-        Action::Import => match super::picker::choose("Choose a .hermes-profile.tar.gz archive", false) {
+        Action::Import => match super::picker::choose("Choose a profile archive (.tar.gz)", false) {
             Ok(Some(file)) => match library.import_profile(&file) { Ok(name) => { select(state, name.clone()); state.notice = Some(format!("Imported {name}.")); } Err(e) => state.error = Some(format!("{e:#}")) },
             Ok(None) => {}
             Err(e) => state.error = Some(e),
         },
         Action::Open(name) => match library.profile_path(&name) {
-            Ok(path) => match std::env::current_exe().and_then(|exe| std::process::Command::new(exe).env("HERMES_RUST_DATA_DIR", &path).spawn()) {
+            Ok(path) => match std::env::current_exe().and_then(|exe| std::process::Command::new(exe).env("MERCURY_DATA_DIR", &path).spawn()) {
                 Ok(_) => state.notice = Some(format!("Opened {name} in a new window.")),
                 Err(e) => state.error = Some(format!("Could not open a window: {e}")),
             },
@@ -358,7 +358,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
     Task::none()
 }
 
-pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
+pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     let state = &app.profiles; let p = ui::palette(app.dark);
     let act = Message::Profile;
     let current = current_name();
@@ -437,7 +437,7 @@ const PORTAL_SEARCH_FROM: usize = 9;
 
 /// The Agents page panel's list (directory.tsx AgentRows): "N AGENTS", then one row per agent
 /// with its tile, name and a DEFAULT chip; creating a profile opens its name field here.
-pub(super) fn portal_list(app: &Hermes) -> Element<'_, Message> {
+pub(super) fn portal_list(app: &Mercury) -> Element<'_, Message> {
     use super::portal_shell::{caption, mono, roles};
     let state = &app.profiles; let dark = app.dark; let act = Message::Profile;
     if let (Some(section), Some(profile)) = (state.settings, state.selected_profile()) {
@@ -508,11 +508,11 @@ fn settings_menu<'a>(profile: &Profile, section: Section, dark: bool) -> Element
 
 /// The Agents stage (agent-settings/index.tsx): the header with the agent's tile, its machine and
 /// folder, Open chat and the tab bar, then the overview: what it runs and its SOUL.md.
-pub(super) fn portal_stage<'a>(app: &'a Hermes) -> Element<'a, Message> {
+pub(super) fn portal_stage<'a>(app: &'a Mercury) -> Element<'a, Message> {
     use super::portal_shell::{mono, page_tabs, roles};
     let state = &app.profiles; let dark = app.dark; let act = Message::Profile;
     let Some(profile) = state.selected_profile() else {
-        return column![super::portal_shell::page_header("Agents", Some("Each one is its own Hermes: own keys, own memory, own sessions.".into()), None, dark),
+        return column![super::portal_shell::page_header("Agents", Some("Each one is its own Mercury: own keys, own memory, own sessions.".into()), None, dark),
             container(text("Pick an agent").size(15).color(roles::ink(dark, 0.6))).center(Fill)].into();
     };
     let current = current_name();
@@ -621,7 +621,7 @@ pub(super) fn delete_copy(profile: &Profile) -> (String, &'static str, &'static 
 fn soul_is_dirty(saved: Option<&str>, text: &str) -> bool { saved.is_some_and(|saved| text != saved) }
 
 /// SOUL.md, with Save while it has unsaved changes.
-fn soul_editor(app: &Hermes, dark: bool) -> Element<'_, Message> {
+fn soul_editor(app: &Mercury, dark: bool) -> Element<'_, Message> {
     use super::portal_shell::roles;
     let state = &app.profiles;
     let act = Message::Profile;
@@ -646,7 +646,7 @@ fn soul_editor(app: &Hermes, dark: bool) -> Element<'_, Message> {
 /// A Settings section: its title and line, then its page. For another agent, every config page
 /// edits that agent's own files in place: its settings file through the swapped-in owner state,
 /// its vault through its library, and its model, voice and providers through agent_prefs.
-fn settings_body<'a>(app: &'a Hermes, profile: &'a Profile, section: Section, this_window: bool) -> Element<'a, Message> {
+fn settings_body<'a>(app: &'a Mercury, profile: &'a Profile, section: Section, this_window: bool) -> Element<'a, Message> {
     use super::portal_shell::roles;
     let dark = app.dark; let act = Message::Profile;
     let head = column![text(section.label()).size(22).font(ui::medium()), text(section.summary()).size(13).color(roles::ink(dark, 0.55))].spacing(4);
@@ -752,14 +752,14 @@ fn icon_button<'a>(glyph: &'static str, label: &'a str, message: Option<Message>
 #[test]
 fn the_soul_editor_loads_and_saves_a_named_profile() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _) = Hermes::new();
+        let (mut app, _) = Mercury::new();
         let library = app.library.as_ref().unwrap().registry().unwrap();
         let profile = library.create_profile("writing").unwrap();
         let act = Message::Profile;
         let _ = app.update(act(Action::Select(profile.name.clone())));
-        let identity = hermes_library::Library::open(&profile.path).unwrap().identity().unwrap().to_owned();
+        let identity = mercury_library::Library::open(&profile.path).unwrap().identity().unwrap().to_owned();
         assert_eq!(app.profiles.selected_identity.as_deref(), Some(identity.as_str()));
-        let save = |app: &Hermes| crate::interaction_tests::click_label(soul_editor(app, false), "Save")
+        let save = |app: &Mercury| crate::interaction_tests::click_label(soul_editor(app, false), "Save")
             .into_iter().find(|message| matches!(message, Message::Profile(Action::SaveSoul)));
         assert!(save(&app).is_none(), "a clean editor does not offer Save");
         let edit = text_editor::Edit::Paste(std::sync::Arc::new("Write concise summaries.".into()));

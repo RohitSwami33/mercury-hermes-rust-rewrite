@@ -1,8 +1,8 @@
-//! Explicit, asynchronous copy of user-selected upstream Hermes conversations.
+//! Explicit, asynchronous copy of user-selected upstream conversations.
 //! Merely opening this panel never discovers or reads a database.
 use crate::appearance::text;
-use hermes_library::{
-    HermesHistory, HermesSession, ImportReport, Library, Project, SessionSummary,
+use mercury_library::{
+    UpstreamHistory, UpstreamSession, ImportReport, Library, Project, SessionSummary,
 };
 use iced::{
     Element, Font, Length, Padding, Task, Theme,
@@ -18,8 +18,8 @@ const VISIBLE_SESSIONS: usize = 150;
 
 #[derive(Clone)]
 pub(crate) struct LoadedSource {
-    history: Arc<Mutex<HermesHistory>>,
-    sessions: Vec<HermesSession>,
+    history: Arc<Mutex<UpstreamHistory>>,
+    sessions: Vec<UpstreamSession>,
     path: PathBuf,
 }
 
@@ -88,7 +88,7 @@ impl ImportPanel {
                 return (
                     Task::perform(
                         async {
-                            tokio::task::spawn_blocking(choose_database)
+                            tokio::task::spawn_blocking(|| crate::picker::choose("Choose a state.db history file", false))
                                 .await
                                 .map_err(|error| error.to_string())
                                 .and_then(|result| result)
@@ -113,7 +113,7 @@ impl ImportPanel {
             Message::Load if self.working.is_none() => {
                 if self.path.trim().is_empty() {
                     self.error =
-                        Some("Choose your Hermes state.db file or enter its full path.".into());
+                        Some("Choose a state.db file or enter its full path.".into());
                     return (Task::none(), None);
                 }
                 let path = expand_path(self.path.trim());
@@ -153,7 +153,7 @@ impl ImportPanel {
                     return (Task::none(), None);
                 };
                 let Some(source) = &self.source else {
-                    self.error = Some("Read a selected Hermes history file first.".into());
+                    self.error = Some("Open a history file first.".into());
                     return (Task::none(), None);
                 };
                 if !source.sessions.iter().any(|session| session.id == id) {
@@ -170,7 +170,7 @@ impl ImportPanel {
                         async move {
                             tokio::task::spawn_blocking(move || {
                                 let source = history.lock().map_err(|_| "History reader is unavailable. Read the selected file again.".to_owned())?;
-                                library.import_hermes(&source, &id, project_id.as_deref())
+                                library.import_upstream(&source, &id, project_id.as_deref())
                                     .map_err(|error| format!("Could not import this conversation: {error:#}"))
                             })
                             .await
@@ -233,7 +233,7 @@ impl ImportPanel {
         }
         let source_card = column![
             text("History file").size(13).font(semibold()),
-            text("Select the state.db file from your Hermes folder or profile. Your original history stays unchanged.").size(12).style(muted),
+            text("Choose state.db from the profile you want to import. Your original history stays unchanged.").size(12).style(muted),
             text_input("/path/to/.hermes/state.db", &self.path)
                 .on_input(Message::PathChanged).on_submit(Message::Load).padding(9).size(13),
             source_actions,
@@ -242,7 +242,7 @@ impl ImportPanel {
         ].spacing(12);
         let mut content = column![
             text("Import sessions").size(14).font(semibold()),
-            text("Copy selected Hermes sessions into this library.")
+            text("Copy selected sessions into this library.")
                 .size(12)
                 .style(muted),
             container(source_card).width(Length::Fill),
@@ -340,7 +340,7 @@ impl ImportPanel {
             }
             for session in matches.iter().take(VISIBLE_SESSIONS) {
                 let title = if session.title.trim().is_empty() {
-                    "Untitled Hermes chat"
+                    "Untitled imported chat"
                 } else {
                     &session.title
                 };
@@ -422,11 +422,11 @@ fn muted(theme: &Theme) -> iced::widget::text::Style {
 }
 
 fn load_source(path: &Path) -> Result<LoadedSource, String> {
-    let history = HermesHistory::open(path)
-        .map_err(|error| format!("Could not read this Hermes history file: {error:#}"))?;
+    let history = UpstreamHistory::open(path)
+        .map_err(|error| format!("Could not read this history file: {error:#}"))?;
     let sessions = history
         .sessions()
-        .map_err(|error| format!("Could not list this Hermes history: {error:#}"))?;
+        .map_err(|error| format!("Could not list this history: {error:#}"))?;
     let path = history.database().to_owned();
     Ok(LoadedSource {
         history: Arc::new(Mutex::new(history)),
@@ -455,7 +455,7 @@ fn short_label(value: &str, limit: usize) -> String {
     }
 }
 
-fn matches_search(session: &HermesSession, query: &str) -> bool {
+fn matches_search(session: &UpstreamSession, query: &str) -> bool {
     let query = query.trim().to_lowercase();
     query.is_empty()
         || [
@@ -466,10 +466,6 @@ fn matches_search(session: &HermesSession, query: &str) -> bool {
         ]
         .iter()
         .any(|field| field.to_lowercase().contains(&query))
-}
-
-fn choose_database() -> Result<Option<PathBuf>, String> {
-    crate::picker::choose("Choose your Hermes state.db history", false)
 }
 
 #[cfg(test)]

@@ -1,24 +1,25 @@
 #!/bin/sh
 # Audit the actual installed payload, including nested helper binaries.
 set -eu
-app=${1:?Pass the path to the native Hermes.app}
+app=${1:?Pass the path to the native Mercury.app}
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
-desktop="$app/Contents/MacOS/hermes-desktop"
+desktop="$app/Contents/MacOS/mercury"
 test -x "$desktop"
-test ! -e "$app/Contents/MacOS/hermes-gateway"
+test "$(plutil -extract CFBundleIdentifier raw -o - "$app/Contents/Info.plist")" = io.github.itsflownium.mercury
+test ! -e "$app/Contents/MacOS/mercury-gateway"
 "$desktop" gateway --help >/dev/null
 plutil -lint "$app/Contents/Info.plist" >/dev/null
-test "$(plutil -extract CFBundleExecutable raw -o - "$app/Contents/Info.plist")" = hermes-desktop
-test "$(plutil -extract CFBundleDisplayName raw -o - "$app/Contents/Info.plist")" = Hermes
+test "$(plutil -extract CFBundleExecutable raw -o - "$app/Contents/Info.plist")" = mercury
+test "$(plutil -extract CFBundleDisplayName raw -o - "$app/Contents/Info.plist")" = Mercury
 test "$(plutil -extract CFBundleURLTypes.0.CFBundleURLSchemes.0 raw -o - "$app/Contents/Info.plist")" = mercury
-cmp "$app/Contents/Resources/Hermes.icns" "$root/assets/icon.icns"
+cmp "$app/Contents/Resources/Mercury.icns" "$root/assets/icon.icns"
 codesign --verify --deep --strict "$app"
 
-host="$app/Contents/MacOS/hermes-python-host"
+host="$app/Contents/MacOS/mercury-python-host"
 python=$(cd "$app/Contents/Resources/python" && pwd -P)
 test -x "$host"
 # Python plugins run in the embedded CPython; it is the only interpreter, and only the host links it.
-"$host" --version | grep -q " $python\$" || { echo "hermes-python-host does not run the bundled Python" >&2; exit 1; }
+"$host" --version | grep -q " $python\$" || { echo "mercury-python-host does not run the bundled Python" >&2; exit 1; }
 bridge="$app/Contents/Resources/whatsapp-bridge"
 modules="$bridge/node_modules"
 bridge_source="$root/crates/plugins/whatsapp/bridge"
@@ -54,10 +55,10 @@ for executable in "$app/Contents/MacOS/"*; do
     # (/System/Library/Frameworks/WebKit.framework). Nothing web-related is bundled.
     links=$(otool -L "$executable" | tail -n +2)
     if [ "$executable" = "$host" ]; then
-        echo "$links" | grep -q '@rpath/libpython3' || { echo "hermes-python-host does not link the bundled libpython" >&2; exit 1; }
+        echo "$links" | grep -q '@rpath/libpython3' || { echo "mercury-python-host does not link the bundled libpython" >&2; exit 1; }
         links=$(echo "$links" | grep -v '@rpath/libpython3')
         if otool -l "$executable" | grep -A2 LC_RPATH | grep ' path ' | grep -v '@executable_path'; then
-            echo "hermes-python-host carries a build-machine rpath" >&2
+            echo "mercury-python-host carries a build-machine rpath" >&2
             exit 1
         fi
     fi

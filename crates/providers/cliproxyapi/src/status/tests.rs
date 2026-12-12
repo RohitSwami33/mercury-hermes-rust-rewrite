@@ -152,10 +152,10 @@ async fn header_only_legacy_release_skips_devin_and_checks_other_providers() {
         ))
         .with_state(probes.clone());
     let (endpoint, server) = serve(app).await;
-    let mut settings = hermes_engine::cliproxyapi::CliproxyApiOptions::default();
+    let mut settings = mercury_engine::cliproxyapi::CliproxyApiOptions::default();
     settings.management_api_key = "legacy-devin-fixture".into();
     let config = Config {
-        kind: hermes_engine::ProviderKind::CliProxyApi,
+        kind: mercury_engine::ProviderKind::CliProxyApi,
         base_url: endpoint.to_string(),
         cliproxyapi: Some(Arc::new(settings)),
         ..Default::default()
@@ -325,10 +325,10 @@ async fn command_distinguishes_aliases_and_reports_no_data_without_stale_quota()
         .with_state(calls.clone());
     let (endpoint, server) = serve(app).await;
     let profile = tempfile::tempdir().unwrap();
-    let mut cpa = hermes_engine::cliproxyapi::CliproxyApiOptions::default();
+    let mut cpa = mercury_engine::cliproxyapi::CliproxyApiOptions::default();
     cpa.management_api_key = "status-fixture-key".into();
     let config = Config {
-        kind: hermes_engine::ProviderKind::CliProxyApi,
+        kind: mercury_engine::ProviderKind::CliProxyApi,
         base_url: endpoint.to_string(),
         api_key: "source-fixture-key".into(),
         cliproxyapi: Some(Arc::new(cpa)),

@@ -1,5 +1,5 @@
 //! Bot Desktop (bots/desktop/runtime.py): one headless Xfce desktop per bot, served by Xvnc over
-//! RFB on a private Unix socket, watched and driven from Hermes Desktop's Screen card and pane.
+//! RFB on a private Unix socket, watched and driven from Mercury's Screen card and pane.
 //!
 //! - `lease`: who drives the screen, the agent or one human viewer (Take over / Hand back).
 //! - `rfb`: the VNC client the thumbnail and the live view read the screen through.
@@ -8,7 +8,7 @@
 //! `rfb.sock`, `Xauthority`, `env` (DISPLAY/XAUTHORITY/DBUS published by the launcher once Xfce's
 //! bus exists), `launcher.pid` (pid and its start time, so a reused pid is never taken for it),
 //! `launcher.log`, `xdg/` (its own XDG config, so two agents never share xfconf), `lease.json`.
-//! The launcher is upstream's `launcher.sh`, unchanged, written next to its wallpaper on start.
+//! The launcher adapts upstream's `launcher.sh` for Mercury and reuses existing Xfce panel bindings.
 //!
 //! Like upstream, the screen runs on Linux hosts; elsewhere the status says so. Adjustments: a
 //! screen inside a Docker/SSH sandbox and the idle self-stop are not run by this build, and a
@@ -159,7 +159,7 @@ impl Desktop {
         let _start_lock = lock_file(&dir.join("start.lock"))?;
         if self.running() { return Ok(self.status()); }
         // The host-wide band of display numbers is shared by every agent: pick under one lock.
-        let mut allocation = Some(lock_file(&std::env::temp_dir().join("hermes-bot-desktop-display.lock"))?);
+        let mut allocation = Some(lock_file(&std::env::temp_dir().join("mercury-bot-desktop-display.lock"))?);
         let number = self.pick_display()?;
         self.clear_runtime_files();
         lease::release(&self.home, "", true)?;
@@ -168,10 +168,10 @@ impl Desktop {
         let log = std::fs::File::create(dir.join("launcher.log"))?;
         let mut command = std::process::Command::new("bash");
         command.arg(dir.join("launcher.sh")).current_dir(&dir).stdin(std::process::Stdio::null()).stdout(log.try_clone()?).stderr(log)
-            .env("HERMES_BD_PROFILE", &self.profile).env("HERMES_BD_DISPLAY_NUM", number.to_string())
-            .env("HERMES_BD_SOCKET", self.socket_path()).env("HERMES_BD_XAUTH", dir.join("Xauthority"))
-            .env("HERMES_BD_ENV_FILE", dir.join("env")).env("HERMES_BD_CONFIG_HOME", dir.join("xdg"))
-            .env("HERMES_BD_GEOMETRY", GEOMETRY).env("HERMES_BD_WALLPAPER", dir.join("wallpaper.png"));
+            .env("MERCURY_BD_PROFILE", &self.profile).env("MERCURY_BD_DISPLAY_NUM", number.to_string())
+            .env("MERCURY_BD_SOCKET", self.socket_path()).env("MERCURY_BD_XAUTH", dir.join("Xauthority"))
+            .env("MERCURY_BD_ENV_FILE", dir.join("env")).env("MERCURY_BD_CONFIG_HOME", dir.join("xdg"))
+            .env("MERCURY_BD_GEOMETRY", GEOMETRY).env("MERCURY_BD_WALLPAPER", dir.join("wallpaper.png"));
         // Its own process group, so stop() ends exactly this launch (Xvnc, the bus, Xfce).
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut command, 0);

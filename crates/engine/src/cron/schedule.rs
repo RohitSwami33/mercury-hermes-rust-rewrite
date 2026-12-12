@@ -1,4 +1,4 @@
-//! Public Hermes schedule forms and IANA wall-clock matching, without a daemon.
+//! Public Mercury schedule forms and IANA wall-clock matching, without a daemon.
 use anyhow::{Result, bail, ensure};
 use chrono::{DateTime, Datelike, Duration, LocalResult, NaiveDate, NaiveDateTime, Offset, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;

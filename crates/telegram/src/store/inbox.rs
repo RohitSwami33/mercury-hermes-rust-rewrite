@@ -1,6 +1,6 @@
 use super::{ChatMessage, Identity, Inbox, MAX_INBOX_BYTES, Store, Token, private_json};
 use crate::telegram::{Incoming, Receipt};
-use hermes_engine::db;
+use mercury_engine::db;
 use ring::digest;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::Serialize;

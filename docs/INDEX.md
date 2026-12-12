@@ -25,5 +25,6 @@
 
 - [Current limits](limits.md)
 - [Architecture decisions](decisions/INDEX.md)
+- [Mercury rename plan](mercury-rename-plan.md) for naming, compatibility, and release order.
 - [Backend parity plan](../BACKEND_PARITY_PLAN.md) and [historical gateway and terminal plan](../ONE-GATEWAY-HERDR-PLAN.md)
 - [Documentation policy](documentation-policy.md) and [how to update documentation](documentation-procedure.md)

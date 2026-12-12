@@ -1,5 +1,5 @@
 //! "Share usage stats?" (discovery/usage-stats-dialog.tsx, usage-stats-copy.ts, store/shared-metrics.ts):
-//! an opt-in offered from the notifications tray, explained in "Help improve Hermes", and switched
+//! an opt-in offered from the notifications tray, explained in "Help improve Mercury", and switched
 //! off again in Settings › About. Nothing is sent unless the person chose Share.
 //!
 //! What is shared is one package a day in the shared-metrics v3 format
@@ -7,7 +7,7 @@
 //! the machine's OS family and architecture, the app version, and a single `hermes.client.active`
 //! counter for the day. No chats, files, prompts, models or names. The answer and the ID are kept
 //! in this agent's data folder, so each agent answers for itself as upstream's profile-scoped one does.
-use super::{Hermes, Message, Session};
+use super::{Mercury, Message, Session};
 use crate::appearance::{DISPLAY_FONT, text};
 use crate::portal_shell::roles;
 use crate::ui::medium;
@@ -29,7 +29,7 @@ pub(super) enum Answer { Shared, Declined }
 
 #[derive(Clone, Debug)]
 pub(super) enum Action {
-    /// The tray's Review: open "Help improve Hermes".
+    /// The tray's Review: open "Help improve Mercury".
     Review,
     Close,
     Answer(Answer),
@@ -206,7 +206,7 @@ async fn post(path: &Path, id: &str, body: Value, url: &str) -> Result<(), Strin
     send(url, &body).await
 }
 
-pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
+pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
     let state = &mut app.usage_stats;
     match action {
         Action::Review => { state.dialog = true; app.tray.open = false; }
@@ -245,8 +245,8 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
     Task::none()
 }
 
-/// "Help improve Hermes": what is shared, then Share stats / Not now.
-pub(super) fn dialog(app: &Hermes) -> Option<Element<'_, Message>> {
+/// "Help improve Mercury": what is shared, then Share stats / Not now.
+pub(super) fn dialog(app: &Mercury) -> Option<Element<'_, Message>> {
     if !app.usage_stats.dialog { return None; }
     let dark = app.dark;
     let act = Message::UsageStats;
@@ -261,7 +261,7 @@ pub(super) fn dialog(app: &Hermes) -> Option<Element<'_, Message>> {
             text_color: roles::ink(dark, 0.95), border: Border { radius: 6.0.into(), ..Default::default() }, ..Default::default() });
     let link = button(text("See what’s shared").size(14).color(if dark { crate::appearance::srgb_mix(brand, Color::WHITE, 0.45) } else { brand })).padding(0).on_press(act(Action::OpenDocs)).style(|_, _| button::Style::default());
     let body = column![
-        text("Help improve Hermes").size(28).font(DISPLAY_FONT),
+        text("Help improve Mercury").size(28).font(DISPLAY_FONT),
         line("Share usage stats so we can find bugs and see what works. Your chats and files are never shared."),
         line("Sent once a day with a random ID. Turn it off anytime in Settings."),
         link,
@@ -281,7 +281,7 @@ mod tests {
     #[test]
     fn focusing_a_window_refreshes_settings_and_closes_an_answered_consent_prompt() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _) = Hermes::new();
+            let (mut app, _) = Mercury::new();
             let file = path().unwrap();
             app.usage_stats.dialog = true;
             change_saved(&file, |saved| set_answer(saved, Answer::Shared)).unwrap();
@@ -300,7 +300,7 @@ mod tests {
     fn a_days_package_carries_only_the_install_the_machine_and_that_it_was_used() {
         let id = uuid::Uuid::new_v4().to_string();
         let package = package(&id, &uuid::Uuid::new_v4().to_string(), Utc::now());
-        if let Ok(path) = std::env::var("HERMES_USAGE_PACKAGE_OUT") { std::fs::write(path, package.to_string()).unwrap(); }
+        if let Ok(path) = std::env::var("MERCURY_USAGE_PACKAGE_OUT") { std::fs::write(path, package.to_string()).unwrap(); }
         assert_eq!(package["schema_version"], "hermes.shared_metrics.v3");
         assert_eq!(package["install_id"], id.as_str());
         let keys: Vec<&String> = package.as_object().unwrap().keys().collect();

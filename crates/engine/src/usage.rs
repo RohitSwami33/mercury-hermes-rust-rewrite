@@ -32,7 +32,7 @@ impl Usage {
             .saturating_add(self.cache_write)
     }
 
-    /// The share of the prompt read from the cache. None when nothing was read, as Hermes omits
+    /// The share of the prompt read from the cache. None when nothing was read, as the stock client omits
     /// the figure rather than showing an alarming 0%.
     pub fn cache_hit_percent(&self) -> Option<u64> {
         (self.cache_read > 0).then(|| {

@@ -9,12 +9,12 @@ use std::io::{self, Write};
 
 const HELP: &str = r#"Inspect or manage a running Mercury profile
 
-Usage: hermes-gateway [gateway] admin [CONNECTION OPTIONS] COMMAND
+Usage: mercury-gateway [gateway] admin [CONNECTION OPTIONS] COMMAND
 
 Connection options:
   [--data-dir PATH] [--profile NAME]            Discover the running local owner (default)
   --url URL [--token-file PATH] [--tls-ca PATH]  Connect to a configured gateway
-  HERMES_GATEWAY_URL selects a configured gateway unless --url, --profile,
+  MERCURY_GATEWAY_URL selects a configured gateway unless --url, --profile,
   or --data-dir is given.
 
 Commands:

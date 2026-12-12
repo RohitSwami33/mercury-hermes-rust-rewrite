@@ -1,7 +1,7 @@
-//! The Hermes Webapp host-terminal wire. Each listener authenticates a single profile owner.
+//! The Mercury Webapp host-terminal wire. Each listener authenticates a single profile owner.
 use super::*;
 use axum::extract::ws::CloseFrame;
-use hermes_engine::herdr::{Core, Frame, Terminal};
+use mercury_engine::herdr::{Core, Frame, Terminal};
 use std::path::PathBuf;
 use tokio_util::sync::CancellationToken as Cancel;
 
@@ -133,7 +133,7 @@ async fn serve(shared: Arc<Shared>, mut ws: WebSocket, req: Request, revoked: Ca
         .filter(|_| req.action.is_some())
         .map(|k| core.shell_launch_id(k));
     let t = if let Some(id) = req.attach.as_ref().or(pending_close.as_ref()) {
-        if !hermes_engine::herdr::valid_id(id) {
+        if !mercury_engine::herdr::valid_id(id) {
             close(
                 &mut ws,
                 4410,
@@ -245,7 +245,7 @@ async fn pump(
     core: &Core,
     shared: &Shared,
     t: &Terminal,
-    attach: hermes_engine::herdr::Attach,
+    attach: mercury_engine::herdr::Attach,
     (stop, revoked): (Cancel, CancellationToken),
     owner: &str,
 ) {

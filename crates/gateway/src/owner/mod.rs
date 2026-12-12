@@ -1,5 +1,7 @@
 //! Local owner discovery uses the stock one-request-per-connection protocol.
 mod cli;
+mod migration;
+pub use migration::default_dir;
 mod holder;
 #[cfg(unix)]
 #[path = "unix.rs"]
@@ -12,7 +14,7 @@ use anyhow::{Context, Result, bail, ensure};
 pub use cli::operator_error_json;
 pub use cli::{dispatch_role, serve};
 pub(super) use holder::{address_holder, bind_error};
-use hermes_engine::Config;
+use mercury_engine::Config;
 use serde_json::{Value, json};
 use std::{
     fs::{self, File, OpenOptions}, io::{self, Read, Write},
@@ -310,6 +312,10 @@ impl OwnerConnection {
 
 pub fn profile_id(root: &Path) -> Result<String> {
     let root = fs::canonicalize(root)?;
+    canonical_profile_id(&root)
+}
+
+fn canonical_profile_id(root: &Path) -> Result<String> {
     let id = root.to_str().context("Profile path is not valid UTF-8")?;
     #[cfg(windows)]
     {
@@ -446,8 +452,12 @@ async fn resolve(home: &Path, selected: &str, parent: bool) -> Result<Option<Own
         control_home: home.into(),
         instance,
         authority_epoch,
-        native: endpoint["implementation"] == "hermes-rust",
+        native: native_endpoint(endpoint),
     }))
+}
+
+fn native_endpoint(endpoint: &Value) -> bool {
+    matches!(endpoint["implementation"].as_str(), Some("mercury" | "hermes-rust"))
 }
 
 pub async fn discover(root: &Path) -> Result<Option<OwnerConnection>> {
@@ -506,7 +516,7 @@ fn provider_identity(provider: &Config, instance: &str) -> String {
         digest.update(&[0]);
         digest.update(provider.kind.as_str().as_bytes());
     }
-    if provider.kind == hermes_engine::ProviderKind::CliProxyApi
+    if provider.kind == mercury_engine::ProviderKind::CliProxyApi
         && let Some(settings) = &provider.cliproxyapi {
         digest.update(&[0]);
         digest.update(&serde_json::to_vec(settings.as_ref()).expect("CLIProxyAPI settings are serializable"));
@@ -524,19 +534,20 @@ async fn ensure_with(root: &Path, provider: &Config, exe: &Path) -> Result<Owner
         .arg("--bound-provider-env")
         .args(["--port", "0", "--ephemeral-token", "--data-dir"])
         .arg(root)
-        .env("HERMES_RUST_DATA_DIR", root)
-        .env("HERMES_RUST_BASE_URL", &provider.base_url)
-        .env("HERMES_RUST_MODEL", &provider.model)
-        .env("HERMES_RUST_API_KEY", &provider.api_key)
-        .env("HERMES_RUST_PROVIDER_KIND", provider.kind.as_str())
-        .env_remove(hermes_engine::cliproxyapi::SETTINGS_ENV)
+        .env("MERCURY_DATA_DIR", root)
+        .env("MERCURY_BASE_URL", &provider.base_url)
+        .env("MERCURY_MODEL", &provider.model)
+        .env("MERCURY_API_KEY", &provider.api_key)
+        .env("MERCURY_PROVIDER_KIND", provider.kind.as_str())
+        .env_remove(mercury_engine::environment::legacy(mercury_engine::cliproxyapi::SETTINGS_ENV).unwrap())
+        .env_remove(mercury_engine::cliproxyapi::SETTINGS_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    if provider.kind == hermes_engine::ProviderKind::CliProxyApi
+    if provider.kind == mercury_engine::ProviderKind::CliProxyApi
         && let Some(settings) = &provider.cliproxyapi {
         provider.validate()?;
-        command.env(hermes_engine::cliproxyapi::SETTINGS_ENV, serde_json::to_string(settings.as_ref())?);
+        command.env(mercury_engine::cliproxyapi::SETTINGS_ENV, serde_json::to_string(settings.as_ref())?);
     }
     #[cfg(windows)]
     {
@@ -656,7 +667,7 @@ async fn control_reply(req: &Value, home: &str, shared: &Arc<Shared>) -> (Value,
                     json!({"resolve_protocol":1,"state":state,"accepting_work":accepting_work,"attachable":true,"update_fenced":false,"control":"self","message":message,
                     "endpoint":{"profile_id":home,"instance_id":instance,"authority_epoch":shared.authority_epoch,"runtime_protocol":1,"api_origin":origin,
                     "api_mount":profile_mount,"multiplex":!profile_mount.is_empty(),"listen_addr":shared.listen.to_string(),"ws_url":format!("{}://{}{profile_mount}/api/ws",if shared.tls { "wss" } else { "ws" },shared.address),"ws_protocol":crate::PROTOCOL,"ticket_protocol_prefix":crate::TICKET_PREFIX,
-                    "capabilities":crate::RUNTIME_CAPABILITIES,"implementation":"hermes-rust","supervisor":SUPERVISOR,"control_home":null}}),
+                    "capabilities":crate::RUNTIME_CAPABILITIES,"implementation":"mercury","supervisor":SUPERVISOR,"control_home":null}}),
                 )
             }
             Some(verb @ ("session-ticket" | "rust.scoped-session-ticket" | "rust.peer-session-ticket" | "rust.hosted-room-ticket" | "rust.local-token" | "rust.stop" | "rust.drain" | "rust.readiness")) => {
@@ -760,7 +771,7 @@ async fn control_reply(req: &Value, home: &str, shared: &Arc<Shared>) -> (Value,
                 }), "Stop or settle pending gateway work before changing providers");
                 for summary in shared.library.authority_sessions()? {
                     if sessions.contains_key(&summary.id) { continue; }
-                    let (_, authority) = hermes_engine::read_conversation(&summary.directory)?;
+                    let (_, authority) = mercury_engine::read_conversation(&summary.directory)?;
                     ensure!(authority.unwrap_or_default()["receipts"].as_array().into_iter().flatten()
                         .all(|receipt| receipt["status"] == "terminal"),
                         "Stop or settle pending gateway work before changing providers");
@@ -859,14 +870,14 @@ mod tests {
         config.base_url.pop();
         assert_eq!(first, provider_identity(&config, "owner-a"));
         assert_ne!(first, provider_identity(&config, "owner-b"));
-        config.kind = hermes_engine::ProviderKind::CliProxyApi;
+        config.kind = mercury_engine::ProviderKind::CliProxyApi;
         assert_ne!(first, provider_identity(&config, "owner-a"));
         let prior = provider_identity(&config, "owner-a");
-        let mut settings = hermes_engine::cliproxyapi::CliproxyApiOptions::default();
+        let mut settings = mercury_engine::cliproxyapi::CliproxyApiOptions::default();
         settings.management_api_key = "management-fixture".into();
         config.cliproxyapi = Some(Arc::new(settings));
         assert_ne!(prior, provider_identity(&config, "owner-a"));
-        config.kind = hermes_engine::ProviderKind::Auto;
+        config.kind = mercury_engine::ProviderKind::Auto;
         config.api_key.push('2');
         assert_ne!(first, provider_identity(&config, "owner-a"));
         assert!(!first.contains("synthetic-key"));

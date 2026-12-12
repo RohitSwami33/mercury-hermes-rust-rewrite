@@ -1,4 +1,4 @@
-use super::{Session, discover};
+use super::{discover, existing_dir};
 use crate::client::{ClientOptions, GatewayClient};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
@@ -6,18 +6,18 @@ use std::{fs, path::PathBuf};
 
 const HELP: &str = "Review managed skills in a running native profile
 
-hermes-gateway gateway skills list [--data-dir PATH] [--bot NAME]
-hermes-gateway gateway skills show PROPOSAL [--data-dir PATH] [--bot NAME]
-hermes-gateway gateway skills approve PROPOSAL REVISION [--data-dir PATH] [--bot NAME]
-hermes-gateway gateway skills reject PROPOSAL REVISION [--data-dir PATH] [--bot NAME]
-hermes-gateway gateway skills protect NAME SKILL_REVISION [--data-dir PATH] [--bot NAME]
-hermes-gateway gateway skills unprotect NAME SKILL_REVISION [--data-dir PATH] [--bot NAME]
-hermes-gateway gateway skills graph [NAME] [--offset N] [--limit N] [--history-offset N] [--history-limit N] [--data-dir PATH] [--bot NAME]
-hermes-gateway gateway skills curator status|pause|resume [--data-dir PATH]
-hermes-gateway gateway skills curator configure --idle-seconds N --interval-seconds N --stale-days N --archive-days N [--data-dir PATH]
-hermes-gateway gateway skills curator consolidate TARGET MEMBER... [--data-dir PATH]
-hermes-gateway gateway skills pin|unpin|restore NAME SKILL_REVISION [--data-dir PATH] [--bot NAME]
-hermes-gateway gateway skills rollback NAME SKILL_REVISION [--data-dir PATH] [--bot NAME]";
+mercury-gateway gateway skills list [--data-dir PATH] [--bot NAME]
+mercury-gateway gateway skills show PROPOSAL [--data-dir PATH] [--bot NAME]
+mercury-gateway gateway skills approve PROPOSAL REVISION [--data-dir PATH] [--bot NAME]
+mercury-gateway gateway skills reject PROPOSAL REVISION [--data-dir PATH] [--bot NAME]
+mercury-gateway gateway skills protect NAME SKILL_REVISION [--data-dir PATH] [--bot NAME]
+mercury-gateway gateway skills unprotect NAME SKILL_REVISION [--data-dir PATH] [--bot NAME]
+mercury-gateway gateway skills graph [NAME] [--offset N] [--limit N] [--history-offset N] [--history-limit N] [--data-dir PATH] [--bot NAME]
+mercury-gateway gateway skills curator status|pause|resume [--data-dir PATH]
+mercury-gateway gateway skills curator configure --idle-seconds N --interval-seconds N --stale-days N --archive-days N [--data-dir PATH]
+mercury-gateway gateway skills curator consolidate TARGET MEMBER... [--data-dir PATH]
+mercury-gateway gateway skills pin|unpin|restore NAME SKILL_REVISION [--data-dir PATH] [--bot NAME]
+mercury-gateway gateway skills rollback NAME SKILL_REVISION [--data-dir PATH] [--bot NAME]";
 
 pub(super) async fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let command = args.next().unwrap_or_else(|| "--help".into());
@@ -165,7 +165,7 @@ pub(super) async fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     }
     let root = match root {
         Some(root) => root,
-        None => Session::default_dir()?,
+        None => existing_dir()?,
     };
     let root = fs::canonicalize(root).context("Could not open the profile data directory")?;
     let owner = discover(&root)

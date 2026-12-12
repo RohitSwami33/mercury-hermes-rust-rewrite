@@ -148,7 +148,7 @@ pub trait AudioService: Send + Sync {
 }
 
 #[derive(Default)]
-struct LocalAudio(hermes_engine::transcribe::Speech);
+struct LocalAudio(mercury_engine::transcribe::Speech);
 
 impl AudioService for LocalAudio {
     fn transcribe<'a>(
@@ -163,7 +163,7 @@ impl AudioService for LocalAudio {
             let _cancel_on_drop = token.clone().drop_guard();
             let result = self.0.transcribe(profile.to_path_buf(), samples, String::new(), token).await;
             match result {
-                Err(error) if error.is::<hermes_engine::transcribe::ModelUnavailable>() => {
+                Err(error) if error.is::<mercury_engine::transcribe::ModelUnavailable>() => {
                     Err(GatewayError::Unsupported)
                 }
                 result => db(result),
@@ -418,7 +418,7 @@ impl Ingress {
         grant: MediaRead,
         bytes: Vec<u8>,
     ) -> Result<AttachmentRef, GatewayError> {
-        let preview = hermes_engine::Attachment::validate_bytes(&grant.manifest.name, &bytes).is_ok();
+        let preview = mercury_engine::Attachment::validate_bytes(&grant.manifest.name, &bytes).is_ok();
         if !preview && !grant.allow_artifact {
             return Err(GatewayError::Invalid);
         }

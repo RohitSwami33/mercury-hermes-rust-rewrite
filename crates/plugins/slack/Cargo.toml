@@ -1,5 +1,5 @@
 [package]
-name = "hermes-slack-plugin"
+name = "mercury-slack-plugin"
 version.workspace = true
 edition.workspace = true
 publish = false
@@ -7,8 +7,8 @@ publish = false
 [dependencies]
 anyhow.workspace = true
 futures-util = "0.3"
-hermes-engine = { path = "../../engine" }
-hermes-gateway-core = { path = "../../gateway/core", features = ["voice-codec"] }
+mercury-engine = { path = "../../engine" }
+mercury-gateway-core = { path = "../../gateway/core", features = ["voice-codec"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
@@ -20,8 +20,8 @@ unicode-segmentation = "1"
 
 [dev-dependencies]
 axum = { version = "0.8", features = ["ws"] }
-hermes-gateway-core = { path = "../../gateway/core", features = ["test-support"] }
-hermes-library = { path = "../../library" }
+mercury-gateway-core = { path = "../../gateway/core", features = ["test-support"] }
+mercury-library = { path = "../../library" }
 ring = "0.17"
 tempfile = "3"
 url = "2"

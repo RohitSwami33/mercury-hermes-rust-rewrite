@@ -1,6 +1,6 @@
-//! A native viewer of Hermes' authenticated /api/host-terminal socket.
+//! A native viewer of Mercury's authenticated /api/host-terminal socket.
 use super::{Action, Bookmark, Scope};
-use hermes_engine::Config;
+use mercury_engine::Config;
 use iced::futures::{SinkExt, StreamExt, channel::mpsc::Sender};
 use serde::Deserialize;
 use std::{path::PathBuf, time::Duration};
@@ -121,7 +121,7 @@ impl Access {
     async fn ticket(&self) -> Result<(url::Url, String), String> {
         match self {
             Self::Local { root, provider } => {
-                let owner = hermes_gateway::owner::ensure_local(root, provider)
+                let owner = mercury_gateway::owner::ensure_local(root, provider)
                     .await
                     .map_err(|e| format!("Could not reach the profile gateway: {e}"))?;
                 let (http, ticket) = owner.terminal_ticket().await.map_err(|e| e.to_string())?;
@@ -147,7 +147,7 @@ impl Access {
                     .timeout(WAIT);
                 if let Some(pin) = tls_pin.as_deref() {
                     builder = builder.use_preconfigured_tls(
-                        hermes_gateway::client::tls_client_config(None, Some(pin))
+                        mercury_gateway::client::tls_client_config(None, Some(pin))
                             .map_err(|_| "Could not configure terminal TLS")?,
                     );
                 } else if let Some(ca) = tls_ca {
@@ -228,7 +228,7 @@ impl Request {
             Access::Local { .. } => (None, None),
             Access::Remote { tls_ca, tls_pin, .. } => (tls_ca.as_deref(), tls_pin.as_deref()),
         };
-        let connector = hermes_gateway::client::tls_connector(tls_ca, tls_pin)
+        let connector = mercury_gateway::client::tls_connector(tls_ca, tls_pin)
             .map_err(|_| "Could not configure terminal TLS")?;
         // Errors from the WebSocket library can contain the ticketed URL.
         let (mut socket, _) = tokio::time::timeout(
@@ -389,7 +389,7 @@ mod tests {
     fn remote_plain_http_is_refused() {
         assert!(origin("http://gateway.lan:6969").is_err());
         assert!(origin("http://127.0.0.1:6969").is_ok());
-        assert!(origin("https://hermes.example.com").is_ok());
+        assert!(origin("https://mercury.example.com").is_ok());
         assert!(origin("ws://gateway.lan:6969").is_err());
     }
 }

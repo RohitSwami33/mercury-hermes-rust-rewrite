@@ -1,5 +1,5 @@
 [package]
-name = "hermes-python-host"
+name = "mercury-python-host"
 version.workspace = true
 edition.workspace = true
 publish = false

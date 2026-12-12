@@ -1,6 +1,6 @@
 # Native Rust gateway
 
-This crate runs the Rust `hermes_engine::Session::turn` over real HTTP and WebSocket transports. It does not spawn the Python gateway. It shares the desktop's `hermes-library` catalog and native SQLite history, configured providers, approved workspace tools and optional MCP adapter.
+This crate runs the Rust `mercury_engine::Session::turn` over real HTTP and WebSocket transports. It does not spawn the Python gateway. It shares the desktop's `mercury-library` catalog and native SQLite history, configured providers, approved workspace tools and optional MCP adapter.
 
 It implements a **scoped subset**, checked against the supplied Hermes upstream checkout's `apps/shared/src/gateway-contract.openrpc.json`, `tui_gateway/ws.py`, `tui_gateway/contracts/canonical_sessions.py`, and Desktop `canonical-protocol.ts`. The gateway owns chat execution and serves the native Desktop over its local owner connection. Its upstream compatibility covers the documented client surfaces.
 
@@ -9,58 +9,58 @@ It implements a **scoped subset**, checked against the supplied Hermes upstream 
 From the workspace root:
 
 ```sh
-cargo run -p hermes-gateway -- gateway run --port 8000
-cargo run -p hermes-gateway -- gateway run --host 0.0.0.0 --allow-remote \
+cargo run -p mercury-gateway -- gateway run --port 8000
+cargo run -p mercury-gateway -- gateway run --host 0.0.0.0 --allow-remote \
   --tls-cert ./gateway.pem --tls-key ./gateway-key.pem
 ```
 
-`--data-dir PATH` selects the catalog; otherwise it uses `Session::default_dir()` (including `HERMES_RUST_DATA_DIR`). `--host` accepts a loopback IP, or a non-loopback address when `--allow-remote` and `--tls-cert`/`--tls-key` are present. Remote mode requires TLS, `HERMES_DASHBOARD_SESSION_TOKEN` or dashboard basic auth, and keeps the local owner token separate. Port `0` chooses a free port. The single startup JSON line contains the HTTP or HTTPS origin, the WS or WSS URL and the token file path. The first Ctrl-C or SIGTERM drains in-flight work for up to `HERMES_RUST_DRAIN_TIMEOUT_SECS` seconds (default 25, range 0–60), then saves terminal state, closes clients and stops the listener; a second signal abandons the drain and exits at once (teardown bounded to two seconds). The shared `gateway host` listener instead stops immediately on signal. The certificate must cover every hostname or IP clients use; include the loopback address if the local control plane connects over TLS.
+`--data-dir PATH` selects the catalog; otherwise it uses `Session::default_dir()` (including `MERCURY_DATA_DIR`). `--host` accepts a loopback IP, or a non-loopback address when `--allow-remote` and `--tls-cert`/`--tls-key` are present. Remote mode requires TLS, `MERCURY_DASHBOARD_SESSION_TOKEN` or dashboard basic auth, and keeps the local owner token separate. Port `0` chooses a free port. The single startup JSON line contains the HTTP or HTTPS origin, the WS or WSS URL and the token file path. The first Ctrl-C or SIGTERM drains in-flight work for up to `MERCURY_DRAIN_TIMEOUT_SECS` seconds (default 25, range 0–60), then saves terminal state, closes clients and stops the listener; a second signal abandons the drain and exits at once (teardown bounded to two seconds). The shared `gateway host` listener instead stops immediately on signal. The certificate must cover every hostname or IP clients use; include the loopback address if the local control plane connects over TLS.
 
 An occupied listen address fails the startup with the attempted address and the OS socket error. When a profile store's private control socket proves that one of its own Mercury owners holds the address, the error names that profile and its readiness state, for example `profile 'first' (state: ready, listening at http://127.0.0.1:8000)`, so a service can tell an existing owner from an unrelated process. The search covers up to 32 candidate homes in sorted path order—the selected home, the profile store root and named profiles in that store (including the store's named profiles when the selected home is the default profile)—with a 700 ms per-endpoint probe timeout; owners past that limit fall back to the plain occupied-address message. When the overlapping listener belongs to a shared `gateway host`, the error names the host instead and says that stopping or draining one of its profiles keeps that listener. An unrelated or unverifiable listener stays a plain occupied-address message, and a bind failure that is not an address conflict names the address without claiming a collision.
 
-For a standalone gateway, a preferred saved profile endpoint takes precedence over `HERMES_RUST_BASE_URL`, `HERMES_RUST_MODEL` and `HERMES_RUST_API_KEY`. An explicitly provisioned gateway owner starts with the provider supplied by its launcher. A native model choice can select a saved endpoint and group. The default Nous endpoint can use the profile's valid Portal login. A custom endpoint receives only its explicitly configured key. RPC snapshots keep credentials private.
+For a standalone gateway, a preferred saved profile endpoint takes precedence over `MERCURY_BASE_URL`, `MERCURY_MODEL` and `MERCURY_API_KEY`. An explicitly provisioned gateway owner starts with the provider supplied by its launcher. A native model choice can select a saved endpoint and group. The default Nous endpoint can use the profile's valid Portal login. A custom endpoint receives only its explicitly configured key. RPC snapshots keep credentials private.
 
 Use the JSON-RPC methods `provider.get` and `provider.set` to read or replace the active provider. The API key is write-only. The provider store uses private file permissions. On a host without a usable OS credential store, treat the profile directory as a secret.
 
-The CLI creates a random, private `gateway.token` in the selected data directory. On Unix it requires mode `0600` for an existing token file. `--token-file PATH` selects another file; `HERMES_RUST_GATEWAY_TOKEN` supplies a token without writing it. Tokens must contain 32–512 printable ASCII characters without spaces. The secret is never printed by the server.
+The CLI creates a random, private `gateway.token` in the selected data directory. On Unix it requires mode `0600` for an existing token file. `--token-file PATH` selects another file; `MERCURY_GATEWAY_SERVER_TOKEN` supplies a token without writing it. An explicit token file takes precedence over the server environment setting. Tokens must contain 32–512 printable ASCII characters without spaces. The secret is never printed by the server.
 
 ### Docker deployment
 
-The workspace-root `Dockerfile`, `.dockerignore` and `docker-compose.yml` package the standalone gateway (`hermes-gateway`, no subcommand) as an unprivileged container (user `mercury`, uid 10001) with state in a named volume:
+The workspace-root `Dockerfile`, `.dockerignore` and `docker-compose.yml` package the standalone gateway (`mercury-gateway`, no subcommand) as an unprivileged container (user `mercury`, uid 10001) with state in a named volume:
 
 ```sh
 docker build -t mercury-gateway:local .
 docker compose up -d   # use the docker-compose binary where the Compose plugin is absent
-docker compose exec gateway hermes-gateway gateway status --data-dir /data
+docker compose exec gateway mercury-gateway gateway status --data-dir /data
 ```
 
 Bind configuration comes from the environment, with explicit flags winning:
 
 | Setting | Flag | Env var | Default |
 | --- | --- | --- | --- |
-| Bind IP | `--host` | `HERMES_RUST_GATEWAY_HOST` | `127.0.0.1` |
-| Bind port | `--port` | `HERMES_RUST_GATEWAY_PORT` | `8000` (was `8765`; pass `--port 8765` for the old default) |
-| Data dir | `--data-dir` | `HERMES_RUST_DATA_DIR` | platform data dir via `Session::default_dir()`; the image sets `/data` |
-| Drain timeout | — | `HERMES_RUST_DRAIN_TIMEOUT_SECS` | `25` seconds, range 0–60 |
+| Bind IP | `--host` | `MERCURY_GATEWAY_HOST` | `127.0.0.1` |
+| Bind port | `--port` | `MERCURY_GATEWAY_PORT` | `8000` (was `8765`; pass `--port 8765` for the old default) |
+| Data dir | `--data-dir` | `MERCURY_DATA_DIR` | platform data dir via `Session::default_dir()`; the image sets `/data` |
+| Drain timeout | — | `MERCURY_DRAIN_TIMEOUT_SECS` | `25` seconds, range 0–60 |
 
-Precedence is flag, then env, then default. Empty or whitespace-only env values count as unset; any other invalid value (non-numeric or out-of-range port, non-IP host, drain timeout outside 0–60) refuses startup with an error naming the variable, even when a flag overrides it. Port `0` chooses a free port on bare metal; do not use it in Docker, where the healthcheck probes the env port and port 0 is never healthy. The image `EXPOSE 8000` is documentation matching the default port; changing `HERMES_RUST_GATEWAY_PORT` does not change it.
+Precedence is flag, then env, then default. Empty or whitespace-only env values count as unset; any other invalid value (non-numeric or out-of-range port, non-IP host, drain timeout outside 0–60) refuses startup with an error naming the variable, even when a flag overrides it. Port `0` chooses a free port on bare metal; do not use it in Docker, where the healthcheck probes the env port and port 0 is never healthy. The image `EXPOSE 8000` is documentation matching the default port; changing `MERCURY_GATEWAY_PORT` does not change it.
 
-Shutdown: the first SIGTERM/SIGINT drains in-flight work for up to `HERMES_RUST_DRAIN_TIMEOUT_SECS`, then stops the listener; a second signal abandons the drain and exits at once (teardown bounded to two seconds). Compose sets `stop_grace_period: 75s` so Docker does not SIGKILL the container mid-drain even at the maximum 60-second drain timeout. Plain `docker run` defaults to a 10-second SIGTERM grace; pass `--stop-timeout 75` for matching behavior. The shared `gateway host` listener does not drain on signal and stops immediately.
+Shutdown: the first SIGTERM/SIGINT drains in-flight work for up to `MERCURY_DRAIN_TIMEOUT_SECS`, then stops the listener; a second signal abandons the drain and exits at once (teardown bounded to two seconds). Compose sets `stop_grace_period: 75s` so Docker does not SIGKILL the container mid-drain even at the maximum 60-second drain timeout. Plain `docker run` defaults to a 10-second SIGTERM grace; pass `--stop-timeout 75` for matching behavior. The shared `gateway host` listener does not drain on signal and stops immediately.
 
 Health: `GET /health` returns HTTP 200 when the profile is ready and 503 while draining or degraded. The image `HEALTHCHECK` curls it from inside the container, where the loopback peer needs no token. In a TLS deployment (`--allow-remote` with `--tls-cert`/`--tls-key`) override or disable the healthcheck: the probe is plain HTTP and the container would otherwise report unhealthy forever.
 
 Safety notes:
 
 - **No port is published by default.** The gateway binds loopback inside the container; reach it with `docker compose exec` subcommands. Do not treat a published port as safe remote access: on some Docker platforms host-published peers collapse to the gateway's unauthenticated Local audience, granting the full local owner surface to any local process, while on others the same peers are refused as non-loopback. The loopback-only publish in `docker-compose.yml` stays commented out for this reason.
-- **Remote access needs TLS termination.** Plain HTTP is loopback-only by design: a non-loopback bind requires `--allow-remote` with `--tls-cert`/`--tls-key` plus dashboard auth (`HERMES_DASHBOARD_SESSION_TOKEN` or dashboard basic auth). To serve remotely, mount cert/key files read-only, set `HERMES_RUST_GATEWAY_HOST=0.0.0.0`, and override the command, for example `command: ["--allow-remote", "--tls-cert", "/tls/gateway.pem", "--tls-key", "/tls/gateway-key.pem"]` with a matching volume mount. Only then publish a port.
+- **Remote access needs TLS termination.** Plain HTTP is loopback-only by design: a non-loopback bind requires `--allow-remote` with `--tls-cert`/`--tls-key` plus dashboard auth (`HERMES_DASHBOARD_SESSION_TOKEN` or dashboard basic auth). To serve remotely, mount cert/key files read-only, set `MERCURY_GATEWAY_HOST=0.0.0.0`, and override the command, for example `command: ["--allow-remote", "--tls-cert", "/tls/gateway.pem", "--tls-key", "/tls/gateway-key.pem"]` with a matching volume mount. Only then publish a port.
 - **The data volume is a secret.** Provider, messaging and account credentials live in the profile directory. Inside a container there is no OS credential store to seal them, so treat the named volume and any backup of it as a secret: restrict host access, encrypt backups, and keep the volume on trusted storage.
-- **Token handling.** By default the gateway generates `gateway.token` (mode `0600`; an existing file must already be `0600`) in the data dir on first start. Supplying `HERMES_RUST_GATEWAY_TOKEN` via a local env file avoids the file but must never be baked into the image, committed to compose, or shared. An empty token env value refuses startup, so leave it unset for the file flow.
+- **Token handling.** By default the gateway generates `gateway.token` (mode `0600`; an existing file must already be `0600`) in the data dir on first start. Supplying `MERCURY_GATEWAY_SERVER_TOKEN` via a local env file avoids the file but must never be baked into the image, committed to compose, or shared. An empty token env value refuses startup, so leave it unset for the file flow.
 - **TLS keys.** The key file must be private: group-writable or world-accessible modes (0644, Docker swarm secrets at 0444) refuse startup, while group-read mounts (Kubernetes 0440) are accepted. For Docker, bind-mount the key with host mode 0600 (or 0440) instead of using swarm secrets.
 
 ### Shared profile listener
 
 ```sh
-hermes-gateway gateway host --port 8000 --profile /existing/first-home --profile /existing/second-home
+mercury-gateway gateway host --port 8000 --profile /existing/first-home --profile /existing/second-home
 ```
 
 The host publishes a loopback listener and one startup result for each requested profile. Each ready profile has its own mounted API base, private control socket, profile lock, provider configuration and ticket store. The CLI uses the process provider defaults. Embedders can supply a separate `GatewayConfig` to each `GatewayHost::start_profile` call and stop one authority with `GatewayHost::stop_profile`. A startup error is reported for its own profile, and other profiles keep serving.
@@ -80,8 +80,8 @@ The report includes a per-start ID and sequence number, native readiness and bou
 ### Readiness and orderly restart
 
 ```sh
-hermes-gateway gateway status --data-dir /existing/first-home
-hermes-gateway gateway drain --data-dir /existing/first-home --grace-seconds 15
+mercury-gateway gateway status --data-dir /existing/first-home
+mercury-gateway gateway drain --data-dir /existing/first-home --grace-seconds 15
 ```
 
 Status reports private readiness and any storage, configuration, disk or messaging conditions that need attention. The profile's `/health` reports `ready`, `draining` or `degraded`. A ready profile returns HTTP 200. Draining and degraded profiles return HTTP 503.
@@ -90,24 +90,24 @@ Drain fences new work for the selected profile while existing turns, approvals a
 
 ### Chat and administration from a terminal
 
-`gateway chat` and `gateway admin` connect to a running owner; they never start one. Use `--data-dir PATH` to select a local home, or `--profile NAME` to select a profile from its registry. Even from a named profile, `--profile default` selects the registry's default profile and `--profile research` selects its `research` profile. Use `--url URL` instead of a local selector to connect to a deployment. With no selector, `HERMES_GATEWAY_URL` selects the deployment if configured; otherwise the client uses the current local home. A deployment accepts `--token-file PATH` and, for a private CA, `--tls-ca PATH`.
+`gateway chat` and `gateway admin` connect to a running owner; they never start one. Use `--data-dir PATH` to select a local home, or `--profile NAME` to select a profile from its registry. Even from a named profile, `--profile default` selects the registry's default profile and `--profile research` selects its `research` profile. Use `--url URL` instead of a local selector to connect to a deployment. With no selector, `MERCURY_GATEWAY_URL` selects the deployment if configured; otherwise the client uses the current local home. A deployment accepts `--token-file PATH` and, for a private CA, `--tls-ca PATH`.
 
 ```sh
-hermes-gateway gateway chat --data-dir "$home" --profile research --title 'Clock check' 'What time is it?'
-hermes-gateway gateway chat --data-dir "$home" --profile research --session "$sid" --resume --after "$seq" --epoch "$epoch"
+mercury-gateway gateway chat --data-dir "$home" --profile research --title 'Clock check' 'What time is it?'
+mercury-gateway gateway chat --data-dir "$home" --profile research --session "$sid" --resume --after "$seq" --epoch "$epoch"
 ```
 
 Chat writes one JSON record per line. Save the `session_id` and the last `seq` and `replay_epoch` you received. Closing the terminal disconnects the viewer; it does not cancel the turn. `--resume` never resubmits the prompt. With a valid cursor it prints missed events without repeating the transcript. Omit the cursor for the current transcript; if the owner can no longer replay a cursor, the client recovers from a full snapshot. Sending a follow-up or answering an approval does not print old messages again. To answer a pending approval, use its prompt ID and execution generation:
 
 ```sh
-hermes-gateway gateway chat --data-dir "$home" --profile research --session "$sid" \
+mercury-gateway gateway chat --data-dir "$home" --profile research --session "$sid" \
   --respond "$prompt_id" --generation "$generation" --choice deny
 ```
 
 After a peer hands a chat back to its native owner, use the `generation` from the handback receipt for your next message. This is the route generation, not the execution generation used to answer an approval:
 
 ```sh
-hermes-gateway gateway chat --data-dir "$home" --profile research --session "$sid" \
+mercury-gateway gateway chat --data-dir "$home" --profile research --session "$sid" \
   --expected-route-generation "$route_generation" 'Continue the review.'
 ```
 
@@ -118,16 +118,16 @@ When you send a message to a group and the round starts, chat follows the replie
 Administration prints the owner's JSON reply. Use `commands`, `resolve`, or `complete` to discover commands. Pass an existing `session_id` in `--params` to see what's available in that chat, including with `command '/help title'`; omit it for profile-level discovery. The owner decides whether a command can run. The `profiles`, `settings`, `sessions`, and `routines` groups expose supported actions; `sessions list` defaults to stored sessions, including ones not loaded by the running owner. For example:
 
 ```sh
-hermes-gateway gateway admin --data-dir "$home" --profile research settings show
-hermes-gateway gateway admin --data-dir "$home" --profile research sessions list
-hermes-gateway gateway admin --data-dir "$home" --profile research resolve title --params "{\"session_id\":\"$sid\"}"
-hermes-gateway gateway admin --data-dir "$home" --profile research command '/title Clock notes' --params "{\"session_id\":\"$sid\"}"
-hermes-gateway gateway admin --url https://gateway.example.com --token-file "$token_file" routines list
+mercury-gateway gateway admin --data-dir "$home" --profile research settings show
+mercury-gateway gateway admin --data-dir "$home" --profile research sessions list
+mercury-gateway gateway admin --data-dir "$home" --profile research resolve title --params "{\"session_id\":\"$sid\"}"
+mercury-gateway gateway admin --data-dir "$home" --profile research command '/title Clock notes' --params "{\"session_id\":\"$sid\"}"
+mercury-gateway gateway admin --url https://gateway.example.com --token-file "$token_file" routines list
 ```
 
-Use `gateway admin --help` for available actions and `gateway chat --help` for chat options. `hermes-gateway`, `hermes-cliproxyapi-gateway`, and `hermes-desktop gateway` return a nonzero exit status and print a JSON error on stderr when chat or administration fails. Connection failures identify the startup stage; an RPC refusal preserves the owner's code and data.
+Use `gateway admin --help` for available actions and `gateway chat --help` for chat options. `mercury-gateway`, `mercury-cliproxyapi-gateway`, and `mercury gateway` return a nonzero exit status and print a JSON error on stderr when chat or administration fails. Connection failures identify the startup stage; an RPC refusal preserves the owner's code and data.
 
-For an interactive Windows terminal, use `hermes-gateway.exe`. The release `hermes-desktop.exe` is a GUI application; when invoking its `gateway` role from a script, capture or redirect stdout and stderr.
+For an interactive Windows terminal, use `mercury-gateway.exe`. The release `Mercury.exe` is a GUI application; when invoking its `gateway` role from a script, capture or redirect stdout and stderr.
 
 ## Connect
 
@@ -158,18 +158,18 @@ The listener binds to loopback over HTTP by default. Local routes require the li
 
 ### Published gateway
 
-Set `webapp.public_url` in the selected profile's `config.yaml` (or set `HERMES_DASHBOARD_PUBLIC_URL`) to the HTTPS address clients use, including a mount prefix if needed. Serve TLS directly with `--tls-cert`/`--tls-key` (on Unix the key file must have owner-only permissions, mode `0600`), or terminate it at a reverse proxy that preserves the public Host and strips the configured mount prefix. Requests from a browser must use the configured HTTPS origin. Forwarding headers do not establish an authority.
+Set `webapp.public_url` in the selected profile's `config.yaml` (or set `MERCURY_DASHBOARD_PUBLIC_URL`) to the HTTPS address clients use, including a mount prefix if needed. Serve TLS directly with `--tls-cert`/`--tls-key` (on Unix the key file must be private: no group-write or world access, e.g. mode `0600` or a group-read `0440` secret mount), or terminate it at a reverse proxy that preserves the public Host and strips the configured mount prefix. Requests from a browser must use the configured HTTPS origin. Forwarding headers do not establish an authority.
 
 Configure at least one remote credential.
 
 - Mercury OAuth uses the project's Google Desktop registration. Release builds take the shared public ID from the `MERCURY_GOOGLE_DESKTOP_CLIENT_ID` build variable. A deployment can supply that ID at gateway startup. Supply `MERCURY_GOOGLE_DESKTOP_CLIENT_SECRET` through the gateway process environment if the registration requires it for code exchange. Enrol the owner from the local Desktop gateway settings before using published sign-in.
-- `HERMES_DASHBOARD_SESSION_TOKEN` provisions the stock deployment credential, either a literal token or `file:PATH`. The token must contain 32–512 printable ASCII characters without spaces in every mode, and a token file must have owner-only permissions (`0600`) on Unix. Authenticate HTTP requests with a bearer or the `X-Hermes-Session-Token` header. The deployment credential is independent of the private local owner token. `dashboard.session_token_auth.enabled: false` disables it. Failed deployment-token guesses from remote peers are throttled like password sign-in: after ten failures within a minute further guesses receive `429`, and a successful authentication clears the counter.
-- `dashboard.basic_auth.username` plus `password_hash` accepts the stock `scrypt$n$r$p$salt$hash` format. The corresponding `HERMES_DASHBOARD_BASIC_AUTH_*` environment variables and the stock plaintext `password` setting are also supported. Sign in through `/login` for a secure browser session or through the native PKCE flow for bearer credentials. Sessions issued by the password provider expire when the gateway restarts.
+- `MERCURY_DASHBOARD_SESSION_TOKEN` provisions the stock deployment credential, either a literal token or `file:PATH`. The token must contain 32–512 printable ASCII characters without spaces in every mode, and a token file must be private (no group-write or world access) on Unix. Authenticate HTTP requests with a bearer or the `X-Hermes-Session-Token` header. The deployment credential is independent of the private local owner token. `dashboard.session_token_auth.enabled: false` disables it. Failed deployment-token guesses from remote peers are throttled like password sign-in: after ten failures within a minute further guesses receive `429`, and a successful authentication clears the counter.
+- `dashboard.basic_auth.username` plus `password_hash` accepts the stock `scrypt$n$r$p$salt$hash` format. The corresponding `MERCURY_DASHBOARD_BASIC_AUTH_*` environment variables and the stock plaintext `password` setting are also supported. Sign in through `/login` for a secure browser session or through the native PKCE flow for bearer credentials. Sessions issued by the password provider expire when the gateway restarts.
 
 Supply the password through redirected standard input when configuring a published listener.
 
 ```sh
-hermes-gateway gateway password --data-dir /path/to/profile --username operator --password-stdin < /path/to/private-password-file
+mercury-gateway gateway password --data-dir /path/to/profile --username operator --password-stdin < /path/to/private-password-file
 ```
 
 Restart the standalone listener for the selected profile. To rotate its password, supply the new value and omit `--username` to keep the current name. The command writes a salted scrypt hash. If the deployment supplies sign-in credentials in the environment, update them at their source. A profile mounted on a shared local listener accepts private tickets and has no published password to rotate.
@@ -276,7 +276,7 @@ To delegate native Submit or Control after handback, the private owner issues `O
 
 ### Hosted rooms
 
-Start `hermes-gateway --hosted-rooms` or `hermes-gateway gateway host --profile PATH --hosted-rooms` to enable room execution. Embedded gateways set `GatewayConfig.hosted_rooms` when starting the profile. Native discovery reports `hosted_room_execution` to a private owner on an enabled profile and to a peer holding its current hosted lease. The profile and session IDs identify the room and its conversation storage.
+Start `mercury-gateway --hosted-rooms` or `mercury-gateway gateway host --profile PATH --hosted-rooms` to enable room execution. Embedded gateways set `GatewayConfig.hosted_rooms` when starting the profile. Native discovery reports `hosted_room_execution` to a private owner on an enabled profile and to a peer holding its current hosted lease. The profile and session IDs identify the room and its conversation storage.
 
 A private native owner calls `room.handoff` with `session_id`, `expected_route_generation`, `request_id`, `peer`, and `lease_seconds` from 1 to 3600. The durable response includes the new generation and `hosted_room.expires_at_ms` in Unix milliseconds. An exact retry returns the original expiry. Assign a fresh term at a settled boundary with a new handoff request and the current generation.
 
@@ -353,13 +353,13 @@ On Unix, restoring an edit keeps the file's current permissions. Recreating a de
 
 ### Local composer capture
 
-Stock Ink sends `!command` and `{!command}` through `shell.exec`. The gateway checks the private native attachment, session origin and frozen backend before starting a process. The session’s launch directory supplies the working directory. Commands receive no interactive input and have a 30-second execution deadline. Most use a fresh `/bin/sh` or Windows `cmd.exe`. Supported standalone Git reports use a directly resolved executable, and the Windows `more` reader uses System32’s `more.com`. Ordinary operator environment variables reach the child. Hermes-managed credentials and shell startup hooks are removed. The response carries the native exit code and the final 4,000 characters of stdout and 2,000 characters of stderr after newline normalization and redaction. Capture leaves the session transcript and admission queue untouched.
+Stock Ink sends `!command` and `{!command}` through `shell.exec`. The gateway checks the private native attachment, session origin and frozen backend before starting a process. The session’s launch directory supplies the working directory. Commands receive no interactive input and have a 30-second execution deadline. Most use a fresh `/bin/sh` or Windows `cmd.exe`. Supported standalone Git reports use a directly resolved executable, and the Windows `more` reader uses System32’s `more.com`. Ordinary operator environment variables reach the child. Mercury-managed credentials and shell startup hooks are removed. The response carries the native exit code and the final 4,000 characters of stdout and 2,000 characters of stderr after newline normalization and redaction. Capture leaves the session transcript and admission queue untouched.
 
 For an authenticated local composer, the session directory is the starting directory for ordinary file reads and directory listings. Relative paths such as `..\notes.txt` on Windows and `../notes.txt` on POSIX can reach a sibling file. Absolute local paths also work. A plain `!` command displays the captured output. Interpolation with `{!…}` includes it in the submitted prompt. Missing files return the native command's exit status and diagnostic. Input redirection also accepts ordinary parent paths. Output redirection retains its narrower rules for local targets.
 
 Windows recursive and wildcard `findstr` searches support one local file operand and use a bounded list of checked files. Selected filenames must be ASCII for the native `/F` path list. Windows working-tree Git reports run with a one-process limit. Git operations that require external filters can return an error. The pip version query uses the trusted interpreter’s isolated mode, which excludes workspace and user-site module overrides.
 
-The native classifier checks the pinned stock rule tables and recognizes platform-specific command forms, including pipelines, file redirection, conditional chains, selected file utilities and literal Python script invocations. It returns `dangerous_command` for unclassified forms. The differential driver `scripts/verify_stock_composer_shell.py` exercises both owners using the stock private client. `scripts/verify_stock_ink_composer.mjs` exercises the pinned Ink renderer and composer hooks. `scripts/compare_composer_classifiers.py` compares the two classifiers without executing the input commands. Build the Rust driver with `cargo build --locked -p hermes-engine --example composer_classifier`. Its JSON report counts differences in both directions, and a disagreement causes a nonzero exit status.
+The native classifier checks the pinned stock rule tables and recognizes platform-specific command forms, including pipelines, file redirection, conditional chains, selected file utilities and literal Python script invocations. It returns `dangerous_command` for unclassified forms. The differential driver `scripts/verify_stock_composer_shell.py` exercises both owners using the stock private client. `scripts/verify_stock_ink_composer.mjs` exercises the pinned Ink renderer and composer hooks. `scripts/compare_composer_classifiers.py` compares the two classifiers without executing the input commands. Build the Rust driver with `cargo build --locked -p mercury-engine --example composer_classifier`. Its JSON report counts differences in both directions, and a disagreement causes a nonzero exit status.
 
 A minimal native conversation is:
 
@@ -424,11 +424,11 @@ A local owner binds its control socket before restoration. Discovery keeps that 
 
 Startup scans the catalog, session settings and durable queue receipts on a blocking worker. The gateway admits eligible queues on its runtime after the scan. A damaged conversation is reported separately so other conversations can recover.
 
-Conversation content and the gateway's turn records are saved together in the profile's `mercury.db`. Creation identity/model/source/cwd metadata lives alongside it in `gateway.json`; the catalog remains owned by `hermes-library`. The gateway cannot open a conversation while another desktop/process holds its exclusive engine lock; it reports a `session_busy` refusal. Close the other owner before opening that conversation through the gateway. Separate sessions can run concurrently.
+Conversation content and the gateway's turn records are saved together in the profile's `mercury.db`. Creation identity/model/source/cwd metadata lives alongside it in `gateway.json`; the catalog remains owned by `mercury-library`. The gateway cannot open a conversation while another desktop/process holds its exclusive engine lock; it reports a `session_busy` refusal. Close the other owner before opening that conversation through the gateway. Separate sessions can run concurrently.
 
 The engine stores the active system instructions and ordered tool definitions as conversation metadata. They survive a reconnect and a gateway restart. Native backups carry the snapshot. A new or older conversation without a saved snapshot creates one on its first eligible model request. Tool execution continues to check current availability and permissions.
 
-The system instructions include the project instruction files of the conversation's workspace, read when the instructions are first stored. One kind is used, first match wins: the nearest `.hermes.md` or `HERMES.md` up to the git root; every `AGENTS.md` from the git root down to the workspace, where an `AGENTS.override.md` replaces the `AGENTS.md` beside it; `CLAUDE.md` in the workspace; then `.cursorrules` and `.cursor/rules/*.mdc` in the workspace. Outside a git repository only the workspace itself is read. A file or link that resolves outside the project is ignored, and a file longer than 20,000 characters keeps its start and end. Restricted and text-only conversations read none. Two conversations in different worktrees each get their own files. An edit reaches new conversations and a conversation after `session.context.refresh`; a running or resumed conversation keeps its stored instructions.
+The system instructions include the project instruction files of the conversation's workspace, read when the instructions are first stored. One kind is used, first match wins: the nearest `.mercury.md` or `MERCURY.md` (legacy fallback `.hermes.md` or `HERMES.md`) up to the git root; every `AGENTS.md` from the git root down to the workspace, where an `AGENTS.override.md` replaces the `AGENTS.md` beside it; `CLAUDE.md` in the workspace; then `.cursorrules` and `.cursor/rules/*.mdc` in the workspace. Outside a git repository only the workspace itself is read. A file or link that resolves outside the project is ignored, and a file longer than 20,000 characters keeps its start and end. Restricted and text-only conversations read none. Two conversations in different worktrees each get their own files. An edit reaches new conversations and a conversation after `session.context.refresh`; a running or resumed conversation keeps its stored instructions.
 
 After editing profile instructions or changing tool availability, an attached private client can call `session.context.refresh` with `session_id`. A response with `status: "refresh_pending"` means that the next eligible request will adopt the new configuration. Finish or settle running and queued work before requesting refresh. If the private client uses `session.compress` to summarize earlier turns in an unarchived conversation, a successful summary also starts a fresh snapshot on the next request. Automatic compaction and a compression response with `status: "noop"` keep the current snapshot.
 
@@ -460,7 +460,7 @@ Set `deliver: "inbox"` when creating a scheduled routine (for example via `cron.
 
 - `inbox.list` accepts `limit` (1–200, default 50) and `offset` (default 0). It returns `{items, unread_count, total_count, offset, next_offset}` newest-first for the served profile. Each item includes `id`, `run_id`, `job_id`, `job_name`, `session_id` (run chat), `routine_session_id` (originating routine chat), `delivered_at`, `preview` (up to 280 characters), `output`, `unread`, and `read_at`.
 - `inbox.read` (`id`, `run_id`, or `session_id`; optional `read` boolean, default `true`) updates the profile's shared read state and returns `{id, run_id, session_id, routine_session_id, unread, read_at}`. Use the run chat's session ID to acknowledge an individual result. Identifiers outside the profile or for a shared routine chat return `not_found`.
-- Native CLI access: `hermes-gateway gateway admin inbox list` and `hermes-gateway gateway admin inbox read --params '{"id":"<run_id>","read":true}'`.
+- Native CLI access: `mercury-gateway gateway admin inbox list` and `mercury-gateway gateway admin inbox read --params '{"id":"<run_id>","read":true}'`.
 
 ## Managed skills
 
@@ -479,12 +479,12 @@ Review changes from the CLI while the profile gateway is running. `show` prints 
 Profiles created by the version 2 history-search preview gain the skill history tables on open. Existing transcripts and search data are preserved.
 
 ```sh
-hermes-gateway gateway skills list --data-dir /path/to/profile
-hermes-gateway gateway skills show PROPOSAL --data-dir /path/to/profile
-hermes-gateway gateway skills approve PROPOSAL REVISION --data-dir /path/to/profile
+mercury-gateway gateway skills list --data-dir /path/to/profile
+mercury-gateway gateway skills show PROPOSAL --data-dir /path/to/profile
+mercury-gateway gateway skills approve PROPOSAL REVISION --data-dir /path/to/profile
 ```
 
-Run `hermes-gateway gateway skills --help` for rejection and protection commands. Pass `--bot NAME` to review changes for a bot in the current profile.
+Run `mercury-gateway gateway skills --help` for rejection and protection commands. Pass `--bot NAME` to review changes for a bot in the current profile.
 
 Use the private profile client to review a proposal. `skill.review.list` lists pending proposals, and `skill.review.get` takes a `proposal_id` and returns the exact file and state changes. Send its `proposal_id` and the returned `revision` as `expected_revision` to `skill.review.approve` or `skill.review.reject`. Approval applies the entire batch while every target still matches its reviewed base revision.
 
@@ -497,7 +497,7 @@ Use the private profile client to review a proposal. `skill.review.list` lists p
 With the profile gateway running, add `--tools` to the configure command to use the native Telegram adapter. This enables tools for the allowlisted direct users. Mercury uses the profile's tool and approval settings. Specify an allowlisted user with `--operator-id` to answer approval requests through Telegram's inline buttons.
 
 ```sh
-hermes-gateway gateway telegram configure --tools --data-dir /path/to/profile --bot-token-file /path/to/private-token --allow-id 123456789 --operator-id 123456789
+mercury-gateway gateway telegram configure --tools --data-dir /path/to/profile --bot-token-file /path/to/private-token --allow-id 123456789 --operator-id 123456789
 ```
 
 If the legacy bridge has saved polling state for a bot, use a separate bot for the native adapter. Both connections keep their own delivery history. The native adapter polls Telegram and needs a bot without an active webhook.
@@ -509,9 +509,9 @@ A native profile can opt in to automatic plain-text replies to unthreaded privat
 Stop the profile gateway before configuring it. Put the BotFather token in a private file and use numeric Telegram user IDs in the allowlist. Telegram long polling requires a bot without a webhook. Give each bot one active consumer.
 
 ```sh
-hermes-gateway gateway telegram configure --data-dir /path/to/profile --bot-token-file /path/to/private-token --allow-id 123456789
-hermes-gateway gateway run --data-dir /path/to/profile
-hermes-gateway gateway telegram status --data-dir /path/to/profile
+mercury-gateway gateway telegram configure --data-dir /path/to/profile --bot-token-file /path/to/private-token --allow-id 123456789
+mercury-gateway gateway run --data-dir /path/to/profile
+mercury-gateway gateway telegram status --data-dir /path/to/profile
 ```
 
 Repeat `--allow-id` for additional users. Omit `--data-dir` to use the default profile. The setup uses the existing native credential store, which seals tokens on supported profiles with a system credential service and otherwise uses a private settings file. On Unix the input file must have owner-only permissions. Existing manual inbox configurations keep their behavior until they opt in. The native JSON inbox and polling offset are imported once into the profile database. Only newly accepted messages enqueue agent turns.
@@ -521,8 +521,8 @@ Mercury persists accepted updates before acknowledging them to Telegram. Duplica
 Use the bot ID and update details from `telegram status` when resolving an uncertain result.
 
 ```sh
-hermes-gateway gateway telegram resolve-delivery --data-dir /path/to/profile --bot-id 123456 --update-id 1001 --attempt 1 --resolution delivered
-hermes-gateway gateway telegram resolve-execution --data-dir /path/to/profile --bot-id 123456 --update-id 1002
+mercury-gateway gateway telegram resolve-delivery --data-dir /path/to/profile --bot-id 123456 --update-id 1001 --attempt 1 --resolution delivered
+mercury-gateway gateway telegram resolve-execution --data-dir /path/to/profile --bot-id 123456 --update-id 1002
 ```
 
 Choose `--resolution delivered` after confirming the reply in Telegram, or `--resolution discard` to abandon delivery. Resolving either outcome releases the chat without resending. Resolving an uncertain execution marks that turn interrupted and releases the chat. A deleted routed conversation is reported as blocked.
@@ -535,25 +535,25 @@ Choose a provider in Desktop under **Settings → Memory & Context**, or set `me
 | --- | --- |
 | `auto` (default) | Use the Reliquary stock plugin when the profile is already enrolled. Otherwise, use the profile's existing Markdown notes. Automatic never enrolls a profile. |
 | `reliquary` | Enroll the profile and use its Reliquary owners for capture and agent-requested queries. Requires a build with the `reliquary` feature. |
-| `notes` | Use Hermes' existing `MEMORY.md`, `USER.md`, and `memory` tool. The agent and user note controls apply independently. |
+| `notes` | Use Mercury's existing `MEMORY.md`, `USER.md`, and `memory` tool. The agent and user note controls apply independently. |
 | `external` | Expose the designated external provider's MCP tools to the agent. Configure the HTTP MCP endpoint under **Capabilities → Connectors**, select **Use as external memory provider**, and enable memory and MCP tools. The provider defines its tools and storage behavior. |
 | `off` | Disable native capture, memory tools, Markdown note injection, and the designated external memory connector. Other configured tools keep their own settings. |
 
-Gateway and Desktop include the Reliquary stock plugin by default. Desktop lists it under **Capabilities → Plugins**. To build without it, pass `--no-default-features` to `cargo build -p hermes-gateway` or `cargo build -p hermes-desktop`. An explicit `reliquary` selection reports that the provider is unavailable in those builds. Reliquary's MPL-2.0 license and corresponding source links are recorded in [`RELIQUARY-NOTICE`](../../RELIQUARY-NOTICE) and packaged with official releases.
+Gateway and Desktop include the Reliquary stock plugin by default. Desktop lists it under **Capabilities → Plugins**. To build without it, pass `--no-default-features` to `cargo build -p mercury-gateway` or `cargo build -p mercury-desktop`. An explicit `reliquary` selection reports that the provider is unavailable in those builds. Reliquary's MPL-2.0 license and corresponding source links are recorded in [`RELIQUARY-NOTICE`](../../RELIQUARY-NOTICE) and packaged with official releases.
 
 ### Reliquary enrollment and capture
 
-Selecting **Reliquary** enrolls a private PHY named for the profile and `general.rel` in `plugin-data/reliquary_store/<profile>/` in the Hermes data directory, so replacing the app during an update keeps them. Each project has a named REL under that profile's `projects/` folder. Project renames update the REL filename. Renaming a profile with its gateway stopped updates the folder and PHY filename. Both operations preserve owner IDs and existing chat bindings. Filenames use filesystem-safe display names and suffixes when names collide.
+Selecting **Reliquary** enrolls a private PHY named for the profile and `general.rel` in `plugin-data/reliquary_store/<profile>/` in the Mercury data directory, so replacing the app during an update keeps them. Each project has a named REL under that profile's `projects/` folder. Project renames update the REL filename. Renaming a profile with its gateway stopped updates the folder and PHY filename. Both operations preserve owner IDs and existing chat bindings. Filenames use filesystem-safe display names and suffixes when names collide.
 
 Existing manual enrollments still use their registered owner files and the original service lease. A profile rename updates any registered paths that moved with the profile and preserves the original owner identities and external paths. A newly created ordinary chat binds to its assigned General or project REL and the authorized private PHY. Chats created before enrollment, imported or restored chats, and background jobs are excluded from automatic capture.
 
 Managed owners live outside profile exports. An imported profile gets independent owners on enrollment. Deleting a profile after its gateway stops removes the profile's registered managed store, including its Archive and Echo copies.
 
-Open **Capabilities → Plugins → Reliquary → Configure** to edit the profile’s Reliquary Switchboard routes in **Settings → Memory & Context**. Switchboard selects models for General, Memory Context, Insomnia, Insomnia Metadata, Entity Extraction, General Decision, Entity Resolution Decision, Memory Retrieval Decision, Entity Resolution, Dream, and Embedding. General and Entity Resolution initially follow the Hermes chat model. Memory Context, Insomnia and Dream fall back to General. Ownership metadata falls back to Insomnia. Perception uses the configured General Decision endpoint and model for its choice calls. Completed-turn processing also requires Entity Resolution and Embedding.
+Open **Capabilities → Plugins → Reliquary → Configure** to edit the profile’s Reliquary Switchboard routes in **Settings → Memory & Context**. Switchboard selects models for General, Memory Context, Insomnia, Insomnia Metadata, Entity Extraction, General Decision, Entity Resolution Decision, Memory Retrieval Decision, Entity Resolution, Dream, and Embedding. General and Entity Resolution initially follow the Mercury chat model. Memory Context, Insomnia and Dream fall back to General. Ownership metadata falls back to Insomnia. Perception uses the configured General Decision endpoint and model for its choice calls. Completed-turn processing also requires Entity Resolution and Embedding.
 
-Save provider endpoints in Hermes’ Models settings or sign in under Providers → Accounts. A Switchboard route can reference an existing Hermes endpoint or supported account and specify a model override. A grouped CLIProxyAPI endpoint can use `endpoint:<id>:<group>`. Embedding needs a saved OpenAI-compatible endpoint, the model’s output dimensions, and its normalization setting. Embedding identity follows the effective destination and group so saved vectors can be checked against the active embedding route. The profile’s `reliquary.cfg` stores Switchboard route selections in CVCFG and contains no provider credentials.
+Save provider endpoints in Mercury’s Models settings or sign in under Providers → Accounts. A Switchboard route can reference an existing Mercury endpoint or supported account and specify a model override. A grouped CLIProxyAPI endpoint can use `endpoint:<id>:<group>`. Embedding needs a saved OpenAI-compatible endpoint, the model’s output dimensions, and its normalization setting. Embedding identity follows the effective destination and group so saved vectors can be checked against the active embedding route. The profile’s `reliquary.cfg` stores Switchboard route selections in CVCFG and contains no provider credentials.
 
-At first use, any existing `memory_embedding` selection in `agent-settings.json` supplies the initial Embedding route. Saving Switchboard settings establishes the profile’s `reliquary.cfg` as its route configuration, including when a route has been cleared. Gateway-only hosts can configure the same slots with `hermes_reliquary_plugin::save_switchboard_config`. The running gateway picks up saved General Decision changes through its normal profile refresh. Perception waits when the slot is cleared. An incompatible stored embedding identity or an unavailable route pauses processing while chat remains available.
+At first use, any existing `memory_embedding` selection in `agent-settings.json` supplies the initial Embedding route. Saving Switchboard settings establishes the profile’s `reliquary.cfg` as its route configuration, including when a route has been cleared. Gateway-only hosts can configure the same slots with `mercury_reliquary_plugin::save_switchboard_config`. The running gateway picks up saved General Decision changes through its normal profile refresh. Perception waits when the slot is cleared. An incompatible stored embedding identity or an unavailable route pauses processing while chat remains available.
 
 The gateway commits the turn and its pending capture together. Archive records the user prompt, assistant commentary, and the final assistant response in order. Echo records bounded, redacted model-round activity, tool calls and results, and provider-supplied reasoning summaries. The background worker records Archive admission and semantic processing separately. Archiving or deleting a source fences future capture. If an open Reliquary import defers its Archive tombstone, the gateway retains the fence and retries the tombstone.
 
@@ -579,7 +579,7 @@ The model can call `memory_query` to search eligible Memories and current Observ
 
 Private PHY Perception writes are opt-in. Enable **Private PHY Perception** in Persistent memory or set `memory_phy_perception_enabled` for a gateway-only profile with General Decision configured in Switchboard. Recall includes the active PHY on read-only mounts too.
 
-The native mixed-recall test uses disposable Core fixture files `mixed.rel`, `current.phy` and `pending.phy`. Set `MERCURY_PHY_PERCEPTION_FIXTURE` to their folder and run `cargo test -p hermes-reliquary-plugin --features native native_query_returns_one_owner_qualified_ranking_and_fences_a_phy_switch -- --ignored` to exercise ordinary recall, exact references and disclosure across a PHY switch using a loopback decision endpoint.
+The native mixed-recall test uses disposable Core fixture files `mixed.rel`, `current.phy` and `pending.phy`. Set `MERCURY_PHY_PERCEPTION_FIXTURE` to their folder and run `cargo test -p mercury-reliquary-plugin --features native native_query_returns_one_owner_qualified_ranking_and_fences_a_phy_switch -- --ignored` to exercise ordinary recall, exact references and disclosure across a PHY switch using a loopback decision endpoint.
 
 `archive_search` accepts a natural-language time reference such as “last Tuesday.” It uses the profile's configured calendar timezone, with UTC as the fallback, and defaults to the date of the original message. Pass `basis: "mentioned"` to filter on dates discussed in the messages. A query without a resolvable time reference returns `temporal_query_required` and suggests `memory_query`. `archive_read` and `echo_read` accept only an exact reference returned to the model during the current turn. Successful retrieval content goes to the requesting model round. The stored tool entry records its result count.
 
@@ -658,12 +658,12 @@ Obsolete generic body-only signatures (`X-Webhook-Signature` or `X-Hermes-Signat
 The launcher integration test allows a discovery probe to time out while the local owner starts. Subsequent probes share the original startup deadline. A permanent discovery error ends the test immediately. [Launcher integration tests](../providers/cliproxyapi-launcher/tests/gateway.rs)
 
 ```sh
-cargo test -p hermes-gateway-core --lib messaging::
-cargo test -p hermes-discord-plugin
-cargo test -p hermes-gateway
-cargo test -p hermes-gateway --test websocket stock_reliquary_enrolls_renames_and_recalls_only_on_request
-cargo test -p hermes-reliquary-plugin --features native
-cargo clippy -p hermes-gateway --all-targets -- -D warnings
+cargo test -p mercury-gateway-core --lib messaging::
+cargo test -p mercury-discord-plugin
+cargo test -p mercury-gateway
+cargo test -p mercury-gateway --test websocket stock_reliquary_enrolls_renames_and_recalls_only_on_request
+cargo test -p mercury-reliquary-plugin --features native
+cargo clippy -p mercury-gateway --all-targets -- -D warnings
 ```
 
 The integration tests bind real loopback HTTP/WebSocket listeners and a deterministic SSE model fixture. They exercise single-use ticket redemption, subprotocol negotiation, auth/Host/Origin rejection, native create deduplication, streamed Rust tool approval, reconnect/resume, real UTC tool output, history after gateway restart, durable admission receipts, queued cancellation and recovery, replay epochs, fenced rename retries, legacy UTF-16 deltas, busy admission refusal and interruption of a live provider stream. They do not require credentials or contact a paid model provider. This transport suite establishes the documented shapes; it does not certify every upstream Desktop/TUI screen.
@@ -682,7 +682,7 @@ The integration tests bind real loopback HTTP/WebSocket listeners and a determin
 `src/client.rs` supplies the standalone Rust WebSocket transport for that state: native ticket minting, ws/wss URL validation, multiplexed request IDs, request deadlines and cancellation, heartbeat liveness, typed refusal reasons, pending server-request redelivery, and history barriers. It exposes a broadcast event stream rather than JavaScript callbacks. A consumer seeing `RecvError::Lagged` must re-snapshot its session. Connection errors omit credential-bearing URLs. There is no JavaScript runtime dependency in the Rust client or server.
 
 ```rust,ignore
-use hermes_gateway::client::{GatewayClient, ClientMessage};
+use mercury_gateway::client::{GatewayClient, ClientMessage};
 use serde_json::json;
 
 let client = GatewayClient::default();
@@ -699,12 +699,12 @@ if let Some(barrier) = client.session_replay_barrier(sid) {
 client.close();
 ```
 
-The same transport is available headless. `hermes-gateway client` mints a one-use ticket with the deployment token (`HERMES_DASHBOARD_SESSION_TOKEN`) and issues one RPC call. Remote hosts require HTTPS. `--tls-ca PATH` adds a private root certificate; without it, the client uses the system-trusted WebPKI roots.
+The same transport is available headless. `mercury-gateway client` mints a one-use ticket and issues one RPC call. Supply `--token-file` or `--token` explicitly. With neither flag, the client reads `MERCURY_DASHBOARD_SESSION_TOKEN` first and falls back to `MERCURY_GATEWAY_TOKEN`. The server reads `MERCURY_GATEWAY_SERVER_TOKEN` separately. Remote hosts require HTTPS. `--tls-ca PATH` adds a private root certificate; without it, the client uses the system-trusted WebPKI roots.
 
 ```sh
-HERMES_DASHBOARD_SESSION_TOKEN=… hermes-gateway client \
+MERCURY_DASHBOARD_SESSION_TOKEN=… mercury-gateway client \
   --url https://gateway.example.com --method session.list --params '{}'
-HERMES_DASHBOARD_SESSION_TOKEN=… hermes-gateway client \
+MERCURY_DASHBOARD_SESSION_TOKEN=… mercury-gateway client \
   --url https://gateway.lan:6969 --tls-ca ./private-ca.pem --method rpc.discover
 ```
 

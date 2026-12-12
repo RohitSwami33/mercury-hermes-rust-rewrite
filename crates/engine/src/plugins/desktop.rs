@@ -1,4 +1,4 @@
-//! What a stock Hermes Desktop part (`desktop/plugin.js`) adds to the app, read as text and never
+//! What a stock upstream desktop part (`desktop/plugin.js`) adds to the app, read as text and never
 //! run. Mercury shows such a part as a page; the other places stock Desktop lets a plugin draw
 //! into (the composer, status bar, title bar, palette and the like) it cannot show.
 use regex::Regex;

@@ -8,7 +8,7 @@ use std::{fmt::Write as _, path::{Path, PathBuf}, process::Command, sync::LazyLo
 const MAX_REFS: usize = 16;
 const MAX_FILE_BYTES: u64 = 400 * 1024;
 const MAX_URL_BYTES: usize = 400 * 1024;
-const SENSITIVE: &[&str] = &[".ssh", ".bashrc", ".zshrc", ".profile", ".bash_profile", ".zprofile", ".netrc", ".pgpass", ".npmrc", ".pypirc", ".hermes/.env", ".hermes/auth.json", ".aws", ".gnupg", ".config/gh"];
+const SENSITIVE: &[&str] = &[".ssh", ".bashrc", ".zshrc", ".profile", ".bash_profile", ".zprofile", ".netrc", ".pgpass", ".npmrc", ".pypirc", ".mercury/.env", ".mercury/auth.json", ".hermes/.env", ".hermes/auth.json", ".aws", ".gnupg", ".config/gh"];
 
 static PATTERN: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
     r#"(?:^|[^\w/])@(?:(?P<simple>diff|staged)\b|(?P<kind>file|folder|git|url):(?P<value>(?:`[^`\n]+`|"[^"\n]+"|'[^'\n]+')(?::\d+(?:-\d+)?)?|\S+))"#).unwrap());
@@ -273,7 +273,7 @@ async fn get_public(address: &str) -> Result<(String, bool), String> {
         let addrs: Vec<_> = tokio::net::lookup_host((host.as_str(), port)).await.map_err(|_| "could not resolve host".to_owned())?.collect();
         if addrs.iter().any(|addr| private(addr.ip())) { return Err("refused: that link points at a private network address".into()); }
         let client = reqwest::Client::builder().timeout(Duration::from_secs(20)).redirect(reqwest::redirect::Policy::none()).no_proxy()
-            .resolve_to_addrs(&host, &addrs).user_agent(concat!("HermesRust/", env!("CARGO_PKG_VERSION"))).build().map_err(|e| e.to_string())?;
+            .resolve_to_addrs(&host, &addrs).user_agent(concat!("Mercury/", env!("CARGO_PKG_VERSION"))).build().map_err(|e| e.to_string())?;
         let mut response = client.get(url.clone()).send().await.map_err(|e| format!("fetch failed: {e}"))?;
         if response.status().is_redirection() {
             let next = response.headers().get("location").and_then(|v| v.to_str().ok()).ok_or("redirect without a destination")?;
@@ -459,7 +459,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_the_hermes_reference_grammar() {
+    fn parses_the_mercury_reference_grammar() {
         let refs = parse("look at @file:src/main.rs:10-20, @folder:docs and @diff; also @git:3 @url:https://example.com/a. not me@file:x");
         let raw: Vec<_> = refs.iter().map(|r| r.raw.as_str()).collect();
         assert_eq!(raw, ["@file:src/main.rs:10-20", "@folder:docs", "@diff", "@git:3", "@url:https://example.com/a"]);

@@ -1,19 +1,13 @@
-//! Native rendering of the official Desktop empty-draft intro.
-//!
-//! Source: components/chat/{intro,wordmark}.tsx and styles.css's .wordmark /
-//! [data-slot='aui_intro'] rules. The wordmark uses the original Collapse Bold
-//! glyph outlines, including original kerning and the source's inherited
-//! 1.12px tracking (.08em computed at the 14px parent before fit-text grows).
+//! Mercury welcome screen for new conversations.
 
 use crate::appearance::text;
-use super::{Hermes, Message, ui};
+use super::{Mercury, Message, ui};
 use iced::{
     Alignment, Element, Fill,
-    widget::{Space, column, container, svg},
+    widget::{Space, column, container, image, row},
 };
 
 pub(super) const FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/Collapse-Bold.ttf");
-const WORDMARK: &[u8] = include_bytes!("../assets/hermes-agent-wordmark.svg");
 
 // These are the five neutral English bodies shipped in the official
 // components/chat/intro-copy.jsonl. Its editorial headlines are not rendered.
@@ -25,7 +19,19 @@ const STOCK_BODY: [&str; 5] = [
     "Type a task, question, or snippet. I remember the session, cite my sources, and stop to ask when I'm unsure.",
 ];
 
-pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
+fn wordmark_layout(width: f32) -> (f32, f32) {
+    let size = ((width - 100.0) / 6.0).clamp(24.0, 88.0);
+    (size, size * 0.22)
+}
+
+#[test]
+fn wordmark_tracks_width_and_stays_legible() {
+    assert_eq!(wordmark_layout(100.0).0, 24.0);
+    assert_eq!(wordmark_layout(400.0), (50.0, 11.0));
+    assert_eq!(wordmark_layout(1_000.0).0, 88.0);
+}
+
+pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     // Core's splash belongs to a new draft. Selecting an existing, empty chat
     // does not paint another welcome screen over that session.
     if !app.fresh_draft || !app.history.turns.is_empty() {
@@ -50,20 +56,14 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
             }) % STOCK_BODY.len()
         })
     };
-    static WORDMARK_HANDLE:std::sync::OnceLock<svg::Handle>=std::sync::OnceLock::new();
-    // The original fit-text consumes the thread width after its gutters and
-    // hidden measurement span. Keep the glyph outlines proportional on resize.
-    let width = ((app.intro_width - 138.0) * 0.9).clamp(92.0, 2200.0);
-    let wordmark = container(
-        svg(WORDMARK_HANDLE.get_or_init(||svg::Handle::from_memory(WORDMARK)).clone())
-            .width(Fill)
-            .height(width*90.0274/740.8314)
-            .style(move |_, _| svg::Style {
-                color: Some(wordmark_color),
-            }),
-    )
-    .width(Fill)
-    .max_width(width);
+    let (size, gap) = wordmark_layout(app.intro_width);
+    let wordmark = row![
+        image(ui::static_image(include_bytes!("../../../assets/icon.png").as_slice()))
+            .width(size).height(size),
+        text("Mercury").size(size).font(ui::medium()).color(wordmark_color),
+    ]
+    .spacing(gap)
+    .align_y(Alignment::Center);
     let body = container(
         text(STOCK_BODY[index])
             .font(crate::appearance::font())

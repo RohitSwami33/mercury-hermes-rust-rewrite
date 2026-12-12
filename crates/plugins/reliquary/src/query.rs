@@ -6,7 +6,7 @@ mod tests;
 
 use super::memory::{EmbeddedMemory, hex};
 use anyhow::{Context, Result, ensure};
-use hermes_engine::{
+use mercury_engine::{
     Config, inference::ProviderRoute,
     memory_capture::{CaptureBinding, contains_inline_data},
     native_memory::{
@@ -14,9 +14,10 @@ use hermes_engine::{
         SearchTimeBasis, redact_text,
     },
 };
-use hermes_library::memory_plugin::{MemorySources, MemoryTurn};
+use mercury_library::memory_plugin::{MemorySources, MemoryTurn};
 use reliquary_memory::{
-    ChatRetrieval, HermesCopiedSourceTurn, InspectionItem, InspectionQuery, Instance, MemoryId,
+    ChatRetrieval, HermesCopiedSourceTurn as CopiedSourceTurn, HermesCopyScope as CopyScope,
+    InspectionItem, InspectionQuery, Instance, MemoryId,
     OwnerId, ProductErrorKind, RetrievalPreview, RetrievalRankedHit, SourceAvailability,
     TemporalBasis,
 };
@@ -49,7 +50,7 @@ impl GatewayMemoryQuery {
         binding: CaptureBinding,
         turn: MemoryTurn,
     ) -> Self {
-        let context_mode = hermes_engine::settings::ProfileSettings::load(&memory.home)
+        let context_mode = mercury_engine::settings::ProfileSettings::load(&memory.home)
             .is_ok_and(|settings| settings.memory_context_enabled);
         Self {
             memory,
@@ -190,7 +191,7 @@ impl GatewayMemoryQuery {
             .lock()
             .map_err(|_| anyhow::anyhow!("Memory turn lock unavailable"))?;
         if state.is_none() {
-            let id = format!("hermes-{}-{}", self.turn.session_id, self.turn.admission_id);
+            let id = format!("mercury-{}-{}", self.turn.session_id, self.turn.admission_id);
             *state = Some(match self.memory.knowledge_scope(Some(&self.binding)) {
                 reliquary_memory::RelDependencyScope::All => instance.begin_scoped_chat_retrieval(
                     Some(owner),
@@ -414,7 +415,7 @@ impl GatewayMemoryQuery {
 }
 
 impl GatewayMemoryQuery {
-    fn check_archive_rows(&self, rows: &[HermesCopiedSourceTurn]) -> Result<()> {
+    fn check_archive_rows(&self, rows: &[CopiedSourceTurn]) -> Result<()> {
         ensure!(!rows.is_empty(), "Archive range is empty");
         for row in rows {
             let source = &row.source;
@@ -438,7 +439,7 @@ impl GatewayMemoryQuery {
     }
 }
 
-fn archive_messages(rows: &[HermesCopiedSourceTurn]) -> Vec<Value> {
+fn archive_messages(rows: &[CopiedSourceTurn]) -> Vec<Value> {
     rows.iter()
         .map(|row| {
             json!({"role":row.archive.role,"timestamp_ns":row.archive.timestamp_ns,
@@ -532,7 +533,7 @@ fn check_provenance(
                     })
                     .context("missing copied-source provenance")?;
                 if source == owner {
-                    let scope = reliquary_memory::HermesCopyScope::new(
+                    let scope = CopyScope::new(
                         profile_id.to_owned(),
                         imported.conversation_id.clone(),
                     )?;

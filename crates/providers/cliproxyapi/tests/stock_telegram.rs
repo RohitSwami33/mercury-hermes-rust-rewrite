@@ -4,15 +4,15 @@ mod fixtures;
 
 use axum::{Json, Router, extract::Path, http::StatusCode, routing::{get, post}};
 use fixtures::{BOT, Fixture, message, opening, status, until, wait_for_sent_replies};
-use hermes_gateway_core::RunningGateway;
-use hermes_telegram_plugin::STOCK_ADAPTER;
+use mercury_gateway_core::RunningGateway;
+use mercury_telegram_plugin::STOCK_ADAPTER;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 
 #[tokio::test]
 async fn telegram_cpa_replies_to_the_operator_without_a_model_turn() {
-    hermes_cliproxyapi_plugin::register();
+    mercury_cliproxyapi_plugin::register();
     let (_root, model, fixture, gateway) = opening().await;
     let mut settings = fixture.settings(true);
     settings["access"]["operators"] = json!(["42"]);
@@ -33,10 +33,10 @@ async fn telegram_cpa_replies_to_the_operator_without_a_model_turn() {
 
 #[tokio::test]
 async fn telegram_model_picker_keeps_an_authoritative_empty_catalog() {
-    hermes_cliproxyapi_plugin::register();
+    mercury_cliproxyapi_plugin::register();
     use axum::response::IntoResponse;
-    use hermes_engine::{Config, ProviderKind};
-    use hermes_gateway_core::{Gateway, GatewayConfig, messaging::test_support::dispatch};
+    use mercury_engine::{Config, ProviderKind};
+    use mercury_gateway_core::{Gateway, GatewayConfig, messaging::test_support::dispatch};
 
     let root = tempfile::tempdir().unwrap();
     let fixture = Fixture::start().await;
@@ -103,10 +103,10 @@ async fn telegram_model_picker_keeps_an_authoritative_empty_catalog() {
 
 #[tokio::test]
 async fn telegram_model_refresh_and_picker_route_to_a_named_cpa_group() {
-    hermes_cliproxyapi_plugin::register();
+    mercury_cliproxyapi_plugin::register();
     use axum::http::{HeaderMap, header};
-    use hermes_engine::{Config, ProviderKind};
-    use hermes_gateway_core::{Gateway, GatewayConfig};
+    use mercury_engine::{Config, ProviderKind};
+    use mercury_gateway_core::{Gateway, GatewayConfig};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     let root = tempfile::tempdir().unwrap();
@@ -244,7 +244,7 @@ cliproxyapi:
     until(|| fixture.requests("sendMessage").iter().any(|message| {
         message["text"] == "Model set to devin/cognition for this profile"
     })).await;
-    let session = hermes_gateway_core::messaging::test_support::dispatch(
+    let session = mercury_gateway_core::messaging::test_support::dispatch(
         &gateway, "session.create", &json!({"provider":"current"}), true,
     ).await.unwrap();
     assert_eq!(session["info"]["provider"], "cpa-cognition-devin");

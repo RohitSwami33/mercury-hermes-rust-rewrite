@@ -1,11 +1,11 @@
-//! Hermes SQLite compatibility, based on upstream
+//! Source SQLite compatibility, based on upstream
 //! `persistence/sqlite/_schema_ddl.py` and `_store/messages.py`.
 //!
 //! Original databases are opened only with `std::fs::File` for reading. SQLite
 //! receives a private, stable copy of the database and optional WAL, so it cannot
 //! migrate the source or create/update a source `-shm` file.
 use super::*;
-use hermes_engine::{Entry, Status, ToolCall, Turn};
+use mercury_engine::{Entry, Status, ToolCall, Turn};
 use rusqlite::{Connection, OpenFlags, types::ValueRef};
 use serde_json::{Value, json};
 use std::{
@@ -15,6 +15,15 @@ use std::{
 };
 use tempfile::TempDir;
 
+pub(super) const ARCHIVE: &str = "upstream-source.json";
+pub(super) const LEGACY_ARCHIVE: &str = "hermes-source.json";
+
+/// Locate the immutable source rows for an imported chat, including older libraries.
+pub fn upstream_archive_path(directory: &Path) -> PathBuf {
+    let current = directory.join(ARCHIVE);
+    if matches!(current.try_exists(), Ok(false)) { directory.join(LEGACY_ARCHIVE) } else { current }
+}
+
 mod apply;
 mod attachments;
 mod preview;
@@ -22,7 +31,7 @@ mod routines;
 mod settings;
 mod stage;
 pub use apply::ProfileImportReport;
-pub use preview::{Disposition, ImportPreview, PreviewItem, PreviewKind, preview_hermes_profile};
+pub use preview::{Disposition, ImportPreview, PreviewItem, PreviewKind, preview_upstream_profile};
 
 const MAX_MESSAGES: usize = 20_000;
 const MAX_TRANSCRIPT_BYTES: usize = 64 * 1024 * 1024;
@@ -30,7 +39,7 @@ const MAX_SNAPSHOT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_SESSIONS: usize = 100_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HermesSession {
+pub struct UpstreamSession {
     pub id: String,
     pub title: String,
     pub model: Option<String>,
@@ -49,7 +58,7 @@ pub struct HermesSession {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HermesMessage {
+pub struct UpstreamMessage {
     pub id: i64,
     pub session_id: String,
     pub role: String,
@@ -68,14 +77,14 @@ pub struct HermesMessage {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HermesArchive {
+pub struct UpstreamArchive {
     pub version: u32,
     pub database: PathBuf,
     pub upstream_session_id: String,
     pub imported_at: String,
     pub schema_version: Option<i64>,
-    pub sessions: Vec<HermesSession>,
-    pub messages: Vec<HermesMessage>,
+    pub sessions: Vec<UpstreamSession>,
+    pub messages: Vec<UpstreamMessage>,
 }
 
 #[derive(Debug, Clone)]
@@ -87,30 +96,30 @@ pub struct ImportReport {
     pub warnings: Vec<String>,
 }
 
-/// A manual, immutable snapshot of one user-selected Hermes `state.db`.
+/// A manual, immutable snapshot of one user-selected upstream `state.db`.
 ///
 /// Opening this handle neither discovers nor automatically imports conversations.
 /// Keep the handle for the listing/picker and import the selected rows explicitly.
-pub struct HermesHistory {
+pub struct UpstreamHistory {
     database: PathBuf,
     connection: Connection,
     _snapshot: TempDir,
     session_columns: HashSet<String>,
 }
 
-impl HermesHistory {
+impl UpstreamHistory {
     pub fn open(path: &Path) -> Result<Self> {
-        let database = fs::canonicalize(path).context("Choose an existing Hermes state.db file")?;
+        let database = fs::canonicalize(path).context("Choose an existing upstream state.db file")?;
         ensure!(
             database.is_file(),
-            "The Hermes database path must be a file"
+            "The upstream database path must be a file"
         );
         let snapshot = stable_snapshot(&database)?;
         let connection = Connection::open_with_flags(
             snapshot.path().join("state.db"),
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
-        .context("Could not open the read-only Hermes database snapshot")?;
+        .context("Could not open the read-only upstream database snapshot")?;
         connection.busy_timeout(Duration::from_secs(2))?;
         connection.set_limit(
             rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH,
@@ -122,13 +131,13 @@ impl HermesHistory {
         for column in ["id", "started_at", "source"] {
             ensure!(
                 session_columns.contains(column),
-                "Unsupported Hermes schema: sessions.{column} is missing"
+                "Unsupported upstream schema: sessions.{column} is missing"
             );
         }
         for column in ["id", "session_id", "role", "content"] {
             ensure!(
                 message_columns.contains(column),
-                "Unsupported Hermes schema: messages.{column} is missing"
+                "Unsupported upstream schema: messages.{column} is missing"
             );
         }
         Ok(Self {
@@ -145,7 +154,7 @@ impl HermesHistory {
 
     /// All physical session rows, newest first. Compression segments are combined
     /// when imported; archived/hidden rows remain labeled for the caller's picker.
-    pub fn sessions(&self) -> Result<Vec<HermesSession>> {
+    pub fn sessions(&self) -> Result<Vec<UpstreamSession>> {
         // Keep the picker a metadata read. In particular, system prompts,
         // model_config and other potentially large private payloads are only
         // copied after the user explicitly selects a conversation to import.
@@ -182,13 +191,13 @@ impl HermesHistory {
         while let Some(row) = rows.next()? {
             ensure!(
                 sessions.len() < MAX_SESSIONS,
-                "This database contains more than {MAX_SESSIONS} sessions; use a smaller Hermes export"
+                "This database contains more than {MAX_SESSIONS} sessions; use a smaller upstream export"
             );
             let raw = row_map(row, &names)?;
             bytes += serde_json::to_vec(&raw)?.len();
             ensure!(
                 bytes <= MAX_TRANSCRIPT_BYTES,
-                "This history has more than 64 MiB of session metadata; use a smaller Hermes backup"
+                "This history has more than 64 MiB of session metadata; use a smaller upstream backup"
             );
             sessions.push(parse_session(raw)?);
         }
@@ -197,10 +206,10 @@ impl HermesHistory {
 
     /// Reads the selected conversation and its compression lineage into a
     /// lossless archive. No provider connection or tool execution takes place.
-    pub fn read_session(&self, id: &str) -> Result<HermesArchive> {
+    pub fn read_session(&self, id: &str) -> Result<UpstreamArchive> {
         ensure!(
             !id.is_empty() && id.len() <= 4096,
-            "Invalid Hermes session identifier"
+            "Invalid upstream session identifier"
         );
         let sessions = self.lineage(id)?;
         let mut messages = vec![];
@@ -219,13 +228,13 @@ impl HermesHistory {
             while let Some(row) = rows.next()? {
                 ensure!(
                     messages.len() < MAX_MESSAGES,
-                    "This conversation exceeds the {MAX_MESSAGES} message import limit; use a smaller Hermes export"
+                    "This conversation exceeds the {MAX_MESSAGES} message import limit; use a smaller upstream export"
                 );
                 let raw = row_map(row, &names)?;
                 bytes += serde_json::to_vec(&raw)?.len();
                 ensure!(
                     bytes <= MAX_TRANSCRIPT_BYTES,
-                    "This conversation exceeds the 64 MiB import limit; use a smaller Hermes export"
+                    "This conversation exceeds the 64 MiB import limit; use a smaller upstream export"
                 );
                 messages.push(parse_message(raw)?);
             }
@@ -236,7 +245,7 @@ impl HermesHistory {
                 row.get(0)
             })
             .ok();
-        Ok(HermesArchive {
+        Ok(UpstreamArchive {
             version: 1,
             database: self.database.clone(),
             upstream_session_id: id.to_owned(),
@@ -247,7 +256,7 @@ impl HermesHistory {
         })
     }
 
-    fn session(&self, id: &str) -> Result<Option<HermesSession>> {
+    fn session(&self, id: &str) -> Result<Option<UpstreamSession>> {
         let mut statement = self
             .connection
             .prepare("SELECT * FROM sessions WHERE id = ?1")?;
@@ -262,10 +271,10 @@ impl HermesHistory {
             .transpose()
     }
 
-    fn lineage(&self, id: &str) -> Result<Vec<HermesSession>> {
+    fn lineage(&self, id: &str) -> Result<Vec<UpstreamSession>> {
         let selected = self
             .session(id)?
-            .context("The selected Hermes conversation no longer exists")?;
+            .context("The selected upstream conversation no longer exists")?;
         if !self.session_columns.contains("parent_session_id")
             || !self.session_columns.contains("end_reason")
         {
@@ -289,7 +298,7 @@ impl HermesHistory {
             }
             ensure!(
                 chain.len() < 1000 && seen.insert(parent.id.clone()),
-                "Invalid or excessively deep Hermes compression lineage"
+                "Invalid or excessively deep upstream compression lineage"
             );
             chain.push(parent);
         }
@@ -330,7 +339,7 @@ impl HermesHistory {
             };
             ensure!(
                 chain.len() < 1000 && seen.insert(child.id.clone()),
-                "Invalid or excessively deep Hermes compression lineage"
+                "Invalid or excessively deep upstream compression lineage"
             );
             chain.push(child);
         }
@@ -342,18 +351,18 @@ impl Library {
     /// Explicitly copy one selected upstream conversation into native storage.
     /// Source cwd is provenance only; a workspace is used only when selected by
     /// the caller. Reimporting a segment from the same database is idempotent.
-    pub fn import_hermes(
+    pub fn import_upstream(
         &self,
-        source: &HermesHistory,
+        source: &UpstreamHistory,
         id: &str,
         project_id: Option<&str>,
     ) -> Result<ImportReport> {
-        self.import_hermes_with_attachments(source, id, project_id, None, false).map(|(report, _)| report)
+        self.import_upstream_with_attachments(source, id, project_id, None, false).map(|(report, _)| report)
     }
 
-    fn import_hermes_with_attachments(
+    fn import_upstream_with_attachments(
         &self,
-        source: &HermesHistory,
+        source: &UpstreamHistory,
         id: &str,
         project_id: Option<&str>,
         attachment_plan: Option<&BTreeMap<String, String>>,
@@ -372,7 +381,7 @@ impl Library {
             if let Some(id) = project_id { ensure_project(catalog, id)?; }
             let upstream_ids: HashSet<_> = archive.sessions.iter().map(|session| session.id.as_str()).collect();
             if let Some(existing) = catalog.sessions.iter_mut().find(|session| matches!(&session.source,
-                SessionSource::Hermes { database, session_id, .. } if database == &source.database && upstream_ids.contains(session_id.as_str()))) {
+                SessionSource::Upstream { database, session_id, .. } if database == &source.database && upstream_ids.contains(session_id.as_str()))) {
                 let directory = self.checked_directory(&existing.id)?;
                 if remap_existing && existing.project_id.as_deref() != project_id {
                     let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
@@ -385,24 +394,24 @@ impl Library {
                     Some(plan) => attachments::already_captured(&directory, plan)?,
                     None => HashSet::new(),
                 };
-                return Ok((ImportReport { session: self.summary(existing), imported_messages: 0, archive_path: directory.join("hermes-source.json"), already_imported: true, warnings: vec!["This Hermes conversation has already been imported. The existing native copy was retained.".to_owned()] }, copied));
+                return Ok((ImportReport { session: self.summary(existing), imported_messages: 0, archive_path: upstream_archive_path(&directory), already_imported: true, warnings: vec!["This upstream conversation has already been imported. The existing native copy was retained.".to_owned()] }, copied));
             }
-            let mut record = self.new_record(project_id, title, SessionSource::Hermes { database: source.database.clone(), session_id: id.to_owned(), imported_at: archive.imported_at.clone() });
+            let mut record = self.new_record(project_id, title, SessionSource::Upstream { database: source.database.clone(), session_id: id.to_owned(), imported_at: archive.imported_at.clone() });
             if record.title == "New chat" && let Some(title) = title_from_history(&history) {
                 record.title = title;
             }
             let directory = self.create_directory(&record.id)?;
-            let archive_path = directory.join("hermes-source.json");
+            let archive_path = directory.join(ARCHIVE);
             let save = (|| -> Result<HashSet<String>> {
                 let captured = match attachment_plan {
                     Some(plan) => {
-                        let root = source.database.parent().context("Hermes database has no profile folder")?;
+                        let root = source.database.parent().context("upstream database has no profile folder")?;
                         attachments::capture(root, &directory, &mut history, plan, &mut warnings)?
                     }
                     None => HashSet::new(),
                 };
                 atomic_json(&archive_path, &archive)?;
-                hermes_engine::create_conversation(&directory, &history)?;
+                mercury_engine::create_conversation(&directory, &history)?;
                 Ok(captured)
             })();
             let captured = match save {
@@ -410,7 +419,7 @@ impl Library {
                 Err(error) => {
                     // Only this freshly-created private directory and its generated files are removed.
                     let _ = fs::remove_file(&archive_path);
-                    let _ = hermes_engine::delete_conversation(&directory);
+                    let _ = mercury_engine::delete_conversation(&directory);
                     let attachment_dir = directory.join("attachments");
                     if let Ok(files) = fs::read_dir(&attachment_dir) {
                         for file in files.flatten() { let _ = fs::remove_file(file.path()); }
@@ -444,7 +453,7 @@ fn stamp(path: &Path) -> Result<Option<Stamp>> {
         Ok(metadata) => {
             ensure!(
                 metadata.is_file(),
-                "Expected a regular Hermes database or WAL file"
+                "Expected a regular upstream database or WAL file"
             );
             #[cfg(unix)]
             use std::os::unix::fs::MetadataExt;
@@ -471,7 +480,7 @@ fn stable_snapshot(database: &Path) -> Result<TempDir> {
     let journal = sidecar(database, "-journal");
     for _ in 0..3 {
         let before = (stamp(database)?, stamp(&wal)?, stamp(&journal)?);
-        ensure!(before.0.is_some(), "The Hermes database disappeared");
+        ensure!(before.0.is_some(), "The upstream database disappeared");
         // A nonzero journal header means uncommitted main-file pages may need
         // recovery. Never copy those into a supposedly clean snapshot.
         if let Some(state) = &before.2
@@ -481,7 +490,7 @@ fn stable_snapshot(database: &Path) -> Result<TempDir> {
             let count = File::open(&journal)?.read(&mut header)?;
             ensure!(
                 count < 8 || header == [0; 8],
-                "Hermes has an active rollback journal. Close Hermes cleanly and retry the import"
+                "upstream has an active rollback journal. Close upstream cleanly and retry the import"
             );
         }
         let bytes = before
@@ -491,10 +500,10 @@ fn stable_snapshot(database: &Path) -> Result<TempDir> {
             .saturating_add(before.1.as_ref().map_or(0, |stamp| stamp.len));
         ensure!(
             bytes <= MAX_SNAPSHOT_BYTES,
-            "This Hermes database and WAL exceed the 4 GiB snapshot limit; use a smaller backup"
+            "This upstream database and WAL exceed the 4 GiB snapshot limit; use a smaller backup"
         );
         let snapshot = tempfile::Builder::new()
-            .prefix("hermes-readonly-import-")
+            .prefix("mercury-readonly-import-")
             .tempdir()?;
         // File::open is always read-only. Do not use SQLite's source connection:
         // even SQLITE_OPEN_READ_ONLY may update/create WAL shared-memory files.
@@ -521,13 +530,13 @@ fn stable_snapshot(database: &Path) -> Result<TempDir> {
         return Ok(snapshot);
     }
     bail!(
-        "Hermes history changed during the snapshot. Finish the active turn or close Hermes and retry"
+        "upstream history changed during the snapshot. Finish the active turn or close the source app and retry"
     )
 }
 
 fn copy_readonly(source: &Path, destination: &Path) -> Result<()> {
     let mut source =
-        File::open(source).context("Could not read the selected Hermes history file")?;
+        File::open(source).context("Could not read the selected upstream history file")?;
     let mut destination = OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -544,11 +553,11 @@ fn table_columns(connection: &Connection, table: &str) -> Result<HashSet<String>
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .with_context(|| {
-            format!("This is not a supported Hermes history database: {table} is missing")
+            format!("This is not a supported upstream history database: {table} is missing")
         })?;
     ensure!(
         kind == "table" && !sql.to_ascii_uppercase().contains("CREATE VIRTUAL TABLE"),
-        "The Hermes {table} object must be a regular SQLite table"
+        "The upstream {table} object must be a regular SQLite table"
     );
     let storage_kind: String = connection.query_row(
         "SELECT type FROM pragma_table_list WHERE schema = 'main' AND name = ?1",
@@ -557,7 +566,7 @@ fn table_columns(connection: &Connection, table: &str) -> Result<HashSet<String>
     )?;
     ensure!(
         storage_kind == "table",
-        "The Hermes {table} object must not be a virtual or shadow table"
+        "The upstream {table} object must not be a virtual or shadow table"
     );
     // `table` is one of two hard-coded names, never caller-controlled SQL.
     let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
@@ -572,8 +581,8 @@ fn row_map(row: &rusqlite::Row<'_>, names: &[String]) -> Result<BTreeMap<String,
             ValueRef::Null => Value::Null,
             ValueRef::Integer(value) => Value::from(value),
             ValueRef::Real(value) if name == "timestamp" && !value.is_finite() => json!({"$sqlite_real": value.to_string()}),
-            ValueRef::Real(value) => { ensure!(value.is_finite(), "The Hermes database contains a non-finite numeric value"); Value::from(value) },
-            ValueRef::Text(value) => Value::String(std::str::from_utf8(value).context("The Hermes database contains invalid UTF-8 text")?.to_owned()),
+            ValueRef::Real(value) => { ensure!(value.is_finite(), "The upstream database contains a non-finite numeric value"); Value::from(value) },
+            ValueRef::Text(value) => Value::String(std::str::from_utf8(value).context("The upstream database contains invalid UTF-8 text")?.to_owned()),
             ValueRef::Blob(value) => json!({"$sqlite_blob_hex": value.iter().map(|byte| format!("{byte:02x}")).collect::<String>()}),
         };
         Ok((name.clone(), value))
@@ -591,10 +600,10 @@ fn flag(raw: &BTreeMap<String, Value>, key: &str, default: bool) -> bool {
         .and_then(Value::as_i64)
         .map_or(default, |value| value != 0)
 }
-fn parse_session(raw: BTreeMap<String, Value>) -> Result<HermesSession> {
-    let id = text(&raw, "id").context("A Hermes session has no text identifier")?;
+fn parse_session(raw: BTreeMap<String, Value>) -> Result<UpstreamSession> {
+    let id = text(&raw, "id").context("An upstream session has no text identifier")?;
     let started_at = number(&raw, "started_at");
-    Ok(HermesSession {
+    Ok(UpstreamSession {
         id,
         title: text(&raw, "title").unwrap_or_default(),
         model: text(&raw, "model"),
@@ -639,15 +648,15 @@ fn decode_content(value: &Value) -> Value {
         .unwrap_or_else(|| value.clone())
 }
 
-fn parse_message(raw: BTreeMap<String, Value>) -> Result<HermesMessage> {
-    Ok(HermesMessage {
+fn parse_message(raw: BTreeMap<String, Value>) -> Result<UpstreamMessage> {
+    Ok(UpstreamMessage {
         id: raw
             .get("id")
             .and_then(Value::as_i64)
-            .context("A Hermes message has no integer identifier")?,
+            .context("An upstream message has no integer identifier")?,
         session_id: text(&raw, "session_id")
-            .context("A Hermes message has no session identifier")?,
-        role: text(&raw, "role").context("A Hermes message has no role")?,
+            .context("An upstream message has no session identifier")?,
+        role: text(&raw, "role").context("An upstream message has no role")?,
         content: decode_content(raw.get("content").unwrap_or(&Value::Null)),
         tool_call_id: text(&raw, "tool_call_id"),
         tool_calls: decode_json_field(raw.get("tool_calls").unwrap_or(&Value::Null)),
@@ -660,7 +669,7 @@ fn parse_message(raw: BTreeMap<String, Value>) -> Result<HermesMessage> {
     })
 }
 
-fn explicit_fork(session: &HermesSession) -> bool {
+fn explicit_fork(session: &UpstreamSession) -> bool {
     let config = decode_json_field(session.raw.get("model_config").unwrap_or(&Value::Null));
     session.source == "tool"
         || ["_branched_from", "_delegate_from", "_reset_from"]
@@ -668,7 +677,7 @@ fn explicit_fork(session: &HermesSession) -> bool {
             .any(|key| config.get(key).is_some_and(|value| !value.is_null()))
 }
 
-fn child_rank(session: &HermesSession) -> u8 {
+fn child_rank(session: &UpstreamSession) -> u8 {
     if session.end_reason.as_deref() == Some("compression") {
         0
     } else if session.raw.get("ended_at").is_none_or(Value::is_null) {
@@ -678,7 +687,7 @@ fn child_rank(session: &HermesSession) -> u8 {
     }
 }
 
-fn legacy_identity(message: &HermesMessage) -> String {
+fn legacy_identity(message: &UpstreamMessage) -> String {
     if message_time(message).is_none() {
         return format!("row:{}", message.id);
     }
@@ -694,7 +703,7 @@ fn legacy_identity(message: &HermesMessage) -> String {
     )
 }
 
-fn message_uid(message: &HermesMessage) -> Option<&str> {
+fn message_uid(message: &UpstreamMessage) -> Option<&str> {
     message
         .raw
         .get("message_uid")
@@ -704,7 +713,7 @@ fn message_uid(message: &HermesMessage) -> Option<&str> {
 
 // A stored display identity and durable UIDs are independent aliases: a
 // rewritten copy can retain a UID while acquiring a new display identity.
-fn removal_aliases(message: &HermesMessage) -> Vec<String> {
+fn removal_aliases(message: &UpstreamMessage) -> Vec<String> {
     let mut aliases = Vec::new();
     if let Some(value) = message
         .raw
@@ -732,7 +741,7 @@ fn removal_aliases(message: &HermesMessage) -> Vec<String> {
     aliases
 }
 
-fn visible_messages(archive: &HermesArchive) -> Vec<&HermesMessage> {
+fn visible_messages(archive: &UpstreamArchive) -> Vec<&UpstreamMessage> {
     // Resolve tombstones by global row id; lineage order need not match id order.
     // Legacy tombstones bridge rows where at least one copy lacks a display identity.
     #[derive(Default)]
@@ -782,7 +791,7 @@ fn visible_messages(archive: &HermesArchive) -> Vec<&HermesMessage> {
             }
         }
     }
-    let mut representatives: HashMap<String, (usize, &HermesMessage)> = HashMap::new();
+    let mut representatives: HashMap<String, (usize, &UpstreamMessage)> = HashMap::new();
     for (index, message) in archive.messages.iter().enumerate() {
         if !(message.active || message.compacted)
             || message
@@ -853,21 +862,21 @@ fn content_text(content: &Value, warnings: &mut HashSet<String>) -> String {
         Value::String(text) => text.clone(),
         Value::Array(parts) => parts.iter().filter_map(|part| {
             if let Some(text) = part.get("text").and_then(Value::as_str) { Some(text.to_owned()) }
-            else { warnings.insert("Image/audio references and structured messages are preserved in hermes-source.json. The native conversation imports text parts; linked attachment files stay at their original paths.".to_owned()); None }
+            else { warnings.insert("Image/audio references and structured messages are preserved in upstream-source.json. The native conversation imports text parts; linked attachment files stay at their original paths.".to_owned()); None }
         }).collect::<Vec<_>>().join("\n"),
         _ => {
-            warnings.insert("Structured content is preserved in hermes-source.json and shown as JSON in the native conversation.".to_owned());
+            warnings.insert("Structured content is preserved in upstream-source.json and shown as JSON in the native conversation.".to_owned());
             content.to_string()
         },
     }
 }
 
-fn message_time(message: &HermesMessage) -> Option<i64> {
+fn message_time(message: &UpstreamMessage) -> Option<i64> {
     let nanos = Duration::try_from_secs_f64(message.timestamp).ok()?.as_nanos();
     i64::try_from(nanos).ok().filter(|nanos| *nanos > 0)
 }
 
-fn convert_history(archive: &HermesArchive) -> (History, usize, Vec<String>) {
+fn convert_history(archive: &UpstreamArchive) -> (History, usize, Vec<String>) {
     let mut history = History::default();
     let mut warnings = HashSet::new();
     let messages = visible_messages(archive);
@@ -878,14 +887,14 @@ fn convert_history(archive: &HermesArchive) -> (History, usize, Vec<String>) {
             .iter()
             .find(|session| session.id == message.session_id)
             .and_then(|session| session.model.clone())
-            .unwrap_or_else(|| "imported-hermes".to_owned());
+            .unwrap_or_else(|| "imported-upstream".to_owned());
         let text = content_text(&message.content, &mut warnings);
         if message_time(message).is_none() {
             warnings.insert("Some original message dates are unavailable; those messages use the import date.".to_owned());
         }
         if message.role == "user" {
             if text.trim().is_empty() {
-                warnings.insert("An upstream user message has no text; its complete original content is retained in hermes-source.json.".to_owned());
+                warnings.insert("An upstream user message has no text; its complete original content is retained in upstream-source.json.".to_owned());
             }
             history.turns.push(Turn { context: String::new(),
                 attachments: vec![],
@@ -898,13 +907,13 @@ fn convert_history(archive: &HermesArchive) -> (History, usize, Vec<String>) {
             continue;
         }
         if !matches!(message.role.as_str(), "assistant" | "tool" | "function") {
-            warnings.insert("System and non-chat rows are preserved in hermes-source.json and are not installed as native runtime instructions.".to_owned());
+            warnings.insert("System and non-chat rows are preserved in upstream-source.json and are not installed as native runtime instructions.".to_owned());
             continue;
         }
         if history.turns.is_empty() {
             history.turns.push(Turn { context: String::new(),
                 attachments: vec![],
-                prompt: "[Imported Hermes conversation begins here]".to_owned(),
+                prompt: "[Imported upstream conversation begins here]".to_owned(),
                 model,
                 entries: vec![],
                 status: Status::Complete,
@@ -919,7 +928,7 @@ fn convert_history(archive: &HermesArchive) -> (History, usize, Vec<String>) {
                 for (index, call) in raw_calls.iter().enumerate() {
                     let function = call.get("function").unwrap_or(call);
                     let Some(name) = function.get("name").and_then(Value::as_str) else {
-                        warnings.insert("Malformed historical tool calls are retained only in hermes-source.json.".to_owned());
+                        warnings.insert("Malformed historical tool calls are retained only in upstream-source.json.".to_owned());
                         continue;
                     };
                     let arguments = match function.get("arguments") {
@@ -939,13 +948,13 @@ fn convert_history(archive: &HermesArchive) -> (History, usize, Vec<String>) {
                 }
             } else if !message.tool_calls.is_null() {
                 warnings.insert(
-                    "Malformed historical tool calls are retained only in hermes-source.json."
+                    "Malformed historical tool calls are retained only in upstream-source.json."
                         .to_owned(),
                 );
             }
             turn.entries.push(Entry::Assistant { continuation: None, text, calls });
         } else {
-            warnings.insert("Historical tool results are recorded with approval=false because Hermes history does not prove native user approval. Import never executes tools.".to_owned());
+            warnings.insert("Historical tool results are recorded with approval=false because upstream history does not prove native user approval. Import never executes tools.".to_owned());
             let id = message
                 .tool_call_id
                 .clone()
@@ -990,8 +999,8 @@ fn convert_history(archive: &HermesArchive) -> (History, usize, Vec<String>) {
 mod removal_projection_tests {
     use super::*;
 
-    fn row(id: i64, content: &str, active: bool, compacted: bool, raw: Value) -> HermesMessage {
-        HermesMessage {
+    fn row(id: i64, content: &str, active: bool, compacted: bool, raw: Value) -> UpstreamMessage {
+        UpstreamMessage {
             id,
             session_id: "s".into(),
             role: "user".into(),
@@ -1050,7 +1059,7 @@ mod removal_projection_tests {
                 json!({"message_uid":"revive"}),
             ),
         ];
-        let archive = HermesArchive {
+        let archive = UpstreamArchive {
             version: 1,
             database: PathBuf::new(),
             upstream_session_id: "s".into(),
@@ -1129,7 +1138,7 @@ mod removal_projection_tests {
         for row in &mut rows {
             row.timestamp = 1.0;
         }
-        let archive = HermesArchive {
+        let archive = UpstreamArchive {
             version: 1,
             database: PathBuf::new(),
             upstream_session_id: "s".into(),

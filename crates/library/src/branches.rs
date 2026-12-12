@@ -26,7 +26,7 @@ impl Library {
             let parent = find_session(catalog, id)?;
             ensure!(parent.bot.is_none(), "A bot chat cannot be branched");
             let parent_directory = self.checked_directory(id)?;
-            let (mut history, _) = hermes_engine::saved_conversation(&parent_directory)?
+            let (mut history, _) = mercury_engine::saved_conversation(&parent_directory)?
                 .context("This conversation has no saved transcript to branch from")?;
             ensure!(
                 keep_turns <= history.turns.len(),
@@ -38,7 +38,7 @@ impl Library {
                 history
                     .turns
                     .iter()
-                    .all(|turn| turn.status != hermes_engine::Status::Running),
+                    .all(|turn| turn.status != mercury_engine::Status::Running),
                 "Wait for the running turn to finish before branching from it"
             );
             let title = title
@@ -61,7 +61,7 @@ impl Library {
             }
             let directory = self.create_directory(&record.id)?;
             let created = copy_attachments(&parent_directory, &directory)
-                .and_then(|()| hermes_engine::create_conversation(&directory, &history));
+                .and_then(|()| mercury_engine::create_conversation(&directory, &history));
             if let Err(error) = created {
                 let _ = fs::remove_dir_all(&directory);
                 return Err(error);

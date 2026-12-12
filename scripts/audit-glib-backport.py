@@ -9,17 +9,19 @@ from pathlib import Path
 
 
 BACKPORT_REVISION = "036f8720136dac1200992639b648b968623e6583"
-BACKPORT_SOURCE = (
-    "git+https://github.com/Lokee86/hermes-rust-rewrite.git"
-    f"?rev={BACKPORT_REVISION}#{BACKPORT_REVISION}"
-)
+BACKPORT_URL = "https://github.com/Lokee86/hermes-rust-rewrite.git"
+BACKPORT_SOURCE = f"git+{BACKPORT_URL}?rev={BACKPORT_REVISION}#{BACKPORT_REVISION}"
 
 
 def main():
+    manifest = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
     lockfile = tomllib.loads(Path("Cargo.lock").read_text(encoding="utf-8"))
+    if manifest["patch"]["crates-io"].get("glib") != {"git": BACKPORT_URL, "rev": BACKPORT_REVISION}:
+        raise SystemExit("Unexpected glib patch source. Review the backport before changing the audit pin.")
+    audited = False
     for package in lockfile["package"]:
         source = package.get("source", "")
-        if package["name"] != "glib" or not source.startswith("git+"):
+        if package["name"] != "glib" or source.startswith("registry+"):
             continue
 
         version = package["version"]
@@ -35,10 +37,13 @@ def main():
             # The preceding workspace audit has already fetched the advisory database.
             command = ["cargo", "audit", "--no-fetch", "--file", str(audit_lock)]
             if version == "0.18.5" and source == BACKPORT_SOURCE:
+                audited = True
                 command += ["--ignore", "RUSTSEC-2024-0429"]
             result = subprocess.run(command, check=False)
             if result.returncode:
                 raise SystemExit(result.returncode)
+    if not audited:
+        raise SystemExit("Expected the pinned Git source for glib 0.18.5 in Cargo.lock")
 
 
 if __name__ == "__main__":

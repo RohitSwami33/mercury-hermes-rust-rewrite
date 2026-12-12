@@ -20,7 +20,7 @@
 #
 # Token handling: by default the gateway generates a random token file
 # (mode 0600) inside the data volume on first start. To supply your own,
-# set HERMES_RUST_GATEWAY_TOKEN via a local .env file (env_file, gitignored)
+# set MERCURY_GATEWAY_SERVER_TOKEN via a local .env file (env_file, gitignored)
 # — NEVER hard-code it here or bake it into the image. An empty value is
 # refused at startup, so leave it unset entirely if you want the file flow.
 
@@ -30,16 +30,16 @@ services:
     image: mercury-gateway:local
     environment:
       # Plain-HTTP mode is loopback-only by gateway design: a non-loopback
-      # HERMES_RUST_GATEWAY_HOST without --allow-remote + TLS flags refuses
+      # MERCURY_GATEWAY_HOST without --allow-remote + TLS flags refuses
       # to start. Keep 127.0.0.1 unless you follow the TLS recipe in README.
-      HERMES_RUST_GATEWAY_HOST: "127.0.0.1"
-      HERMES_RUST_GATEWAY_PORT: "8000"
-      HERMES_RUST_DATA_DIR: "/data"
+      MERCURY_GATEWAY_HOST: "127.0.0.1"
+      MERCURY_GATEWAY_PORT: "8000"
+      MERCURY_DATA_DIR: "/data"
       # First SIGTERM/SIGINT drains in-flight work up to this many seconds
       # (0-60); a second signal abandons the drain. stop_grace_period below
       # (75s) stays above the whole validated range plus teardown so Docker
       # does not SIGKILL mid-drain.
-      HERMES_RUST_DRAIN_TIMEOUT_SECS: "25"
+      MERCURY_DRAIN_TIMEOUT_SECS: "25"
     volumes:
       - gateway-data:/data
     # NO published port by default (internal only). The loopback-only publish
@@ -53,7 +53,7 @@ services:
     cap_drop:
       - ALL
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:$${HERMES_RUST_GATEWAY_PORT:-8000}/health >/dev/null || exit 1"]
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:$${MERCURY_GATEWAY_PORT:-8000}/health >/dev/null || exit 1"]
       interval: 30s
       timeout: 5s
       start_period: 30s

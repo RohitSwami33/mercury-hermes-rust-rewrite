@@ -1,7 +1,7 @@
 mod worker;
 
 use super::{Shared, lock};
-use hermes_telegram::{Client, DeliveryResolution, Identity, Store, Token, Transport};
+use mercury_telegram::{Client, DeliveryResolution, Identity, Store, Token, Transport};
 use serde_json::{Value, json};
 use std::{
     path::Path,
@@ -90,7 +90,7 @@ impl Host {
         });
     }
 
-    async fn load_settings(&self) -> Result<Option<hermes_telegram::Settings>, String> {
+    async fn load_settings(&self) -> Result<Option<mercury_telegram::Settings>, String> {
         let store = self.store.clone();
         tokio::task::spawn_blocking(move || store.load_settings())
             .await
@@ -329,7 +329,7 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hermes_telegram::{Method, RequestFuture};
+    use mercury_telegram::{Method, RequestFuture};
     use serde_json::{Value, json};
     use std::{
         collections::{BTreeSet, VecDeque},
@@ -417,7 +417,7 @@ mod tests {
     fn saved_settings(root: &Path) -> Store {
         let store = Store::new(root);
         store
-            .save_settings(&hermes_telegram::Settings {
+            .save_settings(&mercury_telegram::Settings {
                 version: 1,
                 token: Some(Token::parse("123456:abcdefghijklmnopqrstuvwxyz1234567890").unwrap()),
                 allowed: BTreeSet::from([42]),
@@ -430,7 +430,7 @@ mod tests {
         store
     }
 
-    async fn wait_for_inbox(store: &Store, bot: &Identity, cursor: i64) -> hermes_telegram::Inbox {
+    async fn wait_for_inbox(store: &Store, bot: &Identity, cursor: i64) -> mercury_telegram::Inbox {
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 let store = store.clone();

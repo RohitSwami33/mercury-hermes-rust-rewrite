@@ -1,8 +1,8 @@
 //! Settings > Backup, adapted from stock 0284ce17 backup-settings.tsx.
 //! Native snapshots have an explicit, narrower scope than stock whole-home
 //! backups and Cloud transfer. No cloud login or service request is made here.
-use crate::{Hermes, Message, appearance::text, ui};
-use hermes_library::{
+use crate::{Mercury, Message, appearance::text, ui};
+use mercury_library::{
     Library, NativeBackupPlan, NativeBackupSummary, NativeRestoreReport, inspect_native_backup,
 };
 use iced::{
@@ -75,7 +75,11 @@ impl State {
             Action::BrowseExport if !self.busy => {
                 return Task::perform(
                     async {
-                        tokio::task::spawn_blocking(choose_destination)
+                        tokio::task::spawn_blocking(|| {
+                            let date = cfg!(target_os = "macos").then(|| chrono::Utc::now().date_naive());
+                            let (title, name) = backup_destination(date);
+                            crate::picker::save(title, &name)
+                        })
                             .await
                             .map_err(|_| "Could not open the backup save panel".to_owned())
                             .and_then(|result| result)
@@ -86,7 +90,7 @@ impl State {
             Action::BrowseSource if !self.busy => {
                 return Task::perform(
                     async {
-                        tokio::task::spawn_blocking(choose_source)
+                        tokio::task::spawn_blocking(|| crate::picker::choose("Select a native Mercury backup to inspect", false))
                             .await
                             .map_err(|_| "Could not open the backup file picker".to_owned())
                             .and_then(|result| result)
@@ -234,7 +238,7 @@ impl State {
     }
 }
 
-pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
+pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     let state = &app.backup;
     let p = ui::palette(app.dark);
     let running = app.running;
@@ -244,14 +248,14 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
             button(text(if state.busy&&state.operation=="Backing up…"{"Backing up…"}else{"Back up"}).size(12)).on_press_maybe((!state.busy&&!running).then_some(Message::Backup(Action::Export))).padding([7,12]).style(button::secondary)
         ].spacing(16).align_y(Alignment::Start),
         text("Destination").size(12),
-        row![text_input("Choose a new .hermes-native.json file",&state.export_path).on_input(|path|Message::Backup(Action::ExportPath(path))).padding(8).size(12),
+        row![text_input("Choose a new .mercury-native.json file",&state.export_path).on_input(|path|Message::Backup(Action::ExportPath(path))).padding(8).size(12),
             button(text("Browse…").size(12)).on_press_maybe((!state.busy).then_some(Message::Backup(Action::BrowseExport))).padding([7,10]).style(button::secondary)
         ].spacing(8),
         text("Saved provider keys, Nous logins, Telegram credentials/inbox and workspace files are excluded. Conversation and recovery content can contain private information; the archive is not encrypted. Existing destination files are retained.").size(12).color(p.muted),
         Space::new().height(14),
         heading("folder-opened","Import a native backup",app.dark),
         text("Inspect the file, then add conversations as new copies. Existing sessions, credentials and settings stay in place. Imported conversations use new empty workspaces; reselect a project manually when needed. Settings, memory, schedule definitions and queued prompts are kept as recovery files and never activated.").size(12).color(p.muted),
-        row![text_input("Select a .hermes-native.json backup",&state.source_path).on_input(|path|Message::Backup(Action::SourcePath(path))).padding(8).size(12),
+        row![text_input("Select a native backup (.json)",&state.source_path).on_input(|path|Message::Backup(Action::SourcePath(path))).padding(8).size(12),
             button(text("Browse…").size(12)).on_press_maybe((!state.busy).then_some(Message::Backup(Action::BrowseSource))).padding([7,10]).style(button::secondary),
             button(text("Inspect").size(12)).on_press_maybe((!state.busy).then_some(Message::Backup(Action::Inspect))).padding([7,10]).style(button::secondary)
         ].spacing(8),
@@ -301,7 +305,7 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
     if let Some(result) = &state.result {
         content = content.push(text(result).size(12).color(p.muted));
     }
-    content=content.push(Space::new().height(12)).push(text("Native archive v1 (.hermes-native.json). This covers the files listed above; it is distinct from the stock whole-Hermes-home backup and Hermes Cloud transfer formats.").size(11).color(p.muted));
+    content=content.push(Space::new().height(12)).push(text("Native archive v1 (.mercury-native.json). This covers the files listed above; it is distinct from the upstream whole-profile backup and Hermes Cloud transfer formats.").size(11).color(p.muted));
     scrollable(
         container(content)
             .padding(Padding {
@@ -332,43 +336,16 @@ fn semibold() -> Font {
     }
 }
 
-fn choose_source() -> Result<Option<PathBuf>, String> {
-    crate::picker::choose("Select a native Hermes backup to inspect", false)
-}
-#[cfg(not(target_os = "macos"))]
-fn choose_destination() -> Result<Option<PathBuf>, String> {
-    crate::picker::save("Back up Hermes", "Hermes.hermes-native.json")
-}
-#[cfg(target_os = "macos")]
-fn choose_destination() -> Result<Option<PathBuf>, String> {
-    use objc2_app_kit::{NSModalResponseOK, NSSavePanel};
-    use objc2_foundation::{MainThreadMarker, NSString};
-    use std::{
-        ffi::{CStr, OsStr},
-        os::unix::ffi::OsStrExt,
-    };
-    fn show(main: MainThreadMarker) -> Result<Option<PathBuf>, String> {
-        unsafe {
-            let panel = NSSavePanel::savePanel(main);
-            panel.setMessage(Some(&NSString::from_str(
-                "Save a native Hermes profile backup to a new file",
-            )));
-            panel.setNameFieldStringValue(&NSString::from_str(&format!(
-                "hermes-{}.hermes-native.json",
-                chrono::Utc::now().format("%Y-%m-%d")
-            )));
-            if panel.runModal() != NSModalResponseOK {
-                return Ok(None);
-            }
-            let url = panel.URL().ok_or("The save panel returned no location")?;
-            let path = CStr::from_ptr(url.fileSystemRepresentation().as_ptr());
-            Ok(Some(PathBuf::from(OsStr::from_bytes(path.to_bytes()))))
-        }
+fn backup_destination(date: Option<chrono::NaiveDate>) -> (&'static str, String) {
+    match date {
+        Some(date) => ("Save a native Mercury profile backup to a new file", format!("mercury-{date}.mercury-native.json")),
+        None => ("Back up Mercury", "Mercury.mercury-native.json".into()),
     }
-    if let Some(main) = MainThreadMarker::new() {
-        return show(main);
-    }
-    dispatch::Queue::main().exec_sync(move || {
-        show(MainThreadMarker::new().ok_or("Could not open the save panel on the main thread")?)
-    })
+}
+
+#[test]
+fn backup_dialog_preserves_the_native_extension_and_mac_date() {
+    let date = chrono::NaiveDate::from_ymd_opt(2026, 1, 4).unwrap();
+    assert_eq!(backup_destination(Some(date)).1, "mercury-2026-01-04.mercury-native.json");
+    assert_eq!(backup_destination(None).1, "Mercury.mercury-native.json");
 }

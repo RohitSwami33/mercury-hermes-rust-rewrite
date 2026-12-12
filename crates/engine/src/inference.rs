@@ -74,7 +74,7 @@ pub(crate) fn effective_identity(provider: &Provider) -> ModelIdentity {
     ModelIdentity { provider: scope, model: config.model.trim().to_owned(), group, wire }
 }
 
-/// A Hermes-owned provider and authentication selection for one inference route.
+/// A Mercury-owned provider and authentication selection for one inference route.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InferenceTarget {
     Chat,
@@ -99,7 +99,7 @@ impl InferenceTarget {
             account_endpoint(id)?;
             return Ok(Self::Account(id.into()));
         }
-        anyhow::bail!("Invalid Hermes inference target")
+        anyhow::bail!("Invalid Mercury inference target")
     }
 
     pub fn key(&self) -> String {
@@ -157,7 +157,7 @@ impl InferenceTarget {
 fn validate_endpoint_id(id: &str) -> Result<()> {
     ensure!(
         !id.trim().is_empty() && !id.chars().any(char::is_control),
-        "Invalid Hermes endpoint ID"
+        "Invalid Mercury endpoint ID"
     );
     Ok(())
 }
@@ -170,7 +170,7 @@ fn account_endpoint(id: &str) -> Result<(&'static str, &'static str)> {
         .filter(|account| {
             accounts::for_base_url(account.base_url).is_some_and(|managed| managed.id == id)
         })
-        .context("Hermes does not provide managed inference for this account")?;
+        .context("Mercury does not provide managed inference for this account")?;
     Ok((account.base_url, account.default_model))
 }
 
@@ -211,7 +211,7 @@ impl TaskProvider {
             let current = model_identity(provider.config()).map_err(RefreshError::RouteChanged)?;
             if current != self.identity {
                 return Err(RefreshError::RouteChanged(anyhow::anyhow!(
-                    "The Hermes provider route changed after it was bound"
+                    "The Mercury provider route changed after it was bound"
                 )));
             }
         }

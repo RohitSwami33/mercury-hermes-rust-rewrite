@@ -1,6 +1,6 @@
 //! Native Voice & Audio: intentional on-device dictation and installed system speech.
 //! No recognition authorization, audio engine, or microphone is opened at startup.
-use super::{Hermes, Message, Session, ui};
+use super::{Mercury, Message, Session, ui};
 use crate::appearance::text;
 use iced::{
     Alignment, Element, Fill, Task,
@@ -84,13 +84,18 @@ pub(super) struct Preferences {
     pub auto_read: bool,
     #[serde(default)]
     pub locale: String,
-    #[serde(default = "default_wake_phrase")]
+    #[serde(default = "default_wake_phrase", deserialize_with = "read_wake_phrase")]
     pub wake_phrase: String,
     /// Listen on-device for the wake phrase and start a voice conversation.
     #[serde(default)]
     pub wake_word: bool,
 }
-fn default_wake_phrase() -> String { "Hey Hermes".into() }
+const WAKE_PHRASE: &str = "Hey Mercury";
+fn default_wake_phrase() -> String { WAKE_PHRASE.into() }
+fn read_wake_phrase<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    let phrase = String::deserialize(input)?;
+    Ok(if phrase == "Hey Hermes" { default_wake_phrase() } else { phrase })
+}
 fn default_speed() -> f32 {
     1.0
 }
@@ -115,7 +120,7 @@ struct PendingSpeech {
 
 impl Preferences {
     pub(super) fn active_wake_phrase(&self) -> &str {
-        if cfg!(target_os = "macos") { "hey Hermes" } else { self.wake_phrase.trim() }
+        if cfg!(target_os = "macos") { WAKE_PHRASE } else { self.wake_phrase.trim() }
     }
 }
 
@@ -138,7 +143,7 @@ pub(super) struct State {
     /// The microphone is open only to spot the wake word.
     pub wake_listening: bool,
     #[cfg(not(target_os = "macos"))]
-    speech: hermes_engine::transcribe::Speech,
+    speech: mercury_engine::transcribe::Speech,
     #[cfg(not(target_os = "macos"))]
     microphone: recorder::Microphone,
     dictation_check: fn() -> Option<&'static str>,
@@ -176,7 +181,7 @@ impl Default for State {
             conversation: false,
             wake_listening: false,
             #[cfg(not(target_os = "macos"))]
-            speech: hermes_engine::transcribe::Speech::default(),
+            speech: mercury_engine::transcribe::Speech::default(),
             #[cfg(not(target_os = "macos"))]
             microphone: recorder::SYSTEM_MICROPHONE,
             dictation_check: platform_dictation_unavailable,
@@ -280,13 +285,13 @@ impl State {
         #[cfg(target_os = "windows")]
         {
             Some(
-                "No installed Windows System.Speech voice is available. Install a Windows speech voice and restart Hermes.",
+                "No installed Windows System.Speech voice is available. Install a Windows speech voice and restart Mercury.",
             )
         }
         #[cfg(target_os = "linux")]
         {
             Some(
-                "Speech output requires eSpeak NG or eSpeak. Install one using your system package manager, then restart Hermes.",
+                "Speech output requires eSpeak NG or eSpeak. Install one using your system package manager, then restart Mercury.",
             )
         }
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -296,7 +301,7 @@ impl State {
     }
 }
 
-impl Hermes {
+impl Mercury {
     pub(super) fn voice_update(&mut self, action: Action) -> Task<Message> {
         match action {
             Action::Record => {
@@ -356,7 +361,7 @@ impl Hermes {
             Ok(data) => data,
             Err(error) => { self.voice.error = Some(error.to_string()); return; }
         };
-        if !hermes_engine::transcribe::installed(&data) {
+        if !mercury_engine::transcribe::installed(&data) {
             self.note("Local speech recognition downloads its model the first time (about 77 MiB). No audio is uploaded.");
         }
         self.voice.error = None;
@@ -416,7 +421,7 @@ impl Hermes {
                     if !final_result { return Task::none(); }
                     self.voice.wake_listening = false;
                     let _ = self.voice_update(Action::CancelRecord);
-                    if let Some(command) = hermes_engine::transcribe::wake_command(self.voice.preferences.active_wake_phrase(), &text)
+                    if let Some(command) = mercury_engine::transcribe::wake_command(self.voice.preferences.active_wake_phrase(), &text)
                         && !self.running
                     {
                         let has_draft = self.composer_has_payload() || self.draft_files.pending > 0;
@@ -467,7 +472,7 @@ impl Hermes {
                 }
                 Signal::SpeechPermission(false) => {
                     self.voice.authorizing = false;
-                    self.voice.error=Some("Speech recognition permission was denied. You can allow Hermes in System Settings → Privacy & Security → Speech Recognition.".into());
+                    self.voice.error=Some("Speech recognition permission was denied. You can allow Mercury in System Settings → Privacy & Security → Speech Recognition.".into());
                 }
                 Signal::MicrophonePermission(true) if self.voice.authorizing => {
                     self.voice.authorizing = false;
@@ -488,7 +493,7 @@ impl Hermes {
                 }
                 Signal::MicrophonePermission(false) => {
                     self.voice.authorizing = false;
-                    self.voice.error=Some("Microphone permission was denied. You can allow Hermes in System Settings → Privacy & Security → Microphone.".into());
+                    self.voice.error=Some("Microphone permission was denied. You can allow Mercury in System Settings → Privacy & Security → Microphone.".into());
                 }
                 Signal::Transcript(text, final_result) => {
                     self.voice.transcript_revision = self.voice.transcript_revision.wrapping_add(1);
@@ -754,7 +759,7 @@ impl Hermes {
     }
 }
 
-pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
+pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark);
     let mut body = column![
         super::settings::section_title("Dictation", app.dark)
@@ -788,7 +793,7 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
             .push(checkbox(app.voice.preferences.wake_word).label("Listen for a wake phrase")
                 .on_toggle(|value| Message::Voice(Action::Wake(value))).text_size(12))
             .push(row![text("Wake phrase").size(13).width(110),
-                text_input("Hey Hermes", &app.voice.wake_phrase_draft)
+                text_input(WAKE_PHRASE, &app.voice.wake_phrase_draft)
                     .on_input(|value| Message::Voice(Action::WakePhrase(value)))
                     .on_submit(Message::Voice(Action::Save)).size(12).padding(8)]
                 .spacing(12).align_y(Alignment::Center))
@@ -912,7 +917,7 @@ mod mac {
                 .is_none()
             {
                 return Some(
-                    "Dictation requires the packaged Hermes.app with speech and microphone usage descriptions. Launch Hermes.app to use it.",
+                    "Dictation requires the packaged Mercury.app with speech and microphone usage descriptions. Launch Mercury.app to use it.",
                 );
             }
         }
@@ -1095,9 +1100,12 @@ mod mac {
 #[cfg(any(target_os = "macos", test))]
 /// Whether a live transcript contains the wake phrase (and its common mis-hearings).
 fn wake_phrase(text: &str) -> bool {
-    let t: String = text.to_lowercase().chars().map(|c| if c.is_alphanumeric() || c == ' ' { c } else { ' ' }).collect();
-    let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
-    ["hey hermes", "hi hermes", "hey hermès", "hey herme s", "hay hermes", "a hermes", "hey her mees"].iter().any(|p| t.contains(p))
+    let mut greeting = false;
+    for word in text.split(|ch: char| !ch.is_alphanumeric()).filter(|word| !word.is_empty()) {
+        if greeting && word.eq_ignore_ascii_case("mercury") { return true; }
+        greeting = ["hey", "hi", "hay"].iter().any(|prefix| word.eq_ignore_ascii_case(prefix));
+    }
+    false
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -1111,7 +1119,19 @@ mod wake_tests {
     fn older_settings_keep_the_wake_preference_and_default_phrase() {
         let prefs: super::Preferences = serde_json::from_str(r#"{"wake_word":true}"#).unwrap();
         assert!(prefs.wake_word);
-        assert!(prefs.active_wake_phrase().eq_ignore_ascii_case("hey Hermes"));
+        assert_eq!(prefs.active_wake_phrase(), "Hey Mercury");
+        let saved: super::Preferences = serde_json::from_str(r#"{"wake_phrase":"Hey Hermes"}"#).unwrap();
+        assert_eq!(saved.wake_phrase, "Hey Mercury");
+        let custom: super::Preferences = serde_json::from_str(r#"{"wake_phrase":"Hey Jerry"}"#).unwrap();
+        assert_eq!(custom.wake_phrase, "Hey Jerry");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_dictation_requires_usage_descriptions_in_the_app_bundle() {
+        assert_eq!(super::mac::dictation_unavailable(), Some(
+            "Dictation requires the packaged Mercury.app with speech and microphone usage descriptions. Launch Mercury.app to use it.",
+        ));
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -1125,9 +1145,14 @@ mod wake_tests {
 
     #[test]
     fn spots_the_wake_phrase() {
-        assert!(super::wake_phrase("Hey, Hermes! What's up"));
-        assert!(super::wake_phrase("ok so hey hermes"));
-        assert!(!super::wake_phrase("Hermes is a Greek god"));
+        assert!(super::wake_phrase("Hey, Mercury! What's up"));
+        assert!(super::wake_phrase("ok so hey mercury"));
+        assert!(super::wake_phrase("HI, MERCURY"));
+        assert!(super::wake_phrase("hay Mercury"));
+        assert!(!super::wake_phrase("Mercury is a planet"));
+        assert!(!super::wake_phrase("Okay, Mercury"));
+        assert!(!super::wake_phrase("a mercury thermometer"));
+        assert!(!super::wake_phrase("hey mercuryish"));
         assert!(!super::wake_phrase("hey there"));
     }
 
@@ -1142,6 +1167,41 @@ mod wake_tests {
 #[cfg(test)]
 mod conversation_tests {
     use super::*;
+
+    #[test]
+    fn speech_availability_follows_the_installed_voice_list() {
+        let mut state = State::default();
+        let reason = state.speech_unavailable().expect("missing voices need an explanation");
+        #[cfg(target_os = "linux")]
+        assert!(reason.contains("eSpeak"));
+        #[cfg(target_os = "windows")]
+        assert!(reason.contains("Windows System.Speech"));
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        assert!(reason.contains("system speech voice"));
+        state.voices.push(Voice { id: "fixture".into(), name: "Fixture".into() });
+        assert_eq!(state.speech_unavailable(), None);
+    }
+
+    #[test]
+    fn permission_denials_end_only_the_current_authorization() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            for (signal, setting) in [
+                (Signal::SpeechPermission(false), "Speech Recognition"),
+                (Signal::MicrophonePermission(false), "Microphone"),
+            ] {
+                app.voice.authorizing = true;
+                app.voice.error = None;
+                let epoch = app.voice.epoch;
+                let _ = app.voice_update(Action::Signal(epoch.wrapping_sub(1), signal.clone()));
+                assert!(app.voice.authorizing && app.voice.error.is_none());
+                let _ = app.voice_update(Action::Signal(epoch, signal));
+                assert!(!app.voice.authorizing && !app.voice.recording);
+                let error = app.voice.error.as_deref().expect("explain the denied permission");
+                assert!(error.contains("permission was denied") && error.contains(setting), "{error}");
+            }
+        });
+    }
 
     #[test]
     fn saved_voice_settings_reject_invalid_values_individually() {
@@ -1168,7 +1228,7 @@ mod conversation_tests {
     #[test]
     fn native_wake_and_manual_dictation_start_the_intended_capture() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             app.voice.microphone = recorder::SILENT_MICROPHONE;
             app.voice.dictation_check = || Some("fixture dictation unavailable");
             let _ = app.voice_update(Action::Record);
@@ -1183,7 +1243,7 @@ mod conversation_tests {
             assert!(app.voice.input.is_none());
 
             app.banner = None;
-            let installed = hermes_engine::transcribe::installed(&Session::default_dir().unwrap());
+            let installed = mercury_engine::transcribe::installed(&Session::default_dir().unwrap());
             let _ = app.voice_update(Action::Record);
             assert_eq!(app.voice.epoch, idle_epoch.wrapping_add(1));
             assert!(app.voice.recording && !app.voice.wake_listening);
@@ -1210,7 +1270,7 @@ mod conversation_tests {
     #[test]
     fn speaking_yields_the_wake_listener_and_keeps_finished_dictation() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             app.voice.voices = vec![Voice { id: "v".into(), name: "Fixture".into() }];
             (app.voice.recording, app.voice.wake_listening, app.voice.transcript) = (true, true, "hey her".into());
             let _ = app.voice_update(Action::Speak("0:0".into(), String::new()));
@@ -1267,7 +1327,7 @@ mod conversation_tests {
     #[test]
     fn wake_settings_and_slash_command_work_without_opening_a_microphone() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             app.running = true;
             app.voice.preferences.wake_phrase = "!".into(); // Two independent gates prevent opening a microphone.
             assert!(crate::slash::run(&mut app, "/wake on").is_some());
@@ -1301,7 +1361,7 @@ mod conversation_tests {
     #[test]
     fn mic_failure_for_the_current_wake_session_starts_a_retry_delay() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             app.voice.wake_listening = true;
             let epoch = app.voice.epoch;
             let _ = app.voice_update(Action::Signal(epoch.wrapping_sub(1), Signal::Failure("old".into())));
@@ -1319,7 +1379,7 @@ mod conversation_tests {
     #[test]
     fn native_wake_command_does_not_send_or_replace_an_existing_draft() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             app.voice.preferences.wake_phrase = "Hey Jerry".into();
             app.voice.wake_listening = true;
             app.composer = iced::widget::text_editor::Content::with_text("Keep my draft.");
@@ -1336,7 +1396,7 @@ mod conversation_tests {
             assert!(!app.voice.wake_listening && !app.voice.conversation && !app.running);
 
             let directory = tempfile::tempdir().unwrap();
-            let file = hermes_engine::Attachment::capture_bytes(
+            let file = mercury_engine::Attachment::capture_bytes(
                 directory.path(), "notes.txt".into(), b"draft fixture",
             ).unwrap();
             for pending in [false, true] {
@@ -1379,7 +1439,7 @@ mod conversation_tests {
     #[test]
     fn empty_speech_preserves_a_typed_draft_and_revised_speech_resets_the_timer() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             app.composer = iced::widget::text_editor::Content::with_text("keep my draft");
             app.voice.conversation = true;
             app.voice.recording = true;

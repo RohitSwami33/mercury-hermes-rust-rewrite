@@ -34,7 +34,7 @@ define_class!(
                 let bytes = std::slice::from_raw_parts(bytes.cast::<u8>(), length);
                 let Ok(uri) = std::str::from_utf8(bytes) else { return };
                 if uri.as_bytes().contains(&0) { return; }
-                if let Ok(root) = hermes_engine::Session::default_dir() {
+                if let Ok(root) = mercury_engine::Session::default_dir() {
                     let _ = super::handoff_ipc::send(&root, uri);
                 }
             }));

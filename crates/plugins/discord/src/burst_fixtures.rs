@@ -86,7 +86,7 @@ async fn discord_coalesces_a_trusted_bot_burst_and_fences_replayed_authority() {
     assert_eq!(payload["content"], "answer human input");
     wait_reply(&gateway, "discord-message-746").await;
     assert_eq!(model.requests().len(), 2);
-    let db = hermes_engine::db::open(root.path()).unwrap();
+    let db = mercury_engine::db::open(root.path()).unwrap();
     let disposition = |id: &str| -> String {
         db.query_row(
             "SELECT disposition FROM messaging_ingress WHERE event=?1",

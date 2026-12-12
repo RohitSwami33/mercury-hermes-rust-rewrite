@@ -1148,7 +1148,7 @@ mod tests {
     impl TestRepo {
         fn new() -> Self {
             let directory = std::env::temp_dir().join(format!(
-                "hermes-git-test-{}-{}",
+                "mercury-git-test-{}-{}",
                 std::process::id(),
                 NEXT_REPO.fetch_add(1, Ordering::Relaxed)
             ));
@@ -1164,10 +1164,10 @@ mod tests {
                 .args(args)
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_AUTHOR_NAME", "Hermes Test")
-                .env("GIT_AUTHOR_EMAIL", "hermes-test@example.invalid")
-                .env("GIT_COMMITTER_NAME", "Hermes Test")
-                .env("GIT_COMMITTER_EMAIL", "hermes-test@example.invalid")
+                .env("GIT_AUTHOR_NAME", "Mercury Test")
+                .env("GIT_AUTHOR_EMAIL", "mercury-test@example.invalid")
+                .env("GIT_COMMITTER_NAME", "Mercury Test")
+                .env("GIT_COMMITTER_EMAIL", "mercury-test@example.invalid")
                 .output()
                 .unwrap();
             assert!(

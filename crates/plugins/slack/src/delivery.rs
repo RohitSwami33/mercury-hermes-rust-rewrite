@@ -14,7 +14,7 @@ use crate::{
     identity::{room as valid_room, ts},
     intake,
 };
-use hermes_gateway_core::messaging::{
+use mercury_gateway_core::messaging::{
     DeliveryBody, DeliveryIntent, DeliveryPart, DeliveryResult, Effect, EffectOperation,
     EffectVisibility, GatewayError, Ingress, Message, PreparationFailure, RetryScope, Room,
     SendAttempt, Sender, runtime::db, storage,
@@ -222,7 +222,7 @@ fn broadcast_granted(
         Ok(ingress
             .authorized_identity(policy, room, &sender)?
             .is_some_and(|(actor, kind)| {
-                kind == hermes_gateway_core::messaging::ActorKind::Person
+                kind == mercury_gateway_core::messaging::ActorKind::Person
                     && policy.grants_sender(&parent, &actor, false)
             }))
     })

@@ -2,7 +2,7 @@
 use super::*;
 use auth::{Access, error, protected};
 use axum::extract::Path as RoutePath;
-use hermes_library::{ArchiveFilter, SessionQuery, SessionSource};
+use mercury_library::{ArchiveFilter, SessionQuery, SessionSource};
 
 pub(super) fn profile_matches(shared: &Shared, profile: Option<&str>, allow_all: bool) -> bool {
     profile.is_none_or(|name| {
@@ -19,7 +19,7 @@ pub(super) async fn profiles(access: Access, State(shared): State<Arc<Shared>>) 
         Err(response) => return response,
     };
     // Counted as the profile list counts it: installed skills that are not turned off.
-    let skill_count = hermes_engine::skill_catalog::status(shared.library.root())
+    let skill_count = mercury_engine::skill_catalog::status(shared.library.root())
         .map_or(0, |skills| skills.installed.difference(&skills.disabled).count());
     let provider = shared.provider();
     protected_read(&shared, access.member(), revision, json!({"profiles":[{
@@ -94,7 +94,7 @@ fn source_for(summary: &SessionSummary, settings: &Settings) -> String {
         "cron".into()
     } else if settings.source.is_empty() {
         match &summary.source {
-            SessionSource::Hermes { .. } => "hermes",
+            SessionSource::Upstream { .. } => "hermes",
             SessionSource::Native | SessionSource::LegacyRust => "rust",
         }
         .into()
@@ -106,7 +106,7 @@ fn source_for(summary: &SessionSummary, settings: &Settings) -> String {
 /// A listed conversation before its transcript is read: everything the filters
 /// and paging need comes from the catalog and its settings.
 struct Candidate {
-    summary: hermes_library::SessionSummary,
+    summary: mercury_library::SessionSummary,
     settings: Settings,
     source: String,
     cwd: Option<PathBuf>,
@@ -206,7 +206,7 @@ fn candidates(
         let enough = match (min_messages, &session) {
             (0, _) => true,
             (_, Some(session)) => message_count(&lock(&session.view).history) >= min_messages,
-            (1, None) => hermes_engine::conversation_turns(&summary.directory).is_ok_and(|turns| turns > 0),
+            (1, None) => mercury_engine::conversation_turns(&summary.directory).is_ok_and(|turns| turns > 0),
             (_, None) => read_history(&summary.directory).is_ok_and(|history| message_count(&history) >= min_messages),
         };
         if enough {
@@ -567,9 +567,9 @@ mod listing_tests {
         let library = Library::open(root.path()).unwrap();
         let good = library.create_session(None,Some("Earlier healthy chat")).unwrap();
         let history = json!({"version":1,"turns":[turn("first"),turn("second")],"summary":{"through":1,"text":"first turn"}});
-        hermes_engine::restore_conversation(&good.directory,history).unwrap();
+        mercury_engine::restore_conversation(&good.directory,history).unwrap();
         let later = library.create_session(None,Some("Latest chat")).unwrap();
-        hermes_engine::restore_conversation(&later.directory,json!({"version":1,"turns":[turn("latest")]})).unwrap();
+        mercury_engine::restore_conversation(&later.directory,json!({"version":1,"turns":[turn("latest")]})).unwrap();
         library.set_session_flags(&later.id,None,Some(true)).unwrap();
         let config = || GatewayConfig::new(root.path(), Config { base_url:"http://127.0.0.1:1/v1".into(), model:"test".into(),api_key:String::new(), ..Default::default() });
         let gateway = Gateway::start(config()).await.unwrap();
@@ -588,7 +588,7 @@ mod listing_tests {
         assert_eq!(earlier["messages"][0]["row_id"], 3);
         assert_eq!(earlier["pagination"]["has_more"], false);
         assert_eq!(get(&format!("{active}&offset=2")).await["messages"], json!([]));
-        let db=hermes_engine::db::open(root.path()).unwrap();
+        let db=mercury_engine::db::open(root.path()).unwrap();
         let key = format!("sessions/{}",later.id);
         assert_eq!(db.execute("UPDATE conversations SET summary='{' WHERE id=?1",[key]).unwrap(),1);
         drop(db);
@@ -600,11 +600,11 @@ mod listing_tests {
         gateway.shutdown().await.unwrap();
     }
 
-    fn turn(prompt: &str) -> hermes_engine::Turn {
-        hermes_engine::Turn { message_times: vec![],
+    fn turn(prompt: &str) -> mercury_engine::Turn {
+        mercury_engine::Turn { message_times: vec![],
             prompt: prompt.into(), context: String::new(), attachments: vec![], model: "fixture".into(),
             entries: vec![Entry::Assistant { continuation: None, text: format!("re: {prompt}"), calls: vec![] }],
-            status: hermes_engine::Status::Complete,
+            status: mercury_engine::Status::Complete,
         }
     }
 
@@ -635,13 +635,24 @@ mod listing_tests {
         source.execute("UPDATE messages SET display_metadata=?1 WHERE id=5", [serde_json::to_string(&hidden).unwrap()]).unwrap();
         drop(source);
         let library = Library::open(root.path().join("native")).unwrap();
-        let imported = library.import_hermes(&hermes_library::HermesHistory::open(&source_path).unwrap(), "original", None).unwrap();
+        let imported = library.import_upstream(&mercury_library::UpstreamHistory::open(&source_path).unwrap(), "original", None).unwrap();
         assert_eq!(imported.imported_messages, 8);
         let fallback = epoch_time(&imported.session.created_at);
         let gateway = Gateway::start(GatewayConfig::new(library.root(), Config {
             base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(),
             ..Default::default()
         })).await.unwrap();
+        for (filter, count) in [("source=hermes", 1), ("sources=cli,hermes", 1), ("exclude_sources=hermes", 0)] {
+            let page = reqwest::Client::new()
+                .get(format!("{}/api/sessions?{filter}", gateway.http_url()))
+                .bearer_auth(gateway.token()).send().await.unwrap().error_for_status().unwrap()
+                .json::<Value>().await.unwrap();
+            assert_eq!(page["total"], count, "{filter}");
+            if count == 1 {
+                assert_eq!(page["sessions"][0]["id"], imported.session.id);
+                assert_eq!(page["sessions"][0]["source"], "hermes");
+            }
+        }
         let response = reqwest::Client::new()
             .get(format!("{}/api/sessions/{}/messages", gateway.http_url(), imported.session.id))
             .bearer_auth(gateway.token()).send().await.unwrap();
@@ -663,18 +674,18 @@ mod listing_tests {
     #[tokio::test]
     async fn a_restored_chat_shows_when_each_message_was_sent_and_a_damaged_one_blocks_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let library = hermes_library::Library::open(dir.path()).unwrap();
+        let library = mercury_library::Library::open(dir.path()).unwrap();
         let restored = library.create_session(None, Some("Restored")).unwrap();
         let mut history = serde_json::to_value(History::default()).unwrap();
         history["turns"] = json!([turn("earlier"), turn("later")]);
         history["authority"] = json!({"version":1,"generation":0,"receipts":[],"restored_times":{"0":1_600_000_000_000_000_000_i64,"1":1_700_000_000_000_000_000_i64}});
-        hermes_engine::restore_conversation(&restored.directory, history).unwrap();
+        mercury_engine::restore_conversation(&restored.directory, history).unwrap();
         // A chat whose gateway state cannot be read must not stop the gateway from starting.
         let damaged = library.create_session(None, Some("Damaged")).unwrap();
         let mut broken = serde_json::to_value(History::default()).unwrap();
         broken["authority"] = json!({"version":1,"generation":0,"receipts":"unreadable"});
-        hermes_engine::restore_conversation(&damaged.directory, broken).unwrap();
-        let gateway = Gateway::start(GatewayConfig::new(dir.path(), hermes_engine::Config {
+        mercury_engine::restore_conversation(&damaged.directory, broken).unwrap();
+        let gateway = Gateway::start(GatewayConfig::new(dir.path(), mercury_engine::Config {
             base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(),
             ..Default::default()
         })).await.unwrap();
@@ -692,7 +703,7 @@ mod listing_tests {
         let store = |directory: &Path, turns: usize, prefix: &str| {
             let mut history = History::default();
             history.turns.extend((0..turns).map(|n| turn(&format!("{prefix} {n}"))));
-            hermes_engine::restore_conversation(directory, serde_json::to_value(&history).unwrap()).unwrap();
+            mercury_engine::restore_conversation(directory, serde_json::to_value(&history).unwrap()).unwrap();
         };
         let chat = library.create_session(None, Some("Long")).unwrap();
         store(&chat.directory, 4, "prompt");
@@ -734,16 +745,16 @@ mod listing_tests {
     #[tokio::test]
     async fn listings_filter_and_page_without_reading_every_transcript() {
         let dir = tempfile::tempdir().unwrap();
-        let library = hermes_library::Library::open(dir.path()).unwrap();
+        let library = mercury_library::Library::open(dir.path()).unwrap();
         let mut ids = Vec::new();
         for (title, turns) in [("one", 1), ("empty", 0), ("two", 2), ("three", 1)] {
             let chat = library.create_session(None, Some(title)).unwrap();
             let mut history = History::default();
             history.turns.extend((0..turns).map(|n| turn(&format!("{title} {n}"))));
-            hermes_engine::restore_conversation(&chat.directory, serde_json::to_value(&history).unwrap()).unwrap();
+            mercury_engine::restore_conversation(&chat.directory, serde_json::to_value(&history).unwrap()).unwrap();
             ids.push(chat.id);
         }
-        let gateway = Gateway::start(GatewayConfig::new(dir.path(), hermes_engine::Config {
+        let gateway = Gateway::start(GatewayConfig::new(dir.path(), mercury_engine::Config {
             kind: Default::default(),
             commandcode_env_zdr: None,
             cliproxyapi: None,

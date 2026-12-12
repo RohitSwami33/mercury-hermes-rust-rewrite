@@ -1,7 +1,7 @@
 //! Recoverable handoff between the locked transcript, memory owner and project catalog.
 use super::*;
 use governed_memory::ProtectedRoute;
-use hermes_library::memory_plugin::MoveReceipt;
+use mercury_library::memory_plugin::MoveReceipt;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct MovedSource {
@@ -258,7 +258,7 @@ impl Shared {
                                 .operate_protected(
                                     from,
                                     login,
-                                    hermes_reliquary_plugin::GovernedRelOperation::MoveSource {
+                                    mercury_reliquary_plugin::GovernedRelOperation::MoveSource {
                                         source_identity: from.source_identity(),
                                         destination: to.target(),
                                         conversation: summary.id.clone(),

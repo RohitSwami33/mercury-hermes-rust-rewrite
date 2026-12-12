@@ -1,7 +1,7 @@
 //! Profile-level methods of the published gateway contract, over the native library.
 //! Most reads need a native session. Changes need the private local client.
 use super::*;
-use hermes_engine::{bot_desktop, cron, free_tier::{self, FreeTier}, plugins, settings::ProfileSettings, skill_catalog, tools};
+use mercury_engine::{bot_desktop, cron, free_tier::{self, FreeTier}, plugins, settings::ProfileSettings, skill_catalog, tools};
 
 pub(super) const METHODS: &[&str] = &[
     "agents.list",
@@ -321,7 +321,7 @@ fn verification_scope(command: &str) -> &'static str {
 /// recorded exit code proves a check ran, paired by call id with their result.
 /// Returns the contract evidence row and when that entry was recorded.
 fn verification_evidence(
-    turns: &[hermes_engine::Turn],
+    turns: &[mercury_engine::Turn],
     session_id: &str,
     root: &std::path::Path,
 ) -> Option<(Value, Option<chrono::DateTime<chrono::Utc>>)> {
@@ -410,7 +410,7 @@ fn verification_evidence(
 fn verification_document(
     root: Option<PathBuf>,
     sid: Option<String>,
-    turns: Result<Option<Vec<hermes_engine::Turn>>, anyhow::Error>,
+    turns: Result<Option<Vec<mercury_engine::Turn>>, anyhow::Error>,
     profile_root: PathBuf,
 ) -> Value {
     let unknown = || json!({"status": "unknown", "evidence": null});
@@ -438,7 +438,7 @@ fn verification_document(
     let mut last_edit: Option<chrono::DateTime<chrono::Utc>> = None;
     if sid.is_some()
         && settings.checkpoints_enabled
-        && let Ok(store) = hermes_engine::checkpoint::Store::open(&profile_root, settings.checkpoint_max_snapshots)
+        && let Ok(store) = mercury_engine::checkpoint::Store::open(&profile_root, settings.checkpoint_max_snapshots)
         && let Ok(summaries) = store.list()
     {
         let mut paths: Vec<String> = Vec::new();
@@ -499,9 +499,9 @@ impl Shared {
     /// What the free tier needs to know about this profile: a Nous sign-in, or another provider.
     fn free_tier_install(&self) -> free_tier::Install {
         let provider = self.provider();
-        let portal = hermes_engine::portal::is_portal(&provider.base_url);
+        let portal = mercury_engine::portal::is_portal(&provider.base_url);
         free_tier::Install {
-            signed_in: hermes_engine::portal::is_available(),
+            signed_in: mercury_engine::portal::is_available(),
             provider_configured: !portal || !provider.api_key.is_empty(),
         }
     }
@@ -531,7 +531,7 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + '
 // Native CLIProxyAPI loads read this same file on demand. Keep only the
 // last reload's fingerprints for the per-profile change count.
 fn dotenv_fingerprints(root: &Path) -> HashMap<String, ring::digest::Digest> {
-    hermes_engine::shell::dotenv_values(root).into_iter()
+    mercury_engine::shell::dotenv_values(root).into_iter()
         .filter(|(_, value)| !value.contains('\0'))
         .map(|(key, value)| (key, ring::digest::digest(&ring::digest::SHA256, value.as_bytes())))
         .collect()
@@ -544,22 +544,22 @@ fn plugin_records(root: &Path) -> Result<Vec<(plugins::Installed, plugins::Prove
     }).collect())
 }
 
-pub(super) async fn model_choices(config: hermes_engine::Config) -> (Vec<String>, Option<String>) {
+pub(super) async fn model_choices(config: mercury_engine::Config) -> (Vec<String>, Option<String>) {
     match listed_models(config.clone(), false).await {
         Ok(models) => (models.into_iter().filter(|model| !model.group_only).map(|model| model.id).collect(), None),
         Err(error) => (vec![config.model], Some(format!("{error:#}"))),
     }
 }
 
-async fn listed_models(config: hermes_engine::Config, refresh: bool) -> Result<Vec<hermes_engine::models::Model>> {
-    hermes_engine::models::list_catalog(config, refresh).await
+async fn listed_models(config: mercury_engine::Config, refresh: bool) -> Result<Vec<mercury_engine::models::Model>> {
+    mercury_engine::models::list_catalog(config, refresh).await
 }
 
 fn epoch(stamp: &str) -> f64 {
     chrono::DateTime::parse_from_rfc3339(stamp).map_or(0.0, |at| at.timestamp_millis() as f64 / 1000.0)
 }
 
-fn project(value: &hermes_library::Project) -> Value {
+fn project(value: &mercury_library::Project) -> Value {
     let slug: String = value.name.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
     json!({"id":value.id, "slug":slug, "name":value.name, "primary_path":value.path, "archived":value.archived, "created_at":0,
         "folders":[{"path":value.path}]})
@@ -571,13 +571,13 @@ fn tokens(bytes: usize) -> usize {
 }
 
 /// Session/message counts in the last `days` days, as `insights.get` reports them.
-fn insights_counts(library: &hermes_library::Library, days: u64) -> Result<(usize, usize)> {
+fn insights_counts(library: &mercury_library::Library, days: u64) -> Result<(usize, usize)> {
     let since = (chrono::Utc::now() - chrono::Duration::days(days as i64)).timestamp() as f64;
     let recent: Vec<_> = library.sessions(None)?.into_iter().filter(|s| epoch(s.recency()) >= since).collect();
     // Only the messages sent in the period count, not every message of a chat that
     // was active in it.
     let messages: usize = recent.iter().filter_map(|s| {
-        let (history, authority) = hermes_engine::read_conversation(&s.directory).ok()?;
+        let (history, authority) = mercury_engine::read_conversation(&s.directory).ok()?;
         let sent = turn_times(authority.as_ref());
         Some(history.turns.iter().enumerate()
             // A turn saved without its time is no older than its chat.
@@ -1055,7 +1055,7 @@ fn bot_write_reply(base: &Path, envelope_id: &str, reply: &str, error: &str, rea
     if !bot_reply_id_valid(envelope_id) {
         anyhow::bail!("invalid envelope id: {envelope_id:?}");
     }
-    hermes_engine::bot_relay::write_reply(base, envelope_id, reply, error, reason)
+    mercury_engine::bot_relay::write_reply(base, envelope_id, reply, error, reason)
 }
 
 fn bot_normalize_roster_row(row: &Value) -> Option<Value> {
@@ -1235,8 +1235,8 @@ fn bot_write_delivery(target_home: &Path, target_name: &str, target_handle: &str
     // profile is re-stamped with the resolved folder id. No author is minted
     // unless params carry one: Mercury derives no authenticated sender
     // identity for relay callers. The envelope+receipt format is shared with
-    // the engine's message_agent tool via hermes_engine::bot_relay.
-    hermes_engine::bot_relay::write_delivery(target_home, target_name, target_handle, sender, id, message, params)
+    // the engine's message_agent tool via mercury_engine::bot_relay.
+    mercury_engine::bot_relay::write_delivery(target_home, target_name, target_handle, sender, id, message, params)
 }
 
 fn bot_list_sender_deliveries(profiles: &[(String, PathBuf, bool)], sender: &str) -> Vec<Value> {
@@ -1442,7 +1442,7 @@ fn toolsets(settings: &ProfileSettings) -> Vec<Value> {
         "enabled":settings.tool_enabled(names[0]),"tools":names}));
     #[cfg(feature = "warlock")]
     let groups = groups.chain(std::iter::once({
-        let names = hermes_engine::warlock_tool_specs()
+        let names = mercury_engine::warlock_tool_specs()
             .filter_map(|spec| spec["function"]["name"].as_str().map(str::to_owned))
             .collect::<Vec<_>>();
         json!({"name":"warlock","description":"Index and investigate the project with Warlock",

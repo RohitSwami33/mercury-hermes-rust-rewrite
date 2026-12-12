@@ -2,7 +2,7 @@
 
 use super::memory::regular_file;
 use anyhow::{Context, Result, ensure};
-use hermes_engine::{
+use mercury_engine::{
     inference::InferenceTarget, settings::ProfileSettings,
 };
 use std::{fs::OpenOptions, path::Path};
@@ -75,7 +75,7 @@ pub fn save_switchboard_config(
             let target = InferenceTarget::parse(&route.endpoint)?;
             ensure!(
                 *slot != ModelSlot::Embedding || matches!(&target, InferenceTarget::Endpoint(_)),
-                "Select a saved Hermes endpoint for embeddings"
+                "Select a saved Mercury endpoint for embeddings"
             );
             if let InferenceTarget::Endpoint(_) = target {
                 let saved = target.resolve(home, None, route.model.as_deref())?;
@@ -93,7 +93,7 @@ pub fn save_switchboard_config(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hermes_engine::{Config, credentials::EndpointStore};
+    use mercury_engine::{Config, credentials::EndpointStore};
     use serde_json::json;
 
     #[test]
@@ -102,7 +102,7 @@ mod tests {
         let home = temp.path();
         EndpointStore::open(&home.join("providers")).unwrap().save(
             Some("proxy"), "Proxy", &Config {
-                kind: hermes_engine::ProviderKind::CliProxyApi,
+                kind: mercury_engine::ProviderKind::CliProxyApi,
                 base_url: "http://127.0.0.1:8317/v1".into(),
                 model: "model".into(),
                 api_key: "fixture-key".into(),
@@ -142,7 +142,7 @@ mod tests {
                     cliproxyapi: None,
                     base_url: "http://127.0.0.1:3150/v1".into(),
                     model: "old-model".into(),
-                    api_key: "existing-hermes-fixture-key".into(),
+                    api_key: "existing-mercury-fixture-key".into(),
                 },
             )
             .unwrap();
@@ -178,7 +178,7 @@ mod tests {
         );
         let stored = std::fs::read(home.join("reliquary.cfg")).unwrap();
         assert!(stored.starts_with(b"CVCFG\0\r\n"));
-        assert!(!String::from_utf8_lossy(&stored).contains("existing-hermes-fixture-key"));
+        assert!(!String::from_utf8_lossy(&stored).contains("existing-mercury-fixture-key"));
 
         save_switchboard_config(home, &[(ModelSlot::Embedding, None)]).unwrap();
         assert!(

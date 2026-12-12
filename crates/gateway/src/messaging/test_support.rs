@@ -11,7 +11,7 @@ use axum::{
     routing::post,
 };
 use futures_util::{StreamExt, stream};
-use hermes_engine::{CancellationToken, Config};
+use mercury_engine::{CancellationToken, Config};
 use serde_json::{Value, json};
 use std::{
     convert::Infallible,
@@ -31,7 +31,7 @@ struct ModelState {
     waiting_reply: Arc<Mutex<String>>,
 }
 
-pub fn set_telegram_transport(config: &mut GatewayConfig, transport: Arc<dyn hermes_telegram::Transport>) {
+pub fn set_telegram_transport(config: &mut GatewayConfig, transport: Arc<dyn mercury_telegram::Transport>) {
     config.telegram_transport = Some(transport);
 }
 
