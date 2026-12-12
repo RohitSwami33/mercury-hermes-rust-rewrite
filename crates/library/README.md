@@ -106,6 +106,10 @@ The branch records where it came from. `branch_origin(id)` returns the parent an
 
 The gateway uses `Library::branch_session_keyed(source_id, title, count, request_key)`. An omitted or zero count copies the whole transcript. A positive count selects the first turns with a prompt, transcript entries, or attachments. Retrying with the same source and request key returns the published branch. Use a new request key if an earlier attempt left an unpublished branch directory. Supply a title if the automatic numeric suffix has reached its limit.
 
+## Move a conversation
+
+`Library::move_session(id, project)` moves a stored conversation into another project, or out of every project with `None`. Only the catalog's project reference changes: the conversation directory, transcript, attachments, title, creation and activity times and branch lineage stay as they were, so a moved chat keeps its own files and its place in the sidebar. `workspace_for_session(id)` answers the destination project's folder afterwards, so a closed chat runs in that workspace and reads its project instruction files when it is opened again. A bot chat belongs to its roster and is refused, as is a destination the catalog does not have.
+
 ## Roster transcripts
 
 Creating a named profile reports an occupied name when another profile owns the destination. A storage failure such as denied write access includes the operating system error.
@@ -238,7 +242,7 @@ kept and nothing is duplicated. Credentials remain in `pending`.
 - Legacy unmarked compression forks and advanced upstream display/checkpoint
   reconstruction can differ from upstream's full presentation layer. The raw
   archive preserves the selected lineage for inspection.
-- Project removal and project moves remain follow-up work.
+- Project removal remains follow-up work.
 
 ## Run the tests
 

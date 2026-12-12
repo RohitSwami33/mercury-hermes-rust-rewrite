@@ -9,6 +9,7 @@ pub mod owner;
 pub mod replay;
 pub mod stock_plugins;
 mod memory_capture;
+mod memory_move;
 mod profile_memory;
 mod governed_memory;
 mod python_history;
@@ -161,6 +162,7 @@ pub const METHODS: &[&str] = &[
     "session.control",
     "session.control.read",
     "catalog.session.set",
+    "catalog.session.move",
     "catalog.session.move_pin",
     "catalog.session.delete",
     "catalog.bot.delete",
@@ -943,6 +945,10 @@ impl Settings {
     }
 
     fn read(dir: &Path) -> Result<Self> {
+        ensure!(!memory_move::pending(dir)?, "Conversation move pending. Retry moving it to the same project.");
+        Self::read_for_move(dir)
+    }
+    fn read_for_move(dir: &Path) -> Result<Self> {
         match File::open(dir.join("gateway.json")) {
             Ok(file) => serde_json::from_reader(file).context("Invalid gateway session settings"),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
@@ -1965,8 +1971,21 @@ impl Shared {
                     let status = if let Some(capture) = receipt.capture.as_ref().filter(|capture| capture.memory_retention == Some(retention)) {
                         let summary = lock(&session.summary).clone();
                         let selected = self.selected_memory_for(&summary).await;
-                        selected.memory_retention_status(&capture.binding, &sid, retention.request_id)
-                            .unwrap_or(Some(json!({"status":"unavailable","reason":"source_unavailable"})))
+                        let active = lock(&session.view)
+                            .authority
+                            .source_moves
+                            .last()
+                            .and_then(|m| m.binding.clone())
+                            .filter(|_| capture.receipt.is_some());
+                        selected
+                            .memory_retention_status(
+                                active.as_ref().unwrap_or(&capture.binding),
+                                &sid,
+                                retention.request_id,
+                            )
+                            .unwrap_or(Some(
+                                json!({"status":"unavailable","reason":"source_unavailable"}),
+                            ))
                             .unwrap_or_else(|| json!({"status":"pending_source"}))
                     } else if receipt.status == "terminal" {
                         json!({"status":"unavailable","reason":"source_unavailable"})
@@ -1981,7 +2000,7 @@ impl Shared {
                 self.interrupt(params, peer, method == "prompt.cancel")
                     .await
             }
-            "catalog.session.set" | "catalog.session.move_pin" | "catalog.session.delete" | "catalog.archive_inactive" | "catalog.bot.delete" => self.catalog_edit(method,params,peer).await,
+            "catalog.session.set" | "catalog.session.move" | "catalog.session.move_pin" | "catalog.session.delete" | "catalog.archive_inactive" | "catalog.bot.delete" => self.catalog_edit(method,params,peer).await,
             "plugins.memory.sync" => self.sync_memory_plugin(peer).await,
             "plugins.memory.archive_search" => self.user_archive_search(params, peer).await,
             #[cfg(feature = "reliquary")]

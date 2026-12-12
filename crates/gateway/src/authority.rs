@@ -248,6 +248,8 @@ pub(super) struct Authority {
     pub(super) loop_mutations: VecDeque<LoopMutation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) source_rewinds: Vec<memory_capture::CommittedRewind>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) source_moves: Vec<memory_move::MovedSource>,
     #[serde(default)]
     imported_queue: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -269,6 +271,7 @@ impl Default for Authority {
             session_loop: None,
             loop_mutations: VecDeque::new(),
             source_rewinds: Vec::new(),
+            source_moves: Vec::new(),
             imported_queue: false,
             staged: BTreeMap::new(),
             restored_times: BTreeMap::new(),

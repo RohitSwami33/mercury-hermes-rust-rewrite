@@ -203,7 +203,7 @@ impl NativeSlot {
 
 #[derive(Default)]
 pub(super) struct Selected {
-    native: Option<Arc<dyn MemoryStore>>,
+    pub(super) native: Option<Arc<dyn MemoryStore>>,
 }
 
 impl Shared {

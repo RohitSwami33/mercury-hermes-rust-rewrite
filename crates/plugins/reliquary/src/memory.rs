@@ -13,7 +13,7 @@ use hermes_engine::{
 };
 use hermes_library::{
     Project, SessionSource, SessionSummary,
-    memory_plugin::{MemorySources, MemoryStore, MemoryTurn, UserArchiveHit},
+    memory_plugin::{MemorySources, MemoryStore, MemoryTurn, MoveReceipt, UserArchiveHit},
 };
 use reliquary_memory::{
     ActivePhyRecall, CapabilityRouter, EgoWorkerHandle, Gateway, HermesCopiedEcho,
@@ -148,6 +148,7 @@ pub(super) struct EmbeddedMemory {
     jobs: Mutex<BTreeMap<OwnerId, (String, OwnerProcessingJob)>>,
     embeddings: Mutex<()>,
     source_index: Mutex<()>,
+    move_authority: Instance,
     // The stock host takes the same lease. Drop after dropping the instances.
     _lease: File,
 }
@@ -273,6 +274,15 @@ impl EmbeddedMemory {
             });
             tokens.insert(id, (token, manager));
         }
+        // The move-only credential stays private to the committed source adapter.
+        let move_token = Uuid::new_v4().simple().to_string();
+        credentials.push(HostCredentialBinding::new(
+            &topology.principal_id,
+            &move_token,
+            tokens.iter().filter(|(_, (_, manager))| manager.is_some())
+                .map(|(owner, _)| OwnerGrant::OperateRel(*owner))
+                .chain([OwnerGrant::ViewPhylactery(phy)]),
+        ));
         let notice_token = Uuid::new_v4().simple().to_string();
         let notice_grants = tokens
             .keys()
@@ -379,6 +389,7 @@ impl EmbeddedMemory {
             jobs: Mutex::new(BTreeMap::new()),
             embeddings: Mutex::new(()),
             source_index: Mutex::new(()),
+            move_authority: adapter.authenticate(&move_token)?,
             _lease: lease,
         })
     }
@@ -545,6 +556,20 @@ impl EmbeddedMemory {
         Ok(Some(hosted.runtime))
     }
 
+    // A move can be the first operation to populate a project index.
+    // Carry the verified provider identity before Core admits any vector rows.
+    fn bind_move_embeddings(&self, from: &CaptureBinding, to: &CaptureBinding) -> Result<()> {
+        let (source, reader) = self.route(from)?;
+        let (destination, target) = self.route(to)?;
+        if source == destination || !reader.has_active_vectors(source)? {
+            return Ok(());
+        }
+        let path = self.directory.join("embedding-identities-v1").join(format!("{source}.json"));
+        let recorded: super::hosted::EmbeddingIdentity =
+            read_state(regular_file(&path)?.context("Missing source embedding identity")?)?;
+        self.check_embedding_identity(destination, target, &recorded)
+    }
+
     fn check_embedding_identity(
         &self,
         owner: OwnerId,
@@ -674,8 +699,10 @@ impl EmbeddedMemory {
         };
         let removed = self.with_copied_source_owner(owner, |instance| {
             self.stop_before_removal(owner, instance, source, config)?;
-            if let Some(status) = instance.native_import_status(owner, &source.import_id)? {
-                if status.source_key != hex(&source.source_sha256) || status.receipt_digest.is_none() {
+            let moved = source.import_id.starts_with("move:");
+            let status = if moved { None } else { instance.native_import_status(owner, &source.import_id)? };
+            if moved || status.is_some() {
+                if status.is_some_and(|s| s.source_key != hex(&source.source_sha256) || s.receipt_digest.is_none()) {
                     return Ok(false);
                 }
                 let scope = HermesCopyScope::new(self.profile_id.clone(), source.session_id.clone())?;
@@ -737,6 +764,7 @@ impl EmbeddedMemory {
         config: &Config,
     ) -> Result<()> {
         let import_id = source.latest_import.as_deref().unwrap_or(&source.import_id);
+        if import_id.starts_with("move:") { return Ok(()); }
         let Some(status) = instance.native_import_status(owner, import_id)? else {
             return Ok(());
         };
@@ -1257,6 +1285,113 @@ impl MemoryStore for EmbeddedMemory {
         Ok(unfinished)
     }
 
+    fn check_move_source(&self, from:&CaptureBinding, to:&CaptureBinding, session_id:&str) -> Result<()> {
+        self.route(from)?;
+        self.route(to)?;
+        let _guard = self.source_index.lock().expect("memory source index lock");
+        let path = self.source_path(session_id)?;
+        let state: CopiedSource = read_state(regular_file(&path)?.context("Missing copied source")?)?;
+        ensure!(state.binding == *from && state.session_id == session_id && !state.terminal
+            && !state.tombstoned && regular_file(&path.with_extension("terminal"))?.is_none(),
+            "Memory source has changed owners or was withdrawn");
+        self.bind_move_embeddings(from, to)
+    }
+
+    fn move_source(
+        &self,
+        from: &CaptureBinding,
+        to: &CaptureBinding,
+        session_id: &str,
+        head: [u8; 32],
+        move_id: &str,
+    ) -> Result<MoveReceipt> {
+        let _guard = self.source_index.lock().expect("memory source index lock");
+        let (source, _) = self.route(from)?;
+        let (destination, _) = self.route(to)?;
+        let path = self.source_path(session_id)?;
+        let mut saved: CopiedSource = read_state(regular_file(&path)?.context("Missing copied source")?)?;
+        ensure!(
+            saved.session_id == session_id && !saved.terminal && !saved.tombstoned
+                && regular_file(&path.with_extension("terminal"))?.is_none(),
+            "Memory source has been withdrawn"
+        );
+        let receipt_id = format!("move:{move_id}");
+        if saved.binding == *to && saved.import_id == receipt_id {
+            let scope = HermesCopyScope::new(self.profile_id.clone(), session_id.to_owned())?;
+            let proof =
+                self.move_authority
+                    .move_hermes_copy(source, destination, &scope, head, move_id)?;
+            ensure!(
+                proof.resulting_head == saved.source_sha256,
+                "Saved move receipt changed"
+            );
+            return Ok(MoveReceipt {
+                resulting_head: proof.resulting_head,
+                source_work: proof.source_work,
+                destination_work: proof.destination_work,
+                work_phy: proof.work_phy,
+            });
+        }
+        ensure!(saved.binding == *from || (source == destination && saved.binding == *to),
+            "Memory source has changed owners");
+        let next = if source == destination {
+            MoveReceipt::unchanged(head)
+        } else {
+            let scope = HermesCopyScope::new(self.profile_id.clone(), session_id.to_owned())?;
+            self.bind_move_embeddings(from, to)?;
+            let receipt = self.move_authority.move_hermes_copy(source, destination, &scope, head, move_id)?;
+            saved.import_id = receipt_id;
+            saved.latest_import = None;
+            saved.source_sha256 = receipt.resulting_head;
+            MoveReceipt {
+                resulting_head: receipt.resulting_head,
+                source_work: receipt.source_work,
+                destination_work: receipt.destination_work,
+                work_phy: receipt.work_phy,
+            }
+        };
+        saved.binding = to.clone();
+        save_state(&path, &saved, true)?;
+        Ok(next)
+    }
+
+    fn resume_move(
+        &self,
+        binding: &CaptureBinding,
+        phy: Option<[u8; 16]>,
+        move_id: &str,
+        route: &ProviderRoute,
+    ) -> Result<bool> {
+        let (owner, instance) = self.route(binding)?;
+        let destination = phy.map(OwnerId::from_bytes);
+        ensure!(
+            destination.is_none() || destination == self.retention_phy,
+            "Transferred private owner is unavailable"
+        );
+        let key = format!("move:{move_id}");
+        let mut jobs = self.jobs.lock().expect("memory jobs lock");
+        if jobs.get(&owner).is_some_and(|(_, job)| !job.is_finished()) {
+            return Ok(false);
+        }
+        if let Some((name, job)) = jobs.remove(&owner) {
+            let report = job.join();
+            if name == key
+                && report.is_ok_and(|r| r.state == reliquary_memory::ProcessingState::Ready)
+            {
+                return Ok(true);
+            }
+        }
+        if let Some(runtime) = self.runtime_on_route(owner, instance, route)? {
+            let job = instance.start_processing(
+                owner,
+                &runtime,
+                ProcessOptions { destination, ..ProcessOptions::default() },
+            )?;
+            jobs.insert(owner, (key, job));
+        }
+        Ok(false)
+    }
+
     fn rewind_source(
         &self,
         binding: &CaptureBinding,
@@ -1482,13 +1617,41 @@ mod tests {
         assert!(memory.archive_source_visible(&copied,&projects,None,true));
     }
 
-    #[test]
-    fn cleanup_after_switching_topologies_deletes_the_original_copied_archive() {
+    fn copy_chat(memory: &EmbeddedMemory, library: &hermes_library::Library) -> (CopiedSource, String) {
+        // Unnamed empty chats can be reused, but each import here needs its own source.
+        let chat = library.create_session(None, Some("Copied conversation")).unwrap();
+        let binding = memory.binding_for_new_session(&chat).unwrap().unwrap();
+        let (owner, instance) = memory.route(&binding).unwrap();
+        let turn = Turn {
+            message_times: vec![],
+            prompt: format!("Temporary note for {}", chat.id),
+            entries: vec![Entry::Assistant { continuation: None, text: "Noted".into(), calls: vec![] }],
+            status: Status::Complete,
+            model: "fixture".into(),
+            attachments: vec![],
+            context: String::new(),
+        };
+        let capture = PendingMemoryCapture::new(&binding, &chat.id, "admission", 1, 0, 10, 11, &turn).unwrap();
+        let message = capture.verified_rows(&turn).unwrap()[0].message_uid.clone();
+        let imported = memory.stage(&capture, &turn, None).unwrap();
+        let (runtime, _) = fixture_runtime();
+        let report = instance.process_and_drain(owner, &runtime, ProcessOptions {
+            import_id: Some(imported.import_id.clone()), destination: None, max_episodes: 1,
+        }).unwrap();
+        assert_eq!(report.state, reliquary_memory::ProcessingState::Ready, "{report:?}");
+        let status = instance.native_import_status(owner, &imported.import_id).unwrap().unwrap();
+        assert_eq!(status.state, NativeImportState::Completed);
+        assert!(status.receipt_digest.is_some());
+        let path = memory.source_path(&chat.id).unwrap();
+        (read_state(File::open(path).unwrap()).unwrap(), message)
+    }
+
+    fn fixture_runtime() -> (reliquary_memory::ConfiguredRuntime, Arc<std::sync::atomic::AtomicUsize>) {
         use reliquary_memory::{ConfiguredRuntime, EmbeddingEndpoint, EmbeddingEndpointError, EmbeddingNormalization,
             GeneralEndpoint, GeneralEndpointError, HostedEmbeddingInputSemantics, HostedInferenceIdentity, SwitchboardEmbeddingMode};
         use std::sync::atomic::{AtomicUsize, Ordering};
         #[derive(Default)]
-        struct Endpoint(AtomicUsize);
+        struct Endpoint(Arc<AtomicUsize>);
         impl GeneralEndpoint for Endpoint {
             fn model(&self) -> &str { "fixture" }
             fn complete_json(&self, _: &str, _: &str, name: &str, schema: &serde_json::Value) -> std::result::Result<serde_json::Value, GeneralEndpointError> {
@@ -1519,6 +1682,61 @@ mod tests {
         let identity = HostedInferenceIdentity::new("fixture","fixture","fixture","fixture",2,
             HostedEmbeddingInputSemantics::Shared,EmbeddingNormalization::None).unwrap();
         let runtime = ConfiguredRuntime::hosted(endpoint.clone(),endpoint.clone(),identity).unwrap();
+        (runtime, endpoint.0.clone())
+    }
+
+    #[test]
+    fn moving_vectors_requires_the_same_embedding_identity_at_both_owners() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let library = hermes_library::Library::open(temp.path().join("profile"))?;
+        let workspace = temp.path().join("workspace");
+        fs::create_dir(&workspace)?;
+        let project = library.add_project(&workspace)?;
+        let memory = crate::storage::open(&library, "default", true)?.unwrap();
+        let mut chat = library.create_session(None, None)?;
+        let from = memory.binding_for_new_session(&chat)?.unwrap();
+        chat.project_id = Some(project.id);
+        let to = memory.binding_for_new_session(&chat)?.unwrap();
+        let (source, reader) = memory.route(&from)?;
+        let (destination, _) = memory.route(&to)?;
+        assert_ne!(source, destination);
+        // No vectors means there is no embedding identity to copy.
+        memory.bind_move_embeddings(&from, &to)?;
+
+        let token = "move-vector-fixture-management-token";
+        let (auth, _) = TrustedHostAdmission::new([HostCredentialBinding::new(
+            &from.principal_id, token, [OwnerGrant::ManageRel(source), OwnerGrant::OperateRel(source)],
+        )]).install(&memory.gateway)?;
+        let manager = auth.authenticate(token)?;
+        manager.workspace_management(source)?.create_memory(
+            "Seed".into(), "Vector fixture".into(), "fact".into(), "project".into(), 1,
+        )?;
+        let (runtime, _) = fixture_runtime();
+        manager.build_vectors(source, &runtime, 16)?;
+        assert!(reader.has_active_vectors(source)?);
+        memory.bind_move_embeddings(&from, &from)?;
+        assert!(memory.bind_move_embeddings(&from, &to).is_err());
+
+        let identities = memory.directory.join("embedding-identities-v1");
+        ensure_directory(&identities)?;
+        let identity = json!({"provider":"fixture", "model":"fixture", "dimensions":2,
+            "normalization":"none", "input_type_handling":"shared"});
+        let source_path = identities.join(format!("{source}.json"));
+        let target_path = identities.join(format!("{destination}.json"));
+        save_new_state(&source_path, &identity)?;
+        memory.bind_move_embeddings(&from, &to)?;
+        assert_eq!(read_state::<serde_json::Value>(File::open(&target_path)?)?, identity);
+        let mut changed = identity;
+        changed["model"] = json!("incompatible");
+        save_state(&source_path, &changed, true)?;
+        assert!(memory.bind_move_embeddings(&from, &to).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_after_switching_topologies_deletes_the_original_copied_archive() {
+        use std::sync::atomic::Ordering;
+        let (runtime, contacts) = fixture_runtime();
         for (persistent, shared_project) in [(false,false),(true,false),(true,true)] {
             let temp = tempfile::tempdir().unwrap();
             let library = hermes_library::Library::open(temp.path().join("profile")).unwrap();
@@ -1559,7 +1777,7 @@ mod tests {
                 assert!(memory.copied_source_owner(&wrong_project).is_err());
             }
             let config = Config {base_url:String::new(),model:String::new(),api_key:String::new(), ..Default::default() };
-            let contacts = endpoint.0.load(Ordering::Relaxed);
+            let before = contacts.load(Ordering::Relaxed);
             if persistent {
                 // A rejected Core operation must restore the knowledge reader before returning.
                 let mut source: CopiedSource = read_state(File::open(&path).unwrap()).unwrap();
@@ -1574,7 +1792,7 @@ mod tests {
             }
             assert!(memory.terminal_source(&chat.id,&config).unwrap());
             assert!(read_state::<CopiedSource>(File::open(path).unwrap()).unwrap().tombstoned);
-            assert_eq!(endpoint.0.load(Ordering::Relaxed),contacts,"deletion must not contact a provider");
+            assert_eq!(contacts.load(Ordering::Relaxed),before,"deletion must not contact a provider");
             if persistent {
                 let query_owner = memory.projects[&project.id];
                 assert_eq!(memory.instances[&query_owner].pin_anchor(reliquary_memory::EgoScope::Rel(query_owner),"forbidden".into(),None)
@@ -1763,177 +1981,8 @@ mod tests {
         assert_eq!(contacts.load(Ordering::SeqCst), 0);
     }
 
-    #[test]
-    fn committed_turn_replays_real_archive_receipt_under_frozen_project_and_principal() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("reliquary");
-        fs::create_dir(&dir).unwrap();
-        let general = Rel::create(tmp.path().join("general.rel")).unwrap();
-        let project = Rel::create(tmp.path().join("project.rel")).unwrap();
-        let phy = Phylactery::create(tmp.path().join("user.phy")).unwrap();
-        let mut owners = serde_json::Map::new();
-        for rel in [&general, &project] {
-            owners.insert(
-                rel.owner_id().to_string(),
-                json!({"kind":"rel","path":rel.path()}),
-            );
-        }
-        owners.insert(
-            phy.owner_id().to_string(),
-            json!({"kind":"phylactery","path":phy.path()}),
-        );
-        let topology = json!({"version":2,"profile_id":"default","principal_id":"owner",
-            "main_rel":general.owner_id(),"active_phy":phy.owner_id(),
-            "projects":{"example":{"rel_id":project.owner_id()}},"owners":owners});
-        fs::write(
-            dir.join("capture-enrollment-v1.json"),
-            br#"{"version":1,"cutoff":1}"#,
-        )
-        .unwrap();
-        fs::write(
-            dir.join("topology-v1.json"),
-            serde_json::to_vec(&topology).unwrap(),
-        )
-        .unwrap();
-        assert!(legacy(tmp.path(), "other").is_err());
-        let mem = legacy(tmp.path(), "default").unwrap().unwrap();
-        assert!(mem.phy_perception_authority.is_none());
-        let library = hermes_library::Library::open(tmp.path().join("library")).unwrap();
-        let mut summary = library.create_session(None, Some("native")).unwrap();
-        assert_eq!(
-            mem.binding_for_new_session(&summary)
-                .unwrap()
-                .unwrap()
-                .rel_id,
-            general.owner_id().to_string()
-        );
-        summary.project_id = Some("example".to_owned());
-        let binding = mem.binding_for_new_session(&summary).unwrap().unwrap();
-        assert_eq!(binding.rel_id, project.owner_id().to_string());
-        let turn = Turn { message_times: vec![],
-            prompt: "remember this project".into(),
-            entries: vec![Entry::Assistant {
-                continuation: None,
-                text: "confirmed".into(),
-                calls: vec![],
-            }],
-            status: Status::Complete,
-            model: "mock".into(),
-            attachments: vec![],
-            context: String::new(),
-        };
-        let capture =
-            PendingMemoryCapture::new(&binding, &summary.id, "admission", 1, 0, 10, 11, &turn)
-                .unwrap();
-        let receipt = mem.stage(&capture, &turn, None).unwrap();
-        let mut foreign = binding.clone();
-        foreign.principal_id = "other".into();
-        let denied =
-            PendingMemoryCapture::new(&foreign, &summary.id, "admission", 1, 0, 10, 11, &turn)
-                .unwrap();
-        assert!(mem.stage(&denied, &turn, None).is_err());
-        drop(mem);
-        let reopened = legacy(tmp.path(), "default").unwrap().unwrap();
-        assert_eq!(receipt, reopened.stage(&capture, &turn, None).unwrap());
-        let (_, scoped) = reopened.route(&binding).unwrap();
-        assert!(scoped.phylactery_info(phy.owner_id()).is_ok());
-        let other = Gateway::new();
-        let ungranted = other.mount_phylactery(&phy, false).unwrap();
-        let (adapter, _) = TrustedHostAdmission::new([HostCredentialBinding::new(
-            "other",
-            "different-profile-fixture-credential",
-            [],
-        )])
-        .install(&other)
-        .unwrap();
-        let foreign = adapter
-            .authenticate("different-profile-fixture-credential")
-            .unwrap();
-        assert!(foreign.phylactery_info(ungranted).is_err());
-
-        library.set_archived(&summary.id, true).unwrap();
-        assert!(library.pending_memory_deletions().unwrap().is_empty());
-        assert_eq!(receipt, reopened.stage(&capture, &turn, None).unwrap());
-        fs::write(
-            summary.directory.join("gateway.json"),
-            serde_json::to_vec(&serde_json::json!({"memory_binding": binding})).unwrap(),
-        )
-        .unwrap();
-        library.delete_archived(&summary.id).unwrap();
-        drop(reopened);
-        let reopened = legacy(tmp.path(), "default").unwrap().unwrap();
-        assert_eq!(
-            library.pending_memory_deletions().unwrap(),
-            [summary.id.clone()]
-        );
-        // The open import can delay acknowledgment while the explicit deletion fences capture.
-        let config = Config {
-            kind: Default::default(),
-            commandcode_env_zdr: None,
-            cliproxyapi: None,
-            base_url: String::new(),
-            model: String::new(),
-            api_key: String::new(),
-        };
-        reopened.terminal_source(&summary.id, &config).unwrap();
-        assert!(reopened.stage(&capture, &turn, None).is_err());
-        assert!(library.session(&summary.id).is_err());
-
-        // A deletion made before the journal existed left a fence and no acknowledgment. It is
-        // still withheld and still retried.
-        struct NoJournal;
-        impl MemorySources for NoJournal {
-            fn check_session(&self, _: &str, _: &CaptureBinding) -> Result<()> {
-                Ok(())
-            }
-            fn copied_source_change_pending(&self, _: &str) -> Result<bool> {
-                Ok(false)
-            }
-        }
-        let path = reopened.source_path(&summary.id).unwrap();
-        let mut source: CopiedSource = read_state(File::open(&path).unwrap()).unwrap();
-        source.terminal = true;
-        source.tombstoned = false;
-        save_state(&path, &source, true).unwrap();
-        save_state(&path.with_extension("terminal"), &summary.id, true).unwrap();
-        assert!(reopened.source_change_pending(&NoJournal, &summary.id).unwrap());
-        assert_eq!(reopened.unfinished_removals().unwrap(), [summary.id.clone()]);
-        source.tombstoned = true;
-        save_state(&path, &source, true).unwrap();
-        assert!(!reopened.source_change_pending(&NoJournal, &summary.id).unwrap());
-        assert!(reopened.unfinished_removals().unwrap().is_empty());
-
-        let retired = library
-            .create_session(None, Some("archive before capture"))
-            .unwrap();
-        let preempted = PendingMemoryCapture::new(
-            &reopened.binding_for_new_session(&retired).unwrap().unwrap(),
-            &retired.id,
-            "admission-before-archive",
-            1,
-            0,
-            12,
-            13,
-            &turn,
-        )
-        .unwrap();
-        reopened.terminal_source(&retired.id, &config).unwrap();
-        assert!(reopened.stage(&preempted, &turn, None).is_err());
-
-        summary.archived = true;
-        assert!(
-            reopened
-                .binding_for_new_session(&summary)
-                .unwrap()
-                .is_none()
-        );
-        summary.archived = false;
-        summary.created_at = "1970-01-01T00:00:00Z".into();
-        assert!(
-            reopened
-                .binding_for_new_session(&summary)
-                .unwrap()
-                .is_none()
-        );
-    }
+    mod removal;
+    mod replay;
+    mod resume;
+    mod transfer;
 }

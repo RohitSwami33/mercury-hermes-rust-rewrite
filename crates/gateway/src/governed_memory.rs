@@ -529,7 +529,7 @@ mod service {
             }
         }
 
-        pub(super) fn target(&self) -> GovernedRelTarget {
+        pub(crate) fn target(&self) -> GovernedRelTarget {
             GovernedRelTarget {
                 scope: self.scope,
                 owner: OwnerId::from_bytes(self.owner.as_bytes()),

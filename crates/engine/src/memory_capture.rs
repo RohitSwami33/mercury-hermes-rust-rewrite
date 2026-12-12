@@ -193,6 +193,31 @@ impl PendingMemoryCapture {
         Ok(rows)
     }
 
+    /// Verify the original receipt before deriving a staging input. The admission
+    /// fingerprint on disk stays tied to the project where the user spoke.
+    pub fn staging_after_move(
+        &self,
+        turn: &Turn,
+        binding: &CaptureBinding,
+        retention: Option<MemoryRetentionBinding>,
+    ) -> Result<Self> {
+        let rows = self.verified_rows(turn)?;
+        ensure!(
+            self.receipt.is_none()
+                && self.binding.profile_id == binding.profile_id
+                && self.binding.principal_id == binding.principal_id
+                && self.binding.phy_id == binding.phy_id
+                && self.memory_retention.map(|r| (r.request_id, r.phy))
+                    == retention.map(|r| (r.request_id, r.phy)),
+            "Moved capture identity changed"
+        );
+        let mut stage = self.clone();
+        stage.binding = binding.clone();
+        stage.memory_retention = retention;
+        stage.evidence_sha256 = stage.fingerprint(turn, &rows)?;
+        Ok(stage)
+    }
+
     pub fn verified_echo(&self, turn: &Turn) -> Result<Vec<CapturedEcho>> {
         self.verified_rows(turn)?;
         Ok(self.echo(turn))

@@ -11,6 +11,28 @@ use hermes_engine::{
 };
 use std::sync::Arc;
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct MoveReceipt {
+    pub resulting_head: [u8; 32],
+    #[serde(default)]
+    pub source_work: bool,
+    #[serde(default)]
+    pub destination_work: bool,
+    #[serde(default)]
+    pub work_phy: Option<[u8; 16]>,
+}
+
+impl MoveReceipt {
+    pub fn unchanged(head: [u8; 32]) -> Self {
+        Self {
+            resulting_head: head,
+            source_work: false,
+            destination_work: false,
+            work_phy: None,
+        }
+    }
+}
+
 pub trait MemoryPlugin: Send + Sync {
     fn open(
         &self,
@@ -118,6 +140,31 @@ pub trait MemoryStore: Send + Sync {
     fn terminal_source(&self, session_id: &str, config: &Config) -> Result<bool>;
     /// Chats whose copy is fenced and whose removal Core has not acknowledged.
     fn unfinished_removals(&self) -> Result<Vec<String>>;
+    /// Reject unsupported providers and unavailable bindings before fencing a chat.
+    fn check_move_source(&self, _from:&CaptureBinding, _to:&CaptureBinding, _session_id:&str) -> Result<()> {
+        anyhow::bail!("This memory provider cannot move a captured conversation")
+    }
+    /// Rebind a staged copied source under the closed conversation writer.
+    /// The returned head is the predecessor for the next committed capture.
+    fn move_source(
+        &self,
+        _from: &CaptureBinding,
+        _to: &CaptureBinding,
+        _session_id: &str,
+        _head: [u8; 32],
+        _move_id: &str,
+    ) -> Result<MoveReceipt> {
+        anyhow::bail!("This memory provider cannot move a captured conversation")
+    }
+    fn resume_move(
+        &self,
+        _binding: &CaptureBinding,
+        _phy: Option<[u8; 16]>,
+        _move_id: &str,
+        _route: &ProviderRoute,
+    ) -> Result<bool> {
+        anyhow::bail!("This memory provider cannot resume transferred work")
+    }
     fn rewind_source(
         &self,
         binding: &CaptureBinding,
@@ -173,4 +220,67 @@ pub trait MemorySources: Send + Sync {
     }
     /// Local outbox barrier while a committed source change awaits Core.
     fn copied_source_change_pending(&self, session_id: &str) -> Result<bool>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A provider that implements the original capture contract only. Refusing a
+    // move must not stage, process or remove anything on the provider's behalf.
+    struct CaptureOnly;
+
+    impl MemoryStore for CaptureOnly {
+        fn binding_for_new_session(&self, _: &SessionSummary) -> Result<Option<CaptureBinding>> {
+            unreachable!()
+        }
+        fn projects_changed(&self, _: &[Project]) -> bool {
+            unreachable!()
+        }
+        fn stage(&self, _: &PendingMemoryCapture, _: &Turn, _: Option<[u8; 32]>) -> Result<CaptureReceipt> {
+            unreachable!()
+        }
+        fn ensure_processing(&self, _: &CaptureBinding, _: &str, _: &CaptureReceipt, _: &Config) -> Result<bool> {
+            unreachable!()
+        }
+        fn stop_processing(&self) {
+            unreachable!()
+        }
+        fn release_legacy_archive_fence(&self, _: &CaptureBinding, _: &str, _: Option<(&CaptureReceipt, &str)>) -> Result<bool> {
+            unreachable!()
+        }
+        fn terminal_source(&self, _: &str, _: &Config) -> Result<bool> {
+            unreachable!()
+        }
+        fn unfinished_removals(&self) -> Result<Vec<String>> {
+            unreachable!()
+        }
+        fn rewind_source(&self, _: &CaptureBinding, _: &str, _: &str, _: [u8; 32], _: Option<&str>, _: &Config) -> Result<[u8; 32]> {
+            unreachable!()
+        }
+        fn search_user_archive(&self, _: &dyn MemorySources, _: &[Project], _: Option<&str>, _: bool, _: &str, _: &Config) -> Result<Vec<UserArchiveHit>> {
+            unreachable!()
+        }
+        fn query(self: Arc<Self>, _: Arc<dyn MemorySources>, _: CaptureBinding, _: MemoryTurn) -> Arc<dyn MemoryQuery> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn capture_only_providers_refuse_every_move_phase() {
+        let from = CaptureBinding {
+            profile_id: "profile".into(), principal_id: "owner".into(),
+            project_id: None, rel_id: "first".into(), phy_id: "private".into(),
+        };
+        let to = CaptureBinding {
+            project_id: Some("project".into()), rel_id: "second".into(), ..from.clone()
+        };
+        let route = ProviderRoute::new(Config {
+            base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(),
+            api_key: String::new(), ..Config::default()
+        }, None);
+        assert!(CaptureOnly.check_move_source(&from, &to, "chat").is_err());
+        assert!(CaptureOnly.move_source(&from, &to, "chat", [7; 32], "move").is_err());
+        assert!(CaptureOnly.resume_move(&to, None, "move", &route).is_err());
+    }
 }
