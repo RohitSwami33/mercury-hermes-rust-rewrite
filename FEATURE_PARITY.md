@@ -60,7 +60,7 @@ Where Iced differs from the browser the port adjusts rather than drops:
 
 ## Gateway contract inventory
 
-The pinned stock Hermes v0.23.5 OpenRPC describes **265** regular methods and **54** native methods, with **25** shared names and **294** unique names. Mercury advertises **245** static methods, including **138** names from the stock contract and **26** further native-only names (164 of the 294 unique pinned names; the other 81 are Mercury-only). A shared name establishes dispatch coverage. Stock request schemas, result shapes, and side effects require separate verification. [Pinned OpenRPC contract](https://github.com/NousResearch/hermes-agent/blob/a428f5344f777ccafe389c79d5b09384abef1437/apps/shared/src/gateway-contract.openrpc.json) · [Advertised gateway methods](crates/gateway/src/lib.rs) · [Parity report](API_PARITY_REPORT.md#advertised-methods)
+The pinned stock Hermes v0.23.5 OpenRPC describes **265** regular methods and **54** native methods, with **25** shared names and **294** unique names. Mercury advertises **254** static methods, including **147** names from the stock contract and **26** further native-only names (173 of the 294 unique pinned names; the other 81 are Mercury-only). A shared name establishes dispatch coverage. Stock request schemas, result shapes, and side effects require separate verification. [Pinned OpenRPC contract](https://github.com/NousResearch/hermes-agent/blob/a428f5344f777ccafe389c79d5b09384abef1437/apps/shared/src/gateway-contract.openrpc.json) · [Advertised gateway methods](crates/gateway/src/lib.rs) · [Parity report](API_PARITY_REPORT.md#advertised-methods)
 
 Mercury's MCP servers are not a `config.yaml mcp_servers` map: the profile connector is one sealed-token HTTP endpoint in `mcp-endpoint.json` (surfaced as `mcp`), and plugin servers come from installed plugin manifests, so `mcp.servers.add` and `mcp.servers.remove` have no safe multi-server store to edit yet and stay outstanding. `mcp.servers.status` reports configured state only because Mercury connects per turn and holds no persistent connection; `mcp.servers.test` cold-probes the profile connector with a real handshake.
 
@@ -81,7 +81,7 @@ Mercury's MCP servers are not a `config.yaml mcp_servers` map: the profile conne
 | complete | `complete.path`, `complete.slash` | — |
 | config | `config.get`, `config.set`, `config.show` | — |
 | connection | — | `connection.respond` |
-| connectors | — | `connectors.accounts`, `connectors.accounts.remove`, `connectors.accounts.rename`, `connectors.catalog`, `connectors.connect`, `connectors.list`, `connectors.operation.status`, `connectors.operation.wake`, `connectors.policy.get`, `connectors.policy.set`, `connectors.tools` |
+| connectors | `connectors.catalog`, `connectors.list`, `connectors.policy.get`, `connectors.tools` | `connectors.accounts`, `connectors.accounts.remove`, `connectors.accounts.rename`, `connectors.connect`, `connectors.operation.status`, `connectors.operation.wake`, `connectors.policy.set` |
 | cron | `cron.manage` | — |
 | delegation | `delegation.pause`, `delegation.status` | — |
 | diagnostics | — | `diagnostics.share_nous` |
@@ -100,7 +100,7 @@ Mercury's MCP servers are not a `config.yaml mcp_servers` map: the profile conne
 | machine | `machine.facts` | — |
 | mcp | `mcp.servers.list`, `mcp.servers.status`, `mcp.servers.test` | `mcp.catalog`, `mcp.servers.add`, `mcp.servers.oauth.callback`, `mcp.servers.oauth.cancel`, `mcp.servers.oauth.poll`, `mcp.servers.oauth.start`, `mcp.servers.remove`, `mcp.servers.set_api_key` |
 | message | — | `message.react` |
-| model | `model.options` | `model.disconnect`, `model.save_key` |
+| model | `model.disconnect`, `model.options`, `model.save_key` | — |
 | onboarding | `onboarding.set_run`, `onboarding.skip`, `onboarding.start`, `onboarding.state` | — |
 | paste | `paste.collapse` | — |
 | pdf | — | `pdf.attach` |
@@ -116,7 +116,7 @@ Mercury's MCP servers are not a `config.yaml mcp_servers` map: the profile conne
 | reload | `reload.env`, `reload.mcp` | — |
 | request | — | `request.answer` |
 | rollback | `rollback.diff`, `rollback.list`, `rollback.restore` | — |
-| session | `session.activate`, `session.active_list`, `session.archive`, `session.branch`, `session.branch_stored`, `session.branch_whole`, `session.close`, `session.compress`, `session.context_breakdown`, `session.control`, `session.control.read`, `session.create`, `session.cwd.set`, `session.delete`, `session.events.since`, `session.events.stats`, `session.export`, `session.history`, `session.interrupt`, `session.list`, `session.most_recent`, `session.redirect`, `session.resume`, `session.save`, `session.set_hidden`, `session.status`, `session.steer`, `session.title`, `session.undo`, `session.usage`, `session.workspace.move` | `session.foreign.import`, `session.foreign.list`, `session.foreign.preview` |
+| session | `session.activate`, `session.active_list`, `session.archive`, `session.branch`, `session.branch_stored`, `session.branch_whole`, `session.close`, `session.compress`, `session.context_breakdown`, `session.control`, `session.control.read`, `session.create`, `session.cwd.set`, `session.delete`, `session.events.since`, `session.events.stats`, `session.export`, `session.foreign.import`, `session.foreign.list`, `session.foreign.preview`, `session.history`, `session.interrupt`, `session.list`, `session.most_recent`, `session.redirect`, `session.resume`, `session.save`, `session.set_hidden`, `session.status`, `session.steer`, `session.title`, `session.undo`, `session.usage`, `session.workspace.move` | — |
 | setup | `setup.runtime_check`, `setup.status` | — |
 | shared_metrics | — | `shared_metrics.desktop_daily`, `shared_metrics.desktop_dislike`, `shared_metrics.desktop_feature_use`, `shared_metrics.desktop_friction`, `shared_metrics.desktop_long_frames`, `shared_metrics.desktop_onboarding`, `shared_metrics.set`, `shared_metrics.slash_command`, `shared_metrics.startup_latency`, `shared_metrics.status`, `shared_metrics.update_run` |
 | shell | `shell.exec` | — |
