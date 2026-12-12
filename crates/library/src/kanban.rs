@@ -1,6 +1,6 @@
 //! Minimal in-profile kanban store backing `kanban.run`.
 //!
-//! Upstream Hermes keeps one SQLite board per slug under a shared kanban home
+//! Upstream keeps one SQLite board per slug under a shared kanban home
 //! (`<root>/kanban.db` for `default`, `<root>/kanban/boards/<slug>/kanban.db`
 //! otherwise) and a dispatcher claims tasks across profiles. Mercury's store is
 //! deliberately smaller:

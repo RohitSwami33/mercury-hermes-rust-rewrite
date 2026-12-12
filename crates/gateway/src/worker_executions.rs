@@ -1,6 +1,6 @@
 //! Managed-worker execution registry and the `worker.*` verbs.
 //!
-//! Upstream semantics (Hermes `gateway/session_worker.py`, `persistence/workers/`):
+//! Upstream semantics (`gateway/session_worker.py`, `persistence/workers/`):
 //! a worker proves a producer claim over its scope (profile, session, execution,
 //! generation, pid, birth, secret, principal) plus live-process proof, then
 //! registers on an idle session, adopts under the current authority epoch, and

@@ -2,7 +2,7 @@
 //! `POST /v1/chat/completions`, served by the profile listener under the same
 //! full-profile credential as the native HTTP routes.
 //!
-//! First slice, deliberately narrower than stock Hermes' API server:
+//! First slice, deliberately narrower than the stock API server:
 //! - Only the profile's configured model is listed and served.
 //! - `stream: true` is refused; there is no SSE writer yet.
 //! - `tools` and `tool_choice` requests are refused rather than ignored.
@@ -37,7 +37,7 @@ struct ApiError {
     err_type: &'static str,
     code: Option<String>,
     param: Option<String>,
-    hermes: Option<Value>,
+    extra: Option<Value>,
 }
 
 impl ApiError {
@@ -48,7 +48,7 @@ impl ApiError {
             err_type: "invalid_request_error",
             code: None,
             param: param.map(str::to_owned),
-            hermes: None,
+            extra: None,
         }
     }
 
@@ -65,7 +65,7 @@ impl ApiError {
             err_type,
             code: Some(code.to_owned()),
             param: param.map(str::to_owned),
-            hermes: None,
+            extra: None,
         }
     }
 
@@ -80,8 +80,8 @@ impl ApiError {
             "param": self.param,
             "code": self.code,
         });
-        if let Some(hermes) = self.hermes {
-            error["hermes"] = hermes;
+        if let Some(extra) = self.extra {
+            error["hermes"] = extra;
         }
         (
             self.status,
@@ -806,7 +806,7 @@ async fn chat_completions_inner(
         }
         let message = "Agent run did not produce a response.";
         let mut error = ApiError::server(StatusCode::BAD_GATEWAY, message, "agent_incomplete");
-        error.hermes = Some(json!({
+        error.extra = Some(json!({
             "completed": complete,
             "partial": !complete,
             "failed": finished.outcome.as_deref() == Some("error") || finished.status == "unknown",
