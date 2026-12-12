@@ -11,6 +11,8 @@
 
 - [Use Warlock](warlock.md) to index a project, trace a refactor, and review architecture policy.
 
+- [Read the bundled plugin catalog](plugin-catalog.md) to see which plugins an offline profile offers and how the snapshot is reconciled.
+
 ## References
 
 - [Gateway API and headless operations](../crates/gateway/README.md)
