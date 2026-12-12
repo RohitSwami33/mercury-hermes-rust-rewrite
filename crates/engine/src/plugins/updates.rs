@@ -367,6 +367,15 @@ pub fn summary(outcomes: &[Outcome]) -> Option<String> {
     (!lines.is_empty()).then(|| lines.join(". "))
 }
 
+/// The `apify` plugin's published commit. This is catalog data, not a credential: the revision
+/// `plugin-catalog/apify.yaml` pins. Named once because Gitleaks reads an inline 40-hex literal
+/// next to a plugin name as a generic API key.
+#[cfg(test)]
+const APIFY_COMMIT: &str = "f67023a651097ed00576282b8bd4571897b28bdf";
+
+#[cfg(test)]
+mod catalog_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -379,10 +388,6 @@ mod tests {
         encoder.finish().unwrap()
     }
     fn sha(c: char) -> String { std::iter::repeat_n(c, 40).collect() }
-    /// The `apify` plugin's published commit. This is catalog data, not a credential: the
-    /// revision `plugin-catalog/apify.yaml` pins. Named once because Gitleaks reads an inline
-    /// 40-hex literal next to a plugin name as a generic API key.
-    const APIFY_COMMIT: &str = "f67023a651097ed00576282b8bd4571897b28bdf";
     fn record(name: &str, sha: &str, enabled: bool) -> Installed {
         let source = PluginSource { repository: "https://github.com/a/b".into(), commit: sha.into(), subdir: String::new() };
         let provenance = super::super::PluginProvenance {
@@ -622,31 +627,6 @@ mod tests {
         println!("rows={} bytes={} generated_at={}", rows.len(), gz.len(), serde_json::from_slice::<Value>(&body).unwrap()["generated_at"]);
     }
 
-    /// The reviewed slate the bundled snapshot was taken from (published 2026-12-06T01:35:58Z):
-    /// 2,899 entries, 66 of them published since the last snapshot, 76 with a moved pin. A
-    /// regeneration that is filtered to the refreshing host, or taken from a stale download, fails
-    /// here before it can ship a fallback catalog that hides plugins or offers old pins.
-    #[test]
-    fn the_bundled_catalog_is_the_reviewed_slate() {
-        let rows = bundled();
-        assert_eq!(rows.len(), 2899, "the bundled catalog is stale; regenerate it from the published catalog");
-        const OFFICIAL: &str = "https://github.com/NousResearch/hermes-official-plugins";
-        for (name, subdir) in [("hermes-memory-wiki", "memory-wiki"), ("bubblewrap", "bubblewrap"),
-            ("homeassistant", "homeassistant"), ("spotify", "spotify"), ("camofox", "camofox")] {
-            let row = rows.iter().find(|row| row.name == name).unwrap_or_else(|| panic!("{name} is not in the bundled catalog"));
-            assert_eq!((row.entry.repo.as_str(), row.entry.subdir.as_str()), (OFFICIAL, subdir), "{name} source");
-            assert_eq!(row.entry.sha, "f814c83d070944b376f16b20379867d64cef3d4b", "{name} pin");
-        }
-        let apify = rows.iter().find(|row| row.name == "apify").expect("apify is not in the bundled catalog");
-        assert_eq!(apify.entry.sha, APIFY_COMMIT, "a pin that moved with this refresh");
-        for name in ["cube-memory", "deepseek-tts", "shinjuku-ai"] {
-            assert!(rows.iter().any(|row| row.name == name), "{name} was published with this slate");
-        }
-        for name in ["apple-keychain", "account-switcher", "android-emulator"] {
-            assert!(rows.iter().any(|row| row.name == name), "{name} only runs on a system other than this one");
-        }
-    }
-
     /// The bundled snapshot records each plugin's systems, so a fresh profile is offered only the
     /// plugins that run here (#248): DS4 and CtrlAll are macOS-only, Frame runs on Linux and macOS.
     #[test]
@@ -724,7 +704,7 @@ mod tests {
         let rows = catalog(home.path());
         assert_eq!(rows.len(), offered_here().len(), "the bundled catalog is the fallback");
         let memory = rows.iter().find(|row| row.name == "hermes-memory-wiki").expect("the refreshed pin is readable");
-        assert_eq!(memory.entry.sha, "f814c83d070944b376f16b20379867d64cef3d4b");
+        assert_eq!(memory.entry.sha, "a2cd37a61a887b9f82125be046bb7e096e349610");
         let apify = rows.iter().find(|row| row.name == "apify").expect("a pin that moved with the refresh is readable");
         assert_eq!(apify.entry.sha, APIFY_COMMIT);
         assert!(rows.iter().any(|row| row.name == "cube-memory"), "an entry published with the refresh is readable");
@@ -757,13 +737,13 @@ mod tests {
 
         let outcomes = update_all(home.path(), &bundled(), |_, entry, previous| {
             assert_eq!(previous.commit, old_pin, "the update starts from the installed pin");
-            assert_eq!(entry.sha, "f814c83d070944b376f16b20379867d64cef3d4b");
+            assert_eq!(entry.sha, "a2cd37a61a887b9f82125be046bb7e096e349610");
             Ok(record(&entry.name, &entry.sha, false))
         }).unwrap();
 
         assert_eq!(outcomes, [Outcome::Updated {
             name: "hermes-memory-wiki".into(), from: old_pin,
-            to: "f814c83d070944b376f16b20379867d64cef3d4b".into(),
+            to: "a2cd37a61a887b9f82125be046bb7e096e349610".into(),
         }], "only the installation with matching provenance moves");
     }
 }
