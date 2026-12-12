@@ -220,9 +220,10 @@ pub async fn serve(
     } else {
         SERVE_TEARDOWN_TIMEOUT
     };
-    // Total teardown is capped at `bound` from now (the 25s deadline
-    // from the first signal on the non-impatient path, where teardown
-    // starts with the signal). The second-signal future is registered
+    // Total teardown is capped at `bound` from now. On the
+    // non-impatient path this runs after any drain, so the
+    // signal-to-exit worst case is the drain timeout plus this
+    // teardown bound, not `bound` alone. The second-signal future is registered
     // and polled before the teardown await below; a second signal
     // during teardown tightens the wait to min(now + 2s, deadline)
     // instead of extending it.

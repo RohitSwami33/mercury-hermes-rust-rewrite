@@ -37,8 +37,8 @@ services:
       MERCURY_DATA_DIR: "/data"
       # First SIGTERM/SIGINT drains in-flight work up to this many seconds
       # (0-60); a second signal abandons the drain. stop_grace_period below
-      # (75s) stays above the whole validated range plus teardown so Docker
-      # does not SIGKILL mid-drain.
+      # (100s) stays above the maximum 60s drain plus the 35s host teardown
+      # bound (95s) so Docker does not SIGKILL mid-shutdown.
       MERCURY_DRAIN_TIMEOUT_SECS: "25"
     volumes:
       - gateway-data:/data
@@ -47,7 +47,7 @@ services:
     # ports:
     #   - "127.0.0.1:8000:8000"
     restart: unless-stopped
-    stop_grace_period: 75s
+    stop_grace_period: 100s
     security_opt:
       - no-new-privileges:true
     cap_drop:
