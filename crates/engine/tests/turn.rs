@@ -1587,7 +1587,7 @@ async fn only_native_bot_chat_claims_mail_and_settles_a_visible_answer() {
             return Sse::new(events).into_response();
         }
         let (delta, finish) = match (prompt, after_tool) {
-            (Some("Plain chat" | "Channel chat" | "Bot chat"), false) => (json!({
+            (Some("Plain chat" | "Channel chat" | "Bot chat" | "Next turn"), false) => (json!({
                 "content":"I'll let research know.",
                 "tool_calls":[{"index":0,"id":"dm","type":"function","function":{
                     "name":"message_agent",
@@ -1658,11 +1658,14 @@ async fn only_native_bot_chat_claims_mail_and_settles_a_visible_answer() {
     bot.set_bot_chat("default".into());
     bot.turn(config.clone(), "Bot chat".into(), tx.clone(), CancellationToken::new()).await.unwrap();
     assert!(mail_visible(&bot));
-    let outbound: Value = bot.history().turns.last().unwrap().entries.iter().find_map(|entry| match entry {
-        Entry::Tool { name, approved: true, result, .. } if name == "message_agent" =>
-            Some(serde_json::from_str(result).unwrap()),
-        _ => None,
-    }).expect("Bot Chat dispatched message_agent");
+    let delivery = |bot: &Session| -> Value {
+        bot.history().turns.last().unwrap().entries.iter().find_map(|entry| match entry {
+            Entry::Tool { name, approved: true, result, .. } if name == "message_agent" =>
+                Some(serde_json::from_str(result).unwrap()),
+            _ => None,
+        }).expect("Bot Chat dispatched message_agent")
+    };
+    let outbound = delivery(&bot);
     assert_eq!(outbound["status"], "queued");
     let id = outbound["delivery_id"].as_str().unwrap();
     let sent = bot_relay::find_receipt(root, id, Some("research")).unwrap().receipt;
@@ -1681,6 +1684,9 @@ async fn only_native_bot_chat_claims_mail_and_settles_a_visible_answer() {
     assert!(!mail_visible(&bot));
     assert!(bot.history().turns.last().unwrap().context.contains(teammate_reply));
     assert!(!reply_path(id).exists());
+    assert_eq!(delivery(&bot)["reason"], "chain_refused", "a reply cannot restart the same exchange");
+    bot.turn(config.clone(), "Bot chat".into(), tx.clone(), CancellationToken::new()).await.unwrap();
+    assert_eq!(delivery(&bot)["status"], "queued", "a new human turn resets the chain");
 
     for (id, prompt, answer) in [("silent", "Stay silent", " NO_REPLY "), ("blank", "Send whitespace", "   ")] {
         enqueue(id, true);
@@ -1741,7 +1747,7 @@ async fn only_native_bot_chat_claims_mail_and_settles_a_visible_answer() {
     check_unsettled_partial_reply(&bot, "interrupted");
 
     let requests = seen.lock().unwrap();
-    assert_eq!(requests.len(), 13);
+    assert_eq!(requests.len(), 16);
     let has_message_tool = |request: &Value| {
         request["tools"].as_array().into_iter().flatten().any(|tool| tool["function"]["name"] == "message_agent")
     };
