@@ -292,6 +292,15 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "connectors.catalog" | "connectors.list" | "connectors.tools" | "connectors.policy.get" => {
             on(Profile, &["view_connector_state"])
         }
+        // The policy write stays off member_profile_read like the reads
+        // and is PRIVATE-gated in dispatch, so members and non-local
+        // peers never reach the handler; the classification names the
+        // effect for the owner-facing scope.
+        "connectors.policy.set" => on(Profile, &["configure_connector_policy"]),
+        // No CDP browser substrate exists to manage; the handler answers
+        // status truthfully and errors connect/disconnect typed. Kept
+        // off member_profile_read like the connector reads.
+        "browser.manage" => on(Profile, &["manage_browser"]),
         "memory.providers" => on(Profile, &["discover_memory_providers"]),
         "reload.env" => on(Profile, &["reload_env"]),
         "reload.mcp" => on(Profile, &["reload_mcp"]),
@@ -533,5 +542,11 @@ mod tests {
             assert_eq!(classified.target, Target::Profile, "{method}");
             assert_eq!(classified.actions, &["view_connector_state"], "{method}");
         }
+        let policy_write = classify("connectors.policy.set", &json!({})).unwrap();
+        assert_eq!(policy_write.target, Target::Profile);
+        assert_eq!(policy_write.actions, &["configure_connector_policy"]);
+        let browser = classify("browser.manage", &json!({})).unwrap();
+        assert_eq!(browser.target, Target::Profile);
+        assert_eq!(browser.actions, &["manage_browser"]);
     }
 }

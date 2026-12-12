@@ -12,6 +12,7 @@ pub(super) const METHODS: &[&str] = &[
     "bot_relay.reply",
     "bot_relay.roster.sync",
     "bot_relay.settle",
+    "browser.manage",
     "command.complete",
     "command.resolve",
     "complete.path",
@@ -22,6 +23,7 @@ pub(super) const METHODS: &[&str] = &[
     "connectors.catalog",
     "connectors.list",
     "connectors.policy.get",
+    "connectors.policy.set",
     "connectors.tools",
     "cron.cancel",
     "cron.manage",
@@ -164,6 +166,7 @@ const PRIVATE: &[&str] = &[
     "display.install", "display.lease.acquire", "display.lease.release", "display.start", "display.stop", "display.thumbnail",
     "skill.protect", "skill.review.approve", "skill.review.get", "skill.review.list", "skill.review.reject", "skill.rollback",
     "mcp.servers.test",
+    "connectors.policy.set",
     "worker.adopt", "worker.persist", "worker.register",
 ];
 
@@ -1369,6 +1372,7 @@ fn unlink_profile_assets(dir: &Path, asset: &str) -> Result<usize> {
     Ok(removed)
 }
 
+mod browser;
 mod btw;
 mod connectors;
 mod delegation;

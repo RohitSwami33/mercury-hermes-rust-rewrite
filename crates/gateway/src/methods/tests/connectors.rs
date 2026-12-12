@@ -319,11 +319,12 @@ async fn granted_member_is_denied_connector_reads() {
 
     // Connector reads stay off member_profile_read (like
     // mcp.servers.list/status): even with the view_connector_state grant
-    // a member neither discovers nor calls them, configured or not.
+    // a member neither discovers nor calls them, configured or not. The
+    // policy write is refused the same way.
     mercury_engine::connector::save(home.path(), "http://127.0.0.1:1234/mcp", "", false).unwrap();
     let discovered = call("rpc.discover", json!({})).await.unwrap();
     let methods = discovered["methods"].as_array().unwrap();
-    for method in ["connectors.catalog", "connectors.list", "connectors.tools", "connectors.policy.get"] {
+    for method in ["connectors.catalog", "connectors.list", "connectors.tools", "connectors.policy.get", "connectors.policy.set"] {
         assert!(
             !methods.iter().any(|listed| listed == method),
             "{method} must stay undiscovered for members: {discovered}"
@@ -561,5 +562,181 @@ async fn named_messaging_connection_slug_resolves_in_tools() {
             .iter().any(|row| row["connector"] == "myrelay" && row["platform"] == "relaychat"),
         "{listed}"
     );
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn policy_set_round_trips_through_policy_get() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = "http://127.0.0.1:1234/mcp";
+    mercury_engine::connector::save(dir.path(), url, "fixture-token-secret", false).unwrap();
+    let gateway = start_gateway(dir.path()).await;
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+    let revision_of = |policy: &Value| policy["effective"]["revision"].as_str().unwrap().to_owned();
+
+    let before = call("connectors.policy.get", json!({})).await.unwrap();
+    assert_eq!(before["effective"]["mode"], "unrestricted", "{before}");
+    let revision = revision_of(&before);
+
+    // Disabling the connector is the deny-all the get then reports.
+    let set = call(
+        "connectors.policy.set",
+        json!({"expected_revision": revision, "change": {"type": "connector", "connector": "mcp", "enabled": false}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(set["effective"]["mode"], "deny-all", "{set}");
+    assert_ne!(set["revision"].as_str().unwrap(), revision);
+    assert_eq!(set["revision"], set["effective"]["revision"], "{set}");
+    let after = call("connectors.policy.get", json!({})).await.unwrap();
+    assert_eq!(after["effective"]["mode"], set["effective"]["mode"], "{after}");
+    assert_eq!(after["effective"]["revision"], set["revision"], "{after}");
+    assert_eq!(ProfileSettings::load(dir.path()).unwrap().mcp_tools, false);
+
+    // Re-enabling restores the unrestricted effective policy.
+    let set = call(
+        "connectors.policy.set",
+        json!({"expected_revision": after["effective"]["revision"], "change": {"type": "connector", "connector": "mcp", "enabled": true}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(set["effective"]["mode"], "unrestricted", "{set}");
+    assert_eq!(ProfileSettings::load(dir.path()).unwrap().mcp_tools, true);
+
+    // A tools change persists the disabled list as the endpoint exclude
+    // filter, and the get reports it as the deny policy.
+    let set = call(
+        "connectors.policy.set",
+        json!({"expected_revision": set["revision"], "change": {"type": "tools", "connector": "mcp", "disabled_tools": ["write_file"]}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(set["effective"]["mode"], "deny", "{set}");
+    assert_eq!(set["effective"]["tools"]["mcp"], json!(["write_file"]));
+    assert_eq!(set["effective"]["tags"]["disable"], json!(["write_file"]));
+    let stored = ProfileSettings::load(dir.path()).unwrap();
+    assert_eq!(stored.mcp_server_settings[url].tools.exclude, ["write_file"]);
+    assert_eq!(stored.mcp_server_settings[url].tools.include, None);
+    let after = call("connectors.policy.get", json!({})).await.unwrap();
+    assert_eq!(after["effective"]["mode"], set["effective"]["mode"], "{after}");
+    assert_eq!(after["effective"]["revision"], set["revision"], "{after}");
+    assert_eq!(after["layers"][0]["body"]["mode"], "deny", "{after}");
+    // The disabled list engine-side blocks the named tool only.
+    assert!(!stored.mcp_server_settings[url].tools.allows("write_file"));
+    assert!(stored.mcp_server_settings[url].tools.allows("read_file"));
+
+    // Clearing the list restores unrestricted, and none of the writes
+    // touched the saved endpoint credential.
+    let cleared = call(
+        "connectors.policy.set",
+        json!({"expected_revision": set["revision"], "change": {"type": "tools", "connector": "mcp", "disabled_tools": []}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cleared["effective"]["mode"], "unrestricted", "{cleared}");
+    let listed = call("connectors.list", json!({})).await.unwrap();
+    assert_eq!(listed["connectors"][0]["has_token"], true, "{listed}");
+    assert!(!listed.to_string().contains("fixture-token-secret"), "{listed}");
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn policy_set_refuses_stale_revisions_and_bad_shapes() {
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = start_gateway(dir.path()).await;
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+
+    let policy = call("connectors.policy.get", json!({})).await.unwrap();
+    let revision = policy["effective"]["revision"].as_str().unwrap().to_owned();
+    let disable = json!({"type": "connector", "connector": "mcp", "enabled": false});
+
+    // A stale (or foreign-shaped) expectation conflicts and writes nothing.
+    for stale in ["stale-revision", "01ARZ3NDEKTSV4RRFFQ69G5FAV"] {
+        let refused = call(
+            "connectors.policy.set",
+            json!({"expected_revision": stale, "change": disable}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refused.code, 4409, "{stale}: {refused:?}");
+        assert_eq!(refused.data["reason"], "policy_conflict", "{refused:?}");
+    }
+    assert_eq!(ProfileSettings::load(dir.path()).unwrap().mcp_tools, true);
+
+    // After one successful write the pre-write revision is stale.
+    let set = call(
+        "connectors.policy.set",
+        json!({"expected_revision": revision, "change": disable}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(set["effective"]["mode"], "deny-all", "{set}");
+    let refused = call(
+        "connectors.policy.set",
+        json!({"expected_revision": revision, "change": {"type": "connector", "connector": "mcp", "enabled": true}}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code, 4409, "{refused:?}");
+    assert_eq!(ProfileSettings::load(dir.path()).unwrap().mcp_tools, false);
+
+    // Malformed shapes are params errors.
+    for params in [
+        json!({}),
+        json!({"expected_revision": revision}),
+        json!({"change": disable}),
+        json!({"expected_revision": "", "change": disable}),
+        json!({"expected_revision": 42, "change": disable}),
+        json!({"expected_revision": set["revision"], "bogus": 1, "change": disable}),
+        json!({"expected_revision": set["revision"], "change": "nope"}),
+        json!({"expected_revision": set["revision"], "change": {"type": "bogus"}}),
+        json!({"expected_revision": set["revision"], "change": {"type": "connector", "connector": "telegram", "enabled": true}}),
+        json!({"expected_revision": set["revision"], "change": {"type": "connector", "connector": "mcp"}}),
+        json!({"expected_revision": set["revision"], "change": {"type": "connector", "connector": "mcp", "enabled": "yes"}}),
+        json!({"expected_revision": set["revision"], "change": {"type": "connector", "connector": "mcp", "enabled": true, "extra": 1}}),
+        json!({"expected_revision": set["revision"], "change": {"type": "tools", "connector": "mcp"}}),
+        json!({"expected_revision": set["revision"], "change": {"type": "tools", "connector": "mcp", "disabled_tools": "write_file"}}),
+        json!({"expected_revision": set["revision"], "change": {"type": "tools", "connector": "mcp", "disabled_tools": [42]}}),
+        json!({"expected_revision": set["revision"], "change": {"type": "tools", "connector": "mcp", "disabled_tools": [""]}}),
+        json!({"expected_revision": set["revision"], "change": {"type": "tools", "connector": "mcp", "disabled_tools": ["x".repeat(129)]}}),
+        json!({"expected_revision": set["revision"], "change": {"type": "tools", "connector": "no_such", "disabled_tools": []}}),
+    ] {
+        let refused = call("connectors.policy.set", params.clone()).await.unwrap_err();
+        assert_eq!(refused.code, -32602, "{params}: {refused:?}");
+    }
+
+    // A tools change needs a configured endpoint to key the filter by.
+    // (This profile saved none; the connector enable above needed none.)
+    let refused = call(
+        "connectors.policy.set",
+        json!({"expected_revision": set["revision"], "change": {"type": "tools", "connector": "mcp", "disabled_tools": ["write_file"]}}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code, -32602, "{refused:?}");
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn policy_set_is_owner_only_for_remote_peers() {
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = start_gateway(dir.path()).await;
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let policy = shared.dispatch("connectors.policy.get", &json!({}), &local).await.unwrap();
+    let params = json!({
+        "expected_revision": policy["effective"]["revision"],
+        "change": {"type": "connector", "connector": "mcp", "enabled": false},
+    });
+    // A canonical non-local peer is refused at the PRIVATE gate, before
+    // the handler can read or write anything.
+    let remote = peer(false);
+    let refused = shared.dispatch("connectors.policy.set", &params, &remote).await.unwrap_err();
+    assert_eq!(refused.code, 4403, "{refused:?}");
+    assert_eq!(ProfileSettings::load(dir.path()).unwrap().mcp_tools, true);
     gateway.shutdown().await.unwrap();
 }

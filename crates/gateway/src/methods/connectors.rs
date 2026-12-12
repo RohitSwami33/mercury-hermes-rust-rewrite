@@ -118,13 +118,7 @@ impl ConnectorSnapshot {
     }
 
     fn mcp_filter(&self) -> Option<&mercury_engine::settings::McpToolFilter> {
-        if self.summary.url.is_empty() {
-            return None;
-        }
-        self.settings
-            .mcp_server_settings
-            .get(&self.summary.url)
-            .map(|server| &server.tools)
+        connector_policy_filter(&self.settings, &self.summary.url)
     }
 
     /// The plugin MCP server names Mercury can serve, in record order.
@@ -175,6 +169,184 @@ fn connector_empty_tools(slug: &str, etag_seed: &[&str], stale: bool) -> Value {
         "stale": stale,
         "tools": [],
     })
+}
+
+/// The tool filter `connectors.policy.get` reports and
+/// `connectors.policy.set` writes: the entry for the profile endpoint's
+/// canonical URL, or none when no endpoint is configured.
+fn connector_policy_filter<'a>(
+    settings: &'a ProfileSettings,
+    url: &str,
+) -> Option<&'a mercury_engine::settings::McpToolFilter> {
+    if url.is_empty() {
+        return None;
+    }
+    settings.mcp_server_settings.get(url).map(|server| &server.tools)
+}
+
+/// The `connectors.policy.get` revision for one settings value: a digest
+/// of the canonical effective inputs (see the get handler). Shared with
+/// the set handler's optimistic-concurrency check so both sides always
+/// hash the same inputs.
+fn connector_policy_revision(settings: &ProfileSettings, url: &str) -> String {
+    let filter = connector_policy_filter(settings, url);
+    let enabled = settings.connect_profile_mcp();
+    let revision_inputs: Vec<String> = vec![
+        format!("enabled:{enabled}"),
+        format!("mcp_tools:{}", settings.mcp_tools),
+        format!("external_memory_connector:{}", settings.external_memory_connector),
+        format!(
+            "memory_provider_external:{}",
+            settings.memory_provider == mercury_engine::settings::MemoryProvider::External
+        ),
+        format!("memory_tool:{}", settings.memory_tool),
+        match filter {
+            None => "filter:none".to_owned(),
+            Some(filter) => connector_include_encoding(&filter.include),
+        },
+        format!(
+            "exclude:{}",
+            match filter {
+                None => "none".to_owned(),
+                Some(filter) => connector_length_prefixed(&filter.exclude),
+            }
+        ),
+    ];
+    connector_digest(&revision_inputs.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+/// The policy view `connectors.policy.get` renders from one settings
+/// value: (revision, member-layer body, effective policy). Extracted
+/// verbatim from the get handler so the set handler returns exactly the
+/// view a re-read would show.
+fn connector_policy_view(settings: &ProfileSettings, url: &str, stored: bool) -> (String, Value, Value) {
+    let filter = connector_policy_filter(settings, url);
+    let enabled = settings.connect_profile_mcp();
+    let mut tags = serde_json::Map::new();
+    if let Some(filter) = filter {
+        if let Some(include) = &filter.include {
+            tags.insert("enable".to_owned(), json!(include));
+        }
+        if !filter.exclude.is_empty() {
+            tags.insert("disable".to_owned(), json!(filter.exclude));
+        }
+    }
+    let tags = (!tags.is_empty()).then(|| Value::Object(tags));
+    let mut body = if !enabled {
+        json!({"mode": "deny-all"})
+    } else if let Some(filter) = filter.filter(|filter| filter.include.is_some()) {
+        let include = filter.include.as_ref().unwrap();
+        let mut body = json!({
+            "mode": if include.is_empty() { "allow-nothing" } else { "allow" },
+            "connectors": ["mcp"],
+            "tools": {"mcp": include},
+        });
+        if let Some(tags) = tags {
+            body["tags"] = tags;
+        }
+        body
+    } else if let Some(filter) = filter.filter(|filter| !filter.exclude.is_empty()) {
+        let mut body = json!({
+            "mode": "deny",
+            "disabled_connectors": [],
+            "tools": {"mcp": filter.exclude},
+        });
+        if let Some(tags) = tags {
+            body["tags"] = tags;
+        }
+        body
+    } else {
+        json!({"mode": "unrestricted"})
+    };
+    body["applies_to"] = json!("profile_mcp");
+    body["stored"] = json!(stored);
+    let revision = connector_policy_revision(settings, url);
+    let mut effective = body.clone();
+    effective["version"] = json!(1);
+    effective["revision"] = json!(revision);
+    effective["issued_at_ms"] = json!(chrono::Utc::now().timestamp_millis());
+    (revision, body, effective)
+}
+
+/// One parsed `connectors.policy.set` change. Only the profile MCP
+/// connector carries settings-backed policy Mercury applies (the
+/// `mcp_tools` gate and its per-endpoint tool filter); every other
+/// connector slug is refused at parse time rather than persisted to a
+/// store `policy.get` never reads.
+#[derive(Clone)]
+enum ConnectorPolicyChange {
+    Connector { enabled: bool },
+    Tools { disabled_tools: Vec<String> },
+}
+
+fn connector_policy_change(params: &Value) -> Result<ConnectorPolicyChange, RpcError> {
+    let change = params
+        .get("change")
+        .filter(|value| !value.is_null())
+        .ok_or_else(|| RpcError::invalid("change is required"))?;
+    let object = change
+        .as_object()
+        .ok_or_else(|| RpcError::invalid("change must be an object"))?;
+    let kind = object
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::invalid("change type must be a string"))?;
+    let allowed: &[&str] = match kind {
+        "connector" => &["type", "connector", "enabled"],
+        "tools" => &["type", "connector", "disabled_tools"],
+        _ => return Err(RpcError::invalid("change type must be connector or tools")),
+    };
+    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
+        return Err(RpcError::invalid(format!(
+            "change type {kind} accepts only {}",
+            allowed.join(", ")
+        )));
+    }
+    let connector = object
+        .get("connector")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::invalid("change connector must be a string"))?;
+    if connector != "mcp" {
+        return Err(RpcError::invalid(format!(
+            "connector '{connector}' has no Mercury connector policy"
+        )));
+    }
+    match kind {
+        "connector" => {
+            let enabled = object
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| RpcError::invalid("enabled must be a boolean"))?;
+            Ok(ConnectorPolicyChange::Connector { enabled })
+        }
+        _ => {
+            let disabled = object
+                .get("disabled_tools")
+                .filter(|value| !value.is_null())
+                .ok_or_else(|| RpcError::invalid("disabled_tools is required"))?
+                .as_array()
+                .ok_or_else(|| RpcError::invalid("disabled_tools must be an array"))?;
+            // Contract ceiling first, then the engine filter limits, so a
+            // refusal here is always a params error, never a persist error.
+            if disabled.len() > 2000 {
+                return Err(RpcError::invalid("disabled_tools holds at most 2000 names"));
+            }
+            if disabled.len() > 256 {
+                return Err(RpcError::invalid("An MCP tool filter can hold at most 256 names"));
+            }
+            let mut names = Vec::with_capacity(disabled.len());
+            for entry in disabled {
+                let name = entry
+                    .as_str()
+                    .ok_or_else(|| RpcError::invalid("disabled_tools entries must be strings"))?;
+                if name.trim().is_empty() || name.len() > 128 {
+                    return Err(RpcError::invalid("MCP tool filter names must be 1 to 128 characters"));
+                }
+                names.push(name.to_owned());
+            }
+            Ok(ConnectorPolicyChange::Tools { disabled_tools: names })
+        }
+    }
 }
 
 impl Shared {
@@ -503,84 +675,103 @@ impl Shared {
         connector_params(params, &["profile"], "connectors.policy.get")?;
         let _ = peer;
         let snapshot = ConnectorSnapshot::load(self.library.root().to_path_buf()).await?;
-        let filter = snapshot.mcp_filter();
-        let enabled = snapshot.settings.connect_profile_mcp();
-        let mut tags = serde_json::Map::new();
-        if let Some(filter) = filter {
-            if let Some(include) = &filter.include {
-                tags.insert("enable".to_owned(), json!(include));
-            }
-            if !filter.exclude.is_empty() {
-                tags.insert("disable".to_owned(), json!(filter.exclude));
-            }
-        }
-        let tags = (!tags.is_empty()).then(|| Value::Object(tags));
-        let mut body = if !enabled {
-            json!({"mode": "deny-all"})
-        } else if let Some(filter) = filter.filter(|filter| filter.include.is_some()) {
-            let include = filter.include.as_ref().unwrap();
-            let mut body = json!({
-                "mode": if include.is_empty() { "allow-nothing" } else { "allow" },
-                "connectors": ["mcp"],
-                "tools": {"mcp": include},
-            });
-            if let Some(tags) = tags {
-                body["tags"] = tags;
-            }
-            body
-        } else if let Some(filter) = filter.filter(|filter| !filter.exclude.is_empty()) {
-            let mut body = json!({
-                "mode": "deny",
-                "disabled_connectors": [],
-                "tools": {"mcp": filter.exclude},
-            });
-            if let Some(tags) = tags {
-                body["tags"] = tags;
-            }
-            body
-        } else {
-            json!({"mode": "unrestricted"})
-        };
-        body["applies_to"] = json!("profile_mcp");
-        body["stored"] = json!(snapshot.settings_stored);
-        // The revision covers the canonical effective inputs, never the
-        // rendered body alone: the master gate result with its readable
-        // components (`mcp_tools`, the external-memory gate, `memory_tool`),
-        // the length-prefixed include encoding (absent distinct from
-        // empty), and the length-prefixed exclude list. The engine ignores
-        // `exclude` under an `include`, but the revision still hashes it,
-        // so stored filters differing only there never share a revision —
-        // and distinct deny-all causes stay distinct too.
-        let settings = &snapshot.settings;
-        let revision_inputs: Vec<String> = vec![
-            format!("enabled:{enabled}"),
-            format!("mcp_tools:{}", settings.mcp_tools),
-            format!("external_memory_connector:{}", settings.external_memory_connector),
-            format!(
-                "memory_provider_external:{}",
-                settings.memory_provider == mercury_engine::settings::MemoryProvider::External
-            ),
-            format!("memory_tool:{}", settings.memory_tool),
-            match filter {
-                None => "filter:none".to_owned(),
-                Some(filter) => connector_include_encoding(&filter.include),
-            },
-            format!(
-                "exclude:{}",
-                match filter {
-                    None => "none".to_owned(),
-                    Some(filter) => connector_length_prefixed(&filter.exclude),
-                }
-            ),
-        ];
-        let revision = connector_digest(&revision_inputs.iter().map(String::as_str).collect::<Vec<_>>());
-        let mut effective = body.clone();
-        effective["version"] = json!(1);
-        effective["revision"] = json!(revision);
-        effective["issued_at_ms"] = json!(chrono::Utc::now().timestamp_millis());
+        let (revision, body, effective) =
+            connector_policy_view(&snapshot.settings, &snapshot.summary.url, snapshot.settings_stored);
         Ok(json!({
             "layers": [{"kind": "member", "revision": revision, "body": body}],
             "effective": effective,
         }))
+    }
+
+    /// `connectors.policy.set`: apply one scoped profile connector policy
+    /// change to the same profile settings `connectors.policy.get`
+    /// reads, so a set always round-trips through a get. A `connector`
+    /// change flips the `mcp_tools` master gate (the engine's
+    /// external-memory gate still applies on top of it, exactly as the
+    /// get revision reports); a `tools` change replaces the endpoint
+    /// filter's exclude list and clears any include, which is the
+    /// disabled-tools list the contract sends. Only connector `mcp`
+    /// carries policy Mercury applies, so other slugs are refused.
+    ///
+    /// `expected_revision` is compared literally to the current get
+    /// revision inside the settings lock: Mercury's revision is a
+    /// content digest, not the contract's ULID shape, so no pattern is
+    /// enforced — a value that is not the current revision (ULID-shaped
+    /// or not) is a conflict, never a silent overwrite. The check and
+    /// the write are one `ProfileSettings::transact`, whose locked
+    /// re-read and atomic persist are the rollback boundary: a failed
+    /// save leaves the previous settings standing. PRIVATE-gated in
+    /// dispatch like `config.set`, and kept off `member_profile_read`
+    /// like the connector reads, so only the private profile client
+    /// reaches this handler. No credential is read or written here.
+    pub(super) async fn connectors_policy_set(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
+        let _ = peer;
+        connector_params(params, &["profile", "change", "expected_revision"], "connectors.policy.set")?;
+        let expected = required_string(params, "expected_revision")?.to_owned();
+        if expected.trim().is_empty() {
+            return Err(RpcError::invalid("expected_revision is required"));
+        }
+        let change = connector_policy_change(params)?;
+        let root = self.library.root().to_owned();
+        let url = blocking({
+            let root = root.clone();
+            move || mercury_engine::connector::summary(&root)
+        })
+        .await
+        .map_err(|_| RpcError::internal("Connector state could not be loaded"))?
+        .url;
+        if matches!(change, ConnectorPolicyChange::Tools { .. }) && url.is_empty() {
+            return Err(RpcError::invalid(
+                "connector 'mcp' tool policy needs a configured MCP endpoint",
+            ));
+        }
+        use std::sync::{
+            Arc as StdArc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let applied = StdArc::new(AtomicBool::new(false));
+        let next = blocking({
+            let root = root.clone();
+            let url = url.clone();
+            let applied = applied.clone();
+            move || {
+                let settings = ProfileSettings::transact(&root, |previous| {
+                    if connector_policy_revision(previous, &url) != expected {
+                        // Stale expectation: report the untouched settings
+                        // and let the caller answer the conflict. Nothing
+                        // is written on this path.
+                        return Ok(previous.clone());
+                    }
+                    applied.store(true, Ordering::SeqCst);
+                    let mut next = previous.clone();
+                    match &change {
+                        ConnectorPolicyChange::Connector { enabled } => next.mcp_tools = *enabled,
+                        ConnectorPolicyChange::Tools { disabled_tools } => {
+                            next.mcp_server_settings
+                                .entry(url.clone())
+                                .or_default()
+                                .tools = mercury_engine::settings::McpToolFilter {
+                                include: None,
+                                exclude: disabled_tools.clone(),
+                            };
+                        }
+                    }
+                    Ok(next)
+                })?;
+                Ok((settings, root.join("agent-settings.json").exists()))
+            }
+        })
+        .await
+        .map_err(|_| RpcError::internal("Connector policy could not be saved"))?;
+        if !applied.load(Ordering::SeqCst) {
+            return Err(RpcError::new(
+                4409,
+                "policy_conflict",
+                "Connector policy changed since it was read; read it again before setting",
+            ));
+        }
+        let (settings, stored) = next;
+        let (revision, _body, effective) = connector_policy_view(&settings, &url, stored);
+        Ok(json!({"revision": revision, "effective": effective}))
     }
 }

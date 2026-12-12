@@ -395,6 +395,15 @@ impl ProfileSettings {
         })
     }
 
+    /// Apply a checked edit under the profile settings lock: `modify` sees
+    /// the settings re-read inside the lock, so a caller-side revision
+    /// check inside it cannot race a concurrent writer between the check
+    /// and the save. The save (validate, sync, atomic persist) is the
+    /// existing `update_locked` path; a no-change result writes nothing.
+    pub fn transact(root: &Path, modify: impl FnOnce(&Self) -> Result<Self>) -> Result<Self> {
+        Self::update_locked(root, modify)
+    }
+
     fn advance_memory_provider_revision(&mut self) -> Result<()> {
         self.memory_provider_revision = self.memory_provider_revision.checked_add(1)
             .context("Memory provider revision is exhausted")?;
