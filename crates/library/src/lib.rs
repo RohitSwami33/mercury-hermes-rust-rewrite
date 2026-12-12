@@ -838,48 +838,10 @@ impl Library {
     }
 
     /// Add a workspace, optionally naming and selecting it, as one change: a name that is refused
-    /// leaves no project behind.
+    /// leaves no project behind. Deduplication is by any attached folder (see
+    /// `create_project_with_folders`), not only by the primary path.
     pub fn create_project(&self, path: &Path, name: Option<&str>, select: bool) -> Result<Project> {
-        let name = name.map(project_name).transpose()?;
-        let path = fs::canonicalize(path).context("Choose an existing workspace folder")?;
-        ensure!(path.is_dir(), "The workspace must be an existing folder");
-        self.with_catalog(true, |catalog| {
-            let index = match catalog
-                .projects
-                .iter()
-                .position(|project| project.path == path)
-            {
-                Some(index) => index,
-                None => {
-                    let name = path
-                        .file_name()
-                        .unwrap_or(path.as_os_str())
-                        .to_string_lossy()
-                        .into_owned();
-                    catalog.projects.push(Project {
-                        id: new_id("project"),
-                        name,
-                        path: path.clone(),
-                        archived: false,
-                        folders: vec![ProjectFolder {
-                            path,
-                            label: None,
-                            is_primary: true,
-                            added_at: Some(now()),
-                        }],
-                    });
-                    catalog.projects.len() - 1
-                }
-            };
-            if let Some(name) = name {
-                catalog.projects[index].name = name.to_owned();
-            }
-            let project = catalog.projects[index].clone();
-            if select {
-                select_in(catalog, Some(&project.id));
-            }
-            Ok(project)
-        })
+        self.create_project_with_folders(path, name, select, &[])
     }
 
     pub fn rename_project(&self, id: &str, name: &str) -> Result<Project> {

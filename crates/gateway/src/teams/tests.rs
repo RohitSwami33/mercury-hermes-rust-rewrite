@@ -917,3 +917,307 @@
         drop(shared);
         gateway.shutdown().await.unwrap();
     }
+
+#[tokio::test]
+    async fn projects_member_tree_discovery_and_for_cwd_respect_each_scope() {
+        use reliquary_governance::{Assignment, MembershipSource};
+        let home = tempfile::tempdir().unwrap();
+        let visible_dir = home.path().join("Visible");
+        let visible_two_dir = home.path().join("VisibleTwo");
+        let hidden_one_dir = home.path().join("HiddenOne");
+        let hidden_two_dir = visible_dir.join("HiddenTwo");
+        let cwd_rank = hidden_two_dir.join("sub");
+        fs::create_dir_all(&cwd_rank).unwrap();
+        for dir in [&visible_two_dir, &hidden_one_dir] {
+            fs::create_dir(dir).unwrap();
+        }
+        let mut config = GatewayConfig::new(
+            home.path().join("data"),
+            Config {
+                base_url: "http://127.0.0.1:1/v1".into(),
+                model: "fixture".into(),
+                api_key: String::new(),
+                ..Default::default()
+            },
+        );
+        config.teams_plugin = Some(stock_plugins::TEST_TEAMS);
+        let gateway = Gateway::start(config).await.unwrap();
+        let shared = gateway.shared.clone();
+        let visible = shared
+            .library
+            .create_project(&visible_dir, Some("Visible"), false)
+            .unwrap();
+        let visible_two = shared
+            .library
+            .create_project(&visible_two_dir, Some("VisibleTwo"), false)
+            .unwrap();
+        let hidden_one = shared
+            .library
+            .create_project(&hidden_one_dir, Some("HiddenOne"), false)
+            .unwrap();
+        let hidden_two = shared
+            .library
+            .create_project(&hidden_two_dir, Some("HiddenTwo"), false)
+            .unwrap();
+        // A long folder that never matches the ranking cwd below: ranking by
+        // longest folder overall would pick Visible for a cwd that is
+        // actually deepest under HiddenTwo.
+        shared
+            .library
+            .add_folder(
+                &visible.id,
+                &visible_dir.join("a-very-long-nonmatching-folder-for-ranking"),
+                None,
+                false,
+            )
+            .unwrap();
+        let visible_chat = shared
+            .library
+            .create_session(Some(&visible.id), Some("Visible chat"))
+            .unwrap();
+        shared.library.touch_session(&visible_chat.id).unwrap();
+        let visible_two_chat = shared
+            .library
+            .create_session(Some(&visible_two.id), Some("Session hidden chat"))
+            .unwrap();
+        shared.library.touch_session(&visible_two_chat.id).unwrap();
+        let hidden_one_chat = shared
+            .library
+            .create_session(Some(&hidden_one.id), Some("Hidden one chat"))
+            .unwrap();
+        shared.library.touch_session(&hidden_one_chat.id).unwrap();
+        let hidden_two_parent = shared
+            .library
+            .create_session(Some(&hidden_two.id), Some("Hidden parent chat"))
+            .unwrap();
+        let history = json!({"version":1,"summary":{"text":"prior","through":1,"compressions":1},"turns":[{"prompt":"old","model":"m","entries":[{"role":"assistant","text":"first tool","calls":[]}],"status":{"state":"complete"}},{"prompt":"new","model":"m","entries":[{"role":"assistant","text":"second round","calls":[]}],"status":{"state":"complete"}}]});
+        mercury_engine::restore_conversation(&hidden_two_parent.directory, history).unwrap();
+        let child = shared
+            .library
+            .branch_session(&hidden_two_parent.id, 1, None)
+            .unwrap();
+        shared
+            .library
+            .move_session(&child.id, Some(&visible.id))
+            .unwrap();
+        shared.library.touch_session(&child.id).unwrap();
+
+        let identity = auth::mercury::VerifiedIdentity {
+            issuer: "https://accounts.google.com".into(),
+            subject: "separate-scopes-fixture".into(),
+        };
+        let catalog = shared
+            .auth
+            .teams
+            .initialize(
+                &identity.issuer,
+                reliquary_governance::VerifiedIdentity::from_verified_claims(
+                    &identity.issuer,
+                    "owner-fixture",
+                ),
+            )
+            .unwrap();
+        let owner = catalog.trusted_recovery_actor().unwrap();
+        let member = MemberId::new();
+        // Visible: project + session views. VisibleTwo: project view only
+        // (its chats must not count in discovery). HiddenOne: session view
+        // only (its project must not show, and its chats must not fall into
+        // Home). HiddenTwo: registered scope, no role at all. The view-only
+        // roles omit `Access`, which would also grant session views.
+        let specs: Vec<(&mercury_library::Project, Vec<Permission>)> = vec![
+            (
+                &visible,
+                vec![
+                    Permission::Access,
+                    permission("view_project").unwrap(),
+                    permission("view_session").unwrap(),
+                ],
+            ),
+            (&visible_two, vec![permission("view_project").unwrap()]),
+            (&hidden_one, vec![permission("view_session").unwrap()]),
+        ];
+        let mut changes = vec![
+            PolicyChange::AddMember {
+                member,
+                source: MembershipSource::Teams,
+                identity: identity.policy_binding(),
+            },
+        ];
+        for (project, permissions) in &specs {
+            let scope = resource_scope(catalog.profile(), ScopeKind::Project, &project.id);
+            let role = RoleId::new();
+            changes.push(PolicyChange::SetScope {
+                scope,
+                definition: ScopeDefinition {
+                    name: project.name.clone(),
+                    kind: ScopeKind::Project,
+                    rels: Default::default(),
+                },
+            });
+            changes.push(PolicyChange::CreateRole {
+                role,
+                definition: RoleDefinition {
+                    name: format!("{} viewer", project.name),
+                    tier: 0,
+                    permissions: permissions.iter().cloned().collect(),
+                    scopes: [scope].into(),
+                },
+            });
+            changes.push(PolicyChange::AssignRole(Assignment {
+                member,
+                role,
+                scope,
+            }));
+        }
+        changes.push(PolicyChange::SetScope {
+            scope: resource_scope(catalog.profile(), ScopeKind::Project, &hidden_two.id),
+            definition: ScopeDefinition {
+                name: "HiddenTwo".into(),
+                kind: ScopeKind::Project,
+                rels: Default::default(),
+            },
+        });
+        changes.push(PolicyChange::SetTeamsEnabled(true));
+        catalog
+            .apply(
+                &owner,
+                &PolicyMutation {
+                    request_id: RequestId::new(),
+                    expected_revision: catalog.revision().unwrap(),
+                    changes,
+                },
+            )
+            .unwrap();
+        let actor = shared.auth.teams.admit(&identity.policy_binding()).unwrap();
+        let peer = Peer {
+            id: new_id(),
+            events: Arc::default(),
+            stop: CancellationToken::new(),
+            canonical: true,
+            local_native: false,
+            provider_admin: false,
+            verified_identity: Some(auth::mercury::VerifiedLogin::fixture(identity)),
+            member: Some(actor),
+            principal: None,
+            allow_unattached: false,
+        };
+        let local_peer = Peer {
+            id: new_id(),
+            events: Arc::default(),
+            stop: CancellationToken::new(),
+            canonical: true,
+            local_native: true,
+            provider_admin: true,
+            verified_identity: None,
+            member: None,
+            principal: None,
+            allow_unattached: false,
+        };
+
+        // Tree: the session-view-only project's chat is dropped entirely
+        // (never re-bucketed to Home), the no-access parent stays hidden
+        // even as the visible child's parent id, and no Home node appears.
+        let tree = shared
+            .dispatch("projects.tree", &json!({}), &peer)
+            .await
+            .unwrap();
+        let text = tree.to_string();
+        assert!(!text.contains(&hidden_one.id), "hidden project leaked: {tree}");
+        assert!(!text.contains(&hidden_one_chat.id), "hidden chat leaked: {tree}");
+        assert!(!text.contains("Hidden one chat"), "{tree}");
+        assert!(!text.contains(&hidden_two_parent.id), "parent leaked: {tree}");
+        assert!(!text.contains(&visible_two_chat.id), "{tree}");
+        assert!(
+            tree["projects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|node| node["isNoProject"] != json!(true)),
+            "no Home bucket may appear: {tree}"
+        );
+        let scoped = tree["scoped_session_ids"].as_array().unwrap();
+        assert_eq!(scoped.len(), 2, "{tree}");
+        assert!(scoped.iter().any(|id| id == &json!(visible_chat.id)));
+        assert!(scoped.iter().any(|id| id == &json!(child.id)));
+        let visible_node = tree["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["id"] == json!(visible.id))
+            .expect("visible node")
+            .clone();
+        let child_row = visible_node["previewSessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == json!(child.id))
+            .expect("visible child row")
+            .clone();
+        assert_eq!(child_row["parent_session_id"], json!(null));
+
+        // The local peer still sees the true parent id.
+        let local_tree = shared
+            .dispatch("projects.tree", &json!({}), &local_peer)
+            .await
+            .unwrap();
+        let local_visible = local_tree["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["id"] == json!(visible.id))
+            .expect("visible node")
+            .clone();
+        let local_child_row = local_visible["previewSessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == json!(child.id))
+            .expect("visible child row")
+            .clone();
+        assert_eq!(
+            local_child_row["parent_session_id"],
+            json!(hidden_two_parent.id)
+        );
+
+        // Discovery counts only session-viewable chats: VisibleTwo shows as
+        // a repo with zero sessions, Visible counts both of its chats.
+        let discovered = shared
+            .dispatch("projects.discover_repos", &json!({}), &peer)
+            .await
+            .unwrap();
+        let text = discovered.to_string();
+        assert!(!text.contains("HiddenOne"), "{discovered}");
+        assert!(!text.contains("HiddenTwo"), "{discovered}");
+        let rows = discovered["repos"].as_array().unwrap();
+        let row_ending = |suffix: &str| {
+            rows.iter()
+                .find(|row| {
+                    row["root"]
+                        .as_str()
+                        .is_some_and(|root| root.ends_with(suffix))
+                })
+                .unwrap_or_else(|| panic!("no repo row ending {suffix}: {discovered}"))
+                .clone()
+        };
+        let visible_two_row = row_ending("VisibleTwo");
+        assert_eq!(visible_two_row["sessions"], json!(0));
+        assert_eq!(visible_two_row["last_active"].as_f64(), Some(0.0));
+        assert_eq!(row_ending("Visible")["sessions"], json!(2));
+
+        // for_cwd resolves to the deepest matching project (HiddenTwo, which
+        // this member cannot view) even though Visible owns a longer folder.
+        assert!(
+            shared
+                .dispatch("projects.for_cwd", &json!({"cwd":cwd_rank}), &peer)
+                .await
+                .is_err(),
+            "member for_cwd under the hidden deep project must be denied"
+        );
+        let local_found = shared
+            .dispatch("projects.for_cwd", &json!({"cwd":cwd_rank}), &local_peer)
+            .await
+            .unwrap();
+        assert_eq!(local_found["project"]["id"], json!(hidden_two.id));
+        drop(shared);
+        gateway.shutdown().await.unwrap();
+    }
