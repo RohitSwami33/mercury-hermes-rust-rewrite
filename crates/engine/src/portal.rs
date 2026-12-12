@@ -435,6 +435,30 @@ fn is_portal_origin(base: &str) -> bool {
         .is_ok_and(|url| url.origin().ascii_serialization() == PORTAL)
 }
 
+fn is_loopback_base(base: &str) -> bool {
+    reqwest::Url::parse(base.trim().trim_end_matches('/'))
+        .is_ok_and(|url| url_is_loopback(&url))
+}
+
+/// Whether a production Portal access token may be sent to `base` at all:
+/// only the production Portal origin itself, or a loopback base (the local
+/// dev/stub exemption — the same loopback allowance `valid_portal_base`
+/// grants http). A foreign/staging base must never receive a prod-minted
+/// token, usable or CLI-borrowed, so billing to one fails closed instead.
+fn prod_token_send_allowed(base: &str) -> bool {
+    is_portal_origin(base) || is_loopback_base(base)
+}
+
+/// Whether the billing read may run the refresh-token exchange for `base`.
+/// Stricter than `prod_token_send_allowed`: `renew_token` always posts to
+/// the production `PORTAL`, so only a production-origin base may refresh.
+/// On a loopback stub an expired token is `Failed` locally and must never
+/// trigger a real prod refresh (which a stub-side test could not detect,
+/// since both paths end in `Failed` with no billing request sent).
+fn refresh_allowed(base: &str) -> bool {
+    is_portal_origin(base)
+}
+
 /// Outcome of one structured Portal billing read. Fail-open by construction:
 /// only a genuine absence of an account (or HTTP 401) is `LoggedOut`; a
 /// corrupt/unreadable or expired own session, a failed refresh, HTTP 403,
@@ -457,6 +481,8 @@ pub fn has_free_tier_account_at(dir: &Path) -> bool {
 pub fn has_free_tier_account() -> bool {
     Session::default_dir().is_ok_and(|dir| has_free_tier_account_at(&dir))
 }
+
+const FOREIGN_PORTAL_BASE: &str = "Could not use the Portal session with this Portal address";
 
 #[derive(Debug, PartialEq)]
 enum AccountToken {
@@ -485,7 +511,11 @@ fn renewed_account_token(result: Result<(Tokens, bool)>) -> AccountToken {
 /// a guest token has no billing account to read. Only a genuine absence of
 /// an own (and CLI) session is `LoggedOut`; a present-but-unreadable or
 /// expired own session, and a failed refresh, are `Failed`, so a broken
-/// sign-in is not silently conflated with being signed out. Refresh is
+/// sign-in is not silently conflated with being signed out. Every token
+/// returned here is prod-minted (own or CLI-borrowed), so it is gated by
+/// destination: unless `prod_token_send_allowed(base)` (prod origin or
+/// loopback), a present token is `Failed` and is never sent; a genuine
+/// absence stays `LoggedOut`, since there is no token to leak. Refresh is
 /// skipped when `base` is not the production Portal origin: `renew_token`
 /// always posts the (long-lived) refresh token to `PORTAL` and mints a prod
 /// token, neither of which belongs to a foreign/staging base — billing is a
@@ -496,27 +526,34 @@ async fn account_access_token(dir: &Path, base: &str) -> AccountToken {
     match read_own(&path) {
         Ok(Some(previous)) => {
             if previous.usable() {
+                if !prod_token_send_allowed(base) {
+                    return AccountToken::Failed(FOREIGN_PORTAL_BASE.into());
+                }
                 return AccountToken::Token(previous.access_token);
             }
             if previous.refresh_token.as_deref().is_some_and(|token| !token.is_empty()) {
-                if !is_portal_origin(base) {
+                if !refresh_allowed(base) {
                     return AccountToken::Failed("The Portal session has expired. Sign in again".into());
                 }
                 return renewed_account_token(credential_tokens(&path).await);
             }
             AccountToken::Failed("The Portal session has expired. Sign in again".into())
         }
-        Ok(None) => cli_session_at(dir.to_owned())
-            .map(|token| AccountToken::Token(token.access_token))
-            .unwrap_or(AccountToken::LoggedOut),
+        Ok(None) => match cli_session_at(dir.to_owned()) {
+            Some(token) if prod_token_send_allowed(base) => AccountToken::Token(token.access_token),
+            Some(_) => AccountToken::Failed(FOREIGN_PORTAL_BASE.into()),
+            None => AccountToken::LoggedOut,
+        },
         Err(_) => AccountToken::Failed("Could not read the Portal session".into()),
     }
 }
 
 /// Pin a server-supplied portal deep link like `begin_login` pins the
 /// verification origin: https only (http only from a loopback base to a
-/// loopback host), no userinfo, and the host must be the configured base's
-/// host or the production Portal host. Anything else is rejected.
+/// loopback host), no userinfo, the host must be the configured base's
+/// host or the production Portal host, and the candidate's effective port
+/// must equal the base's effective port (production Portal candidates must
+/// additionally use the default https port). Anything else is rejected.
 fn validated_portal_url(base: &str, candidate: &reqwest::Url) -> Option<String> {
     if !candidate.username().is_empty() || candidate.password().is_some() {
         return None;
@@ -530,12 +567,25 @@ fn validated_portal_url(base: &str, candidate: &reqwest::Url) -> Option<String> 
         return None;
     }
     let host = candidate.host_str()?;
-    let host_ok = host.eq_ignore_ascii_case(PORTAL_HOST)
-        || base_url
-            .as_ref()
-            .and_then(reqwest::Url::host_str)
-            .is_some_and(|base_host| base_host.eq_ignore_ascii_case(host));
-    host_ok.then(|| candidate.to_string())
+    let is_portal_host = host.eq_ignore_ascii_case(PORTAL_HOST);
+    let is_base_host = base_url
+        .as_ref()
+        .and_then(reqwest::Url::host_str)
+        .is_some_and(|base_host| base_host.eq_ignore_ascii_case(host));
+    if !is_portal_host && !is_base_host {
+        return None;
+    }
+    // Compare effective ports (explicit or scheme default): the candidate
+    // must land on the base's port — for a loopback base that means the
+    // stub's own port, not just any loopback port — and a production Portal
+    // host must additionally use the default https port, never an alternate
+    // such as :8443.
+    let candidate_port = candidate.port_or_known_default();
+    let base_port = base_url.as_ref().and_then(reqwest::Url::port_or_known_default);
+    let port_ok = candidate_port.is_some()
+        && candidate_port == base_port
+        && (!is_portal_host || (candidate.scheme() == "https" && candidate_port == Some(443)));
+    port_ok.then(|| candidate.to_string())
 }
 
 fn absolutize_portal_url(base: &str, raw: &str) -> Option<String> {
@@ -556,6 +606,11 @@ async fn portal_state(dir: &Path, base: &str, segment: &str, label: &str, fallba
         AccountToken::LoggedOut => return PortalStateFetch::LoggedOut,
         AccountToken::Failed(message) => return PortalStateFetch::Failed(message),
     };
+    // Defense in depth at the fetch site: no prod-minted token is sent to a
+    // foreign base, whatever `account_access_token` returned.
+    if !prod_token_send_allowed(base) {
+        return PortalStateFetch::Failed(FOREIGN_PORTAL_BASE.into());
+    }
     let response = match client() {
         Ok(client) => client.get(format!("{base}/api/billing/{segment}"))
             .bearer_auth(&token).header("Accept", "application/json").send().await,
@@ -870,6 +925,20 @@ mod billing_fetch_tests {
             Some("http://127.0.0.1:1234/billing"));
         assert_eq!(absolutize_portal_url(loopback, "http://evil.example/billing"), None);
         assert_eq!(absolutize_portal_url(prod, "http://127.0.0.1:1234/billing"), None);
+        // Ports are pinned too: the candidate's effective port must equal the
+        // base's, and the prod Portal host requires the default https port.
+        assert_eq!(absolutize_portal_url(prod, "https://portal.nousresearch.com:8443/billing"), None);
+        assert_eq!(absolutize_portal_url(prod, "https://portal.nousresearch.com:443/billing").as_deref(),
+            Some("https://portal.nousresearch.com/billing"));
+        assert_eq!(absolutize_portal_url(staging, "https://staging.example.com:8443/billing"), None);
+        assert_eq!(absolutize_portal_url(loopback, "http://127.0.0.1:9999/billing"), None);
+        assert_eq!(absolutize_portal_url(loopback, "http://127.0.0.1/billing"), None);
+        // A non-default-port staging base keeps only its own port: prod-host
+        // candidates on the default port no longer match the base port.
+        let staging8443 = "https://staging.example.com:8443";
+        assert_eq!(absolutize_portal_url(staging8443, "https://staging.example.com:8443/billing").as_deref(),
+            Some("https://staging.example.com:8443/billing"));
+        assert_eq!(absolutize_portal_url(staging8443, "https://portal.nousresearch.com/billing"), None);
     }
 
     #[test]
@@ -897,6 +966,112 @@ mod billing_fetch_tests {
         // CLI/guest token; it must not be sent as this account's token.
         assert_eq!(renewed_account_token(Ok((make(), false))), AccountToken::LoggedOut);
         assert!(matches!(renewed_account_token(Err(anyhow::anyhow!("transport"))), AccountToken::Failed(_)));
+    }
+
+    #[test]
+    fn origin_gate_allows_send_only_to_prod_or_loopback_and_refresh_only_to_prod() {
+        // Send gate: prod origin and loopback (dev/stub exemption) only.
+        assert!(prod_token_send_allowed("https://portal.nousresearch.com"));
+        assert!(prod_token_send_allowed("https://portal.nousresearch.com:443/"));
+        assert!(prod_token_send_allowed("http://127.0.0.1:1234"));
+        assert!(prod_token_send_allowed("http://localhost:1234"));
+        assert!(prod_token_send_allowed("https://[::1]:1234"));
+        assert!(!prod_token_send_allowed("https://staging.example.com"));
+        assert!(!prod_token_send_allowed("https://portal.nousresearch.com:8443"));
+        assert!(!prod_token_send_allowed("not a url"));
+        // Refresh gate: prod origin only. Foreign and loopback bases alike
+        // refuse here, without any network (renew_token posts to prod).
+        assert!(refresh_allowed("https://portal.nousresearch.com"));
+        assert!(!refresh_allowed("https://staging.example.com"));
+        assert!(!refresh_allowed("http://127.0.0.1:1234"));
+        assert!(!refresh_allowed("https://portal.nousresearch.com:8443"));
+    }
+
+    #[tokio::test]
+    async fn foreign_base_gates_own_tokens_without_network() {
+        // Direct predicate check first: foreign base + expired token must
+        // refuse the refresh path here, where a regression fails without any
+        // network call. The stub zero-request test alone cannot detect that
+        // regression, because renew_token posts to prod and both the gated
+        // and ungated paths end in Failed with no billing request sent.
+        assert!(!refresh_allowed("https://staging.example.com"));
+        assert!(!prod_token_send_allowed("https://staging.example.com"));
+
+        // Still-usable own token: gated on a foreign base, usable on prod
+        // and loopback bases. This path does no network either way, so the
+        // Failed-vs-Token distinction detects a missing gate directly.
+        let dir = tempfile::tempdir().unwrap();
+        write_session(dir.path());
+        assert!(matches!(
+            account_access_token(dir.path(), "https://staging.example.com").await,
+            AccountToken::Failed(_)
+        ));
+        assert_eq!(
+            account_access_token(dir.path(), "https://portal.nousresearch.com").await,
+            AccountToken::Token("fixture-access".into())
+        );
+        assert_eq!(
+            account_access_token(dir.path(), "http://127.0.0.1:1234").await,
+            AccountToken::Token("fixture-access".into())
+        );
+
+        // Expired own token with a refresh token on a foreign base: Failed,
+        // refused by the refresh gate before any exchange could run.
+        let dir = tempfile::tempdir().unwrap();
+        write_expired_session(dir.path(), Some("fixture-refresh"));
+        assert!(matches!(
+            account_access_token(dir.path(), "https://staging.example.com").await,
+            AccountToken::Failed(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn foreign_base_gates_cli_borrowed_token_without_network() {
+        // cli_session_at resolves the CLI home from HERMES_HOME; point it at
+        // a fixture auth.json for this test and restore the old value after.
+        struct HermesHomeGuard(Option<std::ffi::OsString>);
+        impl Drop for HermesHomeGuard {
+            fn drop(&mut self) {
+                // SAFETY: restores the value observed before this test set it.
+                unsafe {
+                    match &self.0 {
+                        Some(value) => std::env::set_var("HERMES_HOME", value),
+                        None => std::env::remove_var("HERMES_HOME"),
+                    }
+                }
+            }
+        }
+        let hermes_home = tempfile::tempdir().unwrap();
+        let expires = chrono::DateTime::from_timestamp(Utc::now().timestamp() + 3600, 0)
+            .unwrap()
+            .to_rfc3339();
+        let auth = json!({"providers": {"nous": {
+            "portal_base_url": PORTAL,
+            "access_token": "cli-access",
+            "inference_base_url": INFERENCE,
+            "expires_at": expires,
+            "scope": SCOPE,
+        }}});
+        std::fs::write(hermes_home.path().join("auth.json"), auth.to_string()).unwrap();
+        let _guard = HermesHomeGuard(std::env::var_os("HERMES_HOME"));
+        // SAFETY: single test thread mutates HERMES_HOME under the guard above.
+        unsafe { std::env::set_var("HERMES_HOME", hermes_home.path()) };
+
+        // No own session in this profile dir: the CLI token is borrowed, and
+        // reading it is local-file only, so Failed-vs-Token detects the gate.
+        let dir = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            account_access_token(dir.path(), "https://staging.example.com").await,
+            AccountToken::Failed(_)
+        ));
+        assert_eq!(
+            account_access_token(dir.path(), "https://portal.nousresearch.com").await,
+            AccountToken::Token("cli-access".into())
+        );
+        assert_eq!(
+            account_access_token(dir.path(), "http://127.0.0.1:1234").await,
+            AccountToken::Token("cli-access".into())
+        );
     }
 
     #[tokio::test]
