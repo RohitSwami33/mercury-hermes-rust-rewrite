@@ -510,12 +510,76 @@ fn verification_document(
     }})
 }
 
+/// How long one host probe may run before it is killed. Probes answer in
+/// milliseconds; a wedged probe must not tie up the blocking thread (and,
+/// with the facts cache, every later caller behind it) indefinitely.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Run a local probe and return its trimmed stdout. Measured facts only:
 /// a failed probe yields `None` and the key stays absent, never a guess.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn probe_output(program: &str, args: &[&str]) -> Option<String> {
-    let output = std::process::Command::new(program).args(args).output().ok()?;
-    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    run_probe_with_timeout(program, args, PROBE_TIMEOUT)
+}
+
+/// Run one probe under a hard timeout: spawn, poll `try_wait`, kill on
+/// expiry. Only a successful exit yields its trimmed stdout; a failed,
+/// missing, or timed-out probe is `None` (the fact stays unmeasured).
+/// Probe output is small by construction (version strings, counters),
+/// so the pipe is drained after exit rather than concurrently.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn run_probe_with_timeout(program: &str, args: &[&str], timeout: std::time::Duration) -> Option<String> {
+    use std::io::Read as _;
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait().ok()? {
+            Some(status) => break status,
+            None => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    let mut out = Vec::new();
+    child.stdout.take()?.read_to_end(&mut out).ok()?;
+    Some(String::from_utf8_lossy(&out).trim().to_owned())
+}
+
+/// How long one measured `machine.facts` answer is reused. Host facts
+/// change slowly, and caching keeps probe spam (`machine.facts` in a
+/// loop) from tying up blocking threads re-running every probe.
+const MACHINE_FACTS_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+static MACHINE_FACTS_CACHE: std::sync::Mutex<Option<(std::time::Instant, Value)>> =
+    std::sync::Mutex::new(None);
+
+fn machine_facts_cached(
+    cache: &mut Option<(std::time::Instant, Value)>,
+    now: std::time::Instant,
+    compute: impl FnOnce() -> Value,
+) -> Value {
+    if let Some((at, value)) = cache.as_ref() {
+        if now.checked_duration_since(*at).is_some_and(|age| age < MACHINE_FACTS_TTL) {
+            return value.clone();
+        }
+    }
+    let value = compute();
+    *cache = Some((now, value.clone()));
+    value
 }
 
 /// First `key: value` (or `key<TAB>value`) field of `/proc/cpuinfo`-shaped text.
@@ -576,6 +640,13 @@ fn nvidia_gpu() -> bool {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn nvidia_gpu() -> bool { false }
 
+/// `machine.facts` answer, cached in-process for `MACHINE_FACTS_TTL` so
+/// repeated calls reuse one measurement instead of re-running probes.
+fn machine_facts() -> Value {
+    let mut cache = lock(&MACHINE_FACTS_CACHE);
+    machine_facts_cached(&mut cache, std::time::Instant::now(), machine_facts_measured)
+}
+
 /// Facts about the host running this gateway for `machine.facts` (contract
 /// `MachineFactsResult`): measured keys only in `machine`, unmeasured ones
 /// absent, exactly as upstream's summary omits what it did not measure.
@@ -585,7 +656,7 @@ fn nvidia_gpu() -> bool { false }
 /// variables; on platforms with no such probe it is null. Spark-class
 /// NVIDIA platforms are not classified (no catalog probe), so a measured
 /// NVIDIA GPU reports `discrete`.
-fn machine_facts() -> Value {
+fn machine_facts_measured() -> Value {
     let os_family = match std::env::consts::OS {
         "macos" => "darwin",
         "windows" => "win32",
@@ -695,20 +766,24 @@ fn resolve_dir(path: &Path) -> PathBuf {
 }
 
 /// The workspace root for `cwd`: the nearest `.git` ancestor, else the
-/// nearest marker ancestor within six levels. The home directory and the
-/// shared temp root never count as marker roots (global config or a stray
-/// manifest there must not flip every session under it), mirroring upstream.
+/// nearest marker ancestor, each within seven levels (the cwd itself
+/// plus six parents) so a deep path never walks unbounded. The home
+/// directory and the shared temp root never count as roots on either
+/// branch (global config or a stray manifest there must not flip every
+/// session under it), mirroring upstream.
 fn project_root_for(cwd: &Path) -> Option<PathBuf> {
     let current = resolve_dir(cwd);
-    if let Some(git) = current.ancestors().find(|dir| dir.join(".git").exists()) {
-        return Some(git.to_path_buf());
-    }
     let home = std::env::home_dir().and_then(|path| fs::canonicalize(&path).ok());
     let temp = fs::canonicalize(std::env::temp_dir()).ok();
-    current.ancestors().take(7).find(|dir| {
+    let excluded = |dir: &Path| {
         let dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-        Some(&dir) != home.as_ref() && Some(&dir) != temp.as_ref()
-            && PROJECT_MARKERS.iter().any(|marker| dir.join(marker).exists())
+        Some(&dir) == home.as_ref() || Some(&dir) == temp.as_ref()
+    };
+    if let Some(git) = current.ancestors().take(7).find(|dir| !excluded(dir) && dir.join(".git").exists()) {
+        return Some(git.to_path_buf());
+    }
+    current.ancestors().take(7).find(|dir| {
+        !excluded(dir) && PROJECT_MARKERS.iter().any(|marker| dir.join(marker).exists())
     }).map(|dir| resolve_dir(dir))
 }
 
@@ -780,6 +855,64 @@ fn project_facts_for(cwd: &Path) -> Option<Value> {
 /// Monotonic paste numbering within this process, as upstream's counter.
 static PASTE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
+/// Largest paste `paste.collapse` spills, in bytes. Paste text rides a
+/// gateway websocket frame (6 MiB message cap in `lib.rs`), so a 4 MiB
+/// cap leaves headroom for the JSON envelope while staying far above
+/// the 256 KiB prompt limit the spill exists to bypass.
+const MAX_PASTE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Spilled pastes older than this are swept at the next write.
+const PASTE_RETENTION: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+
+fn paste_candidate(dir: &Path, date: &str, number: usize, pid: u32, tag: u64) -> PathBuf {
+    dir.join(format!("paste_{date}_{number}_{pid}_{tag:08x}.txt"))
+}
+
+/// Write one paste with `create_new`, retrying a bounded number of
+/// times on a name collision instead of truncating whatever is there.
+/// The date, process counter number, pid, and per-attempt tag make a
+/// collision across a restart (counter back at zero) a retry, never an
+/// overwrite of the earlier paste.
+fn write_paste_file(
+    dir: &Path,
+    text: &str,
+    number: usize,
+    pid: u32,
+    date: &str,
+    mut next_tag: impl FnMut() -> u64,
+) -> std::io::Result<PathBuf> {
+    use std::io::Write as _;
+    for _ in 0..8 {
+        let path = paste_candidate(dir, date, number, pid, next_tag());
+        match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                file.write_all(text.as_bytes())?;
+                return Ok(path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate a paste file name",
+    ))
+}
+
+/// Remove spilled pastes older than the retention bound, best effort:
+/// a sweep failure must never refuse the paste being written.
+fn sweep_old_pastes(dir: &Path) {
+    let now = std::time::SystemTime::now();
+    let Ok(entries) = fs::read_dir(dir) else { return; };
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else { continue; };
+        let Ok(modified) = meta.modified() else { continue; };
+        if now.duration_since(modified).is_ok_and(|age| age >= PASTE_RETENTION) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Languages with a translation in the desktop app.
 const LANGUAGES: &[(&str, &str)] = &[("en", "English")];
 
@@ -832,15 +965,29 @@ impl Shared {
         if text.is_empty() {
             return Err(RpcError::invalid("empty paste"));
         }
+        if text.len() > MAX_PASTE_BYTES {
+            return Err(RpcError::invalid(format!(
+                "paste too large ({} bytes; cap is {} MiB)",
+                text.len(),
+                MAX_PASTE_BYTES / (1024 * 1024)
+            )));
+        }
         let lines = text.matches('\n').count() + 1;
         let number = PASTE_COUNTER.fetch_add(1, Ordering::SeqCst) + 1;
         let root = self.library.root().to_path_buf();
         blocking(move || {
             let dir = root.join("pastes");
             fs::create_dir_all(&dir)?;
-            let stamp = chrono::Local::now().format("%H%M%S");
-            let path = dir.join(format!("paste_{number}_{stamp}.txt"));
-            fs::write(&path, &text)?;
+            sweep_old_pastes(&dir);
+            let date = chrono::Local::now().format("%Y%m%d").to_string();
+            let base_tag = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos() as u64);
+            let mut attempt = 0u64;
+            let path = write_paste_file(&dir, &text, number, std::process::id(), &date, move || {
+                attempt += 1;
+                base_tag.wrapping_add(attempt.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            })?;
             let path = path.display().to_string();
             Ok(json!({
                 "placeholder": format!("[Pasted text #{number}: {lines} lines \u{2192} {path}]"),

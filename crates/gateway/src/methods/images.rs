@@ -565,6 +565,7 @@ fn detect_file_drop(text: &str, base: &Path) -> Option<(PathBuf, bool, String)> 
     let unquoted = if quoted { &stripped[1..] } else { stripped };
     let bytes = unquoted.as_bytes();
     let starts_like_path = unquoted.starts_with('/')
+        || unquoted.starts_with('$')
         || unquoted.starts_with('~')
         || unquoted.starts_with("./")
         || unquoted.starts_with("../")
@@ -848,11 +849,22 @@ impl Shared {
     /// image drop is staged into the session exactly like `image.attach`
     /// — same local-native gate, validation, and staged snapshot — and
     /// reports the staged set's count. Relative paths resolve against
-    /// the session's working directory.
+    /// the session's working directory. The local-native fence runs
+    /// before any detection or probing (right after the session
+    /// resolves): a non-local-native peer must not learn whether a host
+    /// file exists or where it canonically lives, for image and
+    /// non-image drops alike.
     pub(super) async fn native_detect_drop(&self, params: &Value, peer: &Peer) -> RpcResult {
         image_params(params, &["session_id", "profile", "text"], &["session_id"])?;
         let text = optional_string(params, "text")?.unwrap_or("").to_owned();
         let session = self.attached(params, peer).await?;
+        if peer.grant().is_some() || peer.member.is_some() || !peer.local_native {
+            return Err(RpcError::new(
+                4403,
+                "permission_denied",
+                "This needs the private profile client",
+            ));
+        }
         let base = match lock(&session.settings).cwd.clone() {
             Some(cwd) => cwd,
             None => {
@@ -879,13 +891,6 @@ impl Shared {
                 "name": name,
                 "text": inserted,
             }));
-        }
-        if peer.grant().is_some() || peer.member.is_some() || !peer.local_native {
-            return Err(RpcError::new(
-                4403,
-                "permission_denied",
-                "This needs the private profile client",
-            ));
         }
         let file_name = path
             .file_name()
@@ -1108,5 +1113,17 @@ mod tests {
         assert!(detect_file_drop(&format!("{}/$MERCURY_DROP_TEST_UNSET", spaced.display()), dir.path()).is_none());
         // SAFETY: same sole ownership as the set above.
         unsafe { std::env::remove_var("MERCURY_DROP_TEST_FILE") };
+        // A leading `$VAR`/`$HOME`-style reference starts a drop too (the
+        // fence above keeps this local-native only); the variable expands
+        // through the same path resolution as any other token.
+        // SAFETY: this test solely owns the MERCURY_DROP_TEST_DIR variable.
+        unsafe { std::env::set_var("MERCURY_DROP_TEST_DIR", spaced.display().to_string()) };
+        let hit = detect_file_drop("$MERCURY_DROP_TEST_DIR/note.txt rest", dir.path()).unwrap();
+        assert_eq!(hit, (canonical.clone(), false, "rest".into()));
+        let hit = detect_file_drop("${MERCURY_DROP_TEST_DIR}/note.txt", dir.path()).unwrap();
+        assert_eq!(hit.0, canonical);
+        assert!(detect_file_drop("$MERCURY_DROP_TEST_UNSET/note.txt", dir.path()).is_none());
+        // SAFETY: same sole ownership as the set above.
+        unsafe { std::env::remove_var("MERCURY_DROP_TEST_DIR") };
     }
 }

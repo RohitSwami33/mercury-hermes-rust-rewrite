@@ -102,7 +102,88 @@ async fn small_verbs_paste_collapse_spills_file_and_refuses_empty() {
         let refused = call("paste.collapse", params).await.unwrap_err();
         assert_eq!(refused.code, -32602, "{refused:?}");
     }
+    let oversize = call("paste.collapse", json!({"text": "x".repeat(MAX_PASTE_BYTES + 1)})).await.unwrap_err();
+    assert_eq!(oversize.code, -32602, "{oversize:?}");
+    assert!(oversize.message.contains("paste too large"), "{}", oversize.message);
     gateway.shutdown().await.unwrap();
+}
+
+#[test]
+fn small_verbs_paste_write_never_overwrites_an_existing_name() {
+    let dir = tempfile::tempdir().unwrap();
+    // Simulate a restarted process whose counter and first tag land on
+    // the name an earlier paste already took that day: the write must
+    // retry under the next name, never truncate the earlier paste.
+    let taken = paste_candidate(dir.path(), "20260101", 1, 4242, 0xabcu64);
+    fs::write(&taken, "sentinel").unwrap();
+    let mut tags = [0xabcu64, 0xdefu64].into_iter();
+    let written = write_paste_file(dir.path(), "fresh paste", 1, 4242, "20260101", || tags.next().unwrap()).unwrap();
+    assert_ne!(written, taken);
+    assert_eq!(fs::read_to_string(&taken).unwrap(), "sentinel");
+    assert_eq!(fs::read_to_string(&written).unwrap(), "fresh paste");
+}
+
+#[cfg(unix)]
+#[test]
+fn small_verbs_probe_timeout_kills_a_sleeping_command() {
+    let started = std::time::Instant::now();
+    assert_eq!(run_probe_with_timeout("sleep", &["5"], std::time::Duration::from_millis(100)), None);
+    assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+    assert_eq!(
+        run_probe_with_timeout("echo", &["hello"], std::time::Duration::from_secs(2)).as_deref(),
+        Some("hello")
+    );
+    assert_eq!(
+        run_probe_with_timeout("/definitely/not/a/probe", &[], std::time::Duration::from_secs(1)),
+        None
+    );
+}
+
+#[test]
+fn small_verbs_machine_facts_cache_reuses_within_ttl() {
+    let mut cache = None;
+    let mut calls = 0usize;
+    let start = std::time::Instant::now();
+    let first = machine_facts_cached(&mut cache, start, || {
+        calls += 1;
+        json!({"calls": calls})
+    });
+    let second = machine_facts_cached(&mut cache, start + std::time::Duration::from_secs(30), || {
+        calls += 1;
+        json!({"calls": calls})
+    });
+    assert_eq!(first, second);
+    assert_eq!(calls, 1, "a call inside the TTL reuses the measured answer");
+    let third = machine_facts_cached(
+        &mut cache,
+        start + MACHINE_FACTS_TTL + std::time::Duration::from_secs(1),
+        || {
+            calls += 1;
+            json!({"calls": calls})
+        },
+    );
+    assert_eq!(calls, 2, "a call past the TTL measures again");
+    assert_ne!(second, third);
+}
+
+#[test]
+fn small_verbs_project_root_caps_the_git_walk() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(root.join(".git")).unwrap();
+    let shallow = root.join("src");
+    fs::create_dir_all(&shallow).unwrap();
+    assert_eq!(project_root_for(&shallow), Some(fs::canonicalize(&root).unwrap()));
+    // Eight levels below the repo root: the `.git` ancestor sits above
+    // the seven-level cap, so the walk answers facts-less instead of
+    // climbing unbounded.
+    let mut deep = root.clone();
+    for name in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+        deep = deep.join(name);
+    }
+    fs::create_dir_all(&deep).unwrap();
+    assert_eq!(project_root_for(&deep), None);
+    assert_eq!(project_facts_for(&deep), None);
 }
 
 #[tokio::test]
@@ -164,5 +245,142 @@ async fn small_verbs_input_detect_drop_stages_image_and_file_text() {
         let refused = call("input.detect_drop", params).await.unwrap_err();
         assert_eq!(refused.code, -32602, "{refused:?}");
     }
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn small_verbs_detect_drop_fence_refuses_member_before_any_probing() {
+    use reliquary_governance::{
+        Assignment, HostAction, MemberId, MembershipSource, Permission, PolicyChange, PolicyMutation,
+        RequestId, RoleDefinition, RoleId,
+    };
+    let png = |width: u32, height: u32| {
+        let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+        data.extend_from_slice(&13u32.to_be_bytes());
+        data.extend_from_slice(b"IHDR");
+        data.extend_from_slice(&width.to_be_bytes());
+        data.extend_from_slice(&height.to_be_bytes());
+        data
+    };
+    let home = tempfile::tempdir().unwrap();
+    fs::write(home.path().join("agent-settings.json"), r#"{"memory_provider":"off"}"#).unwrap();
+    let mut config = GatewayConfig::new(
+        home.path(),
+        Config {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            model: "fixture".into(),
+            api_key: "fixture".into(),
+            ..Default::default()
+        },
+    );
+    config.teams_plugin = Some(stock_plugins::TEST_TEAMS);
+    let gateway = Gateway::start(config).await.unwrap();
+    let shared = &gateway.shared;
+    let identity = auth::mercury::VerifiedIdentity {
+        issuer: "https://accounts.google.com".into(),
+        subject: "drop-member-fixture".into(),
+    };
+    let catalog = shared
+        .auth
+        .teams
+        .initialize(
+            &identity.issuer,
+            reliquary_governance::VerifiedIdentity::from_verified_claims(&identity.issuer, "owner-fixture"),
+        )
+        .unwrap();
+    let owner = catalog.trusted_recovery_actor().unwrap();
+    let scope = teams::general_scope(catalog.profile());
+    let assignment = Assignment { member: MemberId::new(), role: RoleId::new(), scope };
+    catalog
+        .apply(
+            &owner,
+            &PolicyMutation {
+                request_id: RequestId::new(),
+                expected_revision: catalog.revision().unwrap(),
+                changes: vec![
+                    PolicyChange::AddMember {
+                        member: assignment.member,
+                        source: MembershipSource::Teams,
+                        identity: identity.policy_binding(),
+                    },
+                    PolicyChange::CreateRole {
+                        role: assignment.role,
+                        definition: RoleDefinition {
+                            name: "Attach".into(),
+                            tier: 0,
+                            permissions: [
+                                Permission::Access,
+                                Permission::ViewSession,
+                                Permission::UseSession,
+                                Permission::Host(HostAction::new("mercury.attach_files").unwrap()),
+                            ].into(),
+                            scopes: [scope].into(),
+                        },
+                    },
+                    PolicyChange::AssignRole(assignment),
+                    PolicyChange::SetTeamsEnabled(true),
+                ],
+            },
+        )
+        .unwrap();
+    let actor = shared.auth.teams.admit(&identity.policy_binding()).unwrap();
+    let member = Peer {
+        id: new_id(),
+        events: Arc::default(),
+        stop: CancellationToken::new(),
+        canonical: true,
+        local_native: false,
+        provider_admin: false,
+        verified_identity: Some(auth::mercury::VerifiedLogin::fixture(identity)),
+        member: Some(actor),
+        principal: None,
+        allow_unattached: false,
+    };
+    let local = peer(true);
+    let folder = tempfile::tempdir().unwrap();
+    let sid = shared
+        .dispatch("session.create", &json!({"title":"Drops","cwd":folder.path()}), &local)
+        .await
+        .unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let live = shared.session(&sid).await.unwrap();
+    member.subscribe(&live, &sid);
+
+    // The member holds `attach_files`, but dispatch denies members this
+    // method outright (`member_session_effect`); the handler fence is
+    // the second layer grant and remote peers meet on their way in.
+    // Exercise it directly: it must refuse before any probing, for a
+    // text drop and an image drop alike, leaking neither existence
+    // nor path.
+    let note = folder.path().join("note.txt");
+    fs::write(&note, "hello").unwrap();
+    let shot = folder.path().join("shot.png");
+    fs::write(&shot, png(3, 2)).unwrap();
+    let dispatched = shared
+        .dispatch("input.detect_drop", &json!({"session_id": sid, "text": &note}), &member)
+        .await
+        .unwrap_err();
+    assert!(!dispatched.message.contains("note.txt"), "{}", dispatched.message);
+    for path in [&note, &shot] {
+        let refused = shared
+            .native_detect_drop(&json!({"session_id": sid, "text": path}), &member)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, 4403, "{refused:?}");
+        assert_eq!(refused.data["reason"], "permission_denied", "{refused:?}");
+        assert!(
+            refused.message.contains("private profile client"),
+            "{}",
+            refused.message
+        );
+        assert!(
+            !refused.message.contains("note.txt") && !refused.message.contains("shot.png"),
+            "{}",
+            refused.message
+        );
+    }
+    assert!(lock(&live.view).authority.staged.is_empty(), "a fenced drop stages nothing");
     gateway.shutdown().await.unwrap();
 }
