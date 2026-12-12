@@ -8,31 +8,34 @@
 //! `plan_usage` have no Mercury account snapshot source, so they stay fail-open
 //! (`{available: false}` / null) rather than substituting local session counts.
 use super::*;
-use mercury_engine::portal::{PortalStateFetch, billing_state_at, has_free_tier_account_at, portal_base_url, subscription_state_at};
-use std::path::Path;
+use mercury_engine::portal::{PortalStateFetch, has_free_tier_account};
 
 impl Shared {
     pub(super) async fn billing_state(&self, params: &Value) -> RpcResult {
         let _profile = optional_string(params, "profile")?;
-        Ok(billing_state_value(self.library.root()).await)
+        Ok(billing_state_value().await)
     }
 
     pub(super) async fn subscription_state(&self, params: &Value) -> RpcResult {
         let _profile = optional_string(params, "profile")?;
-        Ok(subscription_state_value(self.library.root()).await)
+        Ok(subscription_state_value().await)
     }
 }
 
-async fn billing_state_value(dir: &Path) -> Value {
-    let fetch = billing_state_at(dir, &portal_base_url()).await;
+// The Portal account is install-wide (portal-oauth.json, the disconnect
+// marker, and the free tier all live under `Session::default_dir()`), so
+// billing resolves that directory — via the engine's no-arg reads — rather
+// than this profile's library root, which differs for a named profile.
+async fn billing_state_value() -> Value {
+    let fetch = mercury_engine::portal::billing_state().await;
     // The Nous free tier has no account to bill: answered locally, without a
     // Portal round-trip. A real account above always wins over a stale guest.
-    let free_tier = matches!(fetch, PortalStateFetch::LoggedOut) && has_free_tier_account_at(dir);
+    let free_tier = matches!(fetch, PortalStateFetch::LoggedOut) && has_free_tier_account();
     serialize_billing_state(&fetch, free_tier)
 }
 
-async fn subscription_state_value(dir: &Path) -> Value {
-    let fetch = subscription_state_at(dir, &portal_base_url()).await;
+async fn subscription_state_value() -> Value {
+    let fetch = mercury_engine::portal::subscription_state().await;
     serialize_subscription_state(&fetch)
 }
 
@@ -149,8 +152,13 @@ fn format_renews(value: Option<&str>) -> Option<String> {
     let iso = text.strip_suffix('Z').map_or(text.to_owned(), |head| format!("{head}+00:00"));
     let parsed = chrono::DateTime::parse_from_rfc3339(&iso)
         .map(|dt| (dt.year(), dt.month(), dt.day()))
-        .or_else(|_| chrono::NaiveDate::parse_from_str(&text[..text.len().min(10)], "%Y-%m-%d")
-            .map(|date| (date.year(), date.month(), date.day())));
+        .or_else(|_| {
+            // First 10 chars, never a byte slice: a multi-byte char straddling
+            // byte 10 must fall through to passthrough, not panic.
+            let head: String = text.chars().take(10).collect();
+            chrono::NaiveDate::parse_from_str(&head, "%Y-%m-%d")
+                .map(|date| (date.year(), date.month(), date.day()))
+        });
     match parsed {
         Ok((year, month, day)) => {
             let month_names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -182,9 +190,16 @@ fn usage_fail_open(logged_in: bool) -> Value {
     }
 }
 
+/// A card's last4 is only echoed when it is exactly 4 ASCII digits (the
+/// `billing_overview` guard in the engine); anything else omits the card
+/// fields rather than passing unvalidated Portal text to the client.
+fn valid_last4(value: &str) -> bool {
+    value.len() == 4 && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 fn serialize_card(raw: &Value) -> Value {
     let brand = opt_string(&raw["brand"]).unwrap_or_default();
-    let last4 = opt_string(&raw["last4"]).unwrap_or_default();
+    let last4 = opt_string(&raw["last4"]).filter(|value| valid_last4(value)).unwrap_or_default();
     let masked = if last4.is_empty() { brand.clone() } else { format!("{brand} ····{last4}") };
     let provenance = match opt_string(&raw["resolvedVia"]).as_deref() {
         Some("subPin") => Some("the card on your subscription"),
@@ -207,7 +222,7 @@ fn serialize_payment_method(raw: &Value) -> Value {
     let resolved_via = opt_string(&raw["resolvedVia"]);
     if kind == "card"
         && opt_string(&raw["brand"]).is_some_and(|brand| !brand.is_empty())
-        && opt_string(&raw["last4"]).is_some_and(|last4| !last4.is_empty())
+        && opt_string(&raw["last4"]).is_some_and(|last4| valid_last4(&last4))
     {
         json!({
             "kind": "card",
@@ -249,12 +264,13 @@ fn serialize_auto_reload(raw: &Value) -> Value {
     let card = match raw.get("card") {
         Some(card @ Value::Object(_)) => match card["kind"].as_str() {
             Some(kind @ ("canonical" | "none")) => json!({"kind": kind}),
-            Some("distinct") => json!({
+            Some("distinct") if opt_string(&card["last4"]).is_some_and(|last4| valid_last4(&last4)) => json!({
                 "kind": "distinct",
                 "payment_method_id": opt_string(&card["paymentMethodId"]),
                 "brand": opt_string(&card["brand"]),
                 "last4": opt_string(&card["last4"]),
             }),
+            Some("distinct") => Value::Null,
             _ => Value::Null,
         },
         _ => Value::Null,
@@ -290,7 +306,8 @@ fn serialize_billing_state(fetch: &PortalStateFetch, free_tier_account: bool) ->
     let presets_display: Vec<String> = presets.iter().map(|preset| format_money(Some(preset))).collect();
     let card = match payload.get("card") {
         Some(card @ Value::Object(_))
-            if card["brand"].as_str().is_some() && card["last4"].is_string() =>
+            if card["brand"].as_str().is_some()
+                && card["last4"].as_str().is_some_and(valid_last4) =>
             serialize_card(card),
         _ => Value::Null,
     };
@@ -602,6 +619,35 @@ mod tests {
         assert_eq!(format_renews(Some("")), None);
         assert_eq!(format_renews(None), None);
         assert_eq!(format_renews(Some("junk")).as_deref(), Some("junk"));
+        // Multi-byte chars straddling byte 10 must not panic the 10-char
+        // date prefix truncation; unparseable input passes through.
+        assert_eq!(format_renews(Some("😀😀😀garbage!!")).as_deref(), Some("😀😀😀garbage!!"));
+        assert_eq!(format_renews(Some("€€€€2026-01-01")).as_deref(), Some("€€€€2026-01-01"));
+        assert_eq!(format_renews(Some("2026-07-24éééé")).as_deref(), Some("Jul 24, 2026"));
+    }
+
+    #[test]
+    fn invalid_last4_omits_card_fields() {
+        for bad in ["42", "42424", "abcd", "42x2", "4242 ", ""] {
+            assert!(!valid_last4(bad), "{bad:?}");
+            let payload = json!({
+                "org": {"name": "Acme"},
+                "card": {"brand": "Visa", "last4": bad, "resolvedVia": "subPin"},
+                "paymentMethod": {"kind": "card", "brand": "Visa", "last4": bad},
+                "autoReload": {"enabled": true, "card": {"kind": "distinct", "paymentMethodId": "pm_1", "brand": "Visa", "last4": bad}},
+            });
+            let fetch = PortalStateFetch::Ready { payload, portal_url: None };
+            let out = serialize_billing_state(&fetch, false);
+            assert!(out["card"].is_null(), "card for last4 {bad:?}: {}", out["card"]);
+            assert_eq!(out["payment_method"]["kind"], "unknown", "payment_method for {bad:?}");
+            assert!(out["payment_method"].get("last4").is_none_or(Value::is_null), "{}", out["payment_method"]);
+            assert!(out["auto_reload"]["card"].is_null(), "auto_reload card for {bad:?}: {}", out["auto_reload"]["card"]);
+        }
+        assert!(valid_last4("4242"));
+        // A non-string last4 never reaches serialize_card either.
+        let payload = json!({"card": {"brand": "Visa", "last4": 4242}});
+        let out = serialize_billing_state(&PortalStateFetch::Ready { payload, portal_url: None }, false);
+        assert!(out["card"].is_null());
     }
 
     /// Full dispatch path against a loopback stub Portal (no live network):
