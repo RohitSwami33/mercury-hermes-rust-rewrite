@@ -60,7 +60,7 @@ Where Iced differs from the browser the port adjusts rather than drops:
 
 ## Gateway contract inventory
 
-The pinned stock Hermes v0.23.5 OpenRPC describes **265** regular methods and **54** native methods, with **25** shared names and **294** unique names. Mercury advertises **228** static methods, including **121** names from the stock contract and **26** further native-only names (147 of the 294 unique pinned names; the other 81 are Mercury-only). A shared name establishes dispatch coverage. Stock request schemas, result shapes, and side effects require separate verification. [Pinned OpenRPC contract](https://github.com/NousResearch/hermes-agent/blob/a428f5344f777ccafe389c79d5b09384abef1437/apps/shared/src/gateway-contract.openrpc.json) · [Advertised gateway methods](crates/gateway/src/lib.rs) · [Parity report](API_PARITY_REPORT.md#advertised-methods)
+The pinned stock Hermes v0.23.5 OpenRPC describes **265** regular methods and **54** native methods, with **25** shared names and **294** unique names. Mercury advertises **234** static methods, including **127** names from the stock contract and **26** further native-only names (153 of the 294 unique pinned names; the other 81 are Mercury-only). A shared name establishes dispatch coverage. Stock request schemas, result shapes, and side effects require separate verification. [Pinned OpenRPC contract](https://github.com/NousResearch/hermes-agent/blob/a428f5344f777ccafe389c79d5b09384abef1437/apps/shared/src/gateway-contract.openrpc.json) · [Advertised gateway methods](crates/gateway/src/lib.rs) · [Parity report](API_PARITY_REPORT.md#advertised-methods)
 
 Mercury's MCP servers are not a `config.yaml mcp_servers` map: the profile connector is one sealed-token HTTP endpoint in `mcp-endpoint.json` (surfaced as `mcp`), and plugin servers come from installed plugin manifests, so `mcp.servers.add` and `mcp.servers.remove` have no safe multi-server store to edit yet and stay outstanding. `mcp.servers.status` reports configured state only because Mercury connects per turn and holds no persistent connection; `mcp.servers.test` cold-probes the profile connector with a real handshake.
 
@@ -111,7 +111,7 @@ Mercury's MCP servers are not a `config.yaml mcp_servers` map: the profile conne
 | process | `process.kill`, `process.list`, `process.stop` | — |
 | profiles | `profiles.configure`, `profiles.create`, `profiles.describe`, `profiles.get_asset`, `profiles.list`, `profiles.set_asset` | — |
 | project | — | `project.facts` |
-| projects | `projects.archive`, `projects.create`, `projects.delete`, `projects.for_cwd`, `projects.get`, `projects.list`, `projects.project_sessions`, `projects.set_active`, `projects.update` | `projects.add_folder`, `projects.discover_repos`, `projects.record_repos`, `projects.remove_folder`, `projects.set_primary`, `projects.tree` |
+| projects | `projects.add_folder`, `projects.archive`, `projects.create`, `projects.delete`, `projects.discover_repos`, `projects.for_cwd`, `projects.get`, `projects.list`, `projects.project_sessions`, `projects.record_repos`, `projects.remove_folder`, `projects.set_active`, `projects.set_primary`, `projects.tree`, `projects.update` | — |
 | prompt | `prompt.background`, `prompt.submit` | `prompt.btw` |
 | reload | `reload.env`, `reload.mcp` | — |
 | request | — | `request.answer` |
