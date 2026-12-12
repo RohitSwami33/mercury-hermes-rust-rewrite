@@ -1,0 +1,303 @@
+//! The owner keeps a bounded, in-memory copy of the last marked request only
+//! for a priced, explicitly enabled route. A restart never replays old prompts.
+use super::Tier;
+use crate::{
+    Config, ProviderKind, Session,
+    credentials::scope_for,
+    models::GenerationOptions,
+    provider::Provider,
+    usage::{self, Usage},
+};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+
+const MAX_BODY: usize = 1024 * 1024;
+
+/// All prices are USD per million tokens. No universal vendor price is assumed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rates {
+    pub base_url: String,
+    pub model: String,
+    pub input: f64,
+    pub output: f64,
+    pub cache_read: f64,
+    pub write_5m: f64,
+    pub write_1h: Option<f64>,
+    #[serde(default)]
+    pub allow_keep_alive: bool,
+}
+
+impl Rates {
+    fn matches(&self, config: &Config) -> bool {
+        config.kind == ProviderKind::Auto
+            && config.model.trim() == self.model
+            && scope_for(&config.base_url, config.kind).is_ok_and(|scope| scope == self.base_url)
+    }
+
+    fn write(&self, tier: Tier) -> Option<f64> {
+        match tier {
+            Tier::FiveMinutes => Some(self.write_5m),
+            Tier::OneHour => self.write_1h,
+        }
+    }
+}
+
+pub(crate) fn validate(rates: &[Rates]) -> Result<()> {
+    ensure!(rates.len() <= 32, "Set at most 32 cache prices");
+    let mut seen = HashSet::new();
+    for rate in rates {
+        ensure!(
+            rate.base_url == scope_for(&rate.base_url, ProviderKind::Auto)?
+                && !rate.model.trim().is_empty()
+                && rate.model.trim() == rate.model
+                && rate.model.len() <= 256
+                && seen.insert((&rate.base_url, &rate.model)),
+            "Use one price per canonical provider URL and model"
+        );
+        ensure!(
+            [rate.input, rate.output, rate.cache_read, rate.write_5m]
+                .into_iter()
+                .chain(rate.write_1h)
+                .all(|n| n.is_finite() && (0.0..=1_000_000.0).contains(&n)),
+            "Invalid token price"
+        );
+    }
+    Ok(())
+}
+
+impl Tier {
+    pub fn lifetime_ms(self) -> i64 {
+        match self {
+            Tier::FiveMinutes => 300_000,
+            Tier::OneHour => 3_600_000,
+        }
+    }
+
+    pub(crate) fn supported(self, config: &Config, rates: &[Rates]) -> Self {
+        if self == Tier::OneHour
+            && rates
+                .iter()
+                .any(|r| r.matches(config) && r.write_1h.is_none())
+        {
+            return Tier::FiveMinutes;
+        }
+        self
+    }
+}
+
+pub(crate) struct Clock {
+    identity: [u8; 32],
+    tier: Tier,
+    at_ms: i64,
+    turn: usize,
+    usage: Usage,
+    replay: Option<Vec<u8>>,
+}
+
+struct Limit(Vec<u8>);
+
+impl std::io::Write for Limit {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.0.len().saturating_add(bytes.len()) > MAX_BODY {
+            return Err(std::io::Error::other("Replay limit"));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Clock {
+    pub(crate) fn capture(
+        provider: &Provider,
+        rates: &[Rates],
+        at_ms: i64,
+        turn: usize,
+        usage: Usage,
+        body: Option<Value>,
+    ) -> Option<Self> {
+        let tier = provider.cache_marks()?;
+        if usage.cache_read == 0 && usage.cache_write == 0 {
+            return None;
+        }
+        let config = provider.config();
+        let replay = body
+            .filter(|body| {
+                rates
+                    .iter()
+                    .any(|r| r.allow_keep_alive && r.matches(config))
+                    && !config.api_key.is_empty()
+                    && provider.options().provider_group.is_none()
+                    && body.get("thinking").is_none_or(Value::is_null)
+                    && body.get("reasoning").is_none_or(Value::is_null)
+                    && body.get("reasoning_effort").is_none_or(Value::is_null)
+            })
+            .and_then(|body| {
+                let mut bounded = Limit(Vec::new());
+                serde_json::to_writer(&mut bounded, &body).ok()?;
+                Some(bounded.0)
+            });
+        Some(Self {
+            identity: provider.route_identity(),
+            tier,
+            at_ms,
+            turn,
+            usage,
+            replay,
+        })
+    }
+
+    fn estimate(&self, now: i64, rates: Option<&Rates>) -> Value {
+        let elapsed = now.saturating_sub(self.at_ms);
+        let ttl = self.tier.lifetime_ms();
+        let remaining = ttl.saturating_sub(elapsed).clamp(0, ttl);
+        let mut result = json!({"tier":self.tier,"last_response_ms":self.at_ms,"remaining_ms":remaining,
+            "expires_at_ms":self.at_ms.saturating_add(ttl),"eligible":false});
+        let decision = if elapsed < 0 || remaining == 0 {
+            "expired"
+        } else if let Some(rate) = rates
+            && let Some(write) = rate.write(self.tier)
+        {
+            let prefix = self.usage.cache_read.saturating_add(self.usage.cache_write) as f64;
+            let replay =
+                (prefix * rate.cache_read + self.usage.input as f64 * rate.input + rate.output)
+                    / 1e6;
+            let avoided = prefix * (write - rate.cache_read) / 1e6;
+            result["estimated_keep_alive_usd"] = json!(replay);
+            result["estimated_savings_usd"] = json!(avoided - replay);
+            if !rate.allow_keep_alive {
+                "disabled"
+            } else if self.replay.is_none() {
+                "unavailable"
+            } else if avoided <= replay {
+                "not_economical"
+            } else if remaining > ttl / 10 {
+                "warm"
+            } else {
+                result["eligible"] = json!(true);
+                "eligible"
+            }
+        } else {
+            "unpriced"
+        };
+        result["state"] = json!(decision);
+        result
+    }
+}
+
+impl Session {
+    fn cache_provider(&self, config: Config, mut options: GenerationOptions) -> Result<Provider> {
+        ensure!(
+            config.kind == ProviderKind::Auto && options.provider_group.is_none(),
+            "This route does not support native cache maintenance"
+        );
+        if let Some(clock) = &self.cache_clock {
+            options.cache_tier = clock.tier;
+        }
+        Provider::new_with_options(config, options)
+    }
+
+    /// Read-only. A cache mark is never proof that the provider accepted a write.
+    pub fn prompt_cache_status(
+        &self,
+        config: Config,
+        options: GenerationOptions,
+        now_ms: i64,
+    ) -> Value {
+        let Ok(provider) = self.cache_provider(config, options) else {
+            return json!({"state":"unsupported","eligible":false});
+        };
+        if provider.cache_marks().is_none() {
+            return json!({"state":"unsupported","eligible":false});
+        }
+        let Ok(settings) = crate::settings::ProfileSettings::load(&self.profile_root) else {
+            return json!({"state":"unavailable","eligible":false});
+        };
+        let rate = settings
+            .prompt_cache_prices
+            .iter()
+            .find(|r| r.matches(provider.config()));
+        let mut status = match &self.cache_clock {
+            Some(clock) if clock.identity == provider.route_identity() => {
+                clock.estimate(now_ms, rate)
+            }
+            _ => json!({"state":"cold","eligible":false}),
+        };
+        status["model"] = json!(provider.config().model);
+        status["priced"] = json!(rate.is_some());
+        if let Some(rate) = rate {
+            status["prices_per_million_usd"] = json!({"input":rate.input,"output":rate.output,
+                "cache_read":rate.cache_read,"write_5m":rate.write_5m,"write_1h":rate.write_1h});
+        }
+        status
+    }
+
+    /// One explicit private-owner request. Never infer a warm prefix from
+    /// an earlier session, from a different account or from an estimate.
+    pub async fn keep_prompt_cache_alive(
+        &mut self,
+        config: Config,
+        options: GenerationOptions,
+    ) -> Result<Value> {
+        self.keep_alive_at(config, options, || chrono::Utc::now().timestamp_millis())
+            .await
+    }
+
+    async fn keep_alive_at(
+        &mut self,
+        config: Config,
+        options: GenerationOptions,
+        now: impl Fn() -> i64,
+    ) -> Result<Value> {
+        let mut decision = self.prompt_cache_status(config.clone(), options.clone(), now());
+        decision["sent"] = json!(false);
+        if decision["eligible"] != true {
+            return Ok(decision);
+        }
+        let provider = self.cache_provider(config.clone(), options.clone())?;
+        let mut clock = self.cache_clock.take().context("No warm cache")?;
+        ensure!(
+            clock.identity == provider.route_identity(),
+            "Provider changed"
+        );
+        let payload = clock.replay.take().context("No replayable prompt")?;
+        let mut body: Value = serde_json::from_slice(&payload)?;
+        body["max_tokens"] = json!(1);
+        // A failed or cancelled request disarms the replay. In particular,
+        // losing a response must not bill for an automatic second attempt.
+        let output = provider.refresh_cache(&mut body).await?;
+        let usage = output
+            .usage
+            .context("The cache refresh did not return metered usage")?;
+        let at_ms = now();
+        let route = crate::inference::effective_identity(&provider);
+        let record = usage::Record {
+            at_ms,
+            turn: clock.turn,
+            model: route.model,
+            route: route.provider,
+            cache_ttl: Some(clock.tier),
+            keep_alive: true,
+            usage,
+        };
+        usage::append(&self.directory, &record)?;
+        if usage.cache_read > 0 && usage.cache_write == 0 {
+            // A single user turn buys at most one refresh. A later real
+            // response can arm a new one.
+            clock.usage = usage;
+            clock.at_ms = at_ms;
+            self.cache_clock = Some(clock);
+        }
+        Ok(
+            json!({"sent":true,"usage":record,"cache":self.prompt_cache_status(config,options,at_ms)}),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests;

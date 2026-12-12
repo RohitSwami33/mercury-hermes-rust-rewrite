@@ -326,6 +326,16 @@ Events use `{"jsonrpc":"2.0","method":"event","params":{"type":"message.delta","
 
 When a turn reaches inference, `message.complete` and its durable receipt include a `route` object with the effective `provider` scope and `model`. CLIProxyAPI routes also report their group and wire when applicable. The reported route can reflect a fallback from the saved primary selection.
 
+## Prompt cache maintenance
+
+`session.usage` reports `prompt_cache` for the selected account, endpoint and model. Its `state`, `remaining_ms`, eligibility and USD estimates describe the last metered prefix held by this owner. An unsupported route, an account switch or an owner restart cannot replay it. The existing `cache_ttl` field still describes the last request that carried cache marks. The total `keep_alives` and token counts include metered refreshes. Per-request ledger rows retain their original model, route, tier and `keep_alive` flag.
+
+Set `prompt_cache_prices` to a list of rate cards for direct Anthropic-compatible or supported OpenRouter routes. Each entry takes the canonical `base_url`, `model`, and USD per million tokens for `input`, `output`, `cache_read`, `write_5m` and optionally `write_1h`. Omit `write_1h` for a five-minute-only route. Enter the prices for your own provider and plan. Setting `allow_keep_alive` to true on that route opts in to one possible refresh per real turn. The default list is empty.
+
+An attached private client can explicitly request `session.compress` with `action: "keep_alive"` and `session_id`. Only the last tenth of a warm window qualifies. The owner estimates the refresh at the prefix read price plus uncached input and one output token. It sends only if that cost is below the next write minus a cache read. The estimate assumes another request would otherwise miss this prefix. Actual savings depend on the next request and how the provider treats the prefix.
+
+The owner keeps at most one 1 MiB replay in memory for a priced, opted-in direct key. It discards the replay on a new turn, context change, restart or refresh attempt. No background timer sends provider requests. A refresh never executes returned tool calls or creates a chat message.
+
 ## Provider routing and recovery
 
 The active conversation, its Python callbacks, auxiliary structured completions, delegated children, scheduled runs, and native memory queries carry the selected route together with its group and transport. A saved endpoint ID and credential scope fence queued turns and background copy work. An older CLIProxyAPI submission whose provider binding cannot be recovered needs a fresh submission after the operator selects a provider. Switchboard slots with explicit saved endpoints keep their own bindings.

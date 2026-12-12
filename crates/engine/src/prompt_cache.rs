@@ -12,6 +12,10 @@ use serde_json::{Value, json};
 /// The pause after which a chat counts as paced by a person.
 const UPGRADE_AFTER_MS: i64 = 5 * 60 * 1000;
 
+mod lifecycle;
+pub use lifecycle::Rates;
+pub(crate) use lifecycle::{Clock, validate};
+
 /// The settings `prompt_cache_ttl` accepts.
 pub const SETTINGS: [&str; 3] = ["auto", "5m", "1h"];
 

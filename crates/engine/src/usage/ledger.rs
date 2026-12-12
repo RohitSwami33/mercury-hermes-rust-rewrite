@@ -20,11 +20,36 @@ pub struct Summary {
     pub latest_mark: Option<Tier>,
     pub(crate) last_at_ms: Option<i64>,
     pub(crate) used_hour: bool,
+    route: Option<u64>,
+    pub keep_alives: u64,
 }
 
 impl Summary {
+    fn route(model: &str, scope: &str) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        (model, scope).hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// The top-level latest mark is historical. Only reuse adaptive timing
+    /// while the same provider and model are still serving this session.
+    pub(crate) fn timing_for(self, model: &str, scope: &str) -> Self {
+        if self.route == Some(Self::route(model, scope)) {
+            self
+        } else {
+            Self::default()
+        }
+    }
+
     pub(crate) fn include(&mut self, record: &Record) {
         self.total.add(&record.usage);
+        let route = Some(Self::route(&record.model, &record.route));
+        if self.route != route {
+            self.route = route;
+            self.used_hour = false;
+        }
+        self.keep_alives = self.keep_alives.saturating_add(u64::from(record.keep_alive));
         self.last_at_ms = Some(record.at_ms);
         if let Some(tier) = record.cache_ttl {
             self.latest_mark = Some(tier);
@@ -114,7 +139,7 @@ fn complete_end(file: &mut File, len: u64) -> std::io::Result<u64> {
     Ok(0)
 }
 
-pub(super) fn append(directory: &Path, record: &Record) -> Result<()> {
+pub(crate) fn append(directory: &Path, record: &Record) -> Result<()> {
     let mut line = serde_json::to_vec(record)?;
     line.push(b'\n');
     let path = directory.join(LEDGER);

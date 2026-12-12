@@ -1599,7 +1599,7 @@ struct ActiveKeys {
 #[derive(Clone, Copy)]
 enum RequestFormat {
     Json { limit: usize },
-    Stream { keep_items: bool, timeout: Option<Duration> },
+    Stream { keep_items: bool, timeout: Option<Duration>, retry: bool },
 }
 
 enum ModelResponse {
@@ -2027,6 +2027,9 @@ impl Provider {
         if self.protocol == Protocol::OpenAi || keep_items {
             output.replay_route = Some(scope);
         }
+        if self.cache_marks().is_some() && self.renew.is_none() && self.fallback_credentials.is_none() {
+            output.cache_body = Some(body);
+        }
         Ok(output)
     }
 
@@ -2430,6 +2433,22 @@ impl Provider {
         Ok(response)
     }
 
+    /// A cache replay is a single metered, tool-free maintenance action.
+    /// Never automatically retry, emit text, run returned calls or change protocol.
+    pub(crate) async fn refresh_cache(&self, body: &mut Value) -> Result<ProviderOutput> {
+        ensure!(self.cache_marks().is_some() && body["max_tokens"] == 1, "Invalid cache refresh");
+        let format = RequestFormat::Stream {
+            keep_items: false, timeout: Some(Duration::from_secs(20)), retry: false,
+        };
+        let (response, _) = self.model_request(&self.endpoint, body, None, format, |_| Ok(())).await?;
+        let ModelResponse::Stream(output) = response else { unreachable!("expected model event stream") };
+        Ok(output)
+    }
+
+    pub(crate) fn set_cache_tier(&mut self, tier: crate::prompt_cache::Tier) {
+        self.options.cache_tier = tier;
+    }
+
     async fn request_stream(
         &self,
         body: &mut Value,
@@ -2439,7 +2458,7 @@ impl Provider {
         emit: impl FnMut(&str) -> Result<()>,
     ) -> Result<(ProviderOutput, String)> {
         let (response, scope) = self.model_request(
-            &self.endpoint, body, replay, RequestFormat::Stream { keep_items, timeout }, emit,
+            &self.endpoint, body, replay, RequestFormat::Stream { keep_items, timeout, retry: true }, emit,
         ).await?;
         let ModelResponse::Stream(output) = response else { unreachable!("expected model event stream") };
         Ok((output, scope))
@@ -2510,7 +2529,7 @@ impl Provider {
                 Err(error) => ProviderFailure::new(FailureKind::Permanent, format!("{error:#}")),
             };
             failure.cooldown_route = Some(cooldown_route);
-            if !failure.committed {
+            if !failure.committed && !matches!(format, RequestFormat::Stream { retry: false, .. }) {
                 match credential.recover_rejected(&failure).await {
                     Ok(true) => continue,
                     Err(error) => failure.message.push_str(&format!(" (Could not renew the sign-in: {error:#})")),
@@ -2653,7 +2672,7 @@ impl Provider {
             }?;
             Ok(ProviderOutput {
                 usage, calls, reasoning_summary, response_items, continuation,
-                rejected_reasoning: false, replay_route: None,
+                rejected_reasoning: false, replay_route: None, cache_body: None,
             })
         }.await;
         result.map_err(|error: anyhow::Error| {
@@ -2796,6 +2815,7 @@ pub(crate) struct ProviderOutput {
     response_items: Vec<Value>,
     pub rejected_reasoning: bool,
     pub replay_route: Option<String>,
+    pub cache_body: Option<Value>,
 }
 
 impl ResponsesStream {

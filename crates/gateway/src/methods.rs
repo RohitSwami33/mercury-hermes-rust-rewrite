@@ -1313,6 +1313,7 @@ fn unlink_profile_assets(dir: &Path, asset: &str) -> Result<usize> {
     Ok(removed)
 }
 
+mod cache_maintenance;
 mod dispatch;
 
 /// One `cron.manage` list row, shared with the native cron methods.
