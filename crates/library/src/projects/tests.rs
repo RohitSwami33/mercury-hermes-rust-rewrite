@@ -2,6 +2,7 @@ use super::*;
 use crate::tests::save_history;
 use mercury_engine::{Attachment, History, Status, Turn};
 use std::fs;
+use std::path::PathBuf;
 
 fn turn(prompt: &str, attachments: Vec<Attachment>) -> Turn {
     Turn {
@@ -249,5 +250,140 @@ fn folder_mutators_keep_one_primary_and_the_stored_path_in_sync() {
             .discovered_repos()
             .unwrap(),
         recorded
+    );
+}
+
+#[test]
+fn folder_paths_normalize_dotdot_and_only_primary_folders_must_exist() {
+    let temporary = tempfile::tempdir().unwrap();
+    let base = temporary.path().join("base");
+    let first = base.join("first");
+    fs::create_dir_all(&first).unwrap();
+    let library = Library::open(temporary.path().join("profile")).unwrap();
+    let project = library.create_project(&first, Some("Site"), false).unwrap();
+    let canonical_base = fs::canonicalize(&base).unwrap();
+
+    // A nonexistent tail with `..` must not alias another folder: `x` does
+    // not exist, so only lexical normalization can collapse the pair.
+    let aliased = base.join("x").join("..").join("missing");
+    let added = library
+        .add_folder(&project.id, &aliased, None, false)
+        .unwrap();
+    let expected = canonical_base.join("missing");
+    assert!(
+        added.folder_list().iter().any(|folder| folder.path == expected),
+        "stored folders: {:?}",
+        added.folder_list()
+    );
+    assert!(
+        !added
+            .folder_list()
+            .iter()
+            .any(|folder| folder.path.components().any(|part| part.as_os_str() == "..")),
+        "no stored folder may keep a `..` component: {:?}",
+        added.folder_list()
+    );
+
+    // The same lexical folder cannot be made primary, and neither can a file.
+    let primary_before = project.primary_path();
+    assert!(library.add_folder(&project.id, &aliased, None, true).is_err());
+    assert!(library.set_primary(&project.id, &aliased).is_err());
+    let file = base.join("a-file");
+    fs::write(&file, b"x").unwrap();
+    assert!(library.add_folder(&project.id, &file, None, true).is_err());
+    assert!(library.set_primary(&project.id, &file).is_err());
+    let current = library.projects().unwrap()[0].clone();
+    assert_eq!(current.primary_path(), primary_before);
+    assert_eq!(current.folder_list().len(), 2);
+
+    // Recorded repos deliberately have no existence requirement (a client
+    // scan may be off-host); they still normalize like folder paths.
+    let recorded = library
+        .record_discovered_repos(vec![crate::DiscoveredRepo {
+            root: base.join("offhost").join("..").join("repo"),
+            label: "Repo".into(),
+        }])
+        .unwrap();
+    assert_eq!(recorded[0].root, canonical_base.join("repo"));
+
+    // Removing an unattached folder is an error, never a silent success,
+    // and leaves the project unchanged; removing the attached one works.
+    assert!(library.remove_folder(&project.id, &base.join("nope")).is_err());
+    assert_eq!(library.projects().unwrap()[0].folder_list().len(), 2);
+    let removed = library.remove_folder(&project.id, &aliased).unwrap();
+    assert_eq!(removed.folder_list().len(), 1);
+}
+
+#[test]
+fn creating_with_folders_is_atomic_when_a_folder_cannot_resolve() {
+    let temporary = tempfile::tempdir().unwrap();
+    let primary = temporary.path().join("primary");
+    let extra = temporary.path().join("extra");
+    fs::create_dir(&primary).unwrap();
+    fs::create_dir(&extra).unwrap();
+    let library = Library::open(temporary.path().join("profile")).unwrap();
+
+    // The empty extra folder fails resolution before the catalog is
+    // touched: no project is created and nothing is selected.
+    let refused = library.create_project_with_folders(
+        &primary,
+        Some("Site"),
+        true,
+        &[extra.clone(), PathBuf::from("")],
+    );
+    assert!(refused.is_err());
+    assert!(library.projects().unwrap().is_empty());
+    assert!(library.selected_project().unwrap().is_none());
+
+    // The same call minus the bad folder commits project, folders and
+    // selection together.
+    let made = library
+        .create_project_with_folders(&primary, Some("Site"), true, &[extra.clone()])
+        .unwrap();
+    assert_eq!(made.folder_list().len(), 2);
+    assert_eq!(made.primary_path(), fs::canonicalize(&primary).unwrap());
+    assert_eq!(
+        library.selected_project().unwrap().unwrap().id,
+        made.id
+    );
+}
+
+#[test]
+fn creating_a_project_dedupes_by_any_attached_folder_but_add_folder_may_share() {
+    let temporary = tempfile::tempdir().unwrap();
+    let first = temporary.path().join("first");
+    let second = temporary.path().join("second");
+    let third = temporary.path().join("third");
+    for folder in [&first, &second, &third] {
+        fs::create_dir(folder).unwrap();
+    }
+    let library = Library::open(temporary.path().join("profile")).unwrap();
+    let project = library.create_project(&first, Some("Site"), false).unwrap();
+    library
+        .add_folder(&project.id, &second, None, false)
+        .unwrap();
+
+    // `second` is only a non-primary attachment, yet creating a project for
+    // it returns the existing project instead of a sharing duplicate.
+    let again = library
+        .create_project(&second, Some("Renamed"), false)
+        .unwrap();
+    assert_eq!(again.id, project.id);
+    assert_eq!(again.name, "Renamed");
+    assert_eq!(again.primary_path(), fs::canonicalize(&first).unwrap());
+    assert_eq!(library.projects().unwrap().len(), 1);
+
+    // Sharing through add_folder stays allowed by design: attach still does
+    // not refuse a folder another project already owns.
+    let other = library.create_project(&third, Some("Other"), false).unwrap();
+    let shared = library
+        .add_folder(&other.id, &second, None, false)
+        .unwrap();
+    assert_eq!(shared.folder_list().len(), 2);
+    assert!(
+        shared
+            .folder_list()
+            .iter()
+            .any(|folder| folder.path == fs::canonicalize(&second).unwrap())
     );
 }

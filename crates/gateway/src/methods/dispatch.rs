@@ -749,25 +749,30 @@ impl Shared {
                             .collect()
                     })
                     .unwrap_or_default();
+                // A blank primary_path counts as absent, so the first
+                // folders[] entry becomes the primary instead.
                 let path = optional_string(params, "primary_path")?
+                    .map(str::trim)
+                    .filter(|path| !path.is_empty())
                     .or_else(|| folders.first().map(String::as_str))
                     .ok_or_else(|| RpcError::invalid("A project folder is required"))?
                     .to_owned();
                 let select = params["use"].as_bool().unwrap_or(false);
                 let created = blocking(move || {
-                    let created = library.create_project(
+                    // Pre-resolve every folder before anything commits, then
+                    // create with its folders in one catalog change: a
+                    // resolution failure leaves no partial or selected
+                    // project behind.
+                    let resolved: Vec<PathBuf> = folders
+                        .iter()
+                        .map(|folder| library.resolve_folder_path(Path::new(folder)))
+                        .collect::<Result<_, _>>()?;
+                    library.create_project_with_folders(
                         Path::new(&path),
                         name.as_deref().filter(|name| !name.trim().is_empty()),
                         select,
-                    )?;
-                    let mut current = created.clone();
-                    for folder in &folders {
-                        if Path::new(folder) != created.path.as_path() {
-                            current =
-                                library.add_folder(&created.id, Path::new(folder), None, false)?;
-                        }
-                    }
-                    Ok(current)
+                        &resolved,
+                    )
                 })
                 .await?;
                 Ok(json!({"project":project(&created)}))
@@ -794,8 +799,10 @@ impl Shared {
                 let folder = cwd.clone();
                 let found = blocking(move || {
                     let folder = Path::new(&folder).canonicalize().unwrap_or_else(|_| folder.into());
+                    // Rank by the longest folder that actually prefix-matches
+                    // the cwd, not the longest folder the project owns.
                     Ok(library.projects()?.into_iter().filter(|p| p.folder_list().iter().any(|f| folder.starts_with(&f.path)))
-                        .max_by_key(|p| p.folder_list().iter().map(|f| f.path.as_os_str().len()).max().unwrap_or(0)))
+                        .max_by_key(|p| p.folder_list().iter().filter(|f| folder.starts_with(&f.path)).map(|f| f.path.as_os_str().len()).max().unwrap_or(0)))
                 }).await?;
                 Ok(json!({"project":found.as_ref().map(project),"cwd":cwd}))
             }

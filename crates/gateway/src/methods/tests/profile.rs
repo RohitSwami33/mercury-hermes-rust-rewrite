@@ -1225,6 +1225,13 @@ async fn projects_tree_discovery_and_folders_match_the_contract_shape() {
         removed["project"]["primary_path"],
         json!(fs::canonicalize(&site).unwrap())
     );
+    // Detaching a folder that is not attached is a not-found error, not a
+    // silent success.
+    let unattached = call("projects.remove_folder", json!({"id":id,"path":docs}))
+        .await
+        .unwrap_err();
+    assert_eq!(unattached.code, 4004);
+    assert_eq!(unattached.message, "Folder not found in project");
     let readded = call(
         "projects.add_folder",
         json!({"id":id,"path":docs,"label":"Docs","is_primary":true}),
@@ -1319,5 +1326,149 @@ async fn projects_tree_discovery_and_folders_match_the_contract_shape() {
         .await
         .unwrap();
     assert_eq!(scanned["repos"], discovered["repos"]);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn projects_tree_never_rebuckets_archived_project_chats_to_home() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        base_url: "http://127.0.0.1:1/v1".into(),
+        model: "fixture".into(),
+        api_key: String::new(),
+        ..Default::default()
+    };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path().join("data"), config))
+        .await
+        .unwrap();
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+    let site = dir.path().join("Site");
+    fs::create_dir(&site).unwrap();
+    let made = call("projects.create", json!({"name":"Site work","folders":[site]}))
+        .await
+        .unwrap();
+    let id = made["project"]["id"].as_str().unwrap().to_owned();
+    let chat = shared
+        .library
+        .create_session(Some(&id), Some("Archived project chat"))
+        .unwrap();
+    shared.library.touch_session(&chat.id).unwrap();
+    let loose = shared
+        .library
+        .create_session(None, Some("Loose chat"))
+        .unwrap();
+    shared.library.touch_session(&loose.id).unwrap();
+    call("projects.archive", json!({"id":id})).await.unwrap();
+
+    // The archived project's chat appears nowhere in the tree: not under a
+    // project node and not re-bucketed into Home. The loose chat still does.
+    let tree = call("projects.tree", json!({})).await.unwrap();
+    let text = tree.to_string();
+    assert!(!text.contains(&chat.id), "archived chat leaked: {tree}");
+    assert!(!text.contains("Archived project chat"), "{tree}");
+    assert!(!text.contains(&id), "archived project leaked: {tree}");
+    assert!(text.contains(&loose.id), "loose chat missing: {tree}");
+    assert_eq!(tree["scoped_session_ids"], json!([]));
+
+    // Archiving only hides the chat from the tree; project_sessions still
+    // serves the archived project's chats.
+    let listed = call("projects.project_sessions", json!({"project_id":id}))
+        .await
+        .unwrap();
+    assert_eq!(listed["project"]["sessionIds"], json!([chat.id]));
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn projects_for_cwd_ranks_by_longest_matching_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        base_url: "http://127.0.0.1:1/v1".into(),
+        model: "fixture".into(),
+        api_key: String::new(),
+        ..Default::default()
+    };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path().join("data"), config))
+        .await
+        .unwrap();
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+    let base = fs::canonicalize(dir.path()).unwrap();
+    let shallow = base.join("a");
+    let deep = shallow.join("b");
+    let inside = deep.join("sub");
+    fs::create_dir_all(&inside).unwrap();
+    // Shallow project also owns a much longer folder that never matches the
+    // cwd; ranking by longest folder overall would wrongly pick it for a
+    // cwd under the deep project.
+    let long_other = base.join("a-very-long-nonmatching-folder-for-ranking");
+    let wide = call(
+        "projects.create",
+        json!({"name":"Wide","folders":[shallow,long_other]}),
+    )
+    .await
+    .unwrap();
+    let wide_id = wide["project"]["id"].as_str().unwrap().to_owned();
+    let deep_made = call(
+        "projects.create",
+        json!({"name":"Deep","folders":[deep]}),
+    )
+    .await
+    .unwrap();
+    let deep_id = deep_made["project"]["id"].as_str().unwrap().to_owned();
+
+    let found = call("projects.for_cwd", json!({"cwd":inside}))
+        .await
+        .unwrap();
+    assert_eq!(found["project"]["id"], json!(deep_id));
+    let shallow_found = call("projects.for_cwd", json!({"cwd":shallow}))
+        .await
+        .unwrap();
+    assert_eq!(shallow_found["project"]["id"], json!(wide_id));
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn projects_create_blank_primary_path_falls_back_to_first_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        base_url: "http://127.0.0.1:1/v1".into(),
+        model: "fixture".into(),
+        api_key: String::new(),
+        ..Default::default()
+    };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path().join("data"), config))
+        .await
+        .unwrap();
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+    let folder = dir.path().join("Design");
+    fs::create_dir(&folder).unwrap();
+
+    // Blank primary_path counts as absent: folders[0] is the primary.
+    let made = call(
+        "projects.create",
+        json!({"primary_path":"  ","name":"Design work","folders":[folder],"use":true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        made["project"]["primary_path"],
+        json!(fs::canonicalize(&folder).unwrap())
+    );
+    assert_eq!(made["project"]["folders"].as_array().unwrap().len(), 1);
+
+    // With no folders to fall back to, a blank primary_path is refused and
+    // creates nothing.
+    assert!(
+        call("projects.create", json!({"primary_path":"","name":"Nowhere"}))
+            .await
+            .is_err()
+    );
+    assert_eq!(shared.library.projects().unwrap().len(), 1);
     gateway.shutdown().await.unwrap();
 }

@@ -12,7 +12,7 @@ use mercury_library::{DiscoveredRepo, Project, SessionSummary};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-fn tree_row(session: &SessionSummary, root: &PathBuf) -> Value {
+fn tree_row(session: &SessionSummary, root: &PathBuf, parent_id: Option<String>) -> Value {
     let root_value: Value = if root.as_os_str().is_empty() {
         Value::Null
     } else {
@@ -35,7 +35,7 @@ fn tree_row(session: &SessionSummary, root: &PathBuf) -> Value {
         "cwd": root_value,
         "git_branch": null,
         "git_repo_root": root_value,
-        "parent_session_id": session.parent_id,
+        "parent_session_id": parent_id,
         "pinned": session.pinned,
         "unread": null,
         "archived": session.archived,
@@ -68,11 +68,16 @@ fn folder_label(folder: &mercury_library::ProjectFolder) -> String {
         })
 }
 
-fn project_node(project: &Project, sessions: &[&SessionSummary], preview_limit: usize) -> Value {
+fn project_node(
+    project: &Project,
+    sessions: &[&SessionSummary],
+    preview_limit: usize,
+    parent_id_for: &dyn Fn(&SessionSummary) -> Option<String>,
+) -> Value {
     let primary = project.primary_path();
     let rows: Vec<Value> = sessions
         .iter()
-        .map(|session| tree_row(session, &primary))
+        .map(|session| tree_row(session, &primary, parent_id_for(session)))
         .collect();
     let last_active = sessions
         .iter()
@@ -117,11 +122,15 @@ fn project_node(project: &Project, sessions: &[&SessionSummary], preview_limit: 
     })
 }
 
-fn home_node(sessions: &[&SessionSummary], preview_limit: usize) -> Value {
+fn home_node(
+    sessions: &[&SessionSummary],
+    preview_limit: usize,
+    parent_id_for: &dyn Fn(&SessionSummary) -> Option<String>,
+) -> Value {
     let root = PathBuf::from("");
     let rows: Vec<Value> = sessions
         .iter()
-        .map(|session| tree_row(session, &root))
+        .map(|session| tree_row(session, &root, parent_id_for(session)))
         .collect();
     let last_active = sessions
         .iter()
@@ -287,21 +296,44 @@ impl Shared {
             .filter(|project| !project.archived)
             .map(|project| project.id.as_str())
             .collect();
+        // Home is only for chats with no project at all. A chat naming a
+        // project that is archived, deleted, or not visible to this peer is
+        // dropped from the tree entirely: re-bucketing it to Home would leak
+        // its id and title under a bucket the peer was never scoped into
+        // (archived-project chats stay reachable via `project_sessions`).
         for session in &sessions {
             match &session.project_id {
                 Some(id) if active_ids.contains(id.as_str()) => {
                     by_project.entry(id.clone()).or_default().push(session)
                 }
-                _ => homeless.push(session),
+                None => homeless.push(session),
+                Some(_) => {}
             }
         }
+        // A row names its parent only when the peer may view that parent:
+        // member peers get `null` for a parent outside their session scope
+        // (or unknown), so a branch cannot leak a hidden parent's id.
+        let sessions_by_id: BTreeMap<&str, &SessionSummary> = all_sessions
+            .iter()
+            .map(|session| (session.id.as_str(), session))
+            .collect();
+        let parent_id_for = |session: &SessionSummary| -> Option<String> {
+            let parent_id = session.parent_id.as_ref()?;
+            match &peer.member {
+                None => Some(parent_id.clone()),
+                Some(actor) => sessions_by_id
+                    .get(parent_id.as_str())
+                    .filter(|parent| self.member_views_session(actor, parent))
+                    .map(|_| parent_id.clone()),
+            }
+        };
         let mut nodes: Vec<Value> = projects
             .iter()
             .filter(|project| !project.archived)
             .map(|project| {
                 let owned: Vec<&SessionSummary> =
                     by_project.get(&project.id).cloned().unwrap_or_default();
-                project_node(project, &owned, preview_limit)
+                project_node(project, &owned, preview_limit, &parent_id_for)
             })
             .collect();
         nodes.sort_by(|a, b| {
@@ -330,7 +362,7 @@ impl Shared {
             nodes.retain(|node| visible.contains(node["id"].as_str().unwrap_or_default()));
         }
         if !homeless.is_empty() {
-            nodes.push(home_node(&homeless, preview_limit));
+            nodes.push(home_node(&homeless, preview_limit, &parent_id_for));
         }
         let live_ids: std::collections::HashSet<&str> =
             sessions.iter().map(|session| session.id.as_str()).collect();
@@ -345,7 +377,7 @@ impl Shared {
 
     pub(super) async fn projects_discover_repos(&self, _params: &Value, peer: &Peer) -> RpcResult {
         let library = self.library.clone();
-        let (recorded, projects, sessions) = blocking(move || {
+        let (recorded, projects, mut sessions) = blocking(move || {
             Ok((
                 library.discovered_repos()?,
                 library.projects()?,
@@ -361,6 +393,12 @@ impl Shared {
                     .map(|project| project.id.clone())
                     .collect()
             });
+        // Project visibility alone must not count chats the member cannot
+        // view: retain by session scope before any count or last-active is
+        // derived, so a view-project-only member learns no session totals.
+        if let Some(actor) = &peer.member {
+            sessions.retain(|session| self.member_views_session(actor, session));
+        }
         let rows = discovered_rows(&recorded, &projects, &sessions, visible_projects.as_ref());
         Ok(json!({"repos": rows, "discovery_policy": null}))
     }
@@ -438,6 +476,8 @@ impl Shared {
         .map_err(|error| {
             if error.message.contains("does not exist") {
                 RpcError::new(4004, "not_found", "Project not found")
+            } else if error.message.contains("not attached") {
+                RpcError::new(4004, "not_found", "Folder not found in project")
             } else {
                 RpcError::invalid(error.message)
             }
