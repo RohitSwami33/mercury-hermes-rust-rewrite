@@ -571,7 +571,7 @@ async fn every_advertised_method_answers_in_its_published_shape() {
     let gateway = Gateway::start(GatewayConfig::new(dir.path().join("data"), config)).await.unwrap();
     let shared = &gateway.shared;
     let local = peer(true);
-    let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+    let call = async |method: &str, params: Value| Box::pin(shared.dispatch(method, &params, &local)).await;
 
     let made = call("projects.create", json!({"name":"Design work","folders":[folder],"use":true})).await.unwrap();
     let id = made["project"]["id"].as_str().unwrap().to_owned();

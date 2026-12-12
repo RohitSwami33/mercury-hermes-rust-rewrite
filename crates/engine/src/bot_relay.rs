@@ -932,6 +932,13 @@ mod tests {
         assert!(section.contains("- `@other` — Other Bot — writes things"), "{section}");
         assert!(section.contains("- `@hermes` — the default agent"), "{section}");
         assert!(section.contains("- `@plain` — plain profile"), "{section}");
+        for (sender, display) in [("work", "Work Bot"), ("plain", "plain")] {
+            let home = root.join("profiles").join(sender);
+            let ack = send_dm(&home, &mut DmChain::default(), "other", "hello", "", "", true);
+            assert_eq!(ack["status"], "queued");
+            let received = claim_inbox(&root.join("profiles/other"));
+            assert_eq!(received[0]["message"], format!("Message from 🤖 {display} (@{sender}): hello"));
+        }
         assert!(section.contains("You are `@work`"), "{section}");
         assert!(section.contains("final response"), "{section}");
         assert!(section.contains("[SILENT]"), "{section}");

@@ -1591,7 +1591,7 @@ async fn only_native_bot_chat_claims_mail_and_settles_a_visible_answer() {
                 "content":"I'll let research know.",
                 "tool_calls":[{"index":0,"id":"dm","type":"function","function":{
                     "name":"message_agent",
-                    "arguments":json!({"target":"research","message":"Fixture-only note"}).to_string()
+                    "arguments":json!({"target":"research","message":"Fixture-only note","cancel":"  "}).to_string()
                 }}],
             }), "tool_calls"),
             (Some("Stay silent"), false) => (json!({
