@@ -290,7 +290,18 @@ impl Library {
                 Some(project) => project.id.clone(),
                 None => {
                     let name = cwd.file_name().unwrap_or(cwd.as_os_str()).to_string_lossy().into_owned();
-                    let project = Project { id: new_id("project"), name, path: cwd, archived: false };
+                    let project = Project {
+                        id: new_id("project"),
+                        name,
+                        path: cwd.clone(),
+                        archived: false,
+                        folders: vec![ProjectFolder {
+                            path: cwd,
+                            label: None,
+                            is_primary: true,
+                            added_at: Some(now()),
+                        }],
+                    };
                     catalog.projects.push(project.clone());
                     project.id
                 }
