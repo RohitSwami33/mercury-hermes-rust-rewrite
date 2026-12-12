@@ -1397,11 +1397,11 @@ impl Shared {
         let session = self.attached(params, peer).await?;
         let _foreground = self.skill_foreground();
         let mut engine = session.engine.try_lock().map_err(|_| RpcError::new(4001, "session_busy", "Wait for the current response"))?;
-        let (revision, generation) = {
+        let (revision, generation, route) = {
             let view = lock(&session.view);
             view.authority.route.require_unhosted_maintenance()?;
             require_idle_context(&view)?;
-            (view.revision, view.generation)
+            (view.revision, view.generation, view.authority.route.clone())
         };
         let config = lock(&session.config).clone();
         let before = engine.history().turns.len();
@@ -1417,15 +1417,21 @@ impl Shared {
         }
         options.session_id = engine.opencode_session_id();
         let changed = mercury_engine::compress_history_with_options(
-            &mut history, config, self.library.root(), &session.dir, options,
+            &mut history, config.clone(), self.library.root(), &session.dir, options,
         ).await.map_err(RpcError::internal)?;
         if changed {
             let _catalog_order = self.catalog_edits.lock().await;
             let _admissions = lock(&self.admissions);
             let refresh_prompt = peer.local_native && !lock(&session.summary).archived;
+            let same_config = *lock(&session.config) == config;
             let mut view = lock(&session.view);
-            require_idle_context(&view)?;
-            if view.revision != revision || view.generation != generation || view.history.turns != history.turns {
+            view.authority.route.require_unhosted_maintenance()?;
+            // The engine lock prevents an admitted worker from writing a new turn.
+            // Preserve the latest receipts when the only new work is waiting on us.
+            let waiting = archived_tools::waiting_for_engine(&view, generation, before);
+            if !same_config || view.authority.route != route || &view.history != engine.history()
+                || ((view.revision != revision || view.generation != generation) && !waiting)
+            {
                 return Err(RpcError::fenced("session_busy", "The conversation changed while it was being summarized", &view));
             }
             if refresh_prompt {
