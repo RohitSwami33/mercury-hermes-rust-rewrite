@@ -234,6 +234,18 @@ fn active_provider_route(provider: &Provider) -> inference::ProviderRoute {
 }
 
 #[cfg(test)]
+pub(crate) mod test_serial {
+    /// Serializes every engine test that reads or mutates the process-global
+    /// `HERMES_HOME`. `portal::cli_session_at` resolves the CLI home from it,
+    /// and the CLI-borrowed-token Portal test points it at a fixture
+    /// `auth.json` (restored by its drop guard); `ProfileHomes::configured()`
+    /// reads it too. Take this lock before any env guard so the guard
+    /// restores the variable before the lock releases. Sync tests use
+    /// `blocking_lock`; async tests use `lock().await`.
+    pub(crate) static HERMES_HOME_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+}
+
+#[cfg(test)]
 mod provider_route_tests;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -790,13 +790,10 @@ mod billing_fetch_tests {
     use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    /// Serializes the async tests in this module: `cli_session_at` resolves
-    /// the CLI home from the process-global `HERMES_HOME`, which the
-    /// CLI-borrowed-token test points at a fixture `auth.json` (restored by
-    /// its drop guard). Taking this lock in every async test here keeps a
-    /// parallel reader from observing that fixture through the environment;
-    /// the pure predicate tests do not read the CLI session and stay parallel.
-    static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    // The async tests here read the CLI session via `HERMES_HOME`, so each
+    // takes the crate-wide serial lock (see `crate::test_serial`); the pure
+    // predicate tests do not read the CLI session and stay parallel.
+    use crate::test_serial::HERMES_HOME_SERIAL;
 
     /// Raw loopback HTTP stub: answers every request with the same status/body
     /// and captures each request line for assertions.
@@ -839,7 +836,7 @@ mod billing_fetch_tests {
 
     #[tokio::test]
     async fn billing_and_subscription_reads_return_structured_payloads() {
-        let _serial = SERIAL.lock().await;
+        let _serial = HERMES_HOME_SERIAL.lock().await;
         let dir = tempfile::tempdir().unwrap();
         write_session(dir.path());
         let (base, seen) = stub_portal(200, r#"{"org":{"id":"o1","slug":"acme","name":"Acme","role":"OWNER"},"balanceUsd":"12.50","portalUrl":"/billing?topup=open"}"#).await;
@@ -868,7 +865,7 @@ mod billing_fetch_tests {
 
     #[tokio::test]
     async fn billing_reads_fail_open_logged_out_and_failed() {
-        let _serial = SERIAL.lock().await;
+        let _serial = HERMES_HOME_SERIAL.lock().await;
         let dir = tempfile::tempdir().unwrap();
         // Disconnected marker: the Python CLI session must not be borrowed, so
         // logged-out is deterministic even on a machine with a CLI sign-in.
@@ -999,7 +996,7 @@ mod billing_fetch_tests {
 
     #[tokio::test]
     async fn foreign_base_gates_own_tokens_without_network() {
-        let _serial = SERIAL.lock().await;
+        let _serial = HERMES_HOME_SERIAL.lock().await;
         // Direct predicate check first: foreign base + expired token must
         // refuse the refresh path here, where a regression fails without any
         // network call. The stub zero-request test alone cannot detect that
@@ -1038,9 +1035,10 @@ mod billing_fetch_tests {
 
     #[tokio::test]
     async fn foreign_base_gates_cli_borrowed_token_without_network() {
-        // Hold SERIAL for the whole test, declared before the env guard so
-        // the guard drops (restoring HERMES_HOME) before the lock releases.
-        let _serial = SERIAL.lock().await;
+        // Hold HERMES_HOME_SERIAL for the whole test, declared before the
+        // env guard so the guard drops (restoring HERMES_HOME) before the
+        // lock releases (lock ordering: serial before env guard).
+        let _serial = HERMES_HOME_SERIAL.lock().await;
         // cli_session_at resolves the CLI home from HERMES_HOME; point it at
         // a fixture auth.json for this test and restore the old value after.
         struct HermesHomeGuard(Option<std::ffi::OsString>);
@@ -1068,9 +1066,10 @@ mod billing_fetch_tests {
         }}});
         std::fs::write(hermes_home.path().join("auth.json"), auth.to_string()).unwrap();
         let _guard = HermesHomeGuard(std::env::var_os("HERMES_HOME"));
-        // SAFETY: SERIAL above serializes this module's async tests, so no
-        // parallel test here reads HERMES_HOME while it is pointed at the
-        // fixture; the guard restores the previous value on drop, panic included.
+        // SAFETY: HERMES_HOME_SERIAL above serializes every test that reads
+        // or mutates HERMES_HOME (see crate::test_serial), so no parallel
+        // test reads it while pointed at the fixture; the guard restores
+        // the previous value on drop, panic included.
         unsafe { std::env::set_var("HERMES_HOME", hermes_home.path()) };
 
         // No own session in this profile dir: the CLI token is borrowed, and
@@ -1092,7 +1091,7 @@ mod billing_fetch_tests {
 
     #[tokio::test]
     async fn corrupt_session_is_failed_not_logged_out_and_403_is_failed() {
-        let _serial = SERIAL.lock().await;
+        let _serial = HERMES_HOME_SERIAL.lock().await;
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("portal-oauth.json"), "not json {{{").unwrap();
         assert!(matches!(
@@ -1109,7 +1108,7 @@ mod billing_fetch_tests {
 
     #[tokio::test]
     async fn expired_session_on_foreign_base_skips_refresh() {
-        let _serial = SERIAL.lock().await;
+        let _serial = HERMES_HOME_SERIAL.lock().await;
         // Refresh is pinned to prod, so on a non-prod base an expired token
         // is Failed without sending the refresh token anywhere or hitting
         // the billing endpoint at all.
@@ -1126,7 +1125,7 @@ mod billing_fetch_tests {
 
     #[tokio::test]
     async fn foreign_portal_url_from_server_falls_back_to_base() {
-        let _serial = SERIAL.lock().await;
+        let _serial = HERMES_HOME_SERIAL.lock().await;
         let dir = tempfile::tempdir().unwrap();
         write_session(dir.path());
         let (base, _) = stub_portal(200, r#"{"org":{"id":"o1"},"balanceUsd":"1","portalUrl":"https://evil.example/phish"}"#).await;

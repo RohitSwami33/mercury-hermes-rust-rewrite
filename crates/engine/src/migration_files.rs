@@ -104,6 +104,11 @@ mod tests {
 
     #[test]
     fn configured_homes_include_stock_and_native_roots() {
+        // configured() and the direct read below must observe one HERMES_HOME:
+        // hold the crate-wide serial lock so the Portal borrowed-token test
+        // cannot point it at its fixture between the two reads. Sync test,
+        // hence blocking_lock (see crate::test_serial).
+        let _serial = crate::test_serial::HERMES_HOME_SERIAL.blocking_lock();
         let homes = ProfileHomes::configured();
         let (native, _) = crate::native_root::resolve().unwrap();
         let old = crate::native_root::legacy_dir().unwrap();
