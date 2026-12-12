@@ -26,9 +26,9 @@ Mercury declares **224** static methods in its gateway, profile, Teams, and rost
 
 | Stock list | Stock names | Advertised by Mercury | Absent |
 | --- | ---: | ---: | ---: |
-| `methods` | 265 | 116 | 149 |
+| `methods` | 265 | 117 | 148 |
 | `x-canonical-methods` | 54 | 41 | 13 |
-| Either list | 294 | 142 | 152 |
+| Either list | 294 | 143 | 151 |
 
 `rpc.discover` filters scoped members' results. The gateway resolves the actual session, project, bot registration, or group ID at its effect boundary. Profile methods and the Teams roster require the native protocol. Global host operations retain their private local checks. Scoped team members cannot use the gateway provider settings methods. [Gateway API](crates/gateway/README.md) · [Teams authorization](crates/gateway/src/teams.rs)
 
