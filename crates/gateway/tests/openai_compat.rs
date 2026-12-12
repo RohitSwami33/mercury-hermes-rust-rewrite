@@ -1,6 +1,6 @@
 use axum::{Json, Router, http::header, response::Response, routing::post};
 use mercury_engine::Config;
-use hermes_gateway::{Gateway, GatewayConfig, RunningGateway};
+use mercury_gateway::{Gateway, GatewayConfig, RunningGateway};
 use mercury_library::Library;
 use serde_json::{Value, json};
 use std::{
@@ -367,41 +367,55 @@ async fn chat_completions_rejects_bad_requests_without_calling_the_provider() {
 async fn chat_completions_continues_the_session_named_by_header() {
     let home = TempDir::new().unwrap();
     let library = Library::open(home.path()).unwrap();
-    let session = library
-        .create_session(None, Some("OpenAI continuation fixture"))
+    let native_session = library
+        .create_session(None, Some("Native continuation fixture"))
         .unwrap();
     let provider = Provider::start().await;
     let gateway = launch(home.path(), &provider).await;
     let client = http();
     let url = format!("{}/v1/chat/completions", gateway.http_url());
+    let chat = |session_id: Option<&str>| {
+        let mut request = client
+            .post(&url)
+            .bearer_auth(gateway.token())
+            .json(&json!({"messages": [{"role": "user", "content": "continue please"}]}));
+        if let Some(id) = session_id {
+            request = request.header("x-hermes-session-id", id);
+        }
+        request
+    };
 
-    let response = client
-        .post(&url)
-        .bearer_auth(gateway.token())
-        .header("x-hermes-session-id", &session.id)
-        .json(&json!({"messages": [{"role": "user", "content": "continue please"}]}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    // A header-less call creates an adapter session and returns its ID.
+    let first = chat(None).send().await.unwrap();
+    assert_eq!(first.status(), reqwest::StatusCode::OK);
+    let adapter_session = first
+        .headers()
+        .get("x-hermes-session-id")
+        .and_then(|value| value.to_str().ok())
+        .unwrap()
+        .to_owned();
+    let completion: Value = first.json().await.unwrap();
+    assert_eq!(completion["choices"][0]["message"]["content"], REPLY);
+
+    // Continuing that adapter session works and stays on it.
+    let continued = chat(Some(&adapter_session)).send().await.unwrap();
+    assert_eq!(continued.status(), reqwest::StatusCode::OK);
     assert_eq!(
-        response
+        continued
             .headers()
             .get("x-hermes-session-id")
             .and_then(|value| value.to_str().ok()),
-        Some(session.id.as_str())
+        Some(adapter_session.as_str())
     );
-    let completion: Value = response.json().await.unwrap();
-    assert_eq!(completion["choices"][0]["message"]["content"], REPLY);
 
-    let missing = client
-        .post(&url)
-        .bearer_auth(gateway.token())
-        .header("x-hermes-session-id", "no-such-session")
-        .json(&json!({"messages": [{"role": "user", "content": "continue please"}]}))
-        .send()
-        .await
-        .unwrap();
+    // A natively-created session cannot be continued through the adapter.
+    let refused = chat(Some(&native_session.id)).send().await.unwrap();
+    assert_eq!(refused.status(), reqwest::StatusCode::FORBIDDEN);
+    let body: Value = refused.json().await.unwrap();
+    assert_openai_error(&body, "permission_error");
+    assert_eq!(body["error"]["code"], "session_not_continuable");
+
+    let missing = chat(Some("no-such-session")).send().await.unwrap();
     assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
     let body: Value = missing.json().await.unwrap();
     assert_openai_error(&body, "invalid_request_error");
