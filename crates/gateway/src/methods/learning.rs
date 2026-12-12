@@ -9,8 +9,8 @@
 //! library's proposal flow and are settled immediately as operator acts.
 use super::*;
 use mercury_engine::{
-    managed_skills::{FileEdit, Operation, SkillAction, Store},
-    memory::{MemoryStore, error_result},
+    managed_skills::{FileEdit, Operation, ReviewSummary, SkillAction, Store},
+    memory::{ENTRY_DELIMITER, MemoryStore, error_result},
     skill_catalog,
 };
 use std::path::Path;
@@ -112,68 +112,106 @@ fn parse_memory_id(
         .ok_or_else(bad)?;
     let index: usize = parts[2].parse().map_err(|_| bad())?;
     let digest = match parts.get(3) {
-        Some(value) if !value.is_empty() && value.len() <= 32 => Some((*value).to_owned()),
-        Some(_) => return Err(bad()),
+        Some(value) if value.len() == 12 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) => {
+            Some(value.to_ascii_lowercase())
+        }
+        Some(_) => {
+            return Err(RpcError::invalid(format!(
+                "Bad memory fingerprint in id {id}: expected exactly 12 hex characters"
+            )));
+        }
         None => None,
     };
     Ok((source, target, file, index, digest))
 }
 
-fn resolve_memory(root: &Path, id: &str) -> Result<MemoryNode, RpcError> {
-    let (source, target, file, index, digest) = parse_memory_id(id)?;
-    let store = open_memory(root)?;
-    let stale = || {
+fn fingerprint_required_error() -> RpcError {
+    RpcError::invalid(
+        "Memory node id must include the fingerprint segment; position-only ids are not \
+         accepted because they retarget after earlier entries are removed. Re-read the \
+         node via learning.frames (or learning.detail with a fingerprinted id) and retry.",
+    )
+}
+
+fn find_unique_by_fingerprint<'a>(
+    entries: &'a [String],
+    digest: &str,
+    fingerprint_of: impl Fn(&str) -> String,
+) -> Result<&'a str, RpcError> {
+    let mut found: Option<&str> = None;
+    for entry in entries {
+        if fingerprint_of(entry) == digest {
+            if found.is_some() {
+                return Err(RpcError::new(
+                    4004,
+                    "ambiguous_memory",
+                    "Memory fingerprint matches multiple entries; refresh the graph",
+                ));
+            }
+            found = Some(entry);
+        }
+    }
+    found.ok_or_else(|| {
         RpcError::new(
             4004,
             "not_found",
             "Memory node id is stale; refresh the graph",
         )
-    };
-    if let Some(digest) = digest {
-        let entries = memory_entries(&store, target)?;
-        return match entries
-            .iter()
-            .find(|entry| fingerprint(entry) == digest)
-        {
-            Some(entry) => Ok(MemoryNode {
-                target,
-                file,
-                entry: entry.clone(),
-            }),
-            None => Err(stale()),
-        };
-    }
-    // Legacy position-only ids: the index spans both files, memory first.
-    let by_source: Vec<Vec<String>> = MEMORY_SOURCES
-        .iter()
-        .map(|(_, target, _)| memory_entries(&store, target))
-        .collect::<Result<_, _>>()?;
-    let memory_count = by_source[0].len();
-    let (local, expected) = if source == "memory" {
-        (index, "memory")
+    })
+}
+
+/// Memory ids without a fingerprint are refused for every verb, reads
+/// included: a bare index silently names a different entry once an
+/// earlier entry is removed, and `learning.frames` always emits
+/// fingerprinted ids, so no legitimate caller needs the legacy form.
+fn resolve_memory(root: &Path, id: &str) -> Result<MemoryNode, RpcError> {
+    let (_source, target, file, _index, digest) = parse_memory_id(id)?;
+    let digest = digest.ok_or_else(fingerprint_required_error)?;
+    let store = open_memory(root)?;
+    let entries = memory_entries(&store, target)?;
+    let entry = find_unique_by_fingerprint(&entries, &digest, fingerprint)?;
+    Ok(MemoryNode {
+        target,
+        file,
+        entry: entry.to_owned(),
+    })
+}
+
+/// The engine's `prepare` pins the entry its fuzzy `locate` matched,
+/// which may be a substring sibling rather than the resolved entry
+/// when the resolved entry was removed in the resolve-to-mutate gap.
+/// Refuse unless the pin is exactly the resolved entry text.
+fn check_matched_entry(matched: Option<&str>, expected: &str) -> Result<(), RpcError> {
+    if matched == Some(expected) {
+        Ok(())
     } else {
-        (index.checked_sub(memory_count).ok_or_else(stale)?, "profile")
-    };
-    let slot = usize::from(expected == "profile");
-    if index >= by_source.iter().map(Vec::len).sum::<usize>() {
-        return Err(RpcError::new(
+        Err(RpcError::new(
             4004,
             "not_found",
-            format!("Memory index {index} out of range"),
+            "Memory entry changed since it was read; refresh the graph and retry",
+        ))
+    }
+}
+
+/// Replacement text becomes a whole stored entry. Mirror the store's
+/// own parsing and rendering rules: the entry delimiter would forge
+/// extra entries on the next read, and a leading `[BLOCKED:` is the
+/// store's marker for entries it blocked during snapshot rendering
+/// (rendered verbatim, bypassing threat findings), so user content
+/// must not forge either. Threat patterns themselves are refused by
+/// the engine scan inside `prepare`.
+fn validate_memory_edit_content(body: &str) -> Result<(), RpcError> {
+    if body.contains(ENTRY_DELIMITER) {
+        return Err(RpcError::invalid(
+            "Memory content must not contain the entry delimiter (a line holding only \u{00a7}); it would forge additional entries",
         ));
     }
-    let (_, expected_target, expected_file) = MEMORY_SOURCES[slot];
-    if expected_target != target {
-        return Err(stale());
+    if body.starts_with("[BLOCKED:") {
+        return Err(RpcError::invalid(
+            "Memory content must not start with '[BLOCKED:'; that marker is reserved for entries the store itself blocked",
+        ));
     }
-    by_source[slot]
-        .get(local)
-        .map(|entry| MemoryNode {
-            target,
-            file: expected_file,
-            entry: entry.clone(),
-        })
-        .ok_or_else(stale)
+    Ok(())
 }
 
 fn memory_mutate(
@@ -194,6 +232,14 @@ fn memory_mutate(
     let prepared = store
         .prepare(&args)
         .map_err(|error| RpcError::invalid(error_text(&error)))?;
+    let matched = prepared
+        .review_payload()
+        .get("operations")
+        .and_then(Value::as_array)
+        .and_then(|operations| operations.first())
+        .and_then(|operation| operation.get("matched_entry"))
+        .and_then(Value::as_str);
+    check_matched_entry(matched, &node.entry)?;
     let result = store
         .apply_approved(prepared)
         .map_err(|error| RpcError::invalid(error_text(&error)))?;
@@ -226,10 +272,32 @@ fn skill_not_found(name: &str) -> RpcError {
     RpcError::new(4004, "not_found", format!("Skill '{name}' not found"))
 }
 
-fn installed_skill(root: &Path, name: &str) -> Option<String> {
-    let uses = skill_catalog::installed_skills(root).ok()?;
-    let used = uses.iter().find(|used| used.id == name || used.name == name)?;
-    skill_catalog::document(root, &used.id).ok().flatten()
+fn installed_skill(root: &Path, name: &str) -> Result<Option<String>, RpcError> {
+    let uses = skill_catalog::installed_skills(root)
+        .map_err(|error| RpcError::internal(format!("{error:#}")))?;
+    // Catalog ids arrive as `catalog:<raw-id>` (see `installed_skills`);
+    // strip the prefix before the document lookup, which keys on the
+    // raw id. A bare slug must name exactly one installed skill.
+    let bare = name.strip_prefix("catalog:").unwrap_or(name);
+    let matches: Vec<_> = uses
+        .iter()
+        .filter(|used| {
+            used.id.strip_prefix("catalog:").unwrap_or(&used.id) == bare || used.name == bare
+        })
+        .collect();
+    match matches.as_slice() {
+        [] => Ok(None),
+        [used] => {
+            let raw_id = used.id.strip_prefix("catalog:").unwrap_or(&used.id);
+            skill_catalog::document(root, raw_id)
+                .map_err(|error| RpcError::internal(format!("{error:#}")))
+        }
+        _ => Err(RpcError::new(
+            4004,
+            "ambiguous_skill",
+            format!("Skill name '{name}' matches multiple installed skills; use the full catalog id"),
+        )),
+    }
 }
 
 fn managed_skill(
@@ -239,11 +307,24 @@ fn managed_skill(
     let store = Store::new(root);
     match store.read(name, Some("SKILL.md"), false) {
         Ok(file) => Ok(file),
-        Err(_) if installed_skill(root, name).is_some() => Err(RpcError::unsupported(
-            "Only managed skills can be changed here",
-        )),
-        Err(_) => Err(skill_not_found(name)),
+        Err(_) => match installed_skill(root, name)? {
+            Some(_) => Err(RpcError::unsupported(
+                "Only managed skills can be changed here",
+            )),
+            None => Err(skill_not_found(name)),
+        },
     }
+}
+
+/// Approve a just-created proposal. If approval fails (the skill
+/// changed or became protected after the proposal was staged), reject
+/// the proposal best-effort so it is not stranded pending forever.
+fn settle_proposal(store: &Store, proposal: &ReviewSummary) -> Result<(), RpcError> {
+    if let Err(error) = store.resolve(&proposal.id, &proposal.revision, true) {
+        let _ = store.resolve(&proposal.id, &proposal.revision, false);
+        return Err(crate::skill_reviews::review_error(error));
+    }
+    Ok(())
 }
 
 fn settle_skill(
@@ -262,10 +343,7 @@ fn settle_skill(
             files,
         }])
         .map_err(crate::skill_reviews::review_error)?;
-    store
-        .resolve(&proposal.id, &proposal.revision, true)
-        .map_err(crate::skill_reviews::review_error)?;
-    Ok(())
+    settle_proposal(&store, &proposal)
 }
 
 fn learning_detail(root: &Path, params: &Value) -> RpcResult {
@@ -287,7 +365,7 @@ fn learning_detail(root: &Path, params: &Value) -> RpcResult {
             "label": id, "content": file.content,
         }));
     }
-    match installed_skill(root, &id) {
+    match installed_skill(root, &id)? {
         Some(content) => Ok(json!({
             "ok": true, "kind": "skill", "id": id,
             "label": id, "content": content,
@@ -326,13 +404,13 @@ fn learning_edit(root: &Path, params: &Value) -> RpcResult {
     let id = node_id(params)?;
     let content = required_string(params, "content")?.to_owned();
     if id.starts_with("memory:") {
-        let (_, _, _, _, _) = parse_memory_id(&id)?;
         let body = content.trim();
         if body.is_empty() {
             return Err(RpcError::invalid(
                 "empty memory; use delete to remove it",
             ));
         }
+        validate_memory_edit_content(body)?;
         let node = resolve_memory(root, &id)?;
         let body = body.to_owned();
         let message = memory_mutate(root, &node, Some(&body))?;
@@ -364,54 +442,71 @@ struct FrameNode {
     ts: Option<i64>,
 }
 
-fn frame_nodes(root: &Path) -> Vec<FrameNode> {
+/// Upper bound on nodes (and therefore bodies) returned in one
+/// frames response; larger stores report `truncated: true`.
+const MAX_FRAME_NODES: usize = 512;
+
+fn frame_nodes(root: &Path) -> (Vec<FrameNode>, Vec<String>) {
     let mut nodes = Vec::new();
+    let mut errors = Vec::new();
     let store = Store::new(root);
-    if let Ok(skills) = store.list(false) {
-        for skill in skills {
-            nodes.push(FrameNode {
-                id: skill.name.clone(),
-                kind: "skill",
-                label: skill.name.clone(),
-                body: skill.description.chars().take(1200).collect(),
-                meta: format!("revision {}", skill.revision),
-                ts: None,
-            });
-        }
-    }
-    if let Ok(store) = open_memory(root) {
-        let mut global = 0usize;
-        for (source, target, file) in MEMORY_SOURCES {
-            let entries = memory_entries(&store, target).unwrap_or_default();
-            let file_ts = std::fs::metadata(root.join("memories").join(file))
-                .and_then(|meta| meta.modified())
-                .ok()
-                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|span| i64::try_from(span.as_secs()).unwrap_or(i64::MAX));
-            for (chunk, entry) in entries.iter().enumerate() {
-                let first = first_line(entry);
-                let label = first.trim_start_matches('#').trim().to_owned();
-                let label: String = if label.chars().count() > 80 {
-                    label.chars().take(79).collect::<String>() + "…"
-                } else {
-                    label
-                };
+    match store.list(false) {
+        Ok(skills) => {
+            for skill in skills {
                 nodes.push(FrameNode {
-                    id: format!(
-                        "memory:{source}:{global}:{}",
-                        fingerprint(entry)
-                    ),
-                    kind: "memory",
-                    label,
-                    body: entry.chars().take(1200).collect(),
-                    meta: file.to_owned(),
-                    ts: file_ts.map(|ts| ts + chunk as i64),
+                    id: skill.name.clone(),
+                    kind: "skill",
+                    label: skill.name.clone(),
+                    body: skill.description.chars().take(1200).collect(),
+                    meta: format!("revision {}", skill.revision),
+                    ts: None,
                 });
-                global += 1;
             }
         }
+        Err(error) => errors.push(format!("skills: {error:#}")),
     }
-    nodes
+    match open_memory(root) {
+        Ok(store) => {
+            let mut global = 0usize;
+            for (source, target, file) in MEMORY_SOURCES {
+                let entries = match memory_entries(&store, target) {
+                    Ok(entries) => entries,
+                    Err(error) => {
+                        errors.push(format!("{file}: {}", error.message));
+                        Vec::new()
+                    }
+                };
+                let file_ts = std::fs::metadata(root.join("memories").join(file))
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|span| i64::try_from(span.as_secs()).unwrap_or(i64::MAX));
+                for (chunk, entry) in entries.iter().enumerate() {
+                    let first = first_line(entry);
+                    let label = first.trim_start_matches('#').trim().to_owned();
+                    let label: String = if label.chars().count() > 80 {
+                        label.chars().take(79).collect::<String>() + "…"
+                    } else {
+                        label
+                    };
+                    nodes.push(FrameNode {
+                        id: format!(
+                            "memory:{source}:{global}:{}",
+                            fingerprint(entry)
+                        ),
+                        kind: "memory",
+                        label,
+                        body: entry.chars().take(1200).collect(),
+                        meta: file.to_owned(),
+                        ts: file_ts.map(|ts| ts + chunk as i64),
+                    });
+                    global += 1;
+                }
+            }
+        }
+        Err(error) => errors.push(format!("memories: {}", error.message)),
+    }
+    (nodes, errors)
 }
 
 fn month_label(ts: i64) -> String {
@@ -449,7 +544,9 @@ fn learning_frames(root: &Path, params: &Value) -> RpcResult {
     let cols = frame_argument(params, "cols", 80)?.clamp(44, 240);
     let rows = frame_argument(params, "rows", 24)?.clamp(14, 60);
     let frame_count = frame_argument(params, "frames", 48)?.clamp(2, 240);
-    let nodes = frame_nodes(root);
+    let (mut nodes, errors) = frame_nodes(root);
+    let truncated = nodes.len() > MAX_FRAME_NODES;
+    nodes.truncate(MAX_FRAME_NODES);
     let count = nodes.len();
 
     let known: Vec<i64> = nodes.iter().filter_map(|node| node.ts).collect();
@@ -712,7 +809,178 @@ fn learning_frames(root: &Path, params: &Value) -> RpcResult {
         "count": count,
         "cols": cols,
         "rows": rows,
+        "truncated": truncated,
+        "errors": errors,
     });
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mercury_engine::managed_skills::ReviewStatus;
+
+    fn test_root_with_memory(entries: &[&str]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let memories = dir.path().join("memories");
+        std::fs::create_dir_all(&memories).unwrap();
+        std::fs::write(
+            memories.join("MEMORY.md"),
+            entries.join(ENTRY_DELIMITER),
+        )
+        .unwrap();
+        dir
+    }
+
+    #[test]
+    fn fingerprint_segment_requires_exactly_twelve_hex_chars() {
+        assert!(parse_memory_id("memory:memory:0:0123456789ab").is_ok());
+        assert!(parse_memory_id("memory:memory:0:0123456789AB").is_ok());
+        for bad in [
+            "memory:memory:0:abc",
+            "memory:memory:0:0123456789abc",
+            "memory:memory:0:zzzzzzzzzzzz",
+            "memory:memory:0:",
+        ] {
+            assert!(parse_memory_id(bad).is_err(), "{bad}");
+        }
+        // Position-only ids parse but carry no fingerprint to resolve by.
+        let (_, _, _, _, digest) = parse_memory_id("memory:memory:1").unwrap();
+        assert_eq!(digest, None);
+    }
+
+    #[test]
+    fn fingerprint_collision_refuses_ambiguous_resolution() {
+        let entries = vec!["first".to_owned(), "second".to_owned(), "third".to_owned()];
+        // Fabricate a digest collision: two distinct entries hash alike.
+        let colliding = |entry: &str| {
+            if entry == "third" {
+                "aaaaaaaaaaaa".to_owned()
+            } else {
+                "bbbbbbbbbbbb".to_owned()
+            }
+        };
+        let refused = find_unique_by_fingerprint(&entries, "bbbbbbbbbbbb", colliding).unwrap_err();
+        assert!(refused.message.contains("multiple entries"), "{refused:?}");
+        assert_eq!(
+            find_unique_by_fingerprint(&entries, "aaaaaaaaaaaa", colliding).unwrap(),
+            "third"
+        );
+        assert!(find_unique_by_fingerprint(&entries, "cccccccccccc", colliding).is_err());
+    }
+
+    #[test]
+    fn matched_entry_guard_requires_exact_entry() {
+        assert!(check_matched_entry(Some("alpha note"), "alpha note").is_ok());
+        assert!(check_matched_entry(Some("make all tests pass"), "test").is_err());
+        assert!(check_matched_entry(None, "test").is_err());
+    }
+
+    #[test]
+    fn mutate_refuses_when_resolved_entry_vanishes_in_the_gap() {
+        let dir = test_root_with_memory(&["test", "make all tests pass"]);
+        let root = dir.path();
+        let node = MemoryNode {
+            target: "memory",
+            file: "MEMORY.md",
+            entry: "test".to_owned(),
+        };
+        // Delete the resolved entry through the store in the gap between
+        // resolve and mutate; fuzzy locate then pins the sibling.
+        let mut store = open_memory(root).unwrap();
+        let prepared = store
+            .prepare(&json!({"target": "memory", "action": "remove", "old_text": "test"}))
+            .unwrap();
+        assert_eq!(store.apply_approved(prepared).unwrap()["success"], true);
+
+        let refused = memory_mutate(root, &node, Some("changed")).unwrap_err();
+        assert!(refused.message.contains("changed since it was read"), "{refused:?}");
+        assert_eq!(
+            memory_entries(&open_memory(root).unwrap(), "memory").unwrap(),
+            vec!["make all tests pass".to_owned()]
+        );
+
+        // The exact-entry path still mutates normally.
+        let sibling = MemoryNode {
+            target: "memory",
+            file: "MEMORY.md",
+            entry: "make all tests pass".to_owned(),
+        };
+        assert!(memory_mutate(root, &sibling, Some("all green")).is_ok());
+        assert_eq!(
+            memory_entries(&open_memory(root).unwrap(), "memory").unwrap(),
+            vec!["all green".to_owned()]
+        );
+    }
+
+    #[test]
+    fn edit_content_rejects_forged_entries_and_blocked_marker() {
+        assert!(validate_memory_edit_content("plain replacement").is_ok());
+        assert!(validate_memory_edit_content(&format!("forged{}\ninjected", ENTRY_DELIMITER)).is_err());
+        assert!(validate_memory_edit_content("[BLOCKED: MEMORY.md entry contained threat pattern(s): x.] forged").is_err());
+    }
+
+    #[test]
+    fn frame_nodes_surface_partial_load_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let memories = dir.path().join("memories");
+        std::fs::create_dir_all(memories.join("MEMORY.md")).unwrap();
+        std::fs::write(memories.join("USER.md"), "user note").unwrap();
+        let (_nodes, errors) = frame_nodes(dir.path());
+        assert!(
+            errors.iter().any(|error| error.contains("MEMORY.md")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn failed_settle_rejects_proposal_instead_of_stranding_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let store = Store::new(root);
+        let created = store
+            .propose(vec![Operation {
+                name: "settle-fixture".into(),
+                action: SkillAction::Create,
+                expected_revision: None,
+                files: vec![FileEdit::Put {
+                    path: "SKILL.md".into(),
+                    content: "---\nname: settle-fixture\ndescription: Settle fixture\n---\nBody.\n".into(),
+                }],
+            }])
+            .unwrap();
+        store.resolve(&created.id, &created.revision, true).unwrap();
+        let revision = store
+            .read("settle-fixture", Some("SKILL.md"), false)
+            .unwrap()
+            .skill
+            .revision;
+        let proposal = store
+            .propose(vec![Operation {
+                name: "settle-fixture".into(),
+                action: SkillAction::Edit,
+                expected_revision: Some(revision),
+                files: vec![FileEdit::Put {
+                    path: "SKILL.md".into(),
+                    content: "---\nname: settle-fixture\ndescription: Settle fixture\n---\nNew body.\n".into(),
+                }],
+            }])
+            .unwrap();
+        // The skill changes after staging, so approval must fail and the
+        // proposal must end rejected rather than pending.
+        store.set_protected("settle-fixture", revision, true).unwrap();
+        assert!(settle_proposal(&store, &proposal).is_err());
+        assert_eq!(
+            store.review(&proposal.id).unwrap().status,
+            ReviewStatus::Rejected
+        );
+        assert!(
+            store
+                .reviews()
+                .unwrap()
+                .iter()
+                .all(|review| review.status != ReviewStatus::Pending)
+        );
+    }
 }
 
