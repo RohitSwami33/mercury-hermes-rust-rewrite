@@ -151,7 +151,7 @@
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 228);
+        assert_eq!(methods.len(), 230);
         assert!(!member_profile_read("profiles.configure"));
         assert!(member_profile_read("spawn_tree.list"));
         assert!(member_profile_read("spawn_tree.load"));

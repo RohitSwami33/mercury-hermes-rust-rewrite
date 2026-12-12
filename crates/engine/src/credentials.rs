@@ -323,6 +323,22 @@ impl EndpointStore {
                 && record.scope == scope)
             .and_then(Record::native_route))
     }
+    /// Clear one endpoint's saved key, keeping its route fields. Returns
+    /// whether a key was held. Unlike `save`, an empty result is the point,
+    /// so no provider validation runs on the cleared config.
+    pub fn clear_credential(&self, id: &str) -> Result<bool> {
+        let _guard = self.lock()?;
+        let mut doc = self.read()?;
+        let Some(record) = doc.endpoints.iter_mut().find(|record| record.id == id) else {
+            return Ok(false);
+        };
+        if record.api_key.trim().is_empty() {
+            return Ok(false);
+        }
+        record.api_key = crate::secret::seal(&self.dir, "")?;
+        self.write(&doc)?;
+        Ok(true)
+    }
     pub fn remove(&self, id: &str) -> Result<()> {
         let _guard = self.lock()?;
         let mut doc = self.read()?;

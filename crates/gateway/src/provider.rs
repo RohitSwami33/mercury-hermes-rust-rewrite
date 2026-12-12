@@ -8,8 +8,8 @@ use mercury_engine::credentials::{EndpointStore, scope_for};
 use mercury_engine::models::NativeRoute;
 use mercury_engine::ProviderKind;
 
-const ACTIVE: &str = "active";
-const ACTIVE_NAME: &str = "Remote provider";
+pub(crate) const ACTIVE: &str = "active";
+pub(crate) const ACTIVE_NAME: &str = "Remote provider";
 const MAX_URL: usize = 2048;
 const MAX_MODEL: usize = 512;
 

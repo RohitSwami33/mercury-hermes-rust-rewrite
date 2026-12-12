@@ -1,0 +1,338 @@
+use super::*;
+
+/// Boot config whose active provider label resolves as `openai`, with no
+/// key saved yet, so `provider.get` starts unconfigured.
+fn model_gateway_config(root: &Path) -> GatewayConfig {
+    GatewayConfig::new(
+        root,
+        Config {
+            base_url: "https://api.openai.com/v1".into(),
+            model: "fixture-model".into(),
+            api_key: String::new(),
+            ..Default::default()
+        },
+    )
+}
+
+/// Enable sealing for this profile's credential store, as the engine
+/// store tests do, so saved keys land encrypted rather than as text.
+fn seal_marker(root: &Path) {
+    fs::create_dir_all(root.join("providers")).unwrap();
+    fs::write(root.join("providers/.sealed-in-tests"), []).unwrap();
+}
+
+fn saved_key(root: &Path, id: &str) -> String {
+    let store = mercury_engine::credentials::EndpointStore::open(&root.join("providers")).unwrap();
+    store.config(id).unwrap().api_key
+}
+
+#[tokio::test]
+async fn model_save_key_then_provider_get_shows_configured_without_key_material() {
+    let dir = tempfile::tempdir().unwrap();
+    seal_marker(dir.path());
+    {
+        let store =
+            mercury_engine::credentials::EndpointStore::open(&dir.path().join("providers")).unwrap();
+        let endpoint = Config {
+            base_url: "https://example.test/v1".into(),
+            model: "endpoint-model".into(),
+            api_key: "endpoint-old-fixture".into(),
+            ..Default::default()
+        };
+        store.save(Some("saved-endpoint"), "Saved Endpoint", &endpoint).unwrap();
+    }
+    let gateway = Gateway::start(model_gateway_config(dir.path())).await.unwrap();
+    let local = peer(true);
+    let shown = gateway.shared.dispatch("provider.get", &json!({}), &local).await.unwrap();
+    assert_eq!(shown["has_key"], false);
+
+    let saved = gateway
+        .shared
+        .dispatch("model.save_key", &json!({"slug": "current", "api_key": "saved-current-fixture"}),
+            &local,
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved["provider"]["slug"], "current");
+    assert_eq!(saved["provider"]["is_current"], true);
+    assert_eq!(saved["provider"]["authenticated"], true);
+    assert!(!saved.to_string().contains("saved-current-fixture"), "save response carries key material");
+
+    let shown = gateway.shared.dispatch("provider.get", &json!({}), &local).await.unwrap();
+    assert_eq!(shown["has_key"], true);
+    assert!(!shown.to_string().contains("saved-current-fixture"), "provider.get carries key material");
+    assert!(saved_key(dir.path(), "active").trim() == "saved-current-fixture", "active key was not stored trimmed");
+
+    // The stock registry id for the same host resolves to the same provider.
+    let rotated = gateway
+        .shared
+        .dispatch("model.save_key", &json!({"slug": "openai-api", "api_key": "rotated-current-fixture"}),
+            &local,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rotated["provider"]["authenticated"], true);
+    assert!(!rotated.to_string().contains("rotated-current-fixture"), "rotation response carries key material");
+    assert!(saved_key(dir.path(), "active").trim() == "rotated-current-fixture", "active key was not rotated");
+
+    let endpoint_saved = gateway
+        .shared
+        .dispatch("model.save_key", &json!({"slug": "saved-endpoint", "api_key": "endpoint-new-fixture"}),
+            &local,
+        )
+        .await
+        .unwrap();
+    assert_eq!(endpoint_saved["provider"]["slug"], "saved-endpoint");
+    assert_eq!(endpoint_saved["provider"]["name"], "Saved Endpoint");
+    assert_eq!(endpoint_saved["provider"]["is_current"], false);
+    assert_eq!(endpoint_saved["provider"]["authenticated"], true);
+    assert!(!endpoint_saved.to_string().contains("endpoint-new-fixture"), "endpoint response carries key material");
+    assert!(saved_key(dir.path(), "saved-endpoint").trim() == "endpoint-new-fixture", "endpoint key was not stored");
+
+    // At-rest sealing is the engine store's contract (its own tests run
+    // inside the app data directory and assert sealed envelopes); a
+    // gateway test profile sits outside it, where the store keeps
+    // owner-only files by design. What this layer must guarantee is that
+    // no response above carried key material, checked per response.
+    let document = fs::read_to_string(dir.path().join("providers/endpoints.json")).unwrap();
+    assert!(document.contains("saved-endpoint"), "credential file lost the endpoint row");
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn model_disconnect_clears_the_saved_key_and_refuses_a_second_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    seal_marker(dir.path());
+    let gateway = Gateway::start(model_gateway_config(dir.path())).await.unwrap();
+    let local = peer(true);
+    gateway
+        .shared
+        .dispatch("model.save_key", &json!({"slug": "current", "api_key": "disconnect-fixture"}),
+            &local,
+        )
+        .await
+        .unwrap();
+
+    let cleared = gateway
+        .shared
+        .dispatch("model.disconnect", &json!({"slug": "current"}), &local)
+        .await
+        .unwrap();
+    assert_eq!(cleared["slug"], "current");
+    assert_eq!(cleared["disconnected"], true);
+    assert!(!cleared.to_string().contains("disconnect-fixture"), "disconnect response carries key material");
+    let shown = gateway.shared.dispatch("provider.get", &json!({}), &local).await.unwrap();
+    assert_eq!(shown["has_key"], false);
+    assert!(saved_key(dir.path(), "active").trim().is_empty(), "active key survived disconnect");
+
+    // Stock parity: disconnecting again (or an unknown slug) finds nothing
+    // to clear and is refused rather than silently succeeding.
+    let again = gateway
+        .shared
+        .dispatch("model.disconnect", &json!({"slug": "current"}), &local)
+        .await
+        .unwrap_err();
+    assert_eq!(again.code, 4005);
+    let unknown = gateway
+        .shared
+        .dispatch("model.disconnect", &json!({"slug": "no-such-provider"}), &local)
+        .await
+        .unwrap_err();
+    assert_eq!(unknown.code, 4005);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn model_key_verbs_refuse_malformed_params_without_echoing_supplied_values() {
+    let dir = tempfile::tempdir().unwrap();
+    seal_marker(dir.path());
+    let gateway = Gateway::start(model_gateway_config(dir.path())).await.unwrap();
+    let local = peer(true);
+    let cases: Vec<Value> = vec![
+        json!({}),
+        json!({"slug": "current"}),
+        json!({"api_key": "orphan-fixture"}),
+        json!({"slug": "  ", "api_key": "blank-slug-fixture"}),
+        json!({"slug": "current", "api_key": "   "}),
+        json!({"slug": 7, "api_key": "typed-slug-fixture"}),
+        json!({"slug": "current", "api_key": 7}),
+        json!({"slug": "current", "api_key": "extra-param-fixture", "bogus": true}),
+        json!({"slug": "current", "api_key": "zz\u{1}control-fixture"}),
+        json!({"slug": "no-such-provider", "api_key": "unknown-slug-fixture"}),
+        json!({"slug": "current", "api_key": "k".repeat(4097)}),
+    ];
+    for params in cases {
+        let refused = gateway.shared.dispatch("model.save_key", &params, &local).await.unwrap_err();
+        let wire = refused.value().to_string();
+        for material in ["orphan-fixture", "blank-slug-fixture", "typed-slug-fixture", "extra-param-fixture", "unknown-slug-fixture", "zz-control"] {
+            assert!(!wire.contains(material), "refusal echoes a supplied value");
+        }
+        assert!(!wire.contains(&"k".repeat(64)), "refusal echoes an oversized key");
+    }
+    let oversized = gateway
+        .shared
+        .dispatch("model.save_key", &json!({"slug": "current", "api_key": "k".repeat(4097)}), &local)
+        .await
+        .unwrap_err();
+    assert_eq!(oversized.code, -32602);
+    let unknown = gateway
+        .shared
+        .dispatch(
+            "model.save_key",
+            &json!({"slug": "no-such-provider", "api_key": "unknown-slug-fixture"}),
+            &local,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(unknown.code, 4002);
+    let missing = gateway
+        .shared
+        .dispatch("model.disconnect", &json!({}), &local)
+        .await
+        .unwrap_err();
+    assert_ne!(missing.code, -32601);
+    let shown = gateway.shared.dispatch("provider.get", &json!({}), &local).await.unwrap();
+    assert_eq!(shown["has_key"], false);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn model_key_normalization_trims_like_the_engine_credential_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    seal_marker(dir.path());
+    let gateway = Gateway::start(model_gateway_config(dir.path())).await.unwrap();
+    let local = peer(true);
+    gateway
+        .shared
+        .dispatch("model.save_key", &json!({"slug": "current", "api_key": " \t padded-fixture \n"}),
+            &local,
+        )
+        .await
+        .unwrap();
+    assert!(saved_key(dir.path(), "active").trim() == "padded-fixture", "key was not trimmed before sealing");
+    gateway
+        .shared
+        .dispatch("model.save_key", &json!({"slug": "current", "api_key": "two words-fixture"}),
+            &local,
+        )
+        .await
+        .unwrap();
+    assert!(saved_key(dir.path(), "active").trim() == "two words-fixture", "interior-space key changed");
+    let control = gateway
+        .shared
+        .dispatch("model.save_key", &json!({"slug": "current", "api_key": "line\u{1}break-fixture"}),
+            &local,
+        )
+        .await
+        .unwrap_err();
+    assert!(!control.value().to_string().contains("break-fixture"), "refusal echoes the supplied key");
+    assert!(saved_key(dir.path(), "active").trim() == "two words-fixture", "refused key replaced the stored key");
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn model_key_verbs_refuse_remote_and_member_peers() {
+    use reliquary_governance::{
+        Assignment, MemberId, MembershipSource, Permission, PolicyChange, PolicyMutation,
+        RequestId, RoleDefinition, RoleId,
+    };
+    for method in ["model.save_key", "model.disconnect"] {
+        let classified = crate::teams::actions::classify(method, &json!({})).unwrap();
+        assert_eq!(classified.target, crate::teams::actions::Target::ProviderAdministration);
+        assert!(classified.actions.is_empty());
+    }
+    let dir = tempfile::tempdir().unwrap();
+    seal_marker(dir.path());
+    let mut config = model_gateway_config(dir.path());
+    config.teams_plugin = Some(stock_plugins::TEST_TEAMS);
+    let gateway = Gateway::start(config).await.unwrap();
+    let shared = &gateway.shared;
+    let remote = Peer {
+        id: new_id(),
+        events: Arc::default(),
+        stop: CancellationToken::new(),
+        canonical: true,
+        local_native: false,
+        provider_admin: false,
+        verified_identity: None,
+        member: None,
+        principal: None,
+        allow_unattached: false,
+    };
+    for (method, params) in [
+        ("model.save_key", json!({"slug": "current", "api_key": "remote-fixture"})),
+        ("model.disconnect", json!({"slug": "current"})),
+    ] {
+        let refused = shared.dispatch(method, &params, &remote).await.unwrap_err();
+        assert_eq!(refused.code, 4403);
+        assert_eq!(refused.data["reason"], "permission_denied");
+        assert!(!refused.value().to_string().contains("remote-fixture"), "refusal echoes a supplied value");
+    }
+
+    let identity = auth::mercury::VerifiedIdentity {
+        issuer: "https://accounts.google.com".into(),
+        subject: "model-key-member-fixture".into(),
+    };
+    let catalog = shared
+        .auth
+        .teams
+        .initialize(
+            &identity.issuer,
+            reliquary_governance::VerifiedIdentity::from_verified_claims(&identity.issuer, "owner-fixture"),
+        )
+        .unwrap();
+    let owner = catalog.trusted_recovery_actor().unwrap();
+    let scope = teams::general_scope(catalog.profile());
+    let assignment = Assignment { member: MemberId::new(), role: RoleId::new(), scope };
+    catalog
+        .apply(
+            &owner,
+            &PolicyMutation {
+                request_id: RequestId::new(),
+                expected_revision: catalog.revision().unwrap(),
+                changes: vec![
+                    PolicyChange::AddMember {
+                        member: assignment.member,
+                        source: MembershipSource::Teams,
+                        identity: identity.policy_binding(),
+                    },
+                    PolicyChange::CreateRole {
+                        role: assignment.role,
+                        definition: RoleDefinition {
+                            name: "Participate".into(),
+                            tier: 0,
+                            permissions: [Permission::Access].into(),
+                            scopes: [scope].into(),
+                        },
+                    },
+                    PolicyChange::AssignRole(assignment),
+                    PolicyChange::SetTeamsEnabled(true),
+                ],
+            },
+        )
+        .unwrap();
+    let actor = shared.auth.teams.admit(&identity.policy_binding()).unwrap();
+    let member = Peer {
+        id: new_id(),
+        events: Arc::default(),
+        stop: CancellationToken::new(),
+        canonical: true,
+        local_native: false,
+        provider_admin: false,
+        verified_identity: Some(auth::mercury::VerifiedLogin::fixture(identity)),
+        member: Some(actor),
+        principal: None,
+        allow_unattached: false,
+    };
+    for (method, params) in [
+        ("model.save_key", json!({"slug": "current", "api_key": "member-fixture"})),
+        ("model.disconnect", json!({"slug": "current"})),
+    ] {
+        let refused = shared.dispatch(method, &params, &member).await.unwrap_err();
+        assert_eq!(refused.code, 4403);
+        assert!(!refused.value().to_string().contains("member-fixture"), "refusal echoes a supplied value");
+    }
+    let shown = shared.dispatch("provider.get", &json!({}), &peer(true)).await.unwrap();
+    assert_eq!(shown["has_key"], false);
+    gateway.shutdown().await.unwrap();
+}

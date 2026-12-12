@@ -1364,6 +1364,7 @@ mod dispatch;
 // decoder; the `image.*` handlers themselves stay peer-gated in `dispatch`.
 pub(super) mod images;
 mod kanban;
+mod model;
 mod onboarding;
 mod projects;
 mod small_verbs;

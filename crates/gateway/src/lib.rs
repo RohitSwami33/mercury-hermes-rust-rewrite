@@ -178,6 +178,8 @@ pub const METHODS: &[&str] = &[
     "provider.get",
     "provider.set",
     "provider.usage",
+    "model.save_key",
+    "model.disconnect",
     "process.list",
     "process.kill",
     "process.stop",
@@ -2034,6 +2036,24 @@ impl Shared {
                     ));
                 }
                 provider::set(self, params).await
+            }
+            // Same gate as `provider.set`: a provider credential change
+            // needs the provider-admin scope, never merely a canonical
+            // session. Members never reach this arm (their classification
+            // is ProviderAdministration, which member dispatch refuses).
+            "model.save_key" | "model.disconnect" => {
+                if !peer.provider_admin {
+                    return Err(RpcError::new(
+                        4403,
+                        "permission_denied",
+                        "Provider changes require the deployment token",
+                    ));
+                }
+                if method == "model.save_key" {
+                    self.model_save_key(params).await
+                } else {
+                    self.model_disconnect(params).await
+                }
             }
             "process.list" | "process.kill" | "process.stop" => {
                 let session = self.attached(params, peer).await?;

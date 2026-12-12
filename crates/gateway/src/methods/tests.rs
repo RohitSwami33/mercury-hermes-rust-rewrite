@@ -2,6 +2,7 @@ use super::*;
 
 mod btw;
 mod mcp;
+mod model;
 mod images;
 mod onboarding;
 mod profile;
