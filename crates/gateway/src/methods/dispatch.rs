@@ -343,6 +343,10 @@ impl Shared {
         // `cron.status` and the observatory form of `cron.recover` only read admitted
         // work, so they stay open to any canonical peer; the boot scan settles runs.
         let changes = (method == "cron.manage" && params["action"].as_str().is_some_and(|action| action != "list"))
+            || (method == "plugins.manage"
+                && params["action"]
+                    .as_str()
+                    .is_some_and(|action| !matches!(action.trim(), "list" | "check" | "inspect")))
             || matches!(method, "cron.submit" | "cron.cancel" | "kanban.run")
             || (method == "cron.recover"
                 && params.get("job_id").is_none_or(|value| value.is_null())
@@ -1144,6 +1148,9 @@ impl Shared {
                 }
             }
             "cron.manage" => self.manage_cron(params).await,
+            "plugins.manage" => self.plugins_manage(params, peer).await,
+            "plugins.catalog.lookup" => self.plugins_catalog_lookup(params, peer).await,
+            "skills.manage" => self.skills_manage(params, peer).await,
             "inbox.list" => self.inbox_list(params).await,
             "inbox.read" => self.inbox_read(params).await,
             "cron.submit" => self.native_cron_submit(params).await,

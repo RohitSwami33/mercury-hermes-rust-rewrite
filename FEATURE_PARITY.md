@@ -106,7 +106,7 @@ Mercury's MCP servers are not a `config.yaml mcp_servers` map: the profile conne
 | pdf | — | `pdf.attach` |
 | pet | — | `pet.cancel`, `pet.cells`, `pet.disable`, `pet.export`, `pet.gallery`, `pet.generate`, `pet.generate.status`, `pet.hatch`, `pet.info`, `pet.info.meta`, `pet.remove`, `pet.rename`, `pet.scale`, `pet.select`, `pet.thumb` |
 | ping | `ping` | — |
-| plugins | `plugins.list` | `plugins.catalog.lookup`, `plugins.manage` |
+| plugins | `plugins.catalog.lookup`, `plugins.list`, `plugins.manage` | — |
 | preview | — | `preview.restart` |
 | process | `process.kill`, `process.list`, `process.stop` | — |
 | profiles | `profiles.configure`, `profiles.create`, `profiles.describe`, `profiles.get_asset`, `profiles.list`, `profiles.set_asset` | — |
@@ -120,7 +120,7 @@ Mercury's MCP servers are not a `config.yaml mcp_servers` map: the profile conne
 | setup | `setup.runtime_check`, `setup.status` | — |
 | shared_metrics | — | `shared_metrics.desktop_daily`, `shared_metrics.desktop_dislike`, `shared_metrics.desktop_feature_use`, `shared_metrics.desktop_friction`, `shared_metrics.desktop_long_frames`, `shared_metrics.desktop_onboarding`, `shared_metrics.set`, `shared_metrics.slash_command`, `shared_metrics.startup_latency`, `shared_metrics.status`, `shared_metrics.update_run` |
 | shell | `shell.exec` | — |
-| skills | `skills.reload` | `skills.manage` |
+| skills | `skills.manage`, `skills.reload` | — |
 | slash | `slash.exec` | — |
 | spawn_tree | `spawn_tree.list`, `spawn_tree.load`, `spawn_tree.save` | — |
 | subagent | — | `subagent.interrupt`, `subagent.list`, `subagent.roster`, `subagent.steer`, `subagent.tail` |

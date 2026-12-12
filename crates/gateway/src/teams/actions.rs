@@ -224,7 +224,21 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         }
         "tools.list" | "tools.show" | "toolsets.list" => on(Profile, &["discover_tools"]),
         "tools.configure" => on(Profile, &["configure_tools"]),
-        "plugins.list" => on(Profile, &["discover_plugins"]),
+        "plugins.list" | "plugins.catalog.lookup" => on(Profile, &["discover_plugins"]),
+        // Hub reads ride the same discovery capability as `plugins.list`;
+        // hub mutations install and remove code, so they stay native-owner
+        // only, like the worker verbs. No member capability names them.
+        "plugins.manage" => match params.get("action") {
+            None | Some(Value::Null) => on(Profile, &["discover_plugins"]),
+            Some(action) => match action.as_str() {
+                Some("list" | "check" | "inspect") => on(Profile, &["discover_plugins"]),
+                Some("toggle" | "install" | "update" | "remove") => on(UnscopedProfile, &[]),
+                _ => return Err(UnknownAction),
+            },
+        },
+        // `skills.manage` shares the curator/review treatment: its local
+        // halves read the catalog, but no member capability covers them.
+        "skills.manage" => on(UnscopedProfile, &[]),
         "mcp.servers.list" | "mcp.servers.status" | "mcp.servers.test" => on(Profile, &["discover_mcp_servers"]),
         "memory.providers" => on(Profile, &["discover_memory_providers"]),
         "reload.env" => on(Profile, &["reload_env"]),
@@ -356,6 +370,34 @@ mod tests {
         assert_eq!(
             classify("cron.cancel", &json!({"run_id":"r"})).unwrap().actions,
             &["cancel_routine", "view_routines"]
+        );
+        assert_eq!(
+            classify("plugins.list", &json!({})).unwrap().actions,
+            &["discover_plugins"]
+        );
+        assert_eq!(
+            classify("plugins.catalog.lookup", &json!({"name":"x"})).unwrap().actions,
+            &["discover_plugins"]
+        );
+        for read in [json!({}), json!({"action":"list"}), json!({"action":"check"}), json!({"action":"inspect"})] {
+            assert_eq!(
+                classify("plugins.manage", &read).unwrap().actions,
+                &["discover_plugins"],
+                "{read}"
+            );
+        }
+        for mutation in ["toggle", "install", "update", "remove"] {
+            let operation = classify("plugins.manage", &json!({"action": mutation})).unwrap();
+            assert_eq!(operation.target, Target::UnscopedProfile, "{mutation}");
+            assert!(operation.actions.is_empty(), "{mutation}");
+        }
+        assert_eq!(
+            classify("plugins.manage", &json!({"action":"update_all"})),
+            Err(ClassificationError::UnknownAction)
+        );
+        assert_eq!(
+            classify("skills.manage", &json!({"action":"list"})).unwrap().target,
+            Target::UnscopedProfile
         );
         assert_eq!(
             classify("cron.recover", &json!({"job_id":"j","request_id":"r"})).unwrap().actions,

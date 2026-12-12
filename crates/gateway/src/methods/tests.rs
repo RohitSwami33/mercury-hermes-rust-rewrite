@@ -1622,3 +1622,124 @@ async fn worker_register_adopt_persist_round_trip_over_dispatch() {
     child.wait().unwrap();
     gateway.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn plugins_hub_reads_and_refusals_on_an_empty_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    let local = peer(true);
+    let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &local).await;
+
+    // The default action is `list`; an empty profile lists nothing.
+    let listed = call("plugins.manage", json!({})).await.unwrap();
+    assert_eq!(listed["plugins"], json!([]));
+    assert_eq!(listed["user_count"], 0);
+    assert_eq!(listed["bundled_count"], 0);
+    let checked = call("plugins.manage", json!({"action": "check"})).await.unwrap();
+    assert_eq!(checked["check_results"], json!([]));
+    assert_eq!(checked["plugins"], json!([]));
+
+    // Inspecting a name that is neither installed nor catalogued answers
+    // ok:false with the reason, never a guess.
+    let inspected = call("plugins.manage", json!({"action": "inspect", "identifier": "definitely-not-a-plugin-xyz"})).await.unwrap();
+    assert_eq!(inspected["ok"], false);
+    assert!(inspected["error"].as_str().unwrap().contains("not in the local catalog"), "{inspected}");
+
+    // Catalog lookup: an invalid bare name is refused by shape; a valid
+    // unknown name is unknown against the local (bundled) snapshot.
+    let invalid = call("plugins.catalog.lookup", json!({"name": "Bad Name!"})).await.unwrap();
+    assert_eq!(invalid["status"], "invalid_name");
+    assert_eq!(invalid["entry"], Value::Null);
+    let unknown = call("plugins.catalog.lookup", json!({"name": "definitely-not-a-plugin-xyz"})).await.unwrap();
+    assert_eq!(unknown["status"], "unknown", "{unknown}");
+    assert_eq!(unknown["entry"], Value::Null);
+
+    // Skills hub local halves. A fresh profile's catalog status carries
+    // the bundled snapshot skills, grouped by category; an identifier
+    // that resolves nowhere inspects to an empty info object.
+    let skills = call("skills.manage", json!({"action": "list"})).await.unwrap();
+    let grouped = skills["skills"].as_object().expect("skills groups by category");
+    assert!(!grouped.is_empty(), "{skills}");
+    assert!(grouped.values().all(|names| names
+        .as_array()
+        .is_some_and(|names| !names.is_empty() && names.iter().all(Value::is_string))));
+    assert!(grouped["software-development"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|name| name == "github"), "{skills}");
+    let info = call("skills.manage", json!({"action": "inspect", "query": "definitely-not-a-skill-xyz"})).await.unwrap();
+    assert_eq!(info["info"], json!({}));
+
+    // Unknown actions are invalid; deferred hub actions are unsupported.
+    let unknown_action = call("plugins.manage", json!({"action": "explode"})).await.unwrap_err();
+    assert_eq!(unknown_action.code, -32602, "{unknown_action:?}");
+    assert!(unknown_action.message.contains("unknown plugins action"), "{}", unknown_action.message);
+    for action in ["update_all", "install_desktop"] {
+        let deferred = call("plugins.manage", json!({"action": action})).await.unwrap_err();
+        assert_eq!(deferred.code, 4001, "{action}: {deferred:?}");
+        assert!(deferred.message.contains("not available in Mercury"), "{action}: {}", deferred.message);
+    }
+    let deferred_skill = call("skills.manage", json!({"action": "search"})).await.unwrap_err();
+    assert_eq!(deferred_skill.code, 4001, "{deferred_skill:?}");
+    assert!(deferred_skill.message.contains("not available in Mercury"), "{}", deferred_skill.message);
+
+    // Toggling a plugin that is not installed is a 4004, not a silent ok.
+    let missing = call("plugins.manage", json!({"action": "toggle", "name": "definitely-not-a-plugin-xyz", "enable": true})).await.unwrap_err();
+    assert_eq!(missing.code, 4004, "{missing:?}");
+    assert!(missing.message.contains("not found"), "{}", missing.message);
+
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn plugins_hub_toggle_mutates_through_the_engine_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    // A manual install (no provenance pin) written exactly as the engine
+    // persists it; no clone is involved in a toggle.
+    let record = plugins::Installed {
+        name: "manual-fixture".into(),
+        sha: "a".repeat(40),
+        enabled: true,
+        ..Default::default()
+    };
+    let plugins_dir = dir.path().join("plugins");
+    fs::create_dir_all(&plugins_dir).unwrap();
+    fs::write(plugins_dir.join("installed.json"), serde_json::to_vec(&[record]).unwrap()).unwrap();
+    let local = peer(true);
+    let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &local).await;
+
+    // Disabling is allowed and the row reflects it.
+    let toggled = call("plugins.manage", json!({"action": "toggle", "name": "manual-fixture", "enable": false})).await.unwrap();
+    assert_eq!(toggled["ok"], true);
+    assert_eq!(toggled["unchanged"], false);
+    assert_eq!(toggled["enabled"], false);
+    assert_eq!(toggled["plugin"]["status"], "disabled");
+    let listed = call("plugins.manage", json!({"action": "list"})).await.unwrap();
+    assert_eq!(listed["plugins"][0]["name"], "manual-fixture");
+    assert_eq!(listed["plugins"][0]["status"], "disabled");
+
+    // Enabling an untrusted install is refused by the engine gate, with
+    // the engine's own message, as operation_failed.
+    let refused = call("plugins.manage", json!({"action": "toggle", "name": "manual-fixture", "enable": true})).await.unwrap_err();
+    assert_eq!(refused.code, 4021, "{refused:?}");
+    assert_eq!(refused.data["reason"], "operation_failed");
+
+    // A canonical but non-local peer may read the hub list but may not
+    // mutate it: the refusal lands before the handler runs.
+    let remote = peer(false);
+    let read = gateway.shared.dispatch("plugins.manage", &json!({"action": "list"}), &remote).await.unwrap();
+    assert_eq!(read["user_count"], 1);
+    let refused = gateway
+        .shared
+        .dispatch("plugins.manage", &json!({"action": "toggle", "name": "manual-fixture", "enable": true}), &remote)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, 4403, "{refused:?}");
+    assert_eq!(refused.data["reason"], "permission_denied");
+
+    gateway.shutdown().await.unwrap();
+}
