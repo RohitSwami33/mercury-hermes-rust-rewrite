@@ -393,6 +393,210 @@ fn attached_image_result(path: &str, name: &str, count: usize, data: &[u8], extr
     result
 }
 
+/// Split a leading path token (quoted, or with `\ ` escapes kept inside
+/// the token) from trailing free-form text, as upstream's drop split does.
+fn split_path_input(raw: &str) -> (String, String) {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return (String::new(), String::new());
+    }
+    let mut chars = raw.char_indices().peekable();
+    if let Some((_, quote)) = chars.next().filter(|(_, c)| *c == '"' || *c == '\'') {
+        let mut escaped = false;
+        for (index, c) in chars {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == quote {
+                return (raw[1..index].to_owned(), raw[index + c.len_utf8()..].trim().to_owned());
+            }
+        }
+        return (raw[1..].to_owned(), String::new());
+    }
+    let mut end = raw.len();
+    let mut escaped_space = false;
+    for (index, c) in raw.char_indices() {
+        if escaped_space {
+            escaped_space = false;
+            continue;
+        }
+        if c == '\\' && raw[index + 1..].starts_with(' ') {
+            escaped_space = true;
+        } else if c == ' ' {
+            end = index;
+            break;
+        }
+    }
+    (raw[..end].replace("\\ ", " "), raw[end..].trim().to_owned())
+}
+
+/// Expand `$VAR` / `${VAR}` references; unknown names stay literal, as
+/// upstream's `expandvars` leaves them.
+fn expand_env_vars(token: &str) -> String {
+    let expand = |name: &str, raw: &str| std::env::var(name).map_or_else(|_| raw.to_owned(), |v| v);
+    let mut out = String::new();
+    let mut chars = token.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '$' {
+            out.push(c);
+        } else if chars.peek() == Some(&'{') {
+            chars.next();
+            let mut name = String::new();
+            let mut closed = false;
+            for inner in chars.by_ref() {
+                if inner == '}' {
+                    closed = true;
+                    break;
+                }
+                name.push(inner);
+            }
+            if closed && !name.is_empty() {
+                out.push_str(&expand(&name, &format!("${{{name}}}")));
+            } else {
+                out.push_str("${");
+                out.push_str(&name);
+                if closed {
+                    out.push('}');
+                }
+            }
+        } else {
+            let mut name = String::new();
+            while chars.peek().is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_') {
+                name.push(chars.next().unwrap());
+            }
+            if name.is_empty() {
+                out.push('$');
+            } else {
+                out.push_str(&expand(&name, &format!("${name}")));
+            }
+        }
+    }
+    out
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).unwrap_or("");
+            if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                out.push(byte);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Resolve one dropped-path token to an existing file: quotes, `file://`,
+/// `~`, and environment references expand; a relative token resolves
+/// against the session's working directory. Anything that is not an
+/// existing file is `None`, never a guessed path.
+fn resolve_attachment_path(raw: &str, base: &Path) -> Option<PathBuf> {
+    let mut token = raw.trim();
+    if token.len() >= 2 {
+        let mut faces = token.chars();
+        let (first, last) = (faces.next()?, faces.next_back()?);
+        if first == last && (first == '"' || first == '\'') {
+            token = token[first.len_utf8()..token.len() - last.len_utf8()].trim();
+        }
+    }
+    let mut token = token.replace("\\ ", " ");
+    if token.is_empty() {
+        return None;
+    }
+    if let Some(rest) = token.strip_prefix("file://") {
+        token = match rest.strip_prefix("//") {
+            Some(after) => match after.find('/') {
+                Some(at) if after[..at].is_empty() || &after[..at] == "localhost" => after[at..].to_owned(),
+                Some(_) => format!("//{after}"),
+                None => "/".to_owned(),
+            },
+            None => rest.to_owned(),
+        };
+        token = percent_decode(&token);
+    }
+    if token == "~" {
+        if let Some(home) = std::env::home_dir() {
+            token = home.display().to_string();
+        }
+    } else if let Some(rest) = token.strip_prefix("~/") {
+        if let Some(home) = std::env::home_dir() {
+            token = home.join(rest).display().to_string();
+        }
+    }
+    token = expand_env_vars(&token);
+    #[cfg(not(windows))]
+    {
+        let bytes = token.as_bytes();
+        if bytes.len() >= 3 && bytes[1] == b':' && matches!(bytes[2], b'/' | b'\\') && bytes[0].is_ascii_alphabetic() {
+            token = format!("/mnt/{}/{}", (bytes[0] as char).to_lowercase(), &token[3..]);
+        }
+    }
+    let path = Path::new(&token);
+    let path = if path.is_absolute() { path.to_path_buf() } else { base.join(path) };
+    let resolved = fs::canonicalize(&path).ok()?;
+    resolved.is_file().then_some(resolved)
+}
+
+fn drop_is_image(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| IMAGE_EXTENSIONS.contains(&format!(".{}", ext.to_lowercase()).as_str()))
+}
+
+/// Detect a terminal file drop at the start of composer text: the whole
+/// input, its first path token, or (unquoted only) the longest leading
+/// span of an existing file when the path itself contains spaces.
+/// Returns the resolved file, whether its extension names an image the
+/// attachment substrate can store, and the remaining text.
+fn detect_file_drop(text: &str, base: &Path) -> Option<(PathBuf, bool, String)> {
+    let stripped = text.trim();
+    if stripped.is_empty() {
+        return None;
+    }
+    let quoted = matches!(stripped.chars().next(), Some('"' | '\''));
+    let unquoted = if quoted { &stripped[1..] } else { stripped };
+    let bytes = unquoted.as_bytes();
+    let starts_like_path = unquoted.starts_with('/')
+        || unquoted.starts_with('~')
+        || unquoted.starts_with("./")
+        || unquoted.starts_with("../")
+        || (!quoted && unquoted.starts_with("file://"))
+        || (bytes.len() >= 3
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'/' | b'\\')
+            && bytes[0].is_ascii_alphabetic());
+    if !starts_like_path {
+        return None;
+    }
+    let found = |path: PathBuf, remainder: String| {
+        let is_image = drop_is_image(&path);
+        Some((path, is_image, remainder))
+    };
+    if let Some(path) = resolve_attachment_path(stripped, base) {
+        return found(path, String::new());
+    }
+    let (first, remainder) = split_path_input(stripped);
+    if let Some(path) = resolve_attachment_path(&first, base) {
+        return found(path, remainder);
+    }
+    if !quoted && stripped.contains(' ') {
+        for at in stripped.match_indices(' ').rev().map(|(index, _)| index) {
+            if let Some(path) = resolve_attachment_path(stripped[..at].trim_end(), base) {
+                return found(path, stripped[at + 1..].trim().to_owned());
+            }
+        }
+    }
+    None
+}
+
 impl Shared {
     /// Stage one image into `authority.staged` under the same
     /// native-route fence and member publication `attach_file` uses (the
@@ -637,6 +841,101 @@ impl Shared {
             }))
         })
     }
+
+    /// Upstream `input.detect_drop`: recognise a terminal file drop at the
+    /// start of composer text. A non-image drop only yields the
+    /// `[User attached file: …]` text to insert (nothing is read); an
+    /// image drop is staged into the session exactly like `image.attach`
+    /// — same local-native gate, validation, and staged snapshot — and
+    /// reports the staged set's count. Relative paths resolve against
+    /// the session's working directory.
+    pub(super) async fn native_detect_drop(&self, params: &Value, peer: &Peer) -> RpcResult {
+        image_params(params, &["session_id", "profile", "text"], &["session_id"])?;
+        let text = optional_string(params, "text")?.unwrap_or("").to_owned();
+        let session = self.attached(params, peer).await?;
+        let base = match lock(&session.settings).cwd.clone() {
+            Some(cwd) => cwd,
+            None => {
+                let sid = lock(&session.summary).id.clone();
+                self.library.workspace_for_session(&sid).ok().flatten()
+                    .or_else(|| std::env::current_dir().ok())
+                    .unwrap_or_else(|| self.library.root().to_path_buf())
+            }
+        };
+        let Some((path, is_image, remainder)) = detect_file_drop(&text, &base) else {
+            return Ok(json!({"matched": false}));
+        };
+        if !is_image {
+            let name = path.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+            let mut inserted = format!("[User attached file: {}]", path.display());
+            if !remainder.is_empty() {
+                inserted.push('\n');
+                inserted.push_str(&remainder);
+            }
+            return Ok(json!({
+                "matched": true,
+                "is_image": false,
+                "path": path.display().to_string(),
+                "name": name,
+                "text": inserted,
+            }));
+        }
+        if peer.grant().is_some() || peer.member.is_some() || !peer.local_native {
+            return Err(RpcError::new(
+                4403,
+                "permission_denied",
+                "This needs the private profile client",
+            ));
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        let ext = extension_of(&file_name).unwrap_or_default();
+        let _admissions = lock(&self.admissions);
+        self.require_admission()?;
+        let summary = lock(&session.summary).clone();
+        let opened = std::fs::File::open(&path)
+            .map_err(|e| RpcError::invalid(e.to_string()))?;
+        let data = Attachment::read_validated(&file_name, opened)
+            .map_err(|e| RpcError::invalid(e.to_string()))?;
+        let media = Attachment::validate_bytes(&file_name, &data)
+            .map_err(|e| RpcError::invalid(e.to_string()))?;
+        if !media.starts_with("image/") {
+            return Err(RpcError::invalid(format!(
+                "unsupported image: {file_name}"
+            )));
+        }
+        if extension_media(&ext) != Some(media) {
+            return Err(RpcError::invalid(format!(
+                "declared image type does not match the image content: {file_name}"
+            )));
+        }
+        let preview = Attachment::preview_bytes(file_name.clone(), &data)
+            .map_err(|e| RpcError::invalid(e.to_string()))?;
+        let (staged, count, attachment) = self.stage_image(&session, peer, &summary, &preview, || {
+            Attachment::capture_bytes(&session.dir, file_name.clone(), &data)
+                .map_err(|e| RpcError::invalid(e.to_string()))
+        })?;
+        let name = attachment.name.clone();
+        let inserted = if remainder.is_empty() {
+            format!("[User attached image: {name}]")
+        } else {
+            remainder
+        };
+        Ok(attached_image_result(
+            &staged,
+            &name,
+            count,
+            &data,
+            &[
+                ("matched", json!(true)),
+                ("is_image", json!(true)),
+                ("text", json!(inserted)),
+            ],
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -766,5 +1065,48 @@ mod tests {
         assert_eq!(sniff_image_ext(b"plain text", "notes"), ".png");
         assert_eq!(sanitize_image_name("/tmp/../evil.png"), "evil.png");
         assert_eq!(sanitize_image_name(".."), "attachment");
+    }
+
+    #[test]
+    fn small_verbs_detect_drop_splits_and_resolves_paths() {
+        assert_eq!(split_path_input("\"/a b/c.txt\" tail"), ("/a b/c.txt".into(), "tail".into()));
+        assert_eq!(split_path_input("/a/b\\ c.txt tail"), ("/a/b c.txt".into(), "tail".into()));
+        assert_eq!(split_path_input("'/a.txt'"), ("/a.txt".into(), "".into()));
+        assert_eq!(split_path_input("\"/unterminated"), ("/unterminated".into(), "".into()));
+
+        let dir = tempfile::tempdir().unwrap();
+        let spaced = dir.path().join("my dir");
+        std::fs::create_dir_all(&spaced).unwrap();
+        let note = spaced.join("note.txt");
+        std::fs::write(&note, "x").unwrap();
+        let canonical = std::fs::canonicalize(&note).unwrap();
+        // Unquoted path containing spaces: the longest existing span wins.
+        let hit = detect_file_drop(&format!("{} please read", note.display()), dir.path()).unwrap();
+        assert_eq!(hit, (canonical.clone(), false, "please read".into()));
+        // Quoted whole-input path.
+        let hit = detect_file_drop(&format!("\"{}\" note", note.display()), dir.path()).unwrap();
+        assert_eq!(hit.0, canonical);
+        assert_eq!(hit.2, "note");
+        // file:// URL with percent-encoding.
+        let url = format!("file://{}", note.display().to_string().replace(' ', "%20"));
+        let hit = detect_file_drop(&url, dir.path()).unwrap();
+        assert_eq!(hit.0, canonical);
+        // Relative token against the base directory.
+        let hit = detect_file_drop("./note.txt rest", &spaced).unwrap();
+        assert_eq!(hit.0, canonical);
+        assert_eq!(hit.2, "rest");
+        // Non-paths and missing files never match.
+        assert!(detect_file_drop("just some words", dir.path()).is_none());
+        assert!(detect_file_drop("/no/such/file.txt", dir.path()).is_none());
+        assert!(detect_file_drop("   ", dir.path()).is_none());
+        // Environment references inside a path token expand; unknown ones
+        // stay literal and resolve to no file.
+        // SAFETY: this test solely owns the MERCURY_DROP_TEST_FILE variable.
+        unsafe { std::env::set_var("MERCURY_DROP_TEST_FILE", "note.txt") };
+        let hit = detect_file_drop(&format!("{}/$MERCURY_DROP_TEST_FILE", spaced.display()), dir.path()).unwrap();
+        assert_eq!(hit.0, canonical);
+        assert!(detect_file_drop(&format!("{}/$MERCURY_DROP_TEST_UNSET", spaced.display()), dir.path()).is_none());
+        // SAFETY: same sole ownership as the set above.
+        unsafe { std::env::remove_var("MERCURY_DROP_TEST_FILE") };
     }
 }

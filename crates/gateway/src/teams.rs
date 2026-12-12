@@ -1134,7 +1134,9 @@ fn member_profile_read(method: &str) -> bool {
             | "setup.status"
             | "setup.runtime_check"
             | "verification.status"
+            | "project.facts"
             | "system.battery"
+            | "machine.facts"
             | "llm.oneshot"
             | "commands.catalog"
             | "command.resolve"
@@ -1198,6 +1200,7 @@ fn member_session_effect(method: &str, params: &Value) -> bool {
         | "approval.received"
         | "process.list"
         | "file.attach"
+        | "input.detect_drop"
         | "image.attach_bytes"
         | "image.detach"
         | "session.archive"
@@ -1374,7 +1377,7 @@ mod tests {
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 220);
+        assert_eq!(methods.len(), 224);
         assert!(!member_profile_read("profiles.configure"));
         assert!(member_profile_read("spawn_tree.list"));
         assert!(member_profile_read("spawn_tree.load"));

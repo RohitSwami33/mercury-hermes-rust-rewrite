@@ -152,6 +152,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "approval.pending" | "approval.received" => on(Session, &["view_approvals"]),
         "approval.respond" => on(Session, &["respond_to_approval"]),
         "file.attach" => on(Session, &["attach_files"]),
+        "input.detect_drop" => on(Session, &["attach_files"]),
         "image.attach_bytes" | "image.detach" => on(Session, &["attach_files"]),
         "complete.path" => on(Workspace, &["browse_workspace_paths"]),
         "shell.exec" => on(Workspace, &["run_shell"]),
@@ -236,11 +237,17 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         | "worker.adopt"
         | "worker.persist"
         | "worker.register" => on(UnscopedProfile, &[]),
+        // paste.collapse writes a spill file under the profile home; no
+        // member resource boundary exists for profile-home writes.
+        | "paste.collapse" => on(UnscopedProfile, &[]),
         "insights.get" | "usage.bars" => on(Profile, &["view_gateway_diagnostics"]),
         "setup.status" => on(Profile, &["view_setup"]),
         "verification.status" => on(Profile, &["view_setup"]),
+        // Read-only workspace sniffing for a caller-named cwd, like
+        // verification.status's bare-cwd read: profile discover scope.
+        "project.facts" => on(Profile, &["view_setup"]),
         "setup.runtime_check" => on(Profile, &["check_runtime"]),
-        "system.battery" => on(Profile, &["view_system_status"]),
+        "system.battery" | "machine.facts" => on(Profile, &["view_system_status"]),
         "commands.catalog" | "command.resolve" | "command.complete" | "complete.slash" => {
             on(Profile, &["discover_commands"])
         }
@@ -462,5 +469,20 @@ mod tests {
             classify("unknown.operation", &json!({})),
             Err(ClassificationError::UnknownMethod)
         );
+        // Small client-compat verbs: read-only facts sit at profile
+        // discover scope like their siblings; the drop attaches like
+        // file.attach; the paste spill has no member boundary.
+        let machine = classify("machine.facts", &json!({})).unwrap();
+        assert_eq!(machine.target, Target::Profile);
+        assert_eq!(machine.actions, &["view_system_status"]);
+        let project = classify("project.facts", &json!({"cwd": "/tmp/x"})).unwrap();
+        assert_eq!(project.target, Target::Profile);
+        assert_eq!(project.actions, &["view_setup"]);
+        let dropped = classify("input.detect_drop", &json!({"session_id": "s", "text": "x"})).unwrap();
+        assert_eq!(dropped.target, Target::Session);
+        assert_eq!(dropped.actions, &["attach_files"]);
+        let paste = classify("paste.collapse", &json!({"text": "x"})).unwrap();
+        assert_eq!(paste.target, Target::UnscopedProfile);
+        assert!(paste.actions.is_empty());
     }
 }

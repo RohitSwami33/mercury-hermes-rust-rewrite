@@ -1162,6 +1162,37 @@ impl Shared {
                 Ok(json!({"provider_configured":ready,"ready":ready,"profile":self.profile_name,"ok":true,"credentials":credentials}))
             }
             "verification.status" => self.verification_status(params, peer).await,
+            // Contract `MachineFactsResult` over measured host probes; the
+            // params schema is the empty `Params` object, unknown keys refused.
+            "machine.facts" => {
+                if params.as_object().is_none_or(|object| !object.is_empty()) {
+                    return Err(RpcError::invalid("machine.facts accepts no params"));
+                }
+                blocking(|| Ok(machine_facts())).await
+            }
+            // Contract `ProjectFactsResult`: structured facts for a cwd
+            // (default: the selected project, else this process's cwd), or
+            // null outside a workspace. Read-only; detection failures also
+            // answer null, as upstream's handler does.
+            "project.facts" => {
+                if params.as_object().is_none_or(|object| object.keys().any(|key| !matches!(key.as_str(), "profile" | "cwd"))) {
+                    return Err(RpcError::invalid("project.facts accepts only profile and cwd"));
+                }
+                let _profile = optional_string(params, "profile")?;
+                let named = optional_string(params, "cwd")?
+                    .map(str::trim)
+                    .filter(|cwd| !cwd.is_empty())
+                    .map(PathBuf::from);
+                let candidate = match named {
+                    Some(path) => path,
+                    None => library.selected_project().map_err(RpcError::internal)?.map(|project| project.path)
+                        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| library.root().to_path_buf())),
+                };
+                let facts = blocking(move || Ok(project_facts_for(&candidate))).await?;
+                Ok(json!({"facts": facts}))
+            }
+            "input.detect_drop" => self.native_detect_drop(params, peer).await,
+            "paste.collapse" => self.collapse_paste(params).await,
             "setup.runtime_check" => {
                 let provider = self.provider();
                 Ok(match provider.validate() {
