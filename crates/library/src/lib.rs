@@ -562,6 +562,8 @@ impl Library {
     /// transcript and attachment blobs. `count` keeps only the first `count`
     /// turns (`None` or 0 copies the whole history). A `request_key` makes the
     /// branch idempotent: retrying with the same key returns the same child.
+    /// Stored copies are durable catalog entries, so copies per parent are
+    /// bounded (`ensure_branch_capacity`) on every branching door.
     pub fn branch_session_keyed(
         &self,
         source_id: &str,
@@ -596,17 +598,8 @@ impl Library {
             {
                 return Ok(self.summary(existing));
             }
-            // Stored copies are durable catalog entries: bound them per
-            // parent so repeated branching cannot grow the catalog without
-            // limit. An idempotent retry returned above never reaches here.
-            const MAX_BRANCHES_PER_PARENT: usize = 32;
-            let children = catalog.sessions.iter()
-                .filter(|record| record.parent_id.as_deref() == Some(source_id))
-                .count();
-            ensure!(
-                children < MAX_BRANCHES_PER_PARENT,
-                "This conversation already has the maximum number of branches ({MAX_BRANCHES_PER_PARENT})"
-            );
+            // An idempotent retry returned above never reaches here.
+            ensure_branch_capacity(catalog, source_id)?;
             let source_dir = self.checked_directory(source_id)?;
             let (mut history, _) = mercury_engine::saved_conversation(&source_dir)?
                 .context("nothing to branch — send a message first")?;
@@ -1348,6 +1341,29 @@ fn ensure_project<'a>(catalog: &'a Catalog, id: &str) -> Result<&'a Project> {
         .iter()
         .find(|project| project.id == id)
         .context("Workspace does not exist in this library")
+}
+/// Bound on stored branch copies per parent, shared by the gateway's
+/// keyed branch and the desktop's plain branch so neither door can grow
+/// the catalog without limit.
+const MAX_BRANCHES_PER_PARENT: usize = 32;
+
+fn ensure_branch_capacity(catalog: &Catalog, parent_id: &str) -> Result<()> {
+    let children = catalog
+        .sessions
+        .iter()
+        .filter(|record| {
+            record.parent_id.as_deref() == Some(parent_id)
+                || record
+                    .branched_from
+                    .as_ref()
+                    .is_some_and(|origin| origin.session == parent_id)
+        })
+        .count();
+    ensure!(
+        children < MAX_BRANCHES_PER_PARENT,
+        "This conversation already has the maximum number of branches ({MAX_BRANCHES_PER_PARENT})"
+    );
+    Ok(())
 }
 fn find_session<'a>(catalog: &'a Catalog, id: &str) -> Result<&'a SessionRecord> {
     match catalog.sessions.iter().find(|session| session.id == id) {
