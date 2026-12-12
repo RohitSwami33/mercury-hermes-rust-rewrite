@@ -76,7 +76,14 @@ async fn only_the_launch_stamped_default_owner_reports_and_a_stalled_receiver_ca
         .await
         .unwrap()
         .unwrap();
-    timeout(Duration::from_secs(5), owner.stop())
+    // Stop's own worst case: the rust.stop request is bounded by the 3s
+    // control timeout, then wait_stopped polls the profile flock for up
+    // to 15s (serve teardown is itself bounded at 10s, after which the
+    // flock releases at process exit), plus at most one 3s discover
+    // slice of overshoot — about 21s end to end. The ceiling must sit
+    // past that envelope (a 5s or 20s ceiling races it under CI load)
+    // while still catching a genuinely unbounded stall.
+    timeout(Duration::from_secs(30), owner.stop())
         .await
         .unwrap()
         .unwrap();

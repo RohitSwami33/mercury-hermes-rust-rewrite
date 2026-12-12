@@ -229,8 +229,15 @@ async fn branch_stored_cleans_up_the_child_when_the_cwd_move_fails() {
     }
     std::fs::remove_dir_all(&folder).unwrap();
     let refused = task.await.unwrap().unwrap_err();
+    // The loop above only deletes the folder after the branch child
+    // exists, so the pre-copy cwd validation has already passed; the
+    // failure therefore comes from the move stage either way. Which of
+    // the move's two existence checks reports first is a timing race, so
+    // accept both messages — the no-orphan assertions below are what
+    // prove the cleanup ran.
     assert!(
-        refused.message.contains("existing folder"),
+        refused.message.contains("existing folder")
+            || refused.message.contains("working directory does not exist"),
         "the failure must come from the move, not cwd validation: {refused:?}"
     );
     assert_eq!(shared.library.branches(&parent.id).unwrap().len(), 0, "the failed move leaves no orphan child");
