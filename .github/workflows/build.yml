@@ -14,6 +14,10 @@ permissions:
   contents: read
 env:
   MUTATION_WINDOWS_FILES: '**/*.windows.rs'
+  # Cross-platform files that also carry cfg(windows)-only code. Mutated on Windows
+  # shards as well, because a Linux shard compiles those blocks out and can never
+  # kill their mutants; not excluded on Linux shards, which cover the portable code.
+  MUTATION_WINDOWS_EXTRA_FILES: 'crates/engine/src/processes.rs'
 # A new push to a pull request cancels its older run. Every main or tag build keeps its own group,
 # so none is dropped.
 concurrency:
@@ -111,12 +115,14 @@ jobs:
           shards='[]'
           # Discovery sees source from both targets regardless of the runner OS.
           for os in ubuntu-24.04 windows-2022; do
-            filter=--exclude
-            if [[ "$os" == windows-2022 ]]; then filter=--file; fi
+            filter_args=(--exclude "$MUTATION_WINDOWS_FILES")
+            if [[ "$os" == windows-2022 ]]; then
+              filter_args=(--file "$MUTATION_WINDOWS_FILES" --file "$MUTATION_WINDOWS_EXTRA_FILES")
+            fi
             count=0
             if [[ -s "$RUNNER_TEMP/pr.diff" ]]; then
               cargo mutants --workspace --no-shuffle --in-diff "$RUNNER_TEMP/pr.diff" \
-                "$filter" "$MUTATION_WINDOWS_FILES" --list --json > "$RUNNER_TEMP/list.json"
+                "${filter_args[@]}" --list --json > "$RUNNER_TEMP/list.json"
               # Version 27 exits successfully without printing JSON when the diff selects no mutants.
               if [[ -s "$RUNNER_TEMP/list.json" ]]; then
                 count=$(jq -e 'arrays | length' "$RUNNER_TEMP/list.json")
@@ -124,8 +130,8 @@ jobs:
             fi
             jobs=$(( (count + 15) / 16 ))
             if (( jobs > 8 )); then jobs=8; fi
-            shards=$(jq -c --arg os "$os" --arg filter "$filter" --argjson n "$jobs" \
-              '. + [range($n) | {os: $os, filter: $filter, shard: "\(.)/\($n)"}]' <<< "$shards")
+            shards=$(jq -c --arg os "$os" --argjson n "$jobs" \
+              '. + [range($n) | {os: $os, shard: "\(.)/\($n)"}]' <<< "$shards")
             printf '%s: mutations selected = %s, jobs requested = %s\n' "$os" "$count" "$jobs" >> "$GITHUB_STEP_SUMMARY"
           done
           echo "shards=$shards" >> "$GITHUB_OUTPUT"
@@ -530,7 +536,6 @@ jobs:
         shell: bash
         env:
           SHARD: ${{ matrix.shard }}
-          PLATFORM_FILTER: ${{ matrix.filter }}
           MERCURY_PYTHON_HOST: ${{ github.workspace }}/target/debug/mercury-python-host${{ runner.os == 'Windows' && '.exe' || '' }}
         run: |
           # Match the line numbers in the PR merge commit checked out above.
@@ -553,8 +558,15 @@ jobs:
           if (( ${#launcher[@]} )); then
             launcher+=(--cargo-arg=--package=mercury-cliproxyapi-launcher)
           fi
+          # Same platform split as discovery: Windows shards also mutate the
+          # cross-platform files carrying cfg(windows)-only code.
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            platform_filter=(--file "$MUTATION_WINDOWS_FILES" --file "$MUTATION_WINDOWS_EXTRA_FILES")
+          else
+            platform_filter=(--exclude "$MUTATION_WINDOWS_FILES")
+          fi
           cargo mutants --workspace --in-diff "$RUNNER_TEMP/pr.diff" --no-shuffle "${launcher[@]}" \
-            "$PLATFORM_FILTER" "$MUTATION_WINDOWS_FILES" \
+            "${platform_filter[@]}" \
             --minimum-test-timeout 150 --timeout-multiplier 3 --profile mutants \
             --jobs 2 --shard "$SHARD" --sharding round-robin --output "$RUNNER_TEMP" \
             --cargo-arg=--locked --cargo-arg=--package=mercury-python-host
