@@ -171,6 +171,38 @@ pub struct McpServerSettings {
     pub supports_parallel_tool_calls: bool,
     pub sampling: McpCallbackSettings,
     pub elicitation: McpCallbackSettings,
+    pub tools: McpToolFilter,
+}
+
+/// Which of a server's tools the agent may use, by the server's own tool names. Entries are exact
+/// names or `*`/`?` patterns. `include` keeps only matching tools (an empty list keeps none) and
+/// wins over `exclude`, which drops matching tools.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct McpToolFilter {
+    // Keep explicit clears visible when config.set checks the round trip.
+    pub include: Option<Vec<String>>,
+    pub exclude: Vec<String>,
+}
+
+impl McpToolFilter {
+    pub fn allows(&self, tool: &str) -> bool {
+        let matches = |patterns: &[String]| patterns.iter().any(|pattern| crate::tools::glob_matches(pattern, tool));
+        match &self.include {
+            Some(include) => matches(include),
+            None => !matches(&self.exclude),
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        let entries: Vec<&String> = self.include.iter().flatten().chain(&self.exclude).collect();
+        ensure!(entries.len() <= 256, "An MCP tool filter can hold at most 256 names");
+        ensure!(
+            entries.iter().all(|entry| !entry.trim().is_empty() && entry.len() <= 128),
+            "MCP tool filter names must be 1 to 128 characters"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -210,10 +242,11 @@ impl ProfileSettings {
         }
     }
     pub fn validate(&self)->Result<()>{
-        for url in self.mcp_server_settings.keys() {
+        for (url, server) in &self.mcp_server_settings {
             let endpoint = crate::connector::validated(url)
                 .context("Invalid MCP server settings URL")?;
             ensure!(endpoint.as_str() == url, "Use the canonical MCP server settings URL {endpoint}");
+            server.tools.validate()?;
         }
         if let Some(routes) = &self.fallback_providers {
             crate::fallback::validate(routes)?;
@@ -679,6 +712,25 @@ mod memory_provider_tests {
         let unknown = json!({"memory_provider": "typo"});
         assert!(ProfileSettings::update(profile.path(), unknown.as_object().unwrap()).is_err());
         assert_eq!(ProfileSettings::load(profile.path()).unwrap().memory_provider, MemoryProvider::Notes);
+    }
+
+    #[test]
+    fn config_can_clear_an_mcp_exclusion_list_without_ignoring_unknown_keys() {
+        let root = tempfile::tempdir().unwrap();
+        let url = "https://example.org/mcp";
+        let update = |tools| ProfileSettings::update_dotted(
+            root.path(), "mcp_server_settings", json!({(url):{"tools":tools}}),
+        );
+        let first = update(json!({"exclude":["write_*"]})).unwrap();
+        assert!(!first.mcp_server_settings[url].tools.allows("write_file"));
+        assert!(update(json!({"excldue":[]})).is_err());
+        assert!(!ProfileSettings::load(root.path()).unwrap().mcp_server_settings[url].tools.allows("write_file"));
+        let cleared = update(json!({"exclude":[]})).unwrap();
+        assert!(cleared.mcp_server_settings[url].tools.allows("write_file"));
+        let denied = update(json!({"include":[]})).unwrap();
+        assert!(!denied.mcp_server_settings[url].tools.allows("write_file"));
+        let reset = update(json!({"include":null})).unwrap();
+        assert!(reset.mcp_server_settings[url].tools.allows("write_file"));
     }
 
     #[test]
@@ -1176,5 +1228,44 @@ mod tool_result_preview_tests {
         assert!(text.lines().all(|line| line.chars().count() <= 40), "every retained line obeys the character limit");
         assert!(text.lines().count() <= settings.tool_output_lines, "the line limit holds");
         assert!(text.contains("omitted"), "the elision is marked");
+    }
+}
+
+#[cfg(test)]
+mod mcp_tool_filter_tests {
+    use super::*;
+
+    #[test]
+    fn patterns_match_whole_names() {
+        for (pattern, name, matches) in [
+            ("delete_*", "delete_file", true),
+            ("delete_*", "undelete_file", false),
+            ("*_file", "read_file", true),
+            ("read_?ile", "read_file", true),
+            ("read", "read_file", false),
+            ("*", "anything", true),
+            ("a*b*c", "aXbYc", true),
+            ("a*b*c", "aXbY", false),
+            ("*ab", "aaab", true),
+            ("*ab", "aaa", false),
+            ("read_?ile", "read_ile", false),
+            ("read_*", "read_", true),
+        ] {
+            let filter = McpToolFilter { include: Some(vec![pattern.into()]), exclude: vec![] };
+            assert_eq!(filter.allows(name), matches, "{pattern} {name}");
+        }
+    }
+
+    #[test]
+    fn an_empty_or_oversized_filter_is_refused() {
+        let filter = |include: Option<Vec<&str>>, exclude: Vec<&str>| McpToolFilter {
+            include: include.map(|names| names.into_iter().map(str::to_owned).collect()),
+            exclude: exclude.into_iter().map(str::to_owned).collect(),
+        };
+        assert!(filter(None, vec![" "]).validate().is_err());
+        assert!(filter(None, vec!["x"; 257]).validate().is_err());
+        assert!(filter(Some(vec![]), vec!["write_*"]).validate().is_ok());
+        assert!(!filter(Some(vec![]), vec![]).allows("read_file"));
+        assert!(filter(None, vec![]).allows("read_file"));
     }
 }
