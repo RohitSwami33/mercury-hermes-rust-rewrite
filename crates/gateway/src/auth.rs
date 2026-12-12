@@ -149,7 +149,11 @@ impl Password {
             "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH",
             config.password_hash,
         );
-        let password = env_password.clone().or(config.password);
+        // An empty config password must not become a valid empty-password
+        // credential (the env path already filters empties via `setting`).
+        let password = env_password
+            .clone()
+            .or(config.password.filter(|value| !value.is_empty()));
         let Some(username) = username.filter(|s| !s.is_empty()) else {
             return Ok(None);
         };
@@ -376,16 +380,17 @@ fn validate_dashboard_session_token(token: &str) -> Result<()> {
 }
 
 fn dashboard_token_from_file(path: &str) -> Result<String> {
+    let metadata =
+        fs::metadata(path).context("Could not read dashboard session token file")?;
+    ensure!(
+        metadata.is_file(),
+        "Dashboard session token path must be a regular file: {path}"
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         ensure!(
-            fs::metadata(path)
-                .context("Could not read dashboard session token file")?
-                .permissions()
-                .mode()
-                & 0o077
-                == 0,
+            metadata.permissions().mode() & 0o077 == 0,
             "Dashboard session token file permissions must be private (chmod 600 {path})"
         );
     }
@@ -582,22 +587,21 @@ impl Auth {
         })
     }
 
-    fn token_attempts_throttled(&self) -> bool {
+    /// Count one deployment-token guess against the shared window. Returns
+    /// true when the window is already exhausted; a throttled guess is not
+    /// recorded, so throttled requests cannot extend their own throttle.
+    /// Check and record happen under one lock so a concurrent burst cannot
+    /// slip extra guesses past the limit.
+    fn token_attempt(&self) -> bool {
         let mut sign_ins = lock(&self.sign_ins);
         sign_ins
             .token_attempts
             .retain(|t| t.elapsed() < LOGIN_ATTEMPT_WINDOW);
-        sign_ins.token_attempts.len() >= LOGIN_ATTEMPT_LIMIT
-    }
-
-    fn record_token_attempt(&self) {
-        let mut sign_ins = lock(&self.sign_ins);
-        sign_ins
-            .token_attempts
-            .retain(|t| t.elapsed() < LOGIN_ATTEMPT_WINDOW);
-        if sign_ins.token_attempts.len() < LOGIN_ATTEMPT_LIMIT {
-            sign_ins.token_attempts.push_back(Instant::now());
+        if sign_ins.token_attempts.len() >= LOGIN_ATTEMPT_LIMIT {
+            return true;
         }
+        sign_ins.token_attempts.push_back(Instant::now());
+        false
     }
 
     fn clear_token_attempts(&self) {
@@ -630,10 +634,9 @@ impl Auth {
             self.clear_token_attempts();
             return Some(access);
         }
-        if self.token_attempts_throttled() {
+        if self.token_attempt() {
             return None;
         }
-        self.record_token_attempt();
         None
     }
 
@@ -649,6 +652,17 @@ impl Auth {
             .map_err(IntoResponse::into_response)?;
         let credentials = credential_count(headers);
         if credentials > 1 {
+            // A second dummy credential must not make guesses free: remote
+            // deployment-token guesses count against the same window.
+            if audience == Audience::Remote
+                && self.deployment_token.is_some()
+                && self.token_attempt()
+            {
+                return Err(error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Too many authentication attempts. Try again shortly.",
+                ));
+            }
             return Err(unauthorized());
         }
         if audience == Audience::Local && credentials == 1
@@ -676,19 +690,16 @@ impl Auth {
                     self.clear_token_attempts();
                     return Ok(access);
                 }
-                if headers.contains_key(header::AUTHORIZATION)
-                    && let Some(access) = self.native_session_access(token, audience)
-                {
+                if let Some(access) = self.native_session_access(token, audience) {
                     self.require_session(&access.identity)?;
                     return Ok(access);
                 }
-                if self.token_attempts_throttled() {
+                if self.token_attempt() {
                     return Err(error(
                         StatusCode::TOO_MANY_REQUESTS,
                         "Too many authentication attempts. Try again shortly.",
                     ));
                 }
-                self.record_token_attempt();
                 return Err(unauthorized());
             }
             if headers.contains_key(header::AUTHORIZATION)
@@ -1322,6 +1333,9 @@ pub(super) async fn password_login(
     if !matches!(verified, Ok(true)) {
         return error(StatusCode::UNAUTHORIZED, "Invalid credentials");
     }
+    // A proven password clears the guess window, so bogus attempts cannot
+    // lock the operator out (mirrors the deployment-token path).
+    lock(&auth.sign_ins).attempts.clear();
     let challenge_cookie = format!("{}_pkce", auth.cookie);
     let mut sign_ins = lock(&auth.sign_ins);
     sign_ins.prune();
@@ -1895,6 +1909,27 @@ mod remote_tests {
         assert_eq!(
             status(auth.authorize(LOCAL_TOKEN, loopback(), &wrong, remote_peer())),
             StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[test]
+    fn multi_credential_guesses_count_against_the_token_throttle() {
+        let auth = auth(true, Some(DEPLOYMENT_TOKEN));
+        let mut headers = headers("192.168.1.10:6969", Some("guessed-token-0123456789abcdef"));
+        headers.insert(
+            "x-hermes-session-token",
+            "dummy-second-credential".parse().unwrap(),
+        );
+        for _ in 0..LOGIN_ATTEMPT_LIMIT {
+            assert_eq!(
+                status(auth.authorize(LOCAL_TOKEN, loopback(), &headers, remote_peer())),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        assert_eq!(
+            status(auth.authorize(LOCAL_TOKEN, loopback(), &headers, remote_peer())),
+            StatusCode::TOO_MANY_REQUESTS,
+            "a dummy second credential must not make token guesses free"
         );
     }
 
