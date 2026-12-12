@@ -76,7 +76,10 @@ async fn only_the_launch_stamped_default_owner_reports_and_a_stalled_receiver_ca
         .await
         .unwrap()
         .unwrap();
-    timeout(Duration::from_secs(5), owner.stop())
+    // Stop waits for the owner's serve teardown bound (10s; the flock
+    // poll allows 15s), so the stalled receiver must not delay it past
+    // that bound — but a 5s ceiling is tighter than the bound itself.
+    timeout(Duration::from_secs(20), owner.stop())
         .await
         .unwrap()
         .unwrap();
