@@ -1318,6 +1318,8 @@ mod tests {
         assert_eq!(third.task.id, created.id);
         assert_ne!(third.run_id, again.run_id);
         assert_eq!(run_row(&store, again.run_id).0, "reclaimed");
+    }
+
     fn claimed_store() -> (tempfile::TempDir, KanbanStore, Task, ClaimedTask) {
         let (dir, store) = temp_store();
         let created = store.create_task(&task("default", "card", Some("worker"), 0), 100).unwrap();
