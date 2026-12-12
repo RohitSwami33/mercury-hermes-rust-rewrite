@@ -2,6 +2,7 @@ use super::*;
 
 mod btw;
 mod connectors;
+mod learning;
 mod mcp;
 mod model;
 mod images;

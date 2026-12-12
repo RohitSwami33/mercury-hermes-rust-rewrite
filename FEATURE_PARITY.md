@@ -95,7 +95,7 @@ Mercury's MCP servers are not a `config.yaml mcp_servers` map: the profile conne
 | image | `image.attach`, `image.attach_bytes`, `image.detach` | `image.generate`, `image.render` |
 | input | `input.detect_drop` | — |
 | insights | `insights.get` | — |
-| learning | — | `learning.delete`, `learning.detail`, `learning.edit`, `learning.frames` |
+| learning | `learning.delete`, `learning.detail`, `learning.edit`, `learning.frames` | — |
 | llm | `llm.oneshot` | — |
 | machine | `machine.facts` | — |
 | mcp | `mcp.servers.list`, `mcp.servers.status`, `mcp.servers.test` | `mcp.catalog`, `mcp.servers.add`, `mcp.servers.oauth.callback`, `mcp.servers.oauth.cancel`, `mcp.servers.oauth.poll`, `mcp.servers.oauth.start`, `mcp.servers.remove`, `mcp.servers.set_api_key` |

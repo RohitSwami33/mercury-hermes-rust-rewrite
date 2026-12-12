@@ -223,6 +223,15 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         | "skill.curator.resume"
         | "skill.curator.status"
         | "skill.learning.graph"
+        // Learning nodes span the managed-skill library and the profile
+        // memory files with no member resource boundary, exactly like
+        // skill.learning.graph above: members neither discover nor call
+        // any of the four verbs (content reads included), and the PRIVATE
+        // gate keeps them on the private local client.
+        | "learning.delete"
+        | "learning.detail"
+        | "learning.edit"
+        | "learning.frames"
         | "skill.protect"
         | "skill.review.approve"
         | "skill.review.get"

@@ -51,6 +51,10 @@ pub(super) const METHODS: &[&str] = &[
     "input.detect_drop",
     "insights.get",
     "kanban.run",
+    "learning.delete",
+    "learning.detail",
+    "learning.edit",
+    "learning.frames",
     "llm.oneshot",
     "machine.facts",
     "mcp.servers.list",
@@ -154,6 +158,7 @@ const PRIVATE: &[&str] = &[
     "session.archive", "session.branch_stored", "session.context.refresh", "session.delete", "session.foreign.import", "session.foreign.list", "session.foreign.preview", "session.prune", "session.save", "session.set_hidden", "session.workspace.move", "llm.oneshot", "complete.path", "rollback.diff", "config.set", "tools.configure",
     "skill.curator.configure", "skill.curator.consolidate", "skill.curator.pause", "skill.curator.pin", "skill.curator.restore",
     "skill.curator.resume", "skill.curator.status", "skill.learning.graph",
+    "learning.delete", "learning.detail", "learning.edit", "learning.frames",
     "free_tier.provision", "free_tier.ack_notice", "free_tier.challenge_result", "free_tier.claim_nudge",
     "onboarding.set_run", "onboarding.skip", "onboarding.start",
     "display.install", "display.lease.acquire", "display.lease.release", "display.start", "display.stop", "display.thumbnail",
@@ -1373,6 +1378,7 @@ mod foreign_sessions;
 // decoder; the `image.*` handlers themselves stay peer-gated in `dispatch`.
 pub(super) mod images;
 mod kanban;
+mod learning;
 mod model;
 mod onboarding;
 mod projects;
