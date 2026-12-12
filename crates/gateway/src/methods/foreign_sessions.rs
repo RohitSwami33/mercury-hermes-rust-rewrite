@@ -1,6 +1,6 @@
 //! Foreign-history verbs: `session.foreign.list`, `session.foreign.preview`,
 //! and `session.foreign.import` (stock `tui_gateway/methods_session_foreign.py`
-//! over `hermes_cli/foreign_sessions_browser.py`).
+//! over the stock foreign-sessions browser module).
 //!
 //! A foreign session is a Claude Code (`~/.claude/projects/*/*.jsonl`) or
 //! Codex CLI (`~/.codex/sessions/**/rollout-*.jsonl`) transcript on this host.
@@ -191,7 +191,7 @@ fn candidates(source_filter: Option<&str>, roots: &dyn Fn(&str) -> Option<PathBu
     rows
 }
 
-// ── Parsing (stock `hermes_cli/foreign_sessions.py`, ported) ──────────────
+// ── Parsing (stock foreign-sessions module, ported) ──────────────
 
 struct Parsed {
     /// Role-alternating merged turns, always starting with `user`.
