@@ -41,6 +41,8 @@ pub(super) const METHODS: &[&str] = &[
     "insights.get",
     "llm.oneshot",
     "mcp.servers.list",
+    "mcp.servers.status",
+    "mcp.servers.test",
     "model.options",
     "onboarding.state",
     "plugins.list",

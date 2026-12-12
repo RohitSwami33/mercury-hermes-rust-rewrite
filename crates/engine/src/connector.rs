@@ -77,6 +77,12 @@ pub async fn discover(root:&Path)->Result<Vec<String>>{
     let names=server.specs().iter().filter_map(|s|s["function"]["name"].as_str().map(str::to_owned)).collect();
     server.close().await;Ok(names)
 }
+/// Connect once, list the server's tools and disconnect: the `mcp.servers.test` probe.
+pub async fn probe(root:&Path)->Result<Vec<serde_json::Value>>{
+    let mut server=connect(root).await?.context("Configure an MCP server first")?;
+    let tools=server.tool_summaries();
+    server.close().await;Ok(tools)
+}
 
 #[cfg(test)]
 mod tests {

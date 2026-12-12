@@ -343,6 +343,14 @@ impl Mcp {
     pub fn specs(&self) -> Vec<Value> {
         self.tools.iter().map(|(name, tool)| Self::spec(name, tool)).collect()
     }
+    /// Server-side tool rows for a probe: raw name, description, schema size.
+    pub fn tool_summaries(&self) -> Vec<Value> {
+        self.tools.iter().map(|(exposed, tool)| json!({
+            "name": tool["name"].as_str().unwrap_or(exposed),
+            "description": tool["description"].as_str().unwrap_or("External MCP tool"),
+            "schema_chars": serde_json::to_string(&tool["inputSchema"]).ok().map(|schema| schema.len()),
+        })).collect()
+    }
     pub(crate) fn model_specs(&self) -> Vec<Value> {
         let mut credentials = Vec::new();
         if let Transport::Http(Http { token, headers, .. }) = &self.transport {
