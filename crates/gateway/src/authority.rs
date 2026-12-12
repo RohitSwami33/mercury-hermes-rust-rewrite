@@ -587,7 +587,7 @@ struct LegacyEntry {
 
 enum AdmissionOrigin {
     Loop(LoopOccurrence),
-    Chat { login: Option<auth::mercury::VerifiedLogin>, expected_route_generation: Option<u64>, actor: EffectActor },
+    Chat { login: Option<auth::mercury::VerifiedLogin>, expected_route_generation: Option<u64>, actor: EffectActor, local_native: bool },
     Member {
         actor: teams::MemberTurn,
         login: auth::mercury::VerifiedLogin,
@@ -600,6 +600,17 @@ enum AdmissionOrigin {
 }
 
 impl AdmissionOrigin {
+    /// A local-native desktop client captures draft blobs itself and
+    /// submits full objects without gateway staging, so the staged
+    /// digest fence does not apply to its Chat admissions; admission
+    /// still integrity-checks those blobs (`validate_snapshot`), and
+    /// the generation>1 exact-match fence below still applies. Every
+    /// other Chat admission (remote canonical, HTTP login) and every
+    /// Member admission remains fenced.
+    fn local_native(&self) -> bool {
+        matches!(self, Self::Chat { local_native: true, .. })
+    }
+
     /// The actor this admission belongs to. A producer class is never an operator:
     /// only an operator may settle its approvals or publish on its behalf.
     fn actor(&self) -> EffectActor {
@@ -851,6 +862,12 @@ impl Shared {
             Some(peer) => self.attached(params, peer).await?,
             None => self.resolve(params).await?,
         };
+        // The dispatch peer's local-native grant (a private local
+        // control-socket ticket) marks the trusted desktop client,
+        // whose draft blobs are captured client-side and submitted as
+        // full objects with no gateway staging. Members never qualify,
+        // and the HTTP-login path (no peer) never qualifies either.
+        let local_native = peer.is_some_and(|peer| peer.local_native && peer.member.is_none());
         let mut attachments = Vec::new();
         {
             let view = lock(&session.view);
@@ -864,12 +881,19 @@ impl Shared {
                         let attachment: Attachment = serde_json::from_value(item.clone()).map_err(|e| RpcError::invalid(e.to_string()))?;
                         // A forged full object must not resurrect a detached
                         // attachment of any type (its blob lingers until
-                        // overwritten): items without `path` must match a
-                        // currently staged snapshot by digest and size, for
-                        // every peer and route generation. Staged
-                        // `file.attach` objects (desktop draft files,
-                        // text included) still pass.
-                        if !view.authority.staged.values().any(|staged| staged.content_digest() == attachment.content_digest() && staged.byte_len() == attachment.byte_len())
+                        // overwritten): for every peer except a local-native
+                        // one, items without `path` must match a currently
+                        // staged snapshot by digest and size. The local
+                        // desktop client instead captures draft blobs
+                        // itself (no gateway staging; restaging exists only
+                        // on its remote branch) and submits them as full
+                        // objects, so that flow passes here and admission
+                        // integrity-checks the blobs instead. Members,
+                        // remote canonical peers, and HTTP-login submits
+                        // remain fenced here, and the route-generation>1
+                        // admission below still requires an exact staged
+                        // match for everyone.
+                        if !local_native && !view.authority.staged.values().any(|staged| staged.content_digest() == attachment.content_digest() && staged.byte_len() == attachment.byte_len())
                         {
                             return Err(RpcError::invalid("File was not staged in this session"));
                         }
@@ -939,7 +963,7 @@ impl Shared {
             let actor = peer.map(Peer::effect_actor).unwrap_or_else(|| EffectActor::operator(
                 login.as_ref().map(|login| EffectActor::account(login.identity())),
             ));
-            AdmissionOrigin::Chat { login, expected_route_generation, actor }
+            AdmissionOrigin::Chat { login, expected_route_generation, actor, local_native }
         };
         let input = member.zip(input.as_deref()).map_or(input.clone(), |(actor, id)| {
             Some(format!("teams:{}:{id}", actor.member()))
@@ -1257,6 +1281,7 @@ impl Shared {
             origin.check_route(&view, self.hosted_rooms)?;
             candidate.route_generation = view.authority.route.generation;
             if matches!(origin, AdmissionOrigin::Chat { .. } | AdmissionOrigin::Member { .. })
+                && !origin.local_native()
                 && candidate.attachments.iter().any(|attachment| {
                     !view.authority.staged.values().any(|staged| staged.content_digest() == attachment.content_digest() && staged.byte_len() == attachment.byte_len())
                 })

@@ -7,6 +7,10 @@ fn local_peer() -> Peer {
     Peer { id: new_id(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native: true, provider_admin: true, verified_identity: None, member: None, principal: None, allow_unattached: false }
 }
 
+fn remote_peer() -> Peer {
+    Peer { id: new_id(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native: false, provider_admin: false, verified_identity: None, member: None, principal: None, allow_unattached: false }
+}
+
 fn png(width: u32, height: u32, size: usize) -> Vec<u8> {
     let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
     data.extend_from_slice(&13u32.to_be_bytes());
@@ -136,9 +140,14 @@ async fn forged_attachment_object_cannot_resurrect_a_detached_image() {
         .unwrap();
     assert_eq!(detached, json!({"detached":true,"count":0}));
     // The same forged object (no `path`) now refuses at generation 1 for
-    // a local peer, even though the blob file still exists on disk.
+    // a remote canonical peer, even though the blob file still exists on
+    // disk. The staged-membership fence applies to every non-local peer;
+    // only the local-native desktop draft flow is exempt (covered by
+    // `local_native_unstaged_draft_objects_submit_without_gateway_staging`).
+    let remote = remote_peer();
+    shared.dispatch("session.resume", &json!({"session_id":sid}), &remote).await.unwrap();
     let probe = shared
-        .dispatch("prompt.submit", &json!({"session_id":sid,"request_id":"forged-1","text":"look","attachments":[forged]}), &local)
+        .dispatch("prompt.submit", &json!({"session_id":sid,"request_id":"forged-1","text":"look","attachments":[forged]}), &remote)
         .await
         .unwrap_err();
     assert!(probe.message.contains("not staged"), "{}", probe.message);
@@ -250,9 +259,12 @@ async fn forged_text_object_cannot_resurrect_a_detached_file() {
         .unwrap();
     assert_eq!(detached, json!({"detached":true,"count":0}));
     // The same forged text object (no `path`) now refuses at
-    // generation 1, even though the blob file still exists on disk.
+    // generation 1 for a remote canonical peer, even though the blob
+    // file still exists on disk.
+    let remote = remote_peer();
+    shared.dispatch("session.resume", &json!({"session_id":sid}), &remote).await.unwrap();
     let probe = shared
-        .dispatch("prompt.submit", &json!({"session_id":sid,"request_id":"forged-text-1","text":"read","attachments":[forged]}), &local)
+        .dispatch("prompt.submit", &json!({"session_id":sid,"request_id":"forged-text-1","text":"read","attachments":[forged]}), &remote)
         .await
         .unwrap_err();
     assert!(probe.message.contains("not staged"), "{}", probe.message);
@@ -294,5 +306,59 @@ async fn same_digest_restage_with_new_name_passes_at_count_cap() {
     assert!(!view.authority.staged.values().any(|entry| entry.name == "p1.png"));
     drop(view);
     assert_eq!(blob_names(&live).len(), 8);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn local_native_unstaged_draft_objects_submit_without_gateway_staging() {
+    let (dir, gateway, sid, local) = started_session().await;
+    let shared = &gateway.shared;
+    let live = shared.session(&sid).await.unwrap();
+    // Desktop-style capture: the picker file is captured client-side
+    // into the session attachments dir (`Attachment::capture`, as the
+    // desktop `DraftFiles` flow does) and held as a draft object. No
+    // `file.attach` / `image.attach` staging ever happens, so the
+    // gateway staged set stays empty.
+    let picked = dir.path().join("notes.txt");
+    fs::write(&picked, b"draft notes").unwrap();
+    let draft = mercury_engine::Attachment::capture(&live.dir, &picked).unwrap();
+    assert!(lock(&live.view).authority.staged.is_empty());
+    let object = serde_json::to_value(&draft).unwrap();
+    assert!(object.get("path").is_none());
+    // The local-native submit of the full object passes at generation 1
+    // (integrity is still checked against the captured blob).
+    shared
+        .dispatch("prompt.submit", &json!({"session_id":sid,"request_id":"draft-text-1","text":"read","attachments":[object]}), &local)
+        .await
+        .unwrap();
+    {
+        let view = lock(&live.view);
+        assert!(view.authority.staged.is_empty());
+        let receipt = view.authority.receipts.back().unwrap();
+        assert_eq!(receipt.route_generation, 1);
+        assert_eq!(receipt.attachments, vec![draft]);
+    }
+    // The image draft flow (round-1 regression) in a second session.
+    let sid2 = shared.dispatch("session.create", &json!({"title":"Draft image"}), &local).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+    shared.dispatch("session.resume", &json!({"session_id":sid2}), &local).await.unwrap();
+    let live2 = shared.session(&sid2).await.unwrap();
+    let picked_image = dir.path().join("pixel.png");
+    fs::write(&picked_image, png(2, 3, 24)).unwrap();
+    let draft_image = mercury_engine::Attachment::capture(&live2.dir, &picked_image).unwrap();
+    assert!(lock(&live2.view).authority.staged.is_empty());
+    let object = serde_json::to_value(&draft_image).unwrap();
+    assert!(object.get("path").is_none());
+    shared
+        .dispatch("prompt.submit", &json!({"session_id":sid2,"request_id":"draft-image-1","text":"look","attachments":[object]}), &local)
+        .await
+        .unwrap();
+    {
+        let view = lock(&live2.view);
+        assert!(view.authority.staged.is_empty());
+        let receipt = view.authority.receipts.back().unwrap();
+        assert_eq!(receipt.route_generation, 1);
+        assert_eq!(receipt.attachments, vec![draft_image]);
+        assert_eq!(receipt.attachments[0].media_type, "image/png");
+    }
     gateway.shutdown().await.unwrap();
 }
