@@ -22,13 +22,13 @@ Mercury stores its own catalog, turns, receipts and routines in `mercury.db`. Th
 
 ## Advertised methods
 
-Mercury declares **224** static methods in its gateway, profile, Teams, and roster dispatch tables. It also advertises methods from registered stock adapters. Request schemas, transport requirements, and effect authorization govern use of each method. [Gateway discovery](crates/gateway/src/lib.rs) · [Mercury operation catalog](crates/gateway/src/teams/actions.rs)
+Mercury declares **228** static methods in its gateway, profile, Teams, and roster dispatch tables. It also advertises methods from registered stock adapters. Request schemas, transport requirements, and effect authorization govern use of each method. [Gateway discovery](crates/gateway/src/lib.rs) · [Mercury operation catalog](crates/gateway/src/teams/actions.rs)
 
 | Stock list | Stock names | Advertised by Mercury | Absent |
 | --- | ---: | ---: | ---: |
-| `methods` | 265 | 117 | 148 |
+| `methods` | 265 | 121 | 144 |
 | `x-canonical-methods` | 54 | 41 | 13 |
-| Either list | 294 | 143 | 151 |
+| Either list | 294 | 147 | 147 |
 
 `rpc.discover` filters scoped members' results. The gateway resolves the actual session, project, bot registration, or group ID at its effect boundary. Profile methods and the Teams roster require the native protocol. Global host operations retain their private local checks. Scoped team members cannot use the gateway provider settings methods. [Gateway API](crates/gateway/README.md) · [Teams authorization](crates/gateway/src/teams.rs)
 
