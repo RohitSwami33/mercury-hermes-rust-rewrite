@@ -167,6 +167,7 @@
   {"path": "crates/engine/src/plugins/runtime.rs", "literal": "HERMES_PROFILE_NAME", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
   {"path": "crates/engine/src/plugins/runtime.rs", "literal": "hermes/describe", "count": 2, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
   {"path": "crates/engine/src/plugins/settings_tests.rs", "literal": "com.nousresearch.hermes", "count": 2, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/gateway/src/methods/tests.rs", "literal": "com.nousresearch.hermes", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
   {"path": "crates/engine/src/plugins/updates.rs", "literal": "hermes-agent.nousresearch.com", "count": 2, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
   {"path": "crates/engine/src/plugins/updates.rs", "literal": "hermes-memory-wiki", "count": 7, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
   {"path": "crates/engine/src/plugins/updates.rs", "literal": "hermes-official-plugins", "count": 3, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
