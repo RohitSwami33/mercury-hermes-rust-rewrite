@@ -1178,10 +1178,6 @@ fn member_profile_read(method: &str) -> bool {
             | "memory.providers"
             | "config.get"
             | "config.show"
-            | "connectors.catalog"
-            | "connectors.list"
-            | "connectors.tools"
-            | "connectors.policy.get"
     )
 }
 

@@ -238,7 +238,7 @@ async fn malformed_params_are_refused() {
 }
 
 #[tokio::test]
-async fn member_discovery_matches_the_profile_classification() {
+async fn granted_member_is_denied_connector_reads() {
     use reliquary_governance::{
         Assignment, HostAction, MemberId, MembershipSource, Permission, PolicyChange, PolicyMutation,
         RequestId, RoleDefinition, RoleId,
@@ -317,32 +317,249 @@ async fn member_discovery_matches_the_profile_classification() {
     };
     let call = async |method: &str, params: Value| shared.dispatch(method, &params, &member).await;
 
-    // Profile classification plus the grant makes every read discoverable.
+    // Connector reads stay off member_profile_read (like
+    // mcp.servers.list/status): even with the view_connector_state grant
+    // a member neither discovers nor calls them, configured or not.
+    mercury_engine::connector::save(home.path(), "http://127.0.0.1:1234/mcp", "", false).unwrap();
     let discovered = call("rpc.discover", json!({})).await.unwrap();
     let methods = discovered["methods"].as_array().unwrap();
     for method in ["connectors.catalog", "connectors.list", "connectors.tools", "connectors.policy.get"] {
         assert!(
-            methods.iter().any(|listed| listed == method),
-            "{method} not discovered: {discovered}"
+            !methods.iter().any(|listed| listed == method),
+            "{method} must stay undiscovered for members: {discovered}"
         );
+        let params = if method == "connectors.tools" { json!({"slug": "mcp"}) } else { json!({}) };
+        let refused = call(method, params).await.unwrap_err();
+        assert_eq!(refused.code, 4403, "{method}: {refused:?}");
     }
+    gateway.shutdown().await.unwrap();
+}
 
-    // The private substrates stay private: no Telegram or messaging rows.
+#[tokio::test]
+async fn policy_get_reports_scope_stored_and_distinct_revisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = start_gateway(dir.path()).await;
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+    let settings_file = dir.path().join("agent-settings.json");
+    let _ = fs::remove_file(&settings_file);
+
+    // No settings file: the engine defaults read as the effective policy,
+    // with stored saying none stood behind the read.
+    let policy = call("connectors.policy.get", json!({})).await.unwrap();
+    assert_eq!(policy["effective"]["mode"], "unrestricted", "{policy}");
+    assert_eq!(policy["effective"]["applies_to"], "profile_mcp", "{policy}");
+    assert_eq!(policy["layers"][0]["body"]["applies_to"], "profile_mcp", "{policy}");
+    assert_eq!(policy["effective"]["stored"], false, "{policy}");
+    assert_eq!(policy["layers"][0]["body"]["stored"], false, "{policy}");
+    let defaults_revision = policy["effective"]["revision"].as_str().unwrap().to_owned();
+
+    // An explicit defaults file is stored, with the same effective revision.
+    fs::write(&settings_file, "{}").unwrap();
+    let policy = call("connectors.policy.get", json!({})).await.unwrap();
+    assert_eq!(policy["effective"]["stored"], true, "{policy}");
+    assert_eq!(policy["effective"]["revision"], defaults_revision, "{policy}");
+
+    let url = "http://127.0.0.1:1234/mcp";
+    mercury_engine::connector::save(dir.path(), url, "", false).unwrap();
+    let revision_of = |policy: &Value| policy["effective"]["revision"].as_str().unwrap().to_owned();
+
+    // An explicit empty include keeps nothing in the engine: it reports
+    // allow-nothing, never an allow with an empty tool list.
+    let changes = json!({"mcp_server_settings": {url: {"tools": {"include": []}}}});
+    ProfileSettings::update(dir.path(), changes.as_object().unwrap()).unwrap();
+    let policy = call("connectors.policy.get", json!({})).await.unwrap();
+    assert_eq!(policy["effective"]["mode"], "allow-nothing", "{policy}");
+    assert_eq!(policy["effective"]["tools"]["mcp"], json!([]), "{policy}");
+    let empty_include_revision = revision_of(&policy);
+    assert_ne!(empty_include_revision, defaults_revision, "{policy}");
+
+    // A non-empty include is the plain allow, at its own revision.
+    let changes = json!({"mcp_server_settings": {url: {"tools": {"include": ["read_file"]}}}});
+    ProfileSettings::update(dir.path(), changes.as_object().unwrap()).unwrap();
+    let policy = call("connectors.policy.get", json!({})).await.unwrap();
+    assert_eq!(policy["effective"]["mode"], "allow", "{policy}");
+    let allow_revision = revision_of(&policy);
+    assert_ne!(allow_revision, empty_include_revision, "{policy}");
+
+    // The engine ignores exclude under an include, but the revision still
+    // covers it: adding one changes the revision, not the mode.
+    let changes = json!({"mcp_server_settings": {url: {"tools": {"include": ["read_file"], "exclude": ["write_file"]}}}});
+    ProfileSettings::update(dir.path(), changes.as_object().unwrap()).unwrap();
+    let policy = call("connectors.policy.get", json!({})).await.unwrap();
+    assert_eq!(policy["effective"]["mode"], "allow", "{policy}");
+    assert_ne!(revision_of(&policy), allow_revision, "{policy}");
+
+    // Both deny-all causes render one mode with distinct revisions.
+    ProfileSettings::update(dir.path(), json!({"mcp_tools": false}).as_object().unwrap()).unwrap();
+    let policy = call("connectors.policy.get", json!({})).await.unwrap();
+    assert_eq!(policy["effective"]["mode"], "deny-all", "{policy}");
+    let master_off_revision = revision_of(&policy);
+    let changes = json!({"mcp_tools": true, "external_memory_connector": true});
+    ProfileSettings::update(dir.path(), changes.as_object().unwrap()).unwrap();
+    let policy = call("connectors.policy.get", json!({})).await.unwrap();
+    assert_eq!(policy["effective"]["mode"], "deny-all", "{policy}");
+    assert_ne!(revision_of(&policy), master_off_revision, "{policy}");
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn tools_etag_distinguishes_filter_and_credential_shapes() {
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = start_gateway(dir.path()).await;
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+
+    let url = fixture_mcp_server().await;
+    mercury_engine::connector::save(dir.path(), &url, "", false).unwrap();
+    let listed = call("connectors.list", json!({})).await.unwrap();
+    let url = listed["connectors"][0]["url"].as_str().unwrap().to_owned();
+    let etag = |tools: &Value| tools["etag"].as_str().unwrap().to_owned();
+    let set_filter = |tools: Value| {
+        let changes = json!({"mcp_server_settings": {url.as_str(): {"tools": tools}}});
+        ProfileSettings::update(dir.path(), changes.as_object().unwrap()).unwrap();
+    };
+
+    // Disabled, the endpoint answers from cache with its etag. An absent
+    // include and an explicit empty include must not share one.
+    ProfileSettings::update(dir.path(), json!({"mcp_tools": false}).as_object().unwrap()).unwrap();
+    let no_filter = etag(&call("connectors.tools", json!({"slug": "mcp"})).await.unwrap());
+    set_filter(json!({"include": []}));
+    let empty_include = etag(&call("connectors.tools", json!({"slug": "mcp"})).await.unwrap());
+    assert_ne!(empty_include, no_filter);
+
+    // Length-prefixed entries: one comma-bearing name differs from two names.
+    set_filter(json!({"include": ["a,b"]}));
+    let comma_one = etag(&call("connectors.tools", json!({"slug": "mcp"})).await.unwrap());
+    set_filter(json!({"include": ["a", "b"]}));
+    let comma_two = etag(&call("connectors.tools", json!({"slug": "mcp"})).await.unwrap());
+    assert_ne!(comma_two, comma_one);
+
+    // Credential presence is in the seed (its value never is).
+    mercury_engine::connector::save(dir.path(), &url, "fixture-token", false).unwrap();
+    let with_token = etag(&call("connectors.tools", json!({"slug": "mcp"})).await.unwrap());
+    assert_ne!(with_token, comma_two);
+    mercury_engine::connector::save(dir.path(), &url, "", false).unwrap();
+
+    // Enabled state is in the seed too.
+    ProfileSettings::update(dir.path(), json!({"mcp_tools": true}).as_object().unwrap()).unwrap();
+    let enabled = etag(&call("connectors.tools", json!({"slug": "mcp"})).await.unwrap());
+    assert_ne!(enabled, comma_two);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn tools_mcp_slug_refuses_non_private_peers_uniformly() {
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = start_gateway(dir.path()).await;
+    let shared = &gateway.shared;
+    let remote = peer(false);
+    let call = async |method: &str, params: Value| shared.dispatch(method, &params, &remote).await;
+
+    // Unconfigured, configured-and-enabled, and configured-and-disabled
+    // all read the same refusal to a non-private peer.
+    let refused = call("connectors.tools", json!({"slug": "mcp"})).await.unwrap_err();
+    assert_eq!(refused.code, 4403, "{refused:?}");
+    mercury_engine::connector::save(dir.path(), "http://127.0.0.1:1234/mcp", "", false).unwrap();
+    let refused = call("connectors.tools", json!({"slug": "mcp"})).await.unwrap_err();
+    assert_eq!(refused.code, 4403, "{refused:?}");
+    ProfileSettings::update(dir.path(), json!({"mcp_tools": false}).as_object().unwrap()).unwrap();
+    let refused = call("connectors.tools", json!({"slug": "mcp"})).await.unwrap_err();
+    assert_eq!(refused.code, 4403, "{refused:?}");
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn plugin_server_named_mcp_does_not_shadow_the_profile_endpoint_row() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("plugins")).unwrap();
+    fs::write(
+        dir.path().join("plugins").join("installed.json"),
+        json!([{
+            "name": "fixture-plugin", "title": "Fixture", "version": "1",
+            "description": "", "sha": "", "enabled": true,
+            "servers": ["mcp"], "skills": [],
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    mercury_engine::connector::save(dir.path(), "http://127.0.0.1:1234/mcp", "", false).unwrap();
+
+    let gateway = start_gateway(dir.path()).await;
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+
+    // The canonical endpoint row wins the slug; the plugin server named
+    // mcp adds neither a second list row nor a second catalog row.
+    let listed = call("connectors.list", json!({})).await.unwrap();
+    let mcp_rows: Vec<&Value> = listed["connectors"].as_array().unwrap()
+        .iter().filter(|row| row["connector"] == "mcp").collect();
+    assert_eq!(mcp_rows.len(), 1, "{listed}");
+    assert_eq!(mcp_rows[0]["url"], "http://127.0.0.1:1234/mcp", "{listed}");
+    assert_eq!(mcp_rows[0]["source"], "profile", "{listed}");
+
     let catalog = call("connectors.catalog", json!({})).await.unwrap();
     let slugs: Vec<&str> = catalog["connectors"].as_array().unwrap()
         .iter().filter_map(|row| row["slug"].as_str()).collect();
-    assert_eq!(slugs, ["mcp"], "{catalog}");
-    let listed = call("connectors.list", json!({})).await.unwrap();
-    assert_eq!(listed, json!({"available": true, "connectors": []}));
-    let policy = call("connectors.policy.get", json!({})).await.unwrap();
-    assert_eq!(policy["effective"]["mode"], "unrestricted", "{policy}");
+    assert_eq!(slugs, ["mcp", "telegram"], "{catalog}");
+    gateway.shutdown().await.unwrap();
+}
 
-    // Probing presents the stored credential, so it stays private even
-    // for a granted member once the endpoint is configured.
-    mercury_engine::connector::save(home.path(), "http://127.0.0.1:1234/mcp", "", false).unwrap();
+struct RelayFactory;
+
+impl crate::messaging::AdapterFactory for RelayFactory {
+    fn descriptor(&self) -> crate::messaging::Descriptor {
+        crate::messaging::Descriptor {
+            platform: "relaychat".into(),
+            version: crate::messaging::CONTRACT_VERSION,
+            capabilities: crate::messaging::Capabilities::TEXT,
+        }
+    }
+
+    fn connect(
+        &self,
+        _cancel: CancellationToken,
+    ) -> crate::messaging::AdapterFuture<'_, Result<crate::messaging::VerifiedAdapter, crate::messaging::ConnectionFailure>> {
+        Box::pin(async { Err(crate::messaging::ConnectionFailure::Configuration) })
+    }
+}
+
+#[tokio::test]
+async fn named_messaging_connection_slug_resolves_in_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = GatewayConfig::new(
+        dir.path(),
+        Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() },
+    );
+    config.adapters = vec![crate::messaging::AdapterConfig {
+        name: "myrelay".into(),
+        factory: Arc::new(RelayFactory),
+        policy: Default::default(),
+    }];
+    let gateway = Gateway::start(config).await.unwrap();
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+
+    // The catalog lists the connection name tools resolves, not its platform.
+    let catalog = call("connectors.catalog", json!({})).await.unwrap();
+    let slugs: Vec<&str> = catalog["connectors"].as_array().unwrap()
+        .iter().filter_map(|row| row["slug"].as_str()).collect();
+    assert!(slugs.contains(&"myrelay"), "{catalog}");
+    assert!(!slugs.contains(&"relaychat"), "{catalog}");
+
+    let tools = call("connectors.tools", json!({"slug": "myrelay"})).await.unwrap();
+    assert_eq!(tools["connector"], "myrelay", "{tools}");
+    assert_eq!(tools["tools"], json!([]), "{tools}");
+
     let listed = call("connectors.list", json!({})).await.unwrap();
-    assert_eq!(listed["connectors"][0]["connector"], "mcp");
-    let probed = call("connectors.tools", json!({"slug": "mcp"})).await.unwrap_err();
-    assert_eq!(probed.code, 4403, "{probed:?}");
+    assert!(
+        listed["connectors"].as_array().unwrap()
+            .iter().any(|row| row["connector"] == "myrelay" && row["platform"] == "relaychat"),
+        "{listed}"
+    );
     gateway.shutdown().await.unwrap();
 }

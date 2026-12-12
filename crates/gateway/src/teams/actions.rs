@@ -270,8 +270,10 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "mcp.servers.list" | "mcp.servers.status" | "mcp.servers.test" => on(Profile, &["discover_mcp_servers"]),
         // Connector reads are profile-scope state views, mirroring
         // telegram.status's view_connector_state action on the Profile
-        // target so a granted member can discover them like other
-        // profile reads; the handlers keep private substrates private.
+        // target. The classification stays for the owner-facing scope,
+        // but the reads stay off member_profile_read (like
+        // mcp.servers.list/status), so members neither discover nor
+        // call them; the handlers keep private substrates private.
         "connectors.catalog" | "connectors.list" | "connectors.tools" | "connectors.policy.get" => {
             on(Profile, &["view_connector_state"])
         }
