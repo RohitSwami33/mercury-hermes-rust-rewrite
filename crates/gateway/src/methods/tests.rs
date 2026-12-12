@@ -885,11 +885,13 @@ async fn session_prune_modes_never_delete_live_sessions() {
     // Dry run counts the ended chat without deleting anything.
     let dry = call("session.prune", json!({"filters":{"older_than_days":0},"dry_run":true})).await.unwrap();
     assert_eq!(dry["deleted"], 1, "{dry}");
+    assert_eq!(dry["skipped"], 1, "{dry}");
     assert_eq!(dry["dry_run"], true);
     assert!(shared.library.session(&old).is_ok());
     // The real prune deletes only the ended chat; the running one survives.
     let pruned = call("session.prune", json!({"filters":{"older_than_days":0}})).await.unwrap();
     assert_eq!(pruned["deleted"], 1, "{pruned}");
+    assert_eq!(pruned["skipped"], 1, "{pruned}");
     assert!(shared.library.session(&old).is_err());
     assert!(shared.library.session(&running).is_ok());
     lock(&live.view).running = false;
@@ -921,10 +923,23 @@ async fn session_prune_empty_and_never_active_sweeps() {
     assert!(shared.library.session(&draft).is_err());
     let idle = call("session.create", json!({"title":"Idle"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
     call("session.close", json!({"session_id":idle})).await.unwrap();
-    call("session.create", json!({"title":"Keeper"})).await.unwrap();
+    let keeper = call("session.create", json!({"title":"Keeper"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+    call("session.close", json!({"session_id":keeper})).await.unwrap();
+    // Keep detached writers for both the candidate and the active chat.
+    let held = shared.session(&idle).await.unwrap();
+    let busy = call("session.prune", json!({"ids":[idle],"dry_run":true})).await.unwrap();
+    assert_eq!(busy["skipped_ids"], json!([idle]));
+    drop(held);
+    drop(shared.session(&keeper).await.unwrap());
+    assert!(call("session.prune", json!({"ids":false})).await.is_err());
+    assert!(shared.sessions.lock().await.contains_key(&keeper));
+    let dry = call("session.prune", json!({"never_active_days":0,"dry_run":true})).await.unwrap();
+    assert_eq!(dry["routing_deleted"], 1, "{dry}");
+    assert!(shared.sessions.lock().await.contains_key(&idle));
     let swept = call("session.prune", json!({"never_active_days":0})).await.unwrap();
+    assert!(shared.sessions.lock().await.contains_key(&keeper));
     assert_eq!(swept["deleted"], 1, "{swept}");
-    assert!(swept["routing_deleted"].is_number());
+    assert_eq!(swept["routing_deleted"], 1, "{swept}");
     assert!(swept["skipped"].is_number());
     assert!(shared.library.session(&idle).is_err());
     gateway.shutdown().await.unwrap();

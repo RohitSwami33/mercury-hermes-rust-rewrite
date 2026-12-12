@@ -197,23 +197,6 @@ impl Shared {
         blocking(move || Ok(verification_document(root, sid, turns, profile_root))).await
     }
 
-    /// Live sessions prune must never delete: running, referenced, or watched
-    /// ones. Detached-idle entries are evicted from the live table first (the
-    /// `catalog.archive_inactive` precedent) unless this is a dry run. Returns
-    /// the busy ids and how many entries were (or would be) evicted.
-    async fn prune_busy_ids(&self, evict_idle: bool) -> (std::collections::HashSet<String>, usize) {
-        let mut sessions = self.sessions.lock().await;
-        let evictable = sessions.values().filter(|s| Arc::strong_count(s) == 1 && Self::detached_idle(s)).count();
-        if evict_idle {
-            sessions.retain(|_, s| Arc::strong_count(s) > 1 || !Self::detached_idle(s));
-        }
-        let busy = sessions.iter().filter(|(_, s)| {
-            lock(&s.view).running || Arc::strong_count(s) > 1 || !lock(&s.peers).is_empty()
-                || !Self::detached_idle(s)
-        }).map(|(id, _)| id.clone()).collect();
-        (busy, evictable)
-    }
-
     /// Delete one stored session through the catalog path `session.delete`
     /// uses (archive first: the library deletes archived chats only).
     async fn prune_delete(self: &Arc<Self>, id: &str, peer: &Peer) -> std::result::Result<(), RpcError> {
@@ -257,7 +240,16 @@ impl Shared {
         if modes != 1 {
             return Err(RpcError::invalid("session.prune requires exactly one of filters, never_active_days, ids, or empty"));
         }
-        let (busy, evicted) = self.prune_busy_ids(!dry_run).await;
+        // Snapshot routes without touching unrelated sessions. Catalog deletion
+        // rechecks the selected writer and evicts it only if still detached and idle.
+        use std::collections::HashSet;
+        let (busy, idle): (HashSet<_>, HashSet<_>) = {
+            let sessions = self.sessions.lock().await;
+            sessions.keys().cloned().partition(|id| {
+                let session = &sessions[id];
+                Arc::strong_count(session) > 1 || !Self::detached_idle(session)
+            })
+        };
         let library = self.library.clone();
         let (summaries, active_id) = blocking(move || {
             // ArchiveFilter::All: the default Active view hides prune's targets.
@@ -322,9 +314,10 @@ impl Shared {
         let mode_result = if ids_mode {
             json!({"deleted":deleted,"skipped_ids":skipped_ids})
         } else if never_active_mode {
+            let evicted = candidates.iter().filter(|id| idle.contains(*id)).count();
             json!({"deleted":deleted,"routing_deleted":evicted,"skipped":skipped})
         } else {
-            json!({"deleted":deleted})
+            json!({"deleted":deleted,"skipped":skipped})
         };
         Ok(if dry_run {
             let mut result = mode_result;
