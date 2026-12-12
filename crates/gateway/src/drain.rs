@@ -15,7 +15,7 @@ pub(super) fn validate_grace(grace: Duration) -> Result<()> {
 pub(super) fn starts_operation(method: &str, action: Option<&str>) -> bool {
     match method {
         "cron.manage" => action.is_some_and(|action| action != "list"),
-        "shell.exec"
+        "inbox.read" | "shell.exec"
         | "llm.oneshot"
         | "file.attach"
         | "cron.chat"

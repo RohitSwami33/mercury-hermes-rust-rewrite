@@ -47,6 +47,8 @@ pub struct Context {
     profile_homes: crate::migration_files::ProfileHomes,
     dir: Arc<Dir>,
     observations: Arc<Mutex<VecDeque<Observation>>>,
+    /// Folders already checked for project instruction hints in this session.
+    hinted: Arc<Mutex<std::collections::HashSet<PathBuf>>>,
     write_approved: bool,
     checkpoints: Option<crate::checkpoint::Store>,
     redact_secrets:bool,
@@ -91,6 +93,7 @@ impl Context {
             profile_homes: crate::migration_files::ProfileHomes::configured(),
             dir: Arc::new(dir),
             observations: Arc::new(Mutex::new(VecDeque::new())),
+            hinted: Arc::default(),
             write_approved: false,
             checkpoints: None, redact_secrets:false, read_chars:100_000,output_bytes:MAX_OUTPUT_BYTES, output_lines:2000, line_chars:MAX_LINE_BYTES,
         })
@@ -132,6 +135,12 @@ impl Context {
 
     pub fn workspace_root(&self) -> &Path {
         &self.root
+    }
+
+    /// Instruction files from the subfolders this tool call reaches, the first time each is reached.
+    pub(crate) fn project_hints(&self, arguments: &str) -> Option<String> {
+        let mut hinted = self.hinted.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::project_instructions::hints(&self.root, arguments, &mut hinted)
     }
 
     pub(crate) fn terminal_checkpoint_store(&self) -> Result<&crate::checkpoint::Store> {
@@ -237,35 +246,8 @@ pub fn tool_specs() -> Vec<Value> {
     specs
 }
 
-/// Every built-in tool schema: the file/skill subset in [`tool_specs`]
-/// plus the process and memory tools the engine registers separately.
-/// Listing surfaces (`tools.show`) must use this so advertised tools
-/// never appear missing.
-pub fn builtin_tool_specs() -> Vec<Value> {
-    let mut specs = tool_specs();
-    specs.extend(crate::processes::specs());
-    specs.push(crate::memory::MemoryStore::builtin_tool_spec());
-    specs.push(crate::subagents::spec());
-    specs.push(crate::channel_attachments::spec());
-    specs
-}
-
-/// One built-in tool's function schema by name, across all built-in sources.
-pub fn builtin_tool_spec(name: &str) -> Option<Value> {
-    builtin_tool_specs()
-        .into_iter()
-        .find(|spec| spec["function"]["name"].as_str() == Some(name))
-        .map(|spec| spec["function"].clone())
-}
-
-/// One registered tool's function schema (`name`, `description`, `parameters`),
-/// looked up by the name a caller passes. `None` when no registered tool matches.
-pub fn tool_spec(name: &str) -> Option<Value> {
-    tool_specs()
-        .into_iter()
-        .find(|spec| spec["function"]["name"].as_str() == Some(name))
-        .map(|spec| spec["function"].clone())
-}
+mod catalog;
+pub use catalog::{builtin_tool_spec, builtin_tool_specs, tool_spec};
 
 fn spec(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
     json!({"type":"function","function":{
@@ -1628,16 +1610,6 @@ mod tests {
     }
 
     #[test]
-    fn tool_spec_looks_up_one_registered_tool() {
-        let spec = tool_spec("read_file").unwrap();
-        assert_eq!(spec["name"], "read_file");
-        assert!(spec["description"].as_str().is_some_and(|d| d.contains("UTF-8")));
-        assert_eq!(spec["parameters"]["properties"]["path"]["type"], "string");
-        assert_eq!(spec["parameters"]["required"], json!(["path"]));
-        assert!(tool_spec("no_such_tool").is_none());
-    }
-
-    #[test]
     fn a_path_glob_matches_from_the_default_search_folder() {
         let (directory, context) = workspace();
         std::fs::create_dir(directory.path().join("src")).unwrap();
@@ -1986,22 +1958,4 @@ mod tests {
         assert!(!outside.path().join("new").exists());
     }
 
-    #[test]
-    fn builtin_tool_specs_cover_every_registered_source_once() {
-        let specs = builtin_tool_specs();
-        let names: Vec<&str> = specs
-            .iter()
-            .filter_map(|spec| spec["function"]["name"].as_str())
-            .collect();
-        for expected in ["terminal", "process_manage", "memory", "delegate_task", "read_channel_attachment"] {
-            assert!(names.contains(&expected), "builtin specs must include {expected}");
-        }
-        let unique: std::collections::BTreeSet<&&str> = names.iter().collect();
-        assert_eq!(unique.len(), names.len(), "builtin specs must not repeat a tool");
-        let terminal = builtin_tool_spec("terminal").expect("terminal spec");
-        assert_eq!(terminal["name"], "terminal");
-        let memory = builtin_tool_spec("memory").expect("memory spec");
-        assert_eq!(memory["parameters"]["properties"]["target"]["enum"], json!(["memory", "user"]));
-        assert!(builtin_tool_spec("definitely_not_a_tool_xyz").is_none());
-    }
 }

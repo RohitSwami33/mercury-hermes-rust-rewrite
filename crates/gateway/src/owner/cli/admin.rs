@@ -39,6 +39,8 @@ Commands:
   routines create --params JSON          Create a routine (prompt, schedule, optional name)
   routines pause|resume|remove|run --params JSON
                                          Operate on a routine by ID or name (name)
+  inbox list [--params JSON]             List scheduled Inbox deliveries (optional limit, offset)
+  inbox read --params JSON               Mark an Inbox item read or unread (id or session_id, optional read)
 
 --params takes one JSON object after the command. The gateway validates the
 parameters and permissions. Successful calls print the owner's JSON result."#;
@@ -186,6 +188,8 @@ fn request(args: &[String]) -> Result<(&'static str, Value)> {
             set_operand(&mut params, "action", action)?;
             ("cron.manage", if action == "list" { Optional } else { Required })
         }
+        (Some("inbox"), Some("list"), None, None) => ("inbox.list", Optional),
+        (Some("inbox"), Some("read"), None, None) => ("inbox.read", Required),
         _ => bail!("Unknown or incomplete admin command. Use admin --help"),
     };
     match param_use {
@@ -207,4 +211,27 @@ fn set_operand(params: &mut Map<String, Value>, key: &str, value: impl Into<Valu
     ensure!(!params.contains_key(key), "--params may not override {key}");
     params.insert(key.to_owned(), value.into());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::request;
+
+    #[test]
+    fn inbox_admin_commands_map_to_canonical_rpc_methods() {
+        let (method, params) = request(&["inbox".into(), "list".into()]).unwrap();
+        assert_eq!(method, "inbox.list");
+        assert_eq!(params, serde_json::json!({}));
+
+        let (method, params) = request(&[
+            "inbox".into(),
+            "read".into(),
+            "--params".into(),
+            r#"{"id":"run-1","read":true}"#.into(),
+        ])
+        .unwrap();
+        assert_eq!(method, "inbox.read");
+        assert_eq!(params, serde_json::json!({"id":"run-1","read":true}));
+        assert!(request(&["inbox".into(), "read".into()]).is_err());
+    }
 }

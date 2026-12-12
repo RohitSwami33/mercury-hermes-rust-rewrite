@@ -41,6 +41,11 @@ case $der in
     *) fail "the NOTARY_KEY file does not hold an EC P-256 private key" ;;
 esac
 
+# The curve header alone cannot show that the private-key payload is intact.
+command -v openssl >/dev/null 2>&1 || fail "openssl is required to validate NOTARY_KEY"
+openssl pkcs8 -nocrypt -in "$NOTARY_KEY" >/dev/null 2>&1 ||
+    fail "the NOTARY_KEY file holds a malformed PKCS#8 private key"
+
 # A read-only call that needs valid credentials, stopped after $timeout seconds.
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT

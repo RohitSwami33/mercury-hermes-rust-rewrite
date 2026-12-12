@@ -24,6 +24,8 @@ pub(super) const METHODS: &[&str] = &[
     "free_tier.provision",
     "free_tier.status",
     "i18n.languages",
+    "inbox.list",
+    "inbox.read",
     "insights.get",
     "llm.oneshot",
     "mcp.servers.list",
@@ -67,6 +69,7 @@ pub(super) const METHODS: &[&str] = &[
     "skill.review.get",
     "skill.review.list",
     "skill.review.reject",
+    "skill.rollback",
     "skills.reload",
     "system.battery",
     "tools.list",
@@ -83,7 +86,7 @@ const PRIVATE: &[&str] = &[
     "skill.curator.resume", "skill.curator.status", "skill.learning.graph",
     "free_tier.provision", "free_tier.ack_notice", "free_tier.challenge_result",
     "display.install", "display.lease.acquire", "display.lease.release", "display.start", "display.stop", "display.thumbnail",
-    "skill.protect", "skill.review.approve", "skill.review.get", "skill.review.list", "skill.review.reject",
+    "skill.protect", "skill.review.approve", "skill.review.get", "skill.review.list", "skill.review.reject", "skill.rollback",
 ];
 
 /// Settings keys a member peer may read, mirroring the `config.show` member filter.
@@ -564,10 +567,11 @@ impl Shared {
                         "contributions":if provenance.state == plugins::ProvenanceState::Trusted {
                             live.map_or_else(Vec::new, |status| status.contribution_catalog())
                         } else { Vec::new() },
+                        "unsupported":live.map_or_else(Vec::new, |status| status.unsupported.clone()),
                         "error":provenance.reason.clone().or_else(|| live.and_then(|status| status.issue.clone())),
                         "source_pin":plugin.provenance.as_ref().map(|evidence| &evidence.source),
                         "provenance":provenance})
-                }).collect::<Vec<_>>(),"toolsets":[],"portable_mcp_servers":installed.iter()
+                }).collect::<Vec<_>>(),"contract":plugins::contract::table(),"toolsets":[],"portable_mcp_servers":installed.iter()
                     .filter(|(plugin, status)| plugin.enabled && status.state == plugins::ProvenanceState::Trusted)
                     .flat_map(|(plugin, _)| plugin.servers.iter()).filter(|kind| *kind != "python").collect::<Vec<_>>()}))
             }
@@ -668,7 +672,8 @@ impl Shared {
             "onboarding.state" => Ok(json!({"run":false,"eligible":false})),
             "setup.status" => {
                 let ready = self.provider().validate().is_ok();
-                Ok(json!({"provider_configured":ready,"ready":ready,"profile":self.profile_name,"ok":true}))
+                let credentials = blocking(move || Ok(hermes_engine::secret::policy(library.root()))).await?;
+                Ok(json!({"provider_configured":ready,"ready":ready,"profile":self.profile_name,"ok":true,"credentials":credentials}))
             }
             "setup.runtime_check" => {
                 let provider = self.provider();
@@ -705,7 +710,7 @@ impl Shared {
                     // Supported but unset fields are omitted from the serialized
                     // settings; their value is null, not an unknown key.
                     Some(value) => value,
-                    None if !key.contains('.') && matches!(key.as_str(), "fallback_providers" | "delegation_fallback_providers") => Value::Null,
+                    None if !key.contains('.') && matches!(key.as_str(), "fallback_providers" | "provider_routing") => Value::Null,
                     None => return Err(RpcError::invalid(format!("Unknown config key {key}"))),
                 };
                 Ok(json!({"key":key,"value":resolved}))
@@ -765,6 +770,8 @@ impl Shared {
                 }
             }
             "cron.manage" => self.manage_cron(params).await,
+            "inbox.list" => self.inbox_list(params).await,
+            "inbox.read" => self.inbox_read(params).await,
             "rollback.list" | "rollback.diff" | "rollback.restore" => {
                 self.workspace_recovery(method, params, peer).await
             }
@@ -781,7 +788,7 @@ impl Shared {
             "command.resolve" => self.command_resolve(params, peer).await,
             "skill.curator.consolidate" => self.consolidate_skills(params).await,
             "skill.protect" | "skill.review.approve" | "skill.review.get" | "skill.review.list" | "skill.review.reject"
-            | "skill.curator.configure" | "skill.curator.pause" | "skill.curator.pin" | "skill.curator.restore"
+            | "skill.rollback" | "skill.curator.configure" | "skill.curator.pause" | "skill.curator.pin" | "skill.curator.restore"
             | "skill.curator.resume" | "skill.curator.status" | "skill.learning.graph" => {
                 self.skill_review(method, params).await
             }
@@ -962,6 +969,62 @@ impl Shared {
         self.scheduler_notify.notify_one();
         Ok(result)
     }
+
+    async fn inbox_list(self: &Arc<Self>, params: &Value) -> RpcResult {
+        let limit = match &params["limit"] {
+            Value::Null => cron::INBOX_LIST_LIMIT,
+            value => match value.as_u64() {
+                Some(n) if (1..=cron::INBOX_LIST_MAX as u64).contains(&n) => n as usize,
+                _ => return Err(RpcError::invalid(format!("limit must be an integer 1..{}", cron::INBOX_LIST_MAX))),
+            },
+        };
+        let offset = match &params["offset"] {
+            Value::Null => 0,
+            value => match value.as_u64() {
+                Some(n) => usize::try_from(n).map_err(|_| RpcError::invalid("offset is out of range"))?,
+                None => return Err(RpcError::invalid("offset must be a non-negative integer")),
+            },
+        };
+        let store = self.scheduler.clone();
+        blocking(move || {
+            let page = store.inbox_page(limit, offset)?;
+            Ok(json!({
+                "items": page.items,
+                "unread_count": page.unread_count,
+                "total_count": page.total_count,
+                "offset": page.offset,
+                "next_offset": page.next_offset,
+            }))
+        }).await
+    }
+
+    async fn inbox_read(self: &Arc<Self>, params: &Value) -> RpcResult {
+        let id = optional_string(params, "id")?
+            .or(optional_string(params, "run_id")?)
+            .or(optional_string(params, "session_id")?)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| RpcError::invalid("id, run_id, or session_id is required"))?
+            .to_owned();
+        let read = match &params["read"] {
+            Value::Null => true,
+            Value::Bool(flag) => *flag,
+            _ => return Err(RpcError::invalid("read must be a boolean")),
+        };
+        let store = self.scheduler.clone();
+        let updated = blocking(move || store.set_inbox_read(&id, read, chrono::Utc::now())).await?;
+        let Some(item) = updated else {
+            return Err(RpcError::new(4404, "not_found", "Inbox item not found in this profile"));
+        };
+        Ok(json!({
+            "id": item.id,
+            "run_id": item.run_id,
+            "session_id": item.session_id,
+            "routine_session_id": item.routine_session_id,
+            "unread": item.unread,
+            "read_at": item.read_at,
+        }))
+    }
 }
 
 fn toolsets(settings: &ProfileSettings) -> Vec<Value> {
@@ -1141,6 +1204,11 @@ mod tests {
         let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
 
         // Existing keys, including the provider model and a dotted path.
+        assert_eq!(call("config.get", json!({"key":"provider_routing"})).await.unwrap()["value"], Value::Null);
+        let route = json!({"only":["vendor-a"]});
+        assert_eq!(call("config.set", json!({"key":"provider_routing","value":route})).await.unwrap()["value"], route);
+        assert!(call("config.set", json!({"key":"mcp_server_settings","value":{"https://example.org/mcp":{"sampling":{"typo":true}}}})).await.is_err());
+        assert_eq!(call("config.get", json!({"key":"mcp_server_settings"})).await.unwrap()["value"], json!({}));
         assert_eq!(call("config.get", json!({"key":"model"})).await.unwrap(), json!({"key":"model","value":"fixture"}));
         assert_eq!(call("config.get", json!({"key":"approval_mode"})).await.unwrap()["value"], "smart");
         assert_eq!(call("config.get", json!({"key":"delegation.default_role"})).await.unwrap()["value"], "default");
@@ -1262,6 +1330,7 @@ mod tests {
         let client = peer(true);
         let mut stream = TurnStream {
             first_tool_feedback: None, unattended: false, approval_context: None, id: "turn".into(),
+            actor: EffectActor::operator(None), workspace: None,
             segment: 0, offset: 0, sealed: Default::default(), tools: Default::default(), results: Default::default(),
         };
         let cancel = CancellationToken::new();
@@ -1547,6 +1616,18 @@ mod tests {
         }]).unwrap();
         store.resolve(&archive.id, &archive.revision, true).unwrap();
         assert_eq!(call("skill.curator.restore", json!({"name":"restore-fixture","expected_revision":2})).await.unwrap()["archived"], false);
+        let edit = store.propose(vec![Operation {
+            name: "restore-fixture".into(),
+            action: SkillAction::Edit,
+            expected_revision: Some(3),
+            files: vec![FileEdit::Put {
+                path: "SKILL.md".into(),
+                content: "---\nname: restore-fixture\ndescription: Method fixture\n---\nA changed procedure.\n".into(),
+            }],
+        }]).unwrap();
+        store.resolve(&edit.id, &edit.revision, true).unwrap();
+        let rollback = call("skill.rollback", json!({"name":"restore-fixture","revision":1})).await.unwrap();
+        assert_eq!((rollback["status"].as_str(), rollback["skills"][0].as_str()), (Some("pending"), Some("restore-fixture")));
         let review = propose("rejection-fixture");
         let decision = json!({"proposal_id":review.id,"expected_revision":review.revision});
         assert_eq!(call("skill.review.reject", decision).await.unwrap()["status"], "rejected");
@@ -1556,10 +1637,10 @@ mod tests {
             "free_tier.challenge_result", "display.start", "display.lease.acquire",
         ];
         let exercised_with_arguments = [
-            "config.get", "config.set",
+            "config.get", "config.set", "inbox.read",
             "profiles.create", "projects.create", "projects.update", "projects.get",
             "skill.curator.configure", "skill.curator.pin", "skill.curator.restore",
-            "skill.protect", "skill.review.get", "skill.review.approve", "skill.review.reject",
+            "skill.protect", "skill.review.get", "skill.review.approve", "skill.review.reject", "skill.rollback",
         ];
         for method in METHODS.iter().filter(|name| !name.starts_with("session.") && !name.starts_with("rollback.") && !unanswered.contains(name)
             && !exercised_with_arguments.contains(name))

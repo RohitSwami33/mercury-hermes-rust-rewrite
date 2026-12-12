@@ -829,7 +829,17 @@ impl Hermes {
         }
         if portal {
             let width = if fresh { portal_shell::COMPOSER_WIDTH } else { portal_shell::CONVERSATION_WIDTH };
-            if fresh && let Some(greeting) = super::starter::greeting(self) { content = content.push(greeting); }
+            if fresh {
+                match super::starter::greeting(self) {
+                    Some(greeting) => content = content.push(greeting),
+                    // An opened chat whose transcript has not landed yet says so instead of
+                    // drawing the welcome screen over it.
+                    None if self.current.is_some() && !self.fresh_draft && !self.chat.ready =>
+                        content = content.push(container(text("Opening conversation…").size(13)
+                            .color(palette(self.dark).muted)).center_x(Fill)),
+                    None => {}
+                }
+            }
             content = content.push(container(container(self.composer_view()).max_width(width + 32.0)).center_x(Fill));
             if fresh && let Some(ideas) = super::starter::ideas_view(self) { content = content.push(ideas); }
             if fresh { content = content.push(Space::new().height(iced::Length::FillPortion(1))); }
@@ -923,6 +933,24 @@ impl Hermes {
                     }
                     Entry::Assistant { text: body, calls, .. } => {
                         let mut assistant = column![].spacing(12);
+                        if let Some(thinking) = self.chat.thinking.get(&(turn_index, entry_index))
+                            .filter(|thinking| !thinking.trim().is_empty())
+                        {
+                            let open = self.thinking_open.contains(&(turn_index, entry_index));
+                            assistant = assistant.push(
+                                button(row![icon("brain", 12, p.muted), text(if open { "Hide thinking" } else { "Thinking" }).size(11).color(p.muted),
+                                    icon(if open { "chevron-up" } else { "chevron-down" }, 10, p.muted)]
+                                    .spacing(5).align_y(Alignment::Center))
+                                    .padding([2, 0]).style(quiet_button)
+                                    .on_press(Message::ToggleThinking(turn_index, entry_index)));
+                            if open {
+                                assistant = assistant.push(container(
+                                    scrollable(text(thinking.clone()).size(12).color(p.muted).line_height(1.35))
+                                        .height(Length::Fixed(220.0)))
+                                    .padding(Padding { top: 2.0, right: 8.0, bottom: 6.0, left: 10.0 }).width(Fill)
+                                    .style(move |_| panel(p.background, 4.0, Some(p.border))));
+                            }
+                        }
                         if body.is_empty() && calls.is_empty() {
                             assistant = assistant.push(text(if turn.status == Status::Running { "Thinking…" } else { "No text response." }).size(12).color(p.muted));
                         } else if let Some(Some(content)) = self.rendered.get(turn_index).and_then(|r| r.get(entry_index)) {
@@ -972,14 +1000,14 @@ impl Hermes {
                         let state = if failed && *approved { "Failed" } else if *approved { "" } else if imported { "Historical record" } else { "Denied / not run" };
                         let mut header = row![icon("chevron-right", 11, p.muted), icon(if *approved { "check" } else { "close" }, 11, p.muted),
                             text(tool_label(name)).size(11).color(p.muted), text(state).size(10).color(p.muted), Space::new().width(Fill),
-                            button(icon("copy", 11, p.muted)).on_press(Message::Copy(result.clone())).padding(2).style(quiet_button)].spacing(5).align_y(Alignment::Center);
+                            button(icon("copy", 11, p.muted)).on_press(Message::Copy(super::tool_summary::readable(result))).padding(2).style(quiet_button)].spacing(5).align_y(Alignment::Center);
                         if *approved && !failed {
                             if let Some(session_id) = agent_pty_session_id(turn, id, name, result) {
                                 header = header.push(button(text("Open terminal").size(10)).on_press(Message::OpenAgentTerminal(session_id)).padding([3, 7]).style(quiet_button));
                             }
                         }
                         turn_block = turn_block.push(container(column![header,
-                            text(short(result, 1600)).size(11).font(Font::MONOSPACE).color(p.muted)].spacing(5)).padding([4, 12]));
+                            text(short(&super::tool_summary::readable(result), 1600)).size(11).font(Font::MONOSPACE).color(p.muted)].spacing(5)).padding([4, 12]));
                     }
                 }
             }

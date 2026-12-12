@@ -387,33 +387,25 @@ fn an_unsupported_source_is_refused_with_a_reason() {
 #[test]
 fn a_profile_that_keeps_changing_is_refused_with_a_retry() {
     let fixture = profile();
-    let stop = Arc::new(AtomicBool::new(false));
-    let churn = {
-        let stop = stop.clone();
-        let soul = fixture.root.join("SOUL.md");
-        thread::spawn(move || {
-            let mut round = 0usize;
-            while !stop.load(Ordering::SeqCst) {
-                round += 1;
-                fs::write(&soul, "x".repeat(1 + round % 7)).unwrap();
-            }
-        })
-    };
-    let refusals = (0..5)
-        .filter_map(|_| preview_hermes_profile(&fixture.root).err())
-        .map(|error| error.to_string())
-        .collect::<Vec<_>>();
-    stop.store(true, Ordering::SeqCst);
-    churn.join().unwrap();
+    let soul = fixture.root.join("SOUL.md");
+    let mut contents = fs::read(&soul).unwrap();
+    let mut reads = 0;
+    let error = stable_read(
+        || profile_stamps(&fixture.root),
+        || {
+            let preview = read_preview(&fixture.root)?;
+            // Change the file's length between the two stamps on every attempt.
+            contents.push(b'\n');
+            fs::write(&soul, &contents)?;
+            reads += 1;
+            Ok(preview)
+        },
+    )
+    .unwrap_err();
+    assert_eq!(reads, ATTEMPTS);
     assert!(
-        !refusals.is_empty(),
-        "a changing profile was previewed as stable"
-    );
-    assert!(
-        refusals
-            .iter()
-            .all(|error| error.contains("changed during the preview")),
-        "{refusals:?}"
+        error.to_string().contains("changed during the preview"),
+        "{error:#}"
     );
 }
 
@@ -537,6 +529,28 @@ fn small_files_are_read_up_to_the_preview_limit() {
 }
 
 #[test]
+fn the_preview_counts_all_reviewed_attachment_bytes() {
+    let fixture = tempfile::tempdir().unwrap();
+    write(&fixture.path().join("config.yaml"), "{}\n");
+    let folder = fixture.path().join("attachments");
+    fs::create_dir(&folder).unwrap();
+    let max_file = hermes_engine::MAX_ATTACHMENT_BYTES as usize;
+    let count = super::MAX_TRANSCRIPT_BYTES / max_file;
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.resize(max_file, 0);
+    for index in 0..=count {
+        fs::write(folder.join(format!("image-{index:02}.png")), &png).unwrap();
+    }
+
+    let preview = preview_hermes_profile(fixture.path()).unwrap();
+    assert_eq!(preview.attachment_digests.len(), count);
+    let skipped = preview.items.iter()
+        .filter(|item| item.kind == PreviewKind::Attachment && item.disposition == Disposition::Skip)
+        .count();
+    assert_eq!(skipped, 1);
+}
+
+#[test]
 fn a_profile_with_settings_only_previews_without_a_history() {
     let directory = tempfile::tempdir().unwrap();
     write(&directory.path().join("config.yaml"), "{}\n");
@@ -618,7 +632,9 @@ fn conversations_join_only_projects_the_import_keeps() {
     let fixture = profile();
     let parent = fixture.root.parent().unwrap().to_owned();
     let archived = parent.join("work/archived");
+    let unlisted = parent.join("work/unlisted");
     fs::create_dir_all(&archived).unwrap();
+    fs::create_dir_all(&unlisted).unwrap();
     let projects = Connection::open(fixture.root.join("projects.db")).unwrap();
     projects
         .execute(
@@ -628,14 +644,16 @@ fn conversations_join_only_projects_the_import_keeps() {
         .unwrap();
     drop(projects);
     let state = Connection::open(fixture.root.join("state.db")).unwrap();
-    for (id, cwd) in [
-        ("in-archived", archived.join("src")),
-        ("in-missing-folder", parent.join("work/gone/src")),
+    for (id, cwd, hidden) in [
+        ("in-archived", archived.join("src"), false),
+        ("in-missing-folder", parent.join("work/gone/src"), false),
+        ("in-unlisted-folder", unlisted, false),
+        ("hidden-with-missing-folder", parent.join("work/gone"), true),
     ] {
         state
             .execute(
-                "INSERT INTO sessions(id, source, title, cwd, started_at) VALUES (?1, 'cli', 'Chat', ?2, 3.0)",
-                params![id, cwd.display().to_string()],
+                "INSERT INTO sessions(id, source, title, cwd, hidden, started_at) VALUES (?1, 'cli', 'Chat', ?2, ?3, 3.0)",
+                params![id, cwd.display().to_string(), hidden],
             )
             .unwrap();
     }
@@ -649,6 +667,11 @@ fn conversations_join_only_projects_the_import_keeps() {
             Some("conversation"),
             "{id}"
         );
+    }
+    for id in ["in-unlisted-folder", "hidden-with-missing-folder"] {
+        let conversation = item(&preview, &format!("hermes:session:{id}"));
+        assert!(conversation.workspace.is_none(), "{id}: no workspace remap is needed");
+        assert!(!conversation.reason.contains("Remap the unavailable workspace"), "{id}");
     }
 }
 
@@ -747,4 +770,46 @@ fn a_linked_profile_folder_is_not_followed() {
         "{:?}",
         preview.items
     );
+}
+
+#[test]
+fn labs_messaging_integrations_stay_behind_and_say_why() {
+    let fixture = profile();
+    write(
+        &fixture.root.join(".env"),
+        &format!(
+            "DINGTALK_CLIENT_ID={SECRET}\nWECOM_CALLBACK_CORP_ID={SECRET}\nYUANBAO_APP_SECRET={SECRET}\nTELEGRAM_BOT_TOKEN={SECRET}\n"
+        ),
+    );
+    write(
+        &fixture.root.join("config.yaml"),
+        "platforms:\n  yuanbao:\n    home_channel: team\n  telegram:\n    enabled: true\n",
+    );
+    let preview = preview_hermes_profile(&fixture.root).unwrap();
+    for (origin, platform) in [
+        ("hermes:secret:DINGTALK_CLIENT_ID", "DingTalk"),
+        ("hermes:secret:WECOM_CALLBACK_CORP_ID", "WeCom"),
+        ("hermes:secret:YUANBAO_APP_SECRET", "Yuanbao"),
+        ("hermes:platform:yuanbao", "Yuanbao"),
+    ] {
+        let labs = item(&preview, origin);
+        assert_eq!(labs.disposition, Disposition::Skip, "{origin}");
+        assert!(
+            labs.reason
+                .starts_with(&format!("{platform} is an upstream Labs integration")),
+            "{}",
+            labs.reason
+        );
+    }
+    assert_eq!(
+        item(&preview, "hermes:secret:TELEGRAM_BOT_TOKEN").disposition,
+        Disposition::SignIn
+    );
+    assert!(
+        preview
+            .items
+            .iter()
+            .all(|item| item.origin != "hermes:platform:telegram")
+    );
+    assert!(!serde_json::to_string(&preview).unwrap().contains(SECRET));
 }

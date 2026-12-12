@@ -1168,6 +1168,113 @@ async fn provider_fallback_uses_the_same_prompt_and_ordered_tools() {
 }
 
 #[tokio::test]
+async fn a_tool_free_channel_can_use_a_fallback_without_tools() {
+    hermes_cliproxyapi_plugin::register();
+    async fn model(State(seen): State<Requests>, Json(body): Json<Value>) -> Response {
+        let fallback = body["model"] == "secondary";
+        seen.lock().unwrap().push(body);
+        if !fallback {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(axum::http::header::RETRY_AFTER, "60")],
+                "Fixture rate limit",
+            ).into_response();
+        }
+        model_reply(json!({"content":"Finished on fallback"}), "stop")
+    }
+
+    let profile = tempdir().unwrap();
+    hermes_engine::settings::ProfileSettings::update(profile.path(), json!({
+        "fallback_providers":[{"provider":"chat","model":"secondary"}],
+    }).as_object().unwrap()).unwrap();
+    let seen = Requests::default();
+    let app = Router::new()
+        .route("/v1/models", axum::routing::get(|| async { Json(json!({"data":[
+            {"id":"primary","owned_by":"fixture"},
+            {"id":"vision-primary","owned_by":"fixture","modalities":{"input":["text","image"]}},
+            {"id":"secondary","owned_by":"fixture","modalities":{"input":["text"]},
+             "capabilities":{"tools":{"supported":false}}}
+        ]})) }))
+        .route("/v1/chat/completions", post(model)).with_state(seen.clone());
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let config = Config {
+        kind: hermes_engine::ProviderKind::CliProxyApi,
+        model: "primary".into(), api_key: "fixture-token".into(),
+        base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
+        ..Default::default()
+    };
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+    let models = hermes_engine::models::discover(config.clone()).await.unwrap();
+    let secondary = models.iter().find(|row| row.id == "secondary").unwrap();
+    assert_eq!(secondary.supports_tools, Some(false));
+    assert_eq!(secondary.supports_vision, Some(false));
+
+    let (tx, _rx) = async_channel::unbounded();
+    let mut session = Session::open_channel(&profile.path().join("channel"), profile.path()).unwrap();
+    session.turn(config.clone(), "Return text".into(), tx.clone(), CancellationToken::new()).await.unwrap();
+    assert_eq!(session.history().turns[0].status, Status::Complete);
+    assert_eq!(session.history().turns[0].model, "secondary");
+    let text_requests = std::mem::take(&mut *seen.lock().unwrap());
+    assert_eq!(text_requests.first().unwrap()["model"], "primary");
+    assert_eq!(text_requests.last().unwrap()["model"], "secondary");
+    assert!(text_requests.iter().all(|body| body["tools"].as_array().is_none_or(Vec::is_empty)));
+
+    let mut native = Session::open_for_profile(&profile.path().join("native"), None, profile.path()).unwrap();
+    native.turn(config.clone(), "Use a tool if needed".into(), tx.clone(), CancellationToken::new()).await.unwrap();
+    assert!(matches!(
+        &native.history().turns[0].status,
+        Status::Failed(reason) if reason.contains("Provider requested a wait")
+            && reason.contains("does not advertise tool calling"),
+    ));
+    assert!(seen.lock().unwrap().is_empty());
+
+    let mut tool_channel = Session::open_channel(&profile.path().join("tool-channel"), profile.path()).unwrap();
+    let controls = hermes_engine::TurnControls { channel_tools: true, ..Default::default() };
+    tool_channel.run_controlled_turn(
+        config.clone(), Default::default(), "Use a tool if needed".into(), vec![],
+        tx.clone(), CancellationToken::new(), controls,
+    ).await.unwrap();
+    assert!(matches!(
+        &tool_channel.history().turns[0].status,
+        Status::Failed(reason) if reason.contains("Provider requested a wait")
+            && reason.contains("does not advertise tool calling"),
+    ));
+    assert!(seen.lock().unwrap().is_empty());
+
+    let image_dir = profile.path().join("image-channel");
+    let mut image_session = Session::open_channel(&image_dir, profile.path()).unwrap();
+    let png = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    ).unwrap();
+    let image = hermes_engine::Attachment::capture_bytes(&image_dir, "fixture.png".into(), &png).unwrap();
+    let image_config = Config { model: "vision-primary".into(), ..config };
+    image_session.turn_with_attachments(
+        image_config.clone(), "Inspect the image".into(), vec![image.clone()], tx.clone(), CancellationToken::new(),
+    ).await.unwrap();
+    assert!(matches!(
+        &image_session.history().turns[0].status,
+        Status::Failed(reason) if reason.contains("does not advertise image input"),
+    ));
+    let image_requests = std::mem::take(&mut *seen.lock().unwrap());
+    assert!(image_requests.iter().any(|body| body["messages"].to_string().contains("data:image/png")));
+    assert!(image_requests.iter().all(|body| body["model"] == "vision-primary"));
+
+    // The previous response left this route in cooldown. Mercury checks the
+    // attachment before it can pick a fallback at the start of the next turn.
+    image_session.turn_with_attachments(
+        image_config, "Check the image again".into(), vec![image], tx, CancellationToken::new(),
+    ).await.unwrap();
+    assert!(matches!(
+        &image_session.history().turns[1].status,
+        Status::Failed(reason) if reason.contains("Provider requested a wait")
+            && reason.contains("does not advertise image input"),
+    ));
+    assert!(seen.lock().unwrap().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
 async fn fallback_preflights_the_smaller_reported_context_window() {
     async fn model(State(requests): State<Requests>, Json(body): Json<Value>) -> Response {
         let summary = body["messages"][0]["content"].as_str().unwrap().starts_with("You compress");

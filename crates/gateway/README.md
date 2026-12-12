@@ -256,8 +256,8 @@ Issue a hosted lease ticket with `OwnerConnection::mint_hosted_room`. Use `peer.
 | `provider.get` | Read the active provider's base URL, model, key-presence flag, kind, saved native route (`protocol`, `api_base_url`, `reasoning_field`, `reasoning_efforts`), and for Command Code the `zdr` posture, plus source (`profile` or `environment`). The key is never returned. |
 | `provider.set` | Replace the active provider with `{base_url, model, api_key?, kind?, protocol?, api_base_url?, reasoning_field?, reasoning_efforts?, zdr?}`. Omitting `api_key` keeps the saved key when the endpoint is unchanged. Omitting the native route fields clears them; `protocol` is accepted only for `opencode_go` or `commandcode`, and `zdr` (default on) is accepted only for `commandcode`. Requires the local owner or deployment token; password/OAuth sessions get `permission_denied`. Refuses with `provider_busy` while a turn or scheduled work is active. The change applies to new and idle sessions without a restart and is persisted for the next start. |
 | `cron.trigger` | Start a saved job by `job_id` and `request_id`. Retrying the same request ID returns the same run, including its computation and channel delivery status. |
-| `config.get`, `config.show` | Read profile settings. `config.get` takes a dotted `key` (or `path`) and returns `{key, value}`; the two top-level fallback fields (`fallback_providers`, `delegation_fallback_providers`) read as `null` when unset because serialization omits them; other nested fields omitted when unset, and unknown keys, are invalid params. `config.show` lists the profile section as rows. Member peers may read only `memory_provider`, `checkpoints_enabled`, `redact_secrets`, `auto_archive`, and `auto_archive_days`. |
-| `config.set` | Set one profile setting by dotted `key` with `value`, edited under the settings file lock from freshly loaded values so concurrent sibling-key writes both survive. Returns `{key, value}` as saved. Setting a field to `null` clears it (supported clears acknowledge `{value: null}` even when the cleared leaf is omitted from serialization); unknown or misspelled nested leaves error instead of silently dropping. `model` and `full` are refused. Private profile client only. |
+| `config.get`, `config.show` | Read profile settings. `config.get` takes a dotted `key` (or `path`) and returns `{key, value}`; the top-level `fallback_providers`, `delegation_fallback_providers` and `provider_routing` fields read as `null` when unset; other nested fields omitted when unset, and unknown keys, are invalid params. `config.show` lists the profile section as rows. Member peers may read only `memory_provider`, `checkpoints_enabled`, `redact_secrets`, `auto_archive`, and `auto_archive_days`. |
+| `config.set` | Set one profile setting by dotted `key` with `value`, edited under the settings file lock from freshly loaded values so concurrent sibling-key writes both survive. Returns `{key, value}` as saved. Setting a field to `null` clears it (supported clears acknowledge `{value: null}` even when the cleared leaf is omitted from serialization); unknown fields anywhere inside a submitted object or list reject the whole edit and preserve the prior settings. `model` and `full` are refused. Private profile client only. |
 | `session.export` | Export one session's transcript. `format` omitted, `null`, empty, `json`, or `snapshot` returns the stock pretty JSON snapshot (the default); `jsonl` returns the same document as one JSON line; `md` or `markdown` renders Markdown. Returns `{session_id, format, filename, content, message_count}` with a `hermes_session_<id>` filename. `redact: true` scrubs credential shapes (secret-named fields and assignments, Bearer and known token prefixes, quoted and JSON-embedded forms) before rendering; this is a disclosed subset of upstream force-mode redaction. |
 | `tools.show` | Inspect built-in tools grouped by toolset section. Optional `name`, `tool`, or `id` selects one tool (unknown names return `not_found`); omitted lists every registered built-in, including `terminal`, `process_manage`, `memory`, `delegate_task`, and `read_channel_attachment`. Rows carry `name`, `description`, the function `parameters` schema, and `enabled` from profile settings. Returns `{sections: [{name, tools}], total}`. |
 
@@ -304,11 +304,13 @@ When a turn reaches inference, `message.complete` and its durable receipt includ
 
 ## Provider routing and recovery
 
-The active conversation, its Python callbacks, and native memory queries carry the selected route together with its group and transport. A saved endpoint ID and credential scope fence queued turns and background copy work. An older CLIProxyAPI submission whose provider binding cannot be recovered needs a fresh submission after the operator selects a provider. Switchboard slots with explicit saved endpoints keep their own bindings.
+The active conversation, its Python callbacks, auxiliary structured completions, delegated children, scheduled runs, and native memory queries carry the selected route together with its group and transport. A saved endpoint ID and credential scope fence queued turns and background copy work. An older CLIProxyAPI submission whose provider binding cannot be recovered needs a fresh submission after the operator selects a provider. Switchboard slots with explicit saved endpoints keep their own bindings.
 
-Mercury can refresh a rejected managed sign-in once. Brief transient failures can retry the pending request once. Rate limits and quota errors can advance to configured fallback routes while Mercury honors the supplied retry deadline. Mercury checks the fallback context window and can summarize earlier turns before sending the conversation to it.
+Each resolved route is classified by wire protocol (`chat_completions`, `responses`, `anthropic_messages`), authentication family (`api_key`, `managed_oauth`, `local`, `plugin_proxy`), and advertised model capabilities (`tools`, `reasoning`, `images`, `structured_output`, `context_window`). Profiles can configure `provider_routing` (`sort`, `only`, `ignore`, `order`, `require_parameters`, `data_collection`, `free_only`, plus spelling-tolerant per-model overrides under `models`). On OpenRouter endpoints, the resolved rule is sent as the `provider` routing object and omitted on Nous Portal and direct providers.
 
-A failure after assistant output preserves the partial reply and settles the turn with an error. Structured continuations retain local tool results when a pending provider request is retried. Embedding work stays within its selected embedding route and dimensions.
+Mercury can refresh a rejected managed sign-in once. Brief transient failures can retry the pending request once. Expired credentials, rate limits, and quota errors advance to configured fallback routes within the selected profile while honoring cooldowns, cost/privacy rules (`free_only`, `data_collection: deny`, `only`, `ignore`), and required model capabilities (`tools`, `images`, `reasoning`, `structured_output`). Free-only fallback requires an advertised free price or a verified OpenRouter free model. When no eligible fallback remains, Mercury surfaces why each candidate was skipped. Mercury checks the fallback context window and can summarize earlier turns before sending the conversation to it.
+
+A failure after assistant output preserves the partial reply and settles the turn with an error. Structured continuations retain local tool results when a pending provider request is retried. Embedding work stays within its selected embedding route and dimensions. Automated fixtures cover Chat Completions, Responses, Anthropic Messages, local, CLIProxyAPI, and OpenRouter/Portal routing separation without live paid accounts; live-account verification is recorded separately in release evidence.
 
 ## Native slash commands
 
@@ -317,6 +319,8 @@ Use `commands.catalog` to discover commands, aliases and argument hints for the 
 Invoke `slash.exec {"command":"/help"}` for text help. Add a command name to describe one action. Pass `session_id` to run a chat command against an attached session. Use `/new` to create and attach a conversation. Chat commands include `/title`, `/model [name] [--provider <provider>]`, `/queue`, `/steer`, `/stop`, and `/approve [id]` or `/deny [id]`. With no ID, approval commands require exactly one pending tool request. Edits with a caller-supplied `request_id` also use the original `expected_revision` and, for model changes, `expected_generation` on retries.
 
 `/cron list` is available to native callers. Adding a routine with `/cron add <schedule> -- <prompt>` and changing routines require the private profile connection, as do changes to `/approvals`. Checkpoint commands require the profile’s checkpoint setting. Restoring checkpoints and compressing history require an idle chat. `/cpa` and `/identity` require their profile features and a private connection with an active local chat. Existing plugin commands use that same attachment policy.
+
+An agent routine can return `[SILENT]` as its final reply to skip delivery. The run completes and keeps its conversation history.
 
 ### Session loops
 
@@ -360,15 +364,25 @@ Event replay uses up to 512 events and 512 KiB per loaded session in the current
 
 The listener loads at most 64 sessions and accepts up to 32 sockets. WebSocket frames and messages are capped at 6 MiB and prompts at 256 KiB. The owner disconnects slow clients when their outgoing queue fills. Disconnect leaves the turn and pending approvals with the owner. Deadlines and explicit interruption still apply. Drain gives admitted work time to settle before the owner saves any remaining interruption or recoverable state and releases ownership. A failed commit leaves the on-disk claim uncertain for recovery.
 
+Every admission records who asked for it: the profile, the session, the workspace, the actor and the execution generation. A tool approval is settled only by a transport that speaks for that actor at the current generation, so another signed-in account, a scoped grant or a read-only peer is refused with `approval_owned_by_another_actor` (or `stale_generation`) and the tool does not run. An operator supervises member, delegated and produced work; a scoped grant settles only what that same grant admitted. [Settlement identity](src/permissions.rs) · [Refusal fixture](src/socket_tests.rs)
+
 The backend roadmap covers wider shared-host profile routing, history workflows, service readiness and owner-backed HTTP APIs. Optional MCP servers connect through the Rust engine. [Backend parity plan](../../BACKEND_PARITY_PLAN.md)
 
 Check [native operations](#supported-operations) and the [parity inventory](../../FEATURE_PARITY.md#gateway-contract-inventory) before relying on a stock method or mutation.
 
 ## Scheduled output
 
-The gateway commits a successful script or agent result to run history before publishing it to the saved channel. The scheduler can resume publication after restart from that record and reuse its outbox intent by run ID.
+The gateway commits a successful script or agent result to run history before publishing it to the saved channel or profile Inbox. The scheduler can resume publication after restart from that record and reuse its outbox intent or Inbox item by run ID.
 
-Run history and native `cron.trigger` results expose `delivery` separately from the computation's `status`. A channel delivery can be `pending`, `queued`, `held`, or `missing_route`. The record includes the route and the outbox intent ID when one exists. Use that ID in `messaging.status` to inspect later transport outcomes.
+Run history and native `cron.trigger` results expose `delivery` separately from the computation's `status`. A channel delivery can be `pending`, `queued`, `held`, or `missing_route`; a profile Inbox delivery moves from `pending` to `delivered`. The record includes the route and the outbox intent ID (or Inbox item ID) when one exists. Use a channel intent ID in `messaging.status` to inspect later transport outcomes.
+
+### Profile Inbox consumer contract
+
+Set `deliver: "inbox"` when creating a scheduled routine (for example via `cron.manage` or `gateway admin routines create`) to publish completed results into the owning profile's durable Inbox in `mercury.db` without sending to external messaging channels. Explicit `channel:<route>` jobs continue to deliver only to their selected channel.
+
+- `inbox.list` accepts `limit` (1–200, default 50) and `offset` (default 0). It returns `{items, unread_count, total_count, offset, next_offset}` newest-first for the served profile. Each item includes `id`, `run_id`, `job_id`, `job_name`, `session_id` (run chat), `routine_session_id` (originating routine chat), `delivered_at`, `preview` (up to 280 characters), `output`, `unread`, and `read_at`.
+- `inbox.read` (`id`, `run_id`, or `session_id`; optional `read` boolean, default `true`) updates the profile's shared read state and returns `{id, run_id, session_id, routine_session_id, unread, read_at}`. Use the run chat's session ID to acknowledge an individual result. Identifiers outside the profile or for a shared routine chat return `not_found`.
+- Native CLI access: `hermes-gateway gateway admin inbox list` and `hermes-gateway gateway admin inbox read --params '{"id":"<run_id>","read":true}'`.
 
 ## Managed skills
 
@@ -378,7 +392,7 @@ The native `skill_manage` tool lists and reads profile-managed skills and stages
 
 In a private native conversation, `/learn <material>` drafts a skill from supplied text and native `@` references on the first line. `/refine [focus]` drafts a lesson from recent completed prompts and replies. Add `--skill <name>` before the material or focus to propose an edit to an active managed skill. The command returns the pending review ID and revision for the existing approval flow.
 
-`gateway skills graph` shows managed revision history, proposal origins, and skill reads. `gateway skills curator status` shows the owner profile’s next pass and last outcome. `curator pause` and `curator resume` control background maintenance. Pin or protect a skill with its current revision to keep it eligible for normal discovery as it ages. `gateway skills restore <name> <revision>` recovers an archived skill with its saved files.
+`gateway skills graph` shows managed revision history, proposal origins, and skill reads. `gateway skills curator status` shows the owner profile’s next pass and last outcome. `curator pause` and `curator resume` control background maintenance. Pin or protect a skill with its current revision to keep it eligible for normal discovery as it ages. `gateway skills restore <name> <revision>` recovers an archived skill with its saved files. `gateway skills rollback <name> <revision>` proposes returning an active skill to the files it held at an earlier revision; like any other change, it waits for review. Mercury keeps a copy of a skill's files each time an approved change alters them, so a rollback can reach any revision approved since then, or the files a skill held just before its first such change.
 
 Use `gateway skills curator consolidate <target> <member>...` to request a model-assisted consolidation of selected eligible skills. Review and approve the pending target edit and any recoverable member archives through the managed skill review flow. The regular idle curator uses deterministic rules.
 
@@ -396,9 +410,21 @@ Run `hermes-gateway gateway skills --help` for rejection and protection commands
 
 Use the private profile client to review a proposal. `skill.review.list` lists pending proposals, and `skill.review.get` takes a `proposal_id` and returns the exact file and state changes. Send its `proposal_id` and the returned `revision` as `expected_revision` to `skill.review.approve` or `skill.review.reject`. Approval applies the entire batch while every target still matches its reviewed base revision.
 
-`skill.protect` takes a skill `name`, its numeric `expected_revision`, and a boolean `protected`. These methods default to the gateway's profile and accept an owned `bot` name to select that bot's profile. The profile database retains approved skills, pending proposals and a bounded history of settled reviews.
+`skill.protect` takes a skill `name`, its numeric `expected_revision`, and a boolean `protected`. `skill.rollback` takes a skill `name` and an earlier numeric `revision`, and returns the pending review. These methods default to the gateway's profile and accept an owned `bot` name to select that bot's profile. The profile database retains approved skills, pending proposals and a bounded history of settled reviews.
 
 ## Headless Telegram
+
+### Tools and approvals
+
+With the profile gateway running, add `--tools` to the configure command to use the native Telegram adapter. This enables tools for the allowlisted direct users. Mercury uses the profile's tool and approval settings. Specify an allowlisted user with `--operator-id` to answer approval requests through Telegram's inline buttons.
+
+```sh
+hermes-gateway gateway telegram configure --tools --data-dir /path/to/profile --bot-token-file /path/to/private-token --allow-id 123456789 --operator-id 123456789
+```
+
+If the legacy bridge has saved polling state for a bot, use a separate bot for the native adapter. Both connections keep their own delivery history. The native adapter polls Telegram and needs a bot without an active webhook.
+
+### Plain-text replies
 
 A native profile can opt in to automatic plain-text replies to unthreaded private DMs from allowlisted Telegram users. Each bot and chat has a durable conversation in that profile. The conversation uses the configured model and profile persona. Incoming text is literal, and these turns have no tools, file or URL expansion, workspace context, plugins, or profile memory.
 
@@ -526,6 +552,28 @@ On a Linux profile host, `display.status` reports whether the bot desktop is ins
 The private profile client can start or stop the screen, fetch a thumbnail, and acquire or release its input lease. Stopping a screen returns control to the agent. Use `display.install` to get the package command for the host. [Bot desktop runtime](../engine/src/bot_desktop.rs)
 
 A build with the `warlock` feature adds the Warlock capability inventory and `/warlock help` for the bundled manual. Each profile can select the matching stdio server through its Warlock configuration. [Warlock profile configuration](../../docs/warlock.md)
+
+## Webhooks
+
+`POST /webhooks/<name>` accepts signed inbound webhook deliveries for the served profile, filters them by event name and optional declarative payload rules, optionally coalesces bursts on the same logical entity, and routes accepted work through the profile's session authority and messaging delivery outbox. Each profile owns its own `webhooks.json` store and signing secrets, so identically named routes on different profiles stay isolated and deliver only to their own configured destination.
+
+Each subscription pins a `signature` scheme (defaulting to `generic`):
+
+- **`generic` (default)**: Hermes 1.0 timestamped V2 (`X-Webhook-Signature-V2` + `X-Webhook-Timestamp`, or `X-Hermes-Signature` + `X-Hermes-Timestamp`) computing HMAC-SHA256 over `<timestamp>.<raw_body>` with a ±300-second replay window, or Standard Webhooks / Svix (`webhook-id`, `webhook-timestamp`, `webhook-signature`, or `svix-*`) computing base64 `v1,<sig>` over `<id>.<timestamp>.<raw_body>`.
+- **`github`**: `X-Hub-Signature-256: sha256=<hex>` over the raw body.
+- **`gitlab`**: constant-time match on `X-Gitlab-Token`, or Standard Webhooks headers when `webhook-signature` is present.
+- **`linear`**: bare hex HMAC-SHA256 in `Linear-Signature` over the raw body.
+
+Requests with an expired or missing timestamp, invalid signature, or a header family that does not match the route's pinned scheme are rejected with HTTP `401` before taking any session lock. Disabled routes return HTTP `404` with no admission. Upstream delivery IDs (`X-GitHub-Delivery`, `X-Gitlab-Event-UUID`, `svix-id`, `webhook-id`, `X-Hermes-Delivery-ID`, `X-Webhook-ID`, `X-Request-ID`) deduplicate retries across restarts so a repeated delivery produces one admitted turn and one routed outbox effect.
+
+### Migrating generic senders from body-only V1
+
+Obsolete generic body-only signatures (`X-Webhook-Signature` or `X-Hermes-Signature` without a timestamp header) are rejected because captured requests remain valid indefinitely. To migrate an existing generic sender:
+
+1. Rotate the route's signing secret in **Connections → Webhooks → Rotate secret** (or via `Library::rotate_webhook_secret`) so any previously captured V1 MACs stop validating immediately.
+2. Compute `timestamp` as current Unix epoch seconds and sign the byte string `<timestamp>.<raw_body>` with HMAC-SHA256 using the new route secret.
+3. Send `X-Webhook-Timestamp: <timestamp>` and `X-Webhook-Signature-V2: <hex_digest>` (or Standard Webhooks `webhook-id`, `webhook-timestamp`, and `webhook-signature: v1,<base64>`), plus a stable delivery ID header such as `webhook-id` or `X-Request-ID` so retries deduplicate cleanly.
+4. For GitHub, GitLab, or Linear senders, open **Connections → Webhooks → Edit signature** on the existing subscription and choose its provider. The route keeps its secret, chat, and delivery history.
 
 ## Verification
 

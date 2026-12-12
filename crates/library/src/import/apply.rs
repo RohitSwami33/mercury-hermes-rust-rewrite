@@ -1,6 +1,9 @@
 //! Applies a reviewed profile preview to a Mercury library: the projects and
-//! conversations it keeps. Other kept items are reported as still pending.
+//! conversations it keeps, its persona and notes, and its skills as reviews.
+//! Other kept items are reported as still pending.
+use super::stage::Staged;
 use super::*;
+use hermes_engine::managed_skills::ReviewSummary;
 
 /// What one profile import brought into the library.
 #[derive(Debug, Clone)]
@@ -8,8 +11,17 @@ pub struct ProfileImportReport {
     /// One native project per kept Hermes project folder, new or reused.
     pub projects: Vec<Project>,
     pub conversations: Vec<ImportReport>,
-    /// Kept items this import does not bring over yet, such as attachments,
-    /// skills and routines. Callers show them so nothing is silently dropped.
+    /// The persona and note files now in the Mercury profile, and skills it
+    /// already held unchanged.
+    pub copied: Vec<PreviewItem>,
+    /// Skills waiting in a managed-skill review. None is used until its review
+    /// is accepted.
+    pub reviews: Vec<(PreviewItem, ReviewSummary)>,
+    /// Routines now in Mercury, paused, with their Mercury ids. The reason
+    /// says what changed, such as a delivery target to choose again.
+    pub routines: Vec<(PreviewItem, String)>,
+    /// Items that need attention, including unlinked attachments, credentials,
+    /// and files requiring a manual merge. Each reason describes the next step.
     pub pending: Vec<PreviewItem>,
 }
 
@@ -25,11 +37,32 @@ impl Library {
         root: &Path,
         reviewed: &ImportPreview,
     ) -> Result<ProfileImportReport> {
+        self.import_hermes_profile_with_workspaces(root, reviewed, &BTreeMap::new())
+    }
+
+    /// Import the reviewed profile with replacement folders for unavailable workspaces.
+    pub fn import_hermes_profile_with_workspaces(
+        &self,
+        root: &Path,
+        reviewed: &ImportPreview,
+        replacements: &BTreeMap<PathBuf, PathBuf>,
+    ) -> Result<ProfileImportReport> {
         let current = preview_hermes_profile(root)?;
         ensure!(
             &current == reviewed,
             "The Hermes profile changed after it was previewed. Review the new preview before importing"
         );
+        let replacements = replacements.iter().map(|(source, target)| {
+            ensure!(
+                !source.is_dir() && kept(&current, PreviewKind::Conversation)
+                    .any(|item| item.workspace.as_ref() == Some(source)),
+                "Only an unavailable workspace from the reviewed plan can be remapped"
+            );
+            let target = target.canonicalize().context("Choose an existing replacement workspace")?;
+            ensure!(target.is_dir(), "The replacement workspace must be a folder");
+            Ok((source.clone(), target))
+        }).collect::<Result<Vec<_>>>()?;
+
         let mut projects = vec![];
         let mut by_folder = HashMap::new();
         for item in kept(&current, PreviewKind::Project) {
@@ -39,7 +72,19 @@ impl Library {
                 projects.push(project);
             }
         }
+        let remapped: HashSet<_> = replacements.iter().map(|(path, _)| path.clone()).collect();
+        for (original, replacement) in replacements {
+            let project = match self.projects()?.into_iter().find(|project| project.path == replacement) {
+                Some(project) => project,
+                None => self.create_project(&replacement, None, false)?,
+            };
+            by_folder.insert(original, project.id.clone());
+            if !projects.iter().any(|existing| existing.id == project.id) {
+                projects.push(project);
+            }
+        }
         let mut conversations = vec![];
+        let mut copied_attachments = HashSet::new();
         let sessions: Vec<&PreviewItem> = kept(&current, PreviewKind::Conversation).collect();
         if !sessions.is_empty() {
             let history = HermesHistory::open(&root.join("state.db"))?;
@@ -53,25 +98,49 @@ impl Library {
                     .as_ref()
                     .and_then(|folder| by_folder.get(folder))
                     .map(String::as_str);
-                conversations.push(self.import_hermes(&history, id, project)?);
+                let (mut report, copied) = self.import_hermes_with_attachments(
+                    &history, id, project, Some(&current.attachment_digests),
+                    item.workspace.as_ref().is_some_and(|folder| remapped.contains(folder)),
+                )?;
+                if project.is_none() && item.workspace.as_ref().is_some_and(|folder| !folder.is_dir()) {
+                    report.warnings.push("Choose a replacement for the unavailable workspace, or continue without a project".to_owned());
+                }
+                copied_attachments.extend(copied);
+                conversations.push(report);
             }
         }
-        let pending = current
-            .items
-            .into_iter()
-            .filter(|item| {
-                item.disposition != Disposition::Skip
-                    && !matches!(
-                        item.kind,
-                        PreviewKind::Project
-                            | PreviewKind::Conversation
-                            | PreviewKind::Continuation
-                    )
-            })
-            .collect();
+        let (mut copied, mut reviews, mut routines, mut pending) = (vec![], vec![], vec![], vec![]);
+        for staged in self.stage_profile_files(root, &current)? {
+            match staged {
+                Staged::Copied(item) => copied.push(item),
+                Staged::Review(item, review) => reviews.push((item, review)),
+                Staged::Routine(item, id) => routines.push((item, id)),
+                Staged::Pending(item) => pending.push(item),
+            }
+        }
+        pending.extend(current.items.into_iter().filter(|item| {
+            if item.kind == PreviewKind::Attachment {
+                return !item.destination.as_ref().is_some_and(|target| copied_attachments.contains(target));
+            }
+            item.disposition != Disposition::Skip
+                && !matches!(
+                    item.kind,
+                    PreviewKind::Project
+                        | PreviewKind::Conversation
+                        | PreviewKind::Continuation
+                        | PreviewKind::Persona
+                        | PreviewKind::Memory
+                        | PreviewKind::Skill
+                        | PreviewKind::Routine
+                        | PreviewKind::Settings
+                )
+        }));
         Ok(ProfileImportReport {
             projects,
             conversations,
+            copied,
+            reviews,
+            routines,
             pending,
         })
     }

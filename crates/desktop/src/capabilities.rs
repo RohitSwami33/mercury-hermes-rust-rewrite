@@ -41,9 +41,9 @@ pub(super) enum Action {
     #[cfg(feature = "warlock")]
     WarlockManual,
     /// Open the review of a catalog row before installing or updating it.
-    PluginReview(String), PluginReviewCancel,
-    /// Install the plugin at the revision the user reviewed: (name, commit).
-    PluginConfirm(String, String),
+    PluginReview(String), PluginReviewCancel, PluginCheckCompatibility,
+    PluginCompatibilityChecked(uuid::Uuid, Result<std::sync::Arc<hermes_engine::plugins::ReviewedCatalogPlugin>, String>),
+    PluginConfirm(uuid::Uuid),
     PluginInstalled(String, Result<String, String>), PluginEnable(String, bool), PluginRemove(String), PluginsInstalledOnly(bool),
     PluginsCheck, PluginsChecked(Result<hermes_engine::plugins::updates::Status, String>),
     LaunchPluginsChecked(Result<hermes_engine::plugins::updates::Status, String>),
@@ -71,8 +71,7 @@ pub(super) struct State {
     sources: Vec<Facet>, categories: Vec<Facet>, plugin_category: Option<String>,
     plugins_installed: Vec<hermes_engine::plugins::Installed>, plugin_catalog: Vec<Plugin>, plugin_updates: hermes_engine::plugins::updates::Status, plugin_checking: bool, plugin_busy: BTreeSet<String>, plugins_installed_only: bool, plugin_pages: Vec<super::plugin_pages::Page>,
     plugin_detail: Option<String>,
-    /// The catalog row under review: its name and the exact commit shown.
-    plugin_review: Option<(String, String)>,
+    plugin_review: Option<PluginReview>,
     plugin_form: std::collections::BTreeMap<String, String>, plugin_clear_secrets: BTreeSet<String>, gateway_plugins: Vec<Value>,
     review: review::State,
     #[cfg(feature = "warlock")]
@@ -310,20 +309,44 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         }
         Action::PluginReview(name) => {
             let Some(plugin) = state.plugin_catalog.iter().find(|p| p.name == name) else { return Task::none() };
-            state.plugin_review = Some((name, plugin.entry.sha.clone()));
+            state.plugin_review = Some(PluginReview::new(plugin.clone()));
             state.error = None;
         }
         Action::PluginReviewCancel => state.plugin_review = None,
-        Action::PluginConfirm(name, sha) => {
-            let Some(root) = root else { return Task::none() };
-            // A refresh may have moved or withdrawn the row while it was on screen.
+        Action::PluginCheckCompatibility => {
+            let (Some(root), Some(review)) = (root, state.plugin_review.as_mut()) else { return Task::none() };
+            if matches!(review.check, Compatibility::Checking | Compatibility::Checked(Ok(_))) {
+                return Task::none();
+            }
+            review.check = Compatibility::Checking;
+            let id = review.id;
+            let entry = review.plugin.entry.clone();
+            return Task::perform(async move {
+                tokio::task::spawn_blocking(move || hermes_engine::plugins::review_catalog_plugin(&root, &entry)
+                    .map(std::sync::Arc::new).map_err(|error| format!("{error:#}")))
+                    .await.unwrap_or_else(|error| Err(error.to_string()))
+            }, move |result| pressed(Action::PluginCompatibilityChecked(id, result)));
+        }
+        Action::PluginCompatibilityChecked(id, result) => {
+            if let Some(review) = state.plugin_review.as_mut().filter(|review| review.id == id)
+                && matches!(review.check, Compatibility::Checking)
+            {
+                review.check = Compatibility::Checked(result);
+            }
+        }
+        Action::PluginConfirm(id) => {
+            let (Some(root), Some(review)) = (root, state.plugin_review.as_ref().filter(|review| review.id == id))
+                else { return Task::none() };
+            let name = review.plugin.name.clone();
+            if state.plugin_busy.contains(&name) { return Task::none(); }
+            // A refresh can change the source, revision or disclosure of the reviewed item.
             state.plugin_catalog = hermes_engine::plugins::updates::catalog(&root);
-            let plugin = match recheck(&state.plugin_catalog, &name, &sha) {
-                Recheck::Reviewed(plugin) => plugin.clone(),
+            let plugin = match recheck(&state.plugin_catalog, &review.plugin) {
+                Recheck::Reviewed(plugin) => plugin,
                 Recheck::Moved(plugin) => {
-                    state.plugin_review = Some((name, plugin.entry.sha.clone()));
+                    state.plugin_review = Some(PluginReview::new(plugin.clone()));
                     state.error = None;
-                    state.notice = Some(format!("The catalog moved {} to a new revision while you were reviewing it. Review it again before installing.", display(plugin)));
+                    state.notice = Some(format!("The catalog changed {} while you were reviewing it. Review the current entry before installing.", display(plugin)));
                     return Task::none();
                 }
                 Recheck::Withdrawn => {
@@ -333,12 +356,13 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
                     return Task::none();
                 }
             };
+            let Compatibility::Checked(Ok(prepared)) = &review.check else { return Task::none() };
+            let prepared = prepared.clone();
             state.plugin_review = None;
-            if !state.plugin_busy.insert(name.clone()) { return Task::none(); }
-            state.error = None; state.notice = Some(format!("Installing {}…", display(&plugin)));
-            let entry = plugin.entry.clone();
+            state.plugin_busy.insert(name.clone());
+            state.error = None; state.notice = Some(format!("Installing {}…", display(plugin)));
             return Task::perform(async move {
-                tokio::task::spawn_blocking(move || hermes_engine::plugins::install(&root, &entry).map(|p| {
+                tokio::task::spawn_blocking(move || prepared.install(&root).map(|p| {
                     let parts = [(!p.servers.is_empty()).then(|| format!("{} MCP server{}", p.servers.len(), if p.servers.len() == 1 { "" } else { "s" })),
                         (!p.skills.is_empty()).then(|| format!("{} skill{}", p.skills.len(), if p.skills.len() == 1 { "" } else { "s" }))];
                     let parts: Vec<String> = parts.into_iter().flatten().collect();
@@ -733,44 +757,79 @@ fn detail<'a>(app: &'a Hermes, id: &'a str) -> Element<'a, Message> {
         .push(actions).push(rule::horizontal(1)).push(meta).push(doc).spacing(14).into()
 }
 
-/// What became of a reviewed catalog row by the time the user confirmed it.
+struct PluginReview {
+    id: uuid::Uuid,
+    plugin: Plugin,
+    check: Compatibility,
+}
+
+impl PluginReview {
+    fn new(plugin: Plugin) -> Self {
+        Self { id: uuid::Uuid::new_v4(), plugin, check: Compatibility::Unchecked }
+    }
+}
+
+enum Compatibility {
+    Unchecked,
+    Checking,
+    Checked(Result<std::sync::Arc<hermes_engine::plugins::ReviewedCatalogPlugin>, String>),
+}
+
 #[derive(Debug, PartialEq)]
 enum Recheck<'a> {
-    /// Still at the reviewed commit.
     Reviewed(&'a Plugin),
-    /// Offered at another commit, which needs its own review.
     Moved(&'a Plugin),
     Withdrawn,
 }
 
-fn recheck<'a>(catalog: &'a [Plugin], name: &str, sha: &str) -> Recheck<'a> {
-    match catalog.iter().find(|plugin| plugin.name == name) {
-        Some(plugin) if plugin.entry.sha == sha => Recheck::Reviewed(plugin),
+fn recheck<'a>(catalog: &'a [Plugin], reviewed: &Plugin) -> Recheck<'a> {
+    match catalog.iter().find(|plugin| plugin.name == reviewed.name) {
+        Some(plugin) if plugin == reviewed => Recheck::Reviewed(plugin),
         Some(plugin) => Recheck::Moved(plugin),
         None => Recheck::Withdrawn,
     }
 }
 
-/// The whole reviewed description and the exact revision, before anything is fetched.
-fn plugin_review<'a>(app: &'a Hermes, name: &'a str, sha: &'a str) -> Element<'a, Message> {
-    let state = &app.capabilities; let p = ui::palette(app.dark);
-    let Some(plugin) = state.plugin_catalog.iter().find(|plugin| plugin.name == name) else { return Space::new().into() };
-    let update = state.plugins_installed.iter().any(|installed| installed.name == name);
+fn plugin_review<'a>(app: &'a Hermes, review: &'a PluginReview) -> Element<'a, Message> {
+    let p = ui::palette(app.dark);
+    let plugin = &review.plugin;
     let source = if plugin.entry.subdir.is_empty() { plugin.entry.repo.clone() } else { format!("{} · {}", plugin.entry.repo, plugin.entry.subdir) };
     let mut body = column![
         text(display(plugin)).size(18).font(ui::medium()),
-        text(format!("Revision {sha}")).size(12).color(p.muted),
+        text(format!("Revision {}", plugin.entry.sha)).size(12).color(p.muted),
         text(source).size(12).color(p.muted),
     ].spacing(8);
     if !plugin.platforms.is_empty() { body = body.push(text(format!("Runs on {}", plugin.platforms.join(", "))).size(12).color(p.muted)); }
     body = body.push(text(if plugin.description.trim().is_empty() { "The catalog gives no description for this plugin.".to_owned() } else { plugin.description.clone() }).size(13));
-    let confirm = text(if update { "Update to this revision" } else { "Install this revision" }).size(12);
+    let check = match &review.check {
+        Compatibility::Unchecked => button(text("Check compatibility").size(12)).on_press(pressed(Action::PluginCheckCompatibility)),
+        Compatibility::Checking => button(text("Checking package…").size(12)),
+        Compatibility::Checked(Err(error)) => {
+            body = body.push(text(error).size(12));
+            button(text("Check again").size(12)).on_press(pressed(Action::PluginCheckCompatibility))
+        }
+        Compatibility::Checked(Ok(prepared)) => {
+            if let Some(areas) = &prepared.unavailable_desktop_areas {
+                body = body.push(text(format!("Unavailable in Mercury: {areas}")).size(12));
+            }
+            button(text(review_install_label(&app.capabilities, plugin)).size(12))
+                .on_press(pressed(Action::PluginConfirm(review.id)))
+        }
+    };
     body = body.push(row![
-        button(confirm).padding([5, 12]).on_press(pressed(Action::PluginConfirm(name.to_owned(), sha.to_owned()))),
+        check.padding([5, 12]),
         Space::new().width(Fill),
         button(text("Cancel").size(12)).padding([5, 10]).style(ui::quiet_button).on_press(pressed(Action::PluginReviewCancel)),
     ].spacing(8).align_y(Alignment::Center));
     container(body).padding(14).width(Fill).style(move |_| ui::panel(p.card, 8.0, Some(p.border))).into()
+}
+
+fn review_install_label(state: &State, plugin: &Plugin) -> &'static str {
+    if state.plugins_installed.iter().any(|installed| installed.name == plugin.name) {
+        "Update to this revision"
+    } else {
+        "Install this revision"
+    }
 }
 
 fn display(plugin: &Plugin) -> String { if plugin.entry.title.is_empty() { plugin.name.clone() } else { plugin.entry.title.clone() } }
@@ -929,7 +988,7 @@ fn plugins(app: &Hermes) -> Element<'_, Message> {
         }
         col = col.push(container(list).padding(14).width(Fill).style(move |_| ui::panel(p.card, 8.0, Some(p.border))));
     }
-    if let Some((name, sha)) = &state.plugin_review { col = col.push(plugin_review(app, name, sha)); }
+    if let Some(review) = &state.plugin_review { col = col.push(plugin_review(app, review)); }
     if let Some(name) = &state.plugin_detail { col = col.push(plugin_detail(app, name)); }
     let mut grid = column![].spacing(12);
     for chunk in rows.iter().take(state.limit).collect::<Vec<_>>().chunks(3) {
@@ -1074,12 +1133,15 @@ mod catalog_tests {
 
     #[test]
     fn a_confirmed_review_installs_only_the_revision_that_was_shown() {
-        let reviewed = 'a'.to_string().repeat(40);
+        let reviewed = row("kit", 'a', "");
         let same = [row("kit", 'a', "")];
-        assert_eq!(recheck(&same, "kit", &reviewed), Recheck::Reviewed(&same[0]));
+        assert_eq!(recheck(&same, &reviewed), Recheck::Reviewed(&same[0]));
         let moved = [row("kit", 'b', "")];
-        assert_eq!(recheck(&moved, "kit", &reviewed), Recheck::Moved(&moved[0]), "a refresh during confirmation goes back to review");
-        assert_eq!(recheck(&[row("other", 'a', "")], "kit", &reviewed), Recheck::Withdrawn);
+        assert_eq!(recheck(&moved, &reviewed), Recheck::Moved(&moved[0]), "a refresh during confirmation goes back to review");
+        let mut disclosure = same.clone();
+        disclosure[0].description = "A new disclosure for the same revision.".into();
+        assert_eq!(recheck(&disclosure, &reviewed), Recheck::Moved(&disclosure[0]));
+        assert_eq!(recheck(&[row("other", 'a', "")], &reviewed), Recheck::Withdrawn);
     }
 
     #[test]
@@ -1096,11 +1158,15 @@ mod catalog_tests {
             // The detail panel's Update opens the review, which names it an update.
             let pressed_update = crate::interaction_tests::click_label(plugin_detail(&app, "kit"), "Update");
             assert!(matches!(pressed_update.as_slice(), [Message::Capability(Action::PluginReview(name))] if name == "kit"), "{pressed_update:?}");
-            let reviewed = crate::interaction_tests::element_texts(plugin_review(&app, "kit", &'b'.to_string().repeat(40)));
-            assert!(reviewed.iter().any(|line| line == "Update to this revision"));
+            let _ = update(&mut app, Action::PluginReview("kit".into()));
+            let reviewed = crate::interaction_tests::element_texts(plugin_review(&app, app.capabilities.plugin_review.as_ref().unwrap()));
+            assert!(reviewed.iter().any(|line| line == "Check compatibility"));
             assert!(reviewed.iter().any(|line| line == "Runs on windows"));
-            let install = crate::interaction_tests::element_texts(plugin_review(&app, "fresh", &'c'.to_string().repeat(40)));
-            assert!(install.iter().any(|line| line == "Install this revision"));
+            assert_eq!(review_install_label(&app.capabilities, &app.capabilities.plugin_review.as_ref().unwrap().plugin), "Update to this revision");
+            let _ = update(&mut app, Action::PluginReview("fresh".into()));
+            let install = crate::interaction_tests::element_texts(plugin_review(&app, app.capabilities.plugin_review.as_ref().unwrap()));
+            assert!(install.iter().any(|line| line == "Check compatibility"));
+            assert_eq!(review_install_label(&app.capabilities, &app.capabilities.plugin_review.as_ref().unwrap().plugin), "Install this revision");
             assert!(install.iter().all(|line| !line.starts_with("Runs on")), "a plugin for every system names none");
 
             app.capabilities.plugin_busy.insert("kit".into());
@@ -1119,20 +1185,35 @@ mod catalog_tests {
             app.capabilities.plugin_catalog = vec![row("fixture-pet", 'c', &disclosure)];
 
             let _ = update(&mut app, Action::PluginReview("fixture-pet".into()));
-            assert_eq!(app.capabilities.plugin_review, Some(("fixture-pet".into(), 'c'.to_string().repeat(40))));
+            let id = app.capabilities.plugin_review.as_ref().unwrap().id;
+            assert_eq!(app.capabilities.plugin_review.as_ref().unwrap().plugin.entry.sha, 'c'.to_string().repeat(40));
             assert!(app.capabilities.plugin_busy.is_empty(), "reviewing installs nothing");
             let shown = crate::interaction_tests::element_texts(plugins(&app));
             assert!(shown.iter().any(|line| line == &disclosure), "the full description is shown");
             assert!(shown.iter().any(|line| line == &format!("Revision {}", 'c'.to_string().repeat(40))));
 
             let _ = update(&mut app, Action::PluginReviewCancel);
-            assert_eq!(app.capabilities.plugin_review, None);
+            assert!(app.capabilities.plugin_review.is_none());
             assert!(app.capabilities.plugin_busy.is_empty(), "cancelling installs nothing");
 
             // The fixture row is not in this profile's catalog on disk: confirming finds it withdrawn.
             let _ = update(&mut app, Action::PluginReview("fixture-pet".into()));
-            let _ = update(&mut app, Action::PluginConfirm("fixture-pet".into(), 'c'.to_string().repeat(40)));
-            assert_eq!(app.capabilities.plugin_review, None);
+            let active = app.capabilities.plugin_review.as_ref().unwrap().id;
+            let _ = update(&mut app, Action::PluginCheckCompatibility);
+            let _ = update(&mut app, Action::PluginCompatibilityChecked(id, Err("Canceled review".into())));
+            assert!(matches!(app.capabilities.plugin_review.as_ref().unwrap().check, Compatibility::Checking));
+            let _ = update(&mut app, Action::PluginCompatibilityChecked(active, Err("Composer buttons are unavailable in Mercury.".into())));
+            let shown = crate::interaction_tests::element_texts(plugins(&app));
+            assert!(shown.iter().any(|line| line == "Composer buttons are unavailable in Mercury."));
+            assert!(shown.iter().all(|line| line != "Install this revision"));
+
+            // A concurrent operation for this plugin leaves the current review available.
+            app.capabilities.plugin_busy.insert("fixture-pet".into());
+            let _ = update(&mut app, Action::PluginConfirm(active));
+            assert_eq!(app.capabilities.plugin_review.as_ref().unwrap().id, active);
+            app.capabilities.plugin_busy.remove("fixture-pet");
+            let _ = update(&mut app, Action::PluginConfirm(active));
+            assert!(app.capabilities.plugin_review.is_none());
             assert!(app.capabilities.plugin_busy.is_empty(), "a withdrawn revision is not installed");
             assert!(app.capabilities.error.as_deref().is_some_and(|error| error.contains("no longer offered")));
         });

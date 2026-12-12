@@ -89,11 +89,11 @@ async fn complete(home: &Path, chat: Option<&ProviderRoute>, kwargs: &Value) -> 
     }
     let inference = CompletionInference::with_route_options(home, chat, &InferenceTarget::Chat, None, options)
         .await.map_err(|_| anyhow::anyhow!("inference_unavailable"))?;
-    let parsed = inference.complete_json(&system, &input, name, schema).await
+    let (parsed, route) = inference.complete_json_with_route(&system, &input, name, schema).await
         .map_err(|_| anyhow::anyhow!("inference_failed"))?;
     ensure!(serde_json::to_vec(&parsed)?.len() <= MAX_INPUT_BYTES, "inference_result_limit");
     Ok(json!({
-        "provider":identity(inference.route()), "model":inference.route().model,
+        "provider":identity(&route), "model":route.model,
         "content_type":"json", "parsed":parsed
     }))
 }

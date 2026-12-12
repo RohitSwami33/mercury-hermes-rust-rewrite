@@ -116,9 +116,13 @@ async fn run_child(
     };
     tokio::pin!(timeout);
     let (config, options, wire) = if let Some(target) = &work.target {
+        let routing = crate::settings::ProfileSettings::load(&parent.profile)
+            .ok()
+            .and_then(|s| s.provider_routing)
+            .unwrap_or_default();
         let mut chain = crate::fallback::Chain::new(
             parent.config.clone(), parent.options.clone(), vec![target.clone()],
-        );
+        ).with_policy(routing);
         let mut tried = Default::default();
         let resolved = tokio::select! {
             biased;
@@ -134,7 +138,8 @@ async fn run_child(
             provider = chain.next(&parent.profile, &mut tried) => provider,
         };
         let Some(provider) = resolved else {
-            fail(progress, format!("Could not resolve delegation route {}", progress.route));
+            let reason = chain.exhaustion_error(anyhow::anyhow!("Could not resolve delegation route {}", progress.route));
+            fail(progress, format!("{reason:#}"));
             return;
         };
         (provider.turn_config(), provider.options().clone(), target.api_mode)

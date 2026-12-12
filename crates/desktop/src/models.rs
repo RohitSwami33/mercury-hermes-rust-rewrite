@@ -998,7 +998,7 @@ impl Hermes {
                         reasoning_field: self.models.options.reasoning_field.clone(),
                         reasoning_efforts: self.models.options.reasoning_efforts.clone(),
                         zdr: self.models.options.zdr,
-                        session_id: String::new(),
+                        ..Default::default()
                     };
                     self.models.save_options(&self.config)
                 })();
@@ -2360,16 +2360,34 @@ mod tests {
     }
 
     #[test]
-    fn resetting_defaults_preserves_the_zdr_choice() {
+    fn saving_and_resetting_model_options_preserves_the_zdr_choice() {
         crate::interaction_tests::isolated_ui_test(|| {
             let (mut app, _) = crate::Hermes::new();
             app.config.kind = ProviderKind::CommandCode;
             app.config.base_url = hermes_engine::COMMANDCODE.into();
+            app.config.model = "fixture".into();
+            app.models.catalog = vec![Model {
+                id: app.config.model.clone(),
+                supported_parameters: vec!["temperature".into()],
+                ..Default::default()
+            }];
+            let directory = tempfile::tempdir().unwrap();
+            app.models.dir = Some(directory.path().to_owned());
+            app.models.options_readable = true;
             app.models.options.zdr = false;
             app.models.temperature = "0.7".into();
             app.models.max_output = "4096".into();
             app.models.reasoning = "high".into();
             app.running = false;
+            let _ = app.update(Message::Models(Action::SaveOptions));
+            assert!(!app.models.options.zdr, "saving model options keeps the user's ZDR choice");
+            assert_eq!(app.models.options.temperature, Some(0.7));
+            let saved: SavedOptions = serde_json::from_slice(
+                &std::fs::read(directory.path().join("model-options.json")).unwrap(),
+            ).unwrap();
+            let entry = saved.entries.iter().find(|entry| entry.model == app.config.model).unwrap();
+            assert!(!entry.options.zdr, "the saved options keep the user's ZDR choice");
+
             let _ = app.update(Message::Models(Action::ResetOptions));
             assert!(!app.models.options.zdr, "a reset keeps the user's ZDR choice");
             assert!(app.models.temperature.is_empty());

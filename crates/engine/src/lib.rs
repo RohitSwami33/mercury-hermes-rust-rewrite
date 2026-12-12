@@ -1,5 +1,5 @@
 mod attachment;
-pub use attachment::Attachment;
+pub use attachment::{Attachment, MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_TOTAL_BYTES};
 /// The largest prompt the gateway admits; generated prompts are built to fit it.
 pub const MAX_PROMPT_BYTES: usize = 262_144;
 mod channel_attachments;
@@ -568,11 +568,36 @@ impl Session {
         let result = hosted_effects::drive(controls.hosted_lease_expires_at_ms, &cancel, async {
             hosted_effects::check()?;
             let original = config.clone();
+            let routing = self.settings.provider_routing.clone().unwrap_or_default();
+            let mut options = options;
+            options.openrouter_provider = routing.openrouter_provider_json(&original.model);
+            let skipped = self.history.summary.as_ref().map_or(0, |s| s.through).min(self.history.turns.len());
+            let history_has_images = self.history.turns[skipped..].iter().any(|turn| {
+                turn.attachments.iter().any(|a| a.media_type.starts_with("image/"))
+                    || turn.entries.iter().any(|entry| matches!(
+                        entry,
+                        Entry::Tool { content: Some(content), .. } if content.has_image()
+                    ))
+            });
+            let tools = !controls.restricted && match self.input {
+                SessionInput::Native => true,
+                SessionInput::Channel => controls.channel_tools
+                    || (controls.clarify && self.settings.tool_enabled("clarify")),
+                SessionInput::TextOnly => false,
+            };
+            let required = fallback::RequiredCapabilities {
+                tools,
+                images: history_has_images,
+                reasoning: options.requires_reasoning(),
+                structured_output: false,
+            };
             let routes = match (controls.model_route_pinned, self.delegation_grant.as_ref().map(subagents::ChildGrant::may_fallback)) {
                 (false, None | Some(true)) => fallback::routes(&self.profile_root, &self.settings, self.child),
                 _ => Vec::new(),
             };
-            let mut fallbacks = fallback::Chain::new(original.clone(), options.clone(), routes);
+            let mut fallbacks = fallback::Chain::new(original.clone(), options.clone(), routes)
+                .with_policy(routing)
+                .with_required(required);
             let mut tried = std::collections::HashSet::new();
             let provider = match Provider::resolve_config(config).await {
                 Ok(config) => {
@@ -597,7 +622,7 @@ impl Session {
                     hosted_effects::check()?;
                     original.validate()?;
                     let Some(next) = fallbacks.next(&self.profile_root, &mut tried).await else {
-                        return Err(error);
+                        return Err(fallbacks.exhaustion_error(error));
                     };
                     let _ = events.try_send(Event::Warning(format!(
                         "Could not sign in to the primary provider. Using fallback model {} for this turn.", next.config().model
@@ -1123,12 +1148,14 @@ impl Session {
                         ).await?;
                     }
                     Err(error) if !streamed && provider::can_fallback(&error) => {
+                        fallbacks.set_tools(!advertised.is_empty());
+                        fallbacks.set_images(messages_have_images(&messages));
                         tried.insert(provider.route_identity());
                         let protected = provider.failed_credentials();
                         let mut exhausted = error;
                         loop {
                             let Some(next) = fallbacks.next(&self.profile_root, &mut tried).await else {
-                                return Err(exhausted);
+                                return Err(fallbacks.exhaustion_error(exhausted));
                             };
                             let next = next.protect_fallback(protected.clone());
                             let route = next.continuation_route();
@@ -1452,10 +1479,11 @@ impl Session {
             result
         };
         let page = skill_page::bound_tool(&call.name, result, &self.settings);
-        let result = match skill_read {
+        let mut result = match skill_read {
             Some(read) => record_delivered_skill_page(&self.profile_root, read, page)?,
             None => page,
         };
+        if approved && let Some(hints) = self.tools.project_hints(&call.arguments) { result.push_str(&hints); }
         self.history.turns[index].entries.push(Entry::Tool { id: call.id, name: call.name, approved, result, content });
         self.publish(events, defer_history)
     }
@@ -1920,6 +1948,30 @@ mod skill_usage_tests {
         let observed = skills.iter().find(|skill| skill["source"] == "external").unwrap();
         assert_eq!(observed["usage"].as_array().unwrap().len(), 2);
     }
+    #[test]
+    fn messages_have_images_detects_prior_user_and_tool_images() {
+        let text_only = vec![json!({"role":"user","content":"hello"})];
+        assert!(!messages_have_images(&text_only));
+        let user_img = vec![
+            json!({"role":"user","content":[{"type":"text","text":"look"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}),
+            json!({"role":"user","content":"follow-up text"}),
+        ];
+        assert!(messages_have_images(&user_img));
+        let tool_img = vec![
+            json!({"role":"tool","tool_call_id":"c1","content":"see media","tool_media":{"parts":[{"type":"media","mime":"image/png","data":"AA=="}]}}),
+        ];
+        assert!(messages_have_images(&tool_img));
+    }
+}
+
+fn messages_have_images(messages: &[Value]) -> bool {
+    messages.iter().any(|msg| {
+        msg["content"].as_array().is_some_and(|parts| {
+            parts.iter().any(|part| matches!(part["type"].as_str(), Some("image_url" | "input_image" | "image")))
+        }) || msg["tool_media"]["parts"].as_array().is_some_and(|parts| {
+            parts.iter().any(|part| part["mime"].as_str().is_some_and(|m| m.starts_with("image/")))
+        })
+    })
 }
 
 async fn request_approval(call: ToolCall, events: &Sender<Event>, timeout:u64) -> Result<bool> {

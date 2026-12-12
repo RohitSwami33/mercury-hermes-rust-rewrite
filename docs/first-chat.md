@@ -101,7 +101,7 @@ If a file has both staged and unstaged edits, open **Review**, select the file, 
 
 ## Find webhook subscriptions
 
-Open **Connections → Webhooks** to see the profile’s subscriptions or create a new one. Choose **Messaging** on the same page to return to the messaging connections.
+Open **Connections → Webhooks** to see the profile’s subscriptions or create a new one. Choose the route's pinned signature scheme (**Generic V2** by default, or **GitHub**, **GitLab**, or **Linear**) and use **Rotate secret** whenever you replace a sender's signing key. Choose **Messaging** on the same page to return to the messaging connections.
 
 ## Voice
 

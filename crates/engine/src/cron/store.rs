@@ -17,7 +17,10 @@ use std::{
 
 const MAX_JOBS: usize = 1000;
 const MAX_RUNS: usize = 5000;
+const MAX_INBOX: usize = 500;
+const MAX_INBOX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
+const RUN_COMPLETION_RESERVE: usize = 64 * 1024;
 #[derive(Debug, Clone)]
 pub struct Store {
     root: PathBuf,
@@ -44,6 +47,8 @@ struct Document {
     jobs: Vec<Job>,
     #[serde(default)]
     runs: Vec<Run>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    inbox: Vec<InboxItem>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_json::Value>,
 }
@@ -57,15 +62,18 @@ impl Document {
             saved.records.iter().filter(|(kind, ..)| kind == wanted)
                 .map(|(.., body)| serde_json::from_str(body)).collect::<serde_json::Result<_>>().context(DAMAGED)
         }
-        Ok(Self { jobs: rows(saved, "job")?, runs: rows(saved, "run")?, extra: serde_json::from_str(&saved.body).context(DAMAGED)? })
+        Ok(Self { jobs: rows(saved, "job")?, runs: rows(saved, "run")?, inbox: rows(saved, "inbox")?, extra: serde_json::from_str(&saved.body).context(DAMAGED)? })
     }
     fn to_saved(&self) -> Result<db::Document> {
-        let mut records = Vec::with_capacity(self.jobs.len() + self.runs.len());
+        let mut records = Vec::with_capacity(self.jobs.len() + self.runs.len() + self.inbox.len());
         for job in &self.jobs {
             records.push(("job".to_owned(), job.id.clone(), serde_json::to_string(job)?));
         }
         for run in &self.runs {
             records.push(("run".to_owned(), run.id.clone(), serde_json::to_string(run)?));
+        }
+        for item in &self.inbox {
+            records.push(("inbox".to_owned(), item.id.clone(), serde_json::to_string(item)?));
         }
         Ok(db::Document { body: serde_json::to_string(&self.extra)?, records })
     }
@@ -248,19 +256,31 @@ impl Store {
         let previously_active: HashSet<_> = document.runs.iter()
             .filter(|run| run.status.live() || run.has_pending_delivery())
             .map(|run| run.id.clone()).collect();
+        let previously_inbox: HashSet<_> = document.inbox.iter()
+            .map(|item| item.id.clone()).collect();
         let value = operation(&mut document)?;
         ensure!(
             document.jobs.len() <= MAX_JOBS && document.runs.len() <= MAX_RUNS + 32,
             "Scheduler store exceeds its limit"
         );
-        // A live execution still needs room for its bounded completion. Once that completion has
-        // become a durable publication receipt, only the final delivery annotation needs reserve.
+        // An Inbox-bound run reserves room for both records while live. Finishing its
+        // output then frees the completion allowance even before the Inbox item is added.
         let reserved: usize = document.runs.iter().map(|run| {
-            if run.status.live() { 64 * 1024 } else if run.has_pending_delivery() { 1024 } else { 0 }
+            if run.status.live() {
+                let inbox = run.gateway_job.as_ref().is_some_and(|job| job.delivers_to_inbox());
+                RUN_COMPLETION_RESERVE * (1 + usize::from(inbox))
+            } else if let Some(delivery) = &run.delivery && delivery.status == DeliveryStatus::Pending {
+                if delivery.route == "inbox" { RUN_COMPLETION_RESERVE } else { 1024 }
+            } else {
+                0
+            }
         }).sum();
         let limit = (MAX_BYTES as usize).saturating_sub(reserved);
         let mut next = document.to_saved()?;
-        let mut excess = saved_size(&next).saturating_sub(limit);
+        let inbox_read_state: HashMap<_, _> = document.inbox.iter()
+            .map(|item| (item.id.as_str(), inbox_read_state_bytes(item))).collect();
+        let read_state_bytes: usize = inbox_read_state.values().sum();
+        let mut excess = saved_size(&next).saturating_sub(read_state_bytes).saturating_sub(limit);
         if excess > 0 {
             let runs: HashMap<_, _> = document.runs.iter().map(|run| (run.id.as_str(), run)).collect();
             next.records.retain(|(kind, id, body)| {
@@ -270,10 +290,32 @@ impl Store {
                 excess = excess.saturating_sub(body.len());
                 false
             });
+            // Evict older Inbox items before shortening or failing when shared store space is tight.
+            next.records.retain(|(kind, id, body)| {
+                if excess == 0 || kind != "inbox" || !previously_inbox.contains(id) { return true; }
+                let output_bytes = body.len().saturating_sub(inbox_read_state[id.as_str()]);
+                excess = excess.saturating_sub(output_bytes);
+                false
+            });
             // Preserve an acknowledged keyed result. Only the result currently being committed
             // may be shortened when old history cannot be evicted.
+            let inbox_by_id: HashMap<_, _> = document.inbox.iter().map(|item| (item.id.as_str(), item)).collect();
             for (kind, id, body) in &mut next.records {
                 if excess == 0 { break; }
+                if kind == "inbox" && !previously_inbox.contains(id) {
+                    if let Some(item) = inbox_by_id.get(id.as_str())
+                        && item.output.len() > 4096
+                    {
+                        const SHORTENED: &str = "… (output shortened)";
+                        const KEEP: usize = 4096 - SHORTENED.len() - 2; // JSON escapes the newline using two bytes.
+                        let mut compact = (*item).clone();
+                        compact.output = format!("{}\n{SHORTENED}", &item.output[..item.output.floor_char_boundary(KEEP)]);
+                        let encoded = serde_json::to_string(&compact)?;
+                        excess = excess.saturating_sub(body.len().saturating_sub(encoded.len()));
+                        *body = encoded;
+                    }
+                    continue;
+                }
                 // A live run that completes in this transaction keeps the existing bounded
                 // completion behavior, even if it gained a Pending publication receipt. A
                 // receipt that was already pending is immutable until it is recorded.
@@ -588,10 +630,10 @@ impl Store {
         self.transaction(|document| {
             let run = document.runs.iter().find(|run| run.id == claim.run.id)
                 .context("Run no longer exists")?;
-            let route = run.gateway_job.as_ref()
+            let deliver = &run.gateway_job.as_ref()
                 .context("Run has no frozen gateway job")?
-                .deliver.strip_prefix("channel:")
-                .filter(|route| !route.is_empty());
+                .deliver;
+            let route = publication_route(deliver);
             let delivery = match publication {
                 Some(delivery) => {
                     ensure!(route == Some(delivery.route.as_str()), "Publication route differs from the frozen job");
@@ -604,6 +646,92 @@ impl Store {
                 }),
             };
             finish(document, &self.owner.id, claim, Outcome::Completed { output }, delivery, now)
+        })
+    }
+    /// Atomically finish an inbox-bound gateway run and publish its single durable Inbox item.
+    pub fn finish_gateway_inbox(&self, claim: &Claim, output: String, now: DateTime<Utc>) -> Result<InboxItem> {
+        ensure!(self.gateway && self.owns_scheduler(), "Gateway scheduler does not own this profile");
+        self.transaction(|document| {
+            let run = document.runs.iter().find(|run| run.id == claim.run.id).context("Run no longer exists")?;
+            let frozen = run.gateway_job.as_ref().context("Run has no frozen gateway job")?.clone();
+            ensure!(frozen.delivers_to_inbox(), "Publication route is not the profile Inbox");
+            let session_id = run.gateway_session.clone();
+            let routine_session_id = run.gateway_routine_session.clone();
+            let item = upsert_inbox_item(
+                &mut document.inbox,
+                &claim.run.id,
+                &frozen,
+                session_id,
+                routine_session_id,
+                &output,
+                now,
+            );
+            let delivery = RunDelivery {
+                route: "inbox".into(),
+                status: DeliveryStatus::Delivered,
+                intent_id: Some(item.id.clone()),
+            };
+            finish(document, &self.owner.id, claim, Outcome::Completed { output }, Some(delivery), now)?;
+            Ok(item)
+        })
+    }
+    /// Publish a completed run whose Inbox delivery was still `Pending` (for example after a crash
+    /// between committing run output and publication). Idempotent by `run_id`.
+    pub fn publish_inbox_delivery(&self, run_id: &str, now: DateTime<Utc>) -> Result<InboxItem> {
+        ensure!(self.gateway && self.owns_scheduler(), "Gateway scheduler does not own this profile");
+        self.transaction(|document| {
+            let run = document.runs.iter_mut().find(|run| run.id == run_id).context("Run no longer exists")?;
+            ensure!(run.owner == self.owner.id && run.gateway_job.is_some(), "Run owner changed");
+            ensure!(run.status == RunStatus::Completed && !run.output.trim().is_empty(), "Run has no successful output");
+            let frozen = run.gateway_job.as_ref().expect("checked above").clone();
+            ensure!(frozen.delivers_to_inbox(), "Run does not target the profile Inbox");
+            let item = upsert_inbox_item(
+                &mut document.inbox,
+                &run.id,
+                &frozen,
+                run.gateway_session.clone(),
+                run.gateway_routine_session.clone(),
+                &run.output,
+                now,
+            );
+            let delivery = run.delivery.as_mut().context("Run has no pending delivery")?;
+            ensure!(delivery.route == "inbox", "Run delivery route is not inbox");
+            delivery.status = DeliveryStatus::Delivered;
+            delivery.intent_id = Some(item.id.clone());
+            Ok(item)
+        })
+    }
+    /// List durable Inbox items newest-first up to `limit`, alongside the total unread count.
+    pub fn inbox_items(&self, limit: usize) -> Result<(Vec<InboxItem>, usize)> {
+        let page = self.inbox_page(limit, 0)?;
+        Ok((page.items, page.unread_count))
+    }
+    /// List a paginated slice of durable Inbox items newest-first so every retained item is reachable.
+    pub fn inbox_page(&self, limit: usize, offset: usize) -> Result<InboxPage> {
+        let mut items = self.read()?.inbox;
+        items.sort_by(|a, b| b.delivered_at.cmp(&a.delivered_at).then_with(|| b.id.cmp(&a.id)));
+        let total_count = items.len();
+        let unread_count = items.iter().filter(|item| item.unread).count();
+        let start = offset.min(total_count);
+        let take = limit.clamp(1, INBOX_LIST_MAX);
+        let page_items: Vec<InboxItem> = items.into_iter().skip(start).take(take).collect();
+        let next_offset = (start + page_items.len() < total_count).then_some(start + page_items.len());
+        Ok(InboxPage { items: page_items, unread_count, total_count, offset: start, next_offset })
+    }
+    /// Mark an Inbox item read or unread by item/run ID or its run's session ID.
+    /// Returns `Ok(None)` when the item does not exist in this profile's Inbox.
+    pub fn set_inbox_read(&self, id: &str, read: bool, now: DateTime<Utc>) -> Result<Option<InboxItem>> {
+        self.transaction(|document| {
+            let Some(item) = document.inbox.iter_mut().find(|item| {
+                item.id == id
+                    || item.run_id == id
+                    || item.session_id.as_deref() == Some(id)
+            }) else {
+                return Ok(None);
+            };
+            item.unread = !read;
+            item.read_at = read.then(|| stamp(now));
+            Ok(Some(item.clone()))
         })
     }
     /// Record the one durable outcome of a pending gateway publication.
@@ -626,11 +754,93 @@ impl Store {
     }
 }
 
+fn publication_route(deliver: &str) -> Option<&str> {
+    if deliver.eq_ignore_ascii_case("inbox") {
+        Some("inbox")
+    } else {
+        deliver.strip_prefix("channel:").filter(|route| !route.is_empty())
+    }
+}
+
+fn upsert_inbox_item(
+    inbox: &mut Vec<InboxItem>,
+    run_id: &str,
+    job: &Job,
+    session_id: Option<String>,
+    routine_session_id: Option<String>,
+    output: &str,
+    now: DateTime<Utc>,
+) -> InboxItem {
+    if let Some(existing) = inbox.iter_mut().find(|item| item.run_id == run_id) {
+        if existing.session_id.is_none() {
+            existing.session_id = session_id;
+        }
+        if existing.routine_session_id.is_none() {
+            existing.routine_session_id = routine_session_id;
+        }
+        return existing.clone();
+    }
+    let job_name = if job.name.trim().is_empty() {
+        job.id.clone()
+    } else {
+        job.name.clone()
+    };
+    let bounded_output = bounded(output, 262144);
+    let preview: String = bounded_output.trim().chars().take(INBOX_PREVIEW_CHARS).collect();
+    let item = InboxItem {
+        id: run_id.to_owned(),
+        run_id: run_id.to_owned(),
+        job_id: job.id.clone(),
+        job_name,
+        session_id,
+        routine_session_id,
+        delivered_at: stamp(now),
+        preview,
+        output: bounded_output,
+        unread: true,
+        read_at: None,
+    };
+    inbox.push(item.clone());
+    retain_inbox_within_budget(inbox, MAX_INBOX, MAX_INBOX_BYTES);
+    item
+}
+
+fn inbox_item_bytes(item: &InboxItem) -> usize {
+    [
+        item.id.len(),
+        item.run_id.len(),
+        item.job_id.len(),
+        item.job_name.len(),
+        item.session_id.as_ref().map_or(0, String::len),
+        item.routine_session_id.as_ref().map_or(0, String::len),
+        item.delivered_at.len(),
+        item.preview.len(),
+        item.output.len(),
+        128,
+    ].into_iter().sum()
+}
+
+/// Allow bounded read receipts in addition to the result budget so opening a retained item does
+/// not evict history. The JSON field and the extra byte in false are included in the allowance.
+fn inbox_read_state_bytes(item: &InboxItem) -> usize {
+    let timestamp = item.read_at.as_ref().map_or(0, |time| time.len() + ",\"read_at\":\"\"".len());
+    (usize::from(!item.unread) + timestamp).min(64)
+}
+
+fn retain_inbox_within_budget(inbox: &mut Vec<InboxItem>, max_items: usize, max_bytes: usize) {
+    let drop_count = inbox.len().saturating_sub(max_items);
+    inbox.drain(..drop_count);
+    let mut total: usize = inbox.iter().map(inbox_item_bytes).sum();
+    while inbox.len() > 1 && total > max_bytes {
+        total = total.saturating_sub(inbox_item_bytes(&inbox.remove(0)));
+    }
+}
+
 fn validate_gateway_delivery(status: DeliveryStatus, intent_id: Option<&str>) -> Result<()> {
     match status {
-        DeliveryStatus::Queued | DeliveryStatus::Held => ensure!(
+        DeliveryStatus::Queued | DeliveryStatus::Delivered | DeliveryStatus::Held => ensure!(
             intent_id.is_some_and(|id| !id.is_empty()),
-            "Queued or held delivery needs an intent ID"
+            "Queued, delivered, or held delivery needs an intent ID"
         ),
         DeliveryStatus::MissingRoute => ensure!(intent_id.is_none(), "Missing route has no delivery intent"),
         DeliveryStatus::Pending => anyhow::bail!("Pending delivery is not a recorded publication"),
@@ -738,7 +948,10 @@ fn build(mut draft: Draft, now: DateTime<Utc>, previous: Option<&Job>) -> Result
     );
     let channel = draft.deliver.strip_prefix("channel:route-")
         .is_some_and(|id| id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()));
-    ensure!(draft.deliver == "local" || channel, "Choose local delivery or a gateway channel route");
+    ensure!(
+        draft.deliver == "local" || draft.deliver == "inbox" || channel,
+        "Choose local delivery, inbox delivery, or a gateway channel route"
+    );
     ensure!(
         draft.grace_minutes.is_none_or(|minutes| minutes <= 1440),
         "Catch-up grace must be between 0 and 1440 minutes"
@@ -1316,5 +1529,302 @@ mod gateway_recovery_tests {
         edited.schedule = "every 2h".into();
         let edited = store.update(&paused.id, edited, now).unwrap();
         assert_eq!((edited.enabled, edited.next_run_at.as_deref()), (false, None));
+    }
+
+    #[test]
+    fn reading_an_item_at_capacity_preserves_both_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let now = Utc::now();
+        let job = store.create(Draft { name: "Fixture".into(), prompt: "Summarize".into(), paused: true, ..Default::default() }, now).unwrap();
+        store.transaction(|doc| {
+            upsert_inbox_item(&mut doc.inbox, "old-result", &job, None, None, "Earlier output", now);
+            upsert_inbox_item(&mut doc.inbox, "new-run", &job, None, None, "Latest output", now);
+            doc.inbox.last_mut().unwrap().id = "new-result".into();
+            doc.extra.insert("fixture_padding".into(), serde_json::json!(""));
+            let remaining = MAX_BYTES as usize - saved_size(&doc.to_saved()?);
+            doc.extra.insert("fixture_padding".into(), serde_json::json!("x".repeat(remaining)));
+            Ok(())
+        }).unwrap();
+
+        let marked = store.set_inbox_read("new-result", true, now).unwrap()
+            .expect("the item ID identifies the result independently of its run ID");
+        assert!(!marked.unread && marked.read_at.is_some());
+        drop(store);
+        let store = Store::open(dir.path()).unwrap();
+        let page = store.inbox_page(2, 0).unwrap();
+        assert_eq!((page.total_count, page.unread_count), (2, 1));
+        assert!(page.items.iter().any(|item| item.id == "old-result" && item.unread && item.output == "Earlier output"));
+        assert!(page.items.iter().any(|item| item.id == "new-result" && !item.unread && item.output == "Latest output"));
+        assert_eq!(store.inbox_page(1, 1).unwrap().next_offset, None);
+        let unmarked = store.set_inbox_read("new-run", false, now).unwrap().unwrap();
+        assert_eq!(unmarked.id, "new-result");
+        assert!(unmarked.unread && unmarked.read_at.is_none());
+    }
+
+    #[test]
+    fn inbox_keeps_items_at_its_exact_budget_and_separates_read_receipts() {
+        let now = Utc::now();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let job = store.create(Draft { prompt: "Summarize".into(), paused: true, ..Default::default() }, now).unwrap();
+        let mut inbox = Vec::new();
+        upsert_inbox_item(&mut inbox, "first", &job, None, None, "Earlier", now);
+        upsert_inbox_item(&mut inbox, "second", &job, None, None, "Latest", now);
+        let budget = inbox.iter().map(inbox_item_bytes).sum();
+        assert_eq!(inbox_read_state_bytes(&inbox[0]), 0);
+        let unread = serde_json::to_string(&inbox[0]).unwrap().len();
+        inbox[0].unread = false;
+        inbox[0].read_at = Some(stamp(now));
+        let read = serde_json::to_string(&inbox[0]).unwrap().len();
+        assert_eq!(inbox_read_state_bytes(&inbox[0]), read - unread);
+        retain_inbox_within_budget(&mut inbox, 2, budget);
+        assert_eq!(inbox.len(), 2);
+        upsert_inbox_item(&mut inbox, "third", &job, None, None, "Newest", now);
+        retain_inbox_within_budget(&mut inbox, 1, usize::MAX);
+        assert_eq!(inbox.len(), 1);
+        retain_inbox_within_budget(&mut inbox, 1, 0);
+        assert_eq!(inbox.len(), 1, "the newest item survives an exhausted byte budget");
+        assert_eq!(inbox[0].id, "third");
+    }
+
+    #[test]
+    fn scheduled_channel_delivery_requires_a_complete_route_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let now = Utc::now();
+        for invalid in ["a".repeat(63), "z".repeat(64)] {
+            let draft = Draft {
+                prompt: "Summarize".into(), paused: true, deliver: format!("channel:route-{invalid}"),
+                ..Default::default()
+            };
+            assert!(store.create(draft, now).is_err());
+        }
+    }
+
+    #[test]
+    fn shared_inbox_quota_evicts_prior_results_before_shortening_a_new_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let now = Utc::now();
+        let job = store.create(Draft { prompt: "Summarize".into(), paused: true, ..Default::default() }, now).unwrap();
+        assert!(!job.delivers_to_inbox());
+        store.transaction(|doc| {
+            upsert_inbox_item(&mut doc.inbox, "older", &job, None, None, &"first".repeat(3000), now);
+            upsert_inbox_item(&mut doc.inbox, "retained", &job, None, None, "Retained result", now + Duration::seconds(1));
+            doc.extra.insert("fixture_padding".into(), serde_json::json!(""));
+            let remaining = MAX_BYTES as usize - saved_size(&doc.to_saved()?);
+            doc.extra.insert("fixture_padding".into(), serde_json::json!("x".repeat(remaining)));
+            Ok(())
+        }).unwrap();
+        store.transaction(|doc| {
+            upsert_inbox_item(&mut doc.inbox, "latest", &job, None, None, "Complete result", now + Duration::seconds(2));
+            Ok(())
+        }).unwrap();
+        let items = store.inbox_items(10).unwrap().0;
+        assert_eq!(items.len(), 2, "eviction stops after freeing enough space");
+        assert_eq!(items[0].id, "latest");
+        assert_eq!(items[0].output, "Complete result");
+        assert_eq!(items[1].id, "retained");
+        assert_eq!(items[1].output, "Retained result");
+    }
+
+    #[test]
+    fn shared_inbox_quota_keeps_a_shortened_result_when_history_cannot_make_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let now = Utc::now();
+        let job = store.create(Draft { prompt: "Summarize".into(), paused: true, ..Default::default() }, now).unwrap();
+        let cutoff_result = format!("{}{}", "x".repeat(4064), "\"".repeat(32));
+        let full = store.transaction(|doc| {
+            upsert_inbox_item(&mut doc.inbox, "at-cutoff", &job, None, None, &cutoff_result, now);
+            doc.extra.insert("fixture_padding".into(), serde_json::json!(""));
+            let remaining = MAX_BYTES as usize + 1 - saved_size(&doc.to_saved()?);
+            doc.extra.insert("fixture_padding".into(), serde_json::json!("x".repeat(remaining)));
+            Ok(())
+        });
+        assert!(full.is_err(), "an output at the compaction cutoff remains intact");
+        assert!(store.inbox_items(10).unwrap().0.is_empty());
+        store.transaction(|doc| {
+            doc.extra.insert("fixture_padding".into(), serde_json::json!(""));
+            let remaining = MAX_BYTES as usize - 6144 - saved_size(&doc.to_saved()?);
+            doc.extra.insert("fixture_padding".into(), serde_json::json!("x".repeat(remaining)));
+            Ok(())
+        }).unwrap();
+        store.transaction(|doc| {
+            upsert_inbox_item(&mut doc.inbox, "large-result", &job, None, None, &"内容".repeat(2000), now);
+            Ok(())
+        }).unwrap();
+        let item = store.inbox_items(10).unwrap().0.pop().unwrap();
+        assert_eq!(item.id, "large-result");
+        assert!(item.output.starts_with("内容"));
+        assert!(item.output.ends_with("… (output shortened)"));
+        assert!((4092..=4096).contains(&item.output.len()));
+    }
+
+    #[test]
+    fn tight_store_compacts_a_completing_channel_run_and_keeps_its_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let store = Store::open_gateway(dir.path()).unwrap();
+        let job = store.create(Draft { prompt: "report".into(), deliver: channel(), ..Default::default() }, now).unwrap();
+        let claim = store.claim_gateway_now(&job.id, "script-report", now).unwrap();
+        store.begin(&claim, now).unwrap();
+        store.transaction(|doc| {
+            doc.extra.insert("fixture_padding".into(), serde_json::json!(""));
+            let remaining = MAX_BYTES as usize - RUN_COMPLETION_RESERVE - saved_size(&doc.to_saved()?);
+            doc.extra.insert("fixture_padding".into(), serde_json::json!("x".repeat(remaining)));
+            Ok(())
+        }).unwrap();
+
+        store.finish_gateway_output(&claim, "result".repeat(20_000), now).unwrap();
+        let run = store.runs(&job.id).unwrap().pop().unwrap();
+        assert_eq!(run.status, RunStatus::Completed);
+        assert!(run.has_pending_delivery());
+        assert!(run.output.starts_with("result") && run.output.ends_with("… (output shortened)"));
+    }
+
+    #[test]
+    fn pending_inbox_receipts_keep_space_for_their_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let store = Store::open_gateway(dir.path()).unwrap();
+        let job = store.create(Draft { prompt: "report".into(), deliver: "inbox".into(), ..Default::default() }, now).unwrap();
+        let claim = store.claim_gateway_now(&job.id, "script-report", now).unwrap();
+        store.begin(&claim, now).unwrap();
+        let output = "a".repeat(8192);
+        let fill = |headroom| store.transaction(|doc| {
+            doc.extra.insert("fixture_padding".into(), serde_json::json!(""));
+            let remaining = MAX_BYTES as usize - headroom - saved_size(&doc.to_saved()?);
+            doc.extra.insert("fixture_padding".into(), serde_json::json!("x".repeat(remaining)));
+            Ok(())
+        });
+        assert!(fill(96 * 1024).is_err());
+        fill(128 * 1024).unwrap();
+        store.finish_gateway_output(&claim, output.clone(), now).unwrap();
+        assert!(fill(1024).is_err());
+        fill(64 * 1024).unwrap();
+        store.publish_inbox_delivery(&claim.run.id, now).unwrap();
+        assert_eq!(store.inbox_items(10).unwrap().0[0].output, output);
+    }
+
+    #[test]
+    fn inbox_delivery_publishes_once_recovers_after_restart_and_tracks_read_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let store = Store::open_gateway(dir.path()).unwrap();
+        let job = store.create(Draft { name: "Morning brief".into(), prompt: "summarize".into(), deliver: "inbox".into(), paused: true, ..Default::default() }, now).unwrap();
+        assert!(job.delivers_to_inbox());
+
+        // Interrupt after committing run output and before Inbox publication.
+        let claim = store.claim_gateway_now(&job.id, "pending-inbox", now).unwrap();
+        store.bind_gateway_session(&claim.run.id, "run-chat-1").unwrap();
+        store.bind_gateway_routine(&claim.run.id, "routine-chat-1").unwrap();
+        store.begin(&claim, now).unwrap();
+        store.finish_gateway_output(&claim, "a".repeat(320), now).unwrap();
+        assert!(store.inbox_items(10).unwrap().0.is_empty());
+        drop(store);
+
+        // Restart recovers the pending Inbox publication idempotently.
+        let restarted = Store::open_gateway(dir.path()).unwrap();
+        let claims = restarted.gateway_claims().unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].run.delivery.as_ref().map(|d| (d.route.as_str(), d.status)), Some(("inbox", DeliveryStatus::Pending)));
+        let item = restarted.publish_inbox_delivery(&claim.run.id, now + Duration::seconds(1)).unwrap();
+        assert_eq!(item.run_id, claim.run.id);
+        assert_eq!(item.job_id, job.id);
+        assert_eq!(item.job_name, "Morning brief");
+        assert_eq!(item.session_id.as_deref(), Some("run-chat-1"));
+        assert_eq!(item.routine_session_id.as_deref(), Some("routine-chat-1"));
+        assert_eq!(item.preview.len(), INBOX_PREVIEW_CHARS);
+        assert_eq!(item.output.len(), 320);
+        assert!(item.unread);
+        assert!(restarted.gateway_claims().unwrap().is_empty());
+
+        // Read/unread transitions work by item ID or linked session ID; unknown ID returns None.
+        let read = restarted.set_inbox_read(&item.id, true, now + Duration::seconds(2)).unwrap().unwrap();
+        assert!(!read.unread && read.read_at.is_some());
+        assert_eq!(restarted.inbox_items(10).unwrap().1, 0);
+        // Retrying publication after read never duplicates the item or resets read state.
+        let retried = restarted.publish_inbox_delivery(&claim.run.id, now + Duration::seconds(3)).unwrap();
+        assert_eq!(retried.id, item.id);
+        assert!(!retried.unread);
+        assert_eq!(restarted.inbox_items(10).unwrap().0.len(), 1);
+
+        let unread = restarted.set_inbox_read("run-chat-1", false, now + Duration::seconds(4)).unwrap().unwrap();
+        assert!(unread.unread && unread.read_at.is_none());
+        assert_eq!(restarted.inbox_items(10).unwrap().1, 1);
+        assert!(restarted.set_inbox_read("unknown-id", true, now).unwrap().is_none());
+
+        // Atomic agent finish_gateway_inbox links chats and marks Delivered.
+        let claim2 = restarted.claim_gateway_now(&job.id, "agent-inbox", now + Duration::seconds(5)).unwrap();
+        restarted.bind_gateway_session(&claim2.run.id, "run-chat-2").unwrap();
+        restarted.bind_gateway_routine(&claim2.run.id, "routine-chat-1").unwrap();
+        restarted.begin(&claim2, now + Duration::seconds(5)).unwrap();
+        let item2 = restarted.finish_gateway_inbox(&claim2, "second brief".into(), now + Duration::seconds(6)).unwrap();
+        let (page, unread_total) = restarted.inbox_items(1).unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].id, item2.id, "newest item first");
+        assert_eq!(unread_total, 2, "unread_count covers the full inbox");
+        assert!(restarted.set_inbox_read("routine-chat-1", true, now).unwrap().is_none());
+        assert_eq!(restarted.inbox_items(10).unwrap().1, 2, "the shared routine ID cannot acknowledge either run");
+        let read = restarted.set_inbox_read("run-chat-2", true, now).unwrap().unwrap();
+        assert_eq!(read.id, item2.id);
+        assert!(!read.unread);
+        assert!(validate_gateway_delivery(DeliveryStatus::Delivered, None).is_err());
+        assert!(validate_gateway_delivery(DeliveryStatus::Delivered, Some("id")).is_ok());
+    }
+
+    #[test]
+    fn inbox_byte_retention_and_offset_pagination_keep_store_healthy_and_items_reachable() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let store = Store::open_gateway(dir.path()).unwrap();
+        let job = store.create(Draft { name: "Bulk Digest".into(), prompt: "digest".into(), deliver: "inbox".into(), paused: true, ..Default::default() }, now).unwrap();
+
+        // Insert 205 retained items (> INBOX_LIST_MAX=200) and verify every item is reachable via offset.
+        store.transaction(|doc| {
+            for i in 0..205usize {
+                upsert_inbox_item(
+                    &mut doc.inbox,
+                    &format!("run-{i:03}"),
+                    &job,
+                    None,
+                    None,
+                    &format!("item {i}"),
+                    now + Duration::seconds(i as i64),
+                );
+            }
+            Ok(())
+        }).unwrap();
+        let first = store.inbox_page(INBOX_LIST_MAX, 0).unwrap();
+        assert_eq!((first.items.len(), first.total_count, first.unread_count, first.offset, first.next_offset), (200, 205, 205, 0, Some(200)));
+        assert_eq!(first.items[0].id, "run-204");
+        let second = store.inbox_page(INBOX_LIST_MAX, 200).unwrap();
+        assert_eq!((second.items.len(), second.total_count, second.offset, second.next_offset), (5, 205, 200, None));
+        assert_eq!(second.items.last().unwrap().id, "run-000", "oldest retained item is reachable");
+
+        // Large 256 KiB results evict older Inbox items within MAX_INBOX_BYTES so deliveries never block.
+        let large = "x".repeat(256 * 1024);
+        store.transaction(|doc| {
+            doc.inbox.clear();
+            for i in 0..40usize {
+                upsert_inbox_item(
+                    &mut doc.inbox,
+                    &format!("big-{i:03}"),
+                    &job,
+                    None,
+                    None,
+                    &large,
+                    now + Duration::seconds(1000 + i as i64),
+                );
+            }
+            Ok(())
+        }).unwrap();
+        let big_page = store.inbox_page(INBOX_LIST_MAX, 0).unwrap();
+        assert_eq!(big_page.total_count, 31, "the 8 MiB Inbox keeps 31 full 256 KiB results");
+        assert_eq!(big_page.items[0].id, "big-039", "newest large delivery is retained");
+        let total_bytes: usize = big_page.items.iter().map(inbox_item_bytes).sum();
+        assert!(total_bytes <= MAX_INBOX_BYTES, "inbox stays within byte budget: {total_bytes}");
     }
 }

@@ -430,7 +430,7 @@ enum PinSlot { Before(String), End }
 
 #[derive(Clone)]
 enum Message {
-    Hud(hud::Action), SyncTick, #[cfg(feature = "ui-test")] HudTestInput, WindowClose(iced::window::Id), WindowFrame(window_frame::Action), Account(accounts::Action), OpenInWindow(String), SubagentOpen(Option<String>), QuickEntry(quick_entry::Action), Overlay(overlays::Action), Pet(pets::Action), OpenRoutineChat(String), Cron(CronUi), Webhook(webhooks::Action), Profile(profiles::Action), Starmap(starmap::Action), WindowId(Option<iced::window::Id>), WebviewBounds(Option<iced::Rectangle>), WebviewTick, Slash(slash::Action), Onboarding(onboarding::Action), PortalAccent(shell_art::Accent), PortalBackground(shell_art::Ground), PortalArtwork(shell_art::Artwork), ColorPicker(color_picker::Action), Connection(connections::Action), Tls(tls_prompt::Action), Bot(bots::Action), Reasoning(reasoning::Action), Notification(notifications::Action), Billing(billing::Action), Capability(capabilities::Action), Tray(tray::Action), Starter(starter::Action), UsageStats(usage_stats::Action), UsageFrames(usage_frames::Action), BotScreen(bot_screen::Action),
+    Hud(hud::Action), SyncTick, #[cfg(feature = "ui-test")] HudTestInput, WindowClose(iced::window::Id), WindowFrame(window_frame::Action), Account(accounts::Action), OpenInWindow(String), SubagentOpen(Option<String>), QuickEntry(quick_entry::Action), Overlay(overlays::Action), Pet(pets::Action), OpenRoutineChat(String), Cron(CronUi), Webhook(webhooks::Action), Profile(profiles::Action), Starmap(starmap::Action), WindowId(Option<iced::window::Id>), WebviewBounds(Option<iced::Rectangle>), WebviewTick, Slash(slash::Action), Onboarding(onboarding::Action), PortalAccent(shell_art::Accent), PortalBackground(shell_art::Ground), PortalArtwork(shell_art::Artwork), PortalLayout { classic: bool }, ColorPicker(color_picker::Action), Connection(connections::Action), Tls(tls_prompt::Action), Bot(bots::Action), Reasoning(reasoning::Action), Notification(notifications::Action), Billing(billing::Action), Capability(capabilities::Action), Tray(tray::Action), Starter(starter::Action), UsageStats(usage_stats::Action), UsageFrames(usage_frames::Action), BotScreen(bot_screen::Action),
     Edit(text_editor::Action), Send, Stop,
     Approve(String, u64, bool), Gateway(u64, remote::Update), GatewayPolicy(remote::Route, bool), GatewayOffline(remote::Route), Teams(teams::Action),
     NewChat, SelectChat(String), Search(String), Navigate(Screen), GatewayScope(Option<String>), GatewayQueue(String, String, chat_view::QueueAction),
@@ -467,7 +467,7 @@ enum Message {
     CatalogSessionChanged(u64, String, bool, Result<serde_json::Value, String>),
     RenameFor(String),
     CommandSearch(String), CommandSource(command_center::Source), CommandRefresh, CommandOpenSession(String),
-    ToggleSessionFilter, ArchiveFilter(ArchiveFilter), SessionOrder(session_order::SessionOrder),
+    ToggleSessionFilter, ToggleAgentsMenu, PickAgent(String), ToggleThinking(usize, usize), PasteImageCheck(iced::window::Id), PastedImage(u64, bool, Result<Option<std::path::PathBuf>, String>), ArchiveFilter(ArchiveFilter), SessionOrder(session_order::SessionOrder),
     Statusbar(statusbar::Action),
     Appearance(appearance::Action),
     Tab(tabs::Action),
@@ -503,7 +503,7 @@ impl fmt::Debug for Message {
             Self::Files(_) => "Files", Self::Git(_) => "Git", Self::Import(_) => "Import", Self::Close => "Close",
             Self::SystemTheme(_) => "SystemTheme", Self::SystemThemePoll => "SystemThemePoll", Self::ToggleSidebar => "ToggleSidebar", Self::ToggleChatSearch => "ToggleChatSearch", Self::FlipPanes => "FlipPanes",
             Self::ToggleSettingsNavigation => "ToggleSettingsNavigation",
-            Self::Hud(_)=>"Hud", Self::WindowClose(_)=>"WindowClose", Self::WindowFrame(_)=>"WindowFrame", Self::Account(_)=>"Account", Self::OpenInWindow(_)=>"OpenInWindow", Self::SubagentOpen(_)=>"SubagentOpen", Self::QuickEntry(_)=>"QuickEntry", Self::Overlay(_)=>"Overlay", Self::Pet(_)=>"Pet", Self::OpenRoutineChat(_)=>"OpenRoutineChat", Self::Cron(_)=>"Cron", Self::Webhook(_)=>"Webhook", Self::Profile(_)=>"Profile", Self::Starmap(_)=>"Starmap", Self::WindowId(_)=>"WindowId", Self::WebviewBounds(_)=>"WebviewBounds", Self::WebviewTick=>"WebviewTick", Self::Slash(_)=>"Slash", Self::Onboarding(_)=>"Onboarding", Self::PortalAccent(_)=>"PortalAccent", Self::PortalBackground(_)=>"PortalBackground", Self::ColorPicker(_)=>"ColorPicker", Self::PortalArtwork(_)=>"PortalArtwork", Self::Connection(_)=>"Connection", Self::Tls(_)=>"Tls", Self::Bot(_)=>"Bot", Self::Reasoning(_)=>"Reasoning", Self::Notification(_)=> "Notification", Self::Billing(_)=>"Billing", Self::Capability(_)=>"Capability", Self::Tray(_)=>"Tray", Self::Starter(_)=>"Starter", Self::UsageStats(_)=>"UsageStats", Self::UsageFrames(_)=>"UsageFrames", Self::BotScreen(_)=>"BotScreen", Self::ToggleLayout => "ToggleLayout", Self::ToggleAttach => "ToggleAttach", Self::DragWindow => "DragWindow", Self::SettingsView(_) => "SettingsView", Self::HandoffTick => "HandoffTick", Self::Frame(_) => "Frame", Self::WindowMinimized(..) => "WindowMinimized", Self::SettingsSearch(_) => "SettingsSearch", Self::ProfileSetting(_) => "ProfileSetting",
+            Self::Hud(_)=>"Hud", Self::WindowClose(_)=>"WindowClose", Self::WindowFrame(_)=>"WindowFrame", Self::Account(_)=>"Account", Self::OpenInWindow(_)=>"OpenInWindow", Self::SubagentOpen(_)=>"SubagentOpen", Self::QuickEntry(_)=>"QuickEntry", Self::Overlay(_)=>"Overlay", Self::Pet(_)=>"Pet", Self::OpenRoutineChat(_)=>"OpenRoutineChat", Self::Cron(_)=>"Cron", Self::Webhook(_)=>"Webhook", Self::Profile(_)=>"Profile", Self::Starmap(_)=>"Starmap", Self::WindowId(_)=>"WindowId", Self::WebviewBounds(_)=>"WebviewBounds", Self::WebviewTick=>"WebviewTick", Self::Slash(_)=>"Slash", Self::Onboarding(_)=>"Onboarding", Self::PortalAccent(_)=>"PortalAccent", Self::PortalBackground(_)=>"PortalBackground", Self::ColorPicker(_)=>"ColorPicker", Self::PortalArtwork(_)=>"PortalArtwork", Self::PortalLayout { .. }=>"PortalLayout", Self::Connection(_)=>"Connection", Self::Tls(_)=>"Tls", Self::Bot(_)=>"Bot", Self::Reasoning(_)=>"Reasoning", Self::Notification(_)=> "Notification", Self::Billing(_)=>"Billing", Self::Capability(_)=>"Capability", Self::Tray(_)=>"Tray", Self::Starter(_)=>"Starter", Self::UsageStats(_)=>"UsageStats", Self::UsageFrames(_)=>"UsageFrames", Self::BotScreen(_)=>"BotScreen", Self::ToggleLayout => "ToggleLayout", Self::ToggleAttach => "ToggleAttach", Self::DragWindow => "DragWindow", Self::SettingsView(_) => "SettingsView", Self::HandoffTick => "HandoffTick", Self::Frame(_) => "Frame", Self::WindowMinimized(..) => "WindowMinimized", Self::SettingsSearch(_) => "SettingsSearch", Self::ProfileSetting(_) => "ProfileSetting",
             Self::Terminal(_) => "Terminal", Self::OpenAgentTerminal(_) => "OpenAgentTerminal", Self::Artifacts(_) => "Artifacts",
             Self::ToggleBackdrop => "ToggleBackdrop", Self::BackdropLoaded(_) => "BackdropLoaded", Self::DraftIdle(_) => "DraftIdle", Self::IntroSize(_) => "IntroSize",
             Self::Attachment(_) => "Attachment", Self::Scheduled(_) => "Scheduled", Self::Messaging(_) => "Messaging", Self::LocalGateway(_) => "LocalGateway", Self::Backup(_) => "Backup",
@@ -511,7 +511,7 @@ impl fmt::Debug for Message {
             Self::SessionMenu(_) => "SessionMenu", Self::TogglePin(_) => "TogglePin", Self::ArchiveSession(..) => "ArchiveSession",
             Self::MessageMenu(..) => "MessageMenu", Self::Resend(..) => "Resend", Self::ToggleToolRun(..) => "ToggleToolRun", Self::TogglePinnedSection => "TogglePinnedSection", Self::ToggleAgentChats(_) => "ToggleAgentChats", Self::ToggleFolder(_) => "ToggleFolder",
             Self::ComposerMenu => "ComposerMenu", Self::ComposerCut => "ComposerCut", Self::ComposerCopy => "ComposerCopy", Self::ComposerPaste => "ComposerPaste", Self::ComposerSelectAll => "ComposerSelectAll", Self::PasteIntoComposer(..) => "PasteIntoComposer",
-            Self::CatalogPinned(..) => "CatalogPinned", Self::PinDrag(_) => "PinDrag", Self::FreeTier(action) => return write!(f, "{action:?}"), Self::PinMoved(..) => "PinMoved", Self::CatalogSessionChanged(..) => "CatalogSessionChanged", Self::RenameFor(_) => "RenameFor", Self::ToggleSessionFilter => "ToggleSessionFilter", Self::ArchiveFilter(_) => "ArchiveFilter", Self::SessionOrder(_) => "SessionOrder",
+            Self::CatalogPinned(..) => "CatalogPinned", Self::PinDrag(_) => "PinDrag", Self::FreeTier(action) => return write!(f, "{action:?}"), Self::PinMoved(..) => "PinMoved", Self::CatalogSessionChanged(..) => "CatalogSessionChanged", Self::RenameFor(_) => "RenameFor", Self::ToggleSessionFilter => "ToggleSessionFilter", Self::ToggleAgentsMenu => "ToggleAgentsMenu", Self::PickAgent(_) => "PickAgent", Self::ToggleThinking(..) => "ToggleThinking", Self::PasteImageCheck(..) => "PasteImageCheck", Self::PastedImage(..) => "PastedImage", Self::ArchiveFilter(_) => "ArchiveFilter", Self::SessionOrder(_) => "SessionOrder",
             Self::CommandSearch(_) => "CommandSearch", Self::CommandSource(_) => "CommandSource", Self::CommandRefresh => "CommandRefresh", Self::CommandOpenSession(_) => "CommandOpenSession",
             Self::Statusbar(_) => "Statusbar",
             Self::Appearance(_) => "Appearance",
@@ -557,7 +557,7 @@ struct Hermes {
     models: models::State,
     voice: voice::State,
     draft_files: attachments::DraftFiles,
-    session_menu: Option<String>, composer_menu: bool, message_menu: Option<(u64, usize, usize)>, tool_runs_open: std::collections::HashMap<(u64, usize, usize), bool>, pinned_collapsed: bool, agent_chats_folded: Option<String>, folded_folders: std::collections::BTreeSet<String>, pin_drag: Option<PinReorder>, free_tier: free_tier::State, reveal: motion::Reveal, session_filter_menu: bool, archive_filter: ArchiveFilter, session_order: session_order::SessionOrder, has_archived_sessions: bool, modifiers: keyboard::Modifiers,
+    agents_menu: bool, thinking_open: std::collections::BTreeSet<(usize, usize)>, session_menu: Option<String>, composer_menu: bool, message_menu: Option<(u64, usize, usize)>, tool_runs_open: std::collections::HashMap<(u64, usize, usize), bool>, pinned_collapsed: bool, agent_chats_folded: Option<String>, folded_folders: std::collections::BTreeSet<String>, pin_drag: Option<PinReorder>, free_tier: free_tier::State, reveal: motion::Reveal, session_filter_menu: bool, archive_filter: ArchiveFilter, session_order: session_order::SessionOrder, has_archived_sessions: bool, modifiers: keyboard::Modifiers,
     command_search: String, command_source: command_center::Source, command_sessions: Vec<SessionSummary>, command_error: Option<String>,
     reasoning:reasoning::State, return_to_composer:bool,
     /// Group chat: the members still to reply to the current message, in order.
@@ -618,7 +618,7 @@ impl Hermes {
             models: models::State::default(),
             voice: voice::State::open(),
             draft_files: attachments::DraftFiles::default(),
-            session_menu: None, composer_menu: false, message_menu: None, tool_runs_open: std::collections::HashMap::new(), pinned_collapsed: false, agent_chats_folded: None, folded_folders: Default::default(), pin_drag: None, free_tier: free_tier::State::default(), reveal: motion::Reveal::default(), session_filter_menu: false, archive_filter: ArchiveFilter::Active, session_order: session_order::SessionOrder::default(), has_archived_sessions: false, modifiers: keyboard::Modifiers::default(),
+            agents_menu: false, thinking_open: Default::default(), session_menu: None, composer_menu: false, message_menu: None, tool_runs_open: std::collections::HashMap::new(), pinned_collapsed: false, agent_chats_folded: None, folded_folders: Default::default(), pin_drag: None, free_tier: free_tier::State::default(), reveal: motion::Reveal::default(), session_filter_menu: false, archive_filter: ArchiveFilter::Active, session_order: session_order::SessionOrder::default(), has_archived_sessions: false, modifiers: keyboard::Modifiers::default(),
             command_search: String::new(), command_source: command_center::Source::All, command_sessions: Vec::new(), command_error: None,
             reasoning:reasoning::State::default(), return_to_composer:false, hud: hud::State::default(), sync: sync::State::default(), secondary: false, main_window_ready: false, stream_mode: tokio::sync::watch::channel(stream_pacing::Mode::Visible).0, visibility_revision: 0, minimized: false, accounts: accounts::State::default(), webhooks: webhooks::State::default(), profiles: profiles::State::default(), starmap: starmap::State::default(), subagents: Vec::new(), subagent_open: None, quick_entry: quick_entry::State::default(), overlays: overlays::State::default(), window_frame: window_frame::State::default(), pets: pets::State::default(), cron_ui: CronSidebar { open: true, visible: 3, ..Default::default() }, statusbar: statusbar::State::default(), bots: bots::State::default(), artwork: None, chat_search: false, connections: connections::State::default(), onboarding: onboarding::State::default(), slash: slash::State::default(), webview: webview::Host::default(), plugin_page: None, updates: updates::State::open(), tray: tray::State::load(), starter: starter::State::load(), usage_stats: usage_stats::State::load(), usage_frames: usage_frames::State::load(), bot_screen: bot_screen::State::default(),
             appearance: appearance::State::default(), system_dark: false, color_picker: color_picker::State::default(), portal_dark: false,
@@ -643,7 +643,7 @@ impl Hermes {
                 app.statusbar = statusbar::State::load(library.root());
                 app.bots.refresh(Some(&library));
                 let choices = shell_art::load_choices(library.root());
-                app.artwork = Some(shell_art::chosen_artwork(&choices).unwrap_or_else(|| shell_art::for_launch(library.root())));
+                app.artwork = shell_art::shell_artwork(library.root(), &choices);
                 app.connections = connections::State::load(library.root());
                 // A launch request in the same arguments outranks a sign-in link (handoff_ipc).
                 app.connections.handoff_uri = handoff_ipc::sign_in_argument(std::env::args());
@@ -750,7 +750,19 @@ impl Hermes {
         // The main window's id, for the native preview webview (window::latest can run before it opens).
         let window=iced::window::open_events().map(|id|Message::WindowId(Some(id)));
         let window = if window_frame::INTEGRATED { Subscription::batch([window, window_frame::subscription()]) } else { window };
-        Subscription::batch([if HANDOFF_PRIMARY.load(std::sync::atomic::Ordering::Relaxed) { iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::HandoffTick) } else { Subscription::none() },pin_drag,tab_drag,maintain,memory,clock,preview,window,iced::event::listen_with(notifications::focus),iced::event::listen_with(attachments::drop_event), iced::event::listen_with(palette_keyboard_event), iced::window::close_requests().map(Message::WindowClose), self.quick_entry.subscription(), if self.voice.preferences.wake_word && !self.voice.wake_listening { iced::time::every(std::time::Duration::from_secs(5)).map(|_| Message::Voice(voice::Action::WakeArm)) } else { Subscription::none() }, overlays::subscription(self), iced::event::listen_with(quick_entry_window_event), system_theme, iced::system::theme_changes().map(Message::SystemTheme), self.scheduled.subscription().map(Message::Scheduled), sync::subscription(), if self.reveal.animating() { iced::window::frames().map(Message::Frame) } else { Subscription::none() }, self.hud.subscription().map(Message::Hud), self.free_tier.subscription(self.running), if self.usage_stats.sharing() { iced::time::every(std::time::Duration::from_secs(3600)).map(|_| Message::UsageStats(usage_stats::Action::Due)) } else { Subscription::none() }, usage_frames::subscription(self), if self.updates.at_startup && !self.secondary { iced::time::every(updates::RECHECK).map(|_| Message::Updates(updates::Action::Recheck)) } else { Subscription::none() }, bot_screen::subscription(self)])
+        Subscription::batch([if HANDOFF_PRIMARY.load(std::sync::atomic::Ordering::Relaxed) { iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::HandoffTick) } else { Subscription::none() },pin_drag,tab_drag,maintain,memory,clock,preview,window,iced::event::listen_with(notifications::focus),iced::event::listen_with(attachments::drop_event), iced::event::listen_with(paste_image_event), iced::event::listen_with(palette_keyboard_event), iced::window::close_requests().map(Message::WindowClose), self.quick_entry.subscription(), if self.voice.preferences.wake_word && !self.voice.wake_listening { iced::time::every(std::time::Duration::from_secs(5)).map(|_| Message::Voice(voice::Action::WakeArm)) } else { Subscription::none() }, overlays::subscription(self), iced::event::listen_with(quick_entry_window_event), system_theme, iced::system::theme_changes().map(Message::SystemTheme), self.scheduled.subscription().map(Message::Scheduled), sync::subscription(), if self.reveal.animating() { iced::window::frames().map(Message::Frame) } else { Subscription::none() }, self.hud.subscription().map(Message::Hud), self.free_tier.subscription(self.running), if self.usage_stats.sharing() { iced::time::every(std::time::Duration::from_secs(3600)).map(|_| Message::UsageStats(usage_stats::Action::Due)) } else { Subscription::none() }, usage_frames::subscription(self), if self.updates.at_startup && !self.secondary { iced::time::every(updates::RECHECK).map(|_| Message::Updates(updates::Action::Recheck)) } else { Subscription::none() }, bot_screen::subscription(self)])
+    }
+    /// Read the clipboard's image and attach it. `fallback_to_text` pastes the clipboard's text
+    /// when it holds no image (the menu); the Ctrl+V listener passes false.
+    fn paste_clipboard(&mut self, fallback_to_text: bool) -> Task<Message> {
+        self.composer_menu = false;
+        let epoch = self.run_id;
+        Task::perform(
+            async {
+                tokio::task::spawn_blocking(attachments::clipboard_image).await
+                    .map_err(|e| e.to_string()).and_then(|result| result)
+            },
+            move |result| Message::PastedImage(epoch, fallback_to_text, result))
     }
     fn error(&mut self, text: impl Into<String>) {
         let text = text.into();
@@ -894,7 +906,8 @@ impl Hermes {
         self.history=history;
     }
     fn visible_session(&self, summary: &SessionSummary) -> bool {
-        !(self.fresh_draft && self.current.as_ref().is_some_and(|current| current.id == summary.id))
+        !hides_as_draft(self.fresh_draft, self.chat.is_remote(),
+            self.current.as_ref().is_some_and(|current| current.id == summary.id))
     }
     fn refresh_archived_availability(&mut self) {
         self.has_archived_sessions = self.connections.config.mode == connections::Mode::Local
@@ -1514,17 +1527,53 @@ impl Hermes {
                 self.composer.perform(text_editor::Action::SelectAll);
                 return widget::operation::focus(COMPOSER_ID);
             }
-            Message::ComposerPaste => {
-                self.composer_menu = false;
-                let epoch = self.run_id;
+            // The menu's Paste falls back to text; the Ctrl+V listener does not, because the text
+            // editor already pasted the text itself and a second paste would duplicate it.
+            Message::ComposerPaste => return self.paste_clipboard(true),
+            Message::PasteImageCheck(window) => {
+                // The composer is the only input that takes an image. iced 0.14 exposes no query for
+                // the focused widget, so the guard reads the inputs that can sit in front of it: the
+                // sidebar's search and the rename field keep Ctrl+V as the text editor's paste.
+                if self.webview.window != Some(window) || self.current.is_none()
+                    || self.screen != Screen::Chat || self.chat_search || self.rename.is_some()
+                {
+                    return Task::none();
+                }
+                return self.paste_clipboard(false);
+            }
+            Message::PastedImage(epoch, _, Ok(Some(path))) if epoch == self.run_id => {
+                return self.attachment_action(attachments::Action::Pasted(path));
+            }
+            Message::PastedImage(epoch, true, Ok(None)) if epoch == self.run_id => {
+                // No image on the clipboard: the menu's Paste inserts its text.
                 return iced::clipboard::read().map(move |contents| Message::PasteIntoComposer(epoch, contents));
             }
+            Message::PastedImage(.., Ok(Some(path))) => {
+                // The chat moved on before the clipboard came back: drop the copy it wrote.
+                let _ = std::fs::remove_file(path);
+            }
+            Message::PastedImage(..) => {}
             Message::PasteIntoComposer(epoch, Some(contents)) if epoch == self.run_id => {
                 let edit = self.update_inner(Message::Edit(text_editor::Action::Edit(text_editor::Edit::Paste(std::sync::Arc::new(contents)))));
                 return Task::batch([edit, widget::operation::focus(COMPOSER_ID)]);
             }
             Message::PasteIntoComposer(..) => {}
             Message::ToggleSessionFilter => { self.session_filter_menu = !self.session_filter_menu; self.session_menu = None; }
+            Message::ToggleAgentsMenu => { self.agents_menu = !self.agents_menu; self.session_menu = None; self.session_filter_menu = false; }
+            Message::PickAgent(profile) => {
+                self.agents_menu = false;
+                if self.connections.stock_profile() != profile {
+                    if self.draft_files.pending > 0 {
+                        self.note("Wait for the attachment to finish before switching agents.");
+                        return Task::none();
+                    }
+                    self.connections.select_agent(&profile);
+                    self.refresh_gateway_route();
+                }
+            }
+            Message::ToggleThinking(turn, entry) => {
+                if !self.thinking_open.remove(&(turn, entry)) { self.thinking_open.insert((turn, entry)); }
+            }
             Message::ArchiveFilter(filter) => { self.archive_filter = filter; self.session_filter_menu = false; self.refresh_sessions(); }
             Message::SessionOrder(order) => { self.session_order = order; self.session_filter_menu = false; }
             Message::TogglePin(id) => {
@@ -2298,8 +2347,14 @@ impl Hermes {
             Message::PortalBackground(background) => if let Some(library) = &self.library && let Err(e) = shell_art::choose(library.root(), shell_art::Choice { background: Some(background), ..Default::default() }) { self.error(format!("Could not save the background: {e}")); },
             Message::ColorPicker(action) => return color_picker::update(self, action),
             Message::PortalArtwork(artwork) => {
-                if let Some(library) = &self.library && let Err(e) = shell_art::choose(library.root(), shell_art::Choice { artwork: Some(artwork), ..Default::default() }) { self.error(format!("Could not save the artwork: {e}")); }
+                // Choosing an artwork also leaves the classic layout, which has none.
+                if let Some(library) = &self.library && let Err(e) = shell_art::choose(library.root(), shell_art::Choice { artwork: Some(artwork), classic: Some(false), ..Default::default() }) { self.error(format!("Could not save the artwork: {e}")); }
                 self.artwork = Some(artwork);
+            }
+            Message::PortalLayout { classic } => {
+                let Some(root) = self.library.as_ref().map(|library| library.root().to_path_buf()) else { return Task::none() };
+                if let Err(e) = shell_art::choose(&root, shell_art::Choice { classic: Some(classic), ..Default::default() }) { self.error(format!("Could not save the layout: {e}")); }
+                self.artwork = shell_art::shell_artwork(&root, &shell_art::load_choices(&root));
             }
             Message::ProfileSetting(action)=>return profiles::with_owner(self, |app| profile_settings::update(app,action)),
             Message::Checkpoint(action)=>return checkpoint_ui::update(self,action),
@@ -2410,6 +2465,22 @@ impl Hermes {
 fn palette_keyboard_event(event: iced::Event, status: iced::event::Status, _: iced::window::Id) -> Option<Message> {
     let iced::Event::Keyboard(event) = event else { return None; };
     Some(Message::GlobalKey(event, status))
+}
+
+/// Ctrl+V with an image on the clipboard: an attachment, not text. The text editor owns the key,
+/// so this is only a notification - when the clipboard holds no image it emits nothing and the
+/// editor's own paste stands.
+fn paste_image_event(event: iced::Event, _status: iced::event::Status, window: iced::window::Id) -> Option<Message> {
+    let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { modifiers, key, .. }) = event else { return None };
+    let paste = matches!(&key, iced::keyboard::Key::Character(text) if text.eq_ignore_ascii_case("v"));
+    (paste && modifiers.command() && !modifiers.alt()).then_some(Message::PasteImageCheck(window))
+}
+
+/// Whether a listing row is hidden because it is the open draft. A draft is a local, never-sent
+/// chat: hiding the row you just opened on a remote host reads as the chat vanishing from the
+/// sidebar, and the row is the only way back to it.
+fn hides_as_draft(fresh_draft: bool, remote: bool, current: bool) -> bool {
+    fresh_draft && !remote && current
 }
 
 fn draft_surface(summary: &SessionSummary, history: &History) -> bool {
@@ -2558,5 +2629,282 @@ mod tests {
         let value = serde_json::to_value(Preferences { base_url: "https://example.test/v1".into(), model: "example".into(), kind: ProviderKind::Auto, endpoint: Some("endpoint-1".into()), ..Default::default() }).unwrap();
         assert_eq!(value.as_object().unwrap().len(), 3); assert!(value.get("api_key").is_none());
         assert_eq!(value["endpoint"], "endpoint-1", "the endpoint is named by its id, never its key");
+    }
+}
+
+#[cfg(test)]
+mod sidebar_row_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_local_open_draft_hides_its_own_row() {
+        assert!(hides_as_draft(true, false, true), "a local draft hides its own row");
+        assert!(!hides_as_draft(true, true, true),
+            "a remote chat exists on the host, so opening it never hides its row");
+        assert!(!hides_as_draft(true, false, false), "another chat's row is never hidden");
+        assert!(!hides_as_draft(false, false, true), "no draft, no hiding");
+    }
+
+    #[test]
+    fn opening_a_local_chat_adds_no_row_of_its_own() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let summary = app.library.as_ref().unwrap().create_session(None, Some("Local")).unwrap();
+            app.sessions.clear();
+            app.open_gateway_chat(summary);
+            assert!(app.sessions.is_empty(), "a local chat's row comes from the library: {:?}",
+                app.sessions.iter().map(|row| row.id.as_str()).collect::<Vec<_>>());
+        });
+    }
+
+    #[test]
+    fn an_opened_chat_says_it_is_opening_instead_of_greeting() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            use crate::interaction_tests::element_texts;
+            let (mut app, _boot) = Hermes::new();
+            let summary = app.library.as_ref().unwrap().create_session(None, Some("Opening")).unwrap();
+            app.current = Some(summary);
+            app.screen = Screen::Chat;
+            app.fresh_draft = false;
+            app.chat.ready = false;
+
+            let shown = element_texts(app.view());
+            assert!(shown.iter().any(|text| text == "Opening conversation…"),
+                "an opened chat that has no transcript yet says so: {shown:?}");
+
+            app.chat.ready = true;
+            let shown = element_texts(app.view());
+            assert!(!shown.iter().any(|text| text == "Opening conversation…"),
+                "a ready chat never says it is opening: {shown:?}");
+
+            // With no chat open there is nothing to open: the welcome screen stays.
+            app.current = None;
+            app.chat.ready = false;
+            app.fresh_draft = false;
+            let shown = element_texts(app.view());
+            assert!(!shown.iter().any(|text| text == "Opening conversation…"),
+                "no open chat means no opening line: {shown:?}");
+        });
+    }
+
+    #[test]
+    fn only_thinking_with_text_draws_a_pane() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            use crate::interaction_tests::element_texts;
+            let (mut app, _boot) = Hermes::new();
+            let summary = app.library.as_ref().unwrap().create_session(None, Some("Thinking")).unwrap();
+            app.open_gateway_chat(summary);
+            app.chat.ready = true;
+            app.history.turns.push(hermes_engine::Turn {
+                attachments: vec![], message_times: vec![], prompt: "p".into(), context: String::new(),
+                model: "m".into(), status: hermes_engine::Status::Complete,
+                entries: vec![hermes_engine::Entry::Assistant { text: "the answer".into(), calls: vec![], continuation: None }],
+            });
+            app.rendered = vec![vec![None]];
+
+            app.chat.thinking.insert((0, 0), "   \n".into());
+            let shown = element_texts(app.view());
+            assert!(!shown.iter().any(|text| text == "Thinking"),
+                "blank reasoning draws no pane: {shown:?}");
+
+            app.chat.thinking.insert((0, 0), "planning the answer".into());
+            let shown = element_texts(app.view());
+            assert!(shown.iter().any(|text| text == "Thinking"),
+                "reasoning with text draws its fold: {shown:?}");
+        });
+    }
+
+    #[test]
+    fn a_thinking_fold_toggles_open_and_closed() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let _ = app.update_inner(Message::ToggleThinking(0, 1));
+            assert!(app.thinking_open.contains(&(0, 1)), "the first click opens the fold");
+            let _ = app.update_inner(Message::ToggleThinking(0, 1));
+            assert!(!app.thinking_open.contains(&(0, 1)), "the second closes it");
+        });
+    }
+
+    #[test]
+    fn a_stale_menu_paste_reads_no_text() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let stale = app.run_id.wrapping_add(1);
+            let out = app.update_inner(Message::PastedImage(stale, true, Ok(None)));
+            assert!(iced_runtime::task::into_stream(out).is_none(),
+                "a paste from another chat does not insert its text here");
+        });
+    }
+
+    #[test]
+    fn the_agents_menu_toggles_and_a_pick_switches_the_agent() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            app.connections.config.mode = connections::Mode::Cloud;
+            app.connections.stock_profiles = vec![
+                crate::remote::StockProfile { name: "worker".into(), model: None },
+                crate::remote::StockProfile { name: "other".into(), model: None },
+            ];
+
+            let _ = app.update_inner(Message::ToggleAgentsMenu);
+            assert!(app.agents_menu, "the control opens the menu");
+            let _ = app.update_inner(Message::ToggleAgentsMenu);
+            assert!(!app.agents_menu, "and closes it again");
+
+            let _ = app.update_inner(Message::PickAgent("worker".into()));
+            assert_eq!(app.connections.stock_profile(), "worker", "a pick switches the agent");
+            assert!(!app.agents_menu, "and closes the menu");
+
+            app.draft_files.pending = 1;
+            let epoch = app.run_id;
+            let _ = app.update_inner(Message::PickAgent("other".into()));
+            assert_eq!(app.connections.stock_profile(), "worker");
+            assert_eq!(app.run_id, epoch);
+            assert_eq!(app.draft_files.pending, 1);
+            app.draft_files.pending = 0;
+
+            // Picking the agent that is already selected changes nothing.
+            let _ = app.update_inner(Message::PickAgent("worker".into()));
+            assert_eq!(app.connections.stock_profile(), "worker", "a second pick keeps the selection");
+        });
+    }
+
+    #[test]
+    fn a_fresh_local_draft_hides_only_its_own_row() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let draft = app.library.as_ref().unwrap().create_session(None, Some("Draft")).unwrap();
+            let other = app.library.as_ref().unwrap().create_session(None, Some("Other")).unwrap();
+            app.current = Some(draft.clone());
+            app.fresh_draft = true;
+            assert!(!app.visible_session(&draft), "the open draft's own row is hidden");
+            assert!(app.visible_session(&other), "another chat's row is never hidden");
+            app.fresh_draft = false;
+            assert!(app.visible_session(&draft), "a chat that is not a draft keeps its row");
+        });
+    }
+
+    #[test]
+    fn a_paste_aimed_at_another_input_does_not_read_the_clipboard() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let summary = app.library.as_ref().unwrap().create_session(None, Some("Paste")).unwrap();
+            app.open_gateway_chat(summary);
+            app.screen = Screen::Chat;
+            let main = iced::window::Id::unique();
+            app.webview.window = Some(main);
+            app.composer_menu = true;
+
+            let other = app.update_inner(Message::PasteImageCheck(iced::window::Id::unique()));
+            assert!(iced_runtime::task::into_stream(other).is_none(), "a second window keeps its own paste");
+
+            app.screen = Screen::Provider;
+            let out = app.update_inner(Message::PasteImageCheck(main));
+            assert!(iced_runtime::task::into_stream(out).is_none(), "a different screen keeps its paste even with a chat open");
+            app.screen = Screen::Chat;
+
+            let current = app.current.take();
+            let out = app.update_inner(Message::PasteImageCheck(main));
+            assert!(iced_runtime::task::into_stream(out).is_none(), "an empty chat screen stays idle");
+            app.current = current;
+
+            app.chat_search = true;
+            let out = app.update_inner(Message::PasteImageCheck(main));
+            assert!(iced_runtime::task::into_stream(out).is_none(), "the sidebar's search keeps the paste");
+            assert!(app.composer_menu, "and leaves the composer's menu alone");
+
+            app.chat_search = false;
+            app.rename = Some("Renaming".into());
+            let out = app.update_inner(Message::PasteImageCheck(main));
+            assert!(iced_runtime::task::into_stream(out).is_none(), "a rename keeps the paste");
+
+            app.rename = None;
+            let out = app.update_inner(Message::PasteImageCheck(main));
+            assert!(iced_runtime::task::into_stream(out).is_some(), "the composer's paste reads the clipboard");
+            assert!(!app.composer_menu, "the composer's own menu closes for it");
+        });
+    }
+
+    #[test]
+    fn a_menu_paste_falls_back_to_the_clipboard_text_only_for_the_menu() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let epoch = app.run_id;
+
+            // The menu's Paste asks for the text when the clipboard holds no image ...
+            let out = app.update_inner(Message::PastedImage(epoch, true, Ok(None)));
+            assert!(iced_runtime::task::into_stream(out).is_some(), "the menu's paste reads the clipboard text");
+
+            // ... the composer's Ctrl+V does not: there is nothing to insert, so nothing is read.
+            let out = app.update_inner(Message::PastedImage(epoch, false, Ok(None)));
+            assert!(iced_runtime::task::into_stream(out).is_none(), "a composer paste with no image does nothing");
+        });
+    }
+
+    #[test]
+    fn a_current_paste_keeps_its_copy_for_the_capture() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let summary = app.library.as_ref().unwrap().create_session(None, Some("Paste")).unwrap();
+            app.open_gateway_chat(summary);
+            app.screen = Screen::Chat;
+            app.chat.ready = true;
+            let source = tempfile::tempdir().unwrap();
+            let path = source.path().join("paste.png");
+            std::fs::write(&path, b"png").unwrap();
+
+            let epoch = app.run_id;
+            let _ = app.update_inner(Message::PastedImage(epoch, true, Ok(Some(path.clone()))));
+            assert!(path.exists(), "the capture still has its file");
+            assert_eq!(app.draft_files.pending, 1, "and the capture is counted");
+        });
+    }
+
+    #[test]
+    fn a_paste_that_missed_its_chat_removes_its_copy() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let library = app.library.as_ref().unwrap();
+            let old = library.create_session(None, Some("Old draft")).unwrap();
+            let new = library.create_session(None, Some("New draft")).unwrap();
+            let new_id = new.id.clone();
+            app.open_gateway_chat(old);
+            let stale = app.run_id;
+            app.open_gateway_chat(new);
+            assert_ne!(stale, app.run_id);
+            assert_eq!(app.current.as_ref().unwrap().id, new_id);
+            app.chat.ready = true;
+
+            let source = tempfile::tempdir().unwrap();
+            let path = source.path().join("paste.png");
+            std::fs::write(&path, b"png").unwrap();
+            let out = app.update_inner(Message::PastedImage(stale, true, Ok(Some(path.clone()))));
+            assert!(iced_runtime::task::into_stream(out).is_none(), "the new draft starts no capture");
+            assert_eq!(app.draft_files.pending, 0);
+            assert!(!path.exists(), "the copy leaves with the chat it was pasted into");
+            app.current = None;
+            std::fs::write(&path, b"png").unwrap();
+            let _ = app.update_inner(Message::PastedImage(app.run_id, true, Ok(Some(path.clone()))));
+            assert!(!path.exists(), "a paste without a chat also releases its copy");
+        });
+    }
+
+    #[test]
+    fn ctrl_v_with_an_image_asks_for_the_clipboard_and_other_keys_do_not() {
+        let press = |key: iced::keyboard::Key, modifiers: iced::keyboard::Modifiers| {
+            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key: key.clone(), modified_key: key, physical_key: iced::keyboard::key::Physical::Unidentified(iced::keyboard::key::NativeCode::Unidentified),
+                location: iced::keyboard::Location::Standard, modifiers, text: None, repeat: false,
+            })
+        };
+        let command = iced::keyboard::Modifiers::COMMAND;
+        let source = iced::window::Id::unique();
+        assert!(matches!(
+            paste_image_event(press(iced::keyboard::Key::Character("v".into()), command), iced::event::Status::Ignored, source),
+            Some(Message::PasteImageCheck(window)) if window == source
+        ));
+        assert!(paste_image_event(press(iced::keyboard::Key::Character("c".into()), command), iced::event::Status::Ignored, iced::window::Id::unique()).is_none(), "copy is not a paste");
+        assert!(paste_image_event(press(iced::keyboard::Key::Character("v".into()), iced::keyboard::Modifiers::SHIFT), iced::event::Status::Ignored, iced::window::Id::unique()).is_none(), "a bare v is typing");
+        assert!(paste_image_event(press(iced::keyboard::Key::Character("v".into()), command | iced::keyboard::Modifiers::ALT), iced::event::Status::Ignored, iced::window::Id::unique()).is_none(), "AltGr-less alt+v is not a paste");
     }
 }

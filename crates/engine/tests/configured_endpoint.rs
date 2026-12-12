@@ -61,3 +61,46 @@ fn a_configured_endpoint_accepts_model_selection_and_rejects_instance_edits() {
     }
     assert_eq!(fs::read(document).unwrap(), stored_before);
 }
+
+#[tokio::test]
+async fn completion_identity_uses_the_selected_cliproxyapi_group_and_wire() {
+    use axum::{Json, Router, routing::get};
+    use hermes_engine::{
+        ProviderKind,
+        cliproxyapi::{CliproxyApiOptions, GroupOverride, Wire},
+        inference::{CompletionInference, InferenceTarget},
+    };
+    use serde_json::json;
+
+    hermes_cliproxyapi_plugin::register();
+    let router = Router::new().route("/v1/models", get(|| async {
+        Json(json!({"data":[{"id":"model-b","owned_by":"fixture"}]}))
+    }));
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let profile = tempfile::tempdir().unwrap();
+    let mut options = CliproxyApiOptions::default();
+    options.groups.insert("team".into(), GroupOverride {
+        api_mode: Some(Wire::AnthropicMessages),
+        ..Default::default()
+    });
+    let config = Config {
+        kind: ProviderKind::CliProxyApi,
+        base_url,
+        model: "model-a".into(),
+        api_key: "fixture-key".into(),
+        cliproxyapi: Some(Arc::new(options)),
+        ..Default::default()
+    };
+    EndpointStore::open(&profile.path().join("providers")).unwrap()
+        .save(Some("proxy"), "Proxy", &config).unwrap();
+    let target = InferenceTarget::parse("endpoint:proxy:team").unwrap();
+    let completion = CompletionInference::open(
+        profile.path(), &config, &target, Some("model-b"), None,
+    ).await.unwrap();
+    assert_eq!(completion.route().model, "model-b");
+    assert_eq!(completion.route().group.as_deref(), Some("team"));
+    assert_eq!(completion.route().wire, Some(Wire::AnthropicMessages));
+    server.abort();
+}

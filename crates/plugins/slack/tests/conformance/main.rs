@@ -272,20 +272,17 @@ async fn scheduler_signed_webhook_and_background_use_the_verified_slack_thread()
         })
         .unwrap();
     let body = r#"{"event":"slack-producer-fixture"}"#;
-    let signature = ring::hmac::sign(
-        &ring::hmac::Key::new(ring::hmac::HMAC_SHA256, hook.secret.as_bytes()),
-        body.as_bytes(),
-    );
-    let signed: String = signature
-        .as_ref()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let signed = hermes_library::webhooks::sign_v2(&hook.secret, timestamp, body.as_bytes());
     let http = reqwest::Client::new();
     for _ in 0..2 {
         let response = http
             .post(format!("{}/webhooks/{}", gateway.http_url(), hook.name))
-            .header("x-hermes-signature", &signed)
+            .header("x-webhook-timestamp", timestamp.to_string())
+            .header("x-webhook-signature-v2", &signed)
             .header("x-hermes-delivery-id", "slack-producer-delivery")
             .body(body)
             .send()

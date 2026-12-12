@@ -3,21 +3,23 @@
 //! on or off, see its recent deliveries, open the chat its runs go to.
 use super::{Hermes, Message, ui};
 use crate::appearance::text;
-use hermes_library::webhooks::Webhook;
+use hermes_library::webhooks::{SignatureScheme, Webhook};
 use iced::{Alignment, Color, Element, Fill, Task, widget::{Space, button, column, container, row, scrollable, text_input, toggler}};
 
 #[derive(Debug, Clone)]
 pub(super) enum Action {
-    New, Cancel, Name(String), Description(String), Prompt(String), Events(String), Skills(String), DeliverOnly(bool), Create,
-    Enable(String, bool), Delete(String), ConfirmDelete, OpenChat(String), Copy(String), Search(String), Refresh, DismissCreated,
+    New, Cancel, Name(String), Description(String), Prompt(String), Events(String), Skills(String), Signature(SignatureScheme), DeliverOnly(bool), Create,
+    EditSignature(String), SaveSignature(String, SignatureScheme),
+    Enable(String, bool), RotateSecret(String), Delete(String), ConfirmDelete, OpenChat(String), Copy(String), Search(String), Refresh, DismissCreated,
 }
 
 #[derive(Default)]
 pub(super) struct State {
+    editing_signature: Option<String>,
     form: Option<Form>, created: Option<(String, String)>, deleting: Option<String>, error: Option<String>, search: String, list: Vec<Webhook>,
 }
 #[derive(Default, Clone)]
-struct Form { name: String, description: String, prompt: String, events: String, skills: String, deliver_only: bool }
+struct Form { name: String, description: String, prompt: String, events: String, skills: String, signature: SignatureScheme, deliver_only: bool }
 
 fn split(list: &str) -> Vec<String> { list.split([',', ' ']).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect() }
 
@@ -33,16 +35,28 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         Action::Prompt(v) => if let Some(f) = &mut state.form { f.prompt = v },
         Action::Events(v) => if let Some(f) = &mut state.form { f.events = v },
         Action::Skills(v) => if let Some(f) = &mut state.form { f.skills = v },
+        Action::Signature(v) => if let Some(f) = &mut state.form { f.signature = v },
         Action::DeliverOnly(v) => if let Some(f) = &mut state.form { f.deliver_only = v },
         Action::Create => if let Some(f) = state.form.clone() {
-            let hook = Webhook { name: f.name, description: f.description, prompt: f.prompt, events: split(&f.events), skills: split(&f.skills), deliver_only: f.deliver_only, ..Default::default() };
+            let hook = Webhook { name: f.name, description: f.description, prompt: f.prompt, events: split(&f.events), skills: split(&f.skills), signature: f.signature, deliver_only: f.deliver_only, ..Default::default() };
             match library.create_webhook(hook) {
                 Ok(hook) => { state.form = None; state.created = Some((hook.name, hook.secret)); state.error = None; }
                 Err(e) => state.error = Some(format!("{e:#}")),
             }
         },
+        Action::EditSignature(name) => {
+            state.editing_signature = (state.editing_signature.as_deref() != Some(&name)).then_some(name);
+        }
+        Action::SaveSignature(name, signature) => match library.set_webhook_signature(&name, signature) {
+            Ok(()) => { state.editing_signature = None; state.error = None; }
+            Err(error) => state.error = Some(format!("{error:#}")),
+        },
         Action::DismissCreated => state.created = None,
         Action::Enable(name, on) => if let Err(e) = library.set_webhook_enabled(&name, on) { state.error = Some(format!("{e:#}")) },
+        Action::RotateSecret(name) => match library.rotate_webhook_secret(&name) {
+            Ok(hook) => { state.created = Some((hook.name, hook.secret)); state.error = None; }
+            Err(e) => state.error = Some(format!("{e:#}")),
+        },
         Action::Delete(name) => state.deleting = Some(name),
         Action::ConfirmDelete => if let Some(name) = state.deleting.take() && let Err(e) = library.delete_webhook(&name) { state.error = Some(format!("{e:#}")) },
         Action::OpenChat(id) => { if let Ok(summary) = library.session(&id) { app.open_chat(summary); app.screen = super::Screen::Chat; } return Task::none(); }
@@ -64,7 +78,7 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
         row![text(format!("{} subscription{}", state.list.len(), if state.list.len() == 1 { "" } else { "s" })).size(13).color(p.muted), Space::new().width(Fill),
             text_input("Search webhooks…", &state.search).on_input(move |v| act(Action::Search(v))).size(13).padding([6, 9]).width(240),
             button(row![ui::icon("add", 12, p.background), text("New webhook").size(12)].spacing(5).align_y(Alignment::Center)).padding([6, 12]).on_press(act(Action::New))].spacing(10).align_y(Alignment::Center),
-        text("Each subscription is an HTTPS-style endpoint on the local gateway. Senders sign the body with HMAC-SHA256 (X-Hub-Signature-256: sha256=…). Expose the gateway through a tunnel to receive from the internet.").size(12).color(p.muted),
+        text("Each subscription is an HTTPS-style endpoint on the local gateway. Generic routes verify timestamped HMAC-SHA256 V2 (X-Webhook-Signature-V2 + X-Webhook-Timestamp) or Standard Webhooks; provider routes pin GitHub, GitLab, or Linear.").size(12).color(p.muted),
     ].spacing(12);
     if base.is_none() { col = col.push(text("The local gateway is stopped, so deliveries can't arrive. Start it in Settings › Gateways.").size(12).color(Color::from_rgb8(0xc2, 0x7c, 0x0e))); }
     if let Some(e) = &state.error { col = col.push(text(e.clone()).size(12).color(Color::from_rgb8(0xd1, 0x43, 0x43))); }
@@ -86,6 +100,12 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
             field("Prompt", "what the agent should do", &form.prompt, Action::Prompt),
             field("Events", "comma-separated; empty = all", &form.events, Action::Events),
             field("Skills", "comma-separated, optional", &form.skills, Action::Skills),
+            row![column![text("Signature").size(13), text("pinned header scheme for this route").size(11).color(p.muted)].spacing(2).width(220),
+                SignatureScheme::ALL.into_iter().fold(row![].spacing(6), |r, scheme| {
+                    let selected = form.signature == scheme;
+                    let btn = button(text(scheme.label()).size(11)).padding([4, 10]).on_press(act(Action::Signature(scheme)));
+                    r.push(if selected { btn } else { btn.style(ui::quiet_button) })
+                })].spacing(14).align_y(Alignment::Center),
             row![column![text("Log only").size(13), text("record deliveries without running the agent").size(11).color(p.muted)].spacing(2).width(Fill),
                 toggler(form.deliver_only).on_toggle(move |v| act(Action::DeliverOnly(v))).size(16)].align_y(Alignment::Center),
             row![Space::new().width(Fill), button(text("Cancel").size(12)).padding([6, 12]).style(ui::quiet_button).on_press(act(Action::Cancel)),
@@ -100,15 +120,26 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
     for hook in shown {
         let events = if hook.events.is_empty() { "all events".to_owned() } else { hook.events.join(", ") };
         let mut card = column![
-            row![text(hook.name.clone()).size(14).font(ui::medium()), text(if hook.deliver_only { "log only" } else { "runs agent" }).size(11).color(p.muted), Space::new().width(Fill),
+            row![text(hook.name.clone()).size(14).font(ui::medium()), text(hook.signature.label()).size(11).color(p.muted), text(if hook.deliver_only { "log only" } else { "runs agent" }).size(11).color(p.muted), Space::new().width(Fill),
                 toggler(hook.enabled).on_toggle({ let n = hook.name.clone(); move |v| act(Action::Enable(n.clone(), v)) }).size(16)].spacing(10).align_y(Alignment::Center),
             text(shown_url(&hook.name)).size(12).font(iced::Font::MONOSPACE).color(p.muted),
             text(format!("Events: {events}{}", if hook.skills.is_empty() { String::new() } else { format!(" · Skills: {}", hook.skills.join(", ")) })).size(12).color(p.muted),
         ].spacing(6);
+        if state.editing_signature.as_deref() == Some(&hook.name) {
+            let schemes = SignatureScheme::ALL.into_iter().fold(row![].spacing(6), |row, scheme| {
+                row.push(button(text(scheme.label()).size(11)).style(ui::quiet_button)
+                    .on_press(act(Action::SaveSignature(hook.name.clone(), scheme))))
+            });
+            card = card.push(schemes);
+        }
         if !hook.description.is_empty() { card = card.push(text(hook.description.clone()).size(12)); }
         if !hook.prompt.is_empty() { card = card.push(container(text(hook.prompt.clone()).size(12)).padding([6, 9]).width(Fill).style(move |_| ui::panel(p.secondary, 4.0, None))); }
         for d in hook.deliveries.iter().take(3) { card = card.push(text(format!("{} · {} · {}", d.at.get(..19).unwrap_or(&d.at).replace('T', " "), if d.event.is_empty() { "—" } else { &d.event }, d.status)).size(11).color(p.muted)); }
-        let mut actions = row![button(text("Copy URL").size(11)).style(ui::quiet_button).on_press_maybe(url(&hook.name).map(|u| act(Action::Copy(u))))].spacing(6).align_y(Alignment::Center);
+        let mut actions = row![
+            button(text("Copy URL").size(11)).style(ui::quiet_button).on_press_maybe(url(&hook.name).map(|u| act(Action::Copy(u)))),
+            button(text("Rotate secret").size(11)).style(ui::quiet_button).on_press(act(Action::RotateSecret(hook.name.clone()))),
+            button(text("Edit signature").size(11)).style(ui::quiet_button).on_press(act(Action::EditSignature(hook.name.clone()))),
+        ].spacing(6).align_y(Alignment::Center);
         if let Some(id) = &hook.session_id { actions = actions.push(button(text("Open chat").size(11)).style(ui::quiet_button).on_press(act(Action::OpenChat(id.clone())))); }
         actions = actions.push(Space::new().width(Fill));
         actions = if state.deleting.as_deref() == Some(&hook.name) {

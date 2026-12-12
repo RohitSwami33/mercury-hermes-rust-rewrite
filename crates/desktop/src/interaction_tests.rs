@@ -759,9 +759,40 @@ fn connections_opens_webhooks_from_the_default_shell() {
         assert_eq!(app.screen, Screen::Webhooks);
         let shown = texts(&app);
         assert!(shown.iter().any(|label| label == "deployment-events"), "navigation loads saved subscriptions");
+        assert!(shown.iter().any(|label| label == "Generic V2"), "subscriptions display their signature scheme");
+        let original_secret = app.library.as_ref().unwrap().webhooks().unwrap()[0].secret.clone();
+        click(&mut app, "Edit signature");
+        click(&mut app, "GitLab");
+        let edited = app.library.as_ref().unwrap().webhooks().unwrap().pop().unwrap();
+        assert_eq!(edited.signature, hermes_library::webhooks::SignatureScheme::Gitlab);
+        assert_eq!(edited.secret, original_secret, "editing keeps the existing sender secret");
+        click(&mut app, "Rotate secret");
+        let rotated_secret = app.library.as_ref().unwrap().webhooks().unwrap()[0].secret.clone();
+        assert_ne!(rotated_secret, original_secret, "rotating replaces the saved secret");
+        assert!(texts(&app).iter().any(|label| label == &rotated_secret), "the new secret is shown once");
+        click(&mut app, "Done");
         click(&mut app, "New webhook");
         assert!(texts(&app).iter().any(|label| label == "Log only"), "the creation form is reachable");
-        click(&mut app, "Cancel");
+        click(&mut app, "GitHub");
+        for action in [
+            webhooks::Action::Name("gh-events".into()),
+            webhooks::Action::Description("Build completed".into()),
+            webhooks::Action::Prompt("Review the latest report.".into()),
+            webhooks::Action::Events("push, workflow_run".into()),
+            webhooks::Action::Skills("reports, checks".into()),
+            webhooks::Action::DeliverOnly(true),
+        ] {
+            let _ = app.update(Message::Webhook(action));
+        }
+        click(&mut app, "Create");
+        let hooks = app.library.as_ref().unwrap().webhooks().unwrap();
+        let saved = hooks.iter().find(|hook| hook.name == "gh-events").unwrap();
+        assert_eq!(saved.signature, hermes_library::webhooks::SignatureScheme::Github);
+        assert_eq!(saved.description, "Build completed");
+        assert_eq!(saved.prompt, "Review the latest report.");
+        assert_eq!(saved.events, ["push", "workflow_run"]);
+        assert_eq!(saved.skills, ["reports", "checks"]);
+        assert!(saved.deliver_only);
         click(&mut app, "Messaging");
         assert_eq!(app.screen, Screen::Messaging, "the tabs also return to messaging");
     });
@@ -822,6 +853,36 @@ fn the_capabilities_page_draws_in_place_of_the_chat() {
         let in_chat = titles(&app);
         let _ = app.update(Message::Navigate(Screen::Tools));
         assert_eq!(titles(&app), in_chat + 1, "the page adds its own Capabilities title");
+    });
+}
+
+/// The check-in is the welcome screen's card: it must not cover a chat the user opened, while the
+/// tray's explicit reopen still shows it wherever the user is.
+#[test]
+fn the_check_in_waits_for_the_welcome_screen_instead_of_covering_an_opened_chat() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        app.artwork = Some(shell_art::Artwork::Ascend);
+        let _ = app.update(Message::Onboarding(onboarding::Action::Close));
+        starter::note_finished(&mut app, "a");
+        starter::note_finished(&mut app, "b");
+        assert!(starter::check_in_due(&app));
+        let due = |app: &Hermes| texts(app).iter().any(|text| text == "How’s Hermes going so far?");
+        assert!(due(&app), "the welcome screen carries the check-in");
+
+        let root = app.library.as_ref().unwrap().root().to_owned();
+        let summary = remote::remote_summary(&root, "fixture", &json!({"id":"empty-chat","title":"Empty chat"})).unwrap();
+        app.current = Some(summary);
+        app.screen = Screen::Chat;
+        app.fresh_draft = false;
+        assert!(!due(&app), "an opened chat is not the welcome screen: {due}", due = due(&app));
+
+        app.starter.check_in_reopened = true;
+        assert!(due(&app), "the tray's reopen shows the check-in where the user is");
+
+        app.starter.check_in_reopened = false;
+        app.fresh_draft = true;
+        assert!(due(&app), "a new draft is the welcome screen again");
     });
 }
 
