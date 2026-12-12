@@ -36,7 +36,7 @@ Compared [Hermes Desktop 1.0.0](https://hermes-assets.nousresearch.com/releases/
 
 ## Downloads
 
-Choose a package on the [releases page](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases). The [v0.3.0 release](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/tag/v0.3.0) uses the previous filenames. Builds from this checkout use the following names.
+Download [Mercury v0.3.1](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/tag/v0.3.1) for your platform.
 
 | Platform | Installer or disk image | Archive |
 | --- | --- | --- |

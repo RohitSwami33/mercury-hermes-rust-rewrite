@@ -14,7 +14,6 @@ permissions:
   contents: read
 env:
   MUTATION_WINDOWS_FILES: '**/*.windows.rs'
-  MERCURY_RENAME_PR: ${{ github.repository_id == '1468454330' && github.event.pull_request.number == 396 }}
 # A new push to a pull request cancels its older run. Every main or tag build keeps its own group,
 # so none is dropped.
 concurrency:
@@ -101,13 +100,8 @@ jobs:
         run: python3 scripts/audit-glib-backport.py
       - name: Prepare the PR mutation diff
         if: github.event_name == 'pull_request'
-        shell: bash
         run: |
-          if [[ "$MERCURY_RENAME_PR" == true ]]; then
-            git diff -U0 HEAD^1 HEAD -- '*.rs' | python3 scripts/mercury-mutation-diff.py > "$RUNNER_TEMP/pr.diff"
-          else
-            git diff HEAD^1 HEAD -- '*.rs' > "$RUNNER_TEMP/pr.diff"
-          fi
+          git diff HEAD^1 HEAD -- '*.rs' > "$RUNNER_TEMP/pr.diff"
           if [[ -s "$RUNNER_TEMP/pr.diff" ]]; then scripts/install-cargo-mutants.sh; fi
       - name: Size mutation jobs for this change
         if: github.event_name == 'pull_request'
@@ -115,12 +109,6 @@ jobs:
         shell: bash
         run: |
           shards='[]'
-          if [[ "$MERCURY_RENAME_PR" == true ]]; then
-            cargo mutants --workspace --no-shuffle --in-diff "$RUNNER_TEMP/pr.diff" --list --json |
-              python3 scripts/mercury-mutation-diff.py --shards > "$RUNNER_TEMP/matrix.json"
-            echo "shards=$(cat "$RUNNER_TEMP/matrix.json")" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
           # Discovery sees source from both targets regardless of the runner OS.
           for os in ubuntu-24.04 windows-2022; do
             filter=--exclude
@@ -135,8 +123,7 @@ jobs:
               fi
             fi
             jobs=$(( (count + 15) / 16 ))
-            limit=8
-            if (( jobs > limit )); then jobs=$limit; fi
+            if (( jobs > 8 )); then jobs=8; fi
             shards=$(jq -c --arg os "$os" --arg filter "$filter" --argjson n "$jobs" \
               '. + [range($n) | {os: $os, filter: $filter, shard: "\(.)/\($n)"}]' <<< "$shards")
             printf '%s: mutations selected = %s, jobs requested = %s\n' "$os" "$count" "$jobs" >> "$GITHUB_STEP_SUMMARY"
@@ -476,7 +463,7 @@ jobs:
   # line this pull request changed (a flipped condition, a constant return, a dropped call) and runs
   # that crate's tests: a break no test notices is a missing test, and this job fails with its place.
   mutants:
-    name: Changed code is tested (${{ matrix.group && format('{0} ', matrix.group) || matrix.os == 'windows-2022' && 'Windows ' || '' }}${{ matrix.shard }})
+    name: Changed code is tested (${{ matrix.os == 'windows-2022' && 'Windows ' || '' }}${{ matrix.shard }})
     if: >-
       github.event_name == 'pull_request' &&
       needs.lint.outputs.mutation-shards != '' &&
@@ -487,7 +474,7 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.lint.outputs.mutation-shards) }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ github.repository_id == '1468454330' && github.event.pull_request.number == 396 && 150 || 90 }}
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
@@ -508,22 +495,10 @@ jobs:
           scripts/ci-apt-install.sh
           libxkbcommon-dev libwayland-dev libdbus-1-dev libasound2-dev libfontconfig1-dev
           libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libxdo-dev
-      - if: runner.os != 'Windows'
+      - if: runner.os == 'Linux'
         run: scripts/python-runtime.sh >> "$GITHUB_ENV"
       - if: runner.os == 'Linux'
         run: scripts/install-cargo-mutants.sh
-      - if: matrix.group == 'linux'
-        run: scripts/ci-apt-install.sh dbus gnome-keyring
-      - if: matrix.group == 'macos'
-        run: |
-          cargo install cargo-mutants --version 27.1.0 --locked
-          keychain="$RUNNER_TEMP/mercury-test.keychain-db"
-          password="$(openssl rand -hex 24)"
-          security create-keychain -p "$password" "$keychain"
-          security list-keychains -d user -s "$keychain"
-          security default-keychain -d user -s "$keychain"
-          security unlock-keychain -p "$password" "$keychain"
-          security set-keychain-settings -lut 10800 "$keychain"
       - if: runner.os == 'Windows'
         run: |
           $python = ./scripts/python-runtime.ps1
@@ -556,41 +531,10 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
           PLATFORM_FILTER: ${{ matrix.filter }}
-          PATTERN: ${{ matrix.pattern || env.MUTATION_WINDOWS_FILES }}
-          GROUP: ${{ matrix.group }}
-          EXPECTED: ${{ matrix.count }}
           MERCURY_PYTHON_HOST: ${{ github.workspace }}/target/debug/mercury-python-host${{ runner.os == 'Windows' && '.exe' || '' }}
         run: |
           # Match the line numbers in the PR merge commit checked out above.
-          runner=()
-          files=()
-          if [[ "$MERCURY_RENAME_PR" == true ]]; then
-            # Mutation checkouts lack .git. Supply the same revision as a normal build.
-            export MERCURY_DESKTOP_SOURCE_REVISION="$GITHUB_SHA"
-            git diff -U0 HEAD^1 HEAD -- '*.rs' | "${PYO3_PYTHON:-python3}" scripts/mercury-mutation-diff.py > "$RUNNER_TEMP/pr.diff"
-            case "$GROUP" in
-              linux|macos|windows)
-                export MERCURY_TEST_NATIVE_KEYCHAIN=1
-                # cargo-mutants 27 also selects unrelated struct fields with --re alone.
-                files=(--file 'crates/desktop/src/{vault,notifications,voice,terminal/acceptance}.rs' --file "$MUTATION_WINDOWS_FILES")
-                ;;
-              shared) ;;
-              *) exit 1 ;;
-            esac
-            cargo mutants --workspace --no-shuffle "${files[@]}" --in-diff "$RUNNER_TEMP/pr.diff" \
-              "$PLATFORM_FILTER" "$PATTERN" --list --json | jq -e --argjson n "$EXPECTED" 'length == $n'
-            if [[ "$GROUP" == linux ]]; then
-              # Start Secret Service inside a private session on this disposable runner.
-              runner=(dbus-run-session -- bash -ec '
-                export GNOME_KEYRING_CONTROL="$(mktemp -d)"
-                openssl rand -hex 24 | gnome-keyring-daemon --unlock --control-directory="$GNOME_KEYRING_CONTROL"
-                gnome-keyring-daemon --start --components=secrets --control-directory="$GNOME_KEYRING_CONTROL"
-                exec "$@"
-              ' bash)
-            fi
-          else
-            git diff HEAD^1 HEAD -- '*.rs' > "$RUNNER_TEMP/pr.diff"
-          fi
+          git diff HEAD^1 HEAD -- '*.rs' > "$RUNNER_TEMP/pr.diff"
           test -s "$RUNNER_TEMP/pr.diff"
           # Engine tests discover the bundled host next to their binaries. Build it in each
           # isolated mutation checkout, even when none of the mutations are in the host crate.
@@ -609,8 +553,8 @@ jobs:
           if (( ${#launcher[@]} )); then
             launcher+=(--cargo-arg=--package=mercury-cliproxyapi-launcher)
           fi
-          "${runner[@]}" cargo mutants --workspace --in-diff "$RUNNER_TEMP/pr.diff" --no-shuffle "${launcher[@]}" \
-            "${files[@]}" "$PLATFORM_FILTER" "$PATTERN" \
+          cargo mutants --workspace --in-diff "$RUNNER_TEMP/pr.diff" --no-shuffle "${launcher[@]}" \
+            "$PLATFORM_FILTER" "$MUTATION_WINDOWS_FILES" \
             --minimum-test-timeout 150 --timeout-multiplier 3 --profile mutants \
             --jobs 2 --shard "$SHARD" --sharding round-robin --output "$RUNNER_TEMP" \
             --cargo-arg=--locked --cargo-arg=--package=mercury-python-host
