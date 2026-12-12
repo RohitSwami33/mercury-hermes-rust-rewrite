@@ -227,6 +227,20 @@ impl Default for ProfileSettings {
         delegation: crate::subagents::DelegationSettings::default(),
         auto_archive:false,auto_archive_days:3,keep_awake:false,plugin_auto_update:true }}
 }
+// A typed setting may add defaults. No requested field may disappear,
+// including fields inside map entries or lists of objects.
+fn settings_retained(want: &serde_json::Value, got: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match (want, got) {
+        (Value::Object(fields), Value::Object(saved)) => fields.iter().all(|(k, v)| {
+            saved.get(k).is_some_and(|value| settings_retained(v, value))
+        }),
+        (Value::Array(items), Value::Array(saved)) => items.len() == saved.len()
+            && items.iter().zip(saved).all(|(a, b)| settings_retained(a, b)),
+        _ => want == got,
+    }
+}
+
 impl ProfileSettings {
     pub fn load(root:&Path)->Result<Self>{
         match fs::File::open(root.join("agent-settings.json")) {
@@ -341,26 +355,13 @@ impl ProfileSettings {
             if next.memory_provider != previous.memory_provider {
                 next.advance_memory_provider_revision()?;
             }
-            // A typed setting may add defaults. No requested field may disappear,
-            // including fields inside map entries or lists of objects.
-            fn retained(want: &serde_json::Value, got: &serde_json::Value) -> bool {
-                use serde_json::Value;
-                match (want, got) {
-                    (Value::Object(fields), Value::Object(saved)) => fields.iter().all(|(k, v)| {
-                        saved.get(k).is_some_and(|value| retained(v, value))
-                    }),
-                    (Value::Array(items), Value::Array(saved)) => items.len() == saved.len()
-                        && items.iter().zip(saved).all(|(a, b)| retained(a, b)),
-                    _ => want == got,
-                }
-            }
             let serialized_next=serde_json::to_value(&next)?;
             let mut found=serialized_next.get(top);
             for segment in &path {
                 found=found.and_then(serde_json::Value::as_object).and_then(|fields| fields.get(*segment));
             }
             let valid=match (&expected,found) {
-                (_,Some(actual)) if path.is_empty() => retained(&expected,actual),
+                (_,Some(actual)) if path.is_empty() => settings_retained(&expected,actual),
                 (_,Some(actual)) => actual==&expected,
                 (serde_json::Value::Null,None) => prior_present,
                 _=>false,
@@ -712,6 +713,17 @@ mod memory_provider_tests {
         let unknown = json!({"memory_provider": "typo"});
         assert!(ProfileSettings::update(profile.path(), unknown.as_object().unwrap()).is_err());
         assert_eq!(ProfileSettings::load(profile.path()).unwrap().memory_provider, MemoryProvider::Notes);
+    }
+
+    #[test]
+    fn list_settings_allow_added_defaults_but_require_each_input_in_order() {
+        let requested = json!([{"model":"first"}, {"model":"second"}]);
+        let saved = json!([{"model":"first","provider":"chat"}, {"model":"second"}]);
+        assert!(settings_retained(&requested, &saved));
+        assert!(!settings_retained(&saved, &requested));
+        assert!(!settings_retained(&requested, &json!([{"model":"first"}])));
+        assert!(!settings_retained(&requested, &json!([{"model":"second"}, {"model":"first"}])));
+        assert!(!settings_retained(&json!([{"model":"first"}]), &saved));
     }
 
     #[test]
