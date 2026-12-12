@@ -23,6 +23,9 @@ pub struct SessionQuery {
     pub search: String,
     /// Leave out native chats with no messages, as the original sidebar does.
     pub hide_empty: bool,
+    /// Admit chats hidden by `session.set_hidden`. The default list leaves them
+    /// out; their owners can still open them by id.
+    pub include_hidden: bool,
 }
 
 /// A search hit enriched with its current catalog metadata.
@@ -183,6 +186,7 @@ impl Library {
             if query.project_id.as_deref().is_some_and(|id| session.project_id.as_deref() != Some(id)) { return false; }
             if matches!(query.archive, ArchiveFilter::Active) && session.archived { return false; }
             if matches!(query.archive, ArchiveFilter::Archived) && !session.archived { return false; }
+            if !query.include_hidden && session.hidden { return false; }
             if query.pinned.is_some_and(|pinned| session.pinned != pinned) { return false; }
             if session.bot.is_some() { return false; }
             if query.hide_empty && session.last_active.is_none() && matches!(session.source, SessionSource::Native) { return false; }
@@ -199,6 +203,73 @@ impl Library {
                 .then_with(|| if a.pinned && b.pinned { pin_order.get(a.id.as_str()).copied().unwrap_or(usize::MAX).cmp(&pin_order.get(b.id.as_str()).copied().unwrap_or(usize::MAX)) } else { std::cmp::Ordering::Equal })
                 .then_with(|| b.recency().cmp(a.recency())).then_with(|| b.created_at.cmp(&a.created_at)).then_with(|| a.id.cmp(&b.id)));
             Ok(sessions)
+        })
+    }
+
+    /// Set/clear ``hidden`` across the branch lineage (ancestors and descendants
+    /// through ``parent_id``), answering the target's summary.
+    pub fn set_hidden(&self, id: &str, hidden: bool) -> Result<SessionSummary> {
+        self.with_catalog(true, |catalog| {
+            find_session(catalog, id)?;
+            let mut lineage: Vec<String> = vec![id.to_owned()];
+            let mut seen: std::collections::HashSet<String> = lineage.iter().cloned().collect();
+            // Ancestors: walk the parent chain up.
+            let mut cursor = find_session(catalog, id)?.parent_id.clone();
+            while let Some(parent) = cursor {
+                if !seen.insert(parent.clone()) { break; }
+                lineage.push(parent.clone());
+                cursor = catalog.sessions.iter().find(|record| record.id == parent).and_then(|record| record.parent_id.clone());
+            }
+            // Descendants: breadth-first over children.
+            let mut frontier = vec![id.to_owned()];
+            while let Some(current) = frontier.pop() {
+                for record in &catalog.sessions {
+                    if record.parent_id.as_deref() == Some(current.as_str()) && seen.insert(record.id.clone()) {
+                        lineage.push(record.id.clone());
+                        frontier.push(record.id.clone());
+                    }
+                }
+            }
+            for member in &lineage {
+                find_session_mut(catalog, member)?.hidden = hidden;
+            }
+            Ok(self.summary(find_session(catalog, id)?))
+        })
+    }
+
+    /// Resolve a stored id, or an exact title, to a session id. An exact id
+    /// wins; among title matches a non-archived chat wins, so a hidden chat
+    /// stays resolvable by its owner without resurfacing in default lists.
+    pub fn resolve_session_id(&self, target: &str) -> Result<Option<String>> {
+        self.with_catalog(false, |catalog| {
+            if catalog.sessions.iter().any(|record| record.id == target) {
+                return Ok(Some(target.to_owned()));
+            }
+            let mut titled = catalog.sessions.iter().filter(|record| record.title == target);
+            let pick = titled.clone().find(|record| !record.archived).or_else(|| titled.next());
+            Ok(pick.map(|record| record.id.clone()))
+        })
+    }
+
+    /// Re-home a stored session at `cwd`: the chat joins the project for that
+    /// folder, creating the project when the catalog has none for it yet.
+    pub fn move_session_workspace(&self, id: &str, cwd: &Path) -> Result<SessionSummary> {
+        let cwd = fs::canonicalize(cwd).context("The workspace must be an existing folder")?;
+        ensure!(cwd.is_dir(), "The workspace must be an existing folder");
+        self.with_catalog(true, |catalog| {
+            find_session(catalog, id)?;
+            let project_id = match catalog.projects.iter().find(|project| project.path == cwd) {
+                Some(project) => project.id.clone(),
+                None => {
+                    let name = cwd.file_name().unwrap_or(cwd.as_os_str()).to_string_lossy().into_owned();
+                    let project = Project { id: new_id("project"), name, path: cwd, archived: false };
+                    catalog.projects.push(project.clone());
+                    project.id
+                }
+            };
+            let record = find_session_mut(catalog, id)?;
+            record.project_id = Some(project_id);
+            Ok(self.summary(record))
         })
     }
 
@@ -227,7 +298,7 @@ impl Library {
     /// Rebuild the derived index for every currently visible catalog session.
     pub fn rebuild_history_search(&self) -> Result<usize> {
         self.with_catalog(false, |catalog| {
-            let filter = SessionQuery { archive: ArchiveFilter::All, ..Default::default() };
+            let filter = SessionQuery { archive: ArchiveFilter::All, include_hidden: true, ..Default::default() };
             let ids = self.matching_sessions(catalog, &filter)?.into_iter().map(|session| session.id.clone()).collect::<Vec<_>>();
             mercury_engine::history_search::rebuild(self.root(), &ids)
         })
@@ -510,5 +581,61 @@ mod tests {
         reopened.set_archived(&b.id, true).unwrap();
         reopened.select_project(None).unwrap();
         assert_eq!(reopened.active_session().unwrap().unwrap().id, a.id);
+    }
+
+    #[test]
+    fn hidden_chats_leave_the_default_list_but_resolve_and_persist() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = Library::open(temp.path()).unwrap();
+        let hidden = library.create_session(None, Some("Secret chat")).unwrap();
+        let visible = library.create_session(None, Some("Open chat")).unwrap();
+        // A branch child shares the lineage: hiding the parent hides it too.
+        let mut history = History::default();
+        history.turns.push(Turn { message_times: vec![], context: String::new(),
+            attachments: vec![],
+            prompt: "Synthetic parent prompt".into(),
+            model: "fixture".into(),
+            entries: vec![],
+            status: Status::Complete,
+        });
+        crate::tests::save_history(&hidden.directory, &history);
+        let child = library.branch_session(&hidden.id, 1, None).unwrap();
+        assert!(library.set_hidden(&hidden.id, true).unwrap().hidden);
+        assert!(library.session(&child.id).unwrap().hidden, "the lineage follows the parent");
+        let ids = |query: &SessionQuery| library.list_sessions(query).unwrap().into_iter().map(|s| s.id).collect::<Vec<_>>();
+        assert_eq!(ids(&SessionQuery::default()), [visible.id.clone()]);
+        let all = SessionQuery { include_hidden: true, ..Default::default() };
+        assert!(ids(&all).contains(&hidden.id) && ids(&all).contains(&child.id));
+        // The hidden chat is still resumable by id and by exact title.
+        assert_eq!(library.resolve_session_id(&hidden.id).unwrap(), Some(hidden.id.clone()));
+        assert_eq!(library.resolve_session_id("Secret chat").unwrap(), Some(hidden.id.clone()));
+        assert_eq!(library.resolve_session_id("no such chat").unwrap(), None);
+        let reopened = Library::open(temp.path()).unwrap();
+        assert!(reopened.session(&hidden.id).unwrap().hidden, "hidden survives reopening");
+        assert_eq!(reopened.sessions(None).unwrap().len(), 1);
+        reopened.set_hidden(&child.id, false).unwrap();
+        assert!(!reopened.session(&hidden.id).unwrap().hidden, "unhiding one lineage member unhides its ancestors");
+        assert_eq!(reopened.sessions(None).unwrap().len(), 3);
+        assert!(library.set_hidden("unknown", true).is_err());
+    }
+
+    #[test]
+    fn moving_a_stored_chat_homes_it_at_the_new_workspace() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = Library::open(temp.path()).unwrap();
+        let folder = temp.path().join("elsewhere");
+        fs::create_dir(&folder).unwrap();
+        let chat = library.create_session(None, Some("Movable")).unwrap();
+        let moved = library.move_session_workspace(&chat.id, &folder).unwrap();
+        let project_id = moved.project_id.clone().expect("the move assigns a project");
+        assert_eq!(library.workspace_for_session(&chat.id).unwrap(), Some(fs::canonicalize(&folder).unwrap()));
+        // A second move to the same folder reuses the project instead of duplicating it.
+        let other = library.create_session(None, Some("Also movable")).unwrap();
+        assert_eq!(library.move_session_workspace(&other.id, &folder).unwrap().project_id.as_deref(), Some(project_id.as_str()));
+        assert_eq!(library.projects().unwrap().len(), 1);
+        let reopened = Library::open(temp.path()).unwrap();
+        assert_eq!(reopened.workspace_for_session(&chat.id).unwrap(), Some(fs::canonicalize(&folder).unwrap()));
+        assert!(library.move_session_workspace("unknown", &folder).is_err());
+        assert!(library.move_session_workspace(&chat.id, &temp.path().join("missing")).is_err());
     }
 }

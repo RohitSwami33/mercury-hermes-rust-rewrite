@@ -741,6 +741,7 @@ struct ListFilter {
     query: Option<String>,
     workspace: Option<PathBuf>,
     archive: mercury_library::ArchiveFilter,
+    include_hidden: bool,
     live_only: bool,
     canonical: bool,
     compact: bool,
@@ -1651,7 +1652,7 @@ impl Shared {
             .and_then(|profile| profile.error.as_deref()) == Some(provider_catalog::PROVIDER_CHANGED);
         json!({ "desktop_protocol":PROTOCOL,"version":concat!(env!("CARGO_PKG_VERSION"),"-rust"),
             "model":config.model,"provider":provider,"provider_kind":config.kind,"profile_id":self.profile_id,"profile_name":self.profile_name,
-            "title":summary.title,"source":settings.source,"stored_session_id":summary.id,
+            "title":summary.title,"source":settings.source,"stored_session_id":summary.id,"hidden":summary.hidden,
             "project_id":summary.project_id,"generation_options":settings.generation_options,"cwd":settings.cwd.as_ref().map(|p|p.to_string_lossy().to_string()).unwrap_or_default(),
             "running":view.running,"pending":view.authority.pending(&self.profile_id, &summary.id, self.authority_epoch),"execution_generation":view.generation,"revision":view.revision,
             "turn_started_at":view.started,"started_at":epoch_time(&summary.created_at),
@@ -2843,12 +2844,16 @@ impl Shared {
             Some("all") => mercury_library::ArchiveFilter::All,
             Some(_) => return Err(RpcError::invalid("archive must be active, archived, or all")),
         };
+        // An exact-title lookup addresses its owner, so it resolves hidden rows
+        // even without `include_hidden` (upstream's by-title listing does).
+        let include_hidden = params["include_hidden"].as_bool().unwrap_or(false) || title.is_some();
         let filter = ListFilter {
             limit,
             title: title.map(str::to_owned),
             query,
             workspace,
             archive,
+            include_hidden,
             live_only: active || (peer.canonical && scope == "live"),
             canonical: peer.canonical,
             compact: active && !peer.canonical,
@@ -2880,6 +2885,7 @@ impl Shared {
             .library
             .list_sessions(&mercury_library::SessionQuery {
                 archive: filter.archive,
+                include_hidden: filter.include_hidden,
                 ..Default::default()
             })
             .map_err(RpcError::internal)?
@@ -2954,7 +2960,7 @@ impl Shared {
                     "message_count":message_count,"model":model,"preview":preview,"session_key":summary.id,
                     "source":settings.source,"started_at":epoch_time(&summary.created_at),"status":if running {"running"} else {"idle"},"title":summary.title}));
             } else {
-                let mut row = json!({"id":summary.id,"title":summary.title,"preview":preview,"started_at":epoch_time(&summary.created_at),"message_count":message_count,"source":settings.source,"archived":summary.archived,"pinned":summary.pinned});
+                let mut row = json!({"id":summary.id,"title":summary.title,"preview":preview,"started_at":epoch_time(&summary.created_at),"message_count":message_count,"source":settings.source,"archived":summary.archived,"hidden":summary.hidden,"pinned":summary.pinned});
                 if filter.canonical {
                     row["session_id"] = json!(summary.id);
                     row["project_id"] = json!(summary.project_id);

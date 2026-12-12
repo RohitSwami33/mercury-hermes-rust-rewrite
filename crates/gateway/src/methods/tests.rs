@@ -1977,3 +1977,150 @@ async fn image_staging_refuses_beyond_count_and_combined_caps() {
     assert_eq!(lock(&shared.session(&sid).await.unwrap().view).authority.staged.len(), 8);
     gateway.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn stored_session_verbs_hide_move_and_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    let local = peer(true);
+    let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &local).await;
+    let listed = |rows: &Value| rows["sessions"].as_array().unwrap().iter().map(|row| row["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+
+    // set_hidden: live tier, stored tier, list filtering, and validation.
+    let live_sid = call("session.create", json!({"title":"Hidden live"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+    call("session.resume", json!({"session_id":live_sid})).await.unwrap();
+    let stored_sid = call("session.create", json!({"title":"Hidden stored"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+    let kept_sid = call("session.create", json!({"title":"Kept visible"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+    let probe = call("session.set_hidden", json!({"session_id":live_sid})).await.unwrap_err();
+    assert!(probe.message.contains("hidden required"), "{probe:?}");
+    assert_eq!(call("session.set_hidden", json!({"session_id":"missing-session","hidden":true})).await.unwrap_err().code, 4004);
+    let hidden = call("session.set_hidden", json!({"session_id":live_sid,"hidden":true})).await.unwrap();
+    assert_eq!(hidden, json!({"hidden":true,"session_key":live_sid}));
+    assert_eq!(call("session.set_hidden", json!({"session_id":stored_sid,"hidden":true})).await.unwrap()["session_key"], stored_sid);
+    let visible = listed(&call("session.list", json!({"scope":"stored"})).await.unwrap());
+    assert_eq!(visible, [kept_sid.clone()]);
+    let everyone = listed(&call("session.list", json!({"scope":"stored","include_hidden":true})).await.unwrap());
+    assert!(everyone.contains(&live_sid) && everyone.contains(&stored_sid) && everyone.contains(&kept_sid), "{everyone:?}");
+    // The live session's own info advertises the flag, and unhiding restores the list.
+    assert_eq!(call("session.info", json!({"session_id":live_sid})).await.unwrap()["stored_session_id"], live_sid);
+    assert!(gateway.shared.library.session(&live_sid).unwrap().hidden);
+    call("session.set_hidden", json!({"session_id":live_sid,"hidden":false})).await.unwrap();
+    assert!(listed(&call("session.list", json!({"scope":"stored"})).await.unwrap()).contains(&live_sid));
+    call("session.set_hidden", json!({"session_id":live_sid,"hidden":true})).await.unwrap();
+
+    // workspace.move: stored re-home, live follow, and validation.
+    let folder = dir.path().join("moved-workspace");
+    std::fs::create_dir(&folder).unwrap();
+    let canonical = std::fs::canonicalize(&folder).unwrap();
+    assert!(call("session.workspace.move", json!({"cwd":folder})).await.unwrap_err().message.contains("session_key required"));
+    assert!(call("session.workspace.move", json!({"session_key":kept_sid})).await.unwrap_err().message.contains("cwd"), "cwd is required");
+    assert!(call("session.workspace.move", json!({"session_key":kept_sid,"cwd":dir.path().join("missing")})).await.unwrap_err().message.contains("does not exist"));
+    assert_eq!(call("session.workspace.move", json!({"session_key":"missing-session","cwd":folder})).await.unwrap_err().code, 4004);
+    let moved = call("session.workspace.move", json!({"session_key":kept_sid,"cwd":folder})).await.unwrap();
+    assert_eq!(moved["cwd"], json!(canonical));
+    assert_eq!(moved["branch"], Value::Null, "a plain folder has no git branch: {moved:?}");
+    assert_eq!(gateway.shared.library.workspace_for_session(&kept_sid).unwrap(), Some(canonical.clone()));
+    // A live session follows the move in its own info view.
+    let live_moved = call("session.workspace.move", json!({"session_key":live_sid,"cwd":folder})).await.unwrap();
+    assert_eq!(live_moved["cwd"], json!(canonical));
+    let info = call("session.info", json!({"session_id":live_sid})).await.unwrap();
+    assert_eq!(info["cwd"], json!(canonical.to_string_lossy()));
+    assert_eq!(info["project_id"], json!(gateway.shared.library.session(&live_sid).unwrap().project_id));
+
+    // session.save: the export document lands under sessions/saved.
+    let missing = call("session.save", json!({"session_id":"missing-session"})).await.unwrap_err();
+    assert_eq!(missing.code, 4004, "{missing:?}");
+    let saved = call("session.save", json!({"session_id":kept_sid})).await.unwrap();
+    let file = saved["file"].as_str().unwrap().to_owned();
+    assert!(file.ends_with(".json"), "{file}");
+    assert!(std::path::Path::new(&file).starts_with(gateway.shared.library.root().join("sessions").join("saved")), "{file}");
+    let document: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(document["id"], kept_sid);
+    assert!(document["messages"].is_array(), "{document}");
+    assert_eq!(document["title"], "Kept visible");
+    // A second save in the same second keeps a distinct file.
+    let again = call("session.save", json!({"session_id":kept_sid})).await.unwrap();
+    assert_ne!(again["file"], saved["file"]);
+
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn stored_branch_and_undo_follow_the_stored_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+    let root = dir.path().join("data");
+    let library = Library::open(&root).unwrap();
+    let parent = library.create_session(None, Some("Stored parent")).unwrap();
+    let mut history = mercury_engine::History::default();
+    for prompt in ["first question", "second question"] {
+        history.turns.push(mercury_engine::Turn {
+            message_times: vec![],
+            context: String::new(),
+            attachments: vec![],
+            prompt: prompt.to_owned(),
+            model: "fixture".to_owned(),
+            entries: vec![mercury_engine::Entry::Assistant { text: "answer".to_owned(), calls: vec![], continuation: None }],
+            status: mercury_engine::Status::Complete,
+        });
+    }
+    mercury_engine::restore_conversation(&parent.directory, serde_json::to_value(&history).unwrap()).unwrap();
+    drop(library);
+
+    let gateway = Gateway::start(GatewayConfig::new(&root, config)).await.unwrap();
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+
+    // Validation and the unknown-parent verdict.
+    assert_eq!(call("session.branch_stored", json!({})).await.unwrap_err().code, -32602);
+    assert_eq!(call("session.branch_stored", json!({"parent_session_id":"missing-session"})).await.unwrap_err().code, 4004);
+    assert!(call("session.undo", json!({"session_id":parent.id,"intent":"sideways"})).await.unwrap_err().message.contains("intent"));
+
+    // A stored-only parent branches whole, without the transcript crossing the wire.
+    let branched = call("session.branch_stored", json!({"parent_session_id":parent.id})).await.unwrap();
+    let child = branched["stored_session_id"].as_str().unwrap().to_owned();
+    assert_ne!(child, parent.id);
+    assert_eq!(branched["parent"], parent.id);
+    assert_eq!(branched["messages"], json!([]));
+    assert_eq!(branched["messages_omitted"], true);
+    assert!(branched["message_count"].as_u64().unwrap() >= 2, "{branched}");
+
+    // An explicit cwd re-homes the child after the copy.
+    let folder = dir.path().join("branch-home");
+    std::fs::create_dir(&folder).unwrap();
+    let moved = call("session.branch_stored", json!({"parent_session_id":parent.id,"cwd":folder})).await.unwrap();
+    let moved_child = moved["stored_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(shared.library.workspace_for_session(&moved_child).unwrap(), Some(std::fs::canonicalize(&folder).unwrap()));
+    assert_eq!(moved["info"]["cwd"], json!(std::fs::canonicalize(&folder).unwrap().to_string_lossy()));
+
+    // Undo needs this socket attached; a fresh peer is refused before any rewind.
+    let stranger = peer(true);
+    let unattached = shared.dispatch("session.undo", &json!({"session_id":parent.id}), &stranger).await.unwrap_err();
+    assert_eq!(unattached.code, 4001, "{unattached:?}");
+    assert!(unattached.message.contains("not_attached") || unattached.message.contains("Resume"), "{unattached:?}");
+
+    // Attached undo drops the last turn and reports the transcript rows removed.
+    call("session.resume", json!({"session_id":parent.id})).await.unwrap();
+    assert_eq!(call("session.info", json!({"session_id":parent.id})).await.unwrap()["hidden"], false);
+    let undone = call("session.undo", json!({"session_id":parent.id})).await.unwrap();
+    assert!(undone["removed"].as_u64().unwrap() >= 1, "{undone}");
+    assert_eq!(undone["undo_hint"], Value::Null);
+    let parent_dir = shared.library.session_dir(&parent.id).unwrap();
+    assert_eq!(mercury_engine::conversation_turns(&parent_dir).unwrap(), 1);
+
+    // The private stored-session writes refuse a canonical non-local peer.
+    let remote = peer(false);
+    for (method, params) in [
+        ("session.set_hidden", json!({"session_id":parent.id,"hidden":true})),
+        ("session.workspace.move", json!({"session_key":parent.id,"cwd":folder})),
+        ("session.save", json!({"session_id":parent.id})),
+    ] {
+        let refused = shared.dispatch(method, &params, &remote).await.unwrap_err();
+        assert_eq!(refused.code, 4403, "{method}: {refused:?}");
+    }
+    // Nothing landed: the chat is still visible and unmoved in the catalog.
+    assert!(!shared.library.session(&parent.id).unwrap().hidden);
+    gateway.shutdown().await.unwrap();
+}

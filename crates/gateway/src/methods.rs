@@ -74,15 +74,20 @@ pub(super) const METHODS: &[&str] = &[
     "rollback.session_diff",
     "rollback.restore",
     "session.archive",
+    "session.branch_stored",
     "session.compress",
     "session.context.refresh",
     "session.context_breakdown",
     "session.delete",
     "session.most_recent",
     "session.prune",
+    "session.save",
     "session.search",
     "session.search.rebuild",
+    "session.set_hidden",
+    "session.undo",
     "session.usage",
+    "session.workspace.move",
     "setup.runtime_check",
     "setup.status",
     "skill.curator.configure",
@@ -122,7 +127,7 @@ pub(super) const METHODS: &[&str] = &[
 const PRIVATE: &[&str] = &[
     "session.search.rebuild",
     "profiles.configure", "profiles.create", "profiles.set_asset", "projects.archive", "projects.create", "projects.delete", "projects.set_active", "projects.update", "rollback.restore", "spawn_tree.save",
-    "session.archive", "session.context.refresh", "session.delete", "session.prune", "llm.oneshot", "complete.path", "rollback.diff", "config.set", "tools.configure",
+    "session.archive", "session.context.refresh", "session.delete", "session.prune", "session.save", "session.set_hidden", "session.workspace.move", "llm.oneshot", "complete.path", "rollback.diff", "config.set", "tools.configure",
     "skill.curator.configure", "skill.curator.consolidate", "skill.curator.pause", "skill.curator.pin", "skill.curator.restore",
     "skill.curator.resume", "skill.curator.status", "skill.learning.graph",
     "free_tier.provision", "free_tier.ack_notice", "free_tier.challenge_result",
@@ -1335,6 +1340,7 @@ mod dispatch;
 // decoder; the `image.*` handlers themselves stay peer-gated in `dispatch`.
 pub(super) mod images;
 mod kanban;
+mod stored_sessions;
 
 /// One `cron.manage` list row, shared with the native cron methods.
 fn cron_job_row(job: &cron::Job) -> Value {

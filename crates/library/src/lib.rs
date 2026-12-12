@@ -86,6 +86,10 @@ pub struct SessionSummary {
     pub source: SessionSource,
     #[serde(default)]
     pub archived: bool,
+    /// Hidden chats leave the default list but stay resumable by their owner
+    /// (`session.set_hidden`), across the branch lineage.
+    #[serde(default)]
+    pub hidden: bool,
     #[serde(default)]
     pub pinned: bool,
     /// The session this chat was branched from (`session.branch`), if any.
@@ -127,6 +131,8 @@ struct SessionRecord {
     source: SessionSource,
     #[serde(default)]
     archived: bool,
+    #[serde(default)]
+    hidden: bool,
     #[serde(default)]
     pinned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -553,7 +559,7 @@ impl Library {
         self.with_catalog(true, |catalog| {
             let workspace = project_id.map(|id| ensure_project(catalog, id).map(|project| project.path.clone())).transpose()?;
             if request_key.is_none() && title.is_none() && let Some(existing) = catalog.sessions.iter().find(|record| {
-                record.last_active.is_none() && record.bot.is_none() && matches!(record.source, SessionSource::Native) && !record.archived && !record.pinned
+                record.last_active.is_none() && record.bot.is_none() && matches!(record.source, SessionSource::Native) && !record.archived && !record.hidden && !record.pinned
                     && record.title == "New chat" && record.project_id.as_deref() == project_id
                     && mercury_engine::has_conversation(&self.root.join("sessions").join(&record.id)).unwrap_or(false)
                     && mercury_engine::conversation_turns(&self.root.join("sessions").join(&record.id)).is_ok_and(|turns| turns == 0)
@@ -811,6 +817,7 @@ impl Library {
             updated_at: timestamp,
             source,
             archived: false,
+            hidden: false,
             pinned: false,
             parent_id: None,
             branched_from: None,
@@ -860,6 +867,7 @@ impl Library {
             roster_audience: record.roster_audience.clone(),
             source: record.source.clone(),
             archived: record.archived,
+            hidden: record.hidden,
             pinned: record.pinned,
             parent_id: record.parent_id.clone(),
         }
@@ -1043,7 +1051,7 @@ fn select_in(catalog: &mut Catalog, id: Option<&str>) {
         .sessions
         .iter()
         // Bot chats are not in the session list, so one must not become the open chat.
-        .filter(|session| !session.archived && session.bot.is_none() && session.project_id.as_deref() == id)
+        .filter(|session| !session.archived && !session.hidden && session.bot.is_none() && session.project_id.as_deref() == id)
         .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
         .map(|session| session.id.clone());
 }

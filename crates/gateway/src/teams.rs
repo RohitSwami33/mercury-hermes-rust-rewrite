@@ -1087,6 +1087,10 @@ fn member_session_effect(method: &str, params: &Value) -> bool {
         | "image.attach_bytes"
         | "image.detach"
         | "session.archive"
+        | "session.set_hidden"
+        | "session.workspace.move"
+        | "session.save"
+        | "session.undo"
         | "catalog.session.set"
         | "catalog.session.move"
         | "catalog.session.delete"
@@ -1112,7 +1116,7 @@ mod tests {
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 206);
+        assert_eq!(methods.len(), 211);
         assert!(!member_profile_read("profiles.configure"));
         assert!(member_profile_read("spawn_tree.list"));
         assert!(member_profile_read("spawn_tree.load"));

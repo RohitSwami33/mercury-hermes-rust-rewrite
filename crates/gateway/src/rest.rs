@@ -476,6 +476,7 @@ pub(super) async fn history(
     } else {
         let Ok(rows) = shared.library.list_sessions(&SessionQuery {
             archive: ArchiveFilter::All,
+            include_hidden: true,
             ..Default::default()
         }) else {
             return error(StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable");
