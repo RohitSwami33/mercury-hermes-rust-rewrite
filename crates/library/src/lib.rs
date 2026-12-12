@@ -5,23 +5,27 @@
 //! [`Library::touch_session`] after a turn to refresh its title and activity time.
 mod bots;
 mod branches;
-mod projects;
-pub mod kanban;
-pub mod webhooks;
-pub mod profiles;
-pub mod memory_plugin;
 mod import;
+pub mod kanban;
 mod lifecycle;
+pub mod memory_plugin;
 mod native_backup;
+pub mod profiles;
+mod projects;
+pub mod webhooks;
 
-pub use import::{
-    Disposition, UpstreamArchive, UpstreamHistory, UpstreamMessage, UpstreamSession, ImportPreview,
-    ImportReport, PreviewItem, PreviewKind, ProfileImportReport, preview_upstream_profile, upstream_archive_path,
-};
+pub use bots::{BOT_CHAT_TITLE, Bot, BotDeletion, Group, RegisteredBot, RosterAudience};
 pub use branches::BranchOrigin;
-pub use bots::{Bot, BotDeletion, Group, RegisteredBot, RosterAudience, BOT_CHAT_TITLE};
-pub use lifecycle::{ArchiveFilter, HistorySearchHit, HistorySearchPage, MemoryDeletionSource, SessionQuery, UnknownSearchProject};
-pub use native_backup::{NativeBackupPlan, NativeBackupSummary, NativeRestoreReport, inspect_native_backup};
+pub use import::{
+    Disposition, ImportPreview, ImportReport, PreviewItem, PreviewKind, ProfileImportReport,
+    UpstreamArchive, UpstreamHistory, UpstreamMessage, UpstreamSession, preview_upstream_profile,
+    upstream_archive_path,
+};
+pub use lifecycle::{
+    ArchiveFilter, HistorySearchHit, HistorySearchPage, MemoryDeletionSource, SessionQuery,
+    UnknownSearchProject};
+pub use native_backup::{
+    NativeBackupPlan, NativeBackupSummary, NativeRestoreReport, inspect_native_backup};
 
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{SecondsFormat, Utc};
@@ -38,15 +42,64 @@ use std::{
 use tempfile::NamedTempFile;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProjectFolder {
+    pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub is_primary: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_at: Option<String>,
+}
+
+/// A repo root recorded from a client-side (desktop) scan via `projects.record_repos`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiscoveredRepo {
+    pub root: PathBuf,
+    #[serde(default)]
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Project {
     pub id: String,
     pub name: String,
-    /// An existing, canonical workspace directory selected by the user.
+    /// The primary workspace folder, mirrored from `folders` so existing
+    /// single-path callers keep working. Older catalogs carry only this field;
+    /// `folders` is seeded from it on load (see `migrate_project_folders`).
     pub path: PathBuf,
     /// Archived workspaces stay in the catalog (and keep their chats) but
     /// are marked out of the active list. Missing in older catalogs.
     #[serde(default)]
     pub archived: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<ProjectFolder>,
+}
+
+impl Project {
+    /// Attached folders, synthesizing the primary from `path` for a project
+    /// that predates folders (or whose folders were all detached).
+    pub fn folder_list(&self) -> Vec<ProjectFolder> {
+        if self.folders.is_empty() {
+            vec![ProjectFolder {
+                path: self.path.clone(),
+                label: None,
+                is_primary: true,
+                added_at: None,
+            }]
+        } else {
+            self.folders.clone()
+        }
+    }
+
+    /// The primary folder path (the primary folder, else the first, else `path`).
+    pub fn primary_path(&self) -> PathBuf {
+        self.folders
+            .iter()
+            .find(|folder| folder.is_primary)
+            .or_else(|| self.folders.first())
+            .map_or_else(|| self.path.clone(), |folder| folder.path.clone())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -157,6 +210,9 @@ struct Catalog {
     pending_memory_deletions: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     memory_deletion_sources: BTreeMap<String, lifecycle::MemoryDeletionSource>,
+    /// Repo roots recorded by a client-side scan (`projects.record_repos`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    discovered_repos: Vec<DiscoveredRepo>,
     /// Set once `last_active` has been backfilled for pre-existing sessions.
     #[serde(default)]
     activity_migrated: bool,
@@ -174,7 +230,12 @@ impl Default for Catalog {
             sessions: vec![],
             selected_project: None,
             active_session: None,
-            pinned_order: vec![], pending_deletion:vec![], pending_memory_deletions: vec![], memory_deletion_sources: BTreeMap::new(), activity_migrated: true,
+            discovered_repos: vec![],
+            pinned_order: vec![],
+            pending_deletion: vec![],
+            pending_memory_deletions: vec![],
+            memory_deletion_sources: BTreeMap::new(),
+            activity_migrated: true,
             unavailable: vec![],
         }
     }
@@ -195,7 +256,9 @@ impl Library {
         Self::open(mercury_engine::Session::default_dir()?)
     }
 
-    pub fn open(root: impl AsRef<Path>) -> Result<Self> { Self::open_holding(root, None) }
+    pub fn open(root: impl AsRef<Path>) -> Result<Self> {
+        Self::open_holding(root, None)
+    }
 
     /// Refuse to open a profile whose deletion was recorded and did not finish. The registry
     /// (default) library itself always answers, so the finish operation stays reachable from the
@@ -204,7 +267,8 @@ impl Library {
         if profiles::name_for_home(home) != "default" {
             if let Some(registry) = profiles::named_registry(home) {
                 ensure!(
-                    profiles::read_delete_state(&registry, profiles::name_for_home(home)) != Some(profiles::DeleteState::Incomplete),
+                    profiles::read_delete_state(&registry, profiles::name_for_home(home))
+                        != Some(profiles::DeleteState::Incomplete),
                     "Deleting {} did not finish and its remaining files are preserved; finish the deletion from the profile list before opening it",
                     profiles::name_for_home(home)
                 );
@@ -220,11 +284,17 @@ impl Library {
     fn resolved_for_check(path: &Path) -> Result<PathBuf> {
         let mut existing = path;
         while !existing.exists() {
-            match existing.parent() { Some(parent) => existing = parent, None => break }
+            match existing.parent() {
+                Some(parent) => existing = parent,
+                None => break }
         }
-        if existing.as_os_str().is_empty() { return Ok(path.to_owned()) }
-        let mut resolved = fs::canonicalize(existing).context("Could not resolve the native library directory")?;
-        if let Ok(tail) = path.strip_prefix(existing) { resolved.push(tail); }
+        if existing.as_os_str().is_empty() {
+            return Ok(path.to_owned()) }
+        let mut resolved =
+            fs::canonicalize(existing).context("Could not resolve the native library directory")?;
+        if let Ok(tail) = path.strip_prefix(existing) {
+            resolved.push(tail);
+        }
         Ok(resolved)
     }
 
@@ -243,7 +313,9 @@ impl Library {
 
     /// `held` is the registry lock when the caller already holds it: an export opens the profile it is
     /// archiving, and the open-time recovery reuses that lock instead of waiting for one it owns.
-    pub(crate) fn open_holding(root: impl AsRef<Path>, held: Option<&std::fs::File>) -> Result<Self> {
+    pub(crate) fn open_holding(
+        root: impl AsRef<Path>,
+        held: Option<&std::fs::File>) -> Result<Self> {
         let root = Self::resolved_for_check(&std::path::absolute(root.as_ref())?)?;
         if held.is_none()
             && mercury_engine::profile_home::is_named_home(&root)
@@ -254,7 +326,8 @@ impl Library {
         }
         let opened = profiles::lock_named_open(&root, held)?;
         fs::create_dir_all(&root).context("Could not create the native library directory")?;
-        let root = fs::canonicalize(&root).context("Could not resolve the native library directory")?;
+        let root =
+            fs::canonicalize(&root).context("Could not resolve the native library directory")?;
         Self::tighten_root_permissions(&root);
         Self::refuse_incomplete_deletion(&root)?;
         let identity = profiles::named_home_identity(&root)?;
@@ -272,8 +345,8 @@ impl Library {
             // transcript. The old conversation and lock file remain untouched.
             if catalog.sessions.is_empty() && !library.has_catalog()? {
                 // Read as that build did, with the newest streamed response from its checkpoint.
-                let original = mercury_engine::read_original_conversation(&library.root)
-                    .context("Could not read the original Rust conversation for catalog migration")?;
+                let original = mercury_engine::read_original_conversation(&library.root).context(
+                    "Could not read the original Rust conversation for catalog migration")?;
                 if let Some(history) = original {
                     let mut record = library.new_record(
                         None,
@@ -283,10 +356,20 @@ impl Library {
                     let directory = library.create_directory(&record.id)?;
                     // Attachments are stored beside their conversation. Copied and checked first,
                     // so the chat is never published without them; the originals stay in place.
-                    let copied = history.turns.iter().flat_map(|turn| &turn.attachments).try_for_each(|file| {
-                        mercury_engine::Attachment::capture_bytes(&directory, file.name.clone(), &file.data(&library.root)?).map(|_| ())
-                    });
-                    if let Err(error) = copied.and_then(|()| mercury_engine::create_conversation(&directory, &history)) {
+                    let copied = history
+                        .turns
+                        .iter()
+                        .flat_map(|turn| &turn.attachments)
+                        .try_for_each(|file| {
+                            mercury_engine::Attachment::capture_bytes(
+                                &directory,
+                                file.name.clone(),
+                                &file.data(&library.root)?)
+                            .map(|_| ())
+                        });
+                    if let Err(error) = copied
+                        .and_then(|()| mercury_engine::create_conversation(&directory, &history))
+                    {
                         let _ = fs::remove_dir_all(&directory);
                         return Err(error);
                     }
@@ -299,19 +382,26 @@ impl Library {
             // between would leave a chat with turns hidden as empty and reused as a new one.
             let migrating = !catalog.activity_migrated;
             for record in &mut catalog.sessions {
-                if record.last_active.is_some() { continue; }
+                if record.last_active.is_some() {
+                    continue;
+                }
                 let has_turns = match record.source {
-                    SessionSource::Native => mercury_engine::conversation_turns(&library.root.join("sessions").join(&record.id))
-                        .is_ok_and(|turns| turns > 0),
+                    SessionSource::Native => mercury_engine::conversation_turns(
+                        &library.root.join("sessions").join(&record.id))
+                    .is_ok_and(|turns| turns > 0),
                     _ => migrating,
                 };
-                if has_turns { record.last_active = Some(record.updated_at.clone()); }
+                if has_turns {
+                    record.last_active = Some(record.updated_at.clone());
+                }
             }
             catalog.activity_migrated = true;
             // A group deletion stopped by an earlier version could leave its chat owned by a group
             // that no longer exists, hidden from every list.
-            if catalog.sessions.iter().any(|record| record.bot.as_deref().is_some_and(|owner| owner.starts_with("group:")))
-                && let Ok(groups) = library.groups()
+            if catalog.sessions.iter().any(|record| record
+                    .bot
+                    .as_deref()
+                    .is_some_and(|owner| owner.starts_with("group:"))) && let Ok(groups) = library.groups()
             {
                 bots::release_group_chats(catalog, &groups);
             }
@@ -329,29 +419,53 @@ impl Library {
     /// registry lock instead, including a catalog or an identity this probe could not read.
     fn open_ready_named(root: &Path) -> Result<Option<Self>> {
         Self::refuse_incomplete_deletion(root)?;
-        if !fs::symlink_metadata(root.join("sessions"))?.file_type().is_dir() { return Ok(None) }
-        let Some(identity) = mercury_engine::profile_home::identity(root)? else { return Ok(None) };
-        let Some(mut db) = db::open_current_read_only(root)? else { return Ok(None) };
-        let Some(document) = db::read_document(&mut db, CATALOG)? else { return Ok(None) };
+        if !fs::symlink_metadata(root.join("sessions"))?
+            .file_type()
+            .is_dir()
+        {
+            return Ok(None) }
+        let Some(identity) = mercury_engine::profile_home::identity(root)? else {
+            return Ok(None) };
+        let Some(mut db) = db::open_current_read_only(root)? else {
+            return Ok(None) };
+        let Some(document) = db::read_document(&mut db, CATALOG)? else {
+            return Ok(None) };
         let catalog = Catalog::from_document(&document)?;
         validate_catalog(&catalog)?;
-        let library = Self { root: root.to_owned(), identity: Some(identity) };
-        if !catalog.activity_migrated || !catalog.pending_deletion.is_empty()
+        let library = Self {
+            root: root.to_owned(),
+            identity: Some(identity) };
+        if !catalog.activity_migrated
+            || !catalog.pending_deletion.is_empty()
             || library.repair_pending(profiles::registry_root(root)?)
         {
             return Ok(None);
         }
-        let groups = catalog.sessions.iter().any(|record| record.bot.as_deref().is_some_and(|owner| owner.starts_with("group:")))
-            .then(|| library.groups().ok()).flatten();
+        let groups = catalog
+            .sessions
+            .iter()
+            .any(|record| record
+                    .bot
+                    .as_deref()
+                    .is_some_and(|owner| owner.starts_with("group:")))
+            .then(|| library.groups().ok())
+            .flatten();
         for record in &catalog.sessions {
-            let Ok(directory) = library.checked_directory(&record.id) else { continue };
-            if record.last_active.is_none() && matches!(record.source, SessionSource::Native)
+            let Ok(directory) = library.checked_directory(&record.id) else {
+                continue };
+            if record.last_active.is_none()
+                && matches!(record.source, SessionSource::Native)
                 && mercury_engine::conversation_may_have_turns(&db, &directory)?
             {
                 return Ok(None);
             }
-            if let Some(group) = record.bot.as_deref().and_then(|owner| owner.strip_prefix("group:"))
-                && groups.as_ref().is_some_and(|groups| !groups.iter().any(|existing| existing.id == group))
+            if let Some(group) = record
+                .bot
+                .as_deref()
+                .and_then(|owner| owner.strip_prefix("group:"))
+                && groups
+                    .as_ref()
+                    .is_some_and(|groups| !groups.iter().any(|existing| existing.id == group))
             {
                 return Ok(None);
             }
@@ -380,7 +494,11 @@ impl Library {
 
     /// Sessions eligible for gateway recovery, including hidden bot and group chats.
     pub fn authority_sessions(&self) -> Result<Vec<SessionSummary>> {
-        self.with_catalog(false, |catalog| Ok(catalog.sessions.iter().map(|record| self.summary(record)).collect()))
+        self.with_catalog(false, |catalog| Ok(catalog
+                .sessions
+                .iter()
+                .map(|record| self.summary(record))
+                .collect()))
     }
 
     pub fn create_session(
@@ -398,7 +516,11 @@ impl Library {
         request_key: Option<&str>,
         initialize: impl FnOnce(&SessionSummary) -> Result<()>,
     ) -> Result<SessionSummary> {
-        self.create_initialized_session_with_workspace(project_id, title, request_key, |summary, _| initialize(summary))
+        self.create_initialized_session_with_workspace(
+            project_id,
+            title,
+            request_key,
+            |summary, _| initialize(summary))
     }
 
     /// Publish the catalog entry only after both transcript and owner metadata
@@ -524,7 +646,9 @@ impl Library {
             record.archived = source.archived;
             record.last_active = source.last_active.clone();
             let directory = self.create_directory(&record.id).map_err(|error| {
-                let kind = error.downcast_ref::<std::io::Error>().map(std::io::Error::kind);
+                let kind = error
+                    .downcast_ref::<std::io::Error>()
+                    .map(std::io::Error::kind);
                 match (request_key, kind) {
                     (Some(_), Some(std::io::ErrorKind::AlreadyExists)) => error.context(
                         "Unpublished branch directory exists. Retry with a new branch request ID",
@@ -571,8 +695,12 @@ impl Library {
         activate: bool,
         initialize: impl FnOnce(&SessionSummary, Option<&Path>) -> Result<()>,
     ) -> Result<SessionSummary> {
-        let default_project = if activate && project_id.is_none() { self.default_project()? } else { None };
-        let project_id=project_id.or_else(||default_project.as_ref().map(|p|p.id.as_str()));
+        let default_project = if activate && project_id.is_none() {
+            self.default_project()?
+        } else {
+            None
+        };
+        let project_id = project_id.or_else(|| default_project.as_ref().map(|p| p.id.as_str()));
         self.with_catalog(true, |catalog| {
             let workspace = project_id.map(|id| ensure_project(catalog, id).map(|project| project.path.clone())).transpose()?;
             if request_key.is_none() && title.is_none() && let Some(existing) = catalog.sessions.iter().find(|record| {
@@ -589,24 +717,33 @@ impl Library {
             let mut record = self.new_record(project_id, title, SessionSource::Native);
             if let Some(key) = request_key {
                 use std::fmt::Write;
-                let digest = ring::digest::digest(&ring::digest::SHA256,key.as_bytes());
+                let digest = ring::digest::digest(&ring::digest::SHA256, key.as_bytes());
                 let mut id = String::from("session-create-");
-                for byte in digest.as_ref() { write!(&mut id,"{byte:02x}")?; }
+                for byte in digest.as_ref() {
+                    write!(&mut id, "{byte:02x}")?;
+                }
                 record.id = id;
-                if let Some(existing) = catalog.sessions.iter().find(|existing| existing.id==record.id) {
+                if let Some(existing) = catalog
+                    .sessions
+                    .iter()
+                    .find(|existing| existing.id == record.id)
+                {
                     let summary = self.summary(existing);
                     initialize(&summary, workspace.as_deref())?;
                     return Ok(summary);
                 }
             }
-            let directory = if request_key.is_some() && self.root.join("sessions").join(&record.id).exists() {
-                self.checked_directory(&record.id)?
-            } else {
-                self.create_directory(&record.id)?
-            };
+            let directory =
+                if request_key.is_some() && self.root.join("sessions").join(&record.id).exists() {
+                    self.checked_directory(&record.id)?
+                } else {
+                    self.create_directory(&record.id)?
+                };
             let summary = self.summary(&record);
             initialize(&summary, workspace.as_deref())?;
-            if !mercury_engine::has_conversation(&directory)? { mercury_engine::create_conversation(&directory, &History::default())?; }
+            if !mercury_engine::has_conversation(&directory)? {
+                mercury_engine::create_conversation(&directory, &History::default())?;
+            }
             if activate {
                 catalog.active_session = Some(record.id.clone());
                 catalog.selected_project = record.project_id.clone();
@@ -636,11 +773,15 @@ impl Library {
             let session = find_session_mut(catalog, id)?;
             let (history, _) = mercury_engine::saved_conversation(&self.checked_directory(id)?)?
                 .context("Could not refresh the conversation title")?;
-            if session.title == "New chat" && let Some(title) = title_from_history(&history) {
+            if session.title == "New chat"
+                && let Some(title) = title_from_history(&history)
+            {
                 session.title = title;
             }
             let stamp = now();
-            if !history.turns.is_empty() { session.last_active = Some(stamp.clone()); }
+            if !history.turns.is_empty() {
+                session.last_active = Some(stamp.clone());
+            }
             session.updated_at = stamp;
             Ok(self.summary(session))
         })
@@ -676,7 +817,10 @@ impl Library {
             catalog
                 .active_session
                 .as_deref()
-                .filter(|id| !catalog.unavailable.iter().any(|(_, record)| record.id == *id))
+                .filter(|id| !catalog
+                        .unavailable
+                        .iter()
+                        .any(|(_, record)| record.id == *id))
                 .map(|id| find_session(catalog, id).map(|session| self.summary(session)))
                 .transpose()
         })
@@ -707,17 +851,40 @@ impl Library {
         let path = fs::canonicalize(path).context("Choose an existing workspace folder")?;
         ensure!(path.is_dir(), "The workspace must be an existing folder");
         self.with_catalog(true, |catalog| {
-            let index = match catalog.projects.iter().position(|project| project.path == path) {
+            let index = match catalog
+                .projects
+                .iter()
+                .position(|project| project.path == path)
+            {
                 Some(index) => index,
                 None => {
-                    let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
-                    catalog.projects.push(Project { id: new_id("project"), name, path, archived: false });
+                    let name = path
+                        .file_name()
+                        .unwrap_or(path.as_os_str())
+                        .to_string_lossy()
+                        .into_owned();
+                    catalog.projects.push(Project {
+                        id: new_id("project"),
+                        name,
+                        path: path.clone(),
+                        archived: false,
+                        folders: vec![ProjectFolder {
+                            path,
+                            label: None,
+                            is_primary: true,
+                            added_at: Some(now()),
+                        }],
+                    });
                     catalog.projects.len() - 1
                 }
             };
-            if let Some(name) = name { catalog.projects[index].name = name.to_owned(); }
+            if let Some(name) = name {
+                catalog.projects[index].name = name.to_owned();
+            }
             let project = catalog.projects[index].clone();
-            if select { select_in(catalog, Some(&project.id)); }
+            if select {
+                select_in(catalog, Some(&project.id));
+            }
             Ok(project)
         })
     }
@@ -725,7 +892,10 @@ impl Library {
     pub fn rename_project(&self, id: &str, name: &str) -> Result<Project> {
         let name = project_name(name)?;
         self.with_catalog(true, |catalog| {
-            let project = catalog.projects.iter_mut().find(|project| project.id == id)
+            let project = catalog
+                .projects
+                .iter_mut()
+                .find(|project| project.id == id)
                 .context("Workspace does not exist in this library")?;
             project.name = name.to_owned();
             Ok(project.clone())
@@ -735,10 +905,19 @@ impl Library {
     /// Move a workspace one place up or down the list; at either end it stays where it is.
     pub fn move_project(&self, id: &str, up: bool) -> Result<Vec<Project>> {
         self.with_catalog(true, |catalog| {
-            let index = catalog.projects.iter().position(|project| project.id == id)
+            let index = catalog
+                .projects
+                .iter()
+                .position(|project| project.id == id)
                 .context("Workspace does not exist in this library")?;
-            let target = if up { index.checked_sub(1) } else { Some(index + 1).filter(|next| *next < catalog.projects.len()) };
-            if let Some(target) = target { catalog.projects.swap(index, target); }
+            let target = if up {
+                index.checked_sub(1)
+            } else {
+                Some(index + 1).filter(|next| *next < catalog.projects.len())
+            };
+            if let Some(target) = target {
+                catalog.projects.swap(index, target);
+            }
             Ok(catalog.projects.clone())
         })
     }
@@ -748,7 +927,10 @@ impl Library {
     /// that every reference resolves.
     /// Validate every affected chat under the catalog lock before detaching it.
     /// Missing or unsafe directories are passed as None and must never be opened.
-    pub fn delete_project(&self, id: &str, check_detach: impl Fn(Option<&Path>) -> Result<()>) -> Result<Vec<Project>> {
+    pub fn delete_project(
+        &self,
+        id: &str,
+        check_detach: impl Fn(Option<&Path>) -> Result<()>) -> Result<Vec<Project>> {
         self.with_catalog(true, |catalog| {
             ensure_project(catalog, id)?;
             catalog.projects.retain(|project| project.id != id);
@@ -778,7 +960,10 @@ impl Library {
     /// and a selection naming it is left untouched.
     pub fn set_project_archived(&self, id: &str, archived: bool) -> Result<Vec<Project>> {
         self.with_catalog(true, |catalog| {
-            let project = catalog.projects.iter_mut().find(|project| project.id == id)
+            let project = catalog
+                .projects
+                .iter_mut()
+                .find(|project| project.id == id)
                 .context("Workspace does not exist in this library")?;
             project.archived = archived;
             Ok(catalog.projects.clone())
@@ -787,8 +972,10 @@ impl Library {
 
     /// Materialize the default workspace before preparing a new session.
     pub fn default_project(&self) -> Result<Option<Project>> {
-        mercury_engine::settings::ProfileSettings::load(&self.root)?.default_directory
-            .map(|path| self.add_project(&path)).transpose()
+        mercury_engine::settings::ProfileSettings::load(&self.root)?
+            .default_directory
+            .map(|path| self.add_project(&path))
+            .transpose()
     }
 
     pub fn select_project(&self, id: Option<&str>) -> Result<()> {
@@ -892,15 +1079,23 @@ impl Library {
 
     /// Run `f` while no one can change this library's catalog.
     pub(crate) fn holding_catalog<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
-        let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(self.root.join("library.lock"))?;
-        lock.lock_exclusive().context("Could not lock the native conversation catalog")?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.root.join("library.lock"))?;
+        lock.lock_exclusive()
+            .context("Could not lock the native conversation catalog")?;
         f()
     }
 
     /// Validate an offline profile copy before publishing a native root move.
     pub fn validate_staged_catalog(root: &Path) -> Result<()> {
         if root.join(db::FILE).try_exists()? || root.join("library.json").try_exists()? {
-            let library = Self { root: root.to_owned(), identity: None };
+            let library = Self {
+                root: root.to_owned(),
+                identity: None };
             library.with_catalog(false, |_| Ok(()))?;
         }
         Ok(())
@@ -930,18 +1125,25 @@ impl Library {
                 }
             },
         };
+        migrate_project_folders(&mut catalog);
         validate_catalog(&catalog)?;
         let mut index = 0;
         catalog.sessions.retain(|session| {
             index += 1;
             let usable = self.checked_directory(&session.id).is_ok();
-            if !usable { catalog.unavailable.push((index - 1, session.clone())); }
+            if !usable {
+                catalog.unavailable.push((index - 1, session.clone()));
+            }
             usable
         });
         let result = f(&mut catalog)?;
         if save {
             for (index, record) in std::mem::take(&mut catalog.unavailable) {
-                if !catalog.sessions.iter().any(|session| session.id == record.id) {
+                if !catalog
+                    .sessions
+                    .iter()
+                    .any(|session| session.id == record.id)
+                {
                     let index = index.min(catalog.sessions.len());
                     catalog.sessions.insert(index, record);
                 }
@@ -957,7 +1159,8 @@ impl Library {
     }
 
     fn has_catalog(&self) -> Result<bool> {
-        Ok(db::document_revision(&self.root, CATALOG)?.is_some() || self.root.join("library.json").exists())
+        Ok(db::document_revision(&self.root, CATALOG)?.is_some()
+            || self.root.join("library.json").exists())
     }
 
     /// Changes whenever the catalog does, in this process or another.
@@ -973,9 +1176,11 @@ pub(crate) fn session_count(root: &Path) -> usize {
     match db::record_count(root, CATALOG, "session") {
         Ok(Some(count)) => count,
         // Not opened since its catalog was a file.
-        Ok(None) => fs::read(root.join("library.json")).ok()
+        Ok(None) => fs::read(root.join("library.json"))
+            .ok()
             .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-            .and_then(|catalog| catalog["sessions"].as_array().map(Vec::len)).unwrap_or(0),
+            .and_then(|catalog| catalog["sessions"].as_array().map(Vec::len))
+            .unwrap_or(0),
         Err(_) => 0,
     }
 }
@@ -983,10 +1188,16 @@ pub(crate) fn session_count(root: &Path) -> usize {
 impl Catalog {
     fn from_document(document: &db::Document) -> Result<Self> {
         const DAMAGED: &str = "Could not read the native conversation catalog";
-        let mut head: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&document.body).context(DAMAGED)?;
+        let mut head: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&document.body).context(DAMAGED)?;
         for (field, kind) in [("projects", "project"), ("sessions", "session")] {
-            let records = document.records.iter().filter(|(of, ..)| of == kind)
-                .map(|(.., body)| serde_json::from_str(body)).collect::<serde_json::Result<Vec<serde_json::Value>>>().context(DAMAGED)?;
+            let records = document
+                .records
+                .iter()
+                .filter(|(of, ..)| of == kind)
+                .map(|(.., body)| serde_json::from_str(body))
+                .collect::<serde_json::Result<Vec<serde_json::Value>>>()
+                .context(DAMAGED)?;
             head.insert(field.into(), records.into());
         }
         serde_json::from_value(head.into()).context(DAMAGED)
@@ -1000,12 +1211,41 @@ impl Catalog {
         fields.remove("sessions");
         let mut records = Vec::new();
         for project in &self.projects {
-            records.push(("project".to_owned(), project.id.clone(), serde_json::to_string(project)?));
+            records.push((
+                "project".to_owned(),
+                project.id.clone(),
+                serde_json::to_string(project)?));
         }
         for session in &self.sessions {
-            records.push(("session".to_owned(), session.id.clone(), serde_json::to_string(session)?));
+            records.push((
+                "session".to_owned(),
+                session.id.clone(),
+                serde_json::to_string(session)?));
         }
-        Ok(db::Document { body: head.to_string(), records })
+        Ok(db::Document {
+            body: head.to_string(),
+            records,
+        })
+    }
+}
+
+/// Seed `folders` for projects stored before folders existed: the stored
+/// single `path` becomes the primary folder, and `path` is re-synced to the
+/// primary folder. Idempotent; runs on every catalog load.
+fn migrate_project_folders(catalog: &mut Catalog) {
+    for project in &mut catalog.projects {
+        if project.folders.is_empty() {
+            project.folders.push(ProjectFolder {
+                path: project.path.clone(),
+                label: None,
+                is_primary: true,
+                added_at: None,
+            })
+    }
+        if !project.folders.iter().any(|folder| folder.is_primary) {
+            project.folders[0].is_primary = true;
+        }
+        project.path = project.primary_path();
     }
 }
 
@@ -1024,6 +1264,28 @@ fn validate_catalog(catalog: &Catalog) -> Result<()> {
         ensure!(
             project.path.is_absolute(),
             "Workspace paths in the catalog must be absolute"
+        );
+        let mut folder_paths = HashSet::new();
+        let mut primaries = 0;
+        for folder in &project.folders {
+            ensure!(
+                folder.path.is_absolute() && folder_paths.insert(&folder.path),
+                "Project folder paths in the catalog must be absolute and unique per project"
+            );
+            if folder.is_primary {
+                primaries += 1;
+            }
+        }
+        ensure!(
+            primaries <= 1,
+            "A project catalog entry may have at most one primary folder"
+        );
+    }
+    let mut roots = HashSet::new();
+    for repo in &catalog.discovered_repos {
+        ensure!(
+            repo.root.is_absolute() && roots.insert(&repo.root),
+            "Discovered repo roots in the catalog must be absolute and unique"
         );
     }
     ids.clear();
@@ -1095,10 +1357,18 @@ fn find_session<'a>(catalog: &'a Catalog, id: &str) -> Result<&'a SessionRecord>
 }
 fn find_session_mut<'a>(catalog: &'a mut Catalog, id: &str) -> Result<&'a mut SessionRecord> {
     let error = missing_session(catalog, id);
-    catalog.sessions.iter_mut().find(|session| session.id == id).ok_or(error)
+    catalog
+        .sessions
+        .iter_mut()
+        .find(|session| session.id == id)
+        .ok_or(error)
 }
 fn missing_session(catalog: &Catalog, id: &str) -> anyhow::Error {
-    if catalog.unavailable.iter().any(|(_, record)| record.id == id) {
+    if catalog
+        .unavailable
+        .iter()
+        .any(|(_, record)| record.id == id)
+    {
         anyhow::anyhow!("This conversation's folder is missing or damaged")
     } else {
         anyhow::anyhow!("Conversation does not exist in this library")
@@ -1111,8 +1381,7 @@ fn next_lineage_title(catalog: &Catalog, base: &str) -> Result<String> {
     fn numbered(title: &str) -> (String, Option<u64>) {
         match title.rsplit_once(" #") {
             Some((head, digits))
-                if !digits.is_empty()
-                    && digits.bytes().all(|byte| byte.is_ascii_digit()) =>
+                if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) =>
             {
                 (head.to_owned(), digits.parse().ok())
             }
@@ -1129,7 +1398,9 @@ fn next_lineage_title(catalog: &Catalog, base: &str) -> Result<String> {
     }
     match highest {
         Some(highest) => {
-            let next = highest.checked_add(1).context("Choose a title for this branch")?;
+            let next = highest
+                .checked_add(1)
+                .context("Choose a title for this branch")?;
             Ok(format!("{root} #{next}"))
         }
         None => Ok(root),

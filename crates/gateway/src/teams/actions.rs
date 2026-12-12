@@ -123,6 +123,10 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "projects.get" => on(Project, &["view_project"]),
         "projects.project_sessions" => on(Project, &["view_project"]),
         "projects.list" => on(ProjectCollection, &["view_project"]),
+        "projects.tree" => on(ProjectCollection, &["view_project"]),
+        "projects.discover_repos" => on(ProjectCollection, &["view_project"]),
+        "projects.record_repos" => on(UnscopedProfile, &[]),
+        "projects.add_folder" | "projects.remove_folder" | "projects.set_primary" => on(Project, &["edit_project"]),
         "projects.create" if params["use"] == true => {
             on(Profile, &["create_project", "select_project"])
         }
@@ -360,20 +364,33 @@ mod tests {
             Err(ClassificationError::UnknownAction)
         );
         assert_eq!(
-            classify("cron.submit", &json!({"job_id":"j","request_id":"r"})).unwrap().actions,
+            classify("cron.submit", &json!({"job_id":"j","request_id":"r"}))
+                .unwrap()
+                .actions,
             &["run_routine", "view_routines"]
         );
         assert_eq!(
-            classify("cron.submit", &json!({"prompt":"p"})).unwrap().actions,
+            classify("cron.submit", &json!({"prompt":"p"}))
+                .unwrap()
+                .actions,
             &["create_routine", "view_routines"]
         );
-        assert_eq!(classify("cron.status", &json!({"job_id":"j"})).unwrap().actions, &["view_routines"]);
         assert_eq!(
-            classify("cron.cancel", &json!({"run_id":"r"})).unwrap().actions,
+            classify("cron.status", &json!({"job_id":"j"}))
+                .unwrap()
+                .actions,
+            &["view_routines"]
+        );
+        assert_eq!(
+            classify("cron.cancel", &json!({"run_id":"r"}))
+                .unwrap()
+                .actions,
             &["cancel_routine", "view_routines"]
         );
         assert_eq!(
-            classify("cron.recover", &json!({"job_id":"j","request_id":"r"})).unwrap().actions,
+            classify("cron.recover", &json!({"job_id":"j","request_id":"r"}))
+                .unwrap()
+                .actions,
             &["view_routines"]
         );
         assert_eq!(
@@ -397,12 +414,20 @@ mod tests {
         for method in ["session.branch", "session.branch_whole"] {
             let branched = classify(method, &json!({"session_id":"session-1"})).unwrap();
             assert_eq!(branched.target, Target::SessionCreate, "{method}");
-            assert_eq!(branched.actions, &["create_session", "view_session"], "{method}");
+            assert_eq!(
+                branched.actions,
+                &["create_session", "view_session"],
+                "{method}"
+            );
         }
         let export = classify("session.export", &json!({"session_id":"session-1"})).unwrap();
         assert_eq!(export.target, Target::Session);
         assert_eq!(export.actions, &["view_session"]);
-        for method in ["session.transcript", "session.stats", "session.events.stats"] {
+        for method in [
+            "session.transcript",
+            "session.stats",
+            "session.events.stats",
+        ] {
             let classified = classify(method, &json!({"session_id":"session-1"})).unwrap();
             assert_eq!(classified.target, Target::Session, "{method}");
             assert_eq!(classified.actions, &["view_session"], "{method}");
@@ -410,10 +435,18 @@ mod tests {
         let control_read = classify("session.control.read", &json!({"session_id":"s"})).unwrap();
         assert_eq!(control_read.target, Target::Session);
         assert_eq!(control_read.actions, &["view_session"]);
-        let control = classify("session.control", &json!({"session_id":"s", "action":"loop.pause"})).unwrap();
+        let control = classify(
+            "session.control",
+            &json!({"session_id":"s", "action":"loop.pause"}),
+        )
+        .unwrap();
         assert_eq!(control.target, Target::Session);
         assert_eq!(control.actions, &["control_session"]);
-        let steer_queued = classify("prompt.steer_queued", &json!({"session_id":"s", "admission_id":"a"})).unwrap();
+        let steer_queued = classify(
+            "prompt.steer_queued",
+            &json!({"session_id":"s", "admission_id":"a"}),
+        )
+        .unwrap();
         assert_eq!(steer_queued.target, Target::Session);
         assert_eq!(steer_queued.actions, &["steer_turn"]);
         let session_diff = classify("rollback.session_diff", &json!({"session_id":"s"})).unwrap();

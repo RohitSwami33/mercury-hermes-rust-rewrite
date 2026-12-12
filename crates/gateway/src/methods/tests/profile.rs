@@ -1154,3 +1154,170 @@ async fn bot_relay_cancel_and_settle_withdraw_queued_mail() {
     assert_eq!(call("bot_relay.settle", json!({})).await.unwrap_err().code, 4090);
     gateway.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn projects_tree_discovery_and_folders_match_the_contract_shape() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        base_url: "http://127.0.0.1:1/v1".into(),
+        model: "fixture".into(),
+        api_key: String::new(),
+        ..Default::default()
+    };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path().join("data"), config))
+        .await
+        .unwrap();
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+    let site = dir.path().join("Site");
+    let docs = dir.path().join("Docs");
+    let elsewhere = dir.path().join("Elsewhere");
+    for folder in [&site, &docs, &elsewhere] {
+        fs::create_dir(folder).unwrap();
+    }
+    let made = call(
+        "projects.create",
+        json!({"name":"Site work","folders":[site,docs],"use":true}),
+    )
+    .await
+    .unwrap();
+    let id = made["project"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(made["project"]["folders"].as_array().unwrap().len(), 2);
+    let chat = shared
+        .library
+        .create_session(Some(&id), Some("Project chat"))
+        .unwrap();
+    shared.library.touch_session(&chat.id).unwrap();
+    let loose = shared
+        .library
+        .create_session(None, Some("Loose chat"))
+        .unwrap();
+    shared.library.touch_session(&loose.id).unwrap();
+
+    // Folder mutators answer the refreshed project and keep one primary.
+    let switched = call("projects.set_primary", json!({"id":id,"path":docs}))
+        .await.unwrap();
+    assert_eq!(
+        switched["project"]["primary_path"],
+        json!(fs::canonicalize(&docs).unwrap())
+    );
+    assert!(
+        call("projects.set_primary", json!({"id":id,"path":elsewhere}))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        call(
+            "projects.set_primary",
+            json!({"id":"project-missing","path":docs})
+        )
+        .await
+        .unwrap_err()
+        .code,
+        4004
+    );
+    let removed = call("projects.remove_folder", json!({"id":id,"path":docs}))
+        .await
+        .unwrap();
+    assert_eq!(removed["project"]["folders"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        removed["project"]["primary_path"],
+        json!(fs::canonicalize(&site).unwrap())
+    );
+    let readded = call(
+        "projects.add_folder",
+        json!({"id":id,"path":docs,"label":"Docs","is_primary":true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(readded["project"]["folders"].as_array().unwrap().len(), 2);
+    assert!(
+        readded["project"]["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|folder| folder["is_primary"] == json!(true) && folder["label"] == json!("Docs"))
+    );
+    call("projects.set_primary", json!({"id":id,"path":site}))
+        .await
+        .unwrap();
+
+    // Tree: project node with counts and previews, Home bucket for the loose
+    // chat, and scoped ids claiming only the project chat. Creating the loose
+    // chat activated it and cleared the selection, so select the project again.
+    call("projects.set_active", json!({"id":id})).await.unwrap();
+    let tree = call("projects.tree", json!({})).await.unwrap();
+    let nodes = tree["projects"].as_array().unwrap();
+    let node = nodes
+        .iter()
+        .find(|node| node["id"] == json!(id))
+        .expect("project node")
+        .clone();
+    assert_eq!(node["label"], json!("Site work"));
+    assert_eq!(node["isAuto"], json!(false));
+    assert_eq!(node["isNoProject"], json!(false));
+    assert_eq!(node["sessionCount"], json!(1));
+    assert_eq!(node["sessionIds"], json!([chat.id]));
+    assert_eq!(node["previewSessions"][0]["id"], chat.id);
+    assert_eq!(node["previewSessions"][0]["title"], json!("Project chat"));
+    assert_eq!(node["repos"][0]["groups"].as_array().unwrap().len(), 2);
+    assert_eq!(tree["scoped_session_ids"], json!([chat.id]));
+    assert_eq!(tree["active_id"], json!(id));
+    let home = nodes
+        .iter()
+        .find(|node| node["isNoProject"] == json!(true))
+        .expect("home node");
+    assert_eq!(home["label"], json!("Home"));
+    assert_eq!(home["sessionIds"], json!([loose.id]));
+    let limited = call("projects.tree", json!({"preview_limit":0}))
+        .await
+        .unwrap();
+    let limited_node = limited["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["id"] == json!(id))
+        .unwrap();
+    assert_eq!(limited_node["previewSessions"], json!([]));
+    assert_eq!(limited_node["sessionCount"], json!(1));
+
+    // Discovery without any scan: recorded repos, project folders, and the
+    // project-linked session total.
+    let recorded = call(
+        "projects.record_repos",
+        json!({"repos":[{"root":elsewhere,"label":"Elsewhere"},{"root":""},{"x":1}]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(recorded["accepted"], json!(true));
+    let discovered = call("projects.discover_repos", json!({})).await.unwrap();
+    let roots: Vec<&str> = discovered["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|repo| repo["root"].as_str())
+        .collect();
+    assert!(roots.iter().any(|root| root.ends_with("Site")), "{roots:?}");
+    assert!(
+        roots.iter().any(|root| root.ends_with("Elsewhere")),
+        "{roots:?}"
+    );
+    let site_row = discovered["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|repo| {
+            repo["root"]
+                .as_str()
+                .is_some_and(|root| root.ends_with("Site"))
+        })
+        .unwrap();
+    assert_eq!(site_row["sessions"], json!(1));
+    assert!(site_row["last_active"].as_f64().unwrap() > 0.0);
+    let scanned = call("projects.discover_repos", json!({"scan":true}))
+        .await
+        .unwrap();
+    assert_eq!(scanned["repos"], discovered["repos"]);
+    gateway.shutdown().await.unwrap();
+}

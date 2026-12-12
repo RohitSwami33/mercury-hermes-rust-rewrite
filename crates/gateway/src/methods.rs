@@ -58,14 +58,20 @@ pub(super) const METHODS: &[&str] = &[
     "profiles.get_asset",
     "profiles.list",
     "profiles.set_asset",
+    "projects.add_folder",
     "projects.archive",
     "projects.create",
     "projects.delete",
+    "projects.discover_repos",
     "projects.for_cwd",
     "projects.get",
     "projects.list",
     "projects.project_sessions",
+    "projects.record_repos",
+    "projects.remove_folder",
     "projects.set_active",
+    "projects.set_primary",
+    "projects.tree",
     "projects.update",
     "reload.env",
     "reload.mcp",
@@ -126,7 +132,7 @@ pub(super) const METHODS: &[&str] = &[
 /// Methods reserved for the private profile client.
 const PRIVATE: &[&str] = &[
     "session.search.rebuild",
-    "profiles.configure", "profiles.create", "profiles.set_asset", "projects.archive", "projects.create", "projects.delete", "projects.set_active", "projects.update", "rollback.restore", "spawn_tree.save",
+    "profiles.configure", "profiles.create", "profiles.set_asset", "projects.add_folder", "projects.archive", "projects.create", "projects.delete", "projects.record_repos", "projects.remove_folder", "projects.set_active", "projects.set_primary", "projects.update", "rollback.restore", "spawn_tree.save",
     "session.archive", "session.branch_stored", "session.context.refresh", "session.delete", "session.prune", "session.save", "session.set_hidden", "session.workspace.move", "llm.oneshot", "complete.path", "rollback.diff", "config.set", "tools.configure",
     "skill.curator.configure", "skill.curator.consolidate", "skill.curator.pause", "skill.curator.pin", "skill.curator.restore",
     "skill.curator.resume", "skill.curator.status", "skill.learning.graph",
@@ -574,8 +580,12 @@ fn epoch(stamp: &str) -> f64 {
 
 fn project(value: &mercury_library::Project) -> Value {
     let slug: String = value.name.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
-    json!({"id":value.id, "slug":slug, "name":value.name, "primary_path":value.path, "archived":value.archived, "created_at":0,
-        "folders":[{"path":value.path}]})
+    json!({"id":value.id, "slug":slug, "name":value.name, "primary_path":value.primary_path(), "archived":value.archived, "created_at":0,
+        "folders": value.folder_list().iter().map(|folder| json!({"path": folder.path,
+            "label": folder.label,
+            "is_primary": folder.is_primary,
+            "added_at": folder.added_at.as_deref().map(epoch).map(|seconds| seconds as i64),
+        })).collect::<Vec<_>>()})
 }
 
 /// Rough tokens, as the engine counts them.
@@ -1340,6 +1350,7 @@ mod dispatch;
 // decoder; the `image.*` handlers themselves stay peer-gated in `dispatch`.
 pub(super) mod images;
 mod kanban;
+mod projects;
 mod stored_sessions;
 
 /// One `cron.manage` list row, shared with the native cron methods.

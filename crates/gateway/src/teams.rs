@@ -172,7 +172,7 @@ impl Shared {
         profile: ProfileId,
         summary: &SessionSummary,
     ) -> Result<ScopeId, RpcError> {
-        self.session_scope_for_policy(profile,summary,false)
+        self.session_scope_for_policy(profile, summary, false)
     }
 
     /// The project scope a workspace move lands in: the project registered
@@ -195,7 +195,10 @@ impl Shared {
     }
 
     pub(super) fn session_scope_for_policy(
-        &self, profile: ProfileId, summary: &SessionSummary, moving:bool,
+        &self,
+        profile: ProfileId,
+        summary: &SessionSummary,
+        moving: bool,
     ) -> Result<ScopeId, RpcError> {
         if summary.member_readable == Some(false)
             || (summary.member_readable.is_none()
@@ -218,8 +221,12 @@ impl Shared {
             };
             return Ok(resource_scope(profile, kind, &registration));
         }
-        let settings = if moving { Settings::read_for_move(&summary.directory) }
-            else { Settings::read(&summary.directory) }.map_err(|_| denied())?;
+        let settings = if moving {
+            Settings::read_for_move(&summary.directory)
+        } else {
+            Settings::read(&summary.directory)
+        }
+        .map_err(|_| denied())?;
         if settings.channel_route.is_some()
             || settings.is_telegram_session()
             || settings.source == "scheduled"
@@ -665,8 +672,20 @@ impl Shared {
                     .projects()
                     .map_err(RpcError::internal)?
                     .into_iter()
-                    .filter(|project| cwd.starts_with(&project.path))
-                    .max_by_key(|project| project.path.as_os_str().len())
+                    .filter(|project| {
+                        project
+                            .folder_list()
+                            .iter()
+                            .any(|folder| cwd.starts_with(&folder.path))
+                    })
+                    .max_by_key(|project| {
+                        project
+                            .folder_list()
+                            .iter()
+                            .map(|folder| folder.path.as_os_str().len())
+                            .max()
+                            .unwrap_or(0)
+                    })
                     .map(|project| resource_scope(profile, ScopeKind::Project, &project.id))
                     .ok_or_else(denied)?
             }
@@ -679,6 +698,15 @@ impl Shared {
                     .or(optional_string(params, "id")?)
                     .ok_or_else(denied)?;
                 self.registered_scope(profile, ScopeKind::Project, id)?.0
+            }
+            Target::Project
+                if matches!(
+                    method,
+                    "projects.add_folder" | "projects.remove_folder" | "projects.set_primary"
+                ) =>
+            {
+                self.registered_scope(profile, ScopeKind::Project, required_string(params, "id")?)?
+                    .0
             }
             // The existing handlers for these effects operate on host-owned data,
             // routes or command interpreters without a member resource boundary.
@@ -1192,6 +1220,150 @@ fn member_session_effect(method: &str, params: &Value) -> bool {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn a_member_tree_and_discovery_never_leak_scoped_out_projects_or_sessions() {
+        use reliquary_governance::{Assignment, MembershipSource};
+        let home = tempfile::tempdir().unwrap();
+        let visible_dir = home.path().join("Visible");
+        let hidden_dir = home.path().join("Hidden");
+        fs::create_dir(&visible_dir).unwrap();
+        fs::create_dir(&hidden_dir).unwrap();
+        let mut config = GatewayConfig::new(
+            home.path().join("data"),
+            Config {
+                base_url: "http://127.0.0.1:1/v1".into(),
+                model: "fixture".into(),
+                api_key: String::new(),
+                ..Default::default()
+            },
+        );
+        config.teams_plugin = Some(stock_plugins::TEST_TEAMS);
+        let gateway = Gateway::start(config).await.unwrap();
+        let shared = gateway.shared.clone();
+        let visible = shared
+            .library
+            .create_project(&visible_dir, Some("Visible"), false)
+            .unwrap();
+        let hidden = shared
+            .library
+            .create_project(&hidden_dir, Some("Hidden"), false)
+            .unwrap();
+        let visible_chat = shared
+            .library
+            .create_session(Some(&visible.id), Some("Visible chat"))
+            .unwrap();
+        shared.library.touch_session(&visible_chat.id).unwrap();
+        let hidden_chat = shared
+            .library
+            .create_session(Some(&hidden.id), Some("Hidden chat"))
+            .unwrap();
+        shared.library.touch_session(&hidden_chat.id).unwrap();
+        shared
+            .library
+            .record_discovered_repos(vec![mercury_library::DiscoveredRepo {
+                root: fs::canonicalize(&hidden_dir).unwrap(),
+                label: "Hidden".into(),
+            }])
+            .unwrap();
+        let identity = auth::mercury::VerifiedIdentity {
+            issuer: "https://accounts.google.com".into(),
+            subject: "project-scoped-fixture".into(),
+        };
+        let catalog = shared
+            .auth
+            .teams
+            .initialize(
+                &identity.issuer,
+                reliquary_governance::VerifiedIdentity::from_verified_claims(
+                    &identity.issuer,
+                    "owner-fixture",
+                ),
+            )
+            .unwrap();
+        let owner = catalog.trusted_recovery_actor().unwrap();
+        let scope = resource_scope(catalog.profile(), ScopeKind::Project, &visible.id);
+        let member = MemberId::new();
+        let role = RoleId::new();
+        catalog
+            .apply(
+                &owner,
+                &PolicyMutation {
+                    request_id: RequestId::new(),
+                    expected_revision: catalog.revision().unwrap(),
+                    changes: vec![
+                        PolicyChange::SetScope {
+                            scope,
+                            definition: ScopeDefinition {
+                                name: "Visible".into(),
+                                kind: ScopeKind::Project,
+                                rels: Default::default(),
+                            },
+                        },
+                        PolicyChange::AddMember {
+                            member,
+                            source: MembershipSource::Teams,
+                            identity: identity.policy_binding(),
+                        },
+                        PolicyChange::CreateRole {
+                            role,
+                            definition: RoleDefinition {
+                                name: "Project viewer".into(),
+                                tier: 0,
+                                permissions: [
+                                    Permission::Access,
+                                    permission("view_project").unwrap(),
+                                    permission("view_session").unwrap(),
+                                ]
+                                .into(),
+                                scopes: [scope].into(),
+                            },
+                        },
+                        PolicyChange::AssignRole(Assignment {
+                            member,
+                            role,
+                            scope,
+                        }),
+                        PolicyChange::SetTeamsEnabled(true),
+                    ],
+                },
+            )
+            .unwrap();
+        let actor = shared.auth.teams.admit(&identity.policy_binding()).unwrap();
+        let peer = Peer {
+            id: new_id(),
+            events: Arc::default(),
+            stop: CancellationToken::new(),
+            canonical: true,
+            local_native: false,
+            provider_admin: false,
+            verified_identity: Some(auth::mercury::VerifiedLogin::fixture(identity)),
+            member: Some(actor),
+            principal: None,
+            allow_unattached: false,
+        };
+        let tree = shared
+            .dispatch("projects.tree", &json!({}), &peer)
+            .await
+            .unwrap();
+        let text = tree.to_string();
+        assert!(text.contains(&visible.id), "{tree}");
+        assert!(!text.contains(&hidden.id), "hidden project leaked: {tree}");
+        assert!(
+            !text.contains(&hidden_chat.id),
+            "hidden session leaked: {tree}"
+        );
+        assert_eq!(tree["scoped_session_ids"], json!([visible_chat.id]));
+        let discovered = shared
+            .dispatch("projects.discover_repos", &json!({}), &peer)
+            .await
+            .unwrap();
+        let text = discovered.to_string();
+        assert!(text.contains("Visible"), "{discovered}");
+        assert!(!text.contains("Hidden"), "hidden repo leaked: {discovered}");
+        drop(shared);
+        gateway.shutdown().await.unwrap();
+    }
+
     #[test]
     fn all_advertised_rpc_methods_are_explicitly_classified() {
         let methods: std::collections::BTreeSet<_> = crate::METHODS
@@ -1199,7 +1371,7 @@ mod tests {
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 211);
+        assert_eq!(methods.len(), 217);
         assert!(!member_profile_read("profiles.configure"));
         assert!(member_profile_read("spawn_tree.list"));
         assert!(member_profile_read("spawn_tree.load"));
@@ -1207,8 +1379,19 @@ mod tests {
         assert!(member_profile_read("profiles.get_asset"));
         assert!(!member_profile_read("profiles.set_asset"));
         assert!(!member_profile_read("profiles.create"));
-        assert_eq!(actions::classify("reload.env", &json!({})).unwrap(), actions::Operation { target: Target::Profile, actions: &["reload_env"] });
-        assert_eq!(actions::classify("session.context.refresh", &json!({})).unwrap().target, Target::UnscopedProfile);
+        assert_eq!(
+            actions::classify("reload.env", &json!({})).unwrap(),
+            actions::Operation {
+                target: Target::Profile,
+                actions: &["reload_env"]
+            }
+        );
+        assert_eq!(
+            actions::classify("session.context.refresh", &json!({}))
+                .unwrap()
+                .target,
+            Target::UnscopedProfile
+        );
         for method in methods {
             let params = match method {
                 "session.mutate" => json!({"operation":"rename"}),
@@ -1231,7 +1414,14 @@ mod tests {
         // Bot-relay doors stay native-only: no member profile read, so members
         // neither discover nor call them (bot_delivery.list opens other
         // profiles' stores).
-        for method in ["bot_delivery.list", "bot_relay.cancel", "bot_relay.deliver", "bot_relay.outbox.drain", "bot_relay.reply", "bot_relay.roster.sync", "bot_relay.settle"] {
+        for method in [
+            "bot_delivery.list",
+            "bot_relay.cancel",
+            "bot_relay.deliver",
+            "bot_relay.outbox.drain",
+            "bot_relay.reply",
+            "bot_relay.roster.sync",
+            "bot_relay.settle"] {
             assert_eq!(
                 actions::classify(method, &json!({})).map(|operation| operation.target),
                 Ok(Target::UnscopedProfile),
@@ -1416,10 +1606,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let frame: Value = serde_json::from_str(&peer.events.next().await).unwrap();
-                let event = frame["params"]["type"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_owned();
+                let event = frame["params"]["type"].as_str().unwrap_or("").to_owned();
                 assert_ne!(
                     event, "message.delta",
                     "Restricted output is disclosed after the terminal fence"
@@ -1465,19 +1652,39 @@ mod tests {
         use reliquary_governance::MembershipSource;
 
         let home = tempfile::tempdir().unwrap();
-        fs::write(home.path().join("agent-settings.json"), r#"{"memory_provider":"off"}"#).unwrap();
+        fs::write(
+            home.path().join("agent-settings.json"),
+            r#"{"memory_provider":"off"}"#)
+        .unwrap();
         let (site, docs) = (home.path().join("site"), home.path().join("docs"));
         fs::create_dir(&site).unwrap();
         fs::create_dir(&docs).unwrap();
-        let mut config = GatewayConfig::new(home.path(), Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: "fixture".into(), ..Default::default() });
+        let mut config = GatewayConfig::new(
+            home.path(),
+            Config {
+                base_url: "http://127.0.0.1:1/v1".into(),
+                model: "fixture".into(),
+                api_key: "fixture".into(),
+                ..Default::default()
+            });
         config.teams_plugin = Some(stock_plugins::TEST_TEAMS);
         let gateway = Gateway::start(config).await.unwrap();
         let shared = gateway.shared.clone();
         let library = shared.library.clone();
         let site_project = library.create_project(&site, Some("Site"), false).unwrap();
         let docs_project = library.create_project(&docs, Some("Docs"), false).unwrap();
-        let identity = auth::mercury::VerifiedIdentity { issuer: "https://accounts.google.com".into(), subject: "move-fixture".into() };
-        let catalog = shared.auth.teams.initialize(&identity.issuer, reliquary_governance::VerifiedIdentity::from_verified_claims(&identity.issuer, "owner-fixture")).unwrap();
+        let identity = auth::mercury::VerifiedIdentity {
+            issuer: "https://accounts.google.com".into(),
+            subject: "move-fixture".into() };
+        let catalog = shared
+            .auth
+            .teams
+            .initialize(
+                &identity.issuer,
+                reliquary_governance::VerifiedIdentity::from_verified_claims(
+                    &identity.issuer,
+                    "owner-fixture"))
+            .unwrap();
         let owner = catalog.trusted_recovery_actor().unwrap();
         let profile = catalog.profile();
         let site_scope = resource_scope(profile, ScopeKind::Project, &site_project.id);
@@ -1491,19 +1698,39 @@ mod tests {
                     request_id: RequestId::new(),
                     expected_revision: catalog.revision().unwrap(),
                     changes: vec![
-                        PolicyChange::SetScope { scope: site_scope, definition: ScopeDefinition { name: "Site".into(), kind: ScopeKind::Project, rels: Default::default() } },
-                        PolicyChange::SetScope { scope: docs_scope, definition: ScopeDefinition { name: "Docs".into(), kind: ScopeKind::Project, rels: Default::default() } },
-                        PolicyChange::AddMember { member, source: MembershipSource::Teams, identity: identity.policy_binding() },
+                        PolicyChange::SetScope {
+                            scope: site_scope,
+                            definition: ScopeDefinition {
+                                name: "Site".into(),
+                                kind: ScopeKind::Project,
+                                rels: Default::default() } },
+                        PolicyChange::SetScope {
+                            scope: docs_scope,
+                            definition: ScopeDefinition {
+                                name: "Docs".into(),
+                                kind: ScopeKind::Project,
+                                rels: Default::default() } },
+                        PolicyChange::AddMember {
+                            member,
+                            source: MembershipSource::Teams,
+                            identity: identity.policy_binding() },
                         PolicyChange::CreateRole {
                             role,
                             definition: RoleDefinition {
                                 name: "Participate".into(),
                                 tier: 0,
-                                permissions: [Permission::Access, Permission::Host(HostAction::new("mercury.rename_session").unwrap())].into(),
+                                permissions: [
+                                    Permission::Access,
+                                    Permission::Host(
+                                        HostAction::new("mercury.rename_session").unwrap())]
+                                .into(),
                                 scopes: [site_scope, docs_scope].into(),
                             },
                         },
-                        PolicyChange::AssignRole(Assignment { member, role, scope: site_scope }),
+                        PolicyChange::AssignRole(Assignment {
+                            member,
+                            role,
+                            scope: site_scope }),
                         PolicyChange::SetTeamsEnabled(true),
                     ],
                 },
@@ -1522,15 +1749,34 @@ mod tests {
             principal: None,
             allow_unattached: false,
         };
-        let created = shared.dispatch("session.create", &json!({"title":"Site chat","project_id":site_project.id}), &peer).await.unwrap();
+        let created = shared
+            .dispatch(
+                "session.create",
+                &json!({"title":"Site chat","project_id":site_project.id}),
+                &peer)
+            .await
+            .unwrap();
         let id = created["session_id"].as_str().unwrap().to_owned();
-        shared.dispatch("session.close", &json!({"session_id":id}), &peer).await.unwrap();
+        shared
+            .dispatch("session.close", &json!({"session_id":id}), &peer)
+            .await
+            .unwrap();
         let saved = fs::read(library.session_dir(&id).unwrap().join("gateway.json")).unwrap();
 
         // The member works in Site; the destination scope is Docs, which they hold nothing in.
-        let denied = shared.dispatch("catalog.session.move", &json!({"session_id":id,"project_id":docs_project.id}), &peer).await.unwrap_err();
+        let denied = shared
+            .dispatch(
+                "catalog.session.move",
+                &json!({"session_id":id,"project_id":docs_project.id}),
+                &peer)
+            .await
+            .unwrap_err();
         assert_eq!(denied.code, 4403);
-        assert_eq!(library.session(&id).unwrap().project_id.as_deref(), Some(site_project.id.as_str()), "a refused move changes nothing");
+        assert_eq!(
+            library.session(&id).unwrap().project_id.as_deref(),
+            Some(site_project.id.as_str()),
+            "a refused move changes nothing"
+        );
         assert_eq!(
             library.workspace_for_session(&id).unwrap(),
             Some(fs::canonicalize(&site).unwrap()),
@@ -1549,14 +1795,26 @@ mod tests {
                 &PolicyMutation {
                     request_id: RequestId::new(),
                     expected_revision: granted.revision,
-                    changes: vec![PolicyChange::AssignRole(Assignment { member, role, scope: docs_scope })],
+                    changes: vec![PolicyChange::AssignRole(Assignment {
+                        member,
+                        role,
+                        scope: docs_scope })],
                 },
             )
             .unwrap();
-        let moved = shared.dispatch("catalog.session.move", &json!({"session_id":id,"project_id":docs_project.id}), &peer).await.unwrap();
+        let moved = shared
+            .dispatch(
+                "catalog.session.move",
+                &json!({"session_id":id,"project_id":docs_project.id}),
+                &peer)
+            .await
+            .unwrap();
         assert_eq!(moved["session"]["project_id"], json!(docs_project.id));
         assert_eq!(
-            Settings::read(&library.session_dir(&id).unwrap()).unwrap().cwd.as_deref(),
+            Settings::read(&library.session_dir(&id).unwrap())
+                .unwrap()
+                .cwd
+                .as_deref(),
             Some(fs::canonicalize(&docs).unwrap().as_path())
         );
         drop(shared);
