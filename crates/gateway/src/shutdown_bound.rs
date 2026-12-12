@@ -4,14 +4,19 @@
 //! control-plane drain paths, which have no outer deadline, so every
 //! phase it awaits gets its own bound here: a stuck phase is logged by
 //! name, its task is aborted where a handle exists, and shutdown moves
-//! on. A timed-out phase is abandoned, not reported as an error, so a
-//! stuck service cannot mask a successful exit. `serve` keeps its
-//! shorter outer bound as a backstop.
+//! on. A timed-out service phase is abandoned and logged, so a stuck
+//! service cannot mask a successful exit; but a profile that was never
+//! released, or a hosted profile abandoned by the host wait, is
+//! reported to the caller as a failure instead of false success.
+//! `serve` keeps its shorter outer bound as a backstop.
 
 use anyhow::{Context, Result};
-use std::{future::Future, time::Duration};
+use std::{future::Future, pin::Pin, time::Duration};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+
+/// One shutdown item future (`Send`, so it can run as its own task).
+pub(super) type ShutdownFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// Generous per-phase bound: healthy phases finish in milliseconds, so
 /// only a genuinely stuck service pays the full wait. The top-level
@@ -46,6 +51,14 @@ async fn await_shutdown_task_within<T>(
     match tokio::time::timeout(bound, &mut *task).await {
         Ok(joined) => joined.context(join_context.to_owned()).map(Some),
         Err(_) => {
+            // The deadline raced a finish: keep the task's real result
+            // instead of reporting a timeout for work that completed.
+            if task.is_finished() {
+                return (&mut *task)
+                    .await
+                    .context(join_context.to_owned())
+                    .map(Some);
+            }
             task.abort();
             log_timeout(phase, bound);
             Ok(None)
@@ -79,24 +92,82 @@ async fn await_shutdown_phase_within<T>(
 
 /// Wait for the profile-release signal with a bound. The signal only
 /// fires once the last `Shared` clone (and its drop guard) is gone, so
-/// a timeout means other clones still hold the profile open.
-pub(super) async fn await_profile_released(token: &CancellationToken, other_clones: usize) {
-    await_profile_released_within(token, other_clones, SHUTDOWN_PHASE_TIMEOUT).await;
+/// a timeout means other clones still hold the profile open. Returns
+/// whether the profile was released; `other_clones` is sampled again
+/// at timeout-log time so the log names the clones that remain then,
+/// not the count from before the wait.
+pub(super) async fn await_profile_released(
+    token: &CancellationToken,
+    other_clones: impl Fn() -> usize,
+) -> bool {
+    await_profile_released_within(token, other_clones, SHUTDOWN_PHASE_TIMEOUT).await
 }
 
 async fn await_profile_released_within(
     token: &CancellationToken,
-    other_clones: usize,
+    other_clones: impl Fn() -> usize,
     bound: Duration,
-) {
-    if tokio::time::timeout(bound, token.cancelled())
-        .await
-        .is_err()
+) -> bool {
+    if tokio::time::timeout(bound, token.cancelled()).await.is_ok() {
+        return true;
+    }
+    eprintln!(
+        "gateway shutdown phase profile_released did not finish within {bound:?}; \
+         {} other Shared clone(s) still hold the profile",
+        other_clones()
+    );
+    false
+}
+
+/// Await a group of shutdown items concurrently under one collective
+/// bound, instead of paying the bound once per item in sequence.
+/// Returns the names of items that did not finish (each is logged and
+/// aborted); a panicked item is logged distinctly and counts as
+/// finished, matching the single-phase helpers.
+pub(super) async fn await_shutdown_group(
+    phase: &str,
+    bound: Duration,
+    items: Vec<(String, ShutdownFuture)>,
+) -> Vec<String> {
+    use futures_util::future::FutureExt;
+    let mut tasks: Vec<(String, JoinHandle<()>)> = items
+        .into_iter()
+        .map(|(name, future)| (name, tokio::spawn(future)))
+        .collect();
+    match tokio::time::timeout(
+        bound,
+        futures_util::future::join_all(tasks.iter_mut().map(|(_, task)| task)),
+    )
+    .await
     {
-        eprintln!(
-            "gateway shutdown phase profile_released did not finish within {bound:?}; \
-             {other_clones} other Shared clone(s) still hold the profile"
-        );
+        Ok(results) => {
+            for ((name, _), result) in tasks.iter().zip(results) {
+                if let Err(error) = result {
+                    eprintln!("gateway shutdown phase {phase} item {name} task failed: {error}");
+                }
+            }
+            Vec::new()
+        }
+        Err(_) => {
+            let mut unfinished = Vec::new();
+            for (name, task) in &mut tasks {
+                if task.is_finished() {
+                    // Finished as the bound expired: surface a panic
+                    // instead of misreporting the item as stuck.
+                    if let Some(Err(error)) = (&mut *task).now_or_never() {
+                        eprintln!("gateway shutdown phase {phase} item {name} task failed: {error}");
+                    }
+                } else {
+                    task.abort();
+                    eprintln!(
+                        "gateway shutdown phase {phase} item {name} did not finish within \
+                         {bound:?}; aborting it and continuing without it"
+                    );
+                    unfinished.push(name.clone());
+                }
+            }
+            unfinished
+        }
     }
 }
 
@@ -173,9 +244,56 @@ mod tests {
     async fn profile_released_wait_is_bounded_when_clones_remain() {
         let token = CancellationToken::new();
         let started = Instant::now();
-        await_profile_released_within(&token, 2, Duration::from_millis(50)).await;
+        let released =
+            await_profile_released_within(&token, || 2, Duration::from_millis(50)).await;
+        assert!(!released);
         assert!(started.elapsed() < Duration::from_secs(2));
         // The bounded wait must not fabricate a release that never came.
         assert!(!token.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn profile_released_wait_reports_a_release() {
+        let token = CancellationToken::new();
+        token.cancel();
+        let released =
+            await_profile_released_within(&token, || 0, Duration::from_millis(50)).await;
+        assert!(released);
+    }
+
+    #[tokio::test]
+    async fn shutdown_group_bounds_all_items_collectively() {
+        let started = Instant::now();
+        let items: Vec<(String, ShutdownFuture)> = (0..3)
+            .map(|index| {
+                (
+                    format!("item{index}"),
+                    Box::pin(std::future::pending::<()>()) as ShutdownFuture,
+                )
+            })
+            .collect();
+        let unfinished =
+            await_shutdown_group("test-group", Duration::from_millis(50), items).await;
+        assert_eq!(unfinished, ["item0", "item1", "item2"]);
+        // One collective bound, not one bound per item.
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[tokio::test]
+    async fn shutdown_group_returns_no_unfinished_for_completed_items() {
+        let items: Vec<(String, ShutdownFuture)> = vec![
+            ("done".into(), Box::pin(async {}) as ShutdownFuture),
+            (
+                "panics".into(),
+                Box::pin(async {
+                    if true {
+                        panic!("group boom");
+                    }
+                }) as ShutdownFuture,
+            ),
+        ];
+        let unfinished =
+            await_shutdown_group("test-group", Duration::from_secs(5), items).await;
+        assert!(unfinished.is_empty());
     }
 }

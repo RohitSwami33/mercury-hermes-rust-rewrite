@@ -797,20 +797,34 @@ impl Shared {
 
     pub(super) async fn stop_python_memory(&self) {
         if let Some(mut task) = self.python_memory.task.lock().await.take() {
-            let _ = super::shutdown_bound::await_shutdown_task(
+            if let Err(error) = super::shutdown_bound::await_shutdown_task(
                 "python_memory",
                 "Python memory task stopped unexpectedly",
                 &mut task,
             )
-            .await;
+            .await
+            {
+                eprintln!("gateway shutdown phase python_memory task failed: {error:#}");
+            }
         }
         let sessions = std::mem::take(&mut *self.python_memory.sessions.lock().await);
-        for session in sessions.into_values() {
-            let _ = super::shutdown_bound::await_shutdown_phase("python_memory_session", async {
-                session.lock().await.close().await;
+        let items: Vec<(String, super::shutdown_bound::ShutdownFuture)> = sessions
+            .into_iter()
+            .map(|(id, session)| {
+                (
+                    format!("python_memory_session[{id}]"),
+                    Box::pin(async move {
+                        session.lock().await.close().await;
+                    }) as super::shutdown_bound::ShutdownFuture,
+                )
             })
-            .await;
-        }
+            .collect();
+        let _ = super::shutdown_bound::await_shutdown_group(
+            "python_memory_session",
+            super::shutdown_bound::SHUTDOWN_PHASE_TIMEOUT,
+            items,
+        )
+        .await;
     }
 
     async fn run_python_memory(&self) {

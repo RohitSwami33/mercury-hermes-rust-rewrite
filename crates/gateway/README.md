@@ -47,6 +47,8 @@ Precedence is flag, then env, then default. Empty or whitespace-only env values 
 
 Shutdown: the first SIGTERM/SIGINT drains in-flight work for up to `MERCURY_DRAIN_TIMEOUT_SECS`, then stops the listener; a second signal abandons the drain and exits at once (teardown bounded to two seconds). Compose sets `stop_grace_period: 75s` so Docker does not SIGKILL the container mid-drain even at the maximum 60-second drain timeout. Plain `docker run` defaults to a 10-second SIGTERM grace; pass `--stop-timeout 75` for matching behavior. The shared `gateway host` listener does not drain on signal and stops immediately (teardown bounded to ten seconds, or two seconds after a second signal).
 
+Aborted turns: a turn that does not finish within its shutdown bound is aborted mid-flight. Child processes spawned by turns (shell capture, cron scripts, plugin and MCP workers) are killed when their owning future is dropped, but external effects an aborted turn already performed (tool calls made, messages sent) are not rolled back. A turn aborted before its final receipt was saved recovers on next start with receipt status `unknown`; check the external state before retrying such work.
+
 Health: `GET /health` returns HTTP 200 when the profile is ready and 503 while draining or degraded. The image `HEALTHCHECK` curls it from inside the container, where the loopback peer needs no token. In a TLS deployment (`--allow-remote` with `--tls-cert`/`--tls-key`) override or disable the healthcheck: the probe is plain HTTP and the container would otherwise report unhealthy forever.
 
 Safety notes:

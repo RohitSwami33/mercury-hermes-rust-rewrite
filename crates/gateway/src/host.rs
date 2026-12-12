@@ -255,29 +255,57 @@ impl GatewayHost {
     pub async fn shutdown(mut self) -> Result<()> {
         let draining = lock(&self.registry).close();
         self.stop.cancel();
-        for done in draining {
-            // Each profile's own shutdown is phase-bounded, so its done
-            // signal fires promptly; bound the wait anyway so one stuck
-            // profile cannot hang the whole host teardown.
-            let _ = super::shutdown_bound::await_shutdown_phase(
-                "hosted_profile",
-                done.cancelled(),
-            )
-            .await;
-        }
-        if let Some(mut task) = self.task.take() {
-            match super::shutdown_bound::await_shutdown_task(
-                "host_listener",
-                "Gateway host listener task stopped unexpectedly",
-                &mut task,
-            )
-            .await
-            {
-                Ok(Some(result)) => result?,
-                Ok(None) => {}
-                Err(error) => return Err(error),
+        // Every profile's stop was cancelled together, so their shutdowns
+        // run concurrently; wait on all done signals under one bound
+        // instead of one bound per profile. The bound must exceed a
+        // single profile's worst case: its shutdown phases run
+        // sequentially (listener, services with nested bounded phases,
+        // profile release), each bounded at 5s, so a slow-but-healthy
+        // profile can legitimately need ~20s. 25s covers that; a profile
+        // still unfinished after it is stuck, and abandoning it is an
+        // error, never a silent success.
+        const PROFILE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(25);
+        let items: Vec<(String, super::shutdown_bound::ShutdownFuture)> = draining
+            .into_iter()
+            .enumerate()
+            .map(|(index, done)| {
+                (
+                    format!("hosted_profile[{index}]"),
+                    Box::pin(async move {
+                        done.cancelled().await;
+                    }) as super::shutdown_bound::ShutdownFuture,
+                )
+            })
+            .collect();
+        let unfinished = super::shutdown_bound::await_shutdown_group(
+            "hosted_profile",
+            PROFILE_SHUTDOWN_TIMEOUT,
+            items,
+        )
+        .await;
+        let listener_result = match self.task.take() {
+            Some(mut task) => {
+                match super::shutdown_bound::await_shutdown_task(
+                    "host_listener",
+                    "Gateway host listener task stopped unexpectedly",
+                    &mut task,
+                )
+                .await
+                {
+                    Ok(Some(result)) => result,
+                    Ok(None) => Ok(()),
+                    Err(error) => Err(error),
+                }
             }
-        }
+            None => Ok(()),
+        };
+        listener_result?;
+        ensure!(
+            unfinished.is_empty(),
+            "{} hosted profile(s) did not finish shutting down within {PROFILE_SHUTDOWN_TIMEOUT:?}: {}",
+            unfinished.len(),
+            unfinished.join(", ")
+        );
         Ok(())
     }
 }
