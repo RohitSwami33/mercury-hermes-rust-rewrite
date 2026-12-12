@@ -808,7 +808,7 @@ async fn session_detach_eviction_never_removes_a_concurrently_resumed_viewer() {
     let dir = tempfile::tempdir().unwrap();
     let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
     let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
-    let shared = gateway.shared.clone();
+    let shared = &gateway.shared;
     // Race the closing detach against a second peer's resume many
     // times. Whichever runs first, the resumed viewer must end up
     // subscribed to the live session in the table: the detach holds

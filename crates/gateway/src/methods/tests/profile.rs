@@ -1095,7 +1095,7 @@ async fn bot_relay_cancel_and_settle_withdraw_queued_mail() {
     assert_eq!(settled["reason"], "runtime_coordination_required");
     assert_eq!(settled["refused"], true);
     assert_eq!(settled["message"], "third hello");
-    assert!(settled["profile_home"].as_str().unwrap().ends_with("profiles/other"), "{settled}");
+    assert_eq!(Path::new(settled["profile_home"].as_str().unwrap()).canonicalize().unwrap(), other_home.canonicalize().unwrap());
     assert_eq!(settled["session_id"], "");
     assert_eq!(settled["admission_id"], Value::Null);
     assert!(!other_home.join(format!("bot_relay/inbox/{third}.json")).exists());
