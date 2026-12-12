@@ -1,6 +1,7 @@
 use super::*;
 use serde_json::{Value, json};
 
+pub(super) mod listing;
 #[cfg(test)]
 mod plugin_command_tests;
 #[cfg(test)]
@@ -54,6 +55,7 @@ fn has_workspace(path: &str) -> bool {
 #[derive(Default)]
 pub(super) struct View {
     connection: Option<Arc<remote::Connection>>,
+    listing_revision: u64,
     sid: Option<String>,
     pub detach: Option<CancellationToken>,
     pub ready: bool,
@@ -680,34 +682,6 @@ impl Mercury {
             move |result| Message::Gateway(epoch, remote::Update::Created(result)),
         ));
     }
-    pub fn list_gateway_chats(&mut self) {
-        let Some(conn) = self.chat.connection.clone() else {
-            return;
-        };
-        let archive = match self.archive_filter {
-            ArchiveFilter::Active => "active",
-            ArchiveFilter::Archived => "archived",
-            ArchiveFilter::All => "all",
-        };
-        let query = json!({"scope":"stored","query":self.search,"archive":archive,"limit":1000});
-        let epoch = self.run_id;
-        if conn.is_stock() {
-            if self.connections.stock_profiles.is_empty() {
-                let profiles = conn.clone();
-                self.chat.tasks.push(Task::perform(
-                    async move { profiles.stock_profiles().await },
-                    move |result| Message::Gateway(epoch, remote::Update::StockProfiles(result)),
-                ));
-            }
-        } else if matches!(&conn.route, remote::Route::Remote { .. }) {
-            let projects = conn.clone();
-            self.chat.tasks.push(Task::perform(async move { projects.request("projects.list", json!({})).await }, move |result| Message::Gateway(epoch, remote::Update::Projects(result))));
-        }
-        self.chat.tasks.push(Task::perform(
-            async move { conn.request("session.list", query).await },
-            move |result| Message::Gateway(epoch, remote::Update::Listed(result)),
-        ));
-    }
     fn gateway_control(&self, method: &'static str, mut params: Value) -> Task<Message> {
         let (Some(conn), Some(sid)) = (self.chat.connection.clone(), self.chat.sid.as_ref()) else {
             return Task::none();
@@ -1083,9 +1057,7 @@ impl Mercury {
                 let Some(library) = &self.library else {
                     return Task::none();
                 };
-                if let Some(remote::Route::Remote { .. }) =
-                    self.chat.connection.as_ref().map(|c| &c.route)
-                {
+                if let Some(view_key) = self.chat.route_key() {
                     let (audience_available, scopes_available) = scope_flags(&rows);
                     self.chat.audience_available = audience_available;
                     self.chat.scopes_available = scopes_available;
@@ -1107,7 +1079,7 @@ impl Mercury {
                                 .into_iter().flatten().any(|text| text.to_lowercase().contains(query)),
                             _ => true,
                         })
-                        .filter_map(|row| remote::remote_summary(library.root(), &self.chat.connection.as_ref().unwrap().route.view_key().unwrap(), row))
+                        .filter_map(|row| remote::remote_summary(library.root(), &view_key, row))
                         .collect();
                     self.chat.remote_workspaces = match stock {
                         true => rows["sessions"].as_array().into_iter().flatten()

@@ -450,6 +450,7 @@ enum PinSlot { Before(String), End }
 enum Message {
     Hud(hud::Action), SyncTick, #[cfg(feature = "ui-test")] HudTestInput, WindowClose(iced::window::Id), WindowFrame(window_frame::Action), Account(accounts::Action), OpenInWindow(String), SubagentOpen(Option<String>), QuickEntry(quick_entry::Action), Overlay(overlays::Action), Pet(pets::Action), OpenRoutineChat(String), Cron(CronUi), Webhook(webhooks::Action), Profile(profiles::Action), Starmap(starmap::Action), WindowId(Option<iced::window::Id>), WebviewBounds(Option<iced::Rectangle>), WebviewTick, Slash(slash::Action), Onboarding(onboarding::Action), PortalAccent(shell_art::Accent), PortalBackground(shell_art::Ground), PortalArtwork(shell_art::Artwork), PortalLayout { classic: bool }, ColorPicker(color_picker::Action), Connection(connections::Action), Tls(tls_prompt::Action), Bot(bots::Action), Reasoning(reasoning::Action), Notification(notifications::Action), Billing(billing::Action), Capability(capabilities::Action), Tray(tray::Action), Starter(starter::Action), UsageStats(usage_stats::Action), UsageFrames(usage_frames::Action), BotScreen(bot_screen::Action),
     Edit(text_editor::Action), Send, Stop,
+    GatewayListing(chat_view::listing::Event),
     Approve(String, u64, bool), Gateway(u64, remote::Update), GatewayPolicy(remote::Route, bool), GatewayOffline(remote::Route), Teams(teams::Action),
     NewChat, SelectChat(String), Search(String), Navigate(Screen), GatewayScope(Option<String>), GatewayQueue(String, String, chat_view::QueueAction),
     ChoosePortal(bool), BaseUrl(String), Model(String), ApiKey(String), SaveProvider,
@@ -503,6 +504,7 @@ impl fmt::Debug for Message {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::ApiKey(_) => "ApiKey([redacted])", Self::SyncTick => "SyncTick", #[cfg(feature = "ui-test")] Self::HudTestInput => "HudTestInput", Self::Edit(_) => "Edit", Self::Send => "Send", Self::Stop => "Stop",
+            Self::GatewayListing(_) => "GatewayListing",
             Self::Approve(..) => "Approve", Self::Gateway(..) => "Gateway", Self::GatewayPolicy(..) => "GatewayPolicy", Self::GatewayOffline(_) => "GatewayOffline", Self::Teams(_) => "Teams",
             Self::NewChat => "NewChat", Self::SelectChat(_) => "SelectChat", Self::Search(_) => "Search", Self::GatewayScope(_) => "GatewayScope", Self::GatewayQueue(..) => "GatewayQueue",
             Self::Navigate(_) => "Navigate", Self::ChoosePortal(_) => "ChoosePortal", Self::BaseUrl(_) => "BaseUrl",
@@ -1453,6 +1455,7 @@ impl Mercury {
             Message::Attachment(action) => return self.attachment_action(action),
             Message::Send => return self.send(),
             Message::Gateway(epoch, update) => { if epoch == self.run_id { return self.gateway_update(update); } }
+            Message::GatewayListing(event) => return self.update_listing(event),
             Message::GatewayPolicy(route, withdrawn) => {
                 teams::invalidate(self, &route);
                 let selected = route.view_key().is_some_and(|key| self.chat.route_key().as_deref()==Some(key.as_str()));
@@ -1490,7 +1493,7 @@ impl Mercury {
                 return widget::operation::snap_to_end(SCROLL_ID);
             }
             Message::NewChat => {},
-            Message::Search(value) => { self.search = value; self.refresh_sessions(); self.list_gateway_chats(); }
+            Message::Search(value) => self.search_chats(value),
             Message::CommandSearch(value) => self.command_search = value,
             Message::CommandSource(source) => self.command_source = source,
             Message::CommandRefresh => self.refresh_command_center(),
@@ -2216,11 +2219,7 @@ impl Mercury {
             Message::ToggleFolder(key) => {
                 if !self.folded_folders.remove(&key) { self.folded_folders.insert(key); }
             }
-            Message::ToggleChatSearch => {
-                self.chat_search = !self.chat_search;
-                if !self.chat_search { self.search.clear(); }
-                else { return widget::operation::focus("mercury-session-search"); }
-            }
+            Message::ToggleChatSearch => return self.toggle_chat_search(),
             Message::FlipPanes => self.flipped = !self.flipped,
             Message::ToggleLayout => self.layout_menu = !self.layout_menu,
             Message::ToggleAttach => self.attach_menu = !self.attach_menu,
