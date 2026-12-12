@@ -60,7 +60,7 @@ Where Iced differs from the browser the port adjusts rather than drops:
 
 ## Gateway contract inventory
 
-The pinned stock Hermes v0.23.5 OpenRPC describes **265** regular methods and **54** native methods, with **25** shared names and **294** unique names. Mercury advertises **215** static methods, including **107** names from the stock contract and **26** further native-only names (133 of the 294 unique pinned names; the other 82 are Mercury-only). A shared name establishes dispatch coverage. Stock request schemas, result shapes, and side effects require separate verification. [Pinned OpenRPC contract](https://github.com/NousResearch/hermes-agent/blob/a428f5344f777ccafe389c79d5b09384abef1437/apps/shared/src/gateway-contract.openrpc.json) · [Advertised gateway methods](crates/gateway/src/lib.rs) · [Parity report](API_PARITY_REPORT.md#advertised-methods)
+The pinned stock Hermes v0.23.5 OpenRPC describes **265** regular methods and **54** native methods, with **25** shared names and **294** unique names. Mercury advertises **228** static methods, including **120** names from the stock contract and **26** further native-only names (146 of the 294 unique pinned names; the other 82 are Mercury-only). A shared name establishes dispatch coverage. Stock request schemas, result shapes, and side effects require separate verification. [Pinned OpenRPC contract](https://github.com/NousResearch/hermes-agent/blob/a428f5344f777ccafe389c79d5b09384abef1437/apps/shared/src/gateway-contract.openrpc.json) · [Advertised gateway methods](crates/gateway/src/lib.rs) · [Parity report](API_PARITY_REPORT.md#advertised-methods)
 
 Mercury's MCP servers are not a `config.yaml mcp_servers` map: the profile connector is one sealed-token HTTP endpoint in `mcp-endpoint.json` (surfaced as `mcp`), and plugin servers come from installed plugin manifests, so `mcp.servers.add` and `mcp.servers.remove` have no safe multi-server store to edit yet and stay outstanding. `mcp.servers.status` reports configured state only because Mercury connects per turn and holds no persistent connection; `mcp.servers.test` cold-probes the profile connector with a real handshake.
 
@@ -83,7 +83,7 @@ Mercury's MCP servers are not a `config.yaml mcp_servers` map: the profile conne
 | connection | — | `connection.respond` |
 | connectors | — | `connectors.accounts`, `connectors.accounts.remove`, `connectors.accounts.rename`, `connectors.catalog`, `connectors.connect`, `connectors.list`, `connectors.operation.status`, `connectors.operation.wake`, `connectors.policy.get`, `connectors.policy.set`, `connectors.tools` |
 | cron | `cron.manage` | — |
-| delegation | — | `delegation.pause`, `delegation.status` |
+| delegation | `delegation.pause`, `delegation.status` | — |
 | diagnostics | — | `diagnostics.share_nous` |
 | display | `display.install`, `display.lease.acquire`, `display.lease.release`, `display.start`, `display.status`, `display.stop`, `display.thumbnail` | `display.observe`, `display.switchSandboxImage` |
 | file | `file.attach` | — |
@@ -123,7 +123,7 @@ Mercury's MCP servers are not a `config.yaml mcp_servers` map: the profile conne
 | skills | `skills.reload` | `skills.manage` |
 | slash | `slash.exec` | — |
 | spawn_tree | `spawn_tree.list`, `spawn_tree.load`, `spawn_tree.save` | — |
-| subagent | — | `subagent.interrupt`, `subagent.list`, `subagent.roster`, `subagent.steer`, `subagent.tail` |
+| subagent | `subagent.interrupt`, `subagent.list`, `subagent.roster` | `subagent.steer`, `subagent.tail` |
 | subscription | — | `subscription.change`, `subscription.preview`, `subscription.resume`, `subscription.state`, `subscription.upgrade` |
 | system | `system.battery` | — |
 | terminal | — | `terminal.resize` |

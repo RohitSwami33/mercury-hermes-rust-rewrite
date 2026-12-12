@@ -14,7 +14,7 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 
-/// Upstream `_IMAGE_EXTENSIONS` (Hermes `cli.py`). `.bmp` stays listed for
+/// Upstream `_IMAGE_EXTENSIONS` (upstream `cli.py`). `.bmp` stays listed for
 /// parity; the Mercury attachment substrate derives media from magic bytes
 /// and cannot store BMP, so BMP content refuses at capture.
 const IMAGE_EXTENSIONS: &[&str] = &[".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"];
