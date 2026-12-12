@@ -7,6 +7,7 @@ fn kanban_rpc_error(error: hermes_library::kanban::KanbanError) -> RpcError {
             RpcError::new(4001, "invalid_kanban_claim", message)
         }
         KanbanError::StaleClaim(message) => RpcError::new(4001, "stale_kanban_claim", message),
+        KanbanError::Storage(message) => RpcError::internal(message),
     }
 }
 

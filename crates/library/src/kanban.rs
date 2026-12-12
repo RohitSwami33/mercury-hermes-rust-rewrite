@@ -35,6 +35,9 @@ pub enum KanbanError {
     InvalidSlug(String),
     InvalidClaim(String),
     StaleClaim(String),
+    /// A store failure (IO, SQLite, corruption), never a claim refusal:
+    /// callers must not report these to clients as claim errors.
+    Storage(String),
 }
 
 impl fmt::Display for KanbanError {
@@ -42,7 +45,8 @@ impl fmt::Display for KanbanError {
         match self {
             KanbanError::InvalidSlug(message)
             | KanbanError::InvalidClaim(message)
-            | KanbanError::StaleClaim(message) => write!(f, "{message}"),
+            | KanbanError::StaleClaim(message)
+            | KanbanError::Storage(message) => write!(f, "{message}"),
         }
     }
 }
@@ -179,6 +183,24 @@ fn invalid(message: impl Into<String>) -> KanbanError {
     KanbanError::InvalidClaim(message.into())
 }
 
+fn storage(message: impl Into<String>) -> KanbanError {
+    KanbanError::Storage(message.into())
+}
+
+/// A symlinked board file would make this profile read and write another
+/// profile's board, so refuse it like the library refuses a symlinked
+/// sessions directory.
+fn refuse_symlink(path: &Path) -> Result<(), KanbanError> {
+    if let Ok(metadata) = std::fs::symlink_metadata(path)
+        && metadata.file_type().is_symlink()
+    {
+        return Err(storage(
+            "kanban board file must not be a symbolic link",
+        ));
+    }
+    Ok(())
+}
+
 fn stale(message: impl Into<String>) -> KanbanError {
     KanbanError::StaleClaim(message.into())
 }
@@ -198,17 +220,23 @@ fn unique_suffix() -> String {
 
 fn configure(conn: &Connection) -> Result<(), KanbanError> {
     conn.busy_timeout(std::time::Duration::from_secs(5))
-        .map_err(|error| invalid(error.to_string()))?;
+        .map_err(|error| storage(error.to_string()))?;
     Ok(())
 }
 
 fn open_write(path: &Path) -> Result<Connection, KanbanError> {
-    let conn = Connection::open(path).map_err(|error| invalid(error.to_string()))?;
+    refuse_symlink(path)?;
+    let conn = Connection::open(path).map_err(|error| storage(error.to_string()))?;
     configure(&conn)?;
     conn.pragma_update(None, "journal_mode", "WAL")
-        .map_err(|error| invalid(error.to_string()))?;
+        .map_err(|error| storage(error.to_string()))?;
     conn.execute_batch(SCHEMA)
-        .map_err(|error| invalid(error.to_string()))?;
+        .map_err(|error| storage(error.to_string()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
     Ok(conn)
 }
 
@@ -218,7 +246,8 @@ fn open_read(path: &Path) -> Result<Connection, KanbanError> {
     if !path.is_file() {
         return Err(invalid("kanban board file does not exist"));
     }
-    let conn = Connection::open(path).map_err(|error| invalid(error.to_string()))?;
+    refuse_symlink(path)?;
+    let conn = Connection::open(path).map_err(|error| storage(error.to_string()))?;
     configure(&conn)?;
     Ok(conn)
 }
@@ -254,7 +283,7 @@ fn append_event(
         "INSERT INTO task_events(task_id, run_id, kind, payload, created_at) VALUES (?, ?, ?, ?, ?)",
         params![task_id, run_id, kind, payload.to_string(), now],
     )
-    .map_err(|error| invalid(error.to_string()))?;
+    .map_err(|error| storage(error.to_string()))?;
     Ok(())
 }
 
@@ -287,7 +316,7 @@ fn latest_admission(
             |row| row.get(0),
         )
         .optional()
-        .map_err(|error| invalid(error.to_string()))?;
+        .map_err(|error| storage(error.to_string()))?;
     parse_admission(payload)
 }
 
@@ -312,7 +341,7 @@ fn check_running_claim(
             task_from_row,
         )
         .optional()
-        .map_err(|error| invalid(error.to_string()))?;
+        .map_err(|error| storage(error.to_string()))?;
     let Some(task) = task else {
         return Err(stale("kanban task does not exist on this board"));
     };
@@ -326,7 +355,7 @@ fn check_running_claim(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
-        .map_err(|error| invalid(error.to_string()))?;
+        .map_err(|error| storage(error.to_string()))?;
     let Some((run_task_id, run_status, run_lock)) = run else {
         return Err(stale("kanban run does not exist"));
     };
@@ -348,7 +377,7 @@ fn check_running_claim(
             |row| row.get(0),
         )
         .optional()
-        .map_err(|error| invalid(error.to_string()))?
+        .map_err(|error| storage(error.to_string()))?
         .flatten();
     if task.claim_expires.is_none_or(|expires| expires <= now)
         || run_expires.is_none_or(|expires| expires <= now)
@@ -423,7 +452,7 @@ impl KanbanStore {
             let id = format!("t-{}", unique_suffix());
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|error| invalid(error.to_string()))?;
+                .map_err(|error| storage(error.to_string()))?;
             let inserted = tx.execute(
                 "INSERT INTO tasks(id, board, title, body, assignee, status, priority, created_by, created_at) \
                  VALUES (?, ?, ?, ?, ?, 'ready', ?, ?, ?)",
@@ -439,7 +468,7 @@ impl KanbanStore {
                         &serde_json::json!({"assignee": assignee, "status": "ready"}),
                         now,
                     )?;
-                    tx.commit().map_err(|error| invalid(error.to_string()))?;
+                    tx.commit().map_err(|error| storage(error.to_string()))?;
                     return Ok(Task {
                         id,
                         board,
@@ -461,7 +490,7 @@ impl KanbanStore {
                 {
                     continue;
                 }
-                Err(error) => return Err(invalid(error.to_string())),
+                Err(error) => return Err(storage(error.to_string())),
             }
         }
         Err(invalid("could not allocate a task id"))
@@ -482,7 +511,7 @@ impl KanbanStore {
         let mut conn = open_write(&self.path)?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|error| invalid(error.to_string()))?;
+            .map_err(|error| storage(error.to_string()))?;
         let task_id: Option<String> = tx
             .query_row(
                 "SELECT id FROM tasks WHERE board = ? AND status = 'ready' AND assignee = ? \
@@ -491,7 +520,7 @@ impl KanbanStore {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(|error| invalid(error.to_string()))?;
+            .map_err(|error| storage(error.to_string()))?;
         let Some(task_id) = task_id else {
             return Ok(None);
         };
@@ -502,7 +531,7 @@ impl KanbanStore {
              VALUES (?, 'running', ?, ?, ?)",
             params![task_id, claim_lock, expires, now],
         )
-        .map_err(|error| invalid(error.to_string()))?;
+        .map_err(|error| storage(error.to_string()))?;
         let run_id = tx.last_insert_rowid();
         let updated = tx
             .execute(
@@ -510,7 +539,7 @@ impl KanbanStore {
                  current_run_id = ?, started_at = ? WHERE id = ? AND status = 'ready'",
                 params![claim_lock, expires, run_id, now, task_id],
             )
-            .map_err(|error| invalid(error.to_string()))?;
+            .map_err(|error| storage(error.to_string()))?;
         if updated != 1 {
             // Lost the race inside the transaction: roll back by dropping `tx`.
             return Ok(None);
@@ -529,8 +558,8 @@ impl KanbanStore {
                 params![task_id],
                 task_from_row,
             )
-            .map_err(|error| invalid(error.to_string()))?;
-        tx.commit().map_err(|error| invalid(error.to_string()))?;
+            .map_err(|error| storage(error.to_string()))?;
+        tx.commit().map_err(|error| storage(error.to_string()))?;
         Ok(Some(ClaimedTask {
             task,
             run_id,
@@ -551,8 +580,13 @@ impl KanbanStore {
         now: i64,
     ) -> Result<ValidatedClaim, KanbanError> {
         let board = normalize_board_slug(board)?;
-        let conn = open_read(&self.path)?;
-        let task = check_running_claim(&conn, &board, task_id, run_id, claim_lock, now)?;
+        let mut conn = open_read(&self.path)?;
+        // One read snapshot for the whole check: task, run, and expiry must
+        // be read as of the same instant, not torn across separate queries.
+        let tx = conn
+            .transaction()
+            .map_err(|error| storage(error.to_string()))?;
+        let task = check_running_claim(&tx, &board, task_id, run_id, claim_lock, now)?;
         Ok(ValidatedClaim { task, run_id })
     }
 
@@ -572,7 +606,7 @@ impl KanbanStore {
                 },
             )
             .optional()
-            .map_err(|error| invalid(error.to_string()))?;
+            .map_err(|error| storage(error.to_string()))?;
         Ok(card)
     }
 
@@ -605,7 +639,7 @@ impl KanbanStore {
         let mut conn = open_write(&self.path)?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|error| invalid(error.to_string()))?;
+            .map_err(|error| storage(error.to_string()))?;
         check_running_claim(&tx, &board, task_id, run_id, claim_lock, now)?;
         if let Some(saved) = latest_admission(&tx, task_id, run_id)? {
             if saved.session_id != session_id || saved.request_id != request_id {
@@ -627,7 +661,7 @@ impl KanbanStore {
             }),
             now,
         )?;
-        tx.commit().map_err(|error| invalid(error.to_string()))?;
+        tx.commit().map_err(|error| storage(error.to_string()))?;
         Ok(())
     }
 }
@@ -678,6 +712,22 @@ mod tests {
                 "{slug:?}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_board_file_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.db");
+        std::fs::write(&real, b"").unwrap();
+        let link = dir.path().join("kanban.db");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let store = KanbanStore::new(&link);
+        let error = store
+            .create_task(&task("default", "x", Some("worker"), 0), 100)
+            .unwrap_err();
+        assert!(matches!(error, KanbanError::Storage(_)), "{error}");
+        assert!(error.to_string().contains("symbolic link"), "{error}");
     }
 
     #[test]
