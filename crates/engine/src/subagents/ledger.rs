@@ -5,7 +5,10 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -29,7 +32,12 @@ struct State {
     cancellations: BTreeMap<String, CancellationToken>,
     running: BTreeSet<String>,
     closed: bool,
-    paused: bool,
+    /// The spawn-pause flag, held behind an `Arc` so a child ledger can
+    /// adopt its parent's handle instead of copying the value once at
+    /// child start (see `adopt_paused_from`). The handle is only ever
+    /// loaded or stored while holding this state's lock, so a pause
+    /// cannot land between an `enqueue` check and its insert.
+    paused: Arc<AtomicBool>,
 }
 
 impl DelegationControls {
@@ -94,16 +102,31 @@ impl DelegationControls {
 
     /// Whether new spawns are paused. Running children are unaffected.
     pub fn is_paused(&self) -> bool {
-        self.0.state.lock().unwrap().paused
+        self.0.state.lock().unwrap().paused.load(Ordering::SeqCst)
     }
 
     /// Pause or unpause new spawns, returning the new state. Children that
     /// already started keep running; queued children fail to start while
     /// paused instead of running.
     pub fn set_paused(&self, paused: bool) -> bool {
-        self.0.state.lock().unwrap().paused = paused;
+        self.0.state.lock().unwrap().paused.store(paused, Ordering::SeqCst);
         self.0.changed.notify_waiters();
         paused
+    }
+
+    /// Adopt another ledger's pause flag, replacing this ledger's handle
+    /// with a clone of `other`'s. Records, the on-disk ledger and the
+    /// change notification stay per-ledger; only the flag is shared, so a
+    /// pause set on an ancestor after this ledger's owner started is seen
+    /// by this ledger's `enqueue`/`start` checks (and, transitively, by
+    /// ledgers that adopt from it). Children already running keep
+    /// running. A queued child waiting for a concurrency slot is not
+    /// woken by an ancestor's pause (that notifies the ancestor's own
+    /// ledger); it rechecks the shared flag before taking a slot, on the
+    /// next wake from its own ledger, and never starts while paused.
+    pub(crate) fn adopt_paused_from(&self, other: &DelegationControls) {
+        let shared = other.0.state.lock().unwrap().paused.clone();
+        self.0.state.lock().unwrap().paused = shared;
     }
 
     pub fn cancel(&self, id: Option<&str>) -> Result<usize> {
@@ -165,7 +188,7 @@ impl DelegationControls {
         let mut state = self.0.state.lock().unwrap();
         ensure!(!state.closed, "The conversation owner is stopping");
         ensure!(
-            !state.paused,
+            !state.paused.load(Ordering::SeqCst),
             "Delegation spawning is paused; clear the pause before spawning new children"
         );
         let mut updated = state.records.clone();
@@ -200,7 +223,7 @@ impl DelegationControls {
             changed.as_mut().enable();
             {
                 let mut state = self.0.state.lock().unwrap();
-                if cancel.is_cancelled() || state.paused {
+                if cancel.is_cancelled() || state.paused.load(Ordering::SeqCst) {
                     return Ok(false);
                 }
                 let running = state
@@ -438,6 +461,54 @@ async fn paused_spawning_is_refused_while_a_running_child_is_unaffected() {
     .unwrap()
     .unwrap());
     assert_eq!(controls.list(Some("queued"))[0].status, "running");
+}
+
+#[tokio::test]
+async fn a_delegation_pause_after_a_child_starts_reaches_the_child_ledger() {
+    // Parent and child keep separate ledgers; the child adopts the
+    // parent's pause flag at start, so a later pause on the parent
+    // blocks the child's spawns instead of only seeding its first value.
+    let parent_dir = tempfile::tempdir().unwrap();
+    let child_dir = tempfile::tempdir().unwrap();
+    let parent = DelegationControls::open(parent_dir.path()).unwrap();
+    let child = DelegationControls::open(child_dir.path()).unwrap();
+    child.adopt_paused_from(&parent);
+    let task = |id: &str| Progress {
+        id: id.into(),
+        role: "default".into(),
+        status: "queued".into(),
+        ..Default::default()
+    };
+    let mut queued = task("queued");
+    let tokens = child
+        .enqueue(std::slice::from_ref(&queued), &CancellationToken::new())
+        .unwrap();
+
+    parent.set_paused(true);
+    assert!(child.is_paused());
+    let refused = child
+        .enqueue(&[task("late")], &CancellationToken::new())
+        .unwrap_err();
+    assert!(format!("{refused:#}").contains("paused"), "{refused:#}");
+    // A grandchild queued before the pause never starts while paused.
+    assert!(!tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        child.start(&mut queued, 2, &tokens[0])
+    )
+    .await
+    .unwrap()
+    .unwrap());
+
+    // Sharing is transitive down the subtree and lifts together.
+    let grandchild_dir = tempfile::tempdir().unwrap();
+    let grandchild = DelegationControls::open(grandchild_dir.path()).unwrap();
+    grandchild.adopt_paused_from(&child);
+    assert!(grandchild.is_paused());
+    parent.set_paused(false);
+    assert!(!child.is_paused() && !grandchild.is_paused());
+    grandchild
+        .enqueue(&[task("late")], &CancellationToken::new())
+        .unwrap();
 }
 
 #[test]

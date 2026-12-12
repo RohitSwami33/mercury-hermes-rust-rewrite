@@ -207,11 +207,14 @@ impl Shared {
                 .as_bool()
                 .ok_or_else(|| RpcError::invalid("paused must be a boolean"))?,
         };
-        self.delegation_paused.store(paused, Ordering::SeqCst);
-        // Hold the session table lock while pushing: a session opening
-        // concurrently seeds from the flag under this same lock, so it can
-        // neither miss the push nor seed from the stale value.
+        // Hold the session table lock across the flag store and the push
+        // below, as one unit: a session opening concurrently seeds from
+        // the flag under this same lock, so it can neither miss the push
+        // nor seed from the stale value, and two concurrent pause calls
+        // cannot interleave store-then-push into a diverged pair (flag
+        // from one call, every live ledger from the other).
         let sessions = self.sessions.lock().await;
+        self.delegation_paused.store(paused, Ordering::SeqCst);
         for session in sessions.values() {
             session.delegations.set_paused(paused);
         }

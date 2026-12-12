@@ -103,6 +103,43 @@ async fn session_control_reads_idle_and_drives_the_live_loop_state() {
 }
 
 #[tokio::test]
+async fn concurrent_delegation_pauses_leave_flag_and_ledgers_agreed() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    let local = peer(true);
+    let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &local).await;
+    let sid = call("session.create", json!({"title":"Pauses"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+    call("session.resume", json!({"session_id":sid})).await.unwrap();
+
+    // Two operators pause and unpause at once. Whichever call takes the
+    // session lock last wins both halves, so after each round the
+    // profile flag and every live ledger must agree; a store-then-lock
+    // interleave could leave the flag from one call and the ledgers
+    // from the other.
+    for _ in 0..8 {
+        let race = |paused: bool| {
+            let shared = gateway.shared.clone();
+            let peer = peer(true);
+            tokio::spawn(async move {
+                let params = json!({"paused": paused});
+                shared.dispatch("delegation.pause", &params, &peer).await
+            })
+        };
+        let (pausing, unpausing) = (race(true), race(false));
+        pausing.await.unwrap().unwrap();
+        unpausing.await.unwrap().unwrap();
+        let flag = gateway.shared.delegation_paused.load(std::sync::atomic::Ordering::SeqCst);
+        let sessions = gateway.shared.sessions.lock().await;
+        assert!(!sessions.is_empty());
+        for session in sessions.values() {
+            assert_eq!(session.delegations.is_paused(), flag);
+        }
+    }
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn session_control_drives_the_goal_lifecycle_and_it_survives_a_restart() {
     use crate::session_loop::{LoopCommand, LoopSpec};
 

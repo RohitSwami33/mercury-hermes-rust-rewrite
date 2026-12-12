@@ -158,7 +158,10 @@ async fn run_child(
         child.enable_child_processes(terminals.clone());
     }
     child.delegation_grant = Some(work.grant);
-    child.delegation.set_paused(parent.controls.is_paused());
+    // Share the parent's pause flag rather than copying its current
+    // value: a pause landing after this child starts must still block
+    // the child's own spawns (see `DelegationControls::adopt_paused_from`).
+    child.delegation.adopt_paused_from(&parent.controls);
     progress.status = "running".into(); progress.updated_at = now();
     if let Some(events) = events { let _ = events.send(Event::Subagent(progress.clone())).await; }
     let prompt = child_prompt(&work.goal, &work.context);
