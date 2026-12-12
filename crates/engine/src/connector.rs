@@ -278,6 +278,31 @@ pub fn remove_server_matching(root:&Path,name:&str,url:&str,sealed_token:Option<
     Ok(removed)
 }
 
+/// Set `name`'s sealed credential only if the entry currently stored
+/// under that name still has `expected_url`, decided inside the store
+/// lock together with the write: a same-named entry whose URL changed
+/// since the caller snapshot it (an OAuth flow's resource) is a different
+/// server and is left untouched. Returns `None` — having written
+/// nothing — on a URL mismatch or a missing entry.
+pub fn set_server_api_key_if_url_matches(root:&Path,name:&str,value:&str,expected_url:&str)->Result<Option<crate::mcp_store::Server>>{
+    let token=crate::mcp_store::normalize_credential(value)?;
+    let lock=crate::mcp_store::lock_store(root)?;
+    let mut matched=false;
+    let written=crate::mcp_store::mutate_locked_conditional(root,&lock,||servers(root),|servers|{
+        match servers.iter_mut().find(|server|server.name==name){
+            Some(entry) if entry.url==expected_url=>{
+                entry.token=Some(token);
+                entry.env_token=false;
+                entry.headers.retain(|header,_|!header.eq_ignore_ascii_case("authorization"));
+                matched=true;
+                Ok(true)
+            },
+            _=>Ok(false),
+        }
+    })?;
+    Ok(if matched{written.into_iter().find(|server|server.name==name)}else{None})
+}
+
 pub fn set_server_api_key(root:&Path,name:&str,value:&str)->Result<crate::mcp_store::Server>{
     let token=crate::mcp_store::normalize_credential(value)?;
     let base=servers(root)?;
@@ -744,6 +769,42 @@ mod tests {
         assert_eq!(
             crate::secret::unseal(entry.token.as_deref().unwrap()).unwrap(),
             "token-secret"
+        );
+    }
+
+    #[test]
+    fn oauth_cas_set_server_api_key_only_when_url_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".sealed-in-tests"), "").unwrap();
+        let root = dir.path();
+        add_server(root, "files", "http://127.0.0.1:9/mcp", BTreeMap::new(), None, true).unwrap();
+        // Matching URL snapshot: the credential is set (and sealed).
+        let written = set_server_api_key_if_url_matches(root, "files", "tok-1", "http://127.0.0.1:9/mcp")
+            .unwrap()
+            .expect("matching URL writes");
+        assert_eq!(crate::secret::unseal(written.token.as_deref().unwrap()).unwrap(), "tok-1");
+        // Mismatched snapshot: nothing is written, the old token survives.
+        assert!(
+            set_server_api_key_if_url_matches(root, "files", "tok-2", "http://127.0.0.1:1234/mcp")
+                .unwrap()
+                .is_none()
+        );
+        let entry = server(root, "files").unwrap().unwrap();
+        assert_eq!(crate::secret::unseal(entry.token.as_deref().unwrap()).unwrap(), "tok-1");
+        // A substituted entry under the same name gets no token from the
+        // old flow's snapshot, and a missing entry writes nothing.
+        remove_server(root, "files").unwrap();
+        add_server(root, "files", "http://127.0.0.1:1234/mcp", BTreeMap::new(), None, true).unwrap();
+        assert!(
+            set_server_api_key_if_url_matches(root, "files", "tok-3", "http://127.0.0.1:9/mcp")
+                .unwrap()
+                .is_none()
+        );
+        assert!(!server(root, "files").unwrap().unwrap().has_token());
+        assert!(
+            set_server_api_key_if_url_matches(root, "ghost", "tok-4", "http://127.0.0.1:9/mcp")
+                .unwrap()
+                .is_none()
         );
     }
 

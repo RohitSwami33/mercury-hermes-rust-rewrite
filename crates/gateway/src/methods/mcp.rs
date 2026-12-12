@@ -305,14 +305,28 @@ fn oauth_session(params: &Value) -> Result<String, RpcError> {
 pub(super) async fn oauth_start(flows: std::sync::Arc<mcp_oauth::Flows>, root: PathBuf, params: &Value) -> RpcResult {
     let name = oauth_name(params)?;
     let redirect = optional_string(params, "client_redirect_uri")?.map(str::to_owned);
-    match flows.start(&root, &name, redirect.as_deref()).await {
+    // Re-authorizing a server that already has a credential (or is
+    // disabled) requires an explicit JSON boolean `replace: true`.
+    let replace = match params.get("replace") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(replace)) => *replace,
+        Some(_) => return Err(invalid_config("replace must be a boolean")),
+    };
+    match flows.start(&root, &name, redirect.as_deref(), replace).await {
         Ok(started) => Ok(json!({"ok":true,"session_id":started.session_id,"auth_url":started.auth_url,
             "flow":"pkce","expires_at":started.expires_at})),
         Err(mcp_oauth::FlowError::ServerNotFound(_)) => Err(not_found(&name)),
         Err(error @ (mcp_oauth::FlowError::InProgress(_) | mcp_oauth::FlowError::TooMany)) => {
             Err(RpcError::new(4090, "already_exists", error.to_string()))
         }
+        Err(error @ mcp_oauth::FlowError::CredentialClobber) => {
+            Err(RpcError::new(4090, "already_exists", error.to_string()))
+        }
         Err(mcp_oauth::FlowError::InvalidRedirect(message)) => Err(invalid_config(message)),
+        // Discovery (and the registration it drives) failed upstream at the
+        // provider: a server error, distinct from the 4001 client-error
+        // fallback below.
+        Err(mcp_oauth::FlowError::Discovery(message)) => Err(RpcError::internal(message)),
         Err(error) => Err(RpcError::unsupported(error.to_string())),
     }
 }
@@ -352,6 +366,11 @@ pub(super) async fn oauth_callback(
         .await
     {
         Ok(()) => Ok(json!({"ok":true,"session_id":session_id})),
+        // Upstream exchange/persist failures are server errors, distinct
+        // from the stock ok:false shape client-side refusals keep.
+        Err(error @ (mcp_oauth::FlowError::ExchangeFailed
+        | mcp_oauth::FlowError::PersistFailed
+        | mcp_oauth::FlowError::ServerChanged)) => Err(RpcError::internal(error.to_string())),
         Err(error) => Ok(json!({"ok":false,"error_message":error.to_string()})),
     }
 }
