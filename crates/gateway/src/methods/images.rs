@@ -1,0 +1,713 @@
+//! Upstream `image.attach` / `image.attach_bytes` / `image.detach`
+//! (`tui_gateway/methods_prompt.py`): queue an image for the next turn by
+//! staging it into the session authority, exactly like `file.attach` stages
+//! via `Attachment::capture*` into `authority.staged`; `prompt.submit` then
+//! consumes the staged snapshot. The path variant reads a host file, so it
+//! is local-native only; the bytes variant and detach work for any peer
+//! that may attach files to the session (members included, behind the
+//! `attach_files` publication gate `file.attach` uses).
+use super::*;
+use base64::{Engine, engine::general_purpose::STANDARD};
+
+/// Upstream `_IMAGE_EXTENSIONS` (Hermes `cli.py`). `.bmp` stays listed for
+/// parity; the Mercury attachment substrate derives media from magic bytes
+/// and cannot store BMP, so BMP content refuses at capture.
+const IMAGE_EXTENSIONS: &[&str] = &[".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"];
+
+/// Strict contract keys (pinned `ImageAttachParams` / `ImageAttachBytesParams`
+/// / `ImageDetachParams`, all `additionalProperties: false`), like the
+/// worker handlers' exact-key rule.
+fn image_params(params: &Value, allowed: &[&str], required: &[&str]) -> std::result::Result<(), RpcError> {
+    let object = params
+        .as_object()
+        .ok_or_else(|| RpcError::invalid("params must be an object"))?;
+    if object.keys().any(|key| !allowed.contains(&key.as_str()))
+        || required.iter().any(|name| !object.contains_key(*name))
+    {
+        return Err(RpcError::invalid(
+            "params carry missing or unexpected keys",
+        ));
+    }
+    // `profile` is string-or-null in every schema; the dispatch gate above
+    // already refused a foreign profile label.
+    optional_string(params, "profile")?;
+    Ok(())
+}
+
+fn required_text(params: &Value, name: &str, message: &str) -> std::result::Result<String, RpcError> {
+    let value = required_string(params, name)?.trim();
+    if value.is_empty() {
+        Err(RpcError::invalid(message.to_owned()))
+    } else {
+        Ok(value.to_owned())
+    }
+}
+
+fn too_large(size: usize) -> RpcError {
+    RpcError::invalid(format!(
+        "image too large ({size} bytes; cap is {} MiB)",
+        mercury_engine::MAX_ATTACHMENT_BYTES / (1024 * 1024)
+    ))
+}
+
+// The substrate snapshot cap is the one honest limit for every entry
+// point; `Attachment::capture_bytes` enforces it again at staging.
+enum PayloadError {
+    Invalid(&'static str),
+    TooLarge(usize),
+}
+
+fn decode_base64_payload(text: &str) -> std::result::Result<Vec<u8>, PayloadError> {
+    let cleaned: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let cap = mercury_engine::MAX_ATTACHMENT_BYTES as usize;
+    if cleaned.len() > 4 * cap.div_ceil(3) {
+        let padding = cleaned.len() - cleaned.trim_end_matches('=').len();
+        return Err(PayloadError::TooLarge(cleaned.len() * 3 / 4 - padding));
+    }
+    let data = STANDARD
+        .decode(&cleaned)
+        .map_err(|_| PayloadError::Invalid("data is not valid base64"))?;
+    if data.is_empty() {
+        return Err(PayloadError::Invalid("image is empty"));
+    }
+    if data.len() > cap {
+        return Err(PayloadError::TooLarge(data.len()));
+    }
+    Ok(data)
+}
+
+/// Upstream `_decode_attach_payload(mime_prefix="image/")`: an optional
+/// `data:image/...;base64,` wrapper and all whitespace are stripped, the
+/// size cap refuses before decoding when the base64 text is already too
+/// long, and decoding is strict. The payload carries no client data into
+/// errors: refusal messages are static apart from the byte count.
+fn decode_image_base64(raw: &str) -> std::result::Result<Vec<u8>, RpcError> {
+    let mut text = raw.trim();
+    if text.get(..5).is_some_and(|head| head.eq_ignore_ascii_case("data:")) {
+        let rest = &text[5..];
+        let valid = rest.find(',').is_some_and(|comma| {
+            let header = &rest[..comma];
+            header.starts_with("image/")
+                && header.ends_with(";base64")
+                && header[6..header.len() - 7]
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-'))
+        });
+        if !valid {
+            return Err(RpcError::invalid("data is not valid base64"));
+        }
+        text = &rest[rest.find(',').unwrap() + 1..];
+    }
+    decode_base64_payload(text).map_err(|error| match error {
+        PayloadError::Invalid(message) => RpcError::invalid(message),
+        PayloadError::TooLarge(size) => too_large(size),
+    })
+}
+
+/// The media type an extension honestly declares, for mismatch checks.
+fn extension_media(ext: &str) -> Option<&'static str> {
+    match ext {
+        ".png" => Some("image/png"),
+        ".jpg" | ".jpeg" => Some("image/jpeg"),
+        ".gif" => Some("image/gif"),
+        ".webp" => Some("image/webp"),
+        ".bmp" => Some("image/bmp"),
+        _ => None,
+    }
+}
+
+fn media_extension(media: &str) -> &'static str {
+    match media {
+        "image/jpeg" => ".jpg",
+        "image/gif" => ".gif",
+        "image/webp" => ".webp",
+        _ => ".png",
+    }
+}
+
+/// One decoded OpenAI `image_url` data-URL part, ready to stage through
+/// `Attachment::capture_bytes`. The name derives from the magic-byte
+/// media type, never from client-supplied text.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ImageDataPart {
+    pub name: String,
+    pub media_type: String,
+    pub data: Vec<u8>,
+}
+
+impl std::fmt::Debug for ImageDataPart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "ImageDataPart({} {}, {} bytes)",
+            self.media_type,
+            self.name,
+            self.data.len()
+        )
+    }
+}
+
+/// Why a data URL refused. Messages are static: the URL (and its base64
+/// payload) never reaches an error, a log line, or a transcript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImageDataError {
+    Invalid,
+    RemoteUrl,
+    UnsupportedType,
+    TypeMismatch,
+    TooLarge,
+}
+
+impl ImageDataError {
+    pub(crate) fn message(self) -> String {
+        match self {
+            Self::Invalid => "image_url must carry a base64 data URL".into(),
+            Self::RemoteUrl => {
+                "Remote image URLs are not fetched; send the image as a data URL".into()
+            }
+            Self::UnsupportedType => {
+                "Only PNG, JPEG, GIF and WebP image data is supported".into()
+            }
+            Self::TypeMismatch => "Declared image type does not match the image data".into(),
+            Self::TooLarge => format!(
+                "Image exceeds the {} MiB attachment limit",
+                mercury_engine::MAX_ATTACHMENT_BYTES / (1024 * 1024)
+            ),
+        }
+    }
+}
+
+/// Strict OpenAI `image_url` decoding: only a `data:image/...;base64`
+/// URL whose declared type equals the magic-byte type is accepted, at
+/// the shared per-image size cap. Remote URLs refuse instead of being
+/// fetched; every other shape refuses rather than being dropped.
+pub(crate) fn decode_image_data_url(url: &str) -> std::result::Result<ImageDataPart, ImageDataError> {
+    let text = url.trim();
+    let Some(rest) = text.get(..5).filter(|head| head.eq_ignore_ascii_case("data:")).map(|_| &text[5..]) else {
+        return Err(if text.contains("://") {
+            ImageDataError::RemoteUrl
+        } else {
+            ImageDataError::Invalid
+        });
+    };
+    let Some((header, payload)) = rest.split_once(',') else {
+        return Err(ImageDataError::Invalid);
+    };
+    let header = header.to_ascii_lowercase();
+    let Some(declared) = header.strip_suffix(";base64") else {
+        return Err(ImageDataError::Invalid);
+    };
+    if !declared.starts_with("image/") {
+        return Err(ImageDataError::UnsupportedType);
+    }
+    let data = decode_base64_payload(payload).map_err(|error| match error {
+        PayloadError::Invalid(_) => ImageDataError::Invalid,
+        PayloadError::TooLarge(_) => ImageDataError::TooLarge,
+    })?;
+    let media = Attachment::validate_bytes("image", &data)
+        .map_err(|_| ImageDataError::UnsupportedType)?;
+    if !media.starts_with("image/") {
+        return Err(ImageDataError::UnsupportedType);
+    }
+    if declared != media {
+        return Err(ImageDataError::TypeMismatch);
+    }
+    Ok(ImageDataPart {
+        name: format!("image{}", media_extension(media)),
+        media_type: media.to_owned(),
+        data,
+    })
+}
+
+/// Upstream `_sniff_image_ext`: the filename suffix wins, else magic bytes
+/// (WebP is the RIFF container), else `.png`.
+fn sniff_image_ext(data: &[u8], hint_name: &str) -> String {
+    if let Some(ext) = extension_of(hint_name) {
+        return ext;
+    }
+    let head = &data[..data.len().min(16)];
+    if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP") {
+        return ".webp".into();
+    }
+    for (signature, ext) in [
+        (&b"\x89PNG\r\n\x1a\n"[..], ".png"),
+        (&b"\xff\xd8\xff"[..], ".jpg"),
+        (&b"GIF87a"[..], ".gif"),
+        (&b"GIF89a"[..], ".gif"),
+        (&b"BM"[..], ".bmp"),
+    ] {
+        if head.starts_with(signature) {
+            return ext.into();
+        }
+    }
+    ".png".into()
+}
+
+fn extension_of(name: &str) -> Option<String> {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("");
+    let dot = base.rfind('.')?;
+    (dot > 0 && dot + 1 < base.len()).then(|| base[dot..].to_ascii_lowercase())
+}
+
+/// Upstream `_sanitize_attachment_name`: basename only, control characters
+/// replaced, surrounding dots trimmed, `"attachment"` when nothing remains.
+fn sanitize_image_name(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("");
+    let clean: String = base
+        .chars()
+        .map(|c| if c.is_control() { '_' } else { c })
+        .collect();
+    let clean = clean.trim().trim_matches('.');
+    let clean: String = clean.chars().take(1024).collect();
+    if clean.is_empty() {
+        "attachment".into()
+    } else {
+        clean
+    }
+}
+
+/// Width/height from the image header, mirroring upstream `_image_meta`
+/// (PIL when readable). `None` omits width/height/token_estimate entirely.
+fn image_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    let be32 = |at: usize| -> Option<u32> {
+        data.get(at..at + 4)
+            .map(|bytes| u32::from_be_bytes(bytes.try_into().unwrap()))
+    };
+    let le16 = |at: usize| -> Option<u32> {
+        data.get(at..at + 2)
+            .map(|bytes| u32::from(u16::from_le_bytes(bytes.try_into().unwrap())))
+    };
+    let le24 = |at: usize| -> Option<u32> {
+        data.get(at..at + 3)
+            .map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0]))
+    };
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some((be32(16)?, be32(20)?));
+    }
+    if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        return Some((le16(6)?, le16(8)?));
+    }
+    if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") {
+        return match data.get(12..16) {
+            Some(b"VP8X") => Some((le24(24)? + 1, le24(27)? + 1)),
+            Some(b"VP8 ") => Some((le16(26)? & 0x3fff, le16(28)? & 0x3fff)),
+            Some(b"VP8L") => {
+                let bits = u32::from_le_bytes(data.get(21..25)?.try_into().ok()?);
+                Some(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1))
+            }
+            _ => None,
+        };
+    }
+    if data.starts_with(&[0xff, 0xd8]) {
+        let mut at = 2;
+        while at + 1 < data.len() {
+            if data[at] != 0xff {
+                at += 1;
+                continue;
+            }
+            let mut marker_at = at + 1;
+            while data.get(marker_at) == Some(&0xff) {
+                marker_at += 1;
+            }
+            let marker = *data.get(marker_at)?;
+            if marker == 0xd8 || marker == 0xd9 || marker == 0x01 || (0xd0..=0xd7).contains(&marker) {
+                at = marker_at + 1;
+                continue;
+            }
+            let segment = usize::from(
+                u16::from_be_bytes([
+                    *data.get(marker_at + 1)?,
+                    *data.get(marker_at + 2)?,
+                ]),
+            );
+            if segment < 2 {
+                return None;
+            }
+            if matches!(marker, 0xc0 | 0xc1 | 0xc2) {
+                let height = u32::from_be_bytes([0, 0, *data.get(marker_at + 4)?, *data.get(marker_at + 5)?]);
+                let width = u32::from_be_bytes([0, 0, *data.get(marker_at + 6)?, *data.get(marker_at + 7)?]);
+                return Some((width, height));
+            }
+            at = marker_at + 1 + segment;
+        }
+    }
+    None
+}
+
+/// The upstream `_attached_image_result` reply: `{attached, path, count,
+/// ...extra, ..._image_meta}`. Mercury stages a content-addressed snapshot,
+/// so `path` is the staged snapshot path `file.attach` returns and
+/// `prompt.submit` consumes, and `count` is the staged set size.
+fn attached_image_result(path: &str, name: &str, count: usize, data: &[u8], extra: &[(&str, Value)]) -> Value {
+    let mut result = json!({
+        "attached": true,
+        "path": path,
+        "count": count,
+        "name": name,
+    });
+    for (key, value) in extra {
+        result[key] = value.clone();
+    }
+    if let Some((width, height)) = image_dimensions(data) {
+        result["width"] = json!(width);
+        result["height"] = json!(height);
+        // 512px tiles at ~85 tokens/tile (upstream's cross-provider hint).
+        let tiles = if width > 0 && height > 0 {
+            usize::try_from(width).unwrap_or(usize::MAX).div_ceil(512)
+                * usize::try_from(height).unwrap_or(usize::MAX).div_ceil(512)
+        } else {
+            0
+        };
+        result["token_estimate"] = json!(tiles * 85);
+    }
+    result
+}
+
+impl Shared {
+    /// Capture and stage one image into `authority.staged` under the same
+    /// native-route fence and member publication `attach_file` uses (the
+    /// caller holds the admissions lock). Returns the staged snapshot path,
+    /// the staged count, and the captured attachment.
+    fn stage_image(
+        &self,
+        session: &Arc<LiveSession>,
+        peer: &Peer,
+        summary: &SessionSummary,
+        capture: impl FnOnce() -> std::result::Result<Attachment, RpcError>,
+    ) -> std::result::Result<(String, usize, Attachment), RpcError> {
+        let mut view = lock(&session.view);
+        if !view.authority.route.is_native()
+            || view.authority.route.generation != crate::peer_routes::initial_route_generation()
+        {
+            let mut error = RpcError::fenced(
+                "stale_route",
+                "The session route changed; refresh before submitting work",
+                &view,
+            );
+            error.data["route_generation"] = json!(view.authority.route.generation);
+            return Err(error);
+        }
+        self.member_session_publication(peer.member, summary, &["view_session", "attach_files"], || {
+            let attachment = capture()?;
+            let path = attachment
+                .snapshot_path(&session.dir)
+                .map_err(|e| RpcError::invalid(e.to_string()))?;
+            let key = path.to_string_lossy().into_owned();
+            // Strict staged-queue limits, shared with `file.attach` files
+            // in the same map: re-attaching the same snapshot is a no-op,
+            // a new one must fit the part count and combined size.
+            let staged_bytes: usize = view
+                .authority
+                .staged
+                .values()
+                .map(Attachment::byte_len)
+                .sum();
+            if view.authority.staged.get(&key) != Some(&attachment)
+                && view.authority.staged.len() >= mercury_engine::MAX_ATTACHMENTS
+            {
+                Err(RpcError::invalid(format!(
+                    "too many staged attachments (cap is {}); detach one first",
+                    mercury_engine::MAX_ATTACHMENTS
+                )))
+            } else if view.authority.staged.get(&key) != Some(&attachment)
+                && staged_bytes + attachment.byte_len()
+                    > mercury_engine::MAX_ATTACHMENT_TOTAL_BYTES
+            {
+                Err(RpcError::invalid(format!(
+                    "staged attachments exceed the {} MiB combined limit; detach one first",
+                    mercury_engine::MAX_ATTACHMENT_TOTAL_BYTES / (1024 * 1024)
+                )))
+            } else {
+                if view.authority.staged.get(&key) != Some(&attachment) {
+                    let mut next = view.authority.clone();
+                    next.staged.insert(key.clone(), attachment.clone());
+                    next.persist(&session.writer, None)
+                        .map_err(RpcError::internal)?;
+                    view.authority = next;
+                }
+                Ok((key, view.authority.staged.len(), attachment))
+            }
+        })
+    }
+
+    /// Upstream `image.attach_bytes`: queue an image uploaded as base64
+    /// (remote client); the reply mirrors `image.attach`.
+    /// `content_base64` (or the `data` alias) carries the bytes;
+    /// `filename` / `ext` only hint the extension — magic bytes decide the
+    /// stored media type, and non-image content refuses.
+    pub(super) async fn native_image_attach_bytes(&self, params: &Value, peer: &Peer) -> RpcResult {
+        image_params(
+            params,
+            &["session_id", "profile", "content_base64", "data", "filename", "ext"],
+            &["session_id"],
+        )?;
+        let raw = [optional_string(params, "content_base64")?, optional_string(params, "data")?]
+            .into_iter()
+            .flatten()
+            .find(|value| !value.trim().is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| RpcError::invalid("content_base64 required"))?;
+        let data = decode_image_base64(&raw)?;
+        let filename = optional_string(params, "filename")?.unwrap_or("").to_owned();
+        let ext_hint = optional_string(params, "ext")?
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let ext_hint = if ext_hint.is_empty() || ext_hint.starts_with('.') {
+            ext_hint
+        } else {
+            format!(".{ext_hint}")
+        };
+        let hint_name = if !filename.trim().is_empty() {
+            filename.clone()
+        } else if !ext_hint.is_empty() {
+            format!("x{ext_hint}")
+        } else {
+            String::new()
+        };
+        let ext = sniff_image_ext(&data, &hint_name);
+        if !IMAGE_EXTENSIONS.contains(&ext.as_str()) {
+            return Err(RpcError::invalid("unsupported image extension"));
+        }
+        let name = if !filename.trim().is_empty() {
+            sanitize_image_name(&filename)
+        } else if !ext_hint.is_empty() {
+            format!("image{ext_hint}")
+        } else {
+            format!("image{ext}")
+        };
+        let media = Attachment::validate_bytes(&name, &data)
+            .map_err(|e| RpcError::invalid(e.to_string()))?;
+        if !media.starts_with("image/") {
+            return Err(RpcError::invalid(format!("unsupported image: {name}")));
+        }
+        // Content-type honesty: a filename/`ext` hint that declares a
+        // different image type than the magic bytes prove is refused,
+        // never stored under a lying name.
+        if let Some(declared_ext) = extension_of(&hint_name)
+            && extension_media(&declared_ext) != Some(media)
+        {
+            return Err(RpcError::invalid(format!(
+                "declared image type does not match the image content: {name}"
+            )));
+        }
+        let session = self.attached(params, peer).await?;
+        let _admissions = lock(&self.admissions);
+        self.require_admission()?;
+        let summary = lock(&session.summary).clone();
+        let (path, count, _) = self.stage_image(&session, peer, &summary, || {
+            Attachment::capture_bytes(&session.dir, name.clone(), &data)
+                .map_err(|e| RpcError::invalid(e.to_string()))
+        })?;
+        Ok(attached_image_result(
+            &path,
+            &name,
+            count,
+            &data,
+            &[
+                ("remainder", json!("")),
+                ("text", json!(format!("[User attached image: {name}]"))),
+                ("bytes", json!(data.len())),
+            ],
+        ))
+    }
+
+    /// Upstream `image.attach`: queue a gateway-visible image file for the
+    /// next turn. The path names a file on this host, so only a
+    /// local-native peer may ask — classified native-only like
+    /// `kanban.run` and refused again here for members, scoped grants, and
+    /// remote peers. Mercury stages a snapshot copy (like `file.attach`),
+    /// so the reply `path` is the staged snapshot, not the host path.
+    pub(super) async fn native_image_attach(&self, params: &Value, peer: &Peer) -> RpcResult {
+        image_params(params, &["session_id", "profile", "path"], &["session_id", "path"])?;
+        if peer.grant().is_some() || peer.member.is_some() || !peer.local_native {
+            return Err(RpcError::new(
+                4403,
+                "permission_denied",
+                "This needs the private profile client",
+            ));
+        }
+        let raw = required_text(params, "path", "path required")?;
+        let source = Path::new(&raw);
+        if !source.is_file() {
+            return Err(RpcError::invalid(format!("image not found: {raw}")));
+        }
+        let file_name = source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        let ext = extension_of(&file_name).unwrap_or_default();
+        if !IMAGE_EXTENSIONS.contains(&ext.as_str()) {
+            return Err(RpcError::invalid(format!("unsupported image: {file_name}")));
+        }
+        let session = self.attached(params, peer).await?;
+        let _admissions = lock(&self.admissions);
+        self.require_admission()?;
+        let summary = lock(&session.summary).clone();
+        let (path, count, attachment) = self.stage_image(&session, peer, &summary, || {
+            let attachment = Attachment::capture(&session.dir, source)
+                .map_err(|e| RpcError::invalid(e.to_string()))?;
+            if !attachment.media_type.starts_with("image/") {
+                return Err(RpcError::invalid(format!(
+                    "unsupported image: {}",
+                    attachment.name
+                )));
+            }
+            Ok(attachment)
+        })?;
+        let name = attachment.name.clone();
+        let data = attachment
+            .data(&session.dir)
+            .map_err(|e| RpcError::invalid(e.to_string()))?;
+        Ok(attached_image_result(
+            &path,
+            &name,
+            count,
+            &data,
+            &[
+                ("remainder", json!("")),
+                ("text", json!(format!("[User attached image: {name}]"))),
+            ],
+        ))
+    }
+
+    /// Upstream `image.detach`: drop a queued image before the turn is
+    /// sent. `path` is the staged snapshot path the attach reply returned;
+    /// an unmatched path answers `detached: false`, never an error.
+    pub(super) async fn native_image_detach(&self, params: &Value, peer: &Peer) -> RpcResult {
+        image_params(params, &["session_id", "profile", "path"], &["session_id", "path"])?;
+        let raw = required_text(params, "path", "path required")?;
+        let session = self.attached(params, peer).await?;
+        let _admissions = lock(&self.admissions);
+        self.require_admission()?;
+        let summary = lock(&session.summary).clone();
+        let mut view = lock(&session.view);
+        self.member_session_publication(peer.member, &summary, &["view_session", "attach_files"], || {
+            let detached = view.authority.staged.contains_key(&raw);
+            if detached {
+                let mut next = view.authority.clone();
+                next.staged.remove(&raw);
+                next.persist(&session.writer, None)
+                    .map_err(RpcError::internal)?;
+                view.authority = next;
+            }
+            Ok(json!({
+                "detached": detached,
+                "count": view.authority.staged.len(),
+            }))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+        data.extend_from_slice(&13u32.to_be_bytes());
+        data.extend_from_slice(b"IHDR");
+        data.extend_from_slice(&width.to_be_bytes());
+        data.extend_from_slice(&height.to_be_bytes());
+        data
+    }
+
+    #[test]
+    fn base64_decode_strips_wrapper_and_whitespace_and_refuses_oversize_before_decoding() {
+        let encoded = STANDARD.encode(png(2, 3));
+        let wrapped = format!("data:image/png;base64,{} ", encoded);
+        assert_eq!(decode_image_base64(&wrapped).unwrap(), png(2, 3));
+        let spaced = format!("{} {}", &encoded[..4], &encoded[4..]);
+        assert_eq!(decode_image_base64(&spaced).unwrap(), png(2, 3));
+        assert_eq!(
+            decode_image_base64("data:text/plain;base64,aGVsbG8=").unwrap_err().message,
+            "data is not valid base64"
+        );
+        assert_eq!(
+            decode_image_base64("!!!").unwrap_err().message,
+            "data is not valid base64"
+        );
+        assert_eq!(decode_image_base64("").unwrap_err().message, "image is empty");
+        let oversize = "A".repeat(4 * mercury_engine::MAX_ATTACHMENT_BYTES as usize / 3 + 8);
+        let error = decode_image_base64(&oversize).unwrap_err();
+        assert!(error.message.contains("image too large"), "{}", error.message);
+    }
+
+    #[test]
+    fn dimensions_parse_each_container_and_omit_unknown() {
+        assert_eq!(image_dimensions(&png(2, 3)), Some((2, 3)));
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&5u16.to_le_bytes());
+        gif.extend_from_slice(&7u16.to_le_bytes());
+        assert_eq!(image_dimensions(&gif), Some((5, 7)));
+        // SOI, APP0 (len 4), then SOF0 (len 8): height 9, width 11.
+        let jpeg = [
+            0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x00, 0x00, 0xff, 0xc0, 0x00, 0x08, 0x08, 0x00,
+            0x09, 0x00, 0x0b,
+        ];
+        assert_eq!(image_dimensions(&jpeg), Some((11, 9)));
+        // VP8X extended header: chunk size, flags+reserved (4 bytes),
+        // then canvas width-1 and height-1 as LE24 at offsets 24 and 27.
+        let mut webp = b"RIFF\x00\x00\x00\x00WEBPVP8X".to_vec();
+        webp.extend_from_slice(&10u32.to_le_bytes());
+        webp.extend_from_slice(&[0, 0, 0, 0]);
+        webp.extend_from_slice(&599u32.to_le_bytes()[..3]);
+        webp.extend_from_slice(&299u32.to_le_bytes()[..3]);
+        assert_eq!(image_dimensions(&webp), Some((600, 300)));
+        assert_eq!(image_dimensions(b"not an image"), None);
+        let result = attached_image_result("/tmp/x", "x.png", 1, &png(2, 3), &[]);
+        assert_eq!(result["token_estimate"], 85);
+        let result = attached_image_result("/tmp/x", "x.png", 1, b"junk", &[]);
+        assert!(result.get("width").is_none());
+    }
+
+    #[test]
+    fn data_url_decode_accepts_only_honest_image_types() {
+        let encoded = STANDARD.encode(png(2, 3));
+        let part = decode_image_data_url(&format!("data:image/png;base64,{encoded}")).unwrap();
+        assert_eq!(part.name, "image.png");
+        assert_eq!(part.media_type, "image/png");
+        assert_eq!(part.data, png(2, 3));
+        // Declared type must equal the magic-byte type.
+        assert_eq!(
+            decode_image_data_url(&format!("data:image/jpeg;base64,{encoded}")).unwrap_err(),
+            ImageDataError::TypeMismatch
+        );
+        // Non-image declared types and non-image content refuse alike.
+        assert_eq!(
+            decode_image_data_url("data:text/plain;base64,aGVsbG8=").unwrap_err(),
+            ImageDataError::UnsupportedType
+        );
+        let text_b64 = STANDARD.encode(b"plain text, not an image");
+        assert_eq!(
+            decode_image_data_url(&format!("data:image/png;base64,{text_b64}")).unwrap_err(),
+            ImageDataError::UnsupportedType
+        );
+        // Remote URLs refuse instead of being fetched; malformed data
+        // URLs refuse as invalid. Neither echoes the payload.
+        assert_eq!(
+            decode_image_data_url("https://example.com/a.png").unwrap_err(),
+            ImageDataError::RemoteUrl
+        );
+        assert_eq!(decode_image_data_url("data:x").unwrap_err(), ImageDataError::Invalid);
+        let oversize = {
+            let mut data = png(1, 1);
+            data.resize(mercury_engine::MAX_ATTACHMENT_BYTES as usize + 1, 0);
+            STANDARD.encode(&data)
+        };
+        let error = decode_image_data_url(&format!("data:image/png;base64,{oversize}")).unwrap_err();
+        assert_eq!(error, ImageDataError::TooLarge);
+        assert!(!error.message().contains(&oversize[..32]));
+        assert!(!format!("{part:?}").contains(&encoded[..16]));
+    }
+
+    #[test]
+    fn sniff_prefers_the_filename_hint_then_magic_then_png() {
+        assert_eq!(sniff_image_ext(&png(1, 1), "photo.JPG"), ".jpg");
+        assert_eq!(sniff_image_ext(&png(1, 1), ""), ".png");
+        assert_eq!(sniff_image_ext(b"plain text", "notes"), ".png");
+        assert_eq!(sanitize_image_name("/tmp/../evil.png"), "evil.png");
+        assert_eq!(sanitize_image_name(".."), "attachment");
+    }
+}

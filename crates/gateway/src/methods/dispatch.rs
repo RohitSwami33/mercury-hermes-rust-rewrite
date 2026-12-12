@@ -343,7 +343,7 @@ impl Shared {
         // `cron.status` and the observatory form of `cron.recover` only read admitted
         // work, so they stay open to any canonical peer; the boot scan settles runs.
         let changes = (method == "cron.manage" && params["action"].as_str().is_some_and(|action| action != "list"))
-            || matches!(method, "cron.submit" | "cron.cancel" | "kanban.run")
+            || matches!(method, "cron.submit" | "cron.cancel" | "kanban.run" | "image.attach")
             || (method == "cron.recover"
                 && params.get("job_id").is_none_or(|value| value.is_null())
                 && params.get("request_id").is_none_or(|value| value.is_null()));
@@ -1156,6 +1156,9 @@ impl Shared {
             "subagent.list" => self.subagent_list(params, peer).await,
             "subagent.roster" => self.subagent_roster(params, peer).await,
             "subagent.interrupt" => self.subagent_interrupt(params, peer).await,
+            "image.attach" => self.native_image_attach(params, peer).await,
+            "image.attach_bytes" => self.native_image_attach_bytes(params, peer).await,
+            "image.detach" => self.native_image_detach(params, peer).await,
             "rollback.list" | "rollback.diff" | "rollback.restore" | "rollback.session_diff" => {
                 self.workspace_recovery(method, params, peer).await
             }

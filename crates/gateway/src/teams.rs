@@ -1084,6 +1084,8 @@ fn member_session_effect(method: &str, params: &Value) -> bool {
         | "approval.received"
         | "process.list"
         | "file.attach"
+        | "image.attach_bytes"
+        | "image.detach"
         | "session.archive"
         | "catalog.session.set"
         | "catalog.session.move"
@@ -1110,7 +1112,7 @@ mod tests {
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 203);
+        assert_eq!(methods.len(), 206);
         assert!(!member_profile_read("profiles.configure"));
         assert!(member_profile_read("spawn_tree.list"));
         assert!(member_profile_read("spawn_tree.load"));
@@ -1150,6 +1152,22 @@ mod tests {
             );
             assert!(!member_profile_read(method), "{method}");
             assert!(!member_session_effect(method, &json!({})), "{method}");
+        }
+        // image.attach names a host file: native-only like the worker verbs
+        // (the handler refuses non-local-native peers again). The bytes and
+        // detach variants stage through the session like file.attach.
+        assert_eq!(
+            actions::classify("image.attach", &json!({})).map(|operation| operation.target),
+            Ok(Target::UnscopedProfile)
+        );
+        assert!(!member_session_effect("image.attach", &json!({})));
+        assert!(crate::permissions::operation("image.attach").is_none());
+        for method in ["image.attach_bytes", "image.detach"] {
+            let classified = actions::classify(method, &json!({"session_id":"s"})).unwrap();
+            assert_eq!(classified.target, Target::Session, "{method}");
+            assert_eq!(classified.actions, &["attach_files"], "{method}");
+            assert!(member_session_effect(method, &json!({})), "{method}");
+            assert!(crate::permissions::operation(method).is_none(), "{method}");
         }
         // Worker verbs likewise stay native-only (private local client):
         // members neither discover nor call them, and scoped session grants

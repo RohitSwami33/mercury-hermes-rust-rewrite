@@ -142,6 +142,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "approval.pending" | "approval.received" => on(Session, &["view_approvals"]),
         "approval.respond" => on(Session, &["respond_to_approval"]),
         "file.attach" => on(Session, &["attach_files"]),
+        "image.attach_bytes" | "image.detach" => on(Session, &["attach_files"]),
         "complete.path" => on(Workspace, &["browse_workspace_paths"]),
         "shell.exec" => on(Workspace, &["run_shell"]),
         "process.list" => on(Session, &["list_processes"]),
@@ -213,7 +214,11 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         | "bot_relay.settle"
         // kanban.run admits dispatcher work into a new session: native-owner
         // only (no session:create capability exists for members), like upstream.
-        | "kanban.run" => on(UnscopedProfile, &[]),
+        // image.attach names a file on the gateway host: local-native only
+        // (the handler refuses non-local-native peers again); the bytes and
+        // detach variants above stage through the session like file.attach.
+        | "kanban.run"
+        | "image.attach" => on(UnscopedProfile, &[]),
         // Worker verbs settle durable writes on a producer claim over host
         // processes; no member resource boundary exists for them.
         | "worker.adopt"

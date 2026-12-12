@@ -83,7 +83,7 @@ fn blob_dir(session: &Path) -> Result<PathBuf> {
 }
 
 impl Attachment {
-    pub(crate) fn byte_len(&self) -> usize { self.bytes }
+    pub fn byte_len(&self) -> usize { self.bytes }
 
     /// Retained request size: about four bytes per text token, or a fixed image allowance.
     pub fn estimated_tokens(&self) -> usize {

@@ -6,6 +6,12 @@
 //! - Only the profile's configured model is listed and served.
 //! - `stream: true` is refused; there is no SSE writer yet.
 //! - `tools` and `tool_choice` requests are refused rather than ignored.
+//! - `image_url` parts carrying base64 data URLs are staged as session
+//!   attachments under the substrate caps (PNG/JPEG/GIF/WebP only, the
+//!   declared type must match the magic bytes); remote URLs and every
+//!   other part type are refused, never silently dropped. Image bytes
+//!   never reach an error, a log line, or the transcript: stored
+//!   attachments carry only name, digest, media type, and size.
 //! - System messages are prepended to the submitted prompt, because
 //!   background admission has no ephemeral system-prompt channel.
 //! - Sampling parameters (`temperature`, `max_tokens`, ...) are accepted and
@@ -16,7 +22,13 @@ use axum::{
     http::request::Parts,
 };
 
-const MAX_BODY: usize = 1024 * 1024;
+use crate::methods::images::{ImageDataError, ImageDataPart, decode_image_data_url};
+
+/// Transport bound sized for the largest honest request: the base64
+/// expansion of `MAX_ATTACHMENT_TOTAL_BYTES` plus prompt/history slack
+/// (the `* 2` covers the 4/3 expansion with room to spare). The parser
+/// enforces the tighter per-image and per-message caps inside it.
+const MAX_BODY: usize = mercury_engine::MAX_ATTACHMENT_TOTAL_BYTES * 2 + MAX_PROMPT_BYTES;
 const TURN_TIMEOUT: Duration = Duration::from_secs(600);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const SESSION_HEADER: &str = "x-hermes-session-id";
@@ -210,12 +222,15 @@ async fn model_retrieve(
 }
 
 /// A parsed OpenAI conversation: system texts, completed user/assistant
-/// pairs to seed as history, and the final user prompt.
+/// pairs to seed as history, and the final user prompt. Pair images ride
+/// along per user turn so seeded history keeps its attachments; the
+/// final prompt's images stage onto the submitted turn.
 #[derive(Debug)]
 struct Parsed {
     system: Option<String>,
-    pairs: Vec<(String, String)>,
+    pairs: Vec<(String, Vec<ImageDataPart>, String)>,
     prompt: String,
+    prompt_images: Vec<ImageDataPart>,
 }
 
 impl Parsed {
@@ -227,7 +242,88 @@ impl Parsed {
     }
 }
 
-fn message_text(message: &Value, index: usize) -> Result<String, ApiError> {
+/// Decode one `image_url` part. Every refusal is static text: the URL
+/// and its base64 payload never reach the error. `detail` is accepted
+/// (the provider bills the staged image itself) but must be in the
+/// OpenAI vocabulary; unknown keys refuse rather than being ignored.
+fn image_url_part(part: &Value, index: usize, part_index: usize) -> Result<ImageDataPart, ApiError> {
+    let param = format!("messages[{index}].content[{part_index}].image_url");
+    let url_param = format!("{param}.url");
+    let Some(image) = part.get("image_url").filter(|value| value.is_object()) else {
+        return Err(ApiError::invalid(
+            "image_url parts must carry an image_url object",
+            Some(&param),
+        ));
+    };
+    if image
+        .as_object()
+        .unwrap()
+        .keys()
+        .any(|key| key != "url" && key != "detail")
+    {
+        return Err(ApiError::invalid(
+            "image_url carries unexpected keys",
+            Some(&param),
+        ));
+    }
+    if let Some(detail) = image.get("detail").filter(|detail| !detail.is_null())
+        && !matches!(
+            detail.as_str(),
+            Some("auto" | "low" | "high" | "original")
+        )
+    {
+        return Err(ApiError::invalid(
+            "image_url detail must be one of: auto, low, high, original",
+            Some(&format!("{param}.detail")),
+        ));
+    }
+    let Some(url) = image.get("url").and_then(Value::as_str) else {
+        return Err(ApiError::invalid(
+            "image_url parts must carry a url string",
+            Some(&url_param),
+        ));
+    };
+    decode_image_data_url(url).map_err(|error| match error {
+        ImageDataError::Invalid => {
+            ApiError::invalid(error.message(), Some(&url_param))
+        }
+        ImageDataError::TooLarge => ApiError::coded(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            error.message(),
+            "invalid_request_error",
+            "image_too_large",
+            Some(&url_param),
+        ),
+        ImageDataError::RemoteUrl
+        | ImageDataError::UnsupportedType
+        | ImageDataError::TypeMismatch => ApiError::coded(
+            StatusCode::BAD_REQUEST,
+            error.message(),
+            "invalid_request_error",
+            "unsupported_content",
+            Some(&url_param),
+        ),
+    })
+}
+
+fn too_many_images(index: usize) -> ApiError {
+    ApiError::coded(
+        StatusCode::BAD_REQUEST,
+        format!(
+            "At most {} image parts per message",
+            mercury_engine::MAX_ATTACHMENTS
+        ),
+        "invalid_request_error",
+        "too_many_images",
+        Some(&format!("messages[{index}].content")),
+    )
+}
+
+fn message_content(
+    message: &Value,
+    index: usize,
+    allow_images: bool,
+) -> Result<(String, Vec<ImageDataPart>), ApiError> {
     let param = format!("messages[{index}].content");
     if let Some(calls) = message.get("tool_calls")
         && !calls.is_null()
@@ -242,10 +338,12 @@ fn message_text(message: &Value, index: usize) -> Result<String, ApiError> {
         ));
     }
     match message.get("content") {
-        Some(Value::String(text)) => Ok(text.clone()),
+        Some(Value::String(text)) => Ok((text.clone(), Vec::new())),
         Some(Value::Array(parts)) => {
             let mut text = String::new();
-            for part in parts {
+            let mut images: Vec<ImageDataPart> = Vec::new();
+            let mut image_bytes = 0usize;
+            for (part_index, part) in parts.iter().enumerate() {
                 match part.get("type").and_then(Value::as_str) {
                     Some("text") => {
                         let Some(chunk) = part.get("text").and_then(Value::as_str) else {
@@ -256,10 +354,39 @@ fn message_text(message: &Value, index: usize) -> Result<String, ApiError> {
                         };
                         text.push_str(chunk);
                     }
+                    Some("image_url") => {
+                        if !allow_images {
+                            return Err(ApiError::coded(
+                                StatusCode::BAD_REQUEST,
+                                "Image content parts are only supported on user messages",
+                                "invalid_request_error",
+                                "unsupported_content",
+                                Some(&param),
+                            ));
+                        }
+                        let image = image_url_part(part, index, part_index)?;
+                        image_bytes += image.data.len();
+                        if image_bytes > mercury_engine::MAX_ATTACHMENT_TOTAL_BYTES {
+                            return Err(ApiError::coded(
+                                StatusCode::PAYLOAD_TOO_LARGE,
+                                format!(
+                                    "Image parts exceed the {} MiB combined limit",
+                                    mercury_engine::MAX_ATTACHMENT_TOTAL_BYTES / (1024 * 1024)
+                                ),
+                                "invalid_request_error",
+                                "image_too_large",
+                                Some(&param),
+                            ));
+                        }
+                        images.push(image);
+                        if images.len() > mercury_engine::MAX_ATTACHMENTS {
+                            return Err(too_many_images(index));
+                        }
+                    }
                     _ => {
                         return Err(ApiError::coded(
                             StatusCode::BAD_REQUEST,
-                            "Only text content parts are supported by this adapter",
+                            "Only text and image_url content parts are supported by this adapter",
                             "invalid_request_error",
                             "unsupported_content",
                             Some(&param),
@@ -267,7 +394,7 @@ fn message_text(message: &Value, index: usize) -> Result<String, ApiError> {
                     }
                 }
             }
-            Ok(text)
+            Ok((text, images))
         }
         _ => Err(ApiError::invalid(
             "Message content must be a string or an array of text parts",
@@ -284,7 +411,7 @@ fn parse_messages(messages: &Value) -> Result<Parsed, ApiError> {
         ));
     };
     let mut system: Vec<String> = Vec::new();
-    let mut conversation: Vec<(&str, String)> = Vec::new();
+    let mut conversation: Vec<(usize, &str, String, Vec<ImageDataPart>)> = Vec::new();
     for (index, message) in messages.iter().enumerate() {
         let role = message
             .get("role")
@@ -296,16 +423,16 @@ fn parse_messages(messages: &Value) -> Result<Parsed, ApiError> {
                     Some(&format!("messages[{index}].role")),
                 )
             })?;
-        let text = message_text(message, index)?;
+        let (text, images) = message_content(message, index, role == "user")?;
         if matches!(role, "system" | "developer") {
             if !text.trim().is_empty() {
                 system.push(text);
             }
         } else {
-            conversation.push((role, text));
+            conversation.push((index, role, text, images));
         }
     }
-    let Some((last_role, prompt)) = conversation.last() else {
+    let Some((_, last_role, prompt, prompt_images)) = conversation.last() else {
         return Err(ApiError::invalid(
             "No user message found in messages",
             Some("messages"),
@@ -317,7 +444,7 @@ fn parse_messages(messages: &Value) -> Result<Parsed, ApiError> {
             Some("messages"),
         ));
     }
-    if prompt.trim().is_empty() {
+    if prompt.trim().is_empty() && prompt_images.is_empty() {
         return Err(ApiError::invalid(
             "No user message found in messages",
             Some("messages"),
@@ -325,27 +452,46 @@ fn parse_messages(messages: &Value) -> Result<Parsed, ApiError> {
     }
     // Seed history as native turns: consecutive same-role messages merge,
     // then the sequence must alternate user/assistant from a user start.
-    let mut merged: Vec<(&str, String)> = Vec::new();
-    for (role, text) in &conversation[..conversation.len() - 1] {
+    // Merged user turns keep every image; the per-message caps re-check
+    // on the merged turn (parameter points at the later source message).
+    let mut merged: Vec<(&str, String, Vec<ImageDataPart>)> = Vec::new();
+    for (source_index, role, text, images) in &conversation[..conversation.len() - 1] {
         match merged.last_mut() {
-            Some((last, joined)) if *last == *role => {
+            Some((last, joined, joined_images)) if *last == *role => {
                 joined.push_str("\n\n");
                 joined.push_str(text);
+                joined_images.extend(images.iter().cloned());
+                let total: usize = joined_images.iter().map(|image| image.data.len()).sum();
+                if joined_images.len() > mercury_engine::MAX_ATTACHMENTS {
+                    return Err(too_many_images(*source_index));
+                }
+                if total > mercury_engine::MAX_ATTACHMENT_TOTAL_BYTES {
+                    return Err(ApiError::coded(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        format!(
+                            "Image parts exceed the {} MiB combined limit",
+                            mercury_engine::MAX_ATTACHMENT_TOTAL_BYTES / (1024 * 1024)
+                        ),
+                        "invalid_request_error",
+                        "image_too_large",
+                        Some(&format!("messages[{source_index}].content")),
+                    ));
+                }
             }
-            _ => merged.push((role, text.clone())),
+            _ => merged.push((role, text.clone(), images.clone())),
         }
     }
     let mut pairs = Vec::new();
     let mut index = 0;
     while index < merged.len() {
-        let (role, user) = &merged[index];
+        let (role, user, user_images) = &merged[index];
         if *role != "user" {
             return Err(ApiError::invalid(
                 "Conversation history must start with a user message",
                 Some("messages"),
             ));
         }
-        let Some((assistant_role, assistant)) = merged.get(index + 1) else {
+        let Some((assistant_role, assistant, _)) = merged.get(index + 1) else {
             return Err(ApiError::invalid(
                 "Conversation history must pair every user message with an assistant reply, except the last message",
                 Some("messages"),
@@ -357,7 +503,7 @@ fn parse_messages(messages: &Value) -> Result<Parsed, ApiError> {
                 Some("messages"),
             ));
         }
-        pairs.push((user.clone(), assistant.clone()));
+        pairs.push((user.clone(), user_images.clone(), assistant.clone()));
         index += 2;
     }
     Ok(Parsed {
@@ -368,6 +514,7 @@ fn parse_messages(messages: &Value) -> Result<Parsed, ApiError> {
         },
         pairs,
         prompt: prompt.clone(),
+        prompt_images: prompt_images.clone(),
     })
 }
 
@@ -514,16 +661,42 @@ fn continuation_session(headers: &HeaderMap) -> Result<Option<String>, ApiError>
     Ok(Some(id.to_owned()))
 }
 
+/// Stage decoded image parts into the session snapshot store. Capture
+/// errors surface as a static server message: they carry paths and IO
+/// detail that stay server-side, and never image bytes.
+fn capture_images(dir: &Path, images: &[ImageDataPart]) -> Result<Vec<Attachment>, ApiError> {
+    let mut attachments = Vec::with_capacity(images.len());
+    for image in images {
+        attachments.push(
+            Attachment::capture_bytes(dir, image.name.clone(), &image.data).map_err(|error| {
+                eprintln!("OpenAI adapter: could not stage an image part: {error:#}");
+                ApiError::server(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not store the attached image",
+                    "internal_error",
+                )
+            })?,
+        );
+    }
+    Attachment::validate_set(&attachments).map_err(|_| {
+        ApiError::invalid(
+            "Attached images exceed the attachment limits",
+            Some("messages"),
+        )
+    })?;
+    Ok(attachments)
+}
+
 fn seed_history(
     shared: &Arc<Shared>,
     session: &Arc<LiveSession>,
     completion_id: &str,
     model: &str,
-    pairs: &[(String, String)],
+    pairs: &[(String, Vec<ImageDataPart>, String)],
 ) -> Result<(), ApiError> {
-    for (index, (user, assistant)) in pairs.iter().enumerate() {
+    for (index, (user, user_images, assistant)) in pairs.iter().enumerate() {
         let turn = mercury_engine::Turn {
-            attachments: Vec::new(),
+            attachments: capture_images(&session.dir, user_images)?,
             prompt: user.clone(),
             context: String::new(),
             model: model.to_owned(),
@@ -785,10 +958,15 @@ async fn chat_completions_inner(
         Some(key) => format!("openai:idem:{key}"),
         None => format!("openai:{completion_id}"),
     };
+    // On the continuation path the seeded pairs are already in the
+    // session from the request that created it, so only the final
+    // prompt's images stage here; on creation they were seeded above.
+    let attachments = capture_images(&session.dir, &parsed.prompt_images)?;
     shared
-        .submit_background(
+        .submit_background_attachments(
             session.clone(),
             prompt_text,
+            attachments,
             submission_id.clone(),
             true,
             false,
@@ -861,7 +1039,7 @@ mod tests {
         assert_eq!(parsed.system.as_deref(), Some("Be terse."));
         assert_eq!(
             parsed.pairs,
-            vec![("first".to_owned(), "answer one".to_owned())]
+            vec![("first".to_owned(), Vec::new(), "answer one".to_owned())]
         );
         assert_eq!(parsed.prompt_text(), "Be terse.\n\nsecond");
     }
@@ -877,7 +1055,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             parsed.pairs,
-            vec![("ab\n\nc".to_owned(), "reply".to_owned())]
+            vec![("ab\n\nc".to_owned(), Vec::new(), "reply".to_owned())]
         );
         assert_eq!(parsed.prompt, "next");
     }
@@ -904,11 +1082,23 @@ mod tests {
         .unwrap_err();
         assert_eq!(tool_role.param.as_deref(), Some("messages[0].role"));
 
+        // A malformed data URL refuses as invalid (never echoed); a
+        // remote URL refuses as unsupported instead of being fetched.
         let image = messages(json!([
             {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:x"}}]},
         ]))
         .unwrap_err();
-        assert_eq!(image.code.as_deref(), Some("unsupported_content"));
+        assert_eq!(
+            image.param.as_deref(),
+            Some("messages[0].content[0].image_url.url")
+        );
+        assert!(!image.message.contains("data:x"));
+        let remote = messages(json!([
+            {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]},
+        ]))
+        .unwrap_err();
+        assert_eq!(remote.code.as_deref(), Some("unsupported_content"));
+        assert!(remote.message.contains("data URL"), "{}", remote.message);
 
         let tool_calls = messages(json!([
             {"role": "assistant", "content": "", "tool_calls": [{"id": "c1"}]},
@@ -939,6 +1129,118 @@ mod tests {
         ]))
         .unwrap_err();
         assert_eq!(leading_assistant.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn accepts_valid_image_parts_on_user_messages_only() {
+        use base64::Engine as _;
+        let png = |width: u32, height: u32| {
+            let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+            data.extend_from_slice(&13u32.to_be_bytes());
+            data.extend_from_slice(b"IHDR");
+            data.extend_from_slice(&width.to_be_bytes());
+            data.extend_from_slice(&height.to_be_bytes());
+            data
+        };
+        let url = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(png(2, 3))
+        );
+        // Text + image on the final user turn stages one honest part.
+        let parsed = messages(json!([
+            {"role": "user", "content": [
+                {"type": "text", "text": "look"},
+                {"type": "image_url", "image_url": {"url": url, "detail": "auto"}},
+            ]},
+        ]))
+        .unwrap();
+        assert_eq!(parsed.prompt, "look");
+        assert_eq!(parsed.prompt_images.len(), 1);
+        assert_eq!(parsed.prompt_images[0].name, "image.png");
+        assert_eq!(parsed.prompt_images[0].media_type, "image/png");
+        assert_eq!(parsed.prompt_images[0].data, png(2, 3));
+        // An image-only final message is a message.
+        let parsed = messages(json!([
+            {"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}]},
+        ]))
+        .unwrap();
+        assert!(parsed.prompt.is_empty());
+        assert_eq!(parsed.prompt_images.len(), 1);
+        // History images seed with their user turn.
+        let parsed = messages(json!([
+            {"role": "user", "content": [
+                {"type": "text", "text": "first"},
+                {"type": "image_url", "image_url": {"url": url}},
+            ]},
+            {"role": "assistant", "content": "answer one"},
+            {"role": "user", "content": "next"},
+        ]))
+        .unwrap();
+        assert_eq!(parsed.pairs.len(), 1);
+        assert_eq!(parsed.pairs[0].0, "first");
+        assert_eq!(parsed.pairs[0].1.len(), 1);
+        assert_eq!(parsed.pairs[0].1[0].data, png(2, 3));
+        assert!(parsed.prompt_images.is_empty());
+        // Images on system/assistant messages refuse, never drop.
+        for role in ["system", "assistant"] {
+            let error = messages(json!([
+                {"role": role, "content": [{"type": "image_url", "image_url": {"url": url}}]},
+                {"role": "user", "content": "hi"},
+            ]))
+            .unwrap_err();
+            assert_eq!(error.code.as_deref(), Some("unsupported_content"), "{role}");
+        }
+    }
+
+    #[test]
+    fn refuses_oversize_unsupported_and_mismatched_image_parts() {
+        use base64::Engine as _;
+        let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let mut oversize = b"\x89PNG\r\n\x1a\n".to_vec();
+        oversize.resize(mercury_engine::MAX_ATTACHMENT_BYTES as usize + 1, 0);
+        let oversize_url = format!("data:image/png;base64,{}", encode(&oversize));
+        let error = messages(json!([
+            {"role": "user", "content": [{"type": "image_url", "image_url": {"url": oversize_url}}]},
+        ]))
+        .unwrap_err();
+        assert_eq!(error.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(error.code.as_deref(), Some("image_too_large"));
+        assert!(!error.message.contains(&oversize_url[..64.min(oversize_url.len())]));
+
+        let error = messages(json!([
+            {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:text/plain;base64,aGVsbG8="}}]},
+        ]))
+        .unwrap_err();
+        assert_eq!(error.code.as_deref(), Some("unsupported_content"));
+
+        // JPEG bytes declared as PNG refuse on the mismatch.
+        let jpeg = [0xff, 0xd8, 0xff, 0xe0, 0, 16, 74, 70, 73, 70, 0];
+        let url = format!("data:image/png;base64,{}", encode(&jpeg));
+        let error = messages(json!([
+            {"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}]},
+        ]))
+        .unwrap_err();
+        assert_eq!(error.code.as_deref(), Some("unsupported_content"));
+        assert!(error.message.contains("does not match"), "{}", error.message);
+
+        // More than MAX_ATTACHMENTS parts in one message refuse.
+        let tiny = {
+            let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+            data.extend_from_slice(&13u32.to_be_bytes());
+            data.extend_from_slice(b"IHDR");
+            data.extend_from_slice(&1u32.to_be_bytes());
+            data.extend_from_slice(&1u32.to_be_bytes());
+            format!("data:image/png;base64,{}", encode(&data))
+        };
+        let part = json!({"type": "image_url", "image_url": {"url": tiny}});
+        let parts: Vec<Value> = (0..mercury_engine::MAX_ATTACHMENTS + 1)
+            .map(|_| part.clone())
+            .collect();
+        let error = messages(json!([
+            {"role": "user", "content": parts},
+        ]))
+        .unwrap_err();
+        assert_eq!(error.code.as_deref(), Some("too_many_images"));
     }
 
     #[test]

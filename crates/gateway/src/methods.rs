@@ -38,6 +38,9 @@ pub(super) const METHODS: &[&str] = &[
     "free_tier.provision",
     "free_tier.status",
     "i18n.languages",
+    "image.attach",
+    "image.attach_bytes",
+    "image.detach",
     "inbox.list",
     "inbox.read",
     "insights.get",
@@ -1328,6 +1331,9 @@ fn unlink_profile_assets(dir: &Path, asset: &str) -> Result<usize> {
 
 mod delegation;
 mod dispatch;
+// `pub(super)` so the OpenAI adapter can reuse the strict data-URL
+// decoder; the `image.*` handlers themselves stay peer-gated in `dispatch`.
+pub(super) mod images;
 mod kanban;
 
 /// One `cron.manage` list row, shared with the native cron methods.
