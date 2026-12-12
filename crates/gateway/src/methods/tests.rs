@@ -2054,6 +2054,14 @@ async fn stored_session_verbs_hide_move_and_save() {
     assert!(call("session.workspace.move", json!({"session_key":kept_sid})).await.unwrap_err().message.contains("cwd"), "cwd is required");
     assert!(call("session.workspace.move", json!({"session_key":kept_sid,"cwd":dir.path().join("missing")})).await.unwrap_err().message.contains("does not exist"));
     assert_eq!(call("session.workspace.move", json!({"session_key":"missing-session","cwd":folder})).await.unwrap_err().code, 4004);
+    // Both addresses at once, naming different chats: refused, nothing moves or flips.
+    let smuggled = call("session.workspace.move", json!({"session_id":kept_sid,"session_key":live_sid,"cwd":folder})).await.unwrap_err();
+    assert!(smuggled.message.contains("disagree"), "{smuggled:?}");
+    assert_eq!(gateway.shared.library.workspace_for_session(&kept_sid).unwrap(), None);
+    assert_eq!(gateway.shared.library.workspace_for_session(&live_sid).unwrap(), None);
+    let smuggled_hide = call("session.set_hidden", json!({"session_id":live_sid,"session_key":kept_sid,"hidden":true})).await.unwrap_err();
+    assert!(smuggled_hide.message.contains("disagree"), "{smuggled_hide:?}");
+    assert!(!gateway.shared.library.session(&kept_sid).unwrap().hidden);
     let moved = call("session.workspace.move", json!({"session_key":kept_sid,"cwd":folder})).await.unwrap();
     assert_eq!(moved["cwd"], json!(canonical));
     assert_eq!(moved["branch"], Value::Null, "a plain folder has no git branch: {moved:?}");
@@ -2132,6 +2140,13 @@ async fn stored_branch_and_undo_follow_the_stored_parent() {
     assert_eq!(shared.library.workspace_for_session(&moved_child).unwrap(), Some(std::fs::canonicalize(&folder).unwrap()));
     assert_eq!(moved["info"]["cwd"], json!(std::fs::canonicalize(&folder).unwrap().to_string_lossy()));
 
+    // A bad cwd is refused before the copy: no orphan child is left behind.
+    let catalogued = |library: &Library| library.list_sessions(&mercury_library::SessionQuery { archive: mercury_library::ArchiveFilter::All, include_hidden: true, ..Default::default() }).unwrap().len();
+    let before = catalogued(&shared.library);
+    let refused = call("session.branch_stored", json!({"parent_session_id":parent.id,"cwd":dir.path().join("missing-folder")})).await.unwrap_err();
+    assert!(refused.message.contains("does not exist"), "{refused:?}");
+    assert_eq!(catalogued(&shared.library), before, "a refused cwd move copies nothing");
+
     // Undo needs this socket attached; a fresh peer is refused before any rewind.
     let stranger = peer(true);
     let unattached = shared.dispatch("session.undo", &json!({"session_id":parent.id}), &stranger).await.unwrap_err();
@@ -2147,16 +2162,28 @@ async fn stored_branch_and_undo_follow_the_stored_parent() {
     let parent_dir = shared.library.session_dir(&parent.id).unwrap();
     assert_eq!(mercury_engine::conversation_turns(&parent_dir).unwrap(), 1);
 
-    // The private stored-session writes refuse a canonical non-local peer.
+    // A branch of a hidden parent stays hidden instead of resurfacing it.
+    call("session.set_hidden", json!({"session_id":parent.id,"hidden":true})).await.unwrap();
+    let hidden_branch = call("session.branch_stored", json!({"parent_session_id":parent.id})).await.unwrap();
+    let hidden_child = hidden_branch["stored_session_id"].as_str().unwrap().to_owned();
+    assert!(shared.library.session(&hidden_child).unwrap().hidden, "the child inherits the parent's hidden flag");
+    call("session.set_hidden", json!({"session_id":parent.id,"hidden":false})).await.unwrap();
+
+    // The private stored-session writes refuse a canonical non-local peer,
+    // including branching (with or without a cwd move) around the move gate.
     let remote = peer(false);
+    let branches_before = shared.library.branches(&parent.id).unwrap().len();
     for (method, params) in [
         ("session.set_hidden", json!({"session_id":parent.id,"hidden":true})),
         ("session.workspace.move", json!({"session_key":parent.id,"cwd":folder})),
+        ("session.branch_stored", json!({"parent_session_id":parent.id})),
+        ("session.branch_stored", json!({"parent_session_id":parent.id,"cwd":folder})),
         ("session.save", json!({"session_id":parent.id})),
     ] {
         let refused = shared.dispatch(method, &params, &remote).await.unwrap_err();
         assert_eq!(refused.code, 4403, "{method}: {refused:?}");
     }
+    assert_eq!(shared.library.branches(&parent.id).unwrap().len(), branches_before, "a refused remote branch copies nothing");
     // Nothing landed: the chat is still visible and unmoved in the catalog.
     assert!(!shared.library.session(&parent.id).unwrap().hidden);
     gateway.shutdown().await.unwrap();

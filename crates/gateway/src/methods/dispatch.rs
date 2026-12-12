@@ -350,7 +350,7 @@ impl Shared {
                 && params.get("request_id").is_none_or(|value| value.is_null()));
         if !peer.local_native
             && (changes || PRIVATE.contains(&method))
-            && !(peer.member.is_some() && matches!(method, "session.archive" | "session.delete" | "session.set_hidden" | "session.workspace.move" | "llm.oneshot"))
+            && !(peer.member.is_some() && matches!(method, "session.archive" | "session.branch_stored" | "session.delete" | "session.save" | "session.set_hidden" | "session.workspace.move" | "llm.oneshot"))
         {
             return Err(RpcError::new(4403, "permission_denied", "This needs the private profile client"));
         }

@@ -474,6 +474,17 @@ impl Library {
             {
                 return Ok(self.summary(existing));
             }
+            // Stored copies are durable catalog entries: bound them per
+            // parent so repeated branching cannot grow the catalog without
+            // limit. An idempotent retry returned above never reaches here.
+            const MAX_BRANCHES_PER_PARENT: usize = 32;
+            let children = catalog.sessions.iter()
+                .filter(|record| record.parent_id.as_deref() == Some(source_id))
+                .count();
+            ensure!(
+                children < MAX_BRANCHES_PER_PARENT,
+                "This conversation already has the maximum number of branches ({MAX_BRANCHES_PER_PARENT})"
+            );
             let source_dir = self.checked_directory(source_id)?;
             let (mut history, _) = mercury_engine::saved_conversation(&source_dir)?
                 .context("nothing to branch — send a message first")?;
@@ -507,6 +518,10 @@ impl Library {
                 turns: history.turns.len(),
             });
             record.member_readable = source.member_readable;
+            // A branch of a hidden or archived chat stays hidden or archived:
+            // copying must not resurface a chat its owner put away.
+            record.hidden = source.hidden;
+            record.archived = source.archived;
             record.last_active = source.last_active.clone();
             let directory = self.create_directory(&record.id).map_err(|error| {
                 let kind = error.downcast_ref::<std::io::Error>().map(std::io::Error::kind);
@@ -539,7 +554,9 @@ impl Library {
                 return Err(error);
             }
             let summary = self.summary(&record);
-            catalog.active_session = Some(record.id.clone());
+            if !record.archived {
+                catalog.active_session = Some(record.id.clone());
+            }
             catalog.selected_project = record.project_id.clone();
             catalog.sessions.push(record);
             Ok(summary)

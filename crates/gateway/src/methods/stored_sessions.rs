@@ -31,6 +31,37 @@ fn git_branch(cwd: &std::path::Path) -> Option<String> {
         .or_else(|| git_probe(cwd, &["rev-parse", "--short", "HEAD"]))
 }
 
+/// Branch and repo root for `cwd`, probed off the async worker: git can
+/// stall on a slow filesystem, so the probe runs blocking with a timeout
+/// and answers `None` past it instead of wedging dispatch.
+async fn git_info(cwd: &std::path::Path) -> (Option<String>, Option<String>) {
+    let cwd = cwd.to_owned();
+    let probed = tokio::task::spawn_blocking(move || {
+        (git_branch(&cwd), git_probe(&cwd, &["rev-parse", "--show-toplevel"]))
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), probed)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or((None, None))
+}
+
+/// The addressed session: `session_id` wins over `session_key`, matching
+/// member authorization, and a request carrying both names for different
+/// chats is refused rather than resolved by precedence.
+fn session_address(params: &Value, missing: &str) -> std::result::Result<String, RpcError> {
+    let by_id = optional_string(params, "session_id")?.filter(|value| !value.is_empty());
+    let by_key = optional_string(params, "session_key")?.filter(|value| !value.is_empty());
+    match (by_id, by_key) {
+        (Some(id), Some(key)) if id != key => Err(RpcError::invalid(
+            "session_id and session_key disagree; name one session",
+        )),
+        (Some(id), _) => Ok(id.to_owned()),
+        (_, Some(key)) => Ok(key.to_owned()),
+        _ => Err(RpcError::invalid(missing)),
+    }
+}
+
 /// Absolute-path validation shared with `session.cwd.set`.
 fn workspace_target(params: &Value) -> std::result::Result<std::path::PathBuf, RpcError> {
     let raw = required_string(params, "cwd")?.trim().to_owned();
@@ -66,11 +97,7 @@ impl Shared {
         let hidden = hidden
             .as_bool()
             .ok_or_else(|| RpcError::invalid("hidden must be a boolean"))?;
-        let target = optional_string(params, "session_id")?
-            .or(optional_string(params, "session_key")?)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| RpcError::invalid("session_id is required"))?
-            .to_owned();
+        let target = session_address(params, "session_id is required")?;
         // Quiet live lookup: a stored id that is not in memory is this method's
         // expected second tier, not a rejection.
         let live = self.sessions.lock().await.get(&target).cloned();
@@ -85,13 +112,21 @@ impl Shared {
             }
         };
         let library = self.library.clone();
-        let summary = blocking(move || Ok(library.set_hidden(&stored, hidden)?)).await?;
-        if let Some(session) = live {
-            *lock(&session.summary) = summary.clone();
-            self.emit(&session, "session.info", self.info(&session));
-        } else if let Some(session) = self.sessions.lock().await.get(&summary.id).cloned() {
-            *lock(&session.summary) = summary.clone();
-            self.emit(&session, "session.info", self.info(&session));
+        let stored_for_flip = stored.clone();
+        // The flip covers the whole lineage, so every flipped chat's live
+        // summary is refreshed, not only the target's.
+        let flipped = blocking(move || Ok(library.set_hidden_lineage(&stored_for_flip, hidden)?)).await?;
+        let summary = flipped.first().expect("the target is in its own lineage").clone();
+        for flipped_summary in &flipped {
+            let live_session = if flipped_summary.id == stored {
+                live.clone()
+            } else {
+                self.sessions.lock().await.get(&flipped_summary.id).cloned()
+            };
+            if let Some(session) = live_session {
+                *lock(&session.summary) = flipped_summary.clone();
+                self.emit(&session, "session.info", self.info(&session));
+            }
         }
         Ok(json!({"hidden": hidden, "session_key": summary.id}))
     }
@@ -100,14 +135,9 @@ impl Shared {
     /// catalog records the move first; a live agent then follows, even while
     /// its turn runs, so tools never keep the workspace the session left.
     pub(super) async fn session_workspace_move(self: &Arc<Self>, params: &Value) -> RpcResult {
-        let target = optional_string(params, "session_key")?
-            .or(optional_string(params, "session_id")?)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| RpcError::invalid("session_key required"))?
-            .to_owned();
+        let target = session_address(params, "session_key required")?;
         let cwd = workspace_target(params)?;
-        let branch = git_branch(&cwd);
-        let root = git_probe(&cwd, &["rev-parse", "--show-toplevel"]);
+        let (branch, root) = git_info(&cwd).await;
         // A draft has no row yet in upstream; Mercury drafts do, but a live
         // session without a catalog row still takes the live re-home below.
         let live_first = self.sessions.lock().await.get(&target).cloned();
@@ -210,12 +240,37 @@ impl Shared {
     /// `cwd` re-homes the child after the copy.
     pub(super) async fn session_branch_stored(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
         let parent = required_string(params, "parent_session_id")?.to_owned();
+        let wants_cwd = params.get("cwd").is_some_and(|cwd| !cwd.is_null());
+        if wants_cwd {
+            // The cwd move is a workspace move: only peers who may call
+            // `session.workspace.move` directly (the private local client,
+            // or a scoped member) may reach it through a branch. Validate
+            // the folder before copying so a bad cwd leaves no orphan child.
+            if !peer.local_native && peer.member.is_none() {
+                return Err(RpcError::new(
+                    4403,
+                    "permission_denied",
+                    "This needs the private profile client",
+                ));
+            }
+            workspace_target(params)?;
+        }
         let mut inner = params.clone();
         inner["session_id"] = json!(parent);
         let mut result = self.branch(&inner, peer, true).await?;
-        if params.get("cwd").is_some_and(|cwd| !cwd.is_null()) {
+        if wants_cwd {
             let child = result["stored_session_id"].as_str().unwrap_or_default().to_owned();
-            self.session_workspace_move(&json!({"session_key": child, "cwd": params["cwd"]})).await?;
+            if let Err(error) = self
+                .session_workspace_move(&json!({"session_key": child, "cwd": params["cwd"]}))
+                .await
+            {
+                // Best effort: remove the just-copied child rather than
+                // leaving an orphan the caller never asked to keep.
+                let id = json!({"session_id": child});
+                let _ = self.catalog_edit("catalog.session.set", &json!({"session_id": child, "archived": true}), peer).await;
+                let _ = self.catalog_edit("catalog.session.delete", &id, peer).await;
+                return Err(error);
+            }
             if let Some(session) = self.sessions.lock().await.get(&child).cloned() {
                 result["info"] = self.info(&session);
             }

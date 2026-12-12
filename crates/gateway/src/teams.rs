@@ -175,6 +175,25 @@ impl Shared {
         self.session_scope_for_policy(profile,summary,false)
     }
 
+    /// The project scope a workspace move lands in: the project registered
+    /// for the destination folder, matching how the library assigns (or
+    /// would create) it. Fail closed when the folder is missing or no
+    /// project covers it yet.
+    pub(super) fn member_move_destination_scope(
+        &self,
+        profile: ProfileId,
+        params: &Value,
+    ) -> Result<ScopeId, RpcError> {
+        let cwd = std::fs::canonicalize(required_string(params, "cwd")?).map_err(|_| denied())?;
+        self.library
+            .projects()
+            .map_err(RpcError::internal)?
+            .into_iter()
+            .find(|project| project.path == cwd)
+            .map(|project| resource_scope(profile, ScopeKind::Project, &project.id))
+            .ok_or_else(denied)
+    }
+
     pub(super) fn session_scope_for_policy(
         &self, profile: ProfileId, summary: &SessionSummary, moving:bool,
     ) -> Result<ScopeId, RpcError> {
@@ -569,23 +588,74 @@ impl Shared {
                 if !member_session_effect(method, params) {
                     return Err(denied());
                 }
-                let id = optional_string(params, "session_id")?
-                    .or(optional_string(params, "session_key")?)
+                // One session per request: `session_id` and `session_key`
+                // naming different chats is refused, never resolved by
+                // precedence, so the checked chat is the acted-on chat.
+                let id = member_session_address(params).ok_or_else(denied)?;
+                let resolved = self
+                    .library
+                    .resolve_session_id(&id)
+                    .map_err(|_| denied())?
                     .ok_or_else(denied)?;
-                let summary = self.library.session(id).map_err(|_| denied())?;
-                self.member_session_scope(profile, &summary)?
+                let summary = self.library.session(&resolved).map_err(|_| denied())?;
+                let scope = self.member_session_scope(profile, &summary)?;
+                if method == "session.workspace.move" {
+                    // The library homes the chat at the destination folder's
+                    // project (creating one when none exists): members need
+                    // the operation on that scope too, and a folder with no
+                    // project yet has no scope they can hold.
+                    let destination = self.member_move_destination_scope(profile, params)?;
+                    self.member_scope_access(actor, destination, operation.actions)?;
+                }
+                if method == "session.set_hidden" {
+                    // Hiding flips the whole lineage, which may span scopes:
+                    // every flipped chat must be inside the member's reach.
+                    for member in self.library.lineage_sessions(&resolved).map_err(|_| denied())? {
+                        let member_scope = self.member_session_scope(profile, &member)?;
+                        self.member_scope_access(actor, member_scope, operation.actions)?;
+                    }
+                }
+                scope
             }
             Target::SessionCreate => {
-                if !params["cwd"].is_null()
-                    || !params["model"].is_null()
-                    || !params["generation_options"].is_null()
-                    || !params["reasoning_effort"].is_null()
-                {
-                    return Err(denied());
-                }
-                match optional_string(params, "project_id")? {
-                    Some(id) => self.registered_scope(profile, ScopeKind::Project, id)?.0,
-                    None => general_scope(profile),
+                if method == "session.branch_stored" {
+                    if !params["model"].is_null()
+                        || !params["generation_options"].is_null()
+                        || !params["reasoning_effort"].is_null()
+                    {
+                        return Err(denied());
+                    }
+                    // The child inherits the parent's project, so creation
+                    // is authorized on the parent's own scope (view included),
+                    // checked here against the catalog before any live
+                    // session is opened for the parent.
+                    let parent = optional_string(params, "parent_session_id")?
+                        .filter(|value| !value.is_empty())
+                        .ok_or_else(denied)?;
+                    let resolved = self
+                        .library
+                        .resolve_session_id(parent)
+                        .map_err(|_| denied())?
+                        .ok_or_else(denied)?;
+                    let summary = self.library.session(&resolved).map_err(|_| denied())?;
+                    let scope = self.member_session_scope(profile, &summary)?;
+                    if !params["cwd"].is_null() {
+                        let destination = self.member_move_destination_scope(profile, params)?;
+                        self.member_scope_access(actor, destination, operation.actions)?;
+                    }
+                    scope
+                } else {
+                    if !params["cwd"].is_null()
+                        || !params["model"].is_null()
+                        || !params["generation_options"].is_null()
+                        || !params["reasoning_effort"].is_null()
+                    {
+                        return Err(denied());
+                    }
+                    match optional_string(params, "project_id")? {
+                        Some(id) => self.registered_scope(profile, ScopeKind::Project, id)?.0,
+                        None => general_scope(profile),
+                    }
                 }
             }
             Target::ProjectPath => {
@@ -1051,6 +1121,19 @@ fn member_profile_read(method: &str) -> bool {
     )
 }
 
+/// The one session a member request addresses: `session_id` or
+/// `session_key`, never both at different chats.
+fn member_session_address(params: &Value) -> Option<String> {
+    let by_id = optional_string(params, "session_id").ok().flatten().filter(|value| !value.is_empty());
+    let by_key = optional_string(params, "session_key").ok().flatten().filter(|value| !value.is_empty());
+    match (by_id, by_key) {
+        (Some(id), Some(key)) if id != key => None,
+        (Some(id), _) => Some(id.to_owned()),
+        (_, Some(key)) => Some(key.to_owned()),
+        _ => None,
+    }
+}
+
 fn member_session_effect(method: &str, params: &Value) -> bool {
     match method {
         "session.resume"
@@ -1476,6 +1559,158 @@ mod tests {
             Settings::read(&library.session_dir(&id).unwrap()).unwrap().cwd.as_deref(),
             Some(fs::canonicalize(&docs).unwrap().as_path())
         );
+        drop(shared);
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_member_cannot_smuggle_move_hide_or_branch_across_scopes() {
+        use reliquary_governance::MembershipSource;
+
+        let home = tempfile::tempdir().unwrap();
+        fs::write(home.path().join("agent-settings.json"), r#"{"memory_provider":"off"}"#).unwrap();
+        let (site, docs) = (home.path().join("site"), home.path().join("docs"));
+        fs::create_dir(&site).unwrap();
+        fs::create_dir(&docs).unwrap();
+        let mut config = GatewayConfig::new(home.path(), Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: "fixture".into(), ..Default::default() });
+        config.teams_plugin = Some(stock_plugins::TEST_TEAMS);
+        let gateway = Gateway::start(config).await.unwrap();
+        let shared = gateway.shared.clone();
+        let library = shared.library.clone();
+        let site_project = library.create_project(&site, Some("Site"), false).unwrap();
+        let docs_project = library.create_project(&docs, Some("Docs"), false).unwrap();
+        // Stored chats with one turn each: a Site parent whose branch child
+        // lives in Docs, a Docs chat, and a stored-only Docs parent.
+        let with_turn = |summary: &mercury_library::SessionSummary| {
+            let mut history = mercury_engine::History::default();
+            history.turns.push(mercury_engine::Turn {
+                message_times: vec![],
+                context: String::new(),
+                attachments: vec![],
+                prompt: "a question".to_owned(),
+                model: "fixture".to_owned(),
+                entries: vec![mercury_engine::Entry::Assistant { text: "answer".to_owned(), calls: vec![], continuation: None }],
+                status: mercury_engine::Status::Complete,
+            });
+            mercury_engine::restore_conversation(&summary.directory, serde_json::to_value(&history).unwrap()).unwrap();
+        };
+        let site_parent = library.create_session(Some(&site_project.id), Some("Site parent")).unwrap();
+        with_turn(&site_parent);
+        let docs_child = library.branch_session_keyed(&site_parent.id, None, None, None).unwrap();
+        library.move_session_workspace(&docs_child.id, &docs).unwrap();
+        let docs_chat = library.create_session(Some(&docs_project.id), Some("Docs chat")).unwrap();
+        let docs_parent = library.create_session(Some(&docs_project.id), Some("Docs parent")).unwrap();
+        with_turn(&docs_parent);
+
+        let identity = auth::mercury::VerifiedIdentity { issuer: "https://accounts.google.com".into(), subject: "stored-move-fixture".into() };
+        let catalog = shared.auth.teams.initialize(&identity.issuer, reliquary_governance::VerifiedIdentity::from_verified_claims(&identity.issuer, "owner-fixture")).unwrap();
+        let owner = catalog.trusted_recovery_actor().unwrap();
+        let profile = catalog.profile();
+        let site_scope = resource_scope(profile, ScopeKind::Project, &site_project.id);
+        let docs_scope = resource_scope(profile, ScopeKind::Project, &docs_project.id);
+        let member = MemberId::new();
+        let role = RoleId::new();
+        let granted = catalog
+            .apply(
+                &owner,
+                &PolicyMutation {
+                    request_id: RequestId::new(),
+                    expected_revision: catalog.revision().unwrap(),
+                    changes: vec![
+                        PolicyChange::SetScope { scope: site_scope, definition: ScopeDefinition { name: "Site".into(), kind: ScopeKind::Project, rels: Default::default() } },
+                        PolicyChange::SetScope { scope: docs_scope, definition: ScopeDefinition { name: "Docs".into(), kind: ScopeKind::Project, rels: Default::default() } },
+                        PolicyChange::AddMember { member, source: MembershipSource::Teams, identity: identity.policy_binding() },
+                        PolicyChange::CreateRole {
+                            role,
+                            definition: RoleDefinition {
+                                name: "Participate".into(),
+                                tier: 0,
+                                permissions: [
+                                    Permission::Access,
+                                    Permission::CreateSession,
+                                    Permission::ViewSession,
+                                    Permission::Host(HostAction::new("mercury.set_session_cwd").unwrap()),
+                                    Permission::Host(HostAction::new("mercury.archive_session").unwrap()),
+                                ].into(),
+                                scopes: [site_scope, docs_scope].into(),
+                            },
+                        },
+                        PolicyChange::AssignRole(Assignment { member, role, scope: site_scope }),
+                        PolicyChange::SetTeamsEnabled(true),
+                    ],
+                },
+            )
+            .unwrap();
+        let actor = shared.auth.teams.admit(&identity.policy_binding()).unwrap();
+        let peer = Peer {
+            id: new_id(),
+            events: Arc::default(),
+            stop: CancellationToken::new(),
+            canonical: true,
+            local_native: false,
+            provider_admin: false,
+            verified_identity: Some(auth::mercury::VerifiedLogin::fixture(identity.clone())),
+            member: Some(actor),
+            principal: None,
+            allow_unattached: false,
+        };
+        let call = |method: &str, params: Value| {
+            let shared = shared.clone();
+            let peer = peer.clone();
+            let method = method.to_owned();
+            async move { shared.dispatch(&method, &params, &peer).await }
+        };
+
+        // IDOR: authorized on the Site chat, smuggling the Docs chat as
+        // session_key must not move it.
+        let smuggled = call("session.workspace.move", json!({"session_id":site_parent.id,"session_key":docs_chat.id,"cwd":site})).await.unwrap_err();
+        assert_eq!(smuggled.code, 4403, "{smuggled:?}");
+        assert_eq!(library.session(&docs_chat.id).unwrap().project_id.as_deref(), Some(docs_project.id.as_str()));
+        assert_eq!(library.workspace_for_session(&docs_chat.id).unwrap(), Some(fs::canonicalize(&docs).unwrap()));
+
+        // Destination scope: moving the Site chat into Docs needs Docs too.
+        let dest = call("session.workspace.move", json!({"session_id":site_parent.id,"cwd":docs})).await.unwrap_err();
+        assert_eq!(dest.code, 4403, "{dest:?}");
+        assert_eq!(library.session(&site_parent.id).unwrap().project_id.as_deref(), Some(site_project.id.as_str()));
+        // Moving within Site (source and destination scope agree) works.
+        call("session.workspace.move", json!({"session_id":site_parent.id,"cwd":site})).await.unwrap();
+
+        // Hiding flips the lineage, whose Docs child the member cannot see.
+        let hide = call("session.set_hidden", json!({"session_id":site_parent.id,"hidden":true})).await.unwrap_err();
+        assert_eq!(hide.code, 4403, "{hide:?}");
+        assert!(!library.session(&site_parent.id).unwrap().hidden);
+        assert!(!library.session(&docs_child.id).unwrap().hidden);
+
+        // Branching a Docs parent is refused on the parent's scope before
+        // any live session is opened for it.
+        assert!(!shared.sessions.lock().await.contains_key(&docs_parent.id));
+        let branch = call("session.branch_stored", json!({"parent_session_id":docs_parent.id})).await.unwrap_err();
+        assert_eq!(branch.code, 4403, "{branch:?}");
+        assert!(!shared.sessions.lock().await.contains_key(&docs_parent.id), "the refused branch opens no live slot");
+        assert_eq!(library.branches(&docs_parent.id).unwrap().len(), 0);
+
+        // Branching into a Docs cwd from a Site parent is refused too, and
+        // copies nothing.
+        let dest_branch = call("session.branch_stored", json!({"parent_session_id":site_parent.id,"cwd":docs})).await.unwrap_err();
+        assert_eq!(dest_branch.code, 4403, "{dest_branch:?}");
+        assert_eq!(library.branches(&site_parent.id).unwrap().len(), 1);
+
+        // Granting Docs opens the same calls.
+        catalog
+            .apply(
+                &owner,
+                &PolicyMutation {
+                    request_id: RequestId::new(),
+                    expected_revision: granted.revision,
+                    changes: vec![PolicyChange::AssignRole(Assignment { member, role, scope: docs_scope })],
+                },
+            )
+            .unwrap();
+        let branched = call("session.branch_stored", json!({"parent_session_id":docs_parent.id})).await.unwrap();
+        let child = branched["stored_session_id"].as_str().unwrap().to_owned();
+        assert_eq!(library.session(&child).unwrap().project_id.as_deref(), Some(docs_project.id.as_str()));
+        call("session.workspace.move", json!({"session_id":site_parent.id,"cwd":docs})).await.unwrap();
+        assert_eq!(library.session(&site_parent.id).unwrap().project_id.as_deref(), Some(docs_project.id.as_str()));
         drop(shared);
         gateway.shutdown().await.unwrap();
     }
