@@ -728,6 +728,12 @@ fn branch_with_an_exhausted_title_suffix_requires_an_explicit_title() {
         .branch_session_keyed(&source.id, Some("Follow-up"), None, None)
         .unwrap();
     assert_eq!(branch.title, "Follow-up");
+
+    library.rename_session(&source.id, "Topic #notes").unwrap();
+    let full = library.branch_session_keyed(&source.id, None, Some(0), None).unwrap();
+    assert_eq!(full.title, "Topic #notes #2");
+    let (copied, _) = hermes_engine::saved_conversation(&full.directory).unwrap().unwrap();
+    assert_eq!(copied.turns.len(), 1);
 }
 
 pub(crate) fn save_history(directory: &Path, history: &History) {
@@ -978,14 +984,23 @@ fn deleting_a_workspace_detaches_its_chats_and_clears_the_selection() {
     let kept = library.add_project(&other).unwrap();
     library.select_project(Some(&project.id)).unwrap();
     let attached = library.create_session(Some(&project.id), None).unwrap();
-    let _loose = library.create_session(Some(&kept.id), Some("Other chat")).unwrap();
+    let loose = library.create_session(Some(&kept.id), Some("Other chat")).unwrap();
+    let missing = library.create_session(Some(&project.id), Some("Offline")).unwrap();
+    let away = temporary.path().join("away");
+    let elsewhere = temporary.path().join("elsewhere");
+    fs::rename(&missing.directory, &away).unwrap();
+    fs::rename(&loose.directory, &elsewhere).unwrap();
     library.select_project(Some(&project.id)).unwrap();
     assert_eq!(library.delete_project(&project.id).unwrap(), vec![kept.clone()]);
     assert_eq!(library.selected_project().unwrap(), None);
     // The chat survives, detached: no project filter claims it, the full list keeps it.
     assert_eq!(library.session(&attached.id).unwrap().project_id, None);
     assert_eq!(library.workspace_for_session(&attached.id).unwrap(), None);
-    assert_eq!(library.sessions(None).unwrap().len(), 2);
+    fs::rename(away, &missing.directory).unwrap();
+    fs::rename(elsewhere, &loose.directory).unwrap();
+    assert_eq!(library.session(&missing.id).unwrap().project_id, None);
+    assert_eq!(library.session(&loose.id).unwrap().project_id.as_ref(), Some(&kept.id));
+    assert_eq!(library.sessions(None).unwrap().len(), 3);
     assert_eq!(library.sessions(Some(&kept.id)).unwrap().len(), 1);
     assert!(library.delete_project(&project.id).is_err());
     let reopened = Library::open(&root).unwrap();

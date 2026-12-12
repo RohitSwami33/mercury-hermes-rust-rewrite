@@ -1571,11 +1571,21 @@ async fn conversations_pin_the_instructions_of_their_own_worktree() {
 async fn only_native_bot_chat_claims_mail_and_settles_a_visible_answer() {
     use hermes_engine::{TurnControls, bot_relay};
 
+    const PARTIAL_REPLY: &str = "Partial reply";
+
     async fn model(State(seen): State<Requests>, Json(body): Json<Value>) -> Response {
         let messages = body["messages"].as_array().unwrap();
         let user = messages.iter().rev().find(|message| message["role"] == "user").unwrap();
         let prompt = user["content"].as_str().unwrap().lines().next();
         let after_tool = messages.last().unwrap()["role"] == "tool";
+        if prompt == Some("Interrupt after text") {
+            use futures_util::StreamExt as _;
+            let chunk = json!({"choices":[{"index":0,"delta":{"content":PARTIAL_REPLY},"finish_reason":null}]});
+            seen.lock().unwrap().push(body);
+            let events = stream::iter([Ok::<_, Infallible>(SseEvent::default().data(chunk.to_string()))])
+                .chain(stream::pending());
+            return Sse::new(events).into_response();
+        }
         let (delta, finish) = match (prompt, after_tool) {
             (Some("Plain chat" | "Channel chat" | "Bot chat"), false) => (json!({
                 "content":"I'll let research know.",
@@ -1591,6 +1601,7 @@ async fn only_native_bot_chat_claims_mail_and_settles_a_visible_answer() {
             }), "tool_calls"),
             (Some("Stay silent"), true) => (json!({"content":" NO_REPLY "}), "stop"),
             (Some("Send whitespace"), _) => (json!({"content":"   "}), "stop"),
+            (Some("Fail after text"), _) => (json!({"content":PARTIAL_REPLY}), "error"),
             _ => (json!({"content":"Team result"}), "stop"),
         };
         seen.lock().unwrap().push(body);
@@ -1641,7 +1652,9 @@ async fn only_native_bot_chat_claims_mail_and_settles_a_visible_answer() {
     assert!(!teammate.join("bot_relay/inbox").exists());
     assert_eq!(receipt("expects-answer")["status"], "queued");
 
-    let mut bot = Session::open_for_profile(&root.join("bot"), Some(root), root).unwrap();
+    // Enabling Bot Chat must refresh the system prompt and tool snapshot of a saved plain chat.
+    drop(plain);
+    let mut bot = Session::open_for_profile(&root.join("plain"), Some(root), root).unwrap();
     bot.set_bot_chat("default".into());
     bot.turn(config.clone(), "Bot chat".into(), tx.clone(), CancellationToken::new()).await.unwrap();
     assert!(mail_visible(&bot));
@@ -1661,13 +1674,19 @@ async fn only_native_bot_chat_claims_mail_and_settles_a_visible_answer() {
     assert_eq!(reply["reply"], "Team result");
     assert_eq!(receipt("notify-only")["status"], "claimed");
     assert!(!reply_path("notify-only").exists());
+    let teammate_reply = "The research is ready.";
+    bot_relay::write_reply(&root.join("bot_relay"), id, teammate_reply, "", "").unwrap();
+    bot_relay::settle_receipt(&teammate, id, teammate_reply);
     bot.turn(config.clone(), "Next turn".into(), tx.clone(), CancellationToken::new()).await.unwrap();
     assert!(!mail_visible(&bot));
+    assert!(bot.history().turns.last().unwrap().context.contains(teammate_reply));
+    assert!(!reply_path(id).exists());
 
     for (id, prompt, answer) in [("silent", "Stay silent", " NO_REPLY "), ("blank", "Send whitespace", "   ")] {
         enqueue(id, true);
         bot.turn(config.clone(), prompt.into(), tx.clone(), CancellationToken::new()).await.unwrap();
         let turn = bot.history().turns.last().unwrap();
+        assert!(!turn.context.contains(teammate_reply));
         assert!(matches!(turn.status, Status::Complete));
         assert!(matches!(turn.entries.last(), Some(Entry::Assistant { text, .. }) if text == answer));
         if id == "silent" {
@@ -1681,7 +1700,7 @@ async fn only_native_bot_chat_claims_mail_and_settles_a_visible_answer() {
 
     enqueue("blocked-reply", true);
     std::fs::create_dir(reply_path("blocked-reply")).unwrap();
-    bot.turn(config, "Try to publish a reply".into(), tx, CancellationToken::new()).await.unwrap();
+    bot.turn(config.clone(), "Try to publish a reply".into(), tx.clone(), CancellationToken::new()).await.unwrap();
     assert!(matches!(bot.history().turns.last().unwrap().status, Status::Complete));
     assert_eq!(receipt("blocked-reply")["status"], "claimed");
     assert!(!reply_path("blocked-reply").is_file());
@@ -1689,14 +1708,55 @@ async fn only_native_bot_chat_claims_mail_and_settles_a_visible_answer() {
         matches!(event, Event::Warning(message) if message.contains("Could not publish the Bot Chat reply")
             && message.contains("blocked-reply"))));
 
+    let check_unsettled_partial_reply = |session: &Session, id| {
+        let turn = session.history().turns.last().unwrap();
+        assert!(matches!(turn.entries.last(), Some(Entry::Assistant { text, .. }) if text == PARTIAL_REPLY));
+        assert_eq!(receipt(id)["status"], "claimed");
+        assert!(!reply_path(id).exists());
+    };
+    enqueue("failed", true);
+    bot.turn(config.clone(), "Fail after text".into(), tx, CancellationToken::new()).await.unwrap();
+    assert!(matches!(bot.history().turns.last().unwrap().status, Status::Failed(_)));
+    check_unsettled_partial_reply(&bot, "failed");
+
+    enqueue("interrupted", true);
+    let (interrupt_tx, interrupt_rx) = async_channel::unbounded();
+    let cancel = CancellationToken::new();
+    let (result, ()) = tokio::join!(
+        bot.turn(config, "Interrupt after text".into(), interrupt_tx, cancel.clone()),
+        async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while let Ok(event) = interrupt_rx.recv().await {
+                    if matches!(event, Event::Text(text) if text == PARTIAL_REPLY) {
+                        cancel.cancel();
+                        return;
+                    }
+                }
+                panic!("interrupted turn never streamed its first text");
+            }).await.expect("model should stream before interruption");
+        },
+    );
+    result.unwrap();
+    assert!(matches!(bot.history().turns.last().unwrap().status, Status::Interrupted));
+    check_unsettled_partial_reply(&bot, "interrupted");
+
     let requests = seen.lock().unwrap();
-    assert_eq!(requests.len(), 11);
+    assert_eq!(requests.len(), 13);
     let has_message_tool = |request: &Value| {
         request["tools"].as_array().into_iter().flatten().any(|tool| tool["function"]["name"] == "message_agent")
     };
     assert!(!has_message_tool(&requests[0]));
     assert!(!has_message_tool(&requests[2]));
     assert!(has_message_tool(&requests[4]));
+    let has_bot_roster = |request: &Value| {
+        request["messages"].as_array().unwrap().iter().any(|message| message["role"] == "system"
+            && message["content"].as_str().unwrap().contains("## Messaging other agents"))
+    };
+    assert!(!has_bot_roster(&requests[0]));
+    assert!(!has_bot_roster(&requests[2]));
+    assert!(has_bot_roster(&requests[4]));
     assert!(requests[4]["messages"].as_array().unwrap().last().unwrap()["content"]
         .as_str().unwrap().contains("Teammate request"));
+    assert!(requests[6]["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str().unwrap().contains(teammate_reply));
 }

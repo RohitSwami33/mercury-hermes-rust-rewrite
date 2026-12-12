@@ -95,8 +95,7 @@ pub fn resolve_profile<'a>(profiles: &'a [Profile], requested: &str) -> Option<&
     }
     let alias = wanted.eq_ignore_ascii_case("hermes") && !profiles.iter().any(|profile| profile.name == "hermes");
     let wanted = if alias { "default" } else { wanted };
-    let names: Vec<String> = profiles.iter().map(|profile| profile.name.clone()).collect();
-    profiles.iter().find(|profile| profile.name == wanted || handle_for(&profile.name, &names) == wanted)
+    profiles.iter().find(|profile| profile.name == wanted)
         .or_else(|| profiles.iter().find(|profile| profile.name.eq_ignore_ascii_case(wanted)))
 }
 
@@ -407,16 +406,14 @@ impl DmChain {
     pub fn on_turn(&mut self, claimed: &[Value], machinery: bool) {
         if !claimed.is_empty() {
             let env_hops = claimed.iter().filter_map(|env| env["hops"].as_u64()).max().unwrap_or(0);
-            self.hops = std::cmp::max(self.hops + 1, env_hops);
+            self.hops = std::cmp::max(self.hops.saturating_add(1), env_hops);
             self.sent = std::cmp::max(self.sent, self.hops);
             self.origin = claimed.first().and_then(|env| env["from_profile"].as_str()).map(str::to_owned);
             self.no_reply_from = claimed.iter()
                 .find(|env| env["message"].as_str().is_some_and(|m| m.contains(NO_REPLY_MARKER)))
                 .and_then(|env| env["from_profile"].as_str()).map(str::to_owned);
         } else if machinery {
-            if self.sent > self.hops {
-                self.hops = self.sent;
-            }
+            self.hops = self.hops.max(self.sent);
             self.origin = None;
             self.no_reply_from = None;
         } else {
@@ -431,7 +428,7 @@ impl DmChain {
     /// Reserve one call's hop + asks. Err is the refusal message; the caller
     /// releases via [`DmChain::release`] when nothing was definitely sent.
     fn admit(&mut self, targets: &[String], body: &str) -> std::result::Result<Admitted, String> {
-        let hop = if self.origin.is_some() { self.sent + 1 } else { 1 };
+        let hop = if self.origin.is_some() { self.sent.saturating_add(1) } else { 1 };
         if hop > MAX_HOPS {
             return Err(format!(
                 "This bot-to-bot exchange already reached its limit of {MAX_HOPS} messages, so nothing was sent. Do not retry; finish your turn instead."));
@@ -456,7 +453,7 @@ impl DmChain {
         for key in &admitted.asks {
             self.asks.remove(key);
         }
-        if admitted.asks.iter().all(|key| !self.asks.contains(key)) && self.sent == admitted.hop {
+        if self.sent == admitted.hop {
             self.sent = admitted.prior_sent;
         }
     }
@@ -821,11 +818,23 @@ mod tests {
     }
 
     #[test]
+    fn roster_excludes_hidden_reserved_and_non_directory_profile_entries() {
+        let (_dir, root) = install_with(&["work", ".hidden", "default", "other"]);
+        std::fs::write(root.join("profiles/regular-file"), "").unwrap();
+        let profiles = list_profiles(&root);
+        let names: Vec<_> = profiles.iter().map(|profile| profile.name.as_str()).collect();
+        assert_eq!(names, ["default", "other", "work"]);
+    }
+
+    #[test]
     fn hermes_alias_yields_to_a_named_profile() {
         let (_dir, root) = install_with(&["work"]);
         let profiles = list_profiles(&root);
         assert!(resolve_profile(&profiles, "  @  ").is_none());
         assert!(resolve_profile(&profiles, " @HERMES ").unwrap().is_default);
+        let mut mixed = profiles.clone();
+        mixed[0].name = "Work".to_owned();
+        assert_eq!(resolve_profile(&mixed, "@work").unwrap().name, "work");
 
         std::fs::create_dir(root.join("profiles/hermes")).unwrap();
         let profiles = list_profiles(&root);
@@ -883,6 +892,16 @@ mod tests {
 
         chain.on_turn(&[], false);
         assert_eq!(chain.admit(&["third".to_owned()], "question").unwrap().hop, 1);
+    }
+
+    #[test]
+    fn malformed_hop_counts_cannot_restart_a_chain() {
+        let mut chain = DmChain::default();
+        let envelope = [json!({"from_profile": "other", "hops": u64::MAX})];
+        for _ in 0..2 {
+            chain.on_turn(&envelope, false);
+            assert!(chain.admit(&["third".to_owned()], "next").is_err());
+        }
     }
 
     #[test]
@@ -949,6 +968,26 @@ mod tests {
     }
 
     #[test]
+    fn failed_delivery_releases_the_ask_and_hop_for_retry() {
+        let (_dir, root) = install_with(&["other"]);
+        let relay = root.join("profiles/other/bot_relay");
+        std::fs::create_dir(&relay).unwrap();
+        let blocked = relay.join("inbox");
+        std::fs::write(&blocked, "").unwrap();
+        let mut chain = DmChain::default();
+        chain.on_turn(&[json!({"from_profile":"other","hops":MAX_HOPS - 1})], false);
+
+        let failed = send_dm(&root, &mut chain, "other", "question", "", "", true);
+        assert_eq!(failed["reason"], "delivery_failed", "{failed}");
+        std::fs::remove_file(blocked).unwrap();
+        let retry = send_dm(&root, &mut chain, "other", "question", "", "", true);
+        assert_eq!(retry["status"], "queued", "{retry}");
+        let claimed = claim_inbox(&root.join("profiles/other"));
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0]["hops"], MAX_HOPS);
+    }
+
+    #[test]
     fn dm_to_sibling_writes_inbox_and_receipt_then_claims_once() {
         let (_dir, root) = install_with(&["work", "other"]);
         let sender = root.join("profiles/work");
@@ -1010,6 +1049,8 @@ mod tests {
         assert!(claim_replies(&sender, "work").is_empty());
         assert!(unrelated.is_file());
         assert!(format_replies_context(&surfaced).contains("the report says done"));
+        let reply = json!({"id": id, "target_handle": "teammate", "target": "other", "reply": "  ", "error": "timeout"});
+        assert!(format_replies_context(&[reply]).contains(&format!("Reply from @teammate to delivery {id}: timeout")));
     }
 
     #[test]
@@ -1094,10 +1135,18 @@ mod tests {
             file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds)).unwrap();
         }
 
+        let unrelated = "c".repeat(32);
+        write_delivery(&target, "other", "other", None, &unrelated, "hello", &json!({"id":unrelated})).unwrap();
+        let inbox = target.join("bot_relay/inbox");
+        let text_file = inbox.join(format!("{unrelated}.txt"));
+        std::fs::rename(inbox.join(format!("{unrelated}.json")), &text_file).unwrap();
+
         let claimed = claim_inbox(&target);
         assert_eq!(claimed.len(), 2);
         assert_eq!(claimed[0]["id"], older);
         assert_eq!(claimed[1]["id"], newer);
+        assert!(text_file.is_file());
+        assert_eq!(read_json_file(&receipt_path(&target, &unrelated)).unwrap()["status"], "queued");
     }
 
     #[test]
@@ -1178,6 +1227,7 @@ mod tests {
     fn silence_tokens_settle_nothing() {
         assert!(is_silence_token("[SILENT]"));
         assert!(is_silence_token(" NO_REPLY "));
+        assert!(is_silence_token(" .! NO_REPLY !. "));
         assert!(!is_silence_token("here is my answer"));
     }
 }

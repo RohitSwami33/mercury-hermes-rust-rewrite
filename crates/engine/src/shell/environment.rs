@@ -364,6 +364,16 @@ mod tests {
         assert!(load().is_empty());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn dotenv_does_not_follow_a_profile_symlink() {
+        let home = tempfile::tempdir().unwrap();
+        let other = home.path().join("other");
+        fs::write(&other, "OK=1").unwrap();
+        std::os::unix::fs::symlink(other, home.path().join(".env")).unwrap();
+        assert!(dotenv_values(home.path()).is_empty());
+    }
+
     #[test]
     fn parses_dotenv_values_with_the_profile_loader_rules() {
         let values = dotenv_parse(

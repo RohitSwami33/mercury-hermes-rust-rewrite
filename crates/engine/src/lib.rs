@@ -1502,7 +1502,7 @@ impl Session {
                     // Dispatch re-checks the Bot Chat gate: a forged call outside
                     // a canonical Bot Chat gets a structured error, never a send.
                     let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
-                    if self.bot_chat.is_none() || self.child {
+                    if !bot_dm {
                         (true, json!({"error":"message_agent is only available in a Bot Mode 'Bot Chat' session. This session is not one; do not retry.","reason":"not_bot_chat"}).to_string())
                     } else if let Some(cancel_id) = args.get("cancel").and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty()) {
                         let value = bot_relay::cancel_dm(&self.profile_root, cancel_id);
