@@ -1670,13 +1670,16 @@ fn unlink_profile_assets(dir: &Path, asset: &str) -> Result<usize> {
     Ok(removed)
 }
 
+mod btw;
 mod delegation;
 mod dispatch;
 // `pub(super)` so the OpenAI adapter can reuse the strict data-URL
 // decoder; the `image.*` handlers themselves stay peer-gated in `dispatch`.
 pub(super) mod images;
 mod kanban;
+mod onboarding;
 mod projects;
+mod small_verbs;
 mod stored_sessions;
 
 /// One `cron.manage` list row, shared with the native cron methods.

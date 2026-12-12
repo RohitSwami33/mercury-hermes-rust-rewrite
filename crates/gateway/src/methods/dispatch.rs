@@ -1,77 +1,5 @@
 use super::*;
 
-/// Instructions for the `prompt.btw` one-shot: answer only the side
-/// question from the snapshot, never continue the main task.
-const BTW_INSTRUCTIONS: &str = "\
-You are the same AI assistant that is currently working inside the conversation transcribed below. \
-The user has asked a quick SIDE question while the main work continues.\n\
-Rules:\n\
-- Answer ONLY the side question. Do not continue, redo, or critique the main task.\n\
-- Do NOT call any tools. Answer directly in text.\n\
-- Use the transcript as your primary context; it is a snapshot and may not include the very latest activity.\n\
-- If the transcript does not contain enough information to answer, say so plainly instead of guessing.\n\
-- Be concise and direct.";
-
-/// Plain-text snapshot of recent conversation for `prompt.btw`: newest-biased
-/// fit to a fixed budget, each message capped, tool calls summarized by
-/// name. Read-only over a cloned history; the live session is untouched.
-fn btw_snapshot(history: &mercury_engine::History) -> String {
-    const PER_MESSAGE_CAP: usize = 2000;
-    const BUDGET: usize = 24_000;
-    let clip = |text: &str| -> String {
-        if text.len() > PER_MESSAGE_CAP {
-            format!("{} […]", &text[..text.floor_char_boundary(PER_MESSAGE_CAP)])
-        } else {
-            text.to_owned()
-        }
-    };
-    let mut lines: Vec<String> = Vec::new();
-    let through = history.active_summary().map_or(0, |summary| summary.through);
-    if let Some(summary) = history.active_summary() {
-        lines.push(format!("SUMMARY: {}", clip(&summary.text)));
-    }
-    for turn in &history.turns[through..] {
-        lines.push(format!("USER: {}", clip(&turn.prompt)));
-        if !turn.context.trim().is_empty() {
-            lines.push(format!("CONTEXT: {}", clip(&turn.context)));
-        }
-        for entry in &turn.entries {
-            match entry {
-                Entry::User { text } => lines.push(format!("USER: {}", clip(text))),
-                Entry::Assistant { text, calls, .. } => {
-                    if !calls.is_empty() {
-                        let names: Vec<&str> = calls.iter().map(|call| call.name.as_str()).collect();
-                        lines.push(format!("ASSISTANT [called tools: {}]", names.join(", ")));
-                    }
-                    if !text.trim().is_empty() {
-                        lines.push(format!("ASSISTANT: {}", clip(text)));
-                    }
-                }
-                Entry::Tool { result, .. } => lines.push(format!("TOOL RESULT: {}", clip(result))),
-            }
-        }
-    }
-    let mut kept: Vec<&String> = Vec::new();
-    let mut used = 0usize;
-    for line in lines.iter().rev() {
-        if used + line.len() + 1 > BUDGET && !kept.is_empty() {
-            break;
-        }
-        used += line.len() + 1;
-        kept.push(line);
-    }
-    if kept.is_empty() {
-        return "(no prior conversation)".to_owned();
-    }
-    let omitted = kept.len() < lines.len();
-    kept.reverse();
-    let body: Vec<&str> = kept.iter().map(|line| line.as_str()).collect();
-    if omitted {
-        format!("[...older conversation omitted...]\n{}", body.join("\n"))
-    } else {
-        body.join("\n")
-    }
-}
 
 impl Shared {
     async fn model_catalog_options(&self, params: &Value, peer: &Peer) -> RpcResult {
@@ -1170,115 +1098,18 @@ impl Shared {
                 let claimed = blocking(move || FreeTier::local()?.claim_offer(&kind)).await?;
                 Ok(json!({"claimed":claimed}))
             }
-            // First-run onboarding (the onboarding gateway methods): the flag,
-            // guide progress and the run in progress live in this profile's
-            // persisted state, so every handler here answers the same record.
-            "onboarding.state" => {
-                let assume_fresh = params["assume_fresh"].as_bool().unwrap_or(false);
-                let eligible = self.onboarding_eligible();
-                let root = library.root().to_owned();
-                let state = blocking(move || Onboarding::load(&root)).await?;
-                Ok(state.view(eligible, assume_fresh))
-            }
-            "onboarding.set_run" => {
-                let run = params.get("run").and_then(Value::as_bool)
-                    .ok_or_else(|| RpcError::invalid("onboarding.set_run requires a boolean 'run'"))?;
-                let step = optional_string(params, "step")?.map(str::to_owned);
-                if step.as_deref().is_some_and(|step| !mercury_engine::onboarding::STEPS.contains(&step)) {
-                    return Err(RpcError::invalid("Unknown setup step"));
-                }
-                let mark_offered = params["mark_profile_offered"].as_bool().unwrap_or(false);
-                let sessionless = params["sessionless"].as_bool().unwrap_or(false);
-                let restart = params["restart"].as_bool().unwrap_or(false);
-                let eligible = self.onboarding_eligible();
-                let root = library.root().to_owned();
-                let state = blocking(move || Onboarding::set_run(&root, run, step.as_deref(), mark_offered, sessionless, restart)).await?;
-                Ok(state.view(eligible, false))
-            }
-            "onboarding.start" => {
-                // Two windows pressing start at once get one chat and one run.
-                static START_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
-                    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
-                let _start_guard = START_LOCK.lock().await;
-                let rerun = params["rerun"].as_bool().unwrap_or(false);
-                let fresh_launch = params["fresh_launch"].as_bool().unwrap_or(false);
-                let root = library.root().to_owned();
-                let open = blocking({ let root = root.clone(); move || Onboarding::load(&root) }).await?;
-                if open.session_id.is_some() && !rerun && !fresh_launch {
-                    let sid = open.session_id.clone().unwrap_or_default();
-                    // Reopen the chat so the client attaches to a live session.
-                    self.resume(&json!({"session_id":sid}), peer).await?;
-                    return Ok(json!({"session_id":sid,"stored_session_id":sid,"resumed":true,"run_id":open.run_id}));
-                }
-                // A new run claims the welcome trial before its chat exists,
-                // so a refused claim leaves no guest and no chat. A rerun
-                // never claims: it runs on the configured model.
-                if !rerun && self.provider().validate().is_err() {
-                    let install = self.free_tier_install();
-                    let tier = FreeTier::local().map_err(RpcError::internal)?;
-                    if !tier.active() {
-                        if tier.blocker(install).is_some() {
-                            return Err(RpcError::new(5080, "no_model_for_onboarding", "The welcome trial is not available here, and no provider is set up."));
-                        }
-                        match tier.claim(install, false).await {
-                            Ok(_) if tier.active() => {}
-                            Ok(_) => return Err(RpcError::new(5080, "no_model_for_onboarding", "The welcome trial is not available here, and no provider is set up.")),
-                            Err(error) => match error.downcast::<free_tier::Failure>() {
-                                Ok(failure) => return Err(RpcError::new(5079, "welcome_trial_not_claimed", failure.error)),
-                                Err(error) => return Err(RpcError::internal(error)),
-                            },
-                        }
-                    }
-                }
-                let created = self.create(&json!({"title":"Welcome","source":"desktop"}), peer).await?;
-                let sid = created["session_id"].as_str()
-                    .ok_or_else(|| RpcError::internal("The onboarding chat has no session id"))?.to_owned();
-                let run_id = new_id();
-                let (state, created_run) = blocking({ let root = root.clone(); let sid = sid.clone(); move || Onboarding::begin_run(&root, &sid, &run_id, rerun || fresh_launch) }).await?;
-                Ok(json!({"session_id":sid,"stored_session_id":sid,"resumed":!created_run,"run_id":state.run_id}))
-            }
-            "onboarding.skip" => {
-                let id = optional_string(params, "session_id")?.or(optional_string(params, "session_key")?)
-                    .ok_or_else(|| RpcError::invalid("session_id is required"))?.to_owned();
-                let root = library.root().to_owned();
-                let skipped = blocking(move || Onboarding::skip(&root, Some(&id))).await?;
-                Ok(json!({"skipped":skipped}))
-            }
+            "onboarding.state" => self.onboarding_state(params).await,
+            "onboarding.set_run" => self.onboarding_set_run(params).await,
+            "onboarding.start" => self.onboarding_start(params, peer).await,
+            "onboarding.skip" => self.onboarding_skip(params).await,
             "setup.status" => {
                 let ready = self.provider().validate().is_ok();
                 let credentials = blocking(move || Ok(mercury_engine::secret::policy(library.root()))).await?;
                 Ok(json!({"provider_configured":ready,"ready":ready,"profile":self.profile_name,"ok":true,"credentials":credentials}))
             }
             "verification.status" => self.verification_status(params, peer).await,
-            // Contract `MachineFactsResult` over measured host probes; the
-            // params schema is the empty `Params` object, unknown keys refused.
-            "machine.facts" => {
-                if params.as_object().is_none_or(|object| !object.is_empty()) {
-                    return Err(RpcError::invalid("machine.facts accepts no params"));
-                }
-                blocking(|| Ok(machine_facts())).await
-            }
-            // Contract `ProjectFactsResult`: structured facts for a cwd
-            // (default: the selected project, else this process's cwd), or
-            // null outside a workspace. Read-only; detection failures also
-            // answer null, as upstream's handler does.
-            "project.facts" => {
-                if params.as_object().is_none_or(|object| object.keys().any(|key| !matches!(key.as_str(), "profile" | "cwd"))) {
-                    return Err(RpcError::invalid("project.facts accepts only profile and cwd"));
-                }
-                let _profile = optional_string(params, "profile")?;
-                let named = optional_string(params, "cwd")?
-                    .map(str::trim)
-                    .filter(|cwd| !cwd.is_empty())
-                    .map(PathBuf::from);
-                let candidate = match named {
-                    Some(path) => path,
-                    None => library.selected_project().map_err(RpcError::internal)?.map(|project| project.path)
-                        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| library.root().to_path_buf())),
-                };
-                let facts = blocking(move || Ok(project_facts_for(&candidate))).await?;
-                Ok(json!({"facts": facts}))
-            }
+            "machine.facts" => self.rpc_machine_facts(params).await,
+            "project.facts" => self.rpc_project_facts(params).await,
             "input.detect_drop" => self.native_detect_drop(params, peer).await,
             "paste.collapse" => self.collapse_paste(params).await,
             "setup.runtime_check" => {
@@ -1765,46 +1596,6 @@ impl Shared {
         let through = history.active_summary().map_or(0, |summary| summary.through);
         Ok(json!({"status":if changed {"compressed"} else {"noop"},"compressed":changed,"removed":0,"before_messages":before,"after_messages":before - through,
             "summary":{"noop":!changed,"headline":if changed {format!("Summarized {through} earlier messages")} else {"Nothing to summarize".into()}}}))
-    }
-
-    /// `prompt.btw`: answer a side question over a read-only snapshot of the
-    /// live conversation, without interrupting the running turn and without
-    /// writing the exchange into session history. The stock gateway spawns a
-    /// detached side agent and delivers the answer later as a `btw.complete`
-    /// event; Mercury answers synchronously on the session's own model route
-    /// through the tool-free one-shot path (like `llm.oneshot`, but with the
-    /// snapshot as context), so the RPC result carries the answer directly.
-    /// Nothing here queues under, steers, or cancels the live turn: no
-    /// transcript entry, receipt, or queue state is touched.
-    async fn prompt_btw(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
-        let session = self.attached(params, peer).await?;
-        let question = optional_string(params, "text")?.unwrap_or_default();
-        let question = question.trim();
-        if question.is_empty() {
-            return Err(RpcError::invalid("text is required"));
-        }
-        let history = lock(&session.view).history.clone();
-        let transcript = btw_snapshot(&history);
-        let input = format!(
-            "Conversation transcript (snapshot):\n-----\n{transcript}\n-----\n\nSide question: {question}"
-        );
-        if input.len() > 256 * 1024 {
-            return Err(RpcError::invalid("prompt.btw input exceeds 256 KiB"));
-        }
-        let _foreground = self.skill_foreground();
-        let config = lock(&session.config).clone();
-        let group = lock(&session.settings).generation_options.provider_group.clone();
-        let route = mercury_engine::inference::ProviderRoute::new(config, group)
-            .with_native(self.provider_route());
-        let (text, route) = mercury_engine::oneshot_on_route(route, BTW_INSTRUCTIONS, &input)
-            .await
-            .map_err(RpcError::internal)?;
-        let sid = lock(&session.summary).id.clone();
-        let mut result = json!({"session_id": sid, "question": question, "text": text});
-        if peer.member.is_none() {
-            result["route"] = serde_json::to_value(&route).map_err(RpcError::internal)?;
-        }
-        Ok(result)
     }
 
     /// Upstream `cron.submit` admits one firing of a named job under a caller-chosen
