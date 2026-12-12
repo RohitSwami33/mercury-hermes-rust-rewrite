@@ -436,6 +436,9 @@ impl Shared {
                 Ok(json!({"deleted":id}))
             }
             "session.branch_stored" => self.session_branch_stored(params, peer).await,
+            "session.foreign.list" => self.session_foreign_list(params).await,
+            "session.foreign.preview" => self.session_foreign_preview(params).await,
+            "session.foreign.import" => self.session_foreign_import(params).await,
             "session.undo" => self.session_undo(params, peer).await,
             "session.set_hidden" => self.session_set_hidden(params).await,
             "session.workspace.move" => self.session_workspace_move(params, peer).await,

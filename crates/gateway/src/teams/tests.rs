@@ -1221,3 +1221,15 @@
         drop(shared);
         gateway.shutdown().await.unwrap();
     }
+
+    #[test]
+    fn foreign_session_verbs_have_no_member_profile_read() {
+        // Foreign Claude Code/Codex discovery reads host files outside every
+        // profile scope; members are refused list, preview, and import at
+        // the profile-read gate (import is additionally PRIVATE-gated).
+        for method in ["session.foreign.list", "session.foreign.preview", "session.foreign.import"] {
+            assert!(!member_profile_read(method), "{method} must stay member-refused");
+            let operation = actions::classify(method, &json!({})).unwrap();
+            assert_eq!(operation.target, Target::Profile, "{method}");
+        }
+    }
