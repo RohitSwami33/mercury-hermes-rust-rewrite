@@ -857,12 +857,73 @@ async fn every_advertised_method_answers_in_its_published_shape() {
     call("bot_relay.deliver", json!({"id":settle_id,"profile":"work","message":"shape settle","from_profile":"work"})).await.unwrap();
     assert_eq!(call("bot_relay.settle", json!({"id":settle_id})).await.unwrap()["reason"], "runtime_coordination_required");
 
+    // Worker verbs need a live producer claim (pid/birth/secret); exercise
+    // register -> adopt -> persist(finish) on a fresh session.
+    #[cfg(unix)]
+    {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let birth = crate::worker_executions::live_birth(pid).unwrap();
+        let worker_sid = call("session.create", json!({"title":"Worker shape"}))
+            .await
+            .unwrap()["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let generation = call("session.resume", json!({"session_id":worker_sid}))
+            .await
+            .unwrap()["execution_generation"]
+            .as_u64()
+            .unwrap();
+        let profile_id = shared.profile_id.clone();
+        let epoch = shared.authority_epoch;
+        let secret = "w".repeat(32);
+        let scope = |extra: Value| {
+            let mut params = json!({
+                "profile_id": profile_id,
+                "session_id": worker_sid,
+                "execution_id": "shape-fixture",
+                "generation": generation,
+                "pid": pid,
+                "birth": birth,
+                "secret": secret,
+            });
+            params
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            params
+        };
+        let registered = call("worker.register", scope(json!({"kind":"compute"})))
+            .await
+            .unwrap();
+        assert_eq!(registered["status"], "registered");
+        let adopted = call("worker.adopt", scope(json!({}))).await.unwrap();
+        assert_eq!(adopted["status"], "running");
+        let finished = call(
+            "worker.persist",
+            scope(json!({"epoch":epoch,"sequence":1,"operation":"execution.finish","payload":{}})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(finished["status"], "terminal");
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
     let unanswered = [
         "llm.oneshot", "command.resolve", "skill.curator.consolidate",
         "free_tier.challenge_result", "display.start", "display.lease.acquire",
     ];
     let exercised_with_arguments = [
         "cron.cancel", "cron.recover", "cron.status", "cron.submit", "kanban.run",
+        "worker.register", "worker.adopt", "worker.persist",
         "bot_relay.cancel", "bot_relay.deliver", "bot_relay.reply", "bot_relay.settle",
         "config.get", "config.set", "tools.configure", "mcp.servers.test",
         "profiles.configure", "profiles.create", "profiles.get_asset", "profiles.set_asset", "projects.archive", "projects.create", "projects.delete", "projects.project_sessions", "projects.update", "projects.get",
