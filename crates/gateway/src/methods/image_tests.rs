@@ -211,3 +211,88 @@ async fn declared_type_mismatches_refuse_path_and_data_url_images() {
     assert_eq!(lock(&live.view).authority.staged.len(), 1);
     gateway.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn forged_text_object_cannot_resurrect_a_detached_file() {
+    use base64::Engine as _;
+    let (_dir, gateway, sid, local) = started_session().await;
+    let shared = &gateway.shared;
+    let url = format!(
+        "data:text/plain;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(b"notes text")
+    );
+    let attached = shared
+        .dispatch("file.attach", &json!({"session_id":sid,"name":"notes.txt","data_url":url}), &local)
+        .await
+        .unwrap();
+    let forged = attached["attachment"].clone();
+    assert_eq!(forged["media_type"], "text/plain");
+    assert_eq!(forged["name"], "notes.txt");
+    assert!(forged.get("path").is_none());
+    let live = shared.session(&sid).await.unwrap();
+    // Legitimate flow preserved: the staged text object submits while
+    // its snapshot is still staged, at generation 1.
+    shared
+        .dispatch("prompt.submit", &json!({"session_id":sid,"request_id":"legit-text-1","text":"read","attachments":[forged.clone()]}), &local)
+        .await
+        .unwrap();
+    {
+        let view = lock(&live.view);
+        assert_eq!(view.authority.staged.len(), 1);
+        let receipt = view.authority.receipts.back().unwrap();
+        assert_eq!(receipt.attachments.len(), 1);
+        assert_eq!(receipt.attachments[0].media_type, "text/plain");
+        assert_eq!(receipt.attachments[0].name, "notes.txt");
+    }
+    let detached = shared
+        .dispatch("image.detach", &json!({"session_id":sid,"path":attached["path"].clone()}), &local)
+        .await
+        .unwrap();
+    assert_eq!(detached, json!({"detached":true,"count":0}));
+    // The same forged text object (no `path`) now refuses at
+    // generation 1, even though the blob file still exists on disk.
+    let probe = shared
+        .dispatch("prompt.submit", &json!({"session_id":sid,"request_id":"forged-text-1","text":"read","attachments":[forged]}), &local)
+        .await
+        .unwrap_err();
+    assert!(probe.message.contains("not staged"), "{}", probe.message);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn same_digest_restage_with_new_name_passes_at_count_cap() {
+    use base64::Engine as _;
+    let (_dir, gateway, sid, local) = started_session().await;
+    let shared = &gateway.shared;
+    for width in 1..=8u32 {
+        let url = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(png(width, 1, 64))
+        );
+        shared
+            .dispatch("file.attach", &json!({"session_id":sid,"name":format!("p{width}.png"),"data_url":url}), &local)
+            .await
+            .unwrap();
+    }
+    let live = shared.session(&sid).await.unwrap();
+    assert_eq!(lock(&live.view).authority.staged.len(), 8);
+    assert_eq!(blob_names(&live).len(), 8);
+    // Same bytes under a new name: the digest is already staged, so
+    // this replaces that entry in place instead of refusing at the cap.
+    let url = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(png(1, 1, 64))
+    );
+    let restaged = shared
+        .dispatch("file.attach", &json!({"session_id":sid,"name":"renamed.png","data_url":url}), &local)
+        .await
+        .unwrap();
+    assert_eq!(restaged["name"], "renamed.png");
+    let view = lock(&live.view);
+    assert_eq!(view.authority.staged.len(), 8);
+    assert!(view.authority.staged.values().any(|entry| entry.name == "renamed.png"));
+    assert!(!view.authority.staged.values().any(|entry| entry.name == "p1.png"));
+    drop(view);
+    assert_eq!(blob_names(&live).len(), 8);
+    gateway.shutdown().await.unwrap();
+}

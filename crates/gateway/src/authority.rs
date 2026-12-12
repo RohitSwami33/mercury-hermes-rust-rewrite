@@ -660,7 +660,16 @@ pub(super) fn staged_cap_error(
     key: &str,
     attachment: &Attachment,
 ) -> Option<RpcError> {
-    if staged.get(key) == Some(attachment) {
+    // Duplicate detection is keyed by the digest path (the staged-map
+    // key, which is the snapshot path for this digest), not by full
+    // snapshot equality: re-staging the same bytes under a different
+    // name replaces that entry in place, adds no part and no bytes,
+    // so it passes before the cap checks even at a cap.
+    if staged.contains_key(key)
+        || staged
+            .values()
+            .any(|entry| entry.content_digest() == attachment.content_digest())
+    {
         return None;
     }
     if staged.len() >= mercury_engine::MAX_ATTACHMENTS {
@@ -706,23 +715,28 @@ impl Shared {
                 }.map_err(|_| RpcError::invalid("Invalid or unavailable staged upload"))?),
                 None => None,
             };
-            let mut preview = match &source {
-                Some(source) => Attachment::preview_capture(source).map_err(|e| RpcError::invalid(e.to_string()))?,
+            // A staged upload is read exactly once: the preview and the
+            // capture both derive from these in-memory bytes, so the
+            // checked identity and the stored snapshot cannot diverge
+            // if the source file changes between the two steps (the
+            // `image.*` path variants do the same).
+            let staged_data = match &source {
+                Some(source) => {
+                    let opened = fs::File::open(source).map_err(|e| RpcError::invalid(e.to_string()))?;
+                    Some(Attachment::read_validated(&name, opened).map_err(|e| RpcError::invalid(e.to_string()))?)
+                }
+                None => None,
+            };
+            let preview = match &staged_data {
+                Some(data) => Attachment::preview_bytes(name.clone(), data).map_err(|e| RpcError::invalid(e.to_string()))?,
                 None => Attachment::preview_data_url(name.clone(), required_string(params, "data_url")?).map_err(|e| RpcError::invalid(e.to_string()))?,
             };
-            if source.is_some() {
-                preview.name = name.clone();
-            }
             let preview_key = preview.blob_path(&session.dir).to_string_lossy().into_owned();
             if let Some(error) = staged_cap_error(&view.authority.staged, &preview_key, &preview) {
                 return Err(error);
             }
-            let attachment = match &source {
-                Some(source) => {
-                    let mut snapshot = Attachment::capture(&session.dir, source).map_err(|e| RpcError::invalid(e.to_string()))?;
-                    snapshot.name = name.clone();
-                    snapshot
-                }
+            let attachment = match &staged_data {
+                Some(data) => Attachment::capture_bytes(&session.dir, name.clone(), data).map_err(|e| RpcError::invalid(e.to_string()))?,
                 None => Attachment::capture_data_url(&session.dir, name.clone(), required_string(params, "data_url")?).map_err(|e| RpcError::invalid(e.to_string()))?,
             };
             let path = attachment.snapshot_path(&session.dir).map_err(|e| RpcError::invalid(e.to_string()))?;
@@ -849,13 +863,13 @@ impl Shared {
                     } else {
                         let attachment: Attachment = serde_json::from_value(item.clone()).map_err(|e| RpcError::invalid(e.to_string()))?;
                         // A forged full object must not resurrect a detached
-                        // image (its blob lingers until overwritten): image
-                        // items without `path` must match a currently staged
-                        // snapshot by digest and size, for every peer and
-                        // route generation. Staged `file.attach` objects
-                        // (desktop draft files) still pass.
-                        if attachment.media_type.starts_with("image/")
-                            && !view.authority.staged.values().any(|staged| staged.content_digest() == attachment.content_digest() && staged.byte_len() == attachment.byte_len())
+                        // attachment of any type (its blob lingers until
+                        // overwritten): items without `path` must match a
+                        // currently staged snapshot by digest and size, for
+                        // every peer and route generation. Staged
+                        // `file.attach` objects (desktop draft files,
+                        // text included) still pass.
+                        if !view.authority.staged.values().any(|staged| staged.content_digest() == attachment.content_digest() && staged.byte_len() == attachment.byte_len())
                         {
                             return Err(RpcError::invalid("File was not staged in this session"));
                         }
@@ -1244,8 +1258,7 @@ impl Shared {
             candidate.route_generation = view.authority.route.generation;
             if matches!(origin, AdmissionOrigin::Chat { .. } | AdmissionOrigin::Member { .. })
                 && candidate.attachments.iter().any(|attachment| {
-                    attachment.media_type.starts_with("image/")
-                        && !view.authority.staged.values().any(|staged| staged.content_digest() == attachment.content_digest() && staged.byte_len() == attachment.byte_len())
+                    !view.authority.staged.values().any(|staged| staged.content_digest() == attachment.content_digest() && staged.byte_len() == attachment.byte_len())
                 })
             {
                 return Err(RpcError::invalid("File was not staged in this session"));

@@ -6,7 +6,8 @@
 //! not clear the staged set (the pre-existing `file.attach` retention:
 //! the staged map is the session allowlist later submissions re-check),
 //! so an entry stays staged — and counts toward the staged caps — until
-//! `image.detach` removes it. The path variant reads a host file, so it
+//! `image.detach` removes it or a route handoff clears the staged set.
+//! The path variant reads a host file, so it
 //! is local-native only; the bytes variant and detach work for any peer
 //! that may attach files to the session (members included, behind the
 //! `attach_files` publication gate `file.attach` uses).
