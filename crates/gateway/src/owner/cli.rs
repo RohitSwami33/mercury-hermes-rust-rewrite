@@ -201,17 +201,23 @@ pub async fn serve(
         _ = shutdown.cancelled() => Ok(false),
         result = drain_on_signal(drain_shared.clone(), drain_timeout) => result,
     };
-    // A second signal means "stop now": bound the teardown so a stuck
-    // connection or service cannot hold the process open without limit.
-    // Profile locks are flock-based and release when the process exits.
+    // Bound the teardown on every path: shutdown's tail can linger on a
+    // stuck service or connection, and a supervisor (Docker, systemd)
+    // must still see the process exit after the drain. Profile locks are
+    // flock-based and release on exit. A timeout is logged, not hidden.
+    // A second signal ("impatient") gets the tighter bound.
     let impatient = matches!(cause, Ok(true));
-    let shutdown_result = if impatient {
-        match tokio::time::timeout(Duration::from_secs(2), gateway.shutdown()).await {
-            Ok(result) => result,
-            Err(_) => Ok(()),
-        }
+    let bound = if impatient {
+        Duration::from_secs(2)
     } else {
-        gateway.shutdown().await
+        Duration::from_secs(10)
+    };
+    let shutdown_result = match tokio::time::timeout(bound, gateway.shutdown()).await {
+        Ok(result) => result,
+        Err(_) => {
+            eprintln!("gateway shutdown did not finish within {bound:?}; exiting anyway");
+            Ok(())
+        }
     };
     // The initiating cause wins: a shutdown failure must not mask why the
     // serve loop actually ended.
