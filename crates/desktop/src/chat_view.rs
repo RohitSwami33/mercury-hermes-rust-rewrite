@@ -338,15 +338,11 @@ impl Mercury {
             self.error(e);
             return;
         }
-        if self.connections.config.mode == connections::Mode::Local {
-            if let Some(library) = &self.library { self.tabs = tabs::State::load(library); }
-            self.refresh_sessions();
-        }
-        let prior = self
-            .library
-            .as_ref()
-            .and_then(|l| l.active_session().ok())
-            .flatten();
+        let prior = if self.connections.config.mode == connections::Mode::Local {
+            self.restore_local_sidebar()
+        } else {
+            None
+        };
         self.restore_gateway_chat(prior);
         if self.bots.roster && self.chat.is_remote() {
             let task = super::bots::update_remote(self, super::bots::Action::RemoteRefresh);

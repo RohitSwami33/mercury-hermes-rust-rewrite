@@ -1,5 +1,6 @@
 //! Native Mercury client. Execution and durable transcripts belong to the engine.
 mod ui;
+mod session_catalog;
 mod session_order;
 mod motion;
 mod free_tier;
@@ -667,25 +668,17 @@ impl Mercury {
                 app.connections = connections::State::load(library.root());
                 // A launch request in the same arguments outranks a sign-in link (handoff_ipc).
                 app.connections.handoff_uri = handoff_ipc::sign_in_argument(std::env::args());
-                app.onboarding = onboarding::State::load(library.root(), library.list_sessions(&SessionQuery { hide_empty: true, ..SessionQuery::default() }).is_ok_and(|chats| !chats.is_empty()));
                 app.appearance = appearance::State::load(library.root());
                 app.dark = app.appearance.preferences.dark(app.system_dark);
                 app.shortcuts = shortcuts::State::load(library.root());
                 app.profile_settings=profile_settings::State::load(library.root());
                 app.project_discovery=project_discovery::State::load(library.root());
                 app.notifications=notifications::State::load(library.root());
-                app.project = library.selected_project().unwrap_or_default();
-                app.projects = library.projects().unwrap_or_default();
-                app.tabs = tabs::State::load(&library);
-                // `--open-session <id>`: a second window ("Open in new window") on one chat.
-                let requested = secondary_session().and_then(|id| library.session(&id).ok());
-                app.secondary = secondary_session().is_some();
-                let active = if let Some(summary) = requested { Some(summary) } else if app.appearance.preferences.reopen_last_chat {
-                    app.tabs.active.as_ref().and_then(|id| library.session(id).ok()).or_else(|| library.active_session().ok().flatten())
-                } else { None };
+                let requested = secondary_session();
+                app.secondary = requested.is_some();
                 app.pets.load_active(library.root());
                 app.library = Some(library);
-                app.refresh_sessions();
+                let active = app.startup_catalog(requested.as_deref());
                 app.restore_gateway_chat(active);
             }
             Err(error) => app.error(format!("Could not open your chat library: {error:#}")),
@@ -928,41 +921,6 @@ impl Mercury {
     fn visible_session(&self, summary: &SessionSummary) -> bool {
         !hides_as_draft(self.fresh_draft, self.chat.is_remote(),
             self.current.as_ref().is_some_and(|current| current.id == summary.id))
-    }
-    fn refresh_archived_availability(&mut self) {
-        self.has_archived_sessions = self.connections.config.mode == connections::Mode::Local
-            && self.archive_filter == ArchiveFilter::Active
-            && self.sessions.iter().all(|s| !self.visible_session(s))
-            && self.library.as_ref().is_some_and(|library| {
-                library.list_sessions(&SessionQuery { project_id: self.project.as_ref().map(|p| p.id.clone()), archive: ArchiveFilter::Archived, hide_empty: true, ..Default::default() })
-                    .is_ok_and(|archived| !archived.is_empty())
-            });
-    }
-    fn refresh_sessions(&mut self) {
-        if self.connections.config.mode != connections::Mode::Local {
-            self.has_archived_sessions = false;
-            self.list_gateway_chats();
-            return;
-        }
-        if let Some(library) = &self.library {
-            match library.list_sessions(&SessionQuery { project_id: self.project.as_ref().map(|p| p.id.clone()), archive: self.archive_filter, pinned: None, search: self.search.clone(), hide_empty: true }) {
-                Ok(sessions) => self.sessions = sessions,
-                Err(error) => self.error(format!("Could not list chats: {error:#}")),
-            }
-        }
-        self.refresh_archived_availability();
-        for summary in &self.sessions { self.tabs.summary(summary); }
-        if let Some(current) = &self.current { self.tabs.summary(current); }
-        if matches!(self.screen, Screen::CommandCenter | Screen::Agents) { self.refresh_command_center(); }
-    }
-    fn refresh_command_center(&mut self) {
-        if self.chat.is_remote() { self.command_sessions.clear(); self.command_error = None; return; }
-        let result = self.library.as_ref().ok_or_else(|| "Local library is unavailable".to_owned())
-            .and_then(|library| library.list_sessions(&SessionQuery { archive: ArchiveFilter::All, ..Default::default() }).map_err(|error| format!("Could not list local sessions: {error:#}")));
-        match result {
-            Ok(sessions) => { self.command_sessions = sessions; self.command_error = None; }
-            Err(error) => self.command_error = Some(error),
-        }
     }
     fn open_chat(&mut self, summary: SessionSummary) {
         self.open_gateway_chat(summary);
