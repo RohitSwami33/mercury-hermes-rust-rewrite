@@ -60,15 +60,18 @@ Where Iced differs from the browser the port adjusts rather than drops:
 
 ## Gateway contract inventory
 
-The pinned stock Hermes v0.23.5 OpenRPC describes **265** regular methods and **54** native methods, with **25** shared names and **294** unique names. Mercury advertises **141** static methods, including **84** names from the stock contract. A shared name establishes dispatch coverage. Stock request schemas, result shapes, and side effects require separate verification. [Pinned OpenRPC contract](https://github.com/NousResearch/hermes-agent/blob/a428f5344f777ccafe389c79d5b09384abef1437/apps/shared/src/gateway-contract.openrpc.json) · [Advertised gateway methods](crates/gateway/src/lib.rs) · [Parity report](API_PARITY_REPORT.md#advertised-methods)
+This inventory compares the [pinned Hermes v0.23.5 OpenRPC contract](https://github.com/NousResearch/hermes-agent/blob/a428f5344f777ccafe389c79d5b09384abef1437/apps/shared/src/gateway-contract.openrpc.json) with the [static gateway tables](crates/gateway/src/lib.rs) before caller filtering. It includes Reliquary and excludes methods contributed at runtime by messaging adapters. The table covers regular names. Names found only in the native list follow it. A matching name still needs checks for request fields, replies and effects. [Parity report](API_PARITY_REPORT.md#advertised-methods)
 
-| Published namespace | Advertised names in Mercury | Outstanding published names |
+<!-- gateway-inventory:begin -->
+The stock contract lists **265** regular and **54** native methods. **25** appear in both lists, giving **294** unique names. Mercury declares **210** static methods in the default build. **128** match names in the pinned contract and **82** fall outside its two lists.
+
+| Regular namespace | In Mercury's static tables | Absent |
 | --- | --- | --- |
 | agents | `agents.list` | — |
 | approval | `approval.pending`, `approval.received`, `approval.respond` | — |
 | billing | — | `billing.auto_reload`, `billing.charge`, `billing.charge_status`, `billing.keep_going_on_credits`, `billing.state`, `billing.step_up` |
 | bot_delivery | `bot_delivery.list` | — |
-| bot_relay | `bot_relay.cancel`, `bot_relay.deliver`, `bot_relay.outbox.drain`, `bot_relay.reply`, `bot_relay.roster.sync`, `bot_relay.settle` | — |
+| bot_relay | `bot_relay.deliver`, `bot_relay.outbox.drain`, `bot_relay.reply`, `bot_relay.roster.sync` | — |
 | browser | — | `browser.manage` |
 | clarify | — | `clarify.lock` |
 | cli | — | `cli.exec` |
@@ -99,7 +102,7 @@ The pinned stock Hermes v0.23.5 OpenRPC describes **265** regular methods and **
 | mcp | `mcp.servers.list` | `mcp.catalog`, `mcp.servers.add`, `mcp.servers.oauth.callback`, `mcp.servers.oauth.cancel`, `mcp.servers.oauth.poll`, `mcp.servers.oauth.start`, `mcp.servers.remove`, `mcp.servers.set_api_key`, `mcp.servers.status`, `mcp.servers.test` |
 | message | — | `message.react` |
 | model | `model.options` | `model.disconnect`, `model.save_key` |
-| onboarding | — | `onboarding.set_run`, `onboarding.skip`, `onboarding.start`, `onboarding.state` |
+| onboarding | `onboarding.state` | `onboarding.set_run`, `onboarding.skip`, `onboarding.start` |
 | paste | — | `paste.collapse` |
 | pdf | — | `pdf.attach` |
 | pet | — | `pet.cancel`, `pet.cells`, `pet.disable`, `pet.export`, `pet.gallery`, `pet.generate`, `pet.generate.status`, `pet.hatch`, `pet.info`, `pet.info.meta`, `pet.remove`, `pet.rename`, `pet.scale`, `pet.select`, `pet.thumb` |
@@ -114,7 +117,7 @@ The pinned stock Hermes v0.23.5 OpenRPC describes **265** regular methods and **
 | reload | `reload.env`, `reload.mcp` | — |
 | request | — | `request.answer` |
 | rollback | `rollback.diff`, `rollback.list`, `rollback.restore` | — |
-| session | `session.activate`, `session.active_list`, `session.archive`, `session.branch`, `session.branch_whole`, `session.close`, `session.compress`, `session.context_breakdown`, `session.control`, `session.control.read`, `session.create`, `session.cwd.set`, `session.delete`, `session.events.since`, `session.events.stats`, `session.export`, `session.history`, `session.interrupt`, `session.list`, `session.most_recent`, `session.redirect`, `session.resume`, `session.status`, `session.steer`, `session.title`, `session.usage` | `session.branch_stored`, `session.foreign.import`, `session.foreign.list`, `session.foreign.preview`, `session.save`, `session.set_hidden`, `session.undo`, `session.workspace.move` |
+| session | `session.activate`, `session.active_list`, `session.archive`, `session.branch`, `session.branch_whole`, `session.close`, `session.compress`, `session.context_breakdown`, `session.control`, `session.control.read`, `session.create`, `session.cwd.set`, `session.delete`, `session.events.since`, `session.events.stats`, `session.history`, `session.interrupt`, `session.list`, `session.most_recent`, `session.redirect`, `session.resume`, `session.status`, `session.steer`, `session.title`, `session.usage` | `session.branch_stored`, `session.foreign.import`, `session.foreign.list`, `session.foreign.preview`, `session.save`, `session.set_hidden`, `session.undo`, `session.workspace.move` |
 | setup | `setup.runtime_check`, `setup.status` | — |
 | shared_metrics | — | `shared_metrics.desktop_daily`, `shared_metrics.desktop_dislike`, `shared_metrics.desktop_feature_use`, `shared_metrics.desktop_friction`, `shared_metrics.desktop_long_frames`, `shared_metrics.desktop_onboarding`, `shared_metrics.set`, `shared_metrics.slash_command`, `shared_metrics.startup_latency`, `shared_metrics.status`, `shared_metrics.update_run` |
 | shell | `shell.exec` | — |
@@ -133,11 +136,12 @@ The pinned stock Hermes v0.23.5 OpenRPC describes **265** regular methods and **
 | voice | — | `voice.record`, `voice.toggle`, `voice.tts` |
 | wake | — | `wake.feed`, `wake.pause`, `wake.resume`, `wake.start`, `wake.status`, `wake.stop` |
 
-**Native-only names advertised by Mercury.** `clarify.respond`, `prompt.cancel`, `prompt.receipt`, `prompt.replace_queued`, `prompt.resolve_unknown`, `runtime.describe`, `session.info`, `session.mutate`, `session.stats`, `session.transcript`.
+**Native-only names in Mercury's static tables.** `bot_relay.cancel`, `bot_relay.settle`, `clarify.respond`, `cron.cancel`, `cron.recover`, `cron.status`, `cron.submit`, `prompt.cancel`, `prompt.receipt`, `prompt.replace_queued`, `prompt.resolve_unknown`, `prompt.steer_queued`, `rollback.session_diff`, `runtime.describe`, `session.account_usage`, `session.detach`, `session.export`, `session.info`, `session.mutate`, `session.prune`, `session.stats`, `session.transcript`.
 
 **Outstanding native-only names.** `a2a.forward`, `command.observe`, `kanban.run`, `session.automation`, `worker.adopt`, `worker.persist`, `worker.register`.
 
-**Mercury methods outside the stock lists.** `bots.create`, `bots.delete`, `bots.list`, `bots.open`, `bots.update`, `catalog.archive_inactive`, `catalog.bot.delete`, `catalog.session.delete`, `catalog.session.move_pin`, `catalog.session.set`, `command.complete`, `cron.chat`, `cron.trigger`, `gateway.ping`, `groups.delete`, `groups.get`, `groups.open`, `groups.update`, `memory.provider.set`, `memory.providers`, `messaging.bind_conversation`, `messaging.bind_provisioned_destination`, `messaging.profile.enable`, `messaging.profile.enrollment_begin`, `messaging.profile.enrollment_complete`, `messaging.profile.pair`, `messaging.profile.pending_pairings`, `messaging.profile.policy`, `messaging.profile.settings`, `messaging.profile.unpair`, `messaging.resolve_delivery`, `messaging.restore_route`, `messaging.send`, `messaging.status`, `messaging.wake_target`, `plugins.memory.archive_search`, `plugins.memory.source_read`, `plugins.memory.sync`, `prompt.resume_parked`, `provider.get`, `provider.set`, `rpc.discover`, `session.search`, `session.search.rebuild`, `skill.protect`, `skill.review.approve`, `skill.review.get`, `skill.review.list`, `skill.review.reject`, `teams.apply`, `teams.audit`, `teams.initialize`, `teams.pending`, `teams.policy`, `teams.status`, `telegram.connect`, `telegram.disconnect`, `telegram.resolve_delivery`, `telegram.send`, `telegram.status`.
+**Mercury methods outside the stock lists.** `bots.create`, `bots.delete`, `bots.list`, `bots.open`, `bots.update`, `catalog.archive_inactive`, `catalog.bot.delete`, `catalog.session.delete`, `catalog.session.move`, `catalog.session.move_pin`, `catalog.session.set`, `command.complete`, `cron.chat`, `cron.trigger`, `delegation.cancel`, `delegation.list`, `gateway.ping`, `groups.delete`, `groups.get`, `groups.open`, `groups.update`, `inbox.list`, `inbox.read`, `memory.provider.set`, `memory.providers`, `messaging.bind_conversation`, `messaging.bind_provisioned_destination`, `messaging.profile.enable`, `messaging.profile.enrollment_begin`, `messaging.profile.enrollment_complete`, `messaging.profile.pair`, `messaging.profile.pending_pairings`, `messaging.profile.policy`, `messaging.profile.settings`, `messaging.profile.unpair`, `messaging.resolve_delivery`, `messaging.restore_route`, `messaging.send`, `messaging.status`, `messaging.wake_target`, `peer.result`, `peer.submit`, `plugins.memory.archive_search`, `plugins.memory.source_read`, `plugins.memory.sync`, `prompt.resume_parked`, `provider.get`, `provider.set`, `provider.usage`, `room.handoff`, `rpc.discover`, `session.context.refresh`, `session.handoff`, `session.rewind.preview`, `session.route`, `session.search`, `session.search.rebuild`, `skill.curator.configure`, `skill.curator.consolidate`, `skill.curator.pause`, `skill.curator.pin`, `skill.curator.restore`, `skill.curator.resume`, `skill.curator.status`, `skill.learning.graph`, `skill.protect`, `skill.review.approve`, `skill.review.get`, `skill.review.list`, `skill.review.reject`, `skill.rollback`, `teams.apply`, `teams.audit`, `teams.initialize`, `teams.pending`, `teams.policy`, `teams.status`, `telegram.connect`, `telegram.disconnect`, `telegram.resolve_delivery`, `telegram.send`, `telegram.status`.
+<!-- gateway-inventory:end -->
 
 ### Teams scopes and Group Chats
 

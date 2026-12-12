@@ -211,6 +211,19 @@ pub const METHODS: &[&str] = &[
     "messaging.profile.unpair",
 ];
 
+// Keep discovery and the default-build inventory on the same compiled registrations.
+fn static_methods() -> impl Iterator<Item = &'static str> {
+    METHODS.iter()
+        .chain(methods::METHODS)
+        .chain(teams::METHODS)
+        .chain(roster_sessions::METHODS)
+        .chain(governed_memory::METHODS)
+        .copied()
+}
+
+#[cfg(all(test, feature = "reliquary"))]
+mod gateway_inventory;
+
 /// Gateway settings. The provider key stays in memory and is never sent to clients.
 pub struct GatewayConfig {
     pub bind: SocketAddr,
@@ -1822,10 +1835,9 @@ impl Shared {
             },
             "rpc.discover" => {
                 let protocols = if peer.scoped() { vec![PROTOCOL] } else { vec!["legacy", PROTOCOL] };
-                let methods: Vec<_> = METHODS.iter().chain(methods::METHODS).chain(teams::METHODS)
-                    .chain(roster_sessions::METHODS).chain(governed_memory::METHODS)
+                let methods: Vec<_> = static_methods()
                     .filter(|method| peer.member.is_none_or(|actor| self.member_discovers(&actor, method)))
-                    .map(|method| (*method).to_owned())
+                    .map(str::to_owned)
                     .chain(self.messaging.stock_methods().into_iter().filter(|_| peer.member.is_none()))
                     .filter(|method| self.allows_method(peer, method)).collect();
                 Ok(json!({"implementation":"mercury","version":env!("CARGO_PKG_VERSION"),"protocols":protocols,
