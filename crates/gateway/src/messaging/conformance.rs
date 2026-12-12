@@ -24,6 +24,8 @@ mod media_conformance;
 mod protection_conformance;
 #[path = "effects_conformance.rs"]
 mod effects_conformance;
+#[path = "import_review_conformance.rs"]
+mod import_review_conformance;
 
 const LIMIT: Duration = Duration::from_secs(12);
 

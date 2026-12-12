@@ -259,12 +259,9 @@ fn a_populated_profile_previews_every_disposition_without_writing() {
         item(&preview, "upstream:file:config.yaml").disposition,
         Disposition::Transform
     );
-    assert_eq!(
-        item(&preview, "upstream:routine:daily")
-            .destination
-            .as_deref(),
-        Some("routine Morning brief (paused)")
-    );
+    let daily = item(&preview, "upstream:routine:daily");
+    assert_eq!(daily.destination, None);
+    assert!(daily.reason.contains("no prompt"));
     assert_eq!(
         item(&preview, "upstream:secret:OPENAI_API_KEY").disposition,
         Disposition::SignIn

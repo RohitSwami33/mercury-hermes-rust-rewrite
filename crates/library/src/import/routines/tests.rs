@@ -142,3 +142,150 @@ fn routines_arrive_paused_and_never_run_before_they_are_resumed() {
     );
     assert_eq!(reopened.jobs().unwrap().len(), 4);
 }
+
+#[test]
+fn review_plan_matches_inactive_state_and_only_explicit_revision_bound_activation_can_run() {
+    let source = profile();
+    let folder = &source.root;
+    let config = r#"
+model:
+  default: primary-v1
+  provider: test-cloud
+  api_key: sk-never-present-123
+  base_url: https://user:secret-canary@provider.invalid
+fallback_providers:
+  - model: second-v2
+    provider: backup-cloud
+    token: fallback-canary
+    headers: {Authorization: private-canary}
+skills:
+  disabled: [off]
+"#;
+    fs::write(folder.join("config.yaml"), config).unwrap();
+    for name in ["release-notes", "off"] {
+        let path = folder.join("skills/writing").join(name);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("SKILL.md"),format!("---\nname: {name}\ndescription: Draft release notes\n---\nUse the reviewed guide.\n")).unwrap();
+    }
+    fs::create_dir_all(folder.join("plugins/local-only")).unwrap();
+    fs::write(folder.join("plugins/local-only/manifest.json"), "{}").unwrap();
+    fs::write(folder.join("cron/jobs.json"),r#"{"jobs":[
+       {"id":"daily","name":"Digest","schedule":"0 8 * * *","timezone":"Asia/Tokyo","prompt":"Summarize","deliver":"telegram:123","model":"old","provider":"previous"},
+       {"id":"unsafe","name":"Other","schedule":"every 1h","prompt":"Read","deliver":"https://example.invalid/webhook-canary?token=secret-canary"},
+       {"id":"executable","name":"Script","prompt":"Check","schedule":"every 5m","script":"never-run"}
+    ]}"#).unwrap();
+    let preview = preview_upstream_profile(folder).unwrap();
+    let item = |name: &str| {
+        preview
+            .items
+            .iter()
+            .find(|item| item.label == name)
+            .unwrap()
+    };
+    assert_eq!(item("writing/off").disposition, Disposition::Skip);
+    assert!(item("writing/release-notes").reason.contains("review"));
+    assert!(item("Script").destination.is_none());
+    assert!(item("Other").reason.contains("inactive"));
+    assert!(item("Digest").reason.contains("Asia/Tokyo"));
+    assert!(item("Digest").reason.contains("telegram:123"));
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("native");
+    let library = Library::open(&root).unwrap();
+    let report = library.import_upstream_profile(folder, &preview).unwrap();
+    for route in [
+        "primary-v1 through test-cloud",
+        "second-v2 through backup-cloud",
+    ] {
+        assert!(item("config.yaml").reason.contains(route));
+        assert!(reason(&report, "model").contains(route));
+    }
+    let public = format!("{preview:?}{report:?}");
+    for secret in [
+        "sk-never-present",
+        "secret-canary",
+        "fallback-canary",
+        "private-canary",
+        "webhook-canary",
+        "sk-synthetic-secret-value",
+    ] {
+        assert!(
+            !public.contains(secret),
+            "A credential reached the plan or report"
+        );
+    }
+    assert_eq!(report.reviews.len(), 1);
+    assert_eq!(report.reviews[0].0.label, "writing/release-notes");
+    assert_eq!(report.routines.len(), 2);
+    assert_eq!(report.routines[0].0.reason, item("Digest").reason);
+    assert!(reason(&report, "Script").contains("script"));
+    assert!(!root.join("plugins/local-only").exists());
+    assert_eq!(
+        fs::read_to_string(root.join("SOUL.md")).unwrap(),
+        "Be brief.\n"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("memories/MEMORY.md")).unwrap(),
+        "Uses tabs.\n"
+    );
+    let id = &report.routines[0].1;
+    drop(library);
+    let now = chrono::Utc::now();
+    for _ in 0..2 {
+        let reopened = Library::open(&root).unwrap();
+        let store = Store::open(reopened.root()).unwrap();
+        assert!(
+            store
+                .jobs()
+                .unwrap()
+                .iter()
+                .all(|job| job.import_review_pending()
+                    && !job.enabled
+                    && job.deliver == "local"
+                    && job.next_run_at.is_none())
+        );
+        assert!(
+            store
+                .claim_due(now + chrono::Duration::days(7))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(store.resume(id, now).is_err());
+        assert!(store.claim_now(id, now).is_err());
+        let mut draft = store
+            .jobs()
+            .unwrap()
+            .into_iter()
+            .find(|j| j.id == *id)
+            .unwrap()
+            .draft();
+        draft.paused = false;
+        assert!(store.update(id, draft.clone(), now).is_err());
+        draft.paused = true;
+        draft.script = "never-run".into();
+        assert!(store.update(id, draft, now).is_err());
+    }
+    let store = Store::open_view(&root).unwrap();
+    let job = store
+        .jobs()
+        .unwrap()
+        .into_iter()
+        .find(|j| j.id == *id)
+        .unwrap();
+    let revised = store.update(id, job.draft(), now).unwrap();
+    assert!(
+        store
+            .activate_import_locally(id, job.definition_revision, now)
+            .is_err()
+    );
+    let active = store
+        .activate_import_locally(id, revised.definition_revision, now)
+        .unwrap();
+    assert!(active.enabled && !active.import_review_pending() && active.next_run_at.is_some());
+    assert!(active.provider.is_none() && active.model.is_none());
+    assert_eq!(active.deliver, "local");
+    assert_eq!(active.timezone(), "Asia/Tokyo");
+    assert_eq!(
+        store.jobs().unwrap().iter().filter(|j| j.enabled).count(),
+        1
+    );
+}
