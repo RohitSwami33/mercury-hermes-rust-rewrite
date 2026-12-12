@@ -13,7 +13,9 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::ops::Range;
 
-use super::{Authority, History, Receipt, message_count, transcript_turn_id, turn_transcript};
+use super::{
+    Authority, Entry, History, Receipt, message_count, transcript_turn_id, turn_transcript,
+};
 
 /// The rows a read asked for: `include_compacted` picks the display view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +107,47 @@ impl Cursor {
     }
 }
 
+/// The last receipt for a turn wins, including after a retry.
+pub(super) fn receipts_for(
+    authority: Option<&Authority>,
+    turns: Range<usize>,
+) -> HashMap<usize, &Receipt> {
+    authority
+        .into_iter()
+        .flat_map(|a| a.receipts.iter())
+        .filter_map(|r| r.turn_index.filter(|n| turns.contains(n)).map(|n| (n, r)))
+        .collect()
+}
+
+/// The prompt occupies ordinal zero. Both the transcript and its counters use
+/// the original message time, then the admission time, then the restored time.
+pub(super) fn entries<'a>(
+    turn: &'a mercury_engine::Turn,
+    receipt: Option<&'a Receipt>,
+    restored_at: Option<i64>,
+) -> impl Iterator<Item = (usize, Option<&'a Entry>, Option<f64>)> + 'a {
+    let sent = receipt
+        .map(|r| r.admitted_ns)
+        .filter(|ns| *ns > 0)
+        .or(restored_at);
+    (0..=turn.entries.len()).map(move |ordinal| {
+        let entry = ordinal.checked_sub(1).map(|index| &turn.entries[index]);
+        let timestamp = turn
+            .message_times
+            .get(ordinal)
+            .copied()
+            .flatten()
+            .filter(|ns| *ns > 0)
+            .or(sent)
+            .map(|ns| {
+                let seconds = ns / 1_000_000_000;
+                let nanos = ns % 1_000_000_000;
+                seconds as f64 + nanos as f64 / 1_000_000_000.0
+            });
+        (ordinal, entry, timestamp)
+    })
+}
+
 /// Project a zero-based range without cloning prompts or tool results outside the page.
 /// A partial turn keeps its original row IDs, message ordinals and timestamps.
 pub(super) fn project(
@@ -129,11 +172,7 @@ pub(super) fn project(
     // Each turn contributes at least one row. Bound the receipt index by the page size.
     let turns = first..first.saturating_add(rows.len()).min(history.turns.len());
     let mut messages = Vec::with_capacity(rows.len());
-    let receipts: HashMap<usize, &Receipt> = authority
-        .into_iter()
-        .flat_map(|a| a.receipts.iter())
-        .filter_map(|r| r.turn_index.filter(|n| turns.contains(n)).map(|n| (n, r)))
-        .collect();
+    let receipts = receipts_for(authority, turns.clone());
     for turn_index in turns {
         let receipt = receipts.get(&turn_index).copied();
         let turn_id = transcript_turn_id(sid, turn_index, receipt);

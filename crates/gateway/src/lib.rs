@@ -44,6 +44,7 @@ mod roster_sessions;
 mod shell_exec;
 mod workspace_recovery;
 mod transcript_page;
+mod session_stats;
 mod upload;
 mod webhooks;
 mod terminal;
@@ -1933,15 +1934,11 @@ impl Shared {
                 let session = self.resolve(params).await?;
                 let info = self.info(&session);
                 let sid = lock(&session.summary).id.clone();
-                let (messages, turn_count, compression_count) = {
+                let counts = {
                     let view = lock(&session.view);
-                    (
-                        transcript(&sid, &view.history, Some(&view.authority)),
-                        view.history.turns.len(),
-                        view.history.active_summary().map_or(0, |summary| summary.compressions),
-                    )
+                    session_stats::Counts::read(&view.history, &view.authority)
                 };
-                Ok(session_stats_document(&sid, &info, messages, turn_count, compression_count))
+                Ok(counts.document(&sid, &info))
             }
             "session.events.since" => self.replay(params, peer).await,
             "session.events.stats" => self.events_stats().await,
@@ -4314,10 +4311,9 @@ fn turn_transcript<'a>(
     restored_at: Option<i64>, row_offset: usize,
 ) -> impl Iterator<Item = Value> + 'a {
     let turn = &history.turns[turn_index];
-    let sent = receipt.map(|receipt| receipt.admitted_ns).filter(|ns| *ns > 0).or(restored_at);
     let compacted = u8::from(history.active_summary().is_some_and(|summary| turn_index < summary.through));
-    (0..=turn.entries.len()).map(move |ordinal| {
-        let mut message = match ordinal.checked_sub(1).map(|index| &turn.entries[index]) {
+    transcript_page::entries(turn, receipt, restored_at).map(move |(ordinal, entry, timestamp)| {
+        let mut message = match entry {
             None => json!({"role":"user","text":turn.prompt,"content":turn.prompt,
                 "turn_index":turn_index,"attachments":turn.attachments,"model":turn.model,"status":turn.status}),
             Some(Entry::User { text }) => json!({"role":"user","text":text,"content":text}),
@@ -4337,10 +4333,8 @@ fn turn_transcript<'a>(
         message["turn_id"] = json!(turn_id);
         message["message_id"] = json!(format!("{turn_id}-row-{ordinal}"));
         message["model"] = json!(turn.model);
-        if let Some(ns) = turn.message_times.get(ordinal).copied().flatten().filter(|ns| *ns > 0).or(sent) {
-            let seconds = ns / 1_000_000_000;
-            let nanos = ns % 1_000_000_000;
-            message["timestamp"] = json!(seconds as f64 + nanos as f64 / 1_000_000_000.0);
+        if let Some(timestamp) = timestamp {
+            message["timestamp"] = json!(timestamp);
         }
         message["turn_status"] = receipt.map(|r| json!(r.outcome.as_deref().unwrap_or(&r.status))).unwrap_or_else(||json!(turn.status));
         message["compacted"] = json!(compacted);
@@ -4464,66 +4458,6 @@ fn stored_transcript_page(
     result["rows"] = Value::Array(rows);
     result["messages"] = result["rows"].clone();
     Ok(result)
-}
-
-/// Session counters derived only from the live transcript and `session.info`.
-/// Token counters stay zero: the gateway records no provider usage per session
-/// (upstream also answers zeros before an agent has run).
-fn session_stats_document(
-    session_id: &str,
-    info: &Value,
-    messages: Vec<Value>,
-    turn_count: usize,
-    compression_count: u32,
-) -> Value {
-    let mut counts_by_role: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
-    let mut tool_call_count = 0usize;
-    let mut first_timestamp: Option<f64> = None;
-    let mut last_timestamp: Option<f64> = None;
-    for message in &messages {
-        if let Some(role) = message["role"].as_str() {
-            *counts_by_role.entry(role).or_default() += 1;
-        }
-        if let Some(calls) = message["tool_calls"].as_array() {
-            tool_call_count += calls.len();
-        }
-        if let Some(timestamp) = message["timestamp"].as_f64().filter(|value| value.is_finite()) {
-            first_timestamp = Some(first_timestamp.map_or(timestamp, |first| first.min(timestamp)));
-            last_timestamp = Some(last_timestamp.map_or(timestamp, |last| last.max(timestamp)));
-        }
-    }
-    json!({
-        "session_id": session_id,
-        "message_count": messages.len(),
-        "counts_by_role": counts_by_role,
-        "turn_count": turn_count,
-        "tool_call_count": tool_call_count,
-        "first_timestamp": first_timestamp,
-        "last_timestamp": last_timestamp,
-        "started_at": info["started_at"],
-        "model": info["model"],
-        "provider": info["provider"],
-        "input_tokens": 0,
-        "output_tokens": 0,
-        "cache_read_tokens": 0,
-        "cache_write_tokens": 0,
-        "prompt_tokens": 0,
-        "completion_tokens": 0,
-        "total_tokens": 0,
-        "reasoning_tokens": 0,
-        "api_calls": 0,
-        "last_prompt_tokens": 0,
-        "context_tokens": 0,
-        "context_length": null,
-        "config_context_length": null,
-        "context_source": null,
-        "compression_count": compression_count,
-        "avg_latency_s": null,
-        "tokens_per_s": null,
-        "last_turn_tokens": 0,
-        "rate_limit": null,
-        "active_subagents": 0,
-    })
 }
 
 /// Whether a settings/object key names a credential, so its string value
