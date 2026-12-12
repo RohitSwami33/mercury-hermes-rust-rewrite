@@ -1230,6 +1230,7 @@ fn member_session_effect(method: &str, params: &Value) -> bool {
         | "image.attach_bytes"
         | "image.detach"
         | "session.archive"
+        | "message.react"
         | "session.set_hidden"
         | "session.workspace.move"
         | "session.save"

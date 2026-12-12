@@ -351,7 +351,7 @@ impl Shared {
                 && params.get("request_id").is_none_or(|value| value.is_null()));
         if !peer.local_native
             && (changes || PRIVATE.contains(&method))
-            && !(peer.member.is_some() && matches!(method, "session.archive" | "session.branch_stored" | "session.delete" | "session.save" | "session.set_hidden" | "session.workspace.move" | "llm.oneshot"))
+            && !(peer.member.is_some() && matches!(method, "session.archive" | "session.branch_stored" | "session.delete" | "session.save" | "session.set_hidden" | "session.workspace.move" | "message.react" | "llm.oneshot"))
         {
             return Err(RpcError::new(4403, "permission_denied", "This needs the private profile client"));
         }
@@ -443,6 +443,7 @@ impl Shared {
             "session.set_hidden" => self.session_set_hidden(params).await,
             "session.workspace.move" => self.session_workspace_move(params, peer).await,
             "session.save" => self.session_save(params).await,
+            "message.react" => self.session_react(params, peer).await,
             "session.prune" => self.prune_sessions(params, peer).await,
             "session.most_recent" => {
                 let sessions = blocking(move || library.sessions(None)).await?;

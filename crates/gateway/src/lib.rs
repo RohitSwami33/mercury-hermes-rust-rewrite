@@ -4416,6 +4416,14 @@ fn transcript(sid: &str, history: &History, authority: Option<&Authority>) -> Ve
         let restored_at = authority.and_then(|authority| authority.restored_times.get(&turn_index).copied());
         messages.extend(turn_transcript(history, turn_index, &turn_id, receipt, restored_at, messages.len()));
     }
+    // Persisted emoji reactions ride their row (1-based ordinal, the row_id
+    // mapping above); rows without reactions stay byte-identical to before.
+    for (index, message) in messages.iter_mut().enumerate() {
+        let recorded = history.reactions(index as u64 + 1);
+        if !recorded.is_empty() {
+            message["reactions"] = json!(recorded);
+        }
+    }
     messages
 }
 

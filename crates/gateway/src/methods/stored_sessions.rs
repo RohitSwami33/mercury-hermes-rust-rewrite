@@ -1,5 +1,6 @@
 //! Stored-session verbs: `session.set_hidden`, `session.workspace.move`,
-//! `session.save`, `session.branch_stored`, and `session.undo`. The first
+//! `session.save`, `session.branch_stored`, `session.undo`, and
+//! `message.react`. The first
 //! three answer from the durable catalog first (a stored id needs no live
 //! agent); a live session, when one is open, follows the change.
 use super::*;
@@ -70,6 +71,46 @@ fn session_address(params: &Value, missing: &str) -> std::result::Result<String,
         (_, Some(key)) => Ok(key.to_owned()),
         _ => Err(RpcError::invalid(missing)),
     }
+}
+
+/// The transcript row a reaction targets: `row_id` (the 1-based ordinal the
+/// transcript emits: one prompt row per turn, then one row per entry) wins;
+/// otherwise the newest row with `newest_role`.
+fn reaction_target(
+    history: &mercury_engine::History,
+    row_id: Option<u64>,
+    newest_role: Option<&str>,
+) -> std::result::Result<u64, RpcError> {
+    fn entry_role(entry: &mercury_engine::Entry) -> &'static str {
+        match entry {
+            mercury_engine::Entry::User { .. } => "user",
+            mercury_engine::Entry::Assistant { .. } => "assistant",
+            mercury_engine::Entry::Tool { .. } => "tool",
+        }
+    }
+    if let Some(row_id) = row_id {
+        let total = history.turns.iter().map(|turn| 1 + turn.entries.len()).sum::<usize>() as u64;
+        if row_id > total {
+            return Err(RpcError::invalid("row_id out of range"));
+        }
+        return Ok(row_id);
+    }
+    let role = newest_role.ok_or_else(|| RpcError::invalid("row_id or newest_role is required"))?;
+    let mut ordinal = 0u64;
+    let mut newest = None;
+    for turn in &history.turns {
+        ordinal += 1;
+        if role == "user" {
+            newest = Some(ordinal);
+        }
+        for entry in &turn.entries {
+            ordinal += 1;
+            if entry_role(entry) == role {
+                newest = Some(ordinal);
+            }
+        }
+    }
+    newest.ok_or_else(|| RpcError::invalid(format!("no message with role {role}")))
 }
 
 /// Absolute-path validation shared with `session.cwd.set` and with
@@ -247,6 +288,96 @@ impl Shared {
             self.emit(&session, "session.info", info);
         }
         Ok(json!({"cwd": cwd, "branch": branch, "git_repo_root": root}))
+    }
+
+    /// `message.react`: set, replace, or clear one author's emoji reaction
+    /// on one transcript row, persisted with the chat. `row_id` names the row
+    /// directly (the transcript's 1-based ordinal); a not-yet-persisted live
+    /// message is named by `newest_role` instead. `emoji` null clears, and
+    /// the same emoji again retracts.
+    pub(super) async fn session_react(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
+        if params.as_object().is_none_or(|object| {
+            object.keys().any(|key| !matches!(key.as_str(), "session_id" | "profile" | "row_id" | "newest_role" | "emoji" | "author"))
+        }) {
+            return Err(RpcError::invalid("message.react accepts only session_id, profile, row_id, newest_role, emoji, and author"));
+        }
+        let target = required_string(params, "session_id")?.to_owned();
+        if target.trim().is_empty() {
+            return Err(RpcError::invalid("session_id is required"));
+        }
+        let row_id = match params.get("row_id") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(value.as_u64().filter(|row_id| *row_id >= 1)
+                .ok_or_else(|| RpcError::invalid("row_id must be a positive integer"))?),
+        };
+        let newest_role = match params.get("newest_role") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(match value.as_str() {
+                Some(role @ ("user" | "assistant" | "tool")) => role.to_owned(),
+                _ => return Err(RpcError::invalid("newest_role must be user, assistant, or tool")),
+            }),
+        };
+        let emoji = match params.get("emoji") {
+            None | Some(Value::Null) => None,
+            Some(value) => {
+                let emoji = value.as_str()
+                    .ok_or_else(|| RpcError::invalid("emoji must be a string or null"))?
+                    .trim();
+                if emoji.is_empty() || emoji.len() > 128 {
+                    return Err(RpcError::invalid("emoji must be 1-128 bytes"));
+                }
+                Some(emoji.to_owned())
+            }
+        };
+        let author = match params.get("author") {
+            None | Some(Value::Null) => mercury_engine::ReactionAuthor::User,
+            Some(Value::String(author)) if author == "user" => mercury_engine::ReactionAuthor::User,
+            Some(Value::String(author)) if author == "agent" => mercury_engine::ReactionAuthor::Agent,
+            Some(_) => return Err(RpcError::invalid("author must be user or agent")),
+        };
+        // A member reaction is their own; only the private profile client
+        // (the owner's own socket, like the agent's tool path) may record
+        // an agent-authored reaction.
+        if author == mercury_engine::ReactionAuthor::Agent && peer.member.is_some() {
+            return Err(crate::teams::denied());
+        }
+        let library = self.library.clone();
+        let named = target.clone();
+        let resolved = blocking(move || Ok(library.resolve_session_id(&named)?)).await?
+            .ok_or_else(|| not_found("session not found"))?;
+        let at = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+        // A live session reacts in its in-memory history and persists through
+        // its writer while the view lock is held, so no new turn can commit
+        // a stale history over the reaction in between.
+        if let Some(session) = self.sessions.lock().await.get(&resolved).cloned() {
+            let mut view = lock(&session.view);
+            if view.running {
+                return Err(RpcError::fenced(
+                    "session_busy",
+                    "Finish the turn before reacting",
+                    &view,
+                ));
+            }
+            let row_id = reaction_target(&view.history, row_id, newest_role.as_deref())?;
+            let recorded = view.history.set_reaction(row_id, author, emoji.as_deref(), at);
+            session.writer.save(&view.history).map_err(RpcError::internal)?;
+            drop(view);
+            self.emit(&session, "session.info", self.info(&session));
+            return Ok(json!({"row_id": row_id, "reactions": recorded}));
+        }
+        // Stored only: open the chat's own store (its file lock refuses a
+        // chat another process holds), react, and save it back.
+        let library = self.library.clone();
+        let stored_id = resolved.clone();
+        let (row_id, recorded) = tokio::task::spawn_blocking(move || -> std::result::Result<(u64, Vec<mercury_engine::Reaction>), RpcError> {
+            let summary = library.session(&stored_id).map_err(RpcError::internal)?;
+            let (store, mut history) = mercury_engine::ConversationWriter::open(&summary.directory).map_err(RpcError::internal)?;
+            let row_id = reaction_target(&history, row_id, newest_role.as_deref())?;
+            let recorded = history.set_reaction(row_id, author, emoji.as_deref(), at);
+            store.save(&history).map_err(RpcError::internal)?;
+            Ok((row_id, recorded))
+        }).await.map_err(|_| RpcError::internal("spawn_blocking failed"))??;
+        Ok(json!({"row_id": row_id, "reactions": recorded}))
     }
 
     /// `session.save`: render the export document (the `session.export` JSON

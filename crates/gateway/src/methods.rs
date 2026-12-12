@@ -64,6 +64,7 @@ pub(super) const METHODS: &[&str] = &[
     "mcp.servers.list",
     "mcp.servers.status",
     "mcp.servers.test",
+    "message.react",
     "model.options",
     "onboarding.set_run",
     "onboarding.skip",
@@ -159,7 +160,7 @@ pub(super) const METHODS: &[&str] = &[
 const PRIVATE: &[&str] = &[
     "session.search.rebuild",
     "profiles.configure", "profiles.create", "profiles.set_asset", "projects.add_folder", "projects.archive", "projects.create", "projects.delete", "projects.record_repos", "projects.remove_folder", "projects.set_active", "projects.set_primary", "projects.update", "rollback.restore", "spawn_tree.save",
-    "session.archive", "session.branch_stored", "session.context.refresh", "session.delete", "session.foreign.import", "session.foreign.list", "session.foreign.preview", "session.prune", "session.save", "session.set_hidden", "session.workspace.move", "llm.oneshot", "complete.path", "rollback.diff", "config.set", "tools.configure",
+    "session.archive", "session.branch_stored", "session.context.refresh", "session.delete", "session.foreign.import", "session.foreign.list", "session.foreign.preview", "session.prune", "session.save", "session.set_hidden", "session.workspace.move", "message.react", "llm.oneshot", "complete.path", "rollback.diff", "config.set", "tools.configure",
     "skill.curator.configure", "skill.curator.consolidate", "skill.curator.pause", "skill.curator.pin", "skill.curator.restore",
     "skill.curator.resume", "skill.curator.status", "skill.learning.graph",
     "learning.delete", "learning.detail", "learning.edit", "learning.frames",

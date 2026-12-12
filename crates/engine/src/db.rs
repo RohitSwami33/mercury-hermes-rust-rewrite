@@ -106,6 +106,16 @@ CREATE TABLE skill_curator (
 );
 ";
 
+/// Per-row emoji reactions for a chat (`message.react`), one JSON list per transcript row.
+const REACTIONS_SCHEMA: &str = "
+CREATE TABLE conversation_reactions (
+    conversation TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    row_id INTEGER NOT NULL,
+    body TEXT NOT NULL,
+    PRIMARY KEY (conversation, row_id)
+);
+";
+
 /// Copies of a managed skill's files at the revisions that changed them, for rolling back.
 const SKILL_FILES_SCHEMA: &str = "
 CREATE TABLE skill_revision_files (
@@ -169,6 +179,8 @@ pub fn open_existing(root: &Path) -> Result<Option<Connection>> {
         .context("Could not set up managed skill history")?;
     ensure_extension(&mut db, "skill_revision_files", SKILL_FILES_SCHEMA)
         .context("Could not set up managed skill history")?;
+    ensure_extension(&mut db, "conversation_reactions", REACTIONS_SCHEMA)
+        .context("Could not set up message reactions")?;
     Ok(Some(db))
 }
 
@@ -190,6 +202,8 @@ pub fn open(root: &Path) -> Result<Connection> {
         .context("Could not set up managed skill history")?;
     ensure_extension(&mut db, "skill_revision_files", SKILL_FILES_SCHEMA)
         .context("Could not set up managed skill history")?;
+    ensure_extension(&mut db, "conversation_reactions", REACTIONS_SCHEMA)
+        .context("Could not set up message reactions")?;
     Ok(db)
 }
 

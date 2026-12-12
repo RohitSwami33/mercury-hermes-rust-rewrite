@@ -100,6 +100,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "prompt.resolve_unknown" => on(Session, &["resolve_unknown_turn"]),
         "prompt.resume_parked" => on(Session, &["resume_parked_turn"]),
         "session.title" => on(Session, &["rename_session"]),
+        "message.react" => on(Session, &["react_to_message"]),
         "session.cwd.set" => on(Session, &["set_session_cwd"]),
         "session.mutate" => match params["operation"].as_str() {
             Some("rename") => on(Session, &["rename_session"]),
@@ -550,6 +551,9 @@ mod tests {
         let project = classify("project.facts", &json!({"cwd": "/tmp/x"})).unwrap();
         assert_eq!(project.target, Target::Profile);
         assert_eq!(project.actions, &["view_setup"]);
+        let reacted = classify("message.react", &json!({"session_id": "s", "row_id": 1, "emoji": "👍"})).unwrap();
+        assert_eq!(reacted.target, Target::Session);
+        assert_eq!(reacted.actions, &["react_to_message"]);
         let dropped = classify("input.detect_drop", &json!({"session_id": "s", "text": "x"})).unwrap();
         assert_eq!(dropped.target, Target::Session);
         assert_eq!(dropped.actions, &["attach_files"]);

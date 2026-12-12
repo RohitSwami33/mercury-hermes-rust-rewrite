@@ -175,6 +175,91 @@ async fn stored_branch_and_undo_follow_the_stored_parent() {
 }
 
 #[tokio::test]
+async fn message_react_sets_toggles_and_persists_on_stored_and_live_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+    let root = dir.path().join("data");
+    let library = Library::open(&root).unwrap();
+    let parent = library.create_session(None, Some("Reacted parent")).unwrap();
+    let mut history = mercury_engine::History::default();
+    for prompt in ["first question", "second question"] {
+        history.turns.push(mercury_engine::Turn {
+            message_times: vec![],
+            context: String::new(),
+            attachments: vec![],
+            prompt: prompt.to_owned(),
+            model: "fixture".to_owned(),
+            entries: vec![mercury_engine::Entry::Assistant { text: "answer".to_owned(), calls: vec![], continuation: None }],
+            status: mercury_engine::Status::Complete,
+        });
+    }
+    mercury_engine::restore_conversation(&parent.directory, serde_json::to_value(&history).unwrap()).unwrap();
+    drop(library);
+
+    let gateway = Gateway::start(GatewayConfig::new(&root, config)).await.unwrap();
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+    let sid = parent.id.as_str();
+    // Rows: 1 user, 2 assistant, 3 user, 4 assistant.
+
+    // Validation: selector, shapes, and the unknown-session verdict.
+    assert_eq!(call("message.react", json!({"emoji":"👍"})).await.unwrap_err().code, -32602);
+    assert_eq!(call("message.react", json!({"session_id":"missing-session","row_id":1,"emoji":"👍"})).await.unwrap_err().code, 4004);
+    assert!(call("message.react", json!({"session_id":sid,"emoji":"👍"})).await.unwrap_err().message.contains("row_id or newest_role"));
+    assert!(call("message.react", json!({"session_id":sid,"row_id":0,"emoji":"👍"})).await.unwrap_err().message.contains("positive integer"));
+    assert!(call("message.react", json!({"session_id":sid,"row_id":99,"emoji":"👍"})).await.unwrap_err().message.contains("out of range"));
+    assert!(call("message.react", json!({"session_id":sid,"row_id":1,"emoji":"  "})).await.unwrap_err().message.contains("emoji"));
+    assert!(call("message.react", json!({"session_id":sid,"row_id":1,"emoji":"👍","author":"bot"})).await.unwrap_err().message.contains("author"));
+    assert!(call("message.react", json!({"session_id":sid,"newest_role":"system","emoji":"👍"})).await.unwrap_err().message.contains("newest_role"));
+    assert!(call("message.react", json!({"session_id":sid,"row_id":1,"emoji":"👍","surprise":true})).await.unwrap_err().message.contains("accepts only"));
+
+    // Stored tier: newest_role names the newest assistant row; the reaction
+    // persists in the chat store, not only in this reply.
+    let reacted = call("message.react", json!({"session_id":sid,"newest_role":"assistant","emoji":"👍"})).await.unwrap();
+    assert_eq!(reacted["row_id"], 4);
+    assert_eq!(reacted["reactions"][0]["emoji"], "👍");
+    assert_eq!(reacted["reactions"][0]["author"], "user");
+    assert!(reacted["reactions"][0]["at"].is_number(), "{reacted:?}");
+    let saved = mercury_engine::read_history(&parent.directory).unwrap();
+    assert_eq!(saved.reactions(4).len(), 1);
+    assert_eq!(saved.reactions(4)[0].emoji, "👍");
+
+    // The same emoji again retracts; a different emoji replaces per author.
+    let cleared = call("message.react", json!({"session_id":sid,"row_id":4,"emoji":"👍"})).await.unwrap();
+    assert_eq!(cleared["reactions"], json!([]));
+    call("message.react", json!({"session_id":sid,"row_id":1,"emoji":"👀"})).await.unwrap();
+    let both = call("message.react", json!({"session_id":sid,"row_id":1,"emoji":"✅","author":"agent"})).await.unwrap();
+    assert_eq!(both["reactions"].as_array().unwrap().len(), 2);
+    // Emoji null clears only the named author.
+    let user_only = call("message.react", json!({"session_id":sid,"row_id":1,"emoji":null,"author":"agent"})).await.unwrap();
+    assert_eq!(user_only["reactions"].as_array().unwrap().len(), 1);
+    assert_eq!(user_only["reactions"][0]["author"], "user");
+
+    // Live tier: after resume the reaction lands in the open history, is
+    // saved through the writer, and rides its transcript row.
+    call("session.resume", json!({"session_id":sid})).await.unwrap();
+    let live = call("message.react", json!({"session_id":sid,"row_id":2,"emoji":"🎉"})).await.unwrap();
+    assert_eq!(live["row_id"], 2);
+    let saved = mercury_engine::read_history(&parent.directory).unwrap();
+    assert_eq!(saved.reactions(2).len(), 1);
+    assert_eq!(saved.reactions(2)[0].emoji, "🎉");
+    assert_eq!(saved.reactions(1).len(), 1, "the stored-tier reaction survives the live open");
+    let page = call("session.transcript", json!({"session_id":sid})).await.unwrap();
+    assert_eq!(page["messages"][1]["reactions"][0]["emoji"], "🎉");
+    assert_eq!(page["messages"][0]["reactions"][0]["emoji"], "👀");
+    assert!(page["messages"][3].get("reactions").is_none(), "unreacted rows carry no reactions key: {page:?}");
+
+    // A canonical non-local peer is refused like the stored-session writes,
+    // and places nothing.
+    let remote = peer(false);
+    let refused = shared.dispatch("message.react", &json!({"session_id":sid,"row_id":3,"emoji":"👍"}), &remote).await.unwrap_err();
+    assert_eq!(refused.code, 4403, "{refused:?}");
+    assert!(mercury_engine::read_history(&parent.directory).unwrap().reactions(3).is_empty());
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn branch_stored_cleans_up_the_child_when_the_cwd_move_fails() {
     let dir = tempfile::tempdir().unwrap();
     let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
