@@ -19,6 +19,7 @@ use std::{collections::BTreeMap, fs, path::{Component, Path, PathBuf}, process::
 mod provenance;
 mod python_packages;
 mod runtime;
+pub mod contract;
 pub mod updates;
 mod desktop;
 #[cfg(test)]
@@ -233,8 +234,54 @@ fn install_checked(root: &Path, entry: &CatalogEntry, expected: Option<&PluginSo
     check_update_source(&installed(root)?, &entry.name, &pin, expected)?;
     fs::create_dir_all(dir(root))?;
     let staging = tempfile::tempdir_in(dir(root))?;
-    checkout_pinned(staging.path(), &entry.repo, &pin.commit)?;
-    let mut source = staging.path().to_path_buf();
+    let source = checked_catalog_source(staging.path(), entry, &pin)?;
+    install_checkout(root, entry, &source, expected, install_python_dependencies)
+}
+
+/// The pinned package inspected during catalog review. Dropping it discards the temporary files.
+#[derive(Debug)]
+pub struct ReviewedCatalogPlugin {
+    profile: PathBuf,
+    entry: CatalogEntry,
+    checkout: tempfile::TempDir,
+    pub unavailable_desktop_areas: Option<String>,
+}
+
+impl ReviewedCatalogPlugin {
+    pub fn install(&self, root: &Path) -> Result<Installed> {
+        let home = root.canonicalize().context("The plugin profile no longer exists")?;
+        ensure!(home == self.profile, "This plugin was reviewed for a different profile");
+        let _profiles = lock_profile_plugin_install(&home)?;
+        install_checkout(&home, &self.entry, self.checkout.path(), None, install_python_dependencies)
+    }
+}
+
+/// Inspect the exact catalog pin without installing dependencies or publishing a plugin.
+pub fn review_catalog_plugin(root: &Path, entry: &CatalogEntry) -> Result<ReviewedCatalogPlugin> {
+    ensure!(valid_name(&entry.name), "That plugin name is not valid");
+    let pin = PluginSource::from_catalog(entry)?;
+    let profile = root.canonicalize().context("The plugin profile no longer exists")?;
+    PluginPolicy::read(&profile)?.check_source(&entry.name, &pin)?;
+    check_update_source(&installed(&profile)?, &entry.name, &pin, None)?;
+    let staging = tempfile::tempdir()?;
+    let source = checked_catalog_source(staging.path(), entry, &pin)?;
+    review_catalog_checkout(profile, entry.clone(), &source)
+}
+
+fn review_catalog_checkout(profile: PathBuf, entry: CatalogEntry, source: &Path) -> Result<ReviewedCatalogPlugin> {
+    let checkout = stage_tree(source, &std::env::temp_dir())?;
+    let package = read_package(checkout.path())?;
+    let pin = PluginSource::from_catalog(&entry)?;
+    PluginPolicy::read(&profile)?.check_candidate(&entry.name, &pin, &package.python_dependencies)?;
+    let unavailable_desktop_areas = desktop::parts(checkout.path()).and_then(|parts| {
+        (!parts.unsupported.is_empty()).then(|| parts.unsupported.into_iter().collect::<Vec<_>>().join(", "))
+    });
+    Ok(ReviewedCatalogPlugin { profile, entry, checkout, unavailable_desktop_areas })
+}
+
+fn checked_catalog_source(staging: &Path, entry: &CatalogEntry, pin: &PluginSource) -> Result<PathBuf> {
+    checkout_pinned(staging, &entry.repo, &pin.commit)?;
+    let mut source = staging.to_path_buf();
     for part in pin.subdir.split('/').filter(|part| !part.is_empty()) {
         source.push(part);
         let meta = fs::symlink_metadata(&source).context("The pinned plugin subdirectory is unavailable")?;
@@ -245,7 +292,7 @@ fn install_checked(root: &Path, entry: &CatalogEntry, expected: Option<&PluginSo
             ensure!(meta.file_attributes() & 0x400 == 0, "The pinned plugin subdirectory must not be a reparse point");
         }
     }
-    install_checkout(root, entry, &source, expected, install_python_dependencies)
+    Ok(source)
 }
 
 fn checkout_pinned(staging: &Path, repo: &str, sha: &str) -> Result<()> {
@@ -1543,6 +1590,25 @@ mod tests {
         assert!(valid_name("hermes_otel") && !valid_name("_hidden") && !valid_name("Hermes_Otel"));
     }
     #[test]
+    fn installing_rejects_a_missing_catalog_name() {
+        let profile = tempfile::tempdir().unwrap();
+        let error = install(profile.path(), &CatalogEntry::default()).unwrap_err();
+        assert!(error.to_string().contains("plugin name is not valid"), "{error}");
+    }
+
+    #[test]
+    fn a_review_requires_a_successful_pinned_checkout() {
+        let staging = tempfile::tempdir().unwrap();
+        let mut entry = CatalogEntry {
+            name: "fixture".into(), repo: "https://example.test/plugins".into(),
+            sha: "a".repeat(40), ..Default::default()
+        };
+        let pin = PluginSource::from_catalog(&entry).unwrap();
+        entry.repo = "./missing-fixture-repository".into();
+        assert!(checked_catalog_source(staging.path(), &entry, &pin).is_err());
+    }
+
+    #[test]
     fn stock_desktop_plugins_install_as_pages_or_say_what_mercury_cannot_show() {
         let dir = tempfile::tempdir().unwrap();
         let package = |name: &str, yaml: &str, desktop: Option<&str>, python: bool| {
@@ -1553,23 +1619,33 @@ mod tests {
             if python { fs::write(root.join("__init__.py"), "def register(ctx): pass\n").unwrap(); }
             root
         };
-        // A composer-only plugin, like the bundled Quick prompts: refused before anything installs.
+        let profile = dir.path().join("profile");
+        fs::create_dir(&profile).unwrap();
+        let review = |name: &str, source: &Path| {
+            review_catalog_checkout(profile.canonicalize().unwrap(), CatalogEntry {
+                name: name.to_owned(), repo: "https://example.test/fixtures/plugins".into(),
+                sha: "a".repeat(40), ..Default::default()
+            }, source)
+        };
+
         let composer = package("composer", "name: quick-prompts\nlabel: Quick prompts\nversion: 0.1.0\n",
             Some("ctx.register({ id: 'row', area: 'composer.top', render })\nctx.registerSettingsPage?.({ id: 'settings' })"), false);
-        let error = format!("{:#}", read_package(&composer).err().unwrap());
+        let error = format!("{:#}", review("quick-prompts", &composer).unwrap_err());
         assert!(error.contains("Quick prompts") && error.contains("composer.top") && error.contains("Nothing was installed"), "{error}");
         assert!(!error.contains("__init__.py"), "{error}");
 
-        // A standalone page installs with no server to run.
         let page = package("page", "name: page-kit\nversion: 1.0.0\n", Some("ctx.register({ area: ROUTES_AREA, render })"), false);
-        let read = read_package(&page).unwrap();
-        assert_eq!((read.name.as_str(), read.version.as_str()), ("page-kit", "1.0.0"));
-        assert!(read.servers.is_empty() && read.python_dependencies.is_empty());
-
-        // A backend with a composer part keeps its supported backend.
+        let reviewed_page = review("page-kit", &page).unwrap();
+        assert!(reviewed_page.unavailable_desktop_areas.is_none());
         let mixed = package("mixed", "name: mixed-kit\n", Some("ctx.register({ area: 'composer.top' })"), true);
-        assert_eq!(read_package(&mixed).unwrap().servers.keys().collect::<Vec<_>>(), ["python"]);
-
+        let reviewed_mixed = review("mixed-kit", &mixed).unwrap();
+        assert_eq!(reviewed_mixed.unavailable_desktop_areas.as_deref(), Some("composer.top"));
+        assert!(!super::dir(&profile).exists(), "review published an installation");
+        let other = tempfile::tempdir().unwrap();
+        assert!(reviewed_page.install(other.path()).unwrap_err().to_string().contains("different profile"));
+        let installed_page = reviewed_page.install(&profile).unwrap();
+        assert_eq!((installed_page.name.as_str(), installed_page.version.as_str()), ("page-kit", "1.0.0"));
+        assert!(installed_page.servers.is_empty());
         // With neither part, the missing Python entry point is still the reason.
         let neither = package("neither", "name: empty-kit\n", None, false);
         assert!(format!("{:#}", read_package(&neither).err().unwrap()).contains("__init__.py"));
@@ -1722,6 +1798,23 @@ def register(ctx):
         assert_eq!(crate::plugin_hooks::pre_tool_call(&mut live, &call(r#"{"command":"ls"}"#)).await, None);
         assert_eq!(crate::plugin_hooks::after_tool_call(&mut live, &call("{}"), "ok".into()).await, "ok [seen]");
         live[0].close().await;
+    }
+
+    /// A package that needs an interface this host does not have reports why: the host answers
+    /// the client instead of exiting, so the reason reaches `plugins.list` as the plugin's issue.
+    #[tokio::test]
+    async fn a_python_plugin_that_needs_an_unavailable_interface_reports_why() {
+        assert!(python_host().is_some(), "build hermes-python-host first (cargo test --workspace builds it)");
+        let root = tempfile::tempdir().unwrap();
+        shout_plugin(root.path(), "from agent.browser import Browse\n\ndef register(ctx):\n    pass\n");
+        let runtime = PluginRuntime::new(root.path().to_path_buf(), None);
+        let inventory = runtime.inventory().await;
+        let issue = inventory[0].issue.clone().unwrap_or_default();
+        assert!(issue.contains("agent.browser"), "names the module the package needs: {issue}");
+        assert!(issue.contains("hermes.plugin.sdk 1"), "names the contract and its version: {issue}");
+        assert!(issue.contains("browser_provider"), "names the class it declared unsupported: {issue}");
+        assert!(issue.contains("Stock modules available here"), "lists what the host does provide: {issue}");
+        runtime.close().await.unwrap();
     }
 
     #[cfg(windows)]

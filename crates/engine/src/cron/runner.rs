@@ -1,5 +1,5 @@
 use super::{Claim, Outcome, Store};
-use crate::{CancellationToken, Config, Entry, Event, Session, Status};
+use crate::{CancellationToken, Config, Entry, Event, Session, Status, Turn};
 use anyhow::{Result, ensure};
 use async_channel::Sender;
 use chrono::Utc;
@@ -121,20 +121,7 @@ async fn execute_inner(
         });
     };
     Ok(match &turn.status {
-        Status::Complete => Outcome::Completed {
-            output: turn
-                .entries
-                .iter()
-                .filter_map(|entry| {
-                    if let Entry::Assistant { text, .. } = entry {
-                        Some(text.as_str())
-                    } else {
-                        None
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-        },
+        Status::Complete => Outcome::Completed { output: assistant_output(turn) },
         Status::Interrupted => Outcome::Cancelled {
             reason: if inactivity {
                 "Stopped after ten minutes without activity"
@@ -150,4 +137,84 @@ async fn execute_inner(
             error: "Run ended without a terminal status".into(),
         },
     })
+}
+
+/// Collect delivery text from a completed agent turn. The transcript retains every entry.
+pub fn assistant_output(turn: &Turn) -> String {
+    let replies: Vec<_> = turn.entries.iter().filter_map(|entry| match entry {
+        Entry::Assistant { text, .. } => Some(text.as_str()),
+        _ => None,
+    }).collect();
+    if replies.iter().rev().find(|text| !text.trim().is_empty()).is_some_and(|text| quiet_reply(text)) {
+        return String::new();
+    }
+    replies.join("\n")
+}
+
+fn quiet_reply(text: &str) -> bool {
+    let text = text.trim();
+    if text.len() > 96 { return false; }
+    let text: String = text.chars().filter(|character| !matches!(character,
+        '\u{00ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' |
+        '\u{2060}'..='\u{2069}' | '\u{feff}'
+    )).collect();
+    let mut marker = text.trim();
+    if let Some(fenced) = marker.strip_prefix("```").and_then(|body| body.strip_suffix("```")) {
+        if let Some((_, body)) = fenced.split_once('\n') {
+            marker = body.trim();
+        }
+    }
+    while let Some(inline) = marker.strip_prefix('`').and_then(|body| body.strip_suffix('`')) {
+        marker = inline.trim();
+    }
+    let Some(inner) = marker.strip_prefix('[') else { return false };
+    let closed = inner.strip_suffix(']');
+    let token = closed.unwrap_or(inner).trim().to_ascii_uppercase();
+    matches!(token.as_str(), "SILENT" | "SLENT" | "SLIENT")
+        || (closed.is_none() && "SILENT".starts_with(&token))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delivery_text_uses_the_last_nonempty_assistant_reply() {
+        let mut turn = Turn {
+            attachments: vec![],
+            prompt: "scheduled prompt".into(),
+            context: String::new(),
+            model: "fixture".into(),
+            entries: vec![],
+            status: Status::Complete,
+            message_times: vec![],
+        };
+        for (replies, expected) in [
+            (["[SILENT]", "complete", ""], "[SILENT]\ncomplete\n"),
+            (["working", "[SILENT]", " "], ""),
+        ] {
+            turn.entries = replies.into_iter().map(|text| Entry::Assistant {
+                text: text.into(), calls: vec![], continuation: None,
+            }).collect();
+            assert_eq!(assistant_output(&turn), expected);
+        }
+    }
+
+    #[test]
+    fn a_quiet_reply_is_a_whole_marker_even_when_formatted_or_damaged() {
+        for quiet in [
+            "[SILENT]", "[ silent ]", "`[\u{200b}SILENT]`", "```text\n[SILENT]\n```",
+            "[SLENT]", "[SLIENT]", "[SIL", "[",
+        ] {
+            assert!(quiet_reply(quiet), "{quiet:?}");
+        }
+        for content in [
+            "", "[]", "[URGENT]", "[SILVER]", "[SLIENT] was typed by mistake",
+            "Example [SILENT]", "[SILENT]\nHere is the report", "```text\n[SILENT]\nReport content\n```",
+        ] {
+            assert!(!quiet_reply(content), "{content:?}");
+        }
+        assert!(quiet_reply(&format!("[{}SILENT]", " ".repeat(88))));
+        assert!(!quiet_reply(&format!("[{}SILENT]", " ".repeat(89))));
+    }
 }

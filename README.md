@@ -255,6 +255,8 @@ To approve Python dependencies, add a `dependency_approvals` entry for the revie
 
 A source revocation uses `{"kind":"source","repository":"https://github.com/example-org/example-plugin"}`. Add `commit` to restrict it to one revision across that repository's plugin packages. Write policy changes with an atomic file replacement or the engine's `plugins::write_policy` API. The gateway's `plugins.list` reports the policy and artifact status separately from the saved enabled preference.
 
+In the desktop catalog, open a plugin review and choose **Check compatibility**. Mercury inspects the pinned package in temporary storage. The review names unavailable Desktop contributions and offers installation when the package has a supported part.
+
 Reinstall a legacy plugin from a reviewed catalog pin to record its evidence. Back up any local source edits before reinstalling a drifted plugin. If a package moves to a new repository or subdirectory, review the new source and uninstall the old package before installing from the new pin.
 
 ## Build from source
@@ -308,7 +310,7 @@ cargo test --locked --workspace
 
 The packaging scripts are `scripts/package-macos.sh`, `scripts/package-linux.sh` and `scripts/package-windows.ps1`. Pushing a `v*` tag builds all three platforms and publishes them as a GitHub Release. Tags containing a hyphen (such as `v0.2.0-rc.1`) publish prereleases; other `v*` tags publish full releases.
 
-At 9:15 a.m. Pacific, the [daily prerelease workflow](.github/workflows/daily-prerelease.yml) publishes packages from the latest passing `main` build if there is a newer build to ship.
+The [prerelease workflow](.github/workflows/daily-prerelease.yml) is scheduled for 9:15 a.m. and 9:15 p.m. Pacific. It publishes packages from the latest passing `main` build if there is a newer build to ship.
 
 ## Layout
 

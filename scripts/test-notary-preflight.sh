@@ -14,7 +14,7 @@ cat >"$work/bin/xcrun" <<'EOF'
 echo xcrun >>"$CALLS"
 case $XCRUN_REPLY in
     ok) echo '{"history":[]}' ;;
-    401) echo 'Error: HTTP status code: 401. Unable to authenticate. Unauthenticated' >&2; exit 1 ;;
+    401) echo 'private output from the probe'; echo 'Error: HTTP status code: 401. Unable to authenticate. Unauthenticated' >&2; exit 1 ;;
     503) echo 'Error: HTTP status code: 503. Service Unavailable' >&2; exit 1 ;;
     offline) echo 'Error: The Internet connection appears to be offline. (NSURLErrorDomain -1009)' >&2; exit 1 ;;
     hang) exec sleep 10 ;;
@@ -32,6 +32,15 @@ done
 mv "$work/P-256.p8" "$work/key.p8"
 mv "$work/P-384.p8" "$work/wrong-curve.p8"
 printf -- '-----BEGIN PRIVATE KEY-----\nnot base64!\n-----END PRIVATE KEY-----\n' >"$work/garbled.p8"
+openssl pkcs8 -topk8 -nocrypt -in "$work/key.p8" -outform DER -out "$work/key.der"
+write_truncated_key() {
+    head -n 1 "$work/key.p8"
+    head -c "$1" "$work/key.der" | base64
+    tail -n 1 "$work/key.p8"
+}
+write_truncated_key 1 >"$work/lone-tag.p8"
+# Keep the P-256 algorithm header, then stop at the private-key field.
+write_truncated_key 28 >"$work/truncated.p8"
 
 # check <name> <expected exit> <expected text> <expected xcrun calls> [VAR=value ...] -- command...
 check() {
@@ -61,8 +70,10 @@ check "an unset setting fails before asking Apple" 1 "unset: NOTARY_ISSUER" "" N
 check "a missing key file fails" 1 "does not exist" "" NOTARY_KEY="$work/absent.p8" $preflight
 check "garbled base64 fails" 1 "not valid base64" "" NOTARY_KEY="$work/garbled.p8" $preflight
 check "a key on another curve fails" 1 "EC P-256" "" NOTARY_KEY="$work/wrong-curve.p8" $preflight
+check "a lone DER tag fails" 1 "EC P-256" "" NOTARY_KEY="$work/lone-tag.p8" $preflight
+check "a truncated P-256 key fails before the network probe" 1 "malformed PKCS#8" "" NOTARY_KEY="$work/truncated.p8" XCRUN_REPLY=offline $preflight
 check "the diagnostic never repeats notarytool's output" 1 "NOTARY_KEY_ID" xcrun XCRUN_REPLY=401 $preflight
-if grep -q 'Unable to authenticate' "$work/out"; then
+if grep -q -e 'Unable to authenticate' -e 'private output from the probe' "$work/out"; then
     echo "FAIL the 401 diagnostic repeated notarytool's output"; failures=$((failures + 1))
 fi
 

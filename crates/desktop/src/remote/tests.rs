@@ -264,11 +264,18 @@ async fn stock_profiles_share_the_dashboard_login_and_use_distinct_session_ids()
                             }
                         }
                         "prompt.submit" => {
-                            assert_eq!(params, &json!({"session_id":"live-old","text":"Hello"}));
+                            // The canonical handler refuses an admission with no idempotency key, so the
+                            // shape carries exactly one - the caller's own, or the one minted for it.
+                            assert_eq!(params.as_object().map(|input| input.len()), Some(3), "{params}");
+                            assert_eq!(params["session_id"], "live-old");
+                            assert_eq!(params["text"], "Hello");
+                            assert!(!params["submission_id"].as_str().unwrap_or_default().is_empty(), "{params}");
                             json!({"status":"streaming"})
                         }
                         "approval.respond" => {
-                            assert_eq!(params, &json!({"session_id":"live-old","choice":"once"}));
+                            // A canonical decision is named by `prompt_id` and fenced by its generation.
+                            assert_eq!(params, &json!({"session_id":"live-old","choice":"once",
+                                "prompt_id":"ui","execution_generation":3}));
                             json!({"ok":true})
                         }
                         method => panic!("unexpected method {method}"),
@@ -367,14 +374,71 @@ async fn each_stock_dialect_gets_the_payload_its_contract_declares() {
     let mut created = json!({"title":"New chat","source":"gui","request_id":"r","project_id":"p","generation_options":{}});
     conn.prepare_stock_request("session.create", &mut created).await.unwrap();
     assert_eq!(created, json!({"title":"New chat","source":"gui","request_id":"r","project_id":"p"}));
+    // A canonical admission must carry its idempotency key: the handler refuses a submit that has
+    // none with a bare `invalid_params`, even though the contract marks the key optional.
+    conn.remember_stock_session("saved", &json!({"session_id":"live"})).unwrap();
+    let mut submit = json!({"session_id":"saved","text":"Hello","submission_id":"send","client_model":"fixture"});
+    conn.prepare_stock_request("prompt.submit", &mut submit).await.unwrap();
+    assert_eq!(submit, json!({"session_id":"live","text":"Hello","submission_id":"send"}));
+    let mut upload = json!({"session_id":"saved","content_base64":"Zml4dHVyZQ==","filename":"image.png"});
+    conn.prepare_stock_request("image.attach_bytes", &mut upload).await.unwrap();
+    assert_eq!(upload, json!({"session_id":"live","content_base64":"Zml4dHVyZQ==","filename":"image.png"}));
+    let mut reasoning = json!({"session_id":"saved","key":"show_reasoning","value":"1"});
+    conn.prepare_stock_request("config.set", &mut reasoning).await.unwrap();
+    assert_eq!(reasoning, json!({"session_id":"live","key":"show_reasoning","value":"1"}));
+
+    let mut polling = json!({"session_id":"saved","key":"show_reasoning","value":"1"});
+    let original = polling.clone();
+    conn.prepare_stock_request_for("config.set", &mut polling, true).await.unwrap();
+    assert_eq!(polling, original);
+
+    let mut preferences = json!({"key":"theme","value":"dark"});
+    let original = preferences.clone();
+    conn.prepare_stock_request_for("config.set", &mut preferences, false).await.unwrap();
+    assert_eq!(preferences, original);
+    assert!(conn.uses_canonical_stock());
+    // A staged image rides the admission as {path, mime}; the polling contract declares no such key.
+    let mut images = json!({"session_id":"saved","text":"Hello","submission_id":"send",
+        "attachments":[{"path":"/srv/images/upload-1.png","mime":"image/png"}]});
+    conn.prepare_stock_request("prompt.submit", &mut images).await.unwrap();
+    assert_eq!(images["attachments"][0]["mime"], "image/png");
+    let mut unkeyed = json!({"session_id":"saved","text":"Hello"});
+    conn.prepare_stock_request("prompt.submit", &mut unkeyed).await.unwrap();
+    assert_eq!(unkeyed["session_id"], "live");
+    assert!(unkeyed["submission_id"].as_str().is_some_and(|key| key.starts_with("mercury-")),
+        "a canonical admission mints the key its handler requires");
+    // A decision names its prompt and carries the generation that fences it.
+    let mut decision = json!({"session_id":"saved","prompt_id":"ui","request_id":"ui","execution_generation":3,"choice":"once"});
+    conn.prepare_stock_request("approval.respond", &mut decision).await.unwrap();
+    assert_eq!(decision, json!({"session_id":"live","prompt_id":"ui","execution_generation":3,"choice":"once"}));
+    let mut stop = json!({"session_id":"saved","execution_generation":3});
+    conn.prepare_stock_request("session.interrupt", &mut stop).await.unwrap();
+    assert_eq!(stop, json!({"session_id":"live","execution_generation":3}));
     // The older polling contract: no `scope`/`query`, `idempotency_key`, no project.
     conn.legacy.store(true, Ordering::SeqCst);
+    assert!(!conn.uses_canonical_stock());
     let mut polling = list();
     conn.prepare_stock_request("session.list", &mut polling).await.unwrap();
     assert_eq!(polling, json!({"limit":1000}), "the polling dialect has no picker and pages to 1,000");
     let mut legacy = json!({"title":"New chat","source":"gui","request_id":"r","project_id":"p"});
     conn.prepare_stock_request("session.create", &mut legacy).await.unwrap();
     assert_eq!(legacy, json!({"title":"New chat","source":"gui","idempotency_key":"r"}));
+    // The polling contract declares none of the canonical admission keys: it refuses the
+    // idempotency key, names a prompt `request_id`, and takes no execution generation.
+    let mut polling_submit = json!({"session_id":"saved","text":"Hello","submission_id":"send"});
+    conn.prepare_stock_request("prompt.submit", &mut polling_submit).await.unwrap();
+    assert_eq!(polling_submit, json!({"session_id":"live","text":"Hello"}));
+    let mut polling_images = json!({"session_id":"saved","text":"Hello",
+        "attachments":[{"path":"/srv/images/upload-1.png","mime":"image/png"}]});
+    conn.prepare_stock_request("prompt.submit", &mut polling_images).await.unwrap();
+    assert!(polling_images.get("attachments").is_none(), "the polling contract declares no attachments");
+
+    let mut polling_decision = json!({"session_id":"saved","prompt_id":"ui","request_id":"ui","execution_generation":3,"choice":"once"});
+    conn.prepare_stock_request("approval.respond", &mut polling_decision).await.unwrap();
+    assert_eq!(polling_decision, json!({"session_id":"live","request_id":"ui","choice":"once"}));
+    let mut polling_stop = json!({"session_id":"saved","execution_generation":3});
+    conn.prepare_stock_request("session.interrupt", &mut polling_stop).await.unwrap();
+    assert_eq!(polling_stop, json!({"session_id":"live"}));
 }
 
 #[test]
@@ -1134,4 +1198,19 @@ async fn only_a_canonical_stock_listing_follows_a_cursor() {
     assert_eq!(listed["sessions"].as_array().unwrap().len(), 1);
     conn.close();
     server.abort();
+}
+
+#[tokio::test]
+async fn attaching_a_stock_session_reaches_the_gateway_instead_of_answering_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let stock = Connection::new(root.path().to_owned(), Route::Remote {
+        profile: None, origin: "http://127.0.0.1:1".into(), stock_base: Some("http://127.0.0.1:1".into()),
+        token: "fixture".into(), binding: "fixture".into(), tls_ca: None, tls_pin: None,
+    }, Config::default());
+    assert!(stock.is_stock());
+    let refused = stock.attach_session("saved").await;
+    assert!(refused.is_err(), "a stock attach asks the gateway, so an unreachable one fails: {refused:?}");
+
+    let local = Connection::new(root.path().to_owned(), Route::Local, Config::default());
+    assert!(local.attach_session("saved").await.is_ok(), "a local chat needs no attach");
 }

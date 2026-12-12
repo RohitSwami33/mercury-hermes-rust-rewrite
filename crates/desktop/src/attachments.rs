@@ -14,6 +14,8 @@ pub(super) enum Action {
     Choose,
     Selected(String, u64, Result<Option<PathBuf>, String>),
     Drop(PathBuf),
+    /// A clipboard image: `Drop` plus removing the temporary copy the paste wrote.
+    Pasted(PathBuf),
     Captured(String, u64, Result<Attachment, String>),
     Remove(usize),
 }
@@ -88,6 +90,26 @@ impl DraftFiles {
     }
 }
 
+/// The clipboard's image, written to a PNG the attachment pipeline captures like a picked file.
+/// `Ok(None)` when the clipboard holds no image (the composer then pastes its text).
+///
+/// An unusable clipboard (no display, a Wayland session without the data-control protocol) answers
+/// `Ok(None)` too, on purpose: Ctrl+V must not raise a banner where the text editor's own paste is
+/// still the right answer, and the editor pastes text without this function.
+#[cfg_attr(test, mutants::skip)]
+pub(super) fn clipboard_image() -> Result<Option<PathBuf>, String> {
+    let Ok(mut clipboard) = arboard::Clipboard::new() else { return Ok(None) };
+    let Ok(image) = clipboard.get_image() else { return Ok(None) };
+    let buffer = image::RgbaImage::from_raw(image.width as u32, image.height as u32, image.bytes.into_owned())
+        .ok_or("The clipboard image is malformed")?;
+    let mut file = tempfile::Builder::new().prefix("hermes-paste-").suffix(".png").tempfile()
+        .map_err(|error| format!("Could not create the pasted image: {error}"))?;
+    buffer.write_to(file.as_file_mut(), image::ImageFormat::Png)
+        .map_err(|error| format!("Could not save the pasted image: {error}"))?;
+    let (_, path) = file.keep().map_err(|error| format!("Could not keep the pasted image: {error}"))?;
+    Ok(Some(path))
+}
+
 pub(super) fn choose() -> Result<Option<PathBuf>, String> {
     crate::picker::choose("Attach a file",false)
 }
@@ -97,20 +119,22 @@ impl super::Hermes {
         use super::Message;
         use iced::Task;
         let Some(chat) = self.current.as_ref() else {
+            if let Action::Pasted(path) = action { let _ = std::fs::remove_file(path); }
             return Task::none();
         };
         let id = chat.id.clone();
         let directory = chat.directory.clone();
         let epoch = self.run_id;
-        if matches!(action, Action::Choose | Action::Drop(_))
+        if matches!(action, Action::Choose | Action::Drop(_) | Action::Pasted(_))
             && self.draft_files.archiving(&id, epoch)
         {
+            // A paste's copy is ours to remove: nothing will capture it now.
+            if let Action::Pasted(path) = &action { let _ = std::fs::remove_file(path); }
             self.note("Wait for this chat to finish archiving before adding an attachment.");
             return Task::none();
         }
         match action {
             Action::Choose => {
-                if self.chat.is_remote() { self.error("Remote gateway attachments are not supported yet."); return Task::none(); }
                 self.attach_menu = false;
                 // One picker at a time: a second would replace the marker that holds archiving.
                 if self.draft_files.picking(&id, epoch) { return Task::none(); }
@@ -137,7 +161,6 @@ impl super::Hermes {
                 }
             }
             Action::Drop(path) => {
-                if self.chat.is_remote() { self.error("Remote gateway attachments are not supported yet."); return Task::none(); }
                 if self.screen != super::Screen::Chat {
                     return Task::none();
                 }
@@ -150,6 +173,31 @@ impl super::Hermes {
                     async move {
                         tokio::task::spawn_blocking(move || {
                             Attachment::capture(&directory, &path).map_err(|e| format!("{e:#}"))
+                        })
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r)
+                    },
+                    move |result| Message::Attachment(Action::Captured(id.clone(), epoch, result)),
+                );
+            }
+            Action::Pasted(path) => {
+                if self.screen != super::Screen::Chat {
+                    let _ = std::fs::remove_file(path);
+                    return Task::none();
+                }
+                if self.draft_files.files.len() + self.draft_files.pending >= 8 {
+                    let _ = std::fs::remove_file(path);
+                    self.error("Attach up to eight files per message");
+                    return Task::none();
+                }
+                self.draft_files.pending += 1;
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            let captured = Attachment::capture(&directory, &path).map_err(|e| format!("{e:#}"));
+                            let _ = std::fs::remove_file(&path);
+                            captured
                         })
                         .await
                         .map_err(|e| e.to_string())
@@ -252,6 +300,78 @@ mod tests {
 
             let next = open_chat(&mut app, "Next chat");
             assert_eq!(app.current.as_ref().unwrap().id, next.id, "the finished capture cannot stall the next chat");
+        });
+    }
+
+    #[test]
+    fn a_pasted_image_counts_while_it_loads() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let _chat = open_chat(&mut app, "Paste counts");
+            let source = tempfile::tempdir().unwrap();
+            let path = source.path().join("paste.png");
+            fs::write(&path, b"png").unwrap();
+
+            let out = app.attachment_action(Action::Pasted(path.clone()));
+            assert!(iced_runtime::task::into_stream(out).is_some(), "a paste in the chat starts a capture");
+            assert_eq!(app.draft_files.pending, 1, "the capture is counted while it loads");
+        });
+    }
+
+    #[test]
+    fn a_paste_counts_the_attachments_already_waiting_against_the_limit() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let _chat = open_chat(&mut app, "Paste at the limit");
+            let source = tempfile::tempdir().unwrap();
+            let note = source.path().join("note.txt");
+            fs::write(&note, "note").unwrap();
+            // Completed files and pending captures share the eight-attachment limit.
+            let waiting = Attachment::capture(&app.current.as_ref().unwrap().directory, &note)
+                .expect("a text file staged into the chat's folder");
+            app.draft_files.files = vec![waiting];
+            app.draft_files.pending = 7;
+            let paste = source.path().join("paste.png");
+            fs::write(&paste, b"png").unwrap();
+
+            let out = app.attachment_action(Action::Pasted(paste.clone()));
+            assert!(iced_runtime::task::into_stream(out).is_none(), "a full message takes no more files");
+            assert!(!paste.exists(), "and the paste's copy is removed");
+            assert_eq!(app.draft_files.pending, 7, "nothing new is counted");
+        });
+    }
+
+    #[test]
+    fn a_paste_outside_the_chat_screen_is_dropped_with_its_copy() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let _chat = open_chat(&mut app, "Paste elsewhere");
+            app.screen = crate::Screen::Workspaces;
+            let source = tempfile::tempdir().unwrap();
+            let path = source.path().join("paste.png");
+            fs::write(&path, b"png").unwrap();
+
+            let out = app.attachment_action(Action::Pasted(path.clone()));
+            assert!(iced_runtime::task::into_stream(out).is_none(), "an attachment belongs to the chat screen");
+            assert!(!path.exists(), "and its copy is removed");
+            assert_eq!(app.draft_files.pending, 0);
+        });
+    }
+
+    #[test]
+    fn a_paste_while_archiving_is_dropped_and_its_copy_removed() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let chat = open_chat(&mut app, "Paste while archiving");
+            app.draft_files.archive_pending = Some((chat.id.clone(), app.run_id));
+            let source = tempfile::tempdir().unwrap();
+            let path = source.path().join("paste.png");
+            fs::write(&path, b"png").unwrap();
+
+            let out = app.attachment_action(Action::Pasted(path.clone()));
+            assert!(iced_runtime::task::into_stream(out).is_none(), "no capture starts while the chat archives");
+            assert!(!path.exists(), "the paste's copy is removed");
+            assert_eq!(app.draft_files.pending, 0);
         });
     }
 

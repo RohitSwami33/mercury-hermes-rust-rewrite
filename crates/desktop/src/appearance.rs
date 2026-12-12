@@ -1010,8 +1010,12 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
         grid.into()
     });
     let make_it_yours = make_it_yours(app);
+    // Settings only: onboarding shows the same panel above without this row.
+    let layout = row![column![text("Layout").size(13),text("Classic is the earlier Hermes desktop layout, without artwork. Choosing an artwork returns to the current one.").size(11).color(p.muted)].spacing(3).width(Fill),
+        row![layout_button("Current", false, app.artwork.is_none()), layout_button("Classic", true, app.artwork.is_none())].spacing(2)].spacing(16).align_y(Alignment::Center);
     let mut content=column![
         make_it_yours,
+        layout,
         rule::horizontal(1),
         text("Appearance").size(14).font(Font{weight:iced::font::Weight::Semibold,..font()}),
         text("Desktop-only. Mode is brightness; theme is palette and chat chrome.").size(12).color(p.muted),
@@ -1050,6 +1054,29 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
     .height(Fill)
     .into()
 }
+/// One side of the layout switch; `classic_now` says which layout is showing.
+fn layout_button(label: &'static str, classic: bool, classic_now: bool) -> Element<'static, Message> {
+    button(text(label).size(12))
+        .on_press(Message::PortalLayout { classic })
+        .padding([6, 10])
+        .style(layout_style(layout_showing(classic, classic_now)))
+        .into()
+}
+
+/// Whether the button for `classic` stands for the layout showing.
+fn layout_showing(classic: bool, classic_now: bool) -> bool { classic == classic_now }
+
+/// A text button, tinted with the accent while its layout is the one showing.
+fn layout_style(selected: bool) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
+    move |theme, status| {
+        let mut s = button::text(theme, status);
+        if selected {
+            s.background = Some(Color { a: 0.1, ..theme.palette().primary }.into());
+        }
+        s
+    }
+}
+
 fn mode_button(label: &'static str, mode: Mode, selected: Mode) -> Element<'static, Message> {
     button(text(label).size(12))
         .on_press(Message::Appearance(Action::Mode(mode)))

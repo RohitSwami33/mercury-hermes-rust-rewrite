@@ -155,6 +155,13 @@ fn migrate_token(root: &Path) -> Result<(), String> {
 }
 
 impl State {
+    /// Switch the agent a stock host's socket addresses. The caller rebuilds the route, which
+    /// reconnects and lists that agent's own chats.
+    pub fn select_agent(&mut self, profile: &str) {
+        if self.stock_profiles.iter().any(|candidate| candidate.name == profile) {
+            self.stock_profile = Some(profile.to_owned());
+        }
+    }
     pub fn stock_profile(&self) -> &str {
         self.stock_profile.as_deref().unwrap_or("default")
     }
@@ -980,6 +987,18 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selecting_an_agent_keeps_the_one_the_host_serves() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut state = State::load(directory.path());
+        state.stock_profiles = vec![super::super::remote::StockProfile { name: "worker".into(), model: None }];
+
+        state.select_agent("worker");
+        assert_eq!(state.stock_profile(), "worker", "a served agent becomes the selection");
+        state.select_agent("absent");
+        assert_eq!(state.stock_profile(), "worker", "an agent the host does not serve is not selected");
+    }
 
     #[test]
     fn changing_the_mode_address_or_credential_resets_stock_profile_selection() {

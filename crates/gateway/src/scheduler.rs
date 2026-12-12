@@ -395,6 +395,10 @@ async fn run(shared: Arc<Shared>, store: Store, claim: Claim) -> Result<()> {
     let _active = ActiveRunGuard::register(shared.clone(), claim.run.id.clone());
     if let Some(delivery) = claim.run.delivery.as_ref().filter(|delivery| delivery.status == DeliveryStatus::Pending) {
         if shared.shutdown.is_cancelled() { return Ok(()); }
+        if delivery.route == "inbox" {
+            store.publish_inbox_delivery(&claim.run.id, chrono::Utc::now())?;
+            return Ok(());
+        }
         let notification = shared.messaging.notify_route(
             &delivery.route,
             &("cron", &claim.run.id),
@@ -521,7 +525,7 @@ async fn run(shared: Arc<Shared>, store: Store, claim: Claim) -> Result<()> {
     let turn = finished.turn;
     let mut outcome = match &turn {
         Some(turn) => match &turn.status {
-            hermes_engine::Status::Complete => Outcome::Completed { output: turn.entries.iter().filter_map(|entry| if let hermes_engine::Entry::Assistant { text, .. } = entry { Some(text.as_str()) } else { None }).collect::<Vec<_>>().join("\n") },
+            hermes_engine::Status::Complete => Outcome::Completed { output: cron::assistant_output(turn) },
             hermes_engine::Status::Interrupted => Outcome::Cancelled { reason: "Stopped by the user".into() },
             hermes_engine::Status::Failed(error) => Outcome::Failed { error: error.clone() },
             hermes_engine::Status::Running => Outcome::Failed { error: "Run ended without a terminal status".into() },
@@ -557,6 +561,9 @@ async fn run(shared: Arc<Shared>, store: Store, claim: Claim) -> Result<()> {
     match (outcome, delivery) {
         (Outcome::Completed { output }, Some(delivery)) => {
             store.finish_gateway_publication(&claim, output, delivery, now)
+        }
+        (Outcome::Completed { output }, None) if claim.job.delivers_to_inbox() && !output.trim().is_empty() => {
+            store.finish_gateway_inbox(&claim, output, now).map(|_| ())
         }
         (outcome, _) => store.finish(&claim, outcome, now),
     }
@@ -652,7 +659,9 @@ mod tests {
             let body = stream::once(async move { Ok::<_, Infallible>(Bytes::from(chunk)) }).chain(stream::pending());
             return ([(header::CONTENT_TYPE, "text/event-stream")], Body::from_stream(body)).into_response();
         }
-        ([(header::CONTENT_TYPE, "text/event-stream")], "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n").into_response()
+        let content = if last["content"] == "quiet" { "`[SILENT]`" } else { "done" };
+        let chunk = json!({"choices":[{"index":0,"delta":{"content":content},"finish_reason":"stop"}]});
+        ([(header::CONTENT_TYPE, "text/event-stream")], format!("data: {chunk}\n\n")).into_response()
     }
 
     #[test]
@@ -802,6 +811,36 @@ mod tests {
         assert_eq!(library.session(&run_chat).unwrap().project_id, None, "not filed under the default project");
         assert_eq!(gateway.shared.library.workspace_for_session(&run_chat).unwrap(), None);
         assert_eq!(session.settings.lock().unwrap().cwd.as_deref(), Some(job_folder.canonicalize().unwrap().as_path()));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_quiet_agent_run_keeps_its_transcript_and_skips_channel_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gateway, server) = isolated_gateway(dir.path()).await;
+        let store = &gateway.shared.scheduler;
+        for (prompt, expected) in [("quiet", ""), ("scheduled", "done")] {
+            let job = store.create(cron::Draft {
+                prompt: prompt.into(), deliver: format!("channel:route-{}", "a".repeat(64)), paused: true,
+                ..Default::default()
+            }, chrono::Utc::now()).unwrap();
+            let claim = store.claim_gateway_now(&job.id, prompt, chrono::Utc::now()).unwrap();
+            run(gateway.shared.clone(), store.clone(), claim).await.unwrap();
+            let result = store.runs(&job.id).unwrap().pop().unwrap();
+            assert_eq!(result.status, RunStatus::Completed);
+            assert_eq!(result.output, expected);
+            if expected.is_empty() {
+                assert!(result.delivery.is_none());
+                let run_dir = gateway.shared.library.session_dir(result.gateway_session.as_deref().unwrap()).unwrap();
+                let record = read_record(&run_dir).unwrap();
+                assert!(record.history.turns[0].entries.iter().any(|entry| {
+                    matches!(entry, hermes_engine::Entry::Assistant { text, .. } if text == "`[SILENT]`")
+                }));
+            } else {
+                assert_eq!(result.delivery.unwrap().status, DeliveryStatus::MissingRoute);
+            }
+        }
+        gateway.shutdown().await.unwrap();
         server.abort();
     }
 

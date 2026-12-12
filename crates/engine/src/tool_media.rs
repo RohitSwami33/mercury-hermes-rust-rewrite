@@ -39,6 +39,10 @@ pub(crate) fn has_media(value: &Value) -> bool {
 }
 
 impl ToolContent {
+    pub(crate) fn has_image(&self) -> bool {
+        self.blocks.iter().any(|block| matches!(block, ToolBlock::Media { file } if file.media_type.starts_with("image/")))
+    }
+
     pub(crate) fn capture(
         value: &Value,
         session: &Path,
@@ -271,6 +275,7 @@ mod tests {
         };
         let (text, saved) = ToolContent::capture(&raw, home.path(), &settings).unwrap();
         assert!(!text.contains(&STANDARD.encode(&wav)));
+        assert!(!saved.has_image());
         let data = saved.parts(home.path()).unwrap();
         let chat = chat_messages(vec![
             json!({"role":"tool","tool_call_id":"one","content":text,"tool_media":data}),
@@ -288,5 +293,17 @@ mod tests {
         let responses = provider_parts(&data, Protocol::Responses);
         assert_eq!(responses[1]["type"], "input_file");
         assert_eq!(legacy_parts(&raw.to_string(), home.path()).unwrap(), data);
+    }
+
+    #[test]
+    fn captured_tool_image_requires_image_input() {
+        let home = tempfile::tempdir().unwrap();
+        let image = json!({"content":[{
+            "type":"image",
+            "mimeType":"image/png",
+            "data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        }]});
+        let (_, saved) = ToolContent::capture(&image, home.path(), &ProfileSettings::default()).unwrap();
+        assert!(saved.has_image());
     }
 }

@@ -49,6 +49,9 @@ wry = { version = "0.57.3", default-features = false, features = ["os-webview"] 
 raw-window-handle = "0.6"
 
 [dev-dependencies]
+# `#[cfg_attr(test, mutants::skip)]` marks code the tests can never reach: the clipboard is an OS
+# call, so a mutant of it cannot be told apart from the real thing in CI.
+mutants = "0.0.3"
 # Exercise the optional Warlock path in tests and mutation checks.
 hermes-desktop = { path = ".", features = ["warlock"] }
 hermes-cliproxyapi-plugin = { path = "../providers/cliproxyapi" }
@@ -87,5 +90,11 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 zbus = { version="5", default-features=false, features=["tokio"] }
 secret-service = { version = "=5.2.0", default-features = false, features = ["rt-tokio-crypto-rust"] }
 
+[target.'cfg(target_os = "macos")'.dependencies.arboard]
+version = "3"
+default-features = false
+features = ["image-data"]
+
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+arboard = { version = "3", default-features = false, features = ["image-data"] }

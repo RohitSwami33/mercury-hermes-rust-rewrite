@@ -411,7 +411,7 @@ impl Connection {
             reply => reply,
         }.map_err(|e| describe_error(method, &e))?;
         let result = match (method, asked_limit) {
-            ("session.list", Some(wanted)) if self.lists_canonically() =>
+            ("session.list", Some(wanted)) if self.uses_canonical_stock() =>
                 self.rest_of_stock_listing(result, &asked, wanted).await.map_err(|e| describe_error(method, &e))?,
             _ => result,
         };
@@ -422,8 +422,8 @@ impl Connection {
         }
         Ok(result)
     }
-    /// A stock gateway on the canonical dialect, the only one whose listing hands back a cursor.
-    fn lists_canonically(&self) -> bool {
+    /// The canonical stock dialect supports cursor listings and subscription-scoped image uploads.
+    pub(super) fn uses_canonical_stock(&self) -> bool {
         self.is_stock() && !self.legacy.load(Ordering::SeqCst)
     }
     /// The canonical gateway serves a stored listing at most 200 rows a call and hands back a
@@ -558,7 +558,10 @@ impl Connection {
                     input.remove("project_id");
                 }
             }
-            "prompt.submit" | "session.title" | "session.interrupt" | "file.attach" | "approval.respond" => {
+            method if matches!(method, "prompt.submit" | "session.title" | "session.interrupt"
+                | "file.attach" | "image.attach_bytes" | "approval.respond")
+                || (method == "config.set" && !legacy && params["key"] == "show_reasoning") =>
+            {
                 let stored = params["session_id"].as_str().ok_or("Missing stored session ID")?;
                 let runtime = match self.stock_runtime(stored, true) {
                     Some(runtime) => runtime,
@@ -568,11 +571,32 @@ impl Connection {
                 params["session_id"] = json!(runtime);
                 let input = params.as_object_mut().expect("session parameters form an object");
                 match method {
-                    "prompt.submit" => input.retain(|key, _| matches!(key.as_str(), "session_id" | "text" | "queued" | "surface")),
-                    "approval.respond" => { input.remove("prompt_id"); }
-                    _ => {}
+                    // The canonical handler refuses an admission that carries no idempotency key
+                    // (`prompt.submit` -> a bare `4001 invalid_params`), even though its contract marks
+                    // the key optional; the polling contract does not declare the key at all, so only
+                    // the canonical shape keeps one - minted when the caller sent none.
+                    "prompt.submit" => {
+                        let key = input.remove("submission_id");
+                        // `attachments` is the canonical admission's staged-image list; the polling
+                        // contract declares no such key, so the legacy shape still drops it.
+                        input.retain(|key, _| matches!(key.as_str(), "session_id" | "text" | "queued" | "surface")
+                            || (!legacy && key == "attachments"));
+                        if !legacy {
+                            input.insert("submission_id".into(),
+                                key.unwrap_or_else(|| json!(format!("mercury-{}", uuid::Uuid::new_v4()))));
+                        }
+                    }
+                    // A decision names its prompt `prompt_id` and is fenced by `execution_generation` on
+                    // the canonical contract; the polling one names it `request_id` and takes neither.
+                    "approval.respond" if !legacy =>
+                        input.retain(|key, _| matches!(key.as_str(), "session_id" | "prompt_id" | "execution_generation" | "choice")),
+                    "approval.respond" =>
+                        input.retain(|key, _| matches!(key.as_str(), "session_id" | "request_id" | "choice" | "all" | "reason")),
+                    // A Stop is fenced by the canonical generation; the polling contract takes none.
+                    "session.interrupt" if !legacy =>
+                        input.retain(|key, _| matches!(key.as_str(), "session_id" | "execution_generation")),
+                    _ => { input.remove("execution_generation"); }
                 }
-                input.remove("execution_generation");
             }
             _ => {}
         }
@@ -588,6 +612,11 @@ impl Connection {
             && let Some(input) = params.as_object_mut() {
             input.insert("profile".into(), json!(profile));
         }
+    }
+    /// Make sure this socket holds *sid*, so a call the gateway scopes to a subscription (an
+    /// upload) is not refused after a reconnect. No-op for a route that is not stock.
+    pub async fn attach_session(&self, sid: &str) -> Result<(), String> {
+        if self.is_stock() { self.resume(sid, false).await.map(|_| ()) } else { Ok(()) }
     }
     pub async fn request_reason(&self, method: &str, params: Value) -> Result<Value, (String, Option<String>)> {
         self.connect().await.map_err(|error| (error, None))?;
@@ -805,6 +834,9 @@ impl Connection {
                                             kind,
                                             "message.start"
                                                 | "message.delta"
+                                                | "reasoning.delta"
+                                                | "reasoning.available"
+                                                | "thinking.delta"
                                                 | "message.correction"
                                                 | "message.complete"
                                                 | "error"

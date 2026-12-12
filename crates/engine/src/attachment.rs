@@ -13,9 +13,11 @@ use std::{
 use tempfile::NamedTempFile;
 
 pub const MAX_ATTACHMENTS: usize = 8;
-const MAX_IMAGE: u64 = 4 * 1024 * 1024;
+pub const MAX_ATTACHMENT_BYTES: u64 = 4 * 1024 * 1024;
+// Including one extra byte lets the read detect growth after the metadata check.
+const ATTACHMENT_READ_LIMIT: u64 = MAX_ATTACHMENT_BYTES + 1;
 const MAX_TEXT: usize = 128 * 1024;
-const MAX_TOTAL: usize = 8 * 1024 * 1024;
+pub const MAX_ATTACHMENT_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Attachment {
@@ -93,7 +95,7 @@ impl Attachment {
         let file = fs::File::open(selected).context("Could not read the selected file")?;
         let meta = file.metadata()?;
         ensure!(
-            meta.is_file() && meta.len() <= MAX_IMAGE,
+            meta.is_file() && meta.len() <= MAX_ATTACHMENT_BYTES,
             "Attachments must be regular files of 4 MiB or smaller"
         );
         let name = selected
@@ -105,10 +107,9 @@ impl Attachment {
             !name.chars().any(char::is_control) && name.len() <= 1024,
             "Unsupported filename"
         );
-        let mut data = Vec::new();
-        file.take(MAX_IMAGE + 1).read_to_end(&mut data)?;
+        let data = read_attachment_bytes(file)?;
         ensure!(
-            data.len() as u64 <= MAX_IMAGE,
+            data.len() as u64 <= MAX_ATTACHMENT_BYTES,
             "Attachment grew past 4 MiB while reading"
         );
         Self::capture_bytes(session, name, &data)
@@ -117,15 +118,22 @@ impl Attachment {
     pub fn capture_data_url(session: &Path, name: String, url: &str) -> Result<Self> {
         let (header, encoded) = url.split_once(',').context("Invalid data URL")?;
         ensure!(header.starts_with("data:") && header.ends_with(";base64"), "Expected a base64 data URL");
-        ensure!(encoded.len() <= 4 * (MAX_IMAGE as usize).div_ceil(3), "File exceeds the attachment limit");
+        ensure!(encoded.len() <= 4 * (MAX_ATTACHMENT_BYTES as usize).div_ceil(3), "File exceeds the attachment limit");
         let data = STANDARD.decode(encoded).context("Invalid attachment encoding")?;
         Self::capture_bytes(session, name, &data)
     }
 
     pub fn validate_bytes(name: &str, data: &[u8]) -> Result<&'static str> {
-        ensure!(data.len() <= MAX_IMAGE as usize, "Attachments must be 4 MiB or smaller");
+        ensure!(data.len() <= MAX_ATTACHMENT_BYTES as usize, "Attachments must be 4 MiB or smaller");
         ensure!(!name.is_empty() && name.len() <= 1024 && !name.chars().any(char::is_control), "Unsupported filename");
         media_type(data)
+    }
+
+    /// Read a source attachment with a bounded read and validate its filename and media.
+    pub fn read_validated(name: &str, file: impl Read) -> Result<Vec<u8>> {
+        let data = read_attachment_bytes(file)?;
+        Self::validate_bytes(name, &data)?;
+        Ok(data)
     }
 
     pub fn capture_bytes(session: &Path, name: String, data: &[u8]) -> Result<Self> {
@@ -134,7 +142,7 @@ impl Attachment {
     }
 
     pub(crate) fn capture_tool_media(session: &Path, mime: &str, data: &[u8]) -> Result<Self> {
-        ensure!(data.len() <= MAX_IMAGE as usize && !data.is_empty(), "Invalid tool attachment size");
+        ensure!(data.len() <= MAX_ATTACHMENT_BYTES as usize && !data.is_empty(), "Invalid tool attachment size");
         ensure!(tool_type(data)? == mime, "Tool attachment does not match its media type");
         let extension = match mime {
             "application/pdf" => "pdf", "audio/mpeg" => "mp3", "audio/wav" => "wav",
@@ -185,14 +193,11 @@ impl Attachment {
         let meta = fs::symlink_metadata(&path).context("An attached file snapshot is missing")?;
         ensure!(
             meta.file_type().is_file()
-                && meta.len() <= MAX_IMAGE
+                && meta.len() <= MAX_ATTACHMENT_BYTES
                 && meta.len() == self.bytes as u64,
             "Invalid attachment snapshot"
         );
-        let mut data = Vec::new();
-        fs::File::open(&path)?
-            .take(MAX_IMAGE + 1)
-            .read_to_end(&mut data)?;
+        let data = read_attachment_bytes(fs::File::open(&path)?)?;
         ensure!(
             hash(&data) == self.digest && identify(&data)? == self.media_type,
             "The saved attachment has changed"
@@ -217,7 +222,7 @@ impl Attachment {
         for (index, file) in files.enumerate() {
             ensure!(index < MAX_ATTACHMENTS, "Attach up to eight files per message");
             total = total.checked_add(file.bytes).context("Invalid attachment sizes")?;
-            ensure!(total <= MAX_TOTAL, "Combined attachments must be 8 MiB or smaller");
+            ensure!(total <= MAX_ATTACHMENT_TOTAL_BYTES, "Combined attachments must be 8 MiB or smaller");
         }
         Ok(())
     }
@@ -245,13 +250,17 @@ impl Attachment {
     }
 }
 
+fn read_attachment_bytes(file: impl Read) -> std::io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    file.take(ATTACHMENT_READ_LIMIT).read_to_end(&mut data)?;
+    Ok(data)
+}
+
 /// Whether a saved snapshot is a regular file holding exactly the content its name is the hash of.
 fn intact(path: &Path, key: &str) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else { return false };
-    let mut data = Vec::new();
-    meta.file_type().is_file() && meta.len() <= MAX_IMAGE
-        && fs::File::open(path).and_then(|file| file.take(MAX_IMAGE + 1).read_to_end(&mut data)).is_ok()
-        && hash(&data) == key
+    meta.file_type().is_file() && meta.len() <= MAX_ATTACHMENT_BYTES
+        && fs::File::open(path).and_then(read_attachment_bytes).is_ok_and(|data| hash(&data) == key)
 }
 
 pub(crate) fn anthropic_user_content(content: &Value) -> Result<Vec<Value>> {
@@ -311,5 +320,46 @@ mod tests {
         let path = attach().snapshot_path(dir.path()).unwrap();
         fs::write(&path, b"other").unwrap();
         assert_eq!(attach().data(dir.path()).unwrap(), b"notes", "the fresh copy replaced the changed one");
+    }
+
+    #[test]
+    fn a_snapshot_at_the_file_limit_is_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+        data.resize(MAX_ATTACHMENT_BYTES as usize, 0);
+        let source = dir.path().join("large.png");
+        fs::write(&source, &data).unwrap();
+        let attachment = Attachment::capture(dir.path(), &source).unwrap();
+        assert_eq!(attachment.data(dir.path()).unwrap(), data);
+        let path = attachment.snapshot_path(dir.path()).unwrap();
+        assert!(intact(&path, &attachment.digest));
+    }
+
+    #[test]
+    fn attachment_reads_keep_one_byte_beyond_the_file_limit() {
+        let source = std::io::repeat(b'x').take(MAX_ATTACHMENT_BYTES + 2);
+        assert_eq!(read_attachment_bytes(source).unwrap().len() as u64, MAX_ATTACHMENT_BYTES + 1);
+    }
+
+    #[test]
+    fn validated_attachment_reads_reject_growth_past_the_limit() {
+        let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+        data.resize(MAX_ATTACHMENT_BYTES as usize, 0);
+        assert_eq!(Attachment::read_validated("large.png", data.as_slice()).unwrap(), data);
+        data.push(0);
+        let error = Attachment::read_validated("large.png", data.as_slice()).unwrap_err();
+        assert_eq!(error.to_string(), "Attachments must be 4 MiB or smaller");
+    }
+
+    #[test]
+    fn attachment_groups_enforce_both_size_and_file_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let small = Attachment::capture_bytes(dir.path(), "notes.txt".into(), b"notes").unwrap();
+        let large = Attachment { bytes: MAX_ATTACHMENT_BYTES as usize, ..small.clone() };
+
+        assert!(Attachment::validate_set(&[large.clone(), large.clone()]).is_ok());
+        assert!(Attachment::validate_set(&[large.clone(), large, small.clone()]).is_err());
+        assert!(Attachment::validate_set(&vec![small.clone(); MAX_ATTACHMENTS]).is_ok());
+        assert!(Attachment::validate_set(&vec![small; MAX_ATTACHMENTS + 1]).is_err());
     }
 }

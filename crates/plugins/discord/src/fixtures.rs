@@ -738,6 +738,7 @@ async fn discord_verified_thread_receives_routine_and_signed_webhook_without_a_c
         .create_webhook(Webhook {
             name: "fixture-hook".into(),
             prompt: "Deploy notification".into(),
+            signature: hermes_library::webhooks::SignatureScheme::Github,
             deliver: destination.clone(),
             deliver_only: true,
             ..Default::default()

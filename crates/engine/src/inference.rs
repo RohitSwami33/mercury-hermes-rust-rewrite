@@ -3,13 +3,15 @@
 use crate::{
     Config, accounts,
     credentials::{EndpointStore, scope_for},
+    fallback::{Chain, ProviderRoutingPolicy, RequiredCapabilities, routes as fallback_routes},
     models::{GenerationOptions, NativeRoute},
     portal,
-    provider::Provider,
+    provider::{self, Provider},
+    settings::ProfileSettings,
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
-use std::path::Path;
+use std::{collections::HashSet, path::{Path, PathBuf}};
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct ModelIdentity {
@@ -193,15 +195,33 @@ impl TaskProvider {
     }
 
     async fn refreshed(&self) -> Result<Option<Provider>> {
-        let provider = self.provider.resolve_for_inference().await?;
+        match self.refreshed_checked().await {
+            Ok(provider) => Ok(provider),
+            Err(RefreshError::Auth(error) | RefreshError::RouteChanged(error)) => Err(error),
+        }
+    }
+
+    async fn refreshed_checked(&self) -> std::result::Result<Option<Provider>, RefreshError> {
+        let provider = self
+            .provider
+            .resolve_for_inference()
+            .await
+            .map_err(RefreshError::Auth)?;
         if let Some(provider) = &provider {
-            ensure!(
-                model_identity(provider.config())? == self.identity,
-                "The Hermes provider route changed after it was bound"
-            );
+            let current = model_identity(provider.config()).map_err(RefreshError::RouteChanged)?;
+            if current != self.identity {
+                return Err(RefreshError::RouteChanged(anyhow::anyhow!(
+                    "The Hermes provider route changed after it was bound"
+                )));
+            }
         }
         Ok(provider)
     }
+}
+
+enum RefreshError {
+    Auth(anyhow::Error),
+    RouteChanged(anyhow::Error),
 }
 
 fn model_identity(config: &Config) -> Result<ModelIdentity> {
@@ -221,7 +241,55 @@ pub struct StructuredTool<'a> {
     pub max_input_bytes: usize,
 }
 
-pub struct CompletionInference(TaskProvider);
+pub struct CompletionInference {
+    task: TaskProvider,
+    home: PathBuf,
+    allow_fallback: bool,
+    primary: Config,
+    options: GenerationOptions,
+    routing: ProviderRoutingPolicy,
+}
+
+macro_rules! run_structured {
+    ($self:expr, $tools:expr, $may_fallback:expr, |$provider:ident| $call:expr) => { async {
+        let (active_identity, first_error) = match $self.task.refreshed_checked().await {
+            Ok(refreshed) => {
+                let active = refreshed.as_ref().unwrap_or(&$self.task.provider);
+                let first = {
+                    let $provider = active;
+                    $call
+                };
+                match first {
+                    Ok(value) => return Ok((value, effective_identity(active))),
+                    Err(error) if !$may_fallback || !provider::can_fallback(&error) => return Err(error),
+                    Err(error) => (active.route_identity(), error),
+                }
+            }
+            Err(RefreshError::RouteChanged(error)) => return Err(error),
+            Err(RefreshError::Auth(error)) => ($self.task.provider.route_identity(), error),
+        };
+        let Some(mut chain) = $self.fallback_chain($tools) else {
+            return Err(first_error);
+        };
+        let mut tried = HashSet::from([active_identity]);
+        let mut last_error = first_error;
+        while let Some(next) = chain.next(&$self.home, &mut tried).await {
+            if next.validate_structured_options().is_err() {
+                continue;
+            }
+            let attempt = {
+                let $provider = &next;
+                $call
+            };
+            match attempt {
+                Ok(value) => return Ok((value, effective_identity(&next))),
+                Err(err) if $may_fallback && provider::can_fallback(&err) => last_error = err,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(chain.exhaustion_error(last_error))
+    }.await };
+}
 
 impl CompletionInference {
     pub async fn open(
@@ -252,22 +320,38 @@ impl CompletionInference {
         if options.session_id.is_empty() {
             options.session_id.clone_from(&route.session_id);
         }
+        let settings = ProfileSettings::load(home).unwrap_or_default();
+        let routing = settings.provider_routing.unwrap_or_default();
         let config = route.config;
         let wire = route.wire;
         options.reasoning_object =
             reqwest::Url::parse(&config.base_url)?.host_str() == Some("openrouter.ai");
+        options.openrouter_provider = routing.openrouter_provider_json(&config.model);
         options.validate()?;
-        let mut route = TaskProvider::open(config, options).await?;
-        route.provider = route.provider.with_model_route().await?.override_wire(wire)?;
-        if route.provider.config().kind == crate::ProviderKind::CliProxyApi {
-            route.identity = effective_identity(&route.provider);
+        let primary = config.clone();
+        let saved_options = options.clone();
+        let mut task = TaskProvider::open(config, options).await?;
+        task.provider = task.provider.with_model_route().await?.override_wire(wire)?;
+        if task.provider.config().kind == crate::ProviderKind::CliProxyApi {
+            task.identity = effective_identity(&task.provider);
         }
-        route.provider.validate_structured_options()?;
-        Ok(Self(route))
+        task.provider.validate_structured_options()?;
+        Ok(Self {
+            task,
+            home: home.to_path_buf(),
+            allow_fallback: *target == InferenceTarget::Chat,
+            primary,
+            options: saved_options,
+            routing,
+        })
     }
 
     pub fn route(&self) -> &ModelIdentity {
-        &self.0.identity
+        &self.task.identity
+    }
+
+    pub fn classification(&self) -> crate::fallback::RouteClassification {
+        self.task.provider.classify()
     }
 
     /// Check whether the saved endpoint still resolves to this completion's configuration.
@@ -278,7 +362,30 @@ impl CompletionInference {
         model: Option<&str>,
     ) -> Result<bool> {
         let current = InferenceTarget::Endpoint(id.to_owned()).resolve(home, None, model)?;
-        Ok(&current.config == self.0.provider.config() && current.group == self.0.provider.options().provider_group)
+        Ok(&current.config == self.task.provider.config() && current.group == self.task.provider.options().provider_group)
+    }
+
+    fn fallback_chain(&self, tools: bool) -> Option<Chain> {
+        if !self.allow_fallback {
+            return None;
+        }
+        let settings = ProfileSettings::load(&self.home).unwrap_or_default();
+        let routes = fallback_routes(&self.home, &settings, false);
+        if routes.is_empty() {
+            return None;
+        }
+        let routing = settings.provider_routing.unwrap_or_else(|| self.routing.clone());
+        let required = RequiredCapabilities {
+            tools,
+            images: false,
+            reasoning: self.options.requires_reasoning(),
+            structured_output: true,
+        };
+        Some(
+            Chain::new(self.primary.clone(), self.options.clone(), routes)
+                .with_policy(routing)
+                .with_required(required),
+        )
     }
 
     pub async fn complete_json(
@@ -288,13 +395,21 @@ impl CompletionInference {
         name: &str,
         schema: &Value,
     ) -> Result<Value> {
-        let refreshed = self.0.refreshed().await?;
-        refreshed
-            .as_ref()
-            .unwrap_or(&self.0.provider)
-            .complete_json(system, input, name, schema)
-            .await
+        self.complete_json_with_route(system, input, name, schema).await.map(|(value, _)| value)
     }
+
+    pub(crate) async fn complete_json_with_route(
+        &self,
+        system: &str,
+        input: &str,
+        name: &str,
+        schema: &Value,
+    ) -> Result<(Value, ModelIdentity)> {
+        run_structured!(self, false, true, |provider| {
+            provider.complete_json(system, input, name, schema).await
+        })
+    }
+
     pub async fn complete_json_with_tool(
         &self,
         system: &str,
@@ -304,12 +419,16 @@ impl CompletionInference {
         tool: StructuredTool<'_>,
         run: &mut dyn FnMut(Value) -> Result<Value>,
     ) -> Result<Value> {
-        let refreshed = self.0.refreshed().await?;
-        refreshed
-            .as_ref()
-            .unwrap_or(&self.0.provider)
-            .complete_json_with_tool(system, input, name, schema, tool, run)
-            .await
+        let tool_invoked = std::sync::atomic::AtomicBool::new(false);
+        let mut tracked = |args: Value| {
+            tool_invoked.store(true, std::sync::atomic::Ordering::Relaxed);
+            run(args)
+        };
+        run_structured!(self, true, !tool_invoked.load(std::sync::atomic::Ordering::Relaxed), |provider| {
+            provider
+                .complete_json_with_tool(system, input, name, schema, StructuredTool { ..tool }, &mut tracked)
+                .await
+        }).map(|(value, _)| value)
     }
 }
 

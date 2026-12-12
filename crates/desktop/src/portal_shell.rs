@@ -3,6 +3,19 @@
 //! card on the artwork holding the agent sidebar and the stage, a developer rail on the other side,
 //! and the status bar on the canvas under the card. Geometry is the Electron app's at 1rem = 16px.
 use super::*;
+/// The row for the agent this sidebar is on carries the marker, and no other row does.
+fn is_selected_agent(profile: &str, agent: &str) -> bool { profile == agent }
+
+/// What the agents control does: a stock host's profiles are its agents, so the control switches
+/// between them, and it is absent when the host serves none; a local app manages its own instead.
+fn agents_control(stock: bool, served: usize) -> Option<Message> {
+    match stock {
+        true if served > 0 => Some(Message::ToggleAgentsMenu),
+        true => None,
+        false => Some(Message::Navigate(Screen::Profiles)),
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn portal_sidebar_keeps_stock_profiles_separate_from_local_agents() {
@@ -40,6 +53,11 @@ fn portal_sidebar_keeps_stock_profiles_separate_from_local_agents() {
         assert_eq!(labels.iter().filter(|label| label.as_str() == "default").count(), 1);
         assert!(labels.contains(&"worker-model".to_owned()));
         assert!(!labels.contains(&"default-model".to_owned()));
+
+        app.agents_menu = true;
+        let menu = element_texts(app.portal_sidebar());
+        assert!(menu.contains(&"default-model".to_owned()), "open menu includes the selected profile");
+        app.agents_menu = false;
 
         gateway_oauth::save_stock_fixture_login(&root, dashboard);
         app.connections.config.mode = connections::Mode::Remote;
@@ -222,6 +240,177 @@ use crate::appearance::text;
 use iced::{Alignment, Border, Color, Fill, Font, Length, Padding, Shadow, Vector,
     widget::{button, column, container, mouse_area, row, scrollable, text_input, tooltip, Space}};
 use ui::{icon, medium, panel, quiet_button};
+
+#[cfg(test)]
+mod sidebar_click_tests {
+    use super::*;
+    use crate::interaction_tests::{element_texts, isolated_ui_test};
+
+    fn remote_app() -> (Hermes, remote::Route) {
+        let (mut app, _boot) = Hermes::new();
+        let root = app.library.as_ref().unwrap().root().to_owned();
+        app.connections.config.mode = connections::Mode::Remote;
+        let origin = "http://127.0.0.1:1";
+        app.connections.config.url = origin.into();
+        connections::save_test_token(&root, origin, "test-token").unwrap();
+        app.refresh_gateway_route();
+        let route = remote::Route::remote(&root, origin, "").unwrap();
+        (app, route)
+    }
+
+    fn chat(app: &Hermes, route: &remote::Route, id: &str, title: &str) -> SessionSummary {
+        let root = app.library.as_ref().unwrap().root().to_owned();
+        let key = route.view_key().unwrap();
+        remote::remote_summary(&root, &key, &serde_json::json!({"id": id, "title": title})).unwrap()
+    }
+
+    /// The row of the chat you just opened is the only way back to it: it must stay listed.
+    #[test]
+    fn opening_a_chat_from_the_list_keeps_its_row() {
+        isolated_ui_test(|| {
+            let (mut app, route) = remote_app();
+            let a = chat(&app, &route, "chat-a", "Chat A");
+            let b = chat(&app, &route, "chat-b", "Chat B");
+            app.sessions = vec![b.clone(), a.clone()];
+            app.open_gateway_chat(a.clone());
+            let shown = element_texts(app.portal_sidebar());
+            assert!(shown.iter().any(|text| text == "Chat A"), "the opened chat keeps its row: {shown:?}");
+            assert!(shown.iter().any(|text| text == "Chat B"), "the other chat is untouched: {shown:?}");
+        });
+    }
+
+    /// A listing that arrives without the open chat must not take the row away: the sidebar is the
+    /// only way back to the chat the window shows.
+    #[test]
+    fn a_folded_pinned_section_opens_for_a_search() {
+        isolated_ui_test(|| {
+            use crate::interaction_tests::element_texts;
+            let (mut app, route) = remote_app();
+            let mut pinned = chat(&app, &route, "chat-pinned", "Pinned chat");
+            pinned.pinned = true;
+            app.sessions = vec![pinned];
+            app.pinned_collapsed = true;
+            app.screen = Screen::Chat;
+
+            let shown = element_texts(app.portal_sidebar());
+            assert!(!shown.iter().any(|text| text == "Pinned chat"), "a folded section hides its chats: {shown:?}");
+
+            app.search = "pinned".into();
+            let shown = element_texts(app.portal_sidebar());
+            assert!(shown.iter().any(|text| text == "Pinned chat"), "a search opens the section: {shown:?}");
+        });
+    }
+
+    #[test]
+    fn the_agents_menu_lists_the_host_profiles_only_when_it_is_open_and_has_them() {
+        isolated_ui_test(|| {
+            use crate::interaction_tests::element_texts;
+            let (mut app, _boot) = remote_app();
+            app.connections.config.mode = connections::Mode::Cloud;
+            app.connections.stock_profiles = vec![crate::remote::StockProfile { name: "worker".into(), model: None }];
+            app.agents_menu = true;
+            app.screen = Screen::Chat;
+            let shown = element_texts(app.portal_sidebar());
+            assert!(shown.iter().any(|text| text == "worker"), "the menu lists the host's agent: {shown:?}");
+
+            app.connections.stock_profiles.clear();
+            let shown = element_texts(app.portal_sidebar());
+            assert!(!shown.iter().any(|text| text == "worker"), "no profiles, no entries: {shown:?}");
+        });
+    }
+
+    #[test]
+    fn only_the_agent_the_sidebar_is_on_is_marked() {
+        assert!(is_selected_agent("worker", "worker"));
+        assert!(!is_selected_agent("worker", "default"), "the agent not in use has no marker");
+        assert!(!is_selected_agent("default", "worker"));
+    }
+
+    #[test]
+    fn the_agents_control_switches_a_host_that_serves_agents_and_manages_a_local_one() {
+        // A stock host's profiles are this sidebar's agents, so the control switches agent - but
+        // only when the host serves at least one.
+        assert!(matches!(agents_control(true, 1), Some(Message::ToggleAgentsMenu)));
+        assert!(matches!(agents_control(true, 0), None), "a host with no agents has nothing to switch");
+        assert!(matches!(agents_control(false, 0), Some(Message::Navigate(Screen::Profiles))),
+            "a local app manages its own agents");
+    }
+
+    #[test]
+    fn the_open_chat_is_drawn_once_and_only_where_the_list_would_show_it() {
+        isolated_ui_test(|| {
+            use crate::interaction_tests::element_texts;
+            let (mut app, route) = remote_app();
+            let a = chat(&app, &route, "chat-a", "Chat A");
+            app.sessions = vec![a.clone()];
+            app.open_gateway_chat(a.clone());
+            app.screen = Screen::Chat;
+            let rows = element_texts(app.portal_sidebar()).into_iter().filter(|text| text == "Chat A").count();
+            assert_eq!(rows, 1, "a listed open chat is drawn once, not twice");
+
+            // A listing that omits the open chat is the case the fallback exists for; a search that
+            // is not empty still decides what the sidebar lists.
+            app.sessions = vec![];
+            app.search = "nothing matches this".into();
+            let shown = element_texts(app.portal_sidebar());
+            assert!(!shown.iter().any(|text| text == "Chat A"), "a search decides the list: {shown:?}");
+
+            app.search = String::new();
+            let shown = element_texts(app.portal_sidebar());
+            assert!(shown.iter().any(|text| text == "Chat A"), "the open chat is drawn when the search clears: {shown:?}");
+
+            app.archive_filter = ArchiveFilter::Archived;
+            let shown = element_texts(app.portal_sidebar());
+            assert!(!shown.iter().any(|text| text == "Chat A"), "the archived view keeps an unarchived chat out: {shown:?}");
+        });
+    }
+
+    #[test]
+    fn a_fresh_local_draft_is_not_drawn_when_the_listing_omits_it() {
+        isolated_ui_test(|| {
+            let (mut app, _boot) = crate::Hermes::new();
+            let draft = app.library.as_ref().unwrap().create_session(None, Some("Draft row")).unwrap();
+            app.open_gateway_chat(draft);
+            app.fresh_draft = true;
+            app.sessions = vec![];
+            app.screen = Screen::Chat;
+            let shown = element_texts(app.portal_sidebar());
+            assert!(!shown.iter().any(|text| text == "Draft row"),
+                "an unsent local draft keeps its row hidden: {shown:?}");
+        });
+    }
+
+    #[test]
+    fn the_open_chat_is_listed_even_when_the_listing_omits_it() {
+        isolated_ui_test(|| {
+            let (mut app, route) = remote_app();
+            let a = chat(&app, &route, "chat-a", "Chat A");
+            let b = chat(&app, &route, "chat-b", "Chat B");
+            app.open_gateway_chat(a.clone());
+            app.sessions = vec![b.clone()];
+            app.screen = Screen::Chat;
+            let shown = element_texts(app.portal_sidebar());
+            assert!(shown.iter().any(|text| text == "Chat A"), "the open chat keeps its row: {shown:?}");
+            assert!(shown.iter().any(|text| text == "Chat B"), "the listed one stays too: {shown:?}");
+        });
+    }
+
+    /// Clicking another chat in the list is the same path: the click target keeps its row.
+    #[test]
+    fn clicking_another_chat_keeps_both_rows() {
+        isolated_ui_test(|| {
+            let (mut app, route) = remote_app();
+            let a = chat(&app, &route, "chat-a", "Chat A");
+            let b = chat(&app, &route, "chat-b", "Chat B");
+            app.sessions = vec![b.clone(), a.clone()];
+            app.open_gateway_chat(a.clone());
+            let _ = app.update(Message::SelectChat(b.id.clone()));
+            let shown = element_texts(app.portal_sidebar());
+            assert!(shown.iter().any(|text| text == "Chat B"), "the clicked chat keeps its row: {shown:?}");
+            assert!(shown.iter().any(|text| text == "Chat A"), "the previous one comes back too: {shown:?}");
+        });
+    }
+}
 
 /// --portal-rail-width plus the gap to the frame: the global rail's column.
 #[cfg(test)]
@@ -542,10 +731,7 @@ impl Hermes {
         let stock = self.connections.config.mode == connections::Mode::Cloud
             || self.chat.connection().is_some_and(|conn| conn.is_stock());
         let agent = if stock { self.connections.stock_profile().to_owned() } else { profiles::current_name() };
-        let manage_agents = match stock {
-            true => None,
-            false => Some(Message::Navigate(Screen::Profiles)),
-        };
+        let manage_agents = agents_control(stock, self.connections.stock_profiles.len());
         // --portal-sidebar-action-key: a step above the action's own fill, so the caps read as keys.
         let keycap = |label: &'static str| container(text(label).size(11).color(muted)).width(20).height(20).center_x(20).center_y(20)
             .style(move |_| panel(roles::ink(dark, 0.10), 3.0, None));
@@ -562,8 +748,8 @@ impl Hermes {
             button(row![text("Agents").size(14).color(muted), icon("chevron-down", 11, muted)].spacing(6).align_y(Alignment::Center)).padding(0).style(button::text)
                 .on_press_maybe(manage_agents.clone()),
             Space::new().width(Fill),
-            tooltip(button(icon("ellipsis", 15, muted)).padding(3).style(quiet_button).on_press_maybe(manage_agents),
-                text(format!("Manage agents ({count})")).size(11), tooltip::Position::Bottom),
+            tooltip(button(icon("ellipsis", 15, muted)).padding(3).style(quiet_button).on_press_maybe(manage_agents.clone()),
+                text(if stock { format!("Switch agent ({count})") } else { format!("Manage agents ({count})") }).size(11), tooltip::Position::Bottom),
         ].spacing(8).align_y(Alignment::Center).padding([0, 8]);
 
         let connected = if stock { self.chat.connected() } else { self.library.is_some() && self.chat.ready };
@@ -581,7 +767,23 @@ impl Hermes {
                 .style(move |theme, status| { let mut s = iced::widget::text_input::default(theme, status); s.background = Color::TRANSPARENT.into(); s.border = Border::default(); s })]
                 .spacing(8).align_y(Alignment::Center)).padding([2, 12]));
         }
-        let visible: Vec<_> = self.sessions.iter().filter(|s| self.visible_session(s)).collect();
+        let mut visible: Vec<_> = self.sessions.iter().filter(|s| self.visible_session(s)).collect();
+        // The chat you are in is always in its own list. A listing can arrive without it (a scope
+        // filter, a row the host renamed or dropped), and it is the only way back to the chat the
+        // window is showing - so the row is drawn from the open chat, not only from the listing.
+        if self.screen == Screen::Chat
+            && self.search.trim().is_empty()
+            && let Some(current) = self.current.as_ref()
+                .filter(|current| current.roster_audience.is_none() && !visible.iter().any(|known| known.id == current.id))
+                .filter(|current| self.visible_session(current))
+                .filter(|current| match self.archive_filter {
+                    ArchiveFilter::Active => !current.archived,
+                    ArchiveFilter::Archived => current.archived,
+                    ArchiveFilter::All => true,
+                })
+        {
+            visible.insert(0, current);
+        }
         let now = chrono::Utc::now().timestamp_millis();
         // Pinned chats are a section of their own, above the agents (the official sidebar's Pinned).
         // While a search is active every match shows; the folds come back when it clears.
@@ -598,7 +800,23 @@ impl Hermes {
             }
             lists = lists.push(Space::new().height(14));
         }
-        lists = lists.push(agents_head).push(Space::new().height(8));
+        lists = lists.push(agents_head);
+        if self.agents_menu && stock && !self.connections.stock_profiles.is_empty() {
+            let mut menu = column![].spacing(1);
+            for profile in &self.connections.stock_profiles {
+                let selected = is_selected_agent(&profile.name, &agent);
+                let name = profile.name.clone();
+                let detail = profile.model.clone().unwrap_or_else(|| "default model".into());
+                menu = menu.push(button(row![
+                    container(if selected { icon("circle-filled", 7, muted) } else { text("").size(7) }).width(14).center_x(14),
+                    column![text(profile.name.clone()).size(12), text(detail).size(10).color(quiet)].spacing(1)
+                ].spacing(7).align_y(Alignment::Center).width(Fill))
+                    .on_press(Message::PickAgent(name)).padding([5, 8]).width(Fill).style(quiet_button));
+            }
+            lists = lists.push(container(menu).padding([2, 4]).width(Fill)
+                .style(move |_| panel(roles::ink(dark, 0.04), 5.0, Some(roles::ink(dark, 0.12)))));
+        }
+        lists = lists.push(Space::new().height(8));
 
         let mut chats = column![self.portal_chat_list(visible.iter().copied().filter(|s| !s.pinned).collect(), now, &self.search)].spacing(0);
         if visible.is_empty() {

@@ -10,6 +10,16 @@ use tokio_util::{io::StreamReader, sync::CancellationToken};
 #[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct Token(String);
+#[cfg(test)]
+#[test]
+fn bot_id_comes_from_a_positive_in_range_token_prefix() {
+    let suffix = "a".repeat(32);
+    for (prefix, expected) in [("42", Some(42)), ("0", None), ("9223372036854775808", None)] {
+        let token = Token::parse(&format!("{prefix}:{suffix}")).unwrap();
+        assert_eq!(token.bot_id(), expected);
+    }
+}
+
 impl Token {
     pub fn parse(value: &str) -> Result<Self, Error> {
         let value = value.trim();
@@ -28,6 +38,9 @@ impl Token {
             ));
         }
         Ok(Self(value.to_owned()))
+    }
+    pub fn bot_id(&self) -> Option<i64> {
+        self.0.split_once(':')?.0.parse().ok().filter(|id| *id > 0)
     }
     fn value(&self) -> &str {
         &self.0

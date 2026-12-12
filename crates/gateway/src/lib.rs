@@ -23,7 +23,7 @@ mod permissions;
 mod peer_routes;
 pub use permissions::{SessionGrant, SessionOperation};
 pub use peer_routes::{HostedRoomLease, PeerIdentity, SessionRoute};
-use permissions::Principal;
+use permissions::{EffectActor, EffectIdentity, Principal, Refusal};
 mod provider;
 mod provider_catalog;
 mod skill_commands;
@@ -568,6 +568,7 @@ impl Gateway {
             scheduler_notify: tokio::sync::Notify::new(),
             skill_curator: skill_curator::SkillCurator::new(),
             webhook_watches: Mutex::new(std::collections::HashSet::new()),
+            webhook_coalescer: Mutex::new(webhooks::Coalescer::default()),
         });
         let restored: Result<()> = async {
             shared.recover_queued().await?;
@@ -775,6 +776,7 @@ struct Shared {
     scheduler_notify: tokio::sync::Notify,
     skill_curator: skill_curator::SkillCurator,
     webhook_watches: Mutex<std::collections::HashSet<(String, String)>>,
+    webhook_coalescer: Mutex<webhooks::Coalescer>,
     // Drop the scheduler and other owned resources before the profile becomes available.
     _owner_lock: owner::ProfileLock,
     // Fields drop in declaration order. Notify shutdown only after releasing the lock.
@@ -832,6 +834,22 @@ impl Peer {
 
     fn scoped(&self) -> bool {
         self.grant().is_some()
+    }
+
+    /// The actor this connection speaks for. A peer route is never an operator,
+    /// and a member keeps its own account instead of borrowing the profile's.
+    fn effect_actor(&self) -> EffectActor {
+        if let Some(route) = self.peer_route() {
+            return EffectActor::Peer { actor: route.identity.actor.clone() };
+        }
+        if let Some(grant) = self.grant() {
+            return EffectActor::Scoped { actor: grant.actor.clone() };
+        }
+        let account = self.verified_identity.as_ref().map(|login| EffectActor::account(login.identity()));
+        if self.member.is_some() {
+            return EffectActor::Member { account: account.unwrap_or_default() };
+        }
+        EffectActor::operator(account)
     }
 
     fn subscribe(&self, session: &LiveSession, sid: &str) {
@@ -1084,6 +1102,9 @@ struct Approval {
     tool: Option<String>,
     expires_ms: i64,
     timeout: CancellationToken,
+    /// Who asked for the tool, on which profile, session, workspace and turn.
+    /// A settle must speak for that identity before the tool may run.
+    identity: Option<EffectIdentity>,
 }
 
 enum ApprovalAction {
@@ -1104,6 +1125,13 @@ impl Approval {
     fn tool_is_live(&self) -> bool {
         matches!(&self.action, ApprovalAction::Tool(answer) if !answer.is_closed())
             && self.expires_ms > chrono::Utc::now().timestamp_millis()
+    }
+
+    /// Whether this approval belongs to the given actor and turn.
+    fn settles(&self, settler: &EffectActor, profile: &str, session: &str, generation: u64) -> bool {
+        self.identity.as_ref().is_none_or(|identity| {
+            identity.admit_settlement(settler, profile, session, generation).is_ok()
+        })
     }
 
     fn decline(&self) {
@@ -1182,6 +1210,7 @@ impl Shared {
 
     async fn stop_services(&self) {
         self.shutdown.cancel();
+        self.webhook_coalescer.lock().await.abort_all();
         self.telegram.shutdown().await;
         self.messaging.shutdown().await;
         self.stop_turns().await;
@@ -1404,6 +1433,12 @@ impl Shared {
                     format!("Could not open session: {e:#}"),
                 )
             })?;
+        // Opening the engine now holds the same conversation lock as workspace remapping.
+        if matches!(&summary.source, hermes_library::SessionSource::Hermes { .. }) && settings.source != "scheduled"
+            && self.library.workspace_for_session(id).map_err(RpcError::internal)?.or_else(|| settings.cwd.clone()) != workspace
+        {
+            return Err(RpcError::new(4001, "session_busy", "The imported chat's workspace changed while opening. Open it again."));
+        }
         let processes = engine.enable_local_processes(id).map_err(RpcError::internal)?;
         let delegations = engine.delegation_controls();
         if operator_conversation(&summary, &settings) {
@@ -3065,6 +3100,7 @@ impl Shared {
         }
         let all = params["all"].as_bool() == Some(true);
         let session_id = lock(&session.summary).id.clone();
+        let settler = peer.effect_actor();
         let mut resolved = 0;
         let mut identity = Vec::new();
         {
@@ -3095,11 +3131,14 @@ impl Shared {
             } else if let Some(id) = requested {
                 vec![id.to_owned()]
             } else {
-                // "The pending approval" means a tool's: a draft review is answered only by id.
-                live_tool_approvals(&view.approvals).take(1).map(|(id, _)| id.clone()).collect()
+                // "The pending approval" means this actor's live tool approval; a draft
+                // review and another actor's request are answered only by id.
+                live_tool_approvals(&view.approvals)
+                    .find(|(_, approval)| approval.settles(&settler, &self.profile_id, &session_id, view.generation))
+                    .map(|(id, _)| id.clone()).into_iter().collect()
             };
             for id in ids {
-                if self.answer_tool_approval(&session, &session_id, &mut view, &id, choice == "once") {
+                if self.answer_tool_approval(&session, &session_id, &mut view, &id, choice == "once", &settler)? {
                     resolved += 1;
                     continue;
                 }
@@ -3598,6 +3637,8 @@ impl Shared {
         let feedback_stop = cancel.child_token();
         let _feedback_lifetime = feedback_stop.clone().drop_guard();
         let mut stream = TurnStream {
+            actor: admission.actor.clone().unwrap_or_else(|| EffectActor::producer("recovered")),
+            workspace: admission.workspace.clone(),
             first_tool_feedback: admission.channel.as_mut()
                 .and_then(|channel| channel.first_tool_feedback.take())
                 .map(|feedback| (feedback, feedback_stop.clone())),
@@ -4065,6 +4106,17 @@ impl Shared {
                 let session_id = lock(&session.summary).id.clone();
                 {
                     let mut view = lock(&session.view);
+                    let identity = view.authority.receipts.iter()
+                        .find(|receipt| receipt.id == stream.id)
+                        .and_then(|receipt| receipt.effect_identity(&self.profile_id, &session_id, view.authority.route.generation))
+                        .unwrap_or_else(|| EffectIdentity {
+                            profile: self.profile_id.clone(),
+                            session: session_id.clone(),
+                            workspace: stream.workspace.clone(),
+                            actor: stream.actor.clone(),
+                            execution_generation: view.generation,
+                            route_generation: Some(view.authority.route.generation),
+                        });
                     let payload = json!({"kind":"approval","prompt_id":id,"request_id":id,"execution_generation":view.generation,
                         "choices":["once","deny"],"allow_session":false,"allow_permanent":false,"tool_name":call.name,
                         "command":command,"description":"Approve this Rust tool call once?","timeout_s":300});
@@ -4076,6 +4128,7 @@ impl Shared {
                             tool,
                             expires_ms,
                             timeout: timeout.clone(),
+                            identity: Some(identity),
                         },
                     );
                     self.emit_locked(session, &session_id, &mut view, "approval.request", payload);
@@ -4116,6 +4169,9 @@ enum HostedTurnUncertainty {
 struct TurnStream {
     first_tool_feedback: Option<(messaging::FirstToolFeedback, CancellationToken)>,
     unattended: bool,
+    /// Carried from the admission so each approval names the actor that asked.
+    actor: EffectActor,
+    workspace: Option<String>,
     approval_context: Option<messaging::ToolApprovalContext>,
     id: String,
     segment: u64,

@@ -174,6 +174,8 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         | "session.search"
         | "session.search.rebuild"
         | "onboarding.state"
+        | "inbox.list"
+        | "inbox.read"
         | "free_tier.status"
         | "free_tier.provision"
         | "free_tier.ack_notice"
@@ -191,6 +193,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         | "skill.review.get"
         | "skill.review.list"
         | "skill.review.reject"
+        | "skill.rollback"
         // Bot-relay doors are Desktop/native plumbing over install-wide and
         // cross-profile stores with no member resource boundary; members get
         // neither discovery nor access (bot_delivery.list opens other

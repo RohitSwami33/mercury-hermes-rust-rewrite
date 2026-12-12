@@ -85,6 +85,8 @@ pub struct ProfileSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback_providers: Option<Vec<crate::fallback::FallbackProvider>>,
     pub delegation_fallback_providers: Option<Vec<crate::fallback::FallbackProvider>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_routing: Option<crate::fallback::ProviderRoutingPolicy>,
     pub delegation: crate::subagents::DelegationSettings,
     pub memory_provider: MemoryProvider,
     pub memory_provider_revision: u64,
@@ -184,7 +186,7 @@ impl Default for McpCallbackSettings {
 }
 
 impl Default for ProfileSettings {
-    fn default()->Self {Self {fallback_providers: None, delegation_fallback_providers: None, memory_provider: MemoryProvider::Auto, memory_provider_revision: 0, external_memory_connector: false, memory_embedding: None, memory_phy_perception_enabled: false, memory_ego_enabled: false, memory_persistent_agent: false, memory_shared_phylactery: None, memory_shared_project_rels: BTreeMap::new(), memory_context_enabled: true, checkpoints_enabled:false,checkpoint_max_snapshots:20,redact_secrets:true,clock_tools:true,terminal_tools:true,file_tools:true,skill_tools:true,memory_tool:true,mcp_tools:true, personality:"default".into(), timezone:String::new(), default_directory:None,
+    fn default()->Self {Self {fallback_providers: None, delegation_fallback_providers: None, provider_routing: None, memory_provider: MemoryProvider::Auto, memory_provider_revision: 0, external_memory_connector: false, memory_embedding: None, memory_phy_perception_enabled: false, memory_ego_enabled: false, memory_persistent_agent: false, memory_shared_phylactery: None, memory_shared_project_rels: BTreeMap::new(), memory_context_enabled: true, checkpoints_enabled:false,checkpoint_max_snapshots:20,redact_secrets:true,clock_tools:true,terminal_tools:true,file_tools:true,skill_tools:true,memory_tool:true,mcp_tools:true, personality:"default".into(), timezone:String::new(), default_directory:None,
         mcp_server_settings: BTreeMap::new(),
         warlock: None,
         memory_enabled:true,user_profile_enabled:true,memory_char_limit:crate::memory::DEFAULT_MEMORY_CHAR_LIMIT,
@@ -219,6 +221,9 @@ impl ProfileSettings {
         if let Some(routes) = &self.delegation_fallback_providers {
             crate::fallback::validate(routes)?;
         }
+        if let Some(routing) = &self.provider_routing {
+            routing.validate()?;
+        }
         self.delegation.validate()?;
         if let Some(warlock) = &self.warlock {
             ensure!(warlock.bundle.iter().chain(&warlock.consumer_presets).chain(&warlock.mcp_executable).all(|path| path.is_absolute()),
@@ -248,7 +253,7 @@ impl ProfileSettings {
             let mut current=serde_json::to_value(previous)?;
             let fields=current.as_object_mut().context("Invalid profile settings")?;
             for (key,value) in changes {
-                ensure!(!matches!(key.as_str(),"memory_provider_revision"|"settings_version") && (matches!(key.as_str(),"fallback_providers"|"delegation_fallback_providers") || fields.contains_key(key)),"Unknown profile setting {key}");
+                ensure!(!matches!(key.as_str(),"memory_provider_revision"|"settings_version") && (matches!(key.as_str(), "fallback_providers" | "provider_routing") || fields.contains_key(key)),"Unknown profile setting {key}");
                 fields.insert(key.clone(),value.clone());
             }
             let mut next:Self=serde_json::from_value(current)?;
@@ -262,7 +267,7 @@ impl ProfileSettings {
     /// Set one dotted key against the settings re-read inside the file lock, so
     /// sibling edits made concurrently are never overwritten by a stale copy.
     /// Supported fields omitted from the serialized settings while unset
-    /// (`fallback_providers`, `delegation_fallback_providers`) may be set first.
+    /// (`fallback_providers`, `provider_routing`) may be set first.
     pub fn update_dotted(root:&Path, key:&str, value:serde_json::Value)->Result<Self>{
         Self::update_locked(root, |previous| {
             let mut current=serde_json::to_value(previous)?;
@@ -283,7 +288,7 @@ impl ProfileSettings {
             };
             let fields=current.as_object_mut().context("Invalid profile settings")?;
             if path.is_empty() {
-                ensure!(fields.contains_key(top) || matches!(top,"fallback_providers"|"delegation_fallback_providers"),"Unknown config key {key}");
+                ensure!(fields.contains_key(top) || matches!(top,"fallback_providers"|"provider_routing"),"Unknown config key {key}");
                 fields.insert(top.to_owned(),value);
             } else {
                 if !fields.contains_key(top) { bail!("Unknown config key {key}"); }
@@ -303,17 +308,26 @@ impl ProfileSettings {
             if next.memory_provider != previous.memory_provider {
                 next.advance_memory_provider_revision()?;
             }
-            // Lax nested structs silently drop unknown fields on deserialize;
-            // verify the requested leaf (or every requested top-level key)
-            // actually survived the round-trip instead of reporting success.
+            // A typed setting may add defaults. No requested field may disappear,
+            // including fields inside map entries or lists of objects.
+            fn retained(want: &serde_json::Value, got: &serde_json::Value) -> bool {
+                use serde_json::Value;
+                match (want, got) {
+                    (Value::Object(fields), Value::Object(saved)) => fields.iter().all(|(k, v)| {
+                        saved.get(k).is_some_and(|value| retained(v, value))
+                    }),
+                    (Value::Array(items), Value::Array(saved)) => items.len() == saved.len()
+                        && items.iter().zip(saved).all(|(a, b)| retained(a, b)),
+                    _ => want == got,
+                }
+            }
             let serialized_next=serde_json::to_value(&next)?;
             let mut found=serialized_next.get(top);
             for segment in &path {
                 found=found.and_then(serde_json::Value::as_object).and_then(|fields| fields.get(*segment));
             }
             let valid=match (&expected,found) {
-                (serde_json::Value::Object(want),Some(serde_json::Value::Object(got))) if path.is_empty() =>
-                    want.keys().all(|field| got.contains_key(field)),
+                (_,Some(actual)) if path.is_empty() => retained(&expected,actual),
                 (_,Some(actual)) => actual==&expected,
                 (serde_json::Value::Null,None) => prior_present,
                 _=>false,
@@ -665,6 +679,25 @@ mod memory_provider_tests {
         let unknown = json!({"memory_provider": "typo"});
         assert!(ProfileSettings::update(profile.path(), unknown.as_object().unwrap()).is_err());
         assert_eq!(ProfileSettings::load(profile.path()).unwrap().memory_provider, MemoryProvider::Notes);
+    }
+
+    #[test]
+    fn top_level_updates_keep_defaults_but_reject_unrecognized_nested_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let update = |value| ProfileSettings::update_dotted(root.path(), "mcp_server_settings", value);
+        let good = json!({"https://example.org/mcp":{"sampling":{"enabled":true}}});
+        let prior = update(good).unwrap();
+        assert!(prior.mcp_server_settings["https://example.org/mcp"].sampling.enabled);
+        for value in [
+            json!({"https://example.org/mcp":{"sampling":{"enabled":false,"typo":null}}}),
+            json!({"https://example.org/mcp":{"wrong":true}}),
+        ] {
+            assert!(update(value).is_err());
+            assert_eq!(ProfileSettings::load(root.path()).unwrap().mcp_server_settings, prior.mcp_server_settings);
+        }
+        let routing = json!({"only":["vendor-a","vendor-b"]});
+        let next = ProfileSettings::update_dotted(root.path(), "provider_routing", routing.clone()).unwrap();
+        assert_eq!(json!(next.provider_routing), routing);
     }
 
     #[test]

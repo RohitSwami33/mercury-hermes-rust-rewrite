@@ -61,6 +61,9 @@ pub struct Model {
     pub supported_parameters: Vec<String>,
     #[serde(default)]
     pub free: bool,
+    /// True when catalog pricing explicitly sets both input and output costs to zero.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub advertised_free: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub group_metadata: BTreeMap<String, ModelMetadata>,
 }
@@ -396,6 +399,11 @@ pub struct GenerationOptions {
     #[serde(skip)]
     #[doc(hidden)]
     pub session_id: String,
+    /// OpenRouter `provider` routing preferences derived from the profile's `provider_routing`
+    /// policy. Runtime data only: never serialized or sent to non-OpenRouter endpoints.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub openrouter_provider: Option<serde_json::Value>,
 }
 impl Default for GenerationOptions {
     fn default() -> Self {
@@ -413,10 +421,15 @@ impl Default for GenerationOptions {
             reasoning_efforts: Vec::new(),
             zdr: true,
             session_id: String::new(),
+            openrouter_provider: None,
         }
     }
 }
 impl GenerationOptions {
+    pub(crate) fn requires_reasoning(&self) -> bool {
+        self.reasoning_effort.as_deref().is_some_and(|effort| !effort.eq_ignore_ascii_case("none"))
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.provider_group.as_deref().is_none_or(crate::cliproxyapi::valid_group),
@@ -904,6 +917,7 @@ fn catalog_entries(
             .filter(|api| api.len() < 64)
             .map(str::to_owned)
             .or_else(|| derive_supported_api(id, &supported_endpoints).map(str::to_owned));
+        let advertised_free = zero("prompt") && zero("completion");
         models.push(Model {
             id: id.into(),
             name: entry
@@ -942,7 +956,8 @@ fn catalog_entries(
                 .and_then(Value::as_u64),
             max_output_tokens,
             supported_parameters,
-            free: (zero("prompt") && zero("completion")) || id.to_ascii_lowercase().ends_with(":free"),
+            free: advertised_free || id.to_ascii_lowercase().ends_with(":free"),
+            advertised_free,
             ..Model::default()
         });
     }
@@ -1075,6 +1090,9 @@ mod tests {
         assert!(!free("completion-only"), "one non-zero price means paid");
         assert!(!free("paid"));
         assert!(!free("no-pricing"));
+        let explicit_price = |id: &str| models.iter().find(|model| model.id == id).unwrap().advertised_free;
+        assert!(explicit_price("both-zero"));
+        assert!(!explicit_price("some/model:free"));
         assert!(free("some/model:free"), "the :free suffix wins regardless of pricing");
     }
 
@@ -1216,6 +1234,9 @@ mod tests {
     #[test]
     fn picked_effort_reaches_the_request() {
         let high = GenerationOptions { reasoning_effort: Some("high".into()), ..Default::default() };
+        assert!(high.requires_reasoning());
+        assert!(!GenerationOptions { reasoning_effort: Some("None".into()), ..Default::default() }.requires_reasoning());
+        assert!(!GenerationOptions::default().requires_reasoning());
         assert_eq!(body(high.clone())["reasoning_effort"], "high");
         assert_eq!(body(GenerationOptions { reasoning_object: true, ..high })["reasoning"], json!({"effort": "high"}));
         // Ultra is clamped to the strongest wire level, and Thinking off disables reasoning.

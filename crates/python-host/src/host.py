@@ -1,6 +1,8 @@
 """Run the registrations and callbacks in one embedded Python plugin process."""
 
 import asyncio
+import copy
+import dis
 from contextvars import ContextVar
 import importlib.util
 import inspect
@@ -135,6 +137,131 @@ _MEMORY_METHODS = {
 }
 _BUILTIN_REFERENCES = {"diff", "staged", "file", "folder", "git", "url", "skill", "prompt"}
 
+# The published extension contract. `initialize` reports it before a plugin registers anything,
+# so a package can check what this host takes. crates/engine/src/plugins/contract.rs publishes
+# the same rows; a row changes here only together with a version bump there.
+_SDK_CONTRACT = {
+    "contract": "hermes.plugin.sdk",
+    "version": 1,
+    "classes": [
+        {"class": "tool", "status": "supported", "activation": "now",
+         "note": "register_tool: callable as soon as the activation is current; a chat that already saved its tool list offers it after its next prompt snapshot."},
+        {"class": "command", "status": "supported", "activation": "now",
+         "note": "register_command: a slash command resolved against the current activation."},
+        {"class": "hook", "status": "supported", "activation": "now",
+         "note": "register_hook: pre_tool_call, transform_tool_result, post_tool_call, on_session_end and on_session_delete."},
+        {"class": "system_prompt_section", "status": "supported", "activation": "next_session",
+         "note": "register_system_prompt_section: pinned into a chat's prompt at its next prompt snapshot, not the next turn."},
+        {"class": "context_reference", "status": "supported", "activation": "next_session",
+         "note": "register_context_reference: an @prefix:value expansion admitted at the chat's next prompt snapshot."},
+        {"class": "memory_provider", "status": "supported", "activation": "now",
+         "note": "register_memory_provider: opens one fresh provider per session for the selected plugin."},
+        {"class": "skill", "status": "supported", "activation": "reload",
+         "note": "A skills/ directory in the package joins the skill store when the profile reloads it."},
+        {"class": "mcp_server", "status": "supported", "activation": "reload",
+         "note": "mcp.json in an Agent Plugins v1 package is connected for every turn while enabled."},
+        {"class": "messaging_platform", "status": "accepted", "activation": "reload",
+         "note": "register_platform: stored and reported; this gateway does not start a native adapter for it."},
+        {"class": "model_provider", "status": "unsupported", "activation": "reload",
+         "note": "No register_model_provider: a plugin cannot add or replace a model endpoint."},
+        {"class": "terminal_provider", "status": "unsupported", "activation": "reload",
+         "note": "No terminal-provider interface: terminal tools belong to the profile's own runtime."},
+        {"class": "browser_provider", "status": "unsupported", "activation": "reload",
+         "note": "No browser/web/media provider interface: those tools come from the host's own bundles."},
+        {"class": "secret_store", "status": "unsupported", "activation": "reload",
+         "note": "No secret-store provider: agent.secret_scope only reads the profile's existing secrets."},
+        {"class": "cron", "status": "unsupported", "activation": "reload",
+         "note": "No scheduler interface: cron jobs are the profile's own routines, not plugin registrations."},
+        {"class": "delegation", "status": "unsupported", "activation": "reload",
+         "note": "No delegation interface: subagent work is driven by the profile's client, not a plugin."},
+        {"class": "desktop", "status": "unsupported", "activation": "reload",
+         "note": "No docked panes, themes, palette or composer contributions: a plugin page runs in the sandboxed web view."},
+    ],
+    "unsupported": ["model_provider", "terminal_provider", "browser_provider",
+                    "secret_store", "cron", "delegation", "desktop"],
+}
+# Roots of the stock Hermes package a plugin may import. Naming one in a compatibility result
+# tells an author the package targeted the upstream agent rather than this contract.
+_UPSTREAM_ROOTS = {"agent", "hermes_cli", "hermes_constants", "hermes_state"}
+class DuplicateContribution(ValueError):
+    def __init__(self, kind):
+        self.kind = kind
+
+
+def failure_note(exc, provided):
+    """Expose host-generated diagnostics without relaying plugin exception text."""
+    kind = type(exc)
+    if kind is ImportError or kind is ModuleNotFoundError:
+        return compatibility_note(exc, provided)
+    if kind is DuplicateContribution and isinstance(exc.kind, ContributionKind):
+        return f"Duplicate {exc.kind.value} contribution"
+    for builtin in (RuntimeError, ValueError, TypeError, NameError, AttributeError, OSError):
+        if kind is builtin:
+            return f"Plugin activation failed: {builtin.__name__}"
+    return "Plugin activation failed"
+
+
+# A plugin calling one of these asked for a class the contract declares unsupported, so the
+# describe reply names the class instead of the missing method.
+_UNSUPPORTED_REGISTRATIONS = {
+    "register_model_provider": "model_provider",
+    "register_model": "model_provider",
+    "register_terminal_provider": "terminal_provider",
+    "register_terminal": "terminal_provider",
+    "register_browser_provider": "browser_provider",
+    "register_browser": "browser_provider",
+    "register_secret_provider": "secret_store",
+    "register_secrets": "secret_store",
+    "register_cron_provider": "cron",
+    "register_delegation_provider": "delegation",
+    "register_desktop": "desktop",
+    "register_desktop_pane": "desktop",
+}
+
+
+def failed_import(exc):
+    """Read only names written in the import statement that actually failed."""
+    if exc.__traceback__ is None:
+        return None, None
+    code = dis.Bytecode.from_traceback(exc.__traceback__)
+    module = None
+    for instruction in code:
+        if instruction.offset > code.current_offset:
+            break
+        if instruction.opname == "IMPORT_NAME":
+            module = instruction.argval
+        if instruction.offset == code.current_offset:
+            if instruction.opname == "IMPORT_NAME":
+                return module, None
+            if instruction.opname == "IMPORT_FROM":
+                return module, instruction.argval
+            break
+    return None, None
+
+
+def compatibility_note(exc, provided):
+    """One actionable sentence for a package that needs an interface this host does not have."""
+    contract = _SDK_CONTRACT
+    module, symbol = failed_import(exc)
+    reason = "This plugin could not be imported."
+    if module and len(module) <= 200:
+        root = module.split(".")[0]
+        what = "the private upstream module" if root in _UPSTREAM_ROOTS else "the Python module"
+        if type(exc) is ModuleNotFoundError:
+            reason = f"This plugin requires {what} {module!r}, which the native host does not provide."
+        elif symbol and len(symbol) <= 128:
+            reason = f"This plugin cannot import name {symbol!r} from {module!r}."
+        else:
+            reason = f"This plugin could not import {module!r}."
+    accepted = [row["class"] for row in contract["classes"] if row["status"] != "unsupported"]
+    return (
+        f"{reason} {contract['contract']} {contract['version']} accepts "
+        f"{', '.join(accepted)}; it declares "
+        f"{', '.join(contract['unsupported'])} unsupported. Stock modules available here: "
+        f"{', '.join(provided) if provided else 'none'}. Target the contract, or run the plugin "
+        "through the installed Hermes agent."
+    )
+
 
 class ContributionKind(str, Enum):
     TOOL = "tool"
@@ -201,6 +328,7 @@ class _ProviderCollector:
     def __init__(self, host):
         self.plugin_id = host.plugin_id
         self.get_config = host.get_config
+        self.contract = copy.deepcopy(_SDK_CONTRACT)
         self.provider = None
         # A provider built during registration may keep the model services it was given.
         if hasattr(host, "llm"):
@@ -237,14 +365,25 @@ class PluginHost:
         self._module = None
         self._closed = False
         self._host_version = version
+        self._failure = None
+        # Readable during register(), before any of its own registrations exist.
+        self.contract = copy.deepcopy(_SDK_CONTRACT)
         if service is not None:
             self.llm = _Inference(service)
 
     def activate(self, plugin_dir):
         module_name = "".join(ch if ch.isascii() and ch.isalnum() else "_" for ch in self.plugin_id)
         self._module = f"hermes_plugins.{module_name}"
-        self._register = load(plugin_dir, module_name).register
-        call(self._register, (self,), {})
+        try:
+            self._register = load(plugin_dir, module_name).register
+            call(self._register, (self,), {})
+        except BaseException as exc:
+            provided = self._compat.provided() if self._compat is not None else []
+            raise RuntimeError(failure_note(exc, provided)) from exc
+
+    def fail(self, message):
+        """Keep serving so the client receives this instead of a bare host exit."""
+        self._failure = message
 
     def _track(self, kind, key, release):
         registration = PluginRegistration(self.plugin_id, kind, key, release)
@@ -256,7 +395,7 @@ class PluginHost:
 
     def _add(self, registry, kind, key, value):
         if key in registry:
-            raise ValueError(f"Duplicate {kind.value} contribution: {key}")
+            raise DuplicateContribution(kind)
         registry[key] = value
 
         def remove():
@@ -271,8 +410,10 @@ class PluginHost:
 
     def __getattr__(self, name):
         if name.startswith("register_"):
+            class_name = _UNSUPPORTED_REGISTRATIONS.get(name)
+
             def skipped(*args, **kwargs):
-                self._unsupported.add(name)
+                self._unsupported.add(f"class:{class_name}" if class_name is not None else name)
 
             return skipped
         raise AttributeError(f"PluginHost.{name} is unavailable")
@@ -562,12 +703,15 @@ class PluginHost:
     def _dispatch(self, method, params):
         if method == "hermes/unload":
             return self.close()
+        if self._failure is not None:
+            raise RuntimeError(self._failure)
         if self._closed:
             raise RuntimeError("Plugin activation has ended")
         if method == "initialize":
             return {"protocolVersion": params.get("protocolVersion", "2025-06-18"),
                     "capabilities": {"tools": {}, "experimental": {"hermes": {
                         "hooks": sorted({name for name, _ in self._hooks}),
+                        "contract": copy.deepcopy(_SDK_CONTRACT),
                     }}}, "serverInfo": {"name": self.plugin_id, "version": self._host_version}}
         if method == "ping":
             return {}
@@ -621,10 +765,12 @@ def start(plugin_dir, name, packages, home, compat, service, version):
     host = PluginHost(name, compat if home else None, service, version)
     try:
         host.activate(plugin_dir)
-    except BaseException:
+    except BaseException as exc:
+        # The activation is withdrawn, and the reason becomes this host's answer to the
+        # client: a process that only printed to stderr left that reason unread.
         with suppress(Exception):
             host.close()
-        raise
+        host.fail(str(exc))
     return host
 
 

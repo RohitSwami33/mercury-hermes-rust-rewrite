@@ -67,6 +67,13 @@ pub(super) struct MemberTurn {
     attachments: bool,
 }
 
+impl MemberTurn {
+    /// The verified account behind this member turn.
+    pub(super) fn account(&self) -> &auth::mercury::VerifiedIdentity {
+        &self.identity
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Save {
@@ -1092,7 +1099,7 @@ mod tests {
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 188);
+        assert_eq!(methods.len(), 191);
         assert!(!member_profile_read("profiles.configure"));
         assert!(member_profile_read("spawn_tree.list"));
         assert!(member_profile_read("spawn_tree.load"));
@@ -1112,8 +1119,8 @@ mod tests {
         }
         for method in [
             "delegation.list", "delegation.cancel",
-            "onboarding.state",
-            "skill.protect", "skill.review.approve", "skill.review.get", "skill.review.list",
+            "onboarding.state", "inbox.list", "inbox.read",
+            "skill.protect", "skill.rollback", "skill.review.approve", "skill.review.get", "skill.review.list",
             "skill.review.reject",
         ] {
             assert_eq!(

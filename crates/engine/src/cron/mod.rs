@@ -6,7 +6,7 @@ mod runner;
 mod schedule;
 mod script;
 mod store;
-pub use runner::{execute, prepare_job};
+pub use runner::{assistant_output, execute, prepare_job};
 pub use script::{Preflight, has_preflight, preflight, preflight_with_cancel};
 pub use schedule::{Schedule, instant, stamp};
 use serde::{Deserialize, Serialize};
@@ -71,7 +71,14 @@ fn scheduled() -> String {
 fn local() -> String {
     "local".into()
 }
+pub const INBOX_PREVIEW_CHARS: usize = 280;
+pub const INBOX_LIST_LIMIT: usize = 50;
+pub const INBOX_LIST_MAX: usize = 200;
+
 impl Job {
+    pub fn delivers_to_inbox(&self) -> bool {
+        self.deliver.eq_ignore_ascii_case("inbox")
+    }
     pub fn provider_pinned(&self) -> bool {
         self.provider.as_deref().is_some_and(|provider| !provider.is_empty())
             || self.extra.get("base_url").and_then(serde_json::Value::as_str).is_some_and(|base| !base.is_empty())
@@ -180,8 +187,36 @@ impl RunStatus {
 pub enum DeliveryStatus {
     Pending,
     Queued,
+    Delivered,
     Held,
     MissingRoute,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InboxItem {
+    pub id: String,
+    pub run_id: String,
+    pub job_id: String,
+    pub job_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routine_session_id: Option<String>,
+    pub delivered_at: String,
+    pub preview: String,
+    pub output: String,
+    #[serde(default = "yes")]
+    pub unread: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_at: Option<String>,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InboxPage {
+    pub items: Vec<InboxItem>,
+    pub unread_count: usize,
+    pub total_count: usize,
+    pub offset: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<usize>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RunDelivery {
