@@ -19,6 +19,10 @@ Run the app using [the platform instructions](../README.md#build-from-source). T
 | Local chat data | [Storage and concurrency](../crates/library/README.md#storage-and-concurrency) shows `mercury.db`, session attachments and draft files, and how older JSON files migrate. |
 | Backups | The desktop [backup screen](../crates/desktop/src/backup.rs) previews native backups before restoring them through [the library](../crates/library/src/native_backup.rs). A restored chat keeps each message's original send time, including across a later backup and restore. |
 
+## Choose an SSH profile
+
+In **Settings → Gateways → SSH**, leave **Remote profile** blank to use the remote machine's default selection. Enter a profile ID to launch that profile with the stock CLI's profile flag. An explicit **default** selects its default home. Both save actions check the name. The launch trims spaces and converts ASCII letters to lowercase. Use 1–64 ASCII letters, digits, hyphens or underscores, starting with a letter or digit. The CLI reserves **hermes**, **test**, **tmp**, **root** and **sudo**.
+
 ## Run independent MCP calls on one HTTP session
 
 In the calling profile's `agent-settings.json`, add the server's exact configured URL under `mcp_server_settings`. Enable overlap for an HTTP server whose tools can run independently and whose session runs without sampling or elicitation.
