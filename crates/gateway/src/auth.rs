@@ -309,6 +309,11 @@ struct Code {
     expires: Instant,
 }
 
+/// Failed sign-in attempts are throttled per window: password guesses and
+/// deployment-token guesses share the limit shape but keep separate counters.
+const LOGIN_ATTEMPT_LIMIT: usize = 10;
+const LOGIN_ATTEMPT_WINDOW: Duration = Duration::from_secs(60);
+
 #[derive(Default)]
 struct SignIns {
     browser: HashMap<String, LoginSession>,
@@ -317,6 +322,7 @@ struct SignIns {
     pending: HashMap<String, NativeRequest>,
     codes: HashMap<String, Code>,
     attempts: VecDeque<Instant>,
+    token_attempts: VecDeque<Instant>,
     mercury: HashMap<String, mercury::Challenge>,
     handoffs: HashMap<String, mercury::Handoff>,
     pending_members: HashMap<String, mercury::PendingMember>,
@@ -356,6 +362,51 @@ pub(super) struct Auth {
     oauth: mercury::OAuth,
     pub(super) teams: TeamsPolicy,
     sign_ins: StdMutex<SignIns>,
+}
+
+/// The dashboard session token must be 32-512 printable ASCII characters
+/// without spaces. Enforced in every mode: a token accepted locally today
+/// must not become a weak remote credential when the listener goes remote.
+fn validate_dashboard_session_token(token: &str) -> Result<()> {
+    ensure!(
+        (32..=512).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_graphic()),
+        "Invalid dashboard session token: requires 32-512 printable ASCII characters without spaces"
+    );
+    Ok(())
+}
+
+fn dashboard_token_from_file(path: &str) -> Result<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(
+            fs::metadata(path)
+                .context("Could not read dashboard session token file")?
+                .permissions()
+                .mode()
+                & 0o077
+                == 0,
+            "Dashboard session token file permissions must be private (chmod 600 {path})"
+        );
+    }
+    Ok(fs::read_to_string(path)
+        .context("Could not read dashboard session token file")?
+        .trim_start_matches('\u{feff}')
+        .trim()
+        .to_owned())
+}
+
+fn resolve_dashboard_token(raw: &str, local_token: &str) -> Result<String> {
+    let token = match raw.strip_prefix("file:") {
+        Some(path) => dashboard_token_from_file(path)?,
+        None => raw.to_owned(),
+    };
+    validate_dashboard_session_token(&token)?;
+    ensure!(
+        !same_secret(&token, local_token),
+        "Dashboard and native owner tokens must differ"
+    );
+    Ok(token)
 }
 
 impl Auth {
@@ -421,35 +472,7 @@ impl Auth {
             None
         } else {
             setting("HERMES_DASHBOARD_SESSION_TOKEN", None)
-                .map(|token| -> Result<String> {
-                    let token = match token.strip_prefix("file:") {
-                        Some(path) => fs::read_to_string(path)
-                            .context("Could not read dashboard session token file")?
-                            .trim_start_matches('\u{feff}')
-                            .trim()
-                            .to_owned(),
-                        None => token,
-                    };
-                    if allow_remote {
-                        ensure!(
-                            (32..=512).contains(&token.len())
-                                && token.bytes().all(|b| b.is_ascii_graphic()),
-                            "Invalid dashboard session token: remote mode requires 32-512 printable ASCII characters without spaces"
-                        );
-                    } else {
-                        ensure!(
-                            !token.is_empty()
-                                && token.len() <= 4096
-                                && token.bytes().all(|b| b.is_ascii_graphic()),
-                            "Invalid dashboard session token"
-                        );
-                    }
-                    ensure!(
-                        !same_secret(&token, local_token),
-                        "Dashboard and native owner tokens must differ"
-                    );
-                    Ok(token)
-                })
+                .map(|token| resolve_dashboard_token(&token, local_token))
                 .transpose()?
         };
         let password = Password::load(config.dashboard.basic_auth)?.map(Arc::new);
@@ -559,6 +582,34 @@ impl Auth {
         })
     }
 
+    fn token_attempts_throttled(&self) -> bool {
+        let mut sign_ins = lock(&self.sign_ins);
+        sign_ins
+            .token_attempts
+            .retain(|t| t.elapsed() < LOGIN_ATTEMPT_WINDOW);
+        sign_ins.token_attempts.len() >= LOGIN_ATTEMPT_LIMIT
+    }
+
+    fn record_token_attempt(&self) {
+        let mut sign_ins = lock(&self.sign_ins);
+        sign_ins
+            .token_attempts
+            .retain(|t| t.elapsed() < LOGIN_ATTEMPT_WINDOW);
+        if sign_ins.token_attempts.len() < LOGIN_ATTEMPT_LIMIT {
+            sign_ins.token_attempts.push_back(Instant::now());
+        }
+    }
+
+    fn clear_token_attempts(&self) {
+        lock(&self.sign_ins).token_attempts.clear();
+    }
+
+    fn native_session_access(&self, token: &str, audience: Audience) -> Option<Access> {
+        let sign_ins = lock(&self.sign_ins);
+        let session = sign_ins.native.get(token)?;
+        (session.audience == audience && session.live()).then(|| session.access())
+    }
+
     pub(super) fn authorize_stock_desktop_socket(
         &self,
         headers: &HeaderMap,
@@ -572,7 +623,18 @@ impl Auth {
         {
             return None;
         }
-        self.deployment_access(token)
+        if self.deployment_token.is_none() {
+            return None;
+        }
+        if let Some(access) = self.deployment_access(token) {
+            self.clear_token_attempts();
+            return Some(access);
+        }
+        if self.token_attempts_throttled() {
+            return None;
+        }
+        self.record_token_attempt();
+        None
     }
 
     pub(super) fn authorize(
@@ -609,10 +671,25 @@ impl Auth {
         if credentials == 1
             && let Some(token) = header_token(headers)
         {
-            if audience == Audience::Remote
-                && let Some(access) = self.deployment_access(token)
-            {
-                return Ok(access);
+            if audience == Audience::Remote && self.deployment_token.is_some() {
+                if let Some(access) = self.deployment_access(token) {
+                    self.clear_token_attempts();
+                    return Ok(access);
+                }
+                if headers.contains_key(header::AUTHORIZATION)
+                    && let Some(access) = self.native_session_access(token, audience)
+                {
+                    self.require_session(&access.identity)?;
+                    return Ok(access);
+                }
+                if self.token_attempts_throttled() {
+                    return Err(error(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "Too many authentication attempts. Try again shortly.",
+                    ));
+                }
+                self.record_token_attempt();
+                return Err(unauthorized());
             }
             if headers.contains_key(header::AUTHORIZATION)
                 && let Some(session) = lock(&self.sign_ins).native.get(token)
@@ -1228,9 +1305,9 @@ pub(super) async fn password_login(
         let mut sign_ins = lock(&auth.sign_ins);
         sign_ins
             .attempts
-            .retain(|t| t.elapsed() < Duration::from_secs(60));
+            .retain(|t| t.elapsed() < LOGIN_ATTEMPT_WINDOW);
         // The actual peer is the local proxy. A forwarded address cannot bypass this limit.
-        if sign_ins.attempts.len() >= 10 {
+        if sign_ins.attempts.len() >= LOGIN_ATTEMPT_LIMIT {
             return error(
                 StatusCode::TOO_MANY_REQUESTS,
                 "Too many login attempts. Try again shortly.",
@@ -1790,6 +1867,152 @@ mod remote_tests {
             .expect("deployment token authenticates a remote peer");
         assert_eq!(access.audience, Audience::Remote);
         assert_eq!(access.identity.provider, "session-token");
+    }
+
+    #[test]
+    fn deployment_token_guesses_are_throttled_and_success_clears_them() {
+        let auth = auth(true, Some(DEPLOYMENT_TOKEN));
+        let wrong = headers("192.168.1.10:6969", Some("guessed-token-0123456789abcdef"));
+        for _ in 0..LOGIN_ATTEMPT_LIMIT {
+            assert_eq!(
+                status(auth.authorize(LOCAL_TOKEN, loopback(), &wrong, remote_peer())),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        assert_eq!(
+            status(auth.authorize(LOCAL_TOKEN, loopback(), &wrong, remote_peer())),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        // A correct token still authenticates and clears the counter, so a
+        // burst of guesses cannot lock the legitimate operator out.
+        auth.authorize(
+            LOCAL_TOKEN,
+            loopback(),
+            &headers("192.168.1.10:6969", Some(DEPLOYMENT_TOKEN)),
+            remote_peer(),
+        )
+        .expect("deployment token authenticates after failed guesses");
+        assert_eq!(
+            status(auth.authorize(LOCAL_TOKEN, loopback(), &wrong, remote_peer())),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[test]
+    fn token_throttle_expires_with_the_window_without_sleeping() {
+        let auth = auth(true, Some(DEPLOYMENT_TOKEN));
+        let wrong = headers("192.168.1.10:6969", Some("guessed-token-0123456789abcdef"));
+        {
+            let mut sign_ins = lock(&auth.sign_ins);
+            sign_ins.token_attempts = (0..LOGIN_ATTEMPT_LIMIT)
+                .map(|_| Instant::now())
+                .collect();
+        }
+        assert_eq!(
+            status(auth.authorize(LOCAL_TOKEN, loopback(), &wrong, remote_peer())),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        {
+            let mut sign_ins = lock(&auth.sign_ins);
+            sign_ins.token_attempts = (0..LOGIN_ATTEMPT_LIMIT)
+                .map(|_| Instant::now() - Duration::from_secs(120))
+                .collect();
+        }
+        assert_eq!(
+            status(auth.authorize(LOCAL_TOKEN, loopback(), &wrong, remote_peer())),
+            StatusCode::UNAUTHORIZED,
+            "backdated attempts fall out of the window"
+        );
+        assert_eq!(lock(&auth.sign_ins).token_attempts.len(), 1);
+    }
+
+    #[test]
+    fn stock_desktop_socket_shares_the_token_throttle() {
+        let mut auth = auth(false, Some(DEPLOYMENT_TOKEN));
+        auth.published = Some(Published {
+            host: "gateway.example.com".parse().unwrap(),
+            origin: "https://gateway.example.com".into(),
+            prefix: String::new(),
+        });
+        let mut socket_headers = headers("gateway.example.com", None);
+        socket_headers.insert(header::ORIGIN, "file://".parse().unwrap());
+        for _ in 0..LOGIN_ATTEMPT_LIMIT {
+            assert!(
+                auth.authorize_stock_desktop_socket(
+                    &socket_headers,
+                    loopback(),
+                    "guessed-token-0123456789abcdef",
+                )
+                .is_none()
+            );
+        }
+        assert_eq!(lock(&auth.sign_ins).token_attempts.len(), LOGIN_ATTEMPT_LIMIT);
+        assert!(
+            auth.authorize_stock_desktop_socket(
+                &socket_headers,
+                loopback(),
+                "guessed-token-0123456789abcdef",
+            )
+            .is_none()
+        );
+        assert_eq!(
+            lock(&auth.sign_ins).token_attempts.len(),
+            LOGIN_ATTEMPT_LIMIT,
+            "throttled guesses are not recorded again"
+        );
+        assert!(
+            auth.authorize_stock_desktop_socket(&socket_headers, loopback(), DEPLOYMENT_TOKEN)
+                .is_some()
+        );
+        assert!(lock(&auth.sign_ins).token_attempts.is_empty());
+    }
+
+    #[test]
+    fn dashboard_session_token_length_is_enforced_in_all_modes() {
+        // `resolve_dashboard_token` has no mode branch: the same 32-512 rule
+        // applies whether the listener is local or remote.
+        for (token, valid) in [
+            ("x".repeat(31), false),
+            ("x".repeat(32), true),
+            ("x".repeat(512), true),
+            ("x".repeat(513), false),
+            (format!("{} {}", "x".repeat(15), "x".repeat(16)), false),
+            (format!("{}é", "x".repeat(31)), false),
+            (String::new(), false),
+        ] {
+            assert_eq!(
+                validate_dashboard_session_token(&token).is_ok(),
+                valid,
+                "length {}",
+                token.len()
+            );
+            assert_eq!(resolve_dashboard_token(&token, LOCAL_TOKEN).is_ok(), valid);
+        }
+        let error = validate_dashboard_session_token("short").unwrap_err();
+        assert!(error.to_string().contains("32-512"), "{error}");
+        assert!(
+            resolve_dashboard_token(&"x".repeat(32), &"x".repeat(32)).is_err(),
+            "the dashboard token must differ from the local owner token"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dashboard_token_file_must_be_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.token");
+        let token = "x".repeat(40);
+        std::fs::write(&path, format!("{token}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let error = resolve_dashboard_token(&format!("file:{}", path.display()), LOCAL_TOKEN)
+            .unwrap_err();
+        assert!(error.to_string().contains("must be private"), "{error}");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            resolve_dashboard_token(&format!("file:{}", path.display()), LOCAL_TOKEN).unwrap(),
+            token
+        );
     }
 
     #[test]

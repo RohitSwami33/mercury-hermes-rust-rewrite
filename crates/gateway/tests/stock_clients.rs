@@ -727,6 +727,15 @@ async fn published_deployment_token_authenticates_stock_desktop_and_tickets() {
     let home = TempDir::new().unwrap();
     let root = home.path();
     fs::write(root.join("token.fixture"), format!("\u{feff}{TOKEN}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            root.join("token.fixture"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
     let _process = Process(
         Command::new(env!("CARGO_BIN_EXE_hermes-gateway"))
             .args([

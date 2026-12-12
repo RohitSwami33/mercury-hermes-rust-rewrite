@@ -233,6 +233,14 @@ impl Library {
         let opened = profiles::lock_named_open(&root, held)?;
         fs::create_dir_all(&root).context("Could not create the native library directory")?;
         let root = fs::canonicalize(&root).context("Could not resolve the native library directory")?;
+        // Keep the library root owner-only on Unix. Best-effort on purpose: a
+        // pre-existing shared root owned by another user (or on a read-only
+        // mount) must keep opening instead of failing here.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
+        }
         Self::refuse_incomplete_deletion(&root)?;
         let identity = profiles::named_home_identity(&root)?;
         let library = Self { root, identity };

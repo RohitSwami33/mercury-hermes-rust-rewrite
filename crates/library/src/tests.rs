@@ -1047,3 +1047,18 @@ fn archiving_a_workspace_keeps_it_and_its_chats_and_restores() {
     assert!(library.set_project_archived("project-missing", true).is_err());
     assert!(library.set_project_archived("project-missing", false).is_err());
 }
+
+#[cfg(unix)]
+#[test]
+fn open_sets_the_library_root_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("library");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+    Library::open(&root).unwrap();
+    assert_eq!(
+        std::fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+}
