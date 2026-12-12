@@ -339,6 +339,58 @@ impl EndpointStore {
         self.write(&doc)?;
         Ok(true)
     }
+    /// Persist an explicit cleared record for `id`, creating one from
+    /// `config` when none exists yet. A boot that loaded its key from the
+    /// environment has no record to clear, so without this the environment
+    /// key would resurrect on the next start; the cleared record (empty
+    /// key, endpoint fields kept) is what suppresses that fallback. Like
+    /// `clear_credential`, no provider validation runs on the empty key,
+    /// but the portal refusal stands: OAuth tokens are managed by
+    /// account sign-in, never saved here in any form.
+    pub fn save_cleared(&self, id: &str, name: &str, config: &Config) -> Result<EndpointProfile> {
+        ensure!(
+            !crate::portal::is_portal(&config.base_url),
+            "Nous OAuth tokens are managed by account sign-in, not saved as endpoint API keys"
+        );
+        ensure!(
+            !name.trim().is_empty() && name.len() <= 128,
+            "Enter an endpoint name up to 128 characters"
+        );
+        let scope = scope_for(&config.base_url, config.kind)?;
+        let _guard = self.lock()?;
+        let mut doc = self.read()?;
+        if let Some(record) = doc.endpoints.iter_mut().find(|record| record.id == id) {
+            record.api_key = crate::secret::seal(&self.dir, "")?;
+            let result = public(record);
+            self.write(&doc)?;
+            return Ok(result);
+        }
+        ensure!(
+            !self.configured().iter().any(|entry| entry.id == id),
+            "Edit this CLIProxyAPI instance in config.yaml",
+        );
+        ensure!(doc.endpoints.len() < 64, "Saved endpoint limit reached");
+        let record = Record {
+            id: id.to_owned(),
+            name: name.trim().into(),
+            base_url: scope.clone(),
+            model: config.model.trim().into(),
+            scope,
+            api_key: crate::secret::seal(&self.dir, "")?,
+            kind: config.kind,
+            cliproxyapi: match (config.kind, &config.cliproxyapi) {
+                (ProviderKind::CliProxyApi, Some(settings)) =>
+                    crate::secret::seal(&self.dir, &serde_json::to_string(settings.as_ref())?)?,
+                _ => String::new(),
+            },
+            protocol: None,
+            native: None,
+        };
+        let result = public(&record);
+        doc.endpoints.push(record);
+        self.write(&doc)?;
+        Ok(result)
+    }
     pub fn remove(&self, id: &str) -> Result<()> {
         let _guard = self.lock()?;
         let mut doc = self.read()?;
@@ -589,6 +641,48 @@ mod tests {
         let mut kind = config("kimi-k3");
         kind.kind = ProviderKind::Auto;
         assert!(store.native_route_for_config(&kind).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_cleared_credential_record_persists_without_a_key() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".sealed-in-tests"), []).unwrap();
+        let store = EndpointStore::open(dir.path()).unwrap();
+        // An empty key would fail `save` validation for this host; the
+        // cleared record is the dedicated path that persists it anyway.
+        let config = Config {
+            base_url: "https://api.openai.com/v1".into(),
+            model: "fixture-model".into(),
+            api_key: "env-fixture-key".into(),
+            ..Default::default()
+        };
+        let cleared = store.save_cleared("active", "Remote provider", &config).unwrap();
+        assert!(!cleared.has_key);
+        let loaded = store.config("active").unwrap();
+        assert!(loaded.api_key.is_empty());
+        assert_eq!(loaded.model, "fixture-model");
+        assert_eq!(loaded.base_url, cleared.base_url);
+        let listed = store.list().unwrap();
+        assert!(listed.iter().any(|profile| profile.id == "active" && !profile.has_key));
+        // Clearing again stays cleared, and an explicit save resurrects it.
+        assert!(!store.clear_credential("active").unwrap());
+        store.save(Some("active"), "Remote provider", &config).unwrap();
+        assert_eq!(store.config("active").unwrap().api_key, "env-fixture-key");
+    }
+
+    #[test]
+    fn a_cleared_credential_record_refuses_portal_oauth() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".sealed-in-tests"), []).unwrap();
+        let store = EndpointStore::open(dir.path()).unwrap();
+        let config = Config {
+            base_url: crate::portal::INFERENCE.into(),
+            model: "auto".into(),
+            api_key: "oauth-fixture".into(),
+            ..Default::default()
+        };
+        assert!(store.save_cleared("active", "Remote provider", &config).is_err());
+        assert!(store.list().unwrap().iter().all(|profile| profile.id != "active"));
     }
 
 }

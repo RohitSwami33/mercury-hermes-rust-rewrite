@@ -1276,8 +1276,18 @@ impl Shared {
         let started = {
             let _admissions = lock(&self.admissions);
             let settings = lock(&session.settings);
-            let config = lock(&session.config);
+            let mut config = lock(&session.config);
             let mut view = lock(&session.view);
+            // A key rotation deferred while a turn ran applies here, before
+            // this admission mints its endpoint scope, when no turn is
+            // running now. Lock order: settings, config, view, pending.
+            if !view.running
+                && let Some(rotation) = lock(&session.pending_rotation).take()
+            {
+                config.api_key.clone_from(&rotation.api_key);
+                config.base_url.clone_from(&rotation.config.base_url);
+                config.kind = rotation.config.kind;
+            }
             origin.check_route(&view, self.hosted_rooms)?;
             candidate.route_generation = view.authority.route.generation;
             if matches!(origin, AdmissionOrigin::Chat { .. } | AdmissionOrigin::Member { .. })
@@ -1600,11 +1610,14 @@ impl Shared {
                     .cancel
                     .clone()
                     .expect("claimed turn has cancellation token");
-                if !owner
+                let cont = owner
                     .clone()
                     .run_turn(session.clone(), config, admission, cancel)
-                    .await
-                {
+                    .await;
+                // The turn ended: a key rotation deferred while it ran
+                // applies now, ahead of claiming the next receipt.
+                owner.apply_pending_rotation(&session);
+                if !cont {
                     break;
                 }
                 let claimed = {
