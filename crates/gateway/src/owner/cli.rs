@@ -205,6 +205,10 @@ pub async fn serve(
         _ = shutdown.cancelled() => Ok(false),
         result = drain_on_signal(drain_shared.clone(), drain_timeout) => result,
     };
+    // The drain clone must go before teardown: `shutdown` waits for the
+    // last `Shared` clone to release the profile, and this frame's clone
+    // would otherwise outlive the wait and fail every owner stop.
+    drop(drain_shared);
     // Bound the teardown on every path: shutdown's tail can linger on a
     // stuck service or connection, and a supervisor (Docker, systemd)
     // must still see the process exit after the drain. Profile locks are
