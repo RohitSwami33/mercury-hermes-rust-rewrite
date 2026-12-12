@@ -127,10 +127,10 @@
             .unwrap();
         let text = tree.to_string();
         assert!(text.contains(&visible.id), "tree mismatch");
-        assert!(!text.contains(&hidden.id), "hidden project leaked: {tree}");
+        assert!(!text.contains(&hidden.id), "hidden project leaked");
         assert!(
             !text.contains(&hidden_chat.id),
-            "hidden session leaked: {tree}"
+            "hidden session leaked"
         );
         assert_eq!(tree["scoped_session_ids"], json!([visible_chat.id]));
         let discovered = shared
@@ -139,7 +139,7 @@
             .unwrap();
         let text = discovered.to_string();
         assert!(text.contains("Visible"), "discovered mismatch");
-        assert!(!text.contains("Hidden"), "hidden repo leaked: {discovered}");
+        assert!(!text.contains("Hidden"), "hidden repo leaked");
         drop(shared);
         gateway.shutdown().await.unwrap();
     }
@@ -1122,10 +1122,10 @@
             .await
             .unwrap();
         let text = tree.to_string();
-        assert!(!text.contains(&hidden_one.id), "hidden project leaked: {tree}");
-        assert!(!text.contains(&hidden_one_chat.id), "hidden chat leaked: {tree}");
+        assert!(!text.contains(&hidden_one.id), "hidden project leaked");
+        assert!(!text.contains(&hidden_one_chat.id), "hidden chat leaked");
         assert!(!text.contains("Hidden one chat"), "tree mismatch");
-        assert!(!text.contains(&hidden_two_parent.id), "parent leaked: {tree}");
+        assert!(!text.contains(&hidden_two_parent.id), "parent leaked");
         assert!(!text.contains(&visible_two_chat.id), "tree mismatch");
         assert!(
             tree["projects"]
@@ -1133,7 +1133,7 @@
                 .unwrap()
                 .iter()
                 .all(|node| node["isNoProject"] != json!(true)),
-            "no Home bucket may appear: {tree}"
+            "no Home bucket may appear"
         );
         let scoped = tree["scoped_session_ids"].as_array().unwrap();
         assert_eq!(scoped.len(), 2, "tree mismatch");
@@ -1196,7 +1196,7 @@
                         .as_str()
                         .is_some_and(|root| root.ends_with(suffix))
                 })
-                .unwrap_or_else(|| panic!("no repo row ending {suffix}: {discovered}"))
+                .unwrap_or_else(|| panic!("no repo row ending"))
                 .clone()
         };
         let visible_two_row = row_ending("VisibleTwo");
