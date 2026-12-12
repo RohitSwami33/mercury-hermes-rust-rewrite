@@ -1308,7 +1308,10 @@ mod tests {
         let handle = wrapped
             .process_handle()
             .expect("job child exposes a process handle");
-        assert_ne!(handle.as_raw_handle(), 0, "handle must be the real process handle");
+        assert!(
+            !handle.as_raw_handle().is_null(),
+            "handle must be the real process handle"
+        );
         wrapped.start_kill().expect("kill delegates");
         let _ = tokio::time::timeout(Duration::from_secs(5), wrapped.wait()).await;
     }
