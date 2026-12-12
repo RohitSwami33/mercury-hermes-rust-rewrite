@@ -1,0 +1,215 @@
+use super::*;
+use crate::{Session, usage};
+use axum::{
+    Json, Router,
+    http::{HeaderMap, StatusCode},
+    response::IntoResponse,
+    routing::{get, post},
+};
+use serde_json::json;
+use tokio_util::sync::CancellationToken;
+
+fn save(profile: &Path, base: &str, id: &str, key: &str) -> Config {
+    let config = Config {
+        model: "selected".into(),
+        base_url: base.into(),
+        api_key: key.into(),
+        ..Default::default()
+    };
+    EndpointStore::open(&profile.join("providers"))
+        .unwrap()
+        .save(Some(id), id, &config)
+        .unwrap();
+    config
+}
+
+fn enable(profile: &Path, base: &str) {
+    ProfileSettings::update(
+        profile,
+        json!({
+            "credential_pool":{"base_url":base,"model":"selected","endpoints":["first","second"]},
+            "fallback_providers":[{"provider":"chat","model":"unrelated"}]
+        })
+        .as_object()
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn membership_requires_the_same_scope_key_and_profile_even_after_rotation() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let base = "http://127.0.0.1:19873/v1";
+    let member = Member::new(a.path(), "first".into());
+    let config = save(a.path(), base, "first", "fixture-primary");
+    assert!(member.check(&config).is_err());
+    enable(a.path(), base);
+    enable(b.path(), base);
+    assert!(member.check(&config).is_ok());
+    let other = Member::new(b.path(), "first".into());
+    assert!(other.check(&config).is_err());
+    let changed = save(a.path(), base, "first", "fixture-new");
+    member.reject(&config).unwrap();
+    assert!(member.check(&changed).is_ok());
+    assert!(member.check(&config).is_err());
+    let alias = Member::new(a.path(), "second".into());
+    save(a.path(), base, "second", "fixture-new");
+    assert!(alias.check(&changed).is_ok());
+    member.reject(&changed).unwrap();
+    assert!(alias.check(&changed).is_err());
+    save(a.path(), base, "first", "fixture-new");
+    assert!(member.check(&changed).is_err());
+    let wrong = save(
+        a.path(),
+        "http://127.0.0.1:19873/elsewhere",
+        "first",
+        "fixture-other",
+    );
+    assert!(member.check(&wrong).is_err());
+    for bad in [
+        json!(["a", "a"]),
+        json!(["a", ""]),
+        json!(["a", "../other"]),
+        json!(["a"]),
+    ] {
+        assert!(
+            ProfileSettings::update(
+                a.path(),
+                json!({"credential_pool":{
+                    "base_url":base,"model":"selected","endpoints":bad
+                }})
+                .as_object()
+                .unwrap()
+            )
+            .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn long_lived_chat_reclaims_the_preferred_key_and_never_reuses_a_rejected_or_removed_one() {
+    let observed = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = observed.clone();
+    let app = Router::new()
+        .route("/v1/models",get(||async { Json(json!({"data":[{"id":"selected","owned_by":"fixture"}]})) }))
+        .route("/v1/chat/completions",post(move |headers:HeaderMap, Json(request):Json<Value>| {
+            let seen = seen.clone();
+            async move {
+                assert_eq!(request["model"], "selected");
+                let key = headers["authorization"].to_str().unwrap().strip_prefix("Bearer ").unwrap();
+                let mut seen = seen.lock().unwrap();
+                seen.push(key.to_owned());
+                if seen.len() == 1 {
+                    return (StatusCode::TOO_MANY_REQUESTS, [("retry-after","600")],"quota").into_response();
+                }
+                if key == "fixture-primary" && seen.len() > 4 {
+                    return (StatusCode::UNAUTHORIZED,"invalid key").into_response();
+                }
+                let data = json!({"choices":[{"index":0,"delta":{"content":"Ready"},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":12,"completion_tokens":3}});
+                ([("content-type","text/event-stream")],format!("data: {data}\n\ndata: [DONE]\n\n")).into_response()
+            }
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path().join("session");
+    enable(profile.path(), &base);
+    let original = save(profile.path(), &base, "first", "fixture-primary");
+    let backup = save(profile.path(), &base, "second", "fixture-backup");
+    let mut session = Session::open_channel(&dir, profile.path()).unwrap();
+    let (tx, _rx) = async_channel::unbounded();
+    let turn = async |session: &mut Session| {
+        session
+            .turn(
+                original.clone(),
+                "Continue".into(),
+                tx.clone(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(session.history().turns.last().unwrap().model, "selected");
+    };
+    turn(&mut session).await;
+    turn(&mut session).await;
+    let preferred = Provider::new(original.clone()).unwrap().cooldown_identity();
+    assert!(cooling(&preferred));
+    // Expire just this isolated fixture's entry, with no timer or other test affected.
+    COOLDOWNS.lock().unwrap().insert(preferred, Instant::now());
+    turn(&mut session).await;
+    turn(&mut session).await;
+    turn(&mut session).await;
+    let endpoints = EndpointStore::open(&profile.path().join("providers")).unwrap();
+    assert!(endpoints.pool_config("first").is_err());
+    let replacement = save(profile.path(), &base, "first", "fixture-new");
+    turn(&mut session).await;
+    endpoints.remove("first").unwrap();
+    turn(&mut session).await;
+    assert_eq!(
+        observed.lock().unwrap().as_slice(),
+        [
+            "fixture-primary",
+            "fixture-backup",
+            "fixture-backup",
+            "fixture-primary",
+            "fixture-primary",
+            "fixture-backup",
+            "fixture-backup",
+            "fixture-new",
+            "fixture-backup"
+        ]
+    );
+    let records = usage::read(&dir).unwrap();
+    assert_eq!(records.len(), 7);
+    assert!(
+        records
+            .iter()
+            .all(|row| row.model == "selected" && row.usage.input == 12 && row.usage.output == 3)
+    );
+    assert_eq!(records[0].route, records[1].route);
+    assert_ne!(records[0].route, records[2].route);
+    assert_eq!(records[2].route, records[5].route);
+    assert_eq!(records[0].route, records[6].route);
+    let serialized = serde_json::to_string(&records).unwrap();
+    for config in [original, backup, replacement] {
+        assert!(!serialized.contains(&config.api_key));
+    }
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_pool_cannot_substitute_a_different_destination_or_drop_required_capabilities() {
+    let app = Router::new().route(
+        "/v1/models",
+        get(|| async {
+            Json(json!({"data":[
+                {"id":"selected","owned_by":"fixture","modalities":{"input":["text"]},
+                 "capabilities":{"tools":{"supported":false}}}
+            ]}))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    enable(dir.path(), &base);
+    let config = save(dir.path(), &base, "first", "k1");
+    save(dir.path(), "http://127.0.0.1:1/v1", "second", "k2");
+    let pool = ProfileSettings::load(dir.path())
+        .unwrap()
+        .credential_pool
+        .unwrap();
+    let mut chain = Chain::new(config, GenerationOptions::default(), vec![]).with_required(
+        RequiredCapabilities {
+            tools: true,
+            images: true,
+            ..Default::default()
+        },
+    );
+    chain.use_pool(&pool);
+    assert!(chain.next(dir.path(), &mut HashSet::new()).await.is_none());
+    task.abort();
+}
