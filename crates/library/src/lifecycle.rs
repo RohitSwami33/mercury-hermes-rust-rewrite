@@ -282,12 +282,47 @@ impl Library {
     /// Re-home a stored session at `cwd`: the chat joins the project for that
     /// folder, creating the project when the catalog has none for it yet.
     pub fn move_session_workspace(&self, id: &str, cwd: &Path) -> Result<SessionSummary> {
+        self.move_session_workspace_inner(id, cwd, None)
+    }
+
+    /// Like [`Self::move_session_workspace`], but the destination folder must
+    /// still belong to `expected_project_id` when the catalog write happens.
+    /// Member authorization resolves that project before an await; checking
+    /// again under the catalog lock closes the window where the project was
+    /// deleted and recreated (new id) in between and would otherwise inherit
+    /// the old scope's authorization.
+    pub fn move_session_workspace_checked(
+        &self,
+        id: &str,
+        cwd: &Path,
+        expected_project_id: &str,
+    ) -> Result<SessionSummary> {
+        self.move_session_workspace_inner(id, cwd, Some(Some(expected_project_id.to_owned())))
+    }
+
+    fn move_session_workspace_inner(
+        &self,
+        id: &str,
+        cwd: &Path,
+        expected_project_id: Option<Option<String>>,
+    ) -> Result<SessionSummary> {
         let cwd = fs::canonicalize(cwd).context("The workspace must be an existing folder")?;
         ensure!(cwd.is_dir(), "The workspace must be an existing folder");
         self.with_catalog(true, |catalog| {
             find_session(catalog, id)?;
-            let project_id = match catalog.projects.iter().find(|project| project.path == cwd) {
-                Some(project) => project.id.clone(),
+            let existing = catalog
+                .projects
+                .iter()
+                .find(|project| project.path == cwd)
+                .map(|project| project.id.clone());
+            if let Some(expected) = &expected_project_id {
+                ensure!(
+                    existing.as_deref() == expected.as_deref(),
+                    "The destination project changed; retry the move"
+                );
+            }
+            let project_id = match existing {
+                Some(project_id) => project_id,
                 None => {
                     let name = cwd.file_name().unwrap_or(cwd.as_os_str()).to_string_lossy().into_owned();
                     let project = Project {

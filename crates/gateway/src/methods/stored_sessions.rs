@@ -9,15 +9,23 @@ fn not_found(message: &str) -> RpcError {
 }
 
 /// `git -C <cwd> <args>` trimmed, `None` when git or the probe fails.
-fn git_probe(cwd: &std::path::Path, args: &[&str]) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(cwd)
-        .args(args)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
+/// The child runs kill-on-drop under the caller's timeout, so an expired
+/// probe kills git instead of abandoning it on a blocking thread.
+async fn git_probe(cwd: &std::path::Path, args: &[&str]) -> Option<String> {
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::process::Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -26,24 +34,26 @@ fn git_probe(cwd: &std::path::Path, args: &[&str]) -> Option<String> {
 }
 
 /// Upstream's branch probe: the current branch, or the short HEAD when detached.
-fn git_branch(cwd: &std::path::Path) -> Option<String> {
-    git_probe(cwd, &["branch", "--show-current"])
-        .or_else(|| git_probe(cwd, &["rev-parse", "--short", "HEAD"]))
+async fn git_branch(cwd: &std::path::Path) -> Option<String> {
+    if let Some(branch) = git_probe(cwd, &["branch", "--show-current"]).await {
+        return Some(branch);
+    }
+    git_probe(cwd, &["rev-parse", "--short", "HEAD"]).await
 }
 
-/// Branch and repo root for `cwd`, probed off the async worker: git can
-/// stall on a slow filesystem, so the probe runs blocking with a timeout
+/// Branch and repo root for `cwd`: git can stall on a slow filesystem, so
+/// the whole probe is bounded by a timeout that kills the child process
 /// and answers `None` past it instead of wedging dispatch.
 async fn git_info(cwd: &std::path::Path) -> (Option<String>, Option<String>) {
     let cwd = cwd.to_owned();
-    let probed = tokio::task::spawn_blocking(move || {
-        (git_branch(&cwd), git_probe(&cwd, &["rev-parse", "--show-toplevel"]))
-    });
-    tokio::time::timeout(std::time::Duration::from_secs(5), probed)
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or((None, None))
+    tokio::time::timeout(std::time::Duration::from_secs(5), async move {
+        (
+            git_branch(&cwd).await,
+            git_probe(&cwd, &["rev-parse", "--show-toplevel"]).await,
+        )
+    })
+    .await
+    .unwrap_or((None, None))
 }
 
 /// The addressed session: `session_id` wins over `session_key`, matching
@@ -62,29 +72,10 @@ fn session_address(params: &Value, missing: &str) -> std::result::Result<String,
     }
 }
 
-/// Absolute-path validation shared with `session.cwd.set`.
+/// Absolute-path validation shared with `session.cwd.set` and with
+/// member authorization's destination resolution (`normalize_cwd`).
 fn workspace_target(params: &Value) -> std::result::Result<std::path::PathBuf, RpcError> {
-    let raw = required_string(params, "cwd")?.trim().to_owned();
-    if raw.is_empty() {
-        return Err(RpcError::invalid("cwd required"));
-    }
-    let expanded = if raw == "~" {
-        std::env::var_os("HOME").map(std::path::PathBuf::from)
-    } else if let Some(rest) = raw.strip_prefix("~/") {
-        std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(rest))
-    } else {
-        Some(std::path::PathBuf::from(&raw))
-    };
-    let candidate = expanded.ok_or_else(|| RpcError::invalid("cwd home directory is not available"))?;
-    if !candidate.is_absolute() {
-        return Err(RpcError::invalid("cwd must be an absolute path"));
-    }
-    let target = std::fs::canonicalize(&candidate)
-        .map_err(|_| RpcError::invalid(format!("working directory does not exist: {raw}")))?;
-    if !target.is_dir() {
-        return Err(RpcError::invalid("cwd must be an existing directory"));
-    }
-    Ok(target)
+    normalize_cwd(required_string(params, "cwd")?)
 }
 
 impl Shared {
@@ -118,11 +109,10 @@ impl Shared {
         let flipped = blocking(move || Ok(library.set_hidden_lineage(&stored_for_flip, hidden)?)).await?;
         let summary = flipped.first().expect("the target is in its own lineage").clone();
         for flipped_summary in &flipped {
-            let live_session = if flipped_summary.id == stored {
-                live.clone()
-            } else {
-                self.sessions.lock().await.get(&flipped_summary.id).cloned()
-            };
+            // Refetch every live session after the flip, the target
+            // included: the pre-flip Arc may have been closed and reopened
+            // as a different object while the flip awaited.
+            let live_session = self.sessions.lock().await.get(&flipped_summary.id).cloned();
             if let Some(session) = live_session {
                 *lock(&session.summary) = flipped_summary.clone();
                 self.emit(&session, "session.info", self.info(&session));
@@ -134,24 +124,80 @@ impl Shared {
     /// `session.workspace.move`: re-home a stored session at a new cwd. The
     /// catalog records the move first; a live agent then follows, even while
     /// its turn runs, so tools never keep the workspace the session left.
-    pub(super) async fn session_workspace_move(self: &Arc<Self>, params: &Value) -> RpcResult {
+    pub(super) async fn session_workspace_move(
+        self: &Arc<Self>,
+        params: &Value,
+        peer: &Peer,
+    ) -> RpcResult {
         let target = session_address(params, "session_key required")?;
         let cwd = workspace_target(params)?;
-        let (branch, root) = git_info(&cwd).await;
-        // A draft has no row yet in upstream; Mercury drafts do, but a live
-        // session without a catalog row still takes the live re-home below.
-        let live_first = self.sessions.lock().await.get(&target).cloned();
-        let live_id = live_first.as_ref().map(|session| lock(&session.summary).id.clone());
+        // Resolve the addressed chat before any await: dispatch pre-auth
+        // resolved the same name moments ago, and resolving only after the
+        // git probe would let a rename in between switch the move's target
+        // (a title is a name, not an identity).
         let library = self.library.clone();
         let target_for_store = target.clone();
-        let cwd_for_store = cwd.clone();
         let stored = blocking(move || Ok(library.resolve_session_id(&target_for_store)?)).await?;
+        // A draft has no row yet in upstream; Mercury drafts do, but a live
+        // session without a catalog row still takes the live re-home below.
+        let live_first = {
+            let sessions = self.sessions.lock().await;
+            match &stored {
+                Some(id) => sessions.get(id).cloned(),
+                None => sessions.get(&target).cloned(),
+            }
+        };
+        let live_id = live_first.as_ref().map(|session| lock(&session.summary).id.clone());
+        // Pin the destination project dispatch pre-auth authorized. The
+        // git probe below awaits, and the checked catalog move revalidates
+        // under the catalog lock, so a destination deleted and recreated
+        // (new project id) in either window cannot inherit the old
+        // scope's authorization.
+        let expected_project: Option<String> = if peer.member.is_some() {
+            let library = self.library.clone();
+            let cwd_pin = cwd.clone();
+            let found = blocking(move || {
+                Ok(library
+                    .projects()?
+                    .into_iter()
+                    .find(|project| project.path == cwd_pin)
+                    .map(|project| project.id))
+            })
+            .await?;
+            Some(found.ok_or_else(crate::teams::denied)?)
+        } else {
+            None
+        };
+        let (branch, root) = git_info(&cwd).await;
+        if let Some(expected) = &expected_project {
+            let library = self.library.clone();
+            let cwd_pin = cwd.clone();
+            let current = blocking(move || {
+                Ok(library
+                    .projects()?
+                    .into_iter()
+                    .find(|project| project.path == cwd_pin)
+                    .map(|project| project.id))
+            })
+            .await?;
+            if current.as_deref() != Some(expected.as_str()) {
+                return Err(crate::teams::denied());
+            }
+        }
+        let cwd_for_store = cwd.clone();
         let moved = match &stored {
             Some(id) => {
                 let library = self.library.clone();
                 let id = id.clone();
                 let cwd = cwd_for_store.clone();
-                Some(blocking(move || library.move_session_workspace(&id, &cwd)).await?)
+                let moved = match &expected_project {
+                    Some(expected) => {
+                        let expected = expected.clone();
+                        blocking(move || library.move_session_workspace_checked(&id, &cwd, &expected)).await?
+                    }
+                    None => blocking(move || library.move_session_workspace(&id, &cwd)).await?,
+                };
+                Some(moved)
             }
             None if live_id.is_none() => return Err(not_found("session not found")),
             None => None,
@@ -242,10 +288,14 @@ impl Shared {
         let parent = required_string(params, "parent_session_id")?.to_owned();
         let wants_cwd = params.get("cwd").is_some_and(|cwd| !cwd.is_null());
         if wants_cwd {
-            // The cwd move is a workspace move: only peers who may call
-            // `session.workspace.move` directly (the private local client,
-            // or a scoped member) may reach it through a branch. Validate
-            // the folder before copying so a bad cwd leaves no orphan child.
+            // The cwd move is a workspace move, but it runs internally
+            // here and bypasses dispatch authz, so the move's own
+            // permission (`set_session_cwd` on the parent and destination
+            // scopes) is enforced for members in dispatch pre-auth
+            // (`authorize_member_rpc`), not here. This gate only bars
+            // peers that are neither the private local client nor a
+            // member. Validate the folder before copying so a bad cwd
+            // leaves no orphan child.
             if !peer.local_native && peer.member.is_none() {
                 return Err(RpcError::new(
                     4403,
@@ -261,14 +311,12 @@ impl Shared {
         if wants_cwd {
             let child = result["stored_session_id"].as_str().unwrap_or_default().to_owned();
             if let Err(error) = self
-                .session_workspace_move(&json!({"session_key": child, "cwd": params["cwd"]}))
+                .session_workspace_move(&json!({"session_key": child, "cwd": params["cwd"]}), peer)
                 .await
             {
-                // Best effort: remove the just-copied child rather than
-                // leaving an orphan the caller never asked to keep.
-                let id = json!({"session_id": child});
-                let _ = self.catalog_edit("catalog.session.set", &json!({"session_id": child, "archived": true}), peer).await;
-                let _ = self.catalog_edit("catalog.session.delete", &id, peer).await;
+                // Remove the just-copied child rather than leaving an
+                // orphan the caller never asked to keep.
+                self.cleanup_failed_branch_child(&child, peer).await;
                 return Err(error);
             }
             if let Some(session) = self.sessions.lock().await.get(&child).cloned() {
@@ -276,6 +324,50 @@ impl Shared {
             }
         }
         Ok(result)
+    }
+
+    /// Remove a just-branched child whose workspace move failed. The live
+    /// child is closed first (catalog deletion refuses a session that
+    /// still has viewers or a live Arc outside the table), then the child
+    /// is archived and deleted as the internal owner, so cleanup never
+    /// depends on the caller's own publication permissions. Failures are
+    /// logged: an orphan that survives cleanup must not fail silently.
+    async fn cleanup_failed_branch_child(self: &Arc<Self>, child: &str, peer: &Peer) {
+        let live = self.sessions.lock().await.remove(child);
+        if let Some(session) = &live {
+            peer.unsubscribe(session, child);
+        }
+        drop(live);
+        let owner = Peer {
+            id: "branch-cleanup".to_owned(),
+            events: Arc::default(),
+            stop: CancellationToken::new(),
+            canonical: true,
+            local_native: true,
+            provider_admin: true,
+            verified_identity: None,
+            member: None,
+            principal: None,
+            allow_unattached: false,
+        };
+        let archived = json!({"session_id": child, "archived": true});
+        if let Err(failure) = self.catalog_edit("catalog.session.set", &archived, &owner).await {
+            eprintln!("Branch cleanup: could not archive orphaned branch {child}: {failure:?}");
+        }
+        let delete = json!({"session_id": child});
+        if let Err(failure) = self.catalog_edit("catalog.session.delete", &delete, &owner).await {
+            eprintln!("Branch cleanup: could not delete orphaned branch {child}: {failure:?}");
+            let library = self.library.clone();
+            let child_id = child.to_owned();
+            if let Err(failure) = blocking(move || {
+                let _ = library.set_session_flags(&child_id, Some(true), None);
+                library.delete_archived(&child_id)
+            })
+            .await
+            {
+                eprintln!("Branch cleanup: library fallback could not delete orphaned branch {child}: {failure:?}");
+            }
+        }
     }
 
     /// `session.undo`: drop the last user turn (and everything after it) from

@@ -432,7 +432,7 @@ impl Shared {
             "session.branch_stored" => self.session_branch_stored(params, peer).await,
             "session.undo" => self.session_undo(params, peer).await,
             "session.set_hidden" => self.session_set_hidden(params).await,
-            "session.workspace.move" => self.session_workspace_move(params).await,
+            "session.workspace.move" => self.session_workspace_move(params, peer).await,
             "session.save" => self.session_save(params).await,
             "session.prune" => self.prune_sessions(params, peer).await,
             "session.most_recent" => {

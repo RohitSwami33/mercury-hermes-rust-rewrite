@@ -173,3 +173,84 @@ async fn stored_branch_and_undo_follow_the_stored_parent() {
     assert!(!shared.library.session(&parent.id).unwrap().hidden);
     gateway.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn branch_stored_cleans_up_the_child_when_the_cwd_move_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+    let root = dir.path().join("data");
+    let library = Library::open(&root).unwrap();
+    let parent = library.create_session(None, Some("Slow parent")).unwrap();
+    // One very large turn: copying it takes long enough that the test can
+    // delete the destination folder after the branch validates the cwd
+    // but before the internal move canonicalizes it again.
+    let mut history = mercury_engine::History::default();
+    history.turns.push(mercury_engine::Turn {
+        message_times: vec![],
+        context: String::new(),
+        attachments: vec![],
+        prompt: "x".repeat(48 * 1024 * 1024),
+        model: "fixture".to_owned(),
+        entries: vec![mercury_engine::Entry::Assistant { text: "answer".to_owned(), calls: vec![], continuation: None }],
+        status: mercury_engine::Status::Complete,
+    });
+    mercury_engine::restore_conversation(&parent.directory, serde_json::to_value(&history).unwrap()).unwrap();
+    drop(library);
+
+    let gateway = Gateway::start(GatewayConfig::new(&root, config)).await.unwrap();
+    let shared = gateway.shared.clone();
+    let folder = dir.path().join("branch-home");
+    std::fs::create_dir(&folder).unwrap();
+    let sessions_dir = shared.library.root().join("sessions");
+    let task = tokio::spawn({
+        let shared = shared.clone();
+        let local = peer(true);
+        let parent_id = parent.id.clone();
+        let folder = folder.clone();
+        async move {
+            shared
+                .dispatch("session.branch_stored", &json!({"parent_session_id": parent_id, "cwd": folder}), &local)
+                .await
+        }
+    });
+    // The child directory appears before the transcript copy finishes;
+    // deleting the destination then guarantees the move (which runs after
+    // the copy) fails on a folder that no longer exists.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let child_seen = std::fs::read_dir(&sessions_dir)
+            .map(|entries| entries.filter_map(Result::ok).any(|entry| entry.file_name() != parent.id.as_str()))
+            .unwrap_or(false);
+        if child_seen || task.is_finished() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the branch child never appeared");
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+    let refused = task.await.unwrap().unwrap_err();
+    assert!(
+        refused.message.contains("existing folder"),
+        "the failure must come from the move, not cwd validation: {refused:?}"
+    );
+    assert_eq!(shared.library.branches(&parent.id).unwrap().len(), 0, "the failed move leaves no orphan child");
+    let catalogued = shared
+        .library
+        .list_sessions(&mercury_library::SessionQuery { archive: mercury_library::ArchiveFilter::All, include_hidden: true, ..Default::default() })
+        .unwrap();
+    assert_eq!(catalogued.len(), 1, "only the parent remains: {catalogued:?}");
+    // The branch opened the parent live on this peer; close it so the
+    // gateway shutdown does not wait on the large-history session.
+    let local = peer(true);
+    let parent_id = parent.id.clone();
+    shared
+        .dispatch("session.resume", &json!({"session_id": parent_id}), &local)
+        .await
+        .unwrap();
+    shared
+        .dispatch("session.close", &json!({"session_id": parent.id}), &local)
+        .await
+        .unwrap();
+    drop(shared);
+    gateway.shutdown().await.unwrap();
+}

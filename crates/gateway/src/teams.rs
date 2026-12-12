@@ -184,7 +184,9 @@ impl Shared {
         profile: ProfileId,
         params: &Value,
     ) -> Result<ScopeId, RpcError> {
-        let cwd = std::fs::canonicalize(required_string(params, "cwd")?).map_err(|_| denied())?;
+        // Same normalization the move handler applies, so the authorized
+        // destination is the folder the chat actually lands in.
+        let cwd = normalize_cwd(required_string(params, "cwd")?).map_err(|_| denied())?;
         self.library
             .projects()
             .map_err(RpcError::internal)?
@@ -649,6 +651,14 @@ impl Shared {
                     if !params["cwd"].is_null() {
                         let destination = self.member_move_destination_scope(profile, params)?;
                         self.member_scope_access(actor, destination, operation.actions)?;
+                        // The handler re-homes the child with an internal
+                        // workspace move that bypasses dispatch authz, so
+                        // the move's own permission is required here too:
+                        // `set_session_cwd` on the destination scope and on
+                        // the parent (child source) scope, exactly as a
+                        // direct `session.workspace.move` requires both.
+                        self.member_scope_access(actor, destination, &["set_session_cwd"])?;
+                        self.member_scope_access(actor, scope, &["set_session_cwd"])?;
                     }
                     scope
                 } else {
@@ -659,15 +669,33 @@ impl Shared {
                     {
                         return Err(denied());
                     }
-                    match optional_string(params, "project_id")? {
-                        Some(id) => self.registered_scope(profile, ScopeKind::Project, id)?.0,
-                        None => general_scope(profile),
+                    if matches!(method, "session.branch" | "session.branch_whole") {
+                        // `branch()` ignores any `project_id` param and the
+                        // child inherits the parent's project, so creation
+                        // is authorized on the parent's scope (resolved
+                        // from the catalog), not on a caller-named project
+                        // the child never lands in. The handler's own
+                        // recheck afterwards covers only `view_session`.
+                        let parent = optional_string(params, "session_id")?
+                            .filter(|value| !value.is_empty())
+                            .ok_or_else(denied)?;
+                        let resolved = self
+                            .library
+                            .resolve_session_id(parent)
+                            .map_err(|_| denied())?
+                            .ok_or_else(denied)?;
+                        let summary = self.library.session(&resolved).map_err(|_| denied())?;
+                        self.member_session_scope(profile, &summary)?
+                    } else {
+                        match optional_string(params, "project_id")? {
+                            Some(id) => self.registered_scope(profile, ScopeKind::Project, id)?.0,
+                            None => general_scope(profile),
+                        }
                     }
                 }
             }
             Target::ProjectPath => {
-                let cwd =
-                    std::fs::canonicalize(required_string(params, "cwd")?).map_err(|_| denied())?;
+                let cwd = normalize_cwd(required_string(params, "cwd")?).map_err(|_| denied())?;
                 self.library
                     .projects()
                     .map_err(RpcError::internal)?
@@ -1969,6 +1997,171 @@ mod tests {
         assert_eq!(library.session(&child).unwrap().project_id.as_deref(), Some(docs_project.id.as_str()));
         call("session.workspace.move", json!({"session_id":site_parent.id,"cwd":docs})).await.unwrap();
         assert_eq!(library.session(&site_parent.id).unwrap().project_id.as_deref(), Some(docs_project.id.as_str()));
+        drop(shared);
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_member_needs_cwd_and_create_permissions_on_the_scopes_branching_touches() {
+        use reliquary_governance::MembershipSource;
+
+        let home = tempfile::tempdir().unwrap();
+        fs::write(home.path().join("agent-settings.json"), r#"{"memory_provider":"off"}"#).unwrap();
+        let (site, docs) = (home.path().join("site"), home.path().join("docs"));
+        fs::create_dir(&site).unwrap();
+        fs::create_dir(&docs).unwrap();
+        let mut config = GatewayConfig::new(home.path(), Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: "fixture".into(), ..Default::default() });
+        config.teams_plugin = Some(stock_plugins::TEST_TEAMS);
+        let gateway = Gateway::start(config).await.unwrap();
+        let shared = gateway.shared.clone();
+        let library = shared.library.clone();
+        let site_project = library.create_project(&site, Some("Site"), false).unwrap();
+        let docs_project = library.create_project(&docs, Some("Docs"), false).unwrap();
+        let with_turn = |summary: &mercury_library::SessionSummary| {
+            let mut history = mercury_engine::History::default();
+            history.turns.push(mercury_engine::Turn {
+                message_times: vec![],
+                context: String::new(),
+                attachments: vec![],
+                prompt: "a question".to_owned(),
+                model: "fixture".to_owned(),
+                entries: vec![mercury_engine::Entry::Assistant { text: "answer".to_owned(), calls: vec![], continuation: None }],
+                status: mercury_engine::Status::Complete,
+            });
+            mercury_engine::restore_conversation(&summary.directory, serde_json::to_value(&history).unwrap()).unwrap();
+        };
+        let site_parent = library.create_session(Some(&site_project.id), Some("Site parent")).unwrap();
+        with_turn(&site_parent);
+        let docs_parent = library.create_session(Some(&docs_project.id), Some("Docs parent")).unwrap();
+        with_turn(&docs_parent);
+
+        let identity = auth::mercury::VerifiedIdentity { issuer: "https://accounts.google.com".into(), subject: "branch-cwd-fixture".into() };
+        let catalog = shared.auth.teams.initialize(&identity.issuer, reliquary_governance::VerifiedIdentity::from_verified_claims(&identity.issuer, "owner-fixture")).unwrap();
+        let owner = catalog.trusted_recovery_actor().unwrap();
+        let profile = catalog.profile();
+        let site_scope = resource_scope(profile, ScopeKind::Project, &site_project.id);
+        let docs_scope = resource_scope(profile, ScopeKind::Project, &docs_project.id);
+        let peer_for = |identity: &auth::mercury::VerifiedIdentity| {
+            let actor = shared.auth.teams.admit(&identity.policy_binding()).unwrap();
+            Peer {
+                id: new_id(),
+                events: Arc::default(),
+                stop: CancellationToken::new(),
+                canonical: true,
+                local_native: false,
+                provider_admin: false,
+                verified_identity: Some(auth::mercury::VerifiedLogin::fixture(identity.clone())),
+                member: Some(actor),
+                principal: None,
+                allow_unattached: false,
+            }
+        };
+
+        // Phase 1: create+view on both scopes, but no `set_session_cwd`
+        // anywhere. Branching with a cwd re-homes the child through an
+        // internal move, so it needs that permission on the destination
+        // and parent scopes too.
+        let member = MemberId::new();
+        let role = RoleId::new();
+        let granted = catalog
+            .apply(
+                &owner,
+                &PolicyMutation {
+                    request_id: RequestId::new(),
+                    expected_revision: catalog.revision().unwrap(),
+                    changes: vec![
+                        PolicyChange::SetScope { scope: site_scope, definition: ScopeDefinition { name: "Site".into(), kind: ScopeKind::Project, rels: Default::default() } },
+                        PolicyChange::SetScope { scope: docs_scope, definition: ScopeDefinition { name: "Docs".into(), kind: ScopeKind::Project, rels: Default::default() } },
+                        PolicyChange::AddMember { member, source: MembershipSource::Teams, identity: identity.policy_binding() },
+                        PolicyChange::CreateRole {
+                            role,
+                            definition: RoleDefinition {
+                                name: "BranchWithoutMove".into(),
+                                tier: 0,
+                                permissions: [Permission::Access, Permission::CreateSession, Permission::ViewSession].into(),
+                                scopes: [site_scope, docs_scope].into(),
+                            },
+                        },
+                        PolicyChange::AssignRole(Assignment { member, role, scope: site_scope }),
+                        PolicyChange::AssignRole(Assignment { member, role, scope: docs_scope }),
+                        PolicyChange::SetTeamsEnabled(true),
+                    ],
+                },
+            )
+            .unwrap();
+        let peer1 = peer_for(&identity);
+        let call1 = |method: &str, params: Value| {
+            let shared = shared.clone();
+            let peer = peer1.clone();
+            let method = method.to_owned();
+            async move { shared.dispatch(&method, &params, &peer).await }
+        };
+        let refused = call1("session.branch_stored", json!({"parent_session_id":site_parent.id,"cwd":docs})).await.unwrap_err();
+        assert_eq!(refused.code, 4403, "{refused:?}");
+        assert_eq!(library.branches(&site_parent.id).unwrap().len(), 0, "the refused branch copies nothing");
+        assert!(
+            !library.sessions(Some(&docs_project.id)).unwrap().iter().any(|s| s.parent_id.as_deref() == Some(site_parent.id.as_str())),
+            "no child is homed at the destination"
+        );
+        // Without a cwd the same member branches fine: create+view suffice.
+        let branched = call1("session.branch_stored", json!({"parent_session_id":site_parent.id})).await.unwrap();
+        let child = branched["stored_session_id"].as_str().unwrap().to_owned();
+        assert_eq!(library.session(&child).unwrap().project_id.as_deref(), Some(site_project.id.as_str()));
+
+        // Phase 2: a member who may create in Site and only view in Docs
+        // must not branch a Docs parent by naming the Site project: the
+        // child inherits the parent's project, so creation is authorized
+        // on the parent's scope.
+        let identity2 = auth::mercury::VerifiedIdentity { issuer: "https://accounts.google.com".into(), subject: "branch-create-fixture".into() };
+        let member2 = MemberId::new();
+        let (site_role, docs_role) = (RoleId::new(), RoleId::new());
+        catalog
+            .apply(
+                &owner,
+                &PolicyMutation {
+                    request_id: RequestId::new(),
+                    expected_revision: granted.revision,
+                    changes: vec![
+                        PolicyChange::AddMember { member: member2, source: MembershipSource::Teams, identity: identity2.policy_binding() },
+                        PolicyChange::CreateRole {
+                            role: site_role,
+                            definition: RoleDefinition {
+                                name: "SiteCreator".into(),
+                                tier: 0,
+                                permissions: [Permission::Access, Permission::CreateSession, Permission::ViewSession].into(),
+                                scopes: [site_scope].into(),
+                            },
+                        },
+                        // No `Access` here: it implies create/view/use on
+                        // the scope, which would hide the missing create.
+                        PolicyChange::CreateRole {
+                            role: docs_role,
+                            definition: RoleDefinition {
+                                name: "DocsViewer".into(),
+                                tier: 0,
+                                permissions: [Permission::ViewSession].into(),
+                                scopes: [docs_scope].into(),
+                            },
+                        },
+                        PolicyChange::AssignRole(Assignment { member: member2, role: site_role, scope: site_scope }),
+                        PolicyChange::AssignRole(Assignment { member: member2, role: docs_role, scope: docs_scope }),
+                    ],
+                },
+            )
+            .unwrap();
+        let peer2 = peer_for(&identity2);
+        let smuggled = shared
+            .dispatch("session.branch", &json!({"session_id":docs_parent.id,"project_id":site_project.id}), &peer2)
+            .await
+            .unwrap_err();
+        assert_eq!(smuggled.code, 4403, "{smuggled:?}");
+        assert_eq!(library.branches(&docs_parent.id).unwrap().len(), 0, "the refused branch copies nothing");
+        // Branching the Site parent works on the parent's own scope.
+        let before = library.branches(&site_parent.id).unwrap().len();
+        shared.dispatch("session.branch", &json!({"session_id":site_parent.id}), &peer2).await.unwrap();
+        let branches = library.branches(&site_parent.id).unwrap();
+        assert_eq!(branches.len(), before + 1);
+        assert_eq!(branches.last().unwrap().project_id.as_deref(), Some(site_project.id.as_str()));
         drop(shared);
         gateway.shutdown().await.unwrap();
     }
