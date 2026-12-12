@@ -225,10 +225,13 @@ async fn catalog_and_named_server_management_round_trip() {
     let removed = call("mcp.servers.remove", json!({"name":"files"})).await.unwrap();
     assert_eq!(removed, json!({"ok": true, "removed": true}));
     assert_eq!(call("mcp.servers.test", json!({"name":"files"})).await.unwrap_err().code, 4064);
-    // Emptying the store wrote it empty (shadowing any fallback); a
-    // second remove against the already-empty store clears that file
-    // and reports success — the repair path — and only a third remove
-    // is a genuine not-found.
+    // Emptying the store wrote it empty (shadowing any fallback),
+    // tombstoned with the name whose removal emptied it. A ghost name
+    // refuses (4064) and leaves the tombstone intact; only a same-name
+    // retry clears that file and reports success — the repair path —
+    // and only a further remove is a genuine not-found.
+    assert_eq!(call("mcp.servers.remove", json!({"name":"ghost"})).await.unwrap_err().code, 4064);
+    assert!(dir.path().join("mcp-servers.json").exists(), "ghost remove must leave the tombstone");
     assert_eq!(call("mcp.servers.remove", json!({"name":"files"})).await.unwrap(), json!({"ok": true, "removed": true}));
     assert_eq!(call("mcp.servers.remove", json!({"name":"files"})).await.unwrap_err().code, 4064);
     let listed = call("mcp.servers.list", json!({})).await.unwrap();

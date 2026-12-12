@@ -18,9 +18,11 @@
 //! the first mutation, so reads never write. Emptying the store writes an
 //! empty store file under the lock: its presence shadows the legacy and
 //! environment fallback, so removing the last server never resurrects an
-//! endpoint the user already replaced. A remove against an already-empty
-//! store is the repair path for pre-existing empty files: it clears the
-//! file (and the fallback then resumes, by design).
+//! endpoint the user already replaced. The empty file records the name(s)
+//! whose removal emptied it (`cleared_by`); a remove against the
+//! already-empty store clears the file only when it names one of those
+//! servers (a legitimate retry of that removal), and the fallback then
+//! resumes. Any other name is refused and leaves the empty file intact.
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -336,10 +338,10 @@ pub fn exists(root: &Path) -> bool {
 
 /// The raw store contents, or an empty list when no store file exists yet.
 /// Callers wanting the effective view (with migration) use the connector.
-pub fn read(root: &Path) -> Result<Vec<Server>> {
+fn open_store_file(root: &Path) -> Result<Option<fs::File>> {
     let path = store_path(root);
     let metadata = match fs::symlink_metadata(&path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
         Ok(metadata) => metadata,
     };
@@ -347,11 +349,6 @@ pub fn read(root: &Path) -> Result<Vec<Server>> {
         metadata.is_file() && metadata.len() <= MAX_STORE_BYTES,
         "Invalid MCP servers file"
     );
-    #[derive(Deserialize)]
-    struct StoreFile {
-        #[serde(default)]
-        servers: Vec<Server>,
-    }
     // O_NOFOLLOW on Unix: the metadata check above already refuses a link,
     // and this closes the race between that check and the open.
     #[cfg(unix)]
@@ -364,6 +361,35 @@ pub fn read(root: &Path) -> Result<Vec<Server>> {
     };
     #[cfg(not(unix))]
     let store_file = fs::File::open(&path)?;
+    Ok(Some(store_file))
+}
+
+/// The names recorded in an empty store file's tombstone: the servers
+/// whose removal emptied the store. Unknown fields are tolerated by
+/// [`read`], and a file without the field (or no file) records none.
+pub(crate) fn tombstone_names(root: &Path) -> Result<Vec<String>> {
+    #[derive(Deserialize)]
+    struct TombstoneFile {
+        #[serde(default)]
+        cleared_by: Vec<String>,
+    }
+    let Some(store_file) = open_store_file(root)? else {
+        return Ok(Vec::new());
+    };
+    let file: TombstoneFile =
+        serde_json::from_reader(store_file).context("Invalid MCP servers file")?;
+    Ok(file.cleared_by)
+}
+
+pub fn read(root: &Path) -> Result<Vec<Server>> {
+    #[derive(Deserialize)]
+    struct StoreFile {
+        #[serde(default)]
+        servers: Vec<Server>,
+    }
+    let Some(store_file) = open_store_file(root)? else {
+        return Ok(Vec::new());
+    };
     let file: StoreFile =
         serde_json::from_reader(store_file).context("Invalid MCP servers file")?;
     ensure!(file.servers.len() <= MAX_SERVERS, "Too many MCP servers");
@@ -517,12 +543,34 @@ pub(crate) fn mutate_locked(
     base: impl FnOnce() -> Result<Vec<Server>>,
     change: impl FnOnce(&mut Vec<Server>) -> Result<()>,
 ) -> Result<Vec<Server>> {
+    mutate_locked_conditional(root, _lock, base, |servers| {
+        change(servers).map(|()| true)
+    })
+}
+
+/// Like [`mutate_locked`], but the change closure reports whether the
+/// result must be persisted: returning `false` aborts the write under the
+/// same lock (nothing is written, not even a migrated view), which is
+/// what a conditional removal that turns out not to apply needs.
+pub(crate) fn mutate_locked_conditional(
+    root: &Path,
+    _lock: &fs::File,
+    base: impl FnOnce() -> Result<Vec<Server>>,
+    change: impl FnOnce(&mut Vec<Server>) -> Result<bool>,
+) -> Result<Vec<Server>> {
     // Re-read inside the lock so a concurrent writer's entries survive; the
     // lazily computed base is only the fallback for the not-yet-migrated
     // case, which by construction has no store file another writer could
     // own — except a racing first migration, whose entry the re-read wins.
     let mut servers = if exists(root) { read(root)? } else { base()? };
-    change(&mut servers)?;
+    let before_names: Vec<String> = servers
+        .iter()
+        .map(|server| server.name.clone())
+        .collect();
+    let persist = change(&mut servers)?;
+    if !persist {
+        return Ok(servers);
+    }
     ensure!(servers.len() <= MAX_SERVERS, "Too many MCP servers");
     // Any mutation is also a load: flip an a844-pinned environment token
     // on the default entry to env-sourced so it is not re-pinned below.
@@ -542,16 +590,40 @@ pub(crate) fn mutate_locked(
     // An emptied store is written as an empty file under the lock, never
     // deleted: its presence shadows the legacy endpoint and the
     // environment fallback, so emptying the store cannot resurrect a
-    // server the user already replaced. The repair path for a
-    // pre-existing empty file is [`clear_empty_store`], reached only
-    // through an explicit remove against the empty store.
+    // server the user already replaced. The empty file records the
+    // name(s) this mutation removed (`cleared_by`); the repair path for
+    // it is [`clear_empty_store`], reached only through a remove whose
+    // name matches that tombstone. A mutation that leaves an already-
+    // empty store empty preserves the tombstone recorded earlier.
+    let cleared_by: Vec<String> = if servers.is_empty() {
+        let removed: Vec<String> = before_names
+            .iter()
+            .filter(|name| !servers.iter().any(|server| &server.name == *name))
+            .cloned()
+            .collect();
+        if removed.is_empty() {
+            tombstone_names(root)?
+        } else {
+            removed
+        }
+    } else {
+        Vec::new()
+    };
     reject_link(&path)?;
     #[derive(Serialize)]
     struct StoreFile<'a> {
         servers: &'a [Server],
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        cleared_by: &'a Vec<String>,
     }
     let mut temp = tempfile::NamedTempFile::new_in(root)?;
-    serde_json::to_writer_pretty(&mut temp, &StoreFile { servers: &servers })?;
+    serde_json::to_writer_pretty(
+        &mut temp,
+        &StoreFile {
+            servers: &servers,
+            cleared_by: &cleared_by,
+        },
+    )?;
     temp.flush()?;
     #[cfg(unix)]
     {
@@ -566,13 +638,16 @@ pub(crate) fn mutate_locked(
     Ok(servers)
 }
 
-/// Clear an already-empty parsed store file under the lock, so the
-/// remove verb can repair a pre-existing empty store (one written by an
-/// older build) that would otherwise shadow the legacy and environment
-/// fallback forever. Returns `true` only when an empty file was actually
-/// deleted; a non-empty store is left untouched. Clearing resumes the
-/// fallback by design — that is the repair.
-pub fn clear_empty_store(root: &Path) -> Result<bool> {
+/// Clear an already-empty parsed store file under the lock, but only
+/// for a legitimate retry: `name` must be one of the names whose removal
+/// emptied the store (recorded as `cleared_by` when the file was
+/// emptied). Any other name — a server that never emptied the store, or
+/// one that never existed — returns `false` with the tombstone file left
+/// intact, so a stray remove cannot resurrect the legacy and
+/// environment fallback. Returns `true` only when an empty file was
+/// actually deleted; a non-empty store is left untouched. Clearing
+/// resumes the fallback by design — that is the repair.
+pub fn clear_empty_store(root: &Path, name: &str) -> Result<bool> {
     let _lock = lock_store(root)?;
     if !exists(root) {
         return Ok(false);
@@ -580,9 +655,15 @@ pub fn clear_empty_store(root: &Path) -> Result<bool> {
     if !read(root)?.is_empty() {
         return Ok(false);
     }
-    // Removing a symlink removes the link itself, never its target; an
-    // empty-but-unreadable path propagates the read error above instead
-    // of being deleted blind.
+    if !tombstone_names(root)?
+        .iter()
+        .any(|recorded| recorded == name)
+    {
+        return Ok(false);
+    }
+    // The read above refused a symlink or non-regular path, so this
+    // unlinks the empty regular file itself; an empty-but-unreadable
+    // path propagates the read error above instead of being deleted blind.
     match fs::remove_file(store_path(root)) {
         Ok(()) => {
             sync_parent_dir(root);
@@ -620,10 +701,24 @@ pub fn remove_corrupt(root: &Path) -> Result<bool> {
         Ok(_) => return Ok(false),
         Err(error) => error,
     };
-    if fs::File::open(&path).is_err() {
+    // Re-open with O_NOFOLLOW on Unix, so a symlink swapped in after the
+    // probe above is refused at open instead of followed: a FIFO behind
+    // a swapped-in symlink can then never block here holding the lock.
+    #[cfg(unix)]
+    let probe = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+    };
+    #[cfg(not(unix))]
+    let probe = fs::File::open(&path);
+    if probe.is_err() {
         return Err(read_error);
     }
-    // Removing a symlink removes the link itself, never its target.
+    // The probe above refused symlinks and non-regular files, so this
+    // unlinks the corrupt regular file itself.
     match fs::remove_file(&path) {
         Ok(()) => {
             // The unlink has committed; a directory-sync failure is
@@ -724,11 +819,17 @@ mod tests {
             "an emptied store is written empty so its presence shadows legacy and env fallback"
         );
         assert!(read(root).unwrap().is_empty());
-        // The repair path for the empty file is an explicit clear, after
-        // which the fallback view (no store) is back.
-        assert!(clear_empty_store(root).unwrap());
+        // The empty file tombstones the removal that emptied it.
+        let text = fs::read_to_string(store_path(root)).unwrap();
+        assert!(text.contains("\"cleared_by\""), "{text}");
+        assert!(text.contains("\"files\""), "{text}");
+        // Only that name may clear it (a legitimate retry); a ghost name
+        // is refused and the tombstone survives.
+        assert!(!clear_empty_store(root, "ghost").unwrap());
+        assert!(exists(root), "a ghost clear leaves the tombstone intact");
+        assert!(clear_empty_store(root, "files").unwrap());
         assert!(!exists(root));
-        assert!(!clear_empty_store(root).unwrap());
+        assert!(!clear_empty_store(root, "files").unwrap());
     }
 
     #[cfg(unix)]

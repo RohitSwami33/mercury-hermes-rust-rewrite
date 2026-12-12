@@ -88,6 +88,14 @@ pub fn save(root:&Path,url:&str,new_key:&str,clear_key:bool)->Result<Summary>{
                         if !same||clear_key{
                             entry.headers.retain(|name,_|!crate::mcp_store::is_secret_header(name));
                         }
+                        // A fresh key at the same URL is the sole
+                        // credential of its kind: a stored Authorization
+                        // header would present a second principal beside
+                        // the token. Other secret headers are a distinct
+                        // mechanism and survive, as in set_server_api_key.
+                        if !clear_key&&!new_key.is_empty(){
+                            entry.headers.retain(|name,_|!name.eq_ignore_ascii_case("authorization"));
+                        }
                         entry.url=url.clone();
                     }
                 },
@@ -194,6 +202,12 @@ pub fn add_server(root:&Path,name:&str,url:&str,mut headers:BTreeMap<String,Stri
     crate::mcp_store::normalize_header_names(&mut headers)?;
     crate::mcp_store::validate_new_headers(&headers)?;
     let token=token.map(crate::mcp_store::normalize_credential).transpose()?;
+    // One credential only, enforced at the engine layer (the gateway's
+    // strip is defense in depth): a token beside an Authorization header
+    // would present two principals on the wire.
+    if token.is_some(){
+        headers.retain(|name,_|!name.eq_ignore_ascii_case("authorization"));
+    }
     let base=servers(root)?;
     ensure!(!base.iter().any(|server|server.name==name),"server '{name}' already exists");
     let entry=crate::mcp_store::Server{name:name.clone(),url,headers,token,env_token:false,enabled};
@@ -218,14 +232,18 @@ pub fn remove_server(root:&Path,name:&str)->Result<bool>{
         Err(error)=>return Err(error),
     };
     // An already-empty parsed store shadows the legacy/environment
-    // fallback forever, so removing against it is the repair path for
-    // pre-existing empty files: clear the file under the lock and
-    // report success (the fallback then resumes, by design). Emptying a
-    // non-empty store never reaches here — it writes the empty file.
+    // fallback forever, so removing against it can be the repair: clear
+    // the file under the lock and report success (the fallback then
+    // resumes, by design) — but only as a legitimate retry, when `name`
+    // is recorded in the store's tombstone as the removal that emptied
+    // it. Any other name is not found (`false`, mapping to 4064 at the
+    // gateway) and the tombstone stays intact. Emptying a non-empty
+    // store never reaches here — it writes the empty tombstone file.
     if base.is_empty()&&crate::mcp_store::exists(root){
-        if crate::mcp_store::clear_empty_store(root)?{return Ok(true)}
+        if crate::mcp_store::clear_empty_store(root,name)?{return Ok(true)}
         // A racing writer repopulated the store; decide from a fresh read.
         base=servers(root)?;
+        if base.is_empty(){return Ok(false)}
     }
     if !base.iter().any(|server|server.name==name){return Ok(false)}
     let mut removed=false;
@@ -234,6 +252,28 @@ pub fn remove_server(root:&Path,name:&str)->Result<bool>{
         servers.retain(|server|server.name!=name);
         removed=servers.len()<before;
         Ok(())
+    })?;
+    Ok(removed)
+}
+
+/// Remove `name` only if the entry currently stored under that name is
+/// still the exact snapshot (`url` + sealed `token`) the caller added,
+/// decided inside the store lock together with the delete: a same-named
+/// replacement committed concurrently is a different server and is
+/// preserved. An empty or mismatched store is a no-op `false` — nothing
+/// is written and the empty-store clear is never triggered, so a stale
+/// conditional removal cannot resurrect the legacy/environment fallback.
+pub fn remove_server_matching(root:&Path,name:&str,url:&str,sealed_token:Option<&str>)->Result<bool>{
+    let lock=crate::mcp_store::lock_store(root)?;
+    let mut removed=false;
+    crate::mcp_store::mutate_locked_conditional(root,&lock,||servers(root),|servers|{
+        if servers.iter().any(|server|server.name==name&&server.url==url&&server.token.as_deref()==sealed_token){
+            servers.retain(|server|server.name!=name);
+            removed=true;
+            Ok(true)
+        }else{
+            Ok(false)
+        }
     })?;
     Ok(removed)
 }
@@ -597,9 +637,19 @@ mod tests {
         assert!(servers(root).unwrap().is_empty(), "the legacy endpoint must not resurrect");
         assert_eq!(summary(root).unwrap().url, "");
         assert!(!summary(root).unwrap().has_token);
-        // A remove against the already-empty store is the repair path:
-        // it clears the file and reports success, and only then does
-        // the legacy fallback resume (by design).
+        // The empty file is tombstoned with "mcp", the removal that
+        // emptied it. A ghost remove — "files" never emptied the store,
+        // and "ghost" never existed — refuses and leaves the tombstone
+        // intact, so the legacy endpoint does not resurrect.
+        assert!(!remove_server(root, "files").unwrap());
+        assert!(crate::mcp_store::exists(root), "a ghost remove leaves the tombstone intact");
+        assert!(servers(root).unwrap().is_empty());
+        assert_eq!(summary(root).unwrap().url, "");
+        assert!(!remove_server(root, "ghost").unwrap());
+        assert!(crate::mcp_store::exists(root));
+        // A same-name retry is the legitimate repair: it clears the
+        // file and reports success, and only then does the legacy
+        // fallback resume (by design).
         assert!(remove_server(root, "mcp").unwrap());
         assert!(!crate::mcp_store::exists(root));
         let resumed = servers(root).unwrap();
@@ -694,6 +744,100 @@ mod tests {
         assert_eq!(
             crate::secret::unseal(entry.token.as_deref().unwrap()).unwrap(),
             "token-secret"
+        );
+    }
+
+    #[test]
+    fn save_with_a_fresh_key_drops_the_authorization_header_at_the_same_url() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".sealed-in-tests"), "").unwrap();
+        let root = dir.path();
+        let headers = BTreeMap::from([
+            ("authorization".to_owned(), "Basic basic-secret".to_owned()),
+            ("x-api-key".to_owned(), "header-secret".to_owned()),
+            ("x-trace".to_owned(), "on".to_owned()),
+        ]);
+        add_server(root, "mcp", "https://mcp.example/mcp", headers, None, true).unwrap();
+        save(root, "https://mcp.example/mcp", "fresh-secret", false).unwrap();
+        let entry = server(root, "mcp").unwrap().unwrap();
+        assert_eq!(
+            crate::secret::unseal(entry.token.as_deref().unwrap()).unwrap(),
+            "fresh-secret"
+        );
+        assert!(
+            !entry.headers.contains_key("authorization"),
+            "a fresh key is the sole credential: no Authorization header beside the token"
+        );
+        // Distinct secret-header mechanisms survive, as token rotation does.
+        assert_eq!(
+            crate::secret::unseal(&entry.headers["x-api-key"]).unwrap(),
+            "header-secret"
+        );
+        assert_eq!(entry.headers["x-trace"], "on");
+    }
+
+    #[test]
+    fn add_server_with_a_token_drops_the_authorization_header() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".sealed-in-tests"), "").unwrap();
+        let root = dir.path();
+        let headers = BTreeMap::from([
+            ("authorization".to_owned(), "Basic basic-secret".to_owned()),
+            ("x-trace".to_owned(), "on".to_owned()),
+        ]);
+        add_server(root, "keyed", "http://127.0.0.1:9/mcp", headers.clone(), Some("token-secret"), true).unwrap();
+        let entry = server(root, "keyed").unwrap().unwrap();
+        assert_eq!(
+            crate::secret::unseal(entry.token.as_deref().unwrap()).unwrap(),
+            "token-secret"
+        );
+        assert!(
+            !entry.headers.contains_key("authorization"),
+            "the engine layer drops the header when a token is present"
+        );
+        assert_eq!(entry.headers["x-trace"], "on");
+        // Without a token the Authorization header is the credential and stays.
+        add_server(root, "headeronly", "http://127.0.0.1:9/mcp", headers, None, true).unwrap();
+        let entry = server(root, "headeronly").unwrap().unwrap();
+        assert!(!entry.has_token());
+        assert_eq!(
+            crate::secret::unseal(&entry.headers["authorization"]).unwrap(),
+            "Basic basic-secret"
+        );
+    }
+
+    #[test]
+    fn conditional_remove_only_removes_the_matched_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".sealed-in-tests"), "").unwrap();
+        let root = dir.path();
+        add_server(root, "doomed", "https://mcp.example/mcp", BTreeMap::new(), Some("snap-secret"), true).unwrap();
+        let snapshot = server(root, "doomed").unwrap().unwrap();
+        // Mismatched URL or token: no-op, entry intact.
+        assert!(!remove_server_matching(root, "doomed", "https://other.example/mcp", snapshot.token.as_deref()).unwrap());
+        assert!(!remove_server_matching(root, "doomed", &snapshot.url, Some("sealed-other")).unwrap());
+        assert!(server(root, "doomed").unwrap().is_some());
+        // A concurrent replacement under the same name is preserved:
+        // rolling back the stale snapshot must not delete it.
+        assert!(remove_server(root, "doomed").unwrap());
+        add_server(root, "doomed", "https://other.example/mcp", BTreeMap::new(), Some("replacement-secret"), true).unwrap();
+        assert!(!remove_server_matching(root, "doomed", &snapshot.url, snapshot.token.as_deref()).unwrap());
+        let replacement = server(root, "doomed").unwrap().unwrap();
+        assert_eq!(replacement.url, "https://other.example/mcp");
+        assert_eq!(
+            crate::secret::unseal(replacement.token.as_deref().unwrap()).unwrap(),
+            "replacement-secret"
+        );
+        // The exact snapshot match removes only that entry.
+        assert!(remove_server_matching(root, "doomed", &replacement.url, replacement.token.as_deref()).unwrap());
+        assert!(server(root, "doomed").unwrap().is_none());
+        // On the now-empty store a conditional remove is a no-op false
+        // and must not trigger the empty-store (tombstone) clear.
+        assert!(crate::mcp_store::exists(root));
+        assert!(!remove_server_matching(root, "doomed", "https://other.example/mcp", Some("anything")).unwrap());
+        assert!(
+            crate::mcp_store::exists(root),
+            "conditional remove must not clear the tombstone"
         );
     }
 
@@ -885,8 +1029,11 @@ mod tests {
             assert!(remove_server(root, "mcp").unwrap());
             assert!(crate::mcp_store::exists(root));
             assert!(server(root, "mcp").unwrap().is_none());
-            // A remove against the already-empty store clears it (the
-            // repair), and only then does the fallback resume.
+            // Only the same-name retry clears the tombstone left by
+            // "mcp" (the removal that emptied the store); "other" is a
+            // ghost here and must leave it intact.
+            assert!(!remove_server(root, "other").unwrap());
+            assert!(crate::mcp_store::exists(root));
             assert!(remove_server(root, "mcp").unwrap());
             assert!(!crate::mcp_store::exists(root));
             let resumed = server(root, "mcp").unwrap().unwrap();

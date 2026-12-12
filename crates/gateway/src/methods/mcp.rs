@@ -189,7 +189,11 @@ pub(super) async fn add(root: PathBuf, params: &Value) -> RpcResult {
         if let Err(error) = blocking(write_tools).await {
             // Roll back only the entry this call just added: if it was
             // concurrently replaced (same name, different URL or token),
-            // removing by name would delete someone else's server.
+            // removing by name would delete someone else's server. The
+            // read-check here is only a fast path; the engine re-checks
+            // the snapshot identity (URL + sealed token) inside the store
+            // lock as it deletes (`remove_server_matching`), so a replace
+            // landing after this read still survives the rollback.
             let rollback = {
                 let root = root.clone();
                 let name = name.clone();
@@ -198,7 +202,12 @@ pub(super) async fn add(root: PathBuf, params: &Value) -> RpcResult {
                 move || {
                     let current = mercury_engine::mcp_store::read(&root)?;
                     if rollback_identity_matches(&current, &name, &snapshot_url, snapshot_token.as_deref()) {
-                        mercury_engine::connector::remove_server(&root, &name)
+                        mercury_engine::connector::remove_server_matching(
+                            &root,
+                            &name,
+                            &snapshot_url,
+                            snapshot_token.as_deref(),
+                        )
                     } else {
                         Ok(false)
                     }
