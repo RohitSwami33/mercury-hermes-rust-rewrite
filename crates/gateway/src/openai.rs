@@ -119,7 +119,10 @@ impl FromRequestParts<Arc<Shared>> for OpenAiAccess {
                 };
                 ApiError::coded(status, message, err_type, code, None).into_response()
             })?;
-        if access.member().is_some() {
+        // Only full-profile admin credentials (loopback owner or deployment
+        // token) may run unattended turns; read-only dashboard web sessions
+        // stay read-only here too.
+        if access.member().is_some() || !access.provider_admin() {
             return Err(ApiError::coded(
                 StatusCode::FORBIDDEN,
                 "OpenAI-compatible routes require a full-profile credential",
@@ -469,9 +472,10 @@ fn rpc_error(error: &RpcError) -> ApiError {
             error.message.clone(),
             reason,
         ),
+        // Static message: session-open errors can embed library/IO detail.
         "not_found" => ApiError::coded(
             StatusCode::NOT_FOUND,
-            error.message.clone(),
+            "Session not found",
             "invalid_request_error",
             "session_not_found",
             Some("session_id"),
@@ -687,10 +691,58 @@ async fn chat_completions_inner(
         ));
     }
     let continuation = continuation_session(headers)?;
+    // Idempotency-Key makes retries safe: the same key resumes the same
+    // adapter session (deterministic request key) and settles under the
+    // same submission id, so the admission layer replays the receipt
+    // instead of running (and billing) the turn twice.
+    let idempotency_key = match headers.get("idempotency-key") {
+        None => None,
+        Some(value) => {
+            let key = value.to_str().ok().map(str::trim).unwrap_or("");
+            if key.is_empty()
+                || key.len() > 128
+                || !key.bytes().all(|b| b.is_ascii_graphic())
+            {
+                return Err(ApiError::invalid(
+                    "Invalid Idempotency-Key",
+                    Some("Idempotency-Key"),
+                ));
+            }
+            Some(key.to_owned())
+        }
+    };
     let completion_id = format!("chatcmpl-{}", &new_id()[..29]);
     let created = now() as u64;
     let (session, session_id) = match &continuation {
         Some(id) => {
+            // Continuation is an adapter contract: only sessions this
+            // adapter created (settings source "api") may be continued,
+            // and never bot or archived ones. Without this gate, any
+            // credential holder could inject an unattended turn into a
+            // native, bot, or group conversation by guessing its ID.
+            let summary = shared.library.session(id).map_err(|_| {
+                ApiError::coded(
+                    StatusCode::NOT_FOUND,
+                    "Session not found",
+                    "invalid_request_error",
+                    "session_not_found",
+                    Some("session_id"),
+                )
+            })?;
+            let own = summary.bot.is_none()
+                && !summary.archived
+                && Settings::read(&summary.directory)
+                    .map(|settings| settings.source == "api")
+                    .unwrap_or(false);
+            if !own {
+                return Err(ApiError::coded(
+                    StatusCode::FORBIDDEN,
+                    "Session cannot be continued through the OpenAI-compatible routes",
+                    "permission_error",
+                    "session_not_continuable",
+                    Some("session_id"),
+                ));
+            }
             let session = shared
                 .session(id)
                 .await
@@ -703,7 +755,10 @@ async fn chat_completions_inner(
                 model: Some(model.clone()),
                 ..Default::default()
             };
-            let key = format!("openai-chat:{completion_id}");
+            let key = match &idempotency_key {
+                Some(key) => format!("openai-chat:idem:{key}"),
+                None => format!("openai-chat:{completion_id}"),
+            };
             let summary = shared
                 .library
                 .create_background_session("OpenAI chat", &key, |summary| {
@@ -726,7 +781,10 @@ async fn chat_completions_inner(
             (session, session_id)
         }
     };
-    let submission_id = format!("openai:{completion_id}");
+    let submission_id = match &idempotency_key {
+        Some(key) => format!("openai:idem:{key}"),
+        None => format!("openai:{completion_id}"),
+    };
     shared
         .submit_background(
             session.clone(),
@@ -740,14 +798,13 @@ async fn chat_completions_inner(
     let finished = wait_for_turn(&shared, &session, &submission_id).await?;
     let complete = finished.status == "terminal" && finished.outcome.as_deref() == Some("complete");
     if !complete && finished.text.is_empty() {
-        let message = finished
-            .error
-            .as_deref()
-            .filter(|message| !message.trim().is_empty())
-            .unwrap_or("Agent run did not produce a response.")
-            .chars()
-            .take(500)
-            .collect::<String>();
+        // Provider/worker error text stays server-side (logged here, not
+        // returned): it can carry internal detail clients should not
+        // receive (see rpc_error).
+        if let Some(error) = finished.error.as_deref().filter(|e| !e.trim().is_empty()) {
+            eprintln!("OpenAI adapter: turn did not complete: {error}");
+        }
+        let message = "Agent run did not produce a response.";
         let mut error = ApiError::server(StatusCode::BAD_GATEWAY, message, "agent_incomplete");
         error.hermes = Some(json!({
             "completed": complete,

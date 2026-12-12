@@ -120,6 +120,7 @@ const PRIVATE: &[&str] = &[
     "free_tier.provision", "free_tier.ack_notice", "free_tier.challenge_result",
     "display.install", "display.lease.acquire", "display.lease.release", "display.start", "display.stop", "display.thumbnail",
     "skill.protect", "skill.review.approve", "skill.review.get", "skill.review.list", "skill.review.reject", "skill.rollback",
+    "mcp.servers.test",
     "worker.adopt", "worker.persist", "worker.register",
 ];
 

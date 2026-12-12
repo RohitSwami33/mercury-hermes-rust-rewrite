@@ -989,10 +989,16 @@ impl Shared {
                 // accepted for contract shape and every test is a cold probe.
                 let _refresh = params["refresh"].as_bool().unwrap_or(false);
                 let root = library.root().to_owned();
-                let (connector_url, records) = blocking({ let root = root.clone(); move || Ok((
+                let (connector_url, mcp_enabled, records) = blocking({ let root = root.clone(); move || Ok((
                     hermes_engine::connector::summary(&root)?.url,
+                    ProfileSettings::load(&root)?.connect_profile_mcp(),
                     plugin_records(&root)?,
                 )) }).await?;
+                if name == "mcp" && !connector_url.is_empty() && !mcp_enabled {
+                    // A disabled connector must not be probed (and must not
+                    // present its bearer token), matching status reporting.
+                    return Ok(json!({"ok":false,"error":"MCP server 'mcp' is disabled","tools":[],"oauth_needed":false,"oauth_tokens_present":Value::Null}));
+                }
                 if name == "mcp" && !connector_url.is_empty() {
                     // A real handshake or a precise transport failure; success
                     // is only reported once the server answered and listed tools.
@@ -1002,7 +1008,9 @@ impl Shared {
                     ).await;
                     return Ok(match probed {
                         Ok(Ok(tools)) => json!({"ok":true,"tools":tools,"oauth_needed":false,"oauth_tokens_present":Value::Null}),
-                        Ok(Err(error)) => json!({"ok":false,"error":format!("{error:#}"),"tools":[],"oauth_needed":false,"oauth_tokens_present":Value::Null}),
+                        // Static failure text: anyhow chains embed the
+                        // connector URL and transport detail.
+                        Ok(Err(_error)) => json!({"ok":false,"error":"MCP server did not answer the probe handshake","tools":[],"oauth_needed":false,"oauth_tokens_present":Value::Null}),
                         Err(_) => json!({"ok":false,"error":format!("MCP server '{name}' did not answer within 20 seconds"),"tools":[],"oauth_needed":false,"oauth_tokens_present":Value::Null}),
                     });
                 }
