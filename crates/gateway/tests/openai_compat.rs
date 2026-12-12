@@ -153,6 +153,22 @@ fn assert_openai_error(body: &Value, err_type: &str) {
     assert!(body["error"].get("param").is_some(), "{body}");
 }
 
+/// The JSON chunks of an SSE body, in wire order, `[DONE]` excluded.
+fn sse_chunks(text: &str) -> Vec<Value> {
+    text.lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|data| *data != "[DONE]")
+        .map(|data| serde_json::from_str(data).expect("SSE chunk is JSON"))
+        .collect()
+}
+
+fn last_sse_line(text: &str) -> &str {
+    text.lines()
+        .filter(|line| !line.is_empty())
+        .last()
+        .unwrap_or_default()
+}
+
 #[tokio::test]
 async fn models_list_and_retrieve_require_the_gateway_credential() {
     let home = TempDir::new().unwrap();
@@ -333,11 +349,6 @@ async fn chat_completions_rejects_bad_requests_without_calling_the_provider() {
             "model",
         ),
         (
-            json!({"stream": true, "messages": [{"role": "user", "content": "hi"}]}),
-            reqwest::StatusCode::BAD_REQUEST,
-            "stream",
-        ),
-        (
             json!({
                 "tools": [{"type": "function", "function": {"name": "f"}}],
                 "messages": [{"role": "user", "content": "hi"}],
@@ -360,6 +371,176 @@ async fn chat_completions_rejects_bad_requests_without_calling_the_provider() {
         assert_eq!(body["error"]["param"], param, "{body}");
     }
     assert_eq!(provider.requests.load(Ordering::Relaxed), 0);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn chat_completions_stream_answers_with_final_chunk_sse() {
+    let home = TempDir::new().unwrap();
+    let provider = Provider::start().await;
+    let gateway = launch(home.path(), &provider).await;
+    let client = http();
+    let url = format!("{}/v1/chat/completions", gateway.http_url());
+    let chat = |payload: Value| {
+        client
+            .post(&url)
+            .bearer_auth(gateway.token())
+            .json(&payload)
+    };
+
+    // stream:true runs the same turn first, then answers in final-chunk
+    // SSE form: a role chunk, one content chunk with the full reply, and
+    // data: [DONE]. No usage chunk without include_usage.
+    let response = chat(json!({
+        "model": MODEL,
+        "stream": true,
+        "messages": [{"role": "user", "content": "stream please"}],
+    }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let content_type = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        content_type.starts_with("text/event-stream"),
+        "{content_type}"
+    );
+    assert!(
+        response
+            .headers()
+            .get("x-hermes-session-id")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|id| !id.is_empty())
+    );
+    let text = response.text().await.unwrap();
+    assert_eq!(last_sse_line(&text), "data: [DONE]", "{text}");
+    let chunks = sse_chunks(&text);
+    assert_eq!(chunks.len(), 2, "{text}");
+    for chunk in &chunks {
+        assert_eq!(chunk["object"], "chat.completion.chunk", "{chunk}");
+        assert_eq!(chunk["model"], MODEL, "{chunk}");
+        assert!(
+            chunk["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("chatcmpl-")),
+            "{chunk}"
+        );
+        assert!(
+            chunk["created"].as_u64().is_some_and(|created| created > 0),
+            "{chunk}"
+        );
+        assert!(chunk.get("usage").is_none(), "{chunk}");
+    }
+    assert_eq!(chunks[0]["id"], chunks[1]["id"], "{text}");
+    assert_eq!(chunks[0]["choices"][0]["index"], 0);
+    assert_eq!(chunks[0]["choices"][0]["delta"]["role"], "assistant");
+    assert_eq!(
+        chunks[0]["choices"][0]["finish_reason"],
+        Value::Null,
+        "{text}"
+    );
+    assert_eq!(chunks[1]["choices"][0]["index"], 0);
+    assert_eq!(chunks[1]["choices"][0]["delta"]["content"], REPLY);
+    assert_eq!(chunks[1]["choices"][0]["finish_reason"], "stop");
+
+    // The "true" string form streams too, and include_usage adds the
+    // trailing usage chunk with empty choices.
+    let response = chat(json!({
+        "stream": "true",
+        "stream_options": {"include_usage": true},
+        "messages": [{"role": "user", "content": "stream with usage please"}],
+    }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let text = response.text().await.unwrap();
+    assert_eq!(last_sse_line(&text), "data: [DONE]", "{text}");
+    let chunks = sse_chunks(&text);
+    assert_eq!(chunks.len(), 3, "{text}");
+    assert_eq!(chunks[1]["choices"][0]["delta"]["content"], REPLY);
+    assert_eq!(chunks[2]["id"], chunks[0]["id"], "{text}");
+    assert_eq!(chunks[2]["object"], "chat.completion.chunk");
+    assert_eq!(chunks[2]["choices"], json!([]));
+    assert_eq!(chunks[2]["usage"]["prompt_tokens"], 11);
+    assert_eq!(chunks[2]["usage"]["completion_tokens"], 5);
+    assert_eq!(chunks[2]["usage"]["total_tokens"], 16);
+
+    // include_usage:false keeps the usage chunk out.
+    let response = chat(json!({
+        "stream": true,
+        "stream_options": {"include_usage": false},
+        "messages": [{"role": "user", "content": "stream without usage please"}],
+    }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let text = response.text().await.unwrap();
+    let chunks = sse_chunks(&text);
+    assert_eq!(chunks.len(), 2, "{text}");
+    assert!(
+        chunks.iter().all(|chunk| chunk.get("usage").is_none()),
+        "{text}"
+    );
+    assert_eq!(last_sse_line(&text), "data: [DONE]", "{text}");
+
+    // include_usage with no provider-reported usage omits the chunk
+    // rather than zeroing it, matching the non-streaming JSON form.
+    let response = chat(json!({
+        "stream": true,
+        "stream_options": {"include_usage": true},
+        "messages": [{"role": "user", "content": "no-usage-sentinel please"}],
+    }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let text = response.text().await.unwrap();
+    let chunks = sse_chunks(&text);
+    assert_eq!(chunks.len(), 2, "{text}");
+    assert_eq!(chunks[1]["choices"][0]["delta"]["content"], REPLY);
+    assert_eq!(last_sse_line(&text), "data: [DONE]", "{text}");
+
+    // Errors keep their JSON mapping and precede any SSE byte.
+    let response = chat(json!({
+        "stream": true,
+        "tools": [{"type": "function", "function": {"name": "f"}}],
+        "messages": [{"role": "user", "content": "hi"}],
+    }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    let content_type = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    assert!(content_type.contains("application/json"), "{content_type}");
+    let body: Value = response.json().await.unwrap();
+    assert_openai_error(&body, "invalid_request_error");
+    assert_eq!(body["error"]["code"], "tools_unsupported");
+
+    // stream:false still answers with the non-streaming JSON completion.
+    let response = chat(json!({
+        "stream": false,
+        "messages": [{"role": "user", "content": "not streamed please"}],
+    }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let completion: Value = response.json().await.unwrap();
+    assert_eq!(completion["object"], "chat.completion");
+    assert_eq!(completion["choices"][0]["message"]["content"], REPLY);
+
     gateway.shutdown().await.unwrap();
 }
 

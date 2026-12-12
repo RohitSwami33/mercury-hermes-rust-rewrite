@@ -1,10 +1,14 @@
-//! OpenAI-compatible HTTP adapter: `GET /v1/models` and non-streaming
-//! `POST /v1/chat/completions`, served by the profile listener under the same
-//! full-profile credential as the native HTTP routes.
+//! OpenAI-compatible HTTP adapter: `GET /v1/models` and
+//! `POST /v1/chat/completions` (non-streaming JSON, or `stream: true`
+//! answered with final-chunk SSE), served by the profile listener under the
+//! same full-profile credential as the native HTTP routes.
 //!
 //! First slice, deliberately narrower than stock Hermes' API server:
 //! - Only the profile's configured model is listed and served.
-//! - `stream: true` is refused; there is no SSE writer yet.
+//! - With `stream: true`, the turn still runs to completion first; only on
+//!   success is the reply sent as SSE, in one content chunk carrying the
+//!   full text rather than token-by-token. Every error keeps the JSON
+//!   envelope and its status, sent before any SSE byte.
 //! - `tools` and `tool_choice` requests are refused rather than ignored.
 //! - System messages are prepended to the submitted prompt, because
 //!   background admission has no ephemeral system-prompt channel.
@@ -464,6 +468,86 @@ async fn turn_usage(dir: PathBuf, turn_index: Option<usize>) -> Option<Value> {
     })
 }
 
+/// Whether the request asked to stream. Accepts a JSON boolean or the
+/// strings `"true"`/`"false"`; anything else is refused as before.
+fn parse_stream(body: &serde_json::Map<String, Value>) -> Result<bool, ApiError> {
+    match body.get("stream") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(stream)) => Ok(*stream),
+        Some(Value::String(text)) if text.eq_ignore_ascii_case("true") => Ok(true),
+        Some(Value::String(text)) if text.eq_ignore_ascii_case("false") => Ok(false),
+        Some(_) => Err(ApiError::invalid("'stream' must be a boolean", Some("stream"))),
+    }
+}
+
+/// Whether the request asked for the trailing usage chunk
+/// (`stream_options.include_usage == true`). Anything other than a JSON
+/// boolean `true` counts as not requested.
+fn stream_include_usage(body: &serde_json::Map<String, Value>) -> bool {
+    body.get("stream_options")
+        .and_then(|options| options.get("include_usage"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// The SSE body for a settled turn, in final-chunk form: a role chunk,
+/// one content chunk carrying the full reply (not token-by-token), an
+/// optional usage chunk, then `data: [DONE]`.
+fn stream_body(
+    id: &str,
+    created: u64,
+    model: &str,
+    text: &str,
+    finish_reason: &str,
+    usage: Option<&Value>,
+    include_usage: bool,
+) -> String {
+    fn chunk(id: &str, created: u64, model: &str, choices: Value) -> Value {
+        json!({
+            "id": id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+            "choices": choices,
+        })
+    }
+    let mut body = String::new();
+    let mut push = |value: &Value| {
+        body.push_str("data: ");
+        body.push_str(&serde_json::to_string(value).expect("chunk serializes"));
+        body.push_str("\n\n");
+    };
+    push(&chunk(
+        id,
+        created,
+        model,
+        json!([{
+            "index": 0,
+            "delta": {"role": "assistant"},
+            "finish_reason": null,
+        }]),
+    ));
+    push(&chunk(
+        id,
+        created,
+        model,
+        json!([{
+            "index": 0,
+            "delta": {"content": text},
+            "finish_reason": finish_reason,
+        }]),
+    ));
+    if include_usage {
+        if let Some(usage) = usage {
+            let mut usage_chunk = chunk(id, created, model, json!([]));
+            usage_chunk["usage"] = usage.clone();
+            push(&usage_chunk);
+        }
+    }
+    body.push_str("data: [DONE]\n\n");
+    body
+}
+
 fn rpc_error(error: &RpcError) -> ApiError {
     let reason = error.data["reason"].as_str().unwrap_or("");
     match reason {
@@ -604,27 +688,8 @@ async fn chat_completions_inner(
             None,
         ));
     };
-    let streaming = match body.get("stream") {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(stream)) => *stream,
-        Some(Value::String(text)) if text.eq_ignore_ascii_case("true") => true,
-        Some(Value::String(text)) if text.eq_ignore_ascii_case("false") => false,
-        Some(_) => {
-            return Err(ApiError::invalid(
-                "'stream' must be a boolean",
-                Some("stream"),
-            ));
-        }
-    };
-    if streaming {
-        return Err(ApiError::coded(
-            StatusCode::BAD_REQUEST,
-            "Streaming is not supported by this gateway's OpenAI adapter yet; send stream=false",
-            "invalid_request_error",
-            "streaming_unsupported",
-            Some("stream"),
-        ));
-    }
+    let streaming = parse_stream(body)?;
+    let include_usage = stream_include_usage(body);
     let tools_present = body.get("tools").is_some_and(|tools| {
         !tools.is_null() && tools.as_array().is_none_or(|tools| !tools.is_empty())
     });
@@ -813,6 +878,36 @@ async fn chat_completions_inner(
         }));
         return Err(error);
     }
+    let finish_reason = if complete { "stop" } else { "length" };
+    let usage = turn_usage(session.dir.clone(), finished.turn_index).await;
+    if streaming {
+        // The turn has settled and every error above kept its JSON
+        // mapping, so no SSE byte precedes an error. The reply is
+        // complete here, so it goes out as one content chunk in
+        // final-chunk SSE form rather than token-by-token.
+        let body = stream_body(
+            &completion_id,
+            created,
+            &model,
+            &finished.text,
+            finish_reason,
+            usage.as_ref(),
+            include_usage,
+        );
+        return Ok((
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/event-stream"),
+                (header::CACHE_CONTROL, "no-store"),
+                (
+                    axum::http::HeaderName::from_static("x-hermes-session-id"),
+                    session_id.as_str(),
+                ),
+            ],
+            axum::body::Body::from(body),
+        )
+            .into_response());
+    }
     let mut completion = json!({
         "id": completion_id,
         "object": "chat.completion",
@@ -821,10 +916,10 @@ async fn chat_completions_inner(
         "choices": [{
             "index": 0,
             "message": {"role": "assistant", "content": finished.text},
-            "finish_reason": if complete { "stop" } else { "length" },
+            "finish_reason": finish_reason,
         }],
     });
-    if let Some(usage) = turn_usage(session.dir.clone(), finished.turn_index).await {
+    if let Some(usage) = usage {
         completion["usage"] = usage;
     }
     Ok((
@@ -957,5 +1052,75 @@ mod tests {
             let error = continuation_session(&headers(bad)).unwrap_err();
             assert_eq!(error.status, StatusCode::BAD_REQUEST, "{bad}");
         }
+    }
+
+    #[test]
+    fn stream_flag_accepts_bools_and_true_false_strings() {
+        let parse = |value: Value| parse_stream(value.as_object().unwrap());
+        assert!(parse(json!({"stream": true})).unwrap());
+        assert!(parse(json!({"stream": "true"})).unwrap());
+        assert!(parse(json!({"stream": "TRUE"})).unwrap());
+        assert!(!parse(json!({"stream": false})).unwrap());
+        assert!(!parse(json!({"stream": "false"})).unwrap());
+        assert!(!parse(json!({"stream": "False"})).unwrap());
+        assert!(!parse(json!({})).unwrap());
+        assert!(!parse(json!({"stream": null})).unwrap());
+        for bad in [json!({"stream": 1}), json!({"stream": "yes"}), json!({"stream": {}})] {
+            let error = parse(bad).unwrap_err();
+            assert_eq!(error.status, StatusCode::BAD_REQUEST);
+            assert_eq!(error.param.as_deref(), Some("stream"));
+        }
+    }
+
+    #[test]
+    fn stream_usage_flag_requires_boolean_true() {
+        let wants = |value: Value| stream_include_usage(value.as_object().unwrap());
+        assert!(wants(json!({"stream_options": {"include_usage": true}})));
+        assert!(!wants(json!({"stream_options": {"include_usage": false}})));
+        assert!(!wants(json!({"stream_options": {"include_usage": "true"}})));
+        assert!(!wants(json!({"stream_options": {"include_usage": 1}})));
+        assert!(!wants(json!({"stream_options": {}})));
+        assert!(!wants(json!({"stream_options": true})));
+        assert!(!wants(json!({})));
+    }
+
+    #[test]
+    fn stream_body_is_role_then_content_then_done() {
+        fn data_lines(body: &str) -> Vec<&str> {
+            body.lines().filter(|line| !line.is_empty()).collect()
+        }
+        fn chunk_of(line: &str) -> Value {
+            serde_json::from_str(line.strip_prefix("data: ").unwrap()).unwrap()
+        }
+        let usage = json!({"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5});
+        let body = stream_body("chatcmpl-test", 42, "model-x", "hello", "stop", Some(&usage), true);
+        let lines = data_lines(&body);
+        assert_eq!(lines.len(), 4, "{body}");
+        assert_eq!(lines[3], "data: [DONE]");
+        let chunks: Vec<Value> = lines[..3].iter().map(|line| chunk_of(line)).collect();
+        for chunk in &chunks {
+            assert_eq!(chunk["id"], "chatcmpl-test");
+            assert_eq!(chunk["object"], "chat.completion.chunk");
+            assert_eq!(chunk["created"], 42);
+            assert_eq!(chunk["model"], "model-x");
+        }
+        assert_eq!(chunks[0]["choices"][0]["index"], 0);
+        assert_eq!(chunks[0]["choices"][0]["delta"]["role"], "assistant");
+        assert_eq!(chunks[0]["choices"][0]["finish_reason"], Value::Null);
+        assert_eq!(chunks[1]["choices"][0]["index"], 0);
+        assert_eq!(chunks[1]["choices"][0]["delta"]["content"], "hello");
+        assert_eq!(chunks[1]["choices"][0]["finish_reason"], "stop");
+        assert_eq!(chunks[2]["choices"], json!([]));
+        assert_eq!(chunks[2]["usage"], usage);
+
+        // The usage chunk needs both the request flag and reported usage;
+        // the mapped finish reason passes through either way.
+        let no_flag = stream_body("chatcmpl-test", 42, "model-x", "hello", "length", Some(&usage), false);
+        let lines = data_lines(&no_flag);
+        assert_eq!(lines.len(), 3, "{no_flag}");
+        assert_eq!(chunk_of(lines[1])["choices"][0]["finish_reason"], "length");
+        let no_usage = stream_body("chatcmpl-test", 42, "model-x", "hello", "stop", None, true);
+        assert_eq!(data_lines(&no_usage).len(), 3, "{no_usage}");
+        assert!(!no_usage.contains("usage"), "{no_usage}");
     }
 }
