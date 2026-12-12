@@ -1579,4 +1579,6 @@ fn battery() -> Option<Value> {
 }
 
 #[cfg(test)]
+mod image_tests;
+#[cfg(test)]
 mod tests;

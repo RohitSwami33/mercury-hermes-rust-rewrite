@@ -663,8 +663,24 @@ fn continuation_session(headers: &HeaderMap) -> Result<Option<String>, ApiError>
 
 /// Stage decoded image parts into the session snapshot store. Capture
 /// errors surface as a static server message: they carry paths and IO
-/// detail that stay server-side, and never image bytes.
+/// detail that stay server-side, and never image bytes. The set caps
+/// are checked from the decoded sizes before any blob is written, so a
+/// refused set leaves no new blob behind.
 fn capture_images(dir: &Path, images: &[ImageDataPart]) -> Result<Vec<Attachment>, ApiError> {
+    let total = images
+        .iter()
+        .fold(0usize, |total, image| total.saturating_add(image.data.len()));
+    if images.len() > mercury_engine::MAX_ATTACHMENTS
+        || images
+            .iter()
+            .any(|image| image.data.len() > mercury_engine::MAX_ATTACHMENT_BYTES as usize)
+        || total > mercury_engine::MAX_ATTACHMENT_TOTAL_BYTES
+    {
+        return Err(ApiError::invalid(
+            "Attached images exceed the attachment limits",
+            Some("messages"),
+        ));
+    }
     let mut attachments = Vec::with_capacity(images.len());
     for image in images {
         attachments.push(
@@ -1241,6 +1257,41 @@ mod tests {
         ]))
         .unwrap_err();
         assert_eq!(error.code.as_deref(), Some("too_many_images"));
+    }
+
+    #[test]
+    fn capture_images_refuses_over_cap_sets_before_writing_blobs() {
+        // Regression: capture wrote every blob before `validate_set`
+        // refused the set. The caps now run on the decoded sizes first.
+        let dir = tempfile::tempdir().unwrap();
+        let png = |width: u32, size: usize| {
+            let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+            data.extend_from_slice(&13u32.to_be_bytes());
+            data.extend_from_slice(b"IHDR");
+            data.extend_from_slice(&width.to_be_bytes());
+            data.extend_from_slice(&1u32.to_be_bytes());
+            data.resize(size.max(data.len()), 0);
+            ImageDataPart {
+                name: "image.png".into(),
+                media_type: "image/png".into(),
+                data,
+            }
+        };
+        let oversize = vec![
+            png(1, 3 * 1024 * 1024),
+            png(2, 3 * 1024 * 1024),
+            png(3, 3 * 1024 * 1024),
+        ];
+        let error = capture_images(dir.path(), &oversize).unwrap_err();
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        let blobs = dir.path().join("attachments");
+        assert!(
+            !blobs.exists() || std::fs::read_dir(&blobs).unwrap().next().is_none(),
+            "refused staging wrote a blob"
+        );
+        // An honest set still captures.
+        let staged = capture_images(dir.path(), &oversize[..2]).unwrap();
+        assert_eq!(staged.len(), 2);
     }
 
     #[test]

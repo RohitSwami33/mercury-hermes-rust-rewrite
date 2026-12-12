@@ -92,7 +92,7 @@ Mercury's MCP servers are not a `config.yaml mcp_servers` map: the profile conne
 | groups | `groups.create`, `groups.list` | `groups.approve`, `groups.attachment.download`, `groups.attachment.upload`, `groups.capabilities`, `groups.context`, `groups.continue`, `groups.demote`, `groups.disband`, `groups.discard`, `groups.log`, `groups.peer.invite`, `groups.peer.register`, `groups.peer.revoke`, `groups.promote`, `groups.rename`, `groups.replica_state`, `groups.replicate`, `groups.retry`, `groups.send`, `groups.state`, `groups.stop` |
 | handoff | — | `handoff.fail`, `handoff.request`, `handoff.state` |
 | i18n | `i18n.languages` | `i18n.catalog` |
-| image | — | `image.attach`, `image.attach_bytes`, `image.detach`, `image.generate`, `image.render` |
+| image | `image.attach`, `image.attach_bytes`, `image.detach` | `image.generate`, `image.render` |
 | input | — | `input.detect_drop` |
 | insights | `insights.get` | — |
 | learning | — | `learning.delete`, `learning.detail`, `learning.edit`, `learning.frames` |

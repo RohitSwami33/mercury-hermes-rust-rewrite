@@ -650,6 +650,37 @@ struct SubmissionFence {
     generation: u64,
 }
 
+/// The staged-set refusal for one candidate, shared by `file.attach` and
+/// the `image.*` verbs: re-staging the identical snapshot is a no-op, a
+/// new snapshot must fit the part count and the combined size. Callers
+/// check the previewed (not yet captured) attachment so a refusal writes
+/// no blob. Sums saturate: persisted entries are client-shaped data.
+pub(super) fn staged_cap_error(
+    staged: &BTreeMap<String, Attachment>,
+    key: &str,
+    attachment: &Attachment,
+) -> Option<RpcError> {
+    if staged.get(key) == Some(attachment) {
+        return None;
+    }
+    if staged.len() >= mercury_engine::MAX_ATTACHMENTS {
+        return Some(RpcError::invalid(format!(
+            "too many staged attachments (cap is {}); detach one first",
+            mercury_engine::MAX_ATTACHMENTS
+        )));
+    }
+    let staged_bytes = staged
+        .values()
+        .fold(0usize, |total, entry| total.saturating_add(entry.byte_len()));
+    if staged_bytes.saturating_add(attachment.byte_len()) > mercury_engine::MAX_ATTACHMENT_TOTAL_BYTES {
+        return Some(RpcError::invalid(format!(
+            "staged attachments exceed the {} MiB combined limit; detach one first",
+            mercury_engine::MAX_ATTACHMENT_TOTAL_BYTES / (1024 * 1024)
+        )));
+    }
+    None
+}
+
 impl Shared {
     pub(super) async fn attach_file(&self, params: &Value, peer: &Peer) -> RpcResult {
         let session = self.attached(params, peer).await?;
@@ -664,20 +695,43 @@ impl Shared {
             return Err(stale_route(&view));
         }
         self.member_session_publication(peer.member, &summary, &["view_session", "attach_files"], || {
-            let attachment = if let Some(descriptor) = params.get("staged_upload").filter(|v| !v.is_null()) {
-                let source = if let Some(member) = peer.member {
+            // Preview first: identify the attachment without writing its
+            // blob, refuse over-cap staging, and only then capture. A
+            // refused `file.attach` leaves no new blob behind.
+            let source = match params.get("staged_upload").filter(|v| !v.is_null()) {
+                Some(descriptor) => Some(if let Some(member) = peer.member {
                     upload::resolve_scoped(&session.dir, member.member(), descriptor)
                 } else {
                     upload::resolve_staged(self.library.root(), descriptor)
-                }.map_err(|_| RpcError::invalid("Invalid or unavailable staged upload"))?;
-                let mut snapshot = Attachment::capture(&session.dir,&source).map_err(|e| RpcError::invalid(e.to_string()))?;
-                snapshot.name = name;
-                snapshot
-            } else {
-                Attachment::capture_data_url(&session.dir,name,required_string(params,"data_url")?).map_err(|e| RpcError::invalid(e.to_string()))?
+                }.map_err(|_| RpcError::invalid("Invalid or unavailable staged upload"))?),
+                None => None,
+            };
+            let mut preview = match &source {
+                Some(source) => Attachment::preview_capture(source).map_err(|e| RpcError::invalid(e.to_string()))?,
+                None => Attachment::preview_data_url(name.clone(), required_string(params, "data_url")?).map_err(|e| RpcError::invalid(e.to_string()))?,
+            };
+            if source.is_some() {
+                preview.name = name.clone();
+            }
+            let preview_key = preview.blob_path(&session.dir).to_string_lossy().into_owned();
+            if let Some(error) = staged_cap_error(&view.authority.staged, &preview_key, &preview) {
+                return Err(error);
+            }
+            let attachment = match &source {
+                Some(source) => {
+                    let mut snapshot = Attachment::capture(&session.dir, source).map_err(|e| RpcError::invalid(e.to_string()))?;
+                    snapshot.name = name.clone();
+                    snapshot
+                }
+                None => Attachment::capture_data_url(&session.dir, name.clone(), required_string(params, "data_url")?).map_err(|e| RpcError::invalid(e.to_string()))?,
             };
             let path = attachment.snapshot_path(&session.dir).map_err(|e| RpcError::invalid(e.to_string()))?;
             let key = path.to_string_lossy().into_owned();
+            if attachment != preview
+                && let Some(error) = staged_cap_error(&view.authority.staged, &key, &attachment)
+            {
+                return Err(error);
+            }
             if view.authority.staged.get(&key) != Some(&attachment) {
                 let mut next = view.authority.clone();
                 next.staged.insert(key.clone(),attachment.clone());
@@ -793,7 +847,19 @@ impl Shared {
                         if item["mime"].as_str().is_some_and(|mime| mime!=staged.media_type) { return Err(RpcError::invalid("Mismatched attachment type")); }
                         staged.clone()
                     } else {
-                        serde_json::from_value(item.clone()).map_err(|e| RpcError::invalid(e.to_string()))?
+                        let attachment: Attachment = serde_json::from_value(item.clone()).map_err(|e| RpcError::invalid(e.to_string()))?;
+                        // A forged full object must not resurrect a detached
+                        // image (its blob lingers until overwritten): image
+                        // items without `path` must match a currently staged
+                        // snapshot by digest and size, for every peer and
+                        // route generation. Staged `file.attach` objects
+                        // (desktop draft files) still pass.
+                        if attachment.media_type.starts_with("image/")
+                            && !view.authority.staged.values().any(|staged| staged.content_digest() == attachment.content_digest() && staged.byte_len() == attachment.byte_len())
+                        {
+                            return Err(RpcError::invalid("File was not staged in this session"));
+                        }
+                        attachment
                     };
                     attachments.push(attachment);
                 }
@@ -1176,6 +1242,14 @@ impl Shared {
             let mut view = lock(&session.view);
             origin.check_route(&view, self.hosted_rooms)?;
             candidate.route_generation = view.authority.route.generation;
+            if matches!(origin, AdmissionOrigin::Chat { .. } | AdmissionOrigin::Member { .. })
+                && candidate.attachments.iter().any(|attachment| {
+                    attachment.media_type.starts_with("image/")
+                        && !view.authority.staged.values().any(|staged| staged.content_digest() == attachment.content_digest() && staged.byte_len() == attachment.byte_len())
+                })
+            {
+                return Err(RpcError::invalid("File was not staged in this session"));
+            }
             if matches!(origin, AdmissionOrigin::Chat { .. } | AdmissionOrigin::Member { .. }) && candidate.route_generation > 1
                 && candidate.attachments.iter().any(|attachment| !view.authority.staged.values().any(|staged| staged == attachment))
             {

@@ -1,8 +1,12 @@
 //! Upstream `image.attach` / `image.attach_bytes` / `image.detach`
-//! (`tui_gateway/methods_prompt.py`): queue an image for the next turn by
-//! staging it into the session authority, exactly like `file.attach` stages
-//! via `Attachment::capture*` into `authority.staged`; `prompt.submit` then
-//! consumes the staged snapshot. The path variant reads a host file, so it
+//! (`tui_gateway/methods_prompt.py`): stage an image into the session
+//! authority, exactly like `file.attach` stages via
+//! `Attachment::capture*` into `authority.staged`. `prompt.submit` hands
+//! a copy of the staged snapshot to the turn it admits; admission does
+//! not clear the staged set (the pre-existing `file.attach` retention:
+//! the staged map is the session allowlist later submissions re-check),
+//! so an entry stays staged — and counts toward the staged caps — until
+//! `image.detach` removes it. The path variant reads a host file, so it
 //! is local-native only; the bytes variant and detach work for any peer
 //! that may attach files to the session (members included, behind the
 //! `attach_files` publication gate `file.attach` uses).
@@ -60,9 +64,20 @@ enum PayloadError {
 fn decode_base64_payload(text: &str) -> std::result::Result<Vec<u8>, PayloadError> {
     let cleaned: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     let cap = mercury_engine::MAX_ATTACHMENT_BYTES as usize;
+    // Valid base64 carries at most two padding characters, at the end.
+    // Refuse more before any size arithmetic: an all-`=` oversize payload
+    // would otherwise underflow the estimate below.
+    let padding = cleaned.len() - cleaned.trim_end_matches('=').len();
+    if padding > 2 {
+        return Err(PayloadError::Invalid("data is not valid base64"));
+    }
     if cleaned.len() > 4 * cap.div_ceil(3) {
-        let padding = cleaned.len() - cleaned.trim_end_matches('=').len();
-        return Err(PayloadError::TooLarge(cleaned.len() * 3 / 4 - padding));
+        let estimate = cleaned
+            .len()
+            .saturating_mul(3)
+            .saturating_div(4)
+            .saturating_sub(padding);
+        return Err(PayloadError::TooLarge(estimate));
     }
     let data = STANDARD
         .decode(&cleaned)
@@ -102,6 +117,19 @@ fn decode_image_base64(raw: &str) -> std::result::Result<Vec<u8>, RpcError> {
         PayloadError::Invalid(message) => RpcError::invalid(message),
         PayloadError::TooLarge(size) => too_large(size),
     })
+}
+
+/// The media type a `data:image/...;base64,` wrapper declares, lowercased,
+/// when the wrapper has the valid shape `decode_image_base64` accepts.
+/// `None` for a bare payload (nothing declared). Callers compare it
+/// against the magic-byte media type, exactly like the OpenAI adapter.
+fn data_url_declared_media(raw: &str) -> Option<String> {
+    let text = raw.trim();
+    text.get(..5).filter(|head| head.eq_ignore_ascii_case("data:"))?;
+    let (header, _) = text[5..].split_once(',')?;
+    let header = header.to_ascii_lowercase();
+    let declared = header.strip_suffix(";base64")?;
+    declared.starts_with("image/").then(|| declared.to_owned())
 }
 
 /// The media type an extension honestly declares, for mismatch checks.
@@ -337,7 +365,8 @@ fn image_dimensions(data: &[u8]) -> Option<(u32, u32)> {
 /// The upstream `_attached_image_result` reply: `{attached, path, count,
 /// ...extra, ..._image_meta}`. Mercury stages a content-addressed snapshot,
 /// so `path` is the staged snapshot path `file.attach` returns and
-/// `prompt.submit` consumes, and `count` is the staged set size.
+/// `prompt.submit` hands to the admitted turn, and `count` is the staged
+/// set size.
 fn attached_image_result(path: &str, name: &str, count: usize, data: &[u8], extra: &[(&str, Value)]) -> Value {
     let mut result = json!({
         "attached": true,
@@ -364,15 +393,20 @@ fn attached_image_result(path: &str, name: &str, count: usize, data: &[u8], extr
 }
 
 impl Shared {
-    /// Capture and stage one image into `authority.staged` under the same
+    /// Stage one image into `authority.staged` under the same
     /// native-route fence and member publication `attach_file` uses (the
-    /// caller holds the admissions lock). Returns the staged snapshot path,
-    /// the staged count, and the captured attachment.
+    /// caller holds the admissions lock). `preview` is the attachment's
+    /// identity computed without writing its blob; the staged caps are
+    /// checked against it under the view lock, and `capture` (the blob
+    /// write) runs only after they pass, so refused staging leaves no
+    /// new blob file. Returns the staged snapshot path, the staged
+    /// count, and the captured attachment.
     fn stage_image(
         &self,
         session: &Arc<LiveSession>,
         peer: &Peer,
         summary: &SessionSummary,
+        preview: &Attachment,
         capture: impl FnOnce() -> std::result::Result<Attachment, RpcError>,
     ) -> std::result::Result<(String, usize, Attachment), RpcError> {
         let mut view = lock(&session.view);
@@ -388,45 +422,27 @@ impl Shared {
             return Err(error);
         }
         self.member_session_publication(peer.member, summary, &["view_session", "attach_files"], || {
-            let attachment = capture()?;
-            let path = attachment
-                .snapshot_path(&session.dir)
-                .map_err(|e| RpcError::invalid(e.to_string()))?;
-            let key = path.to_string_lossy().into_owned();
-            // Strict staged-queue limits, shared with `file.attach` files
-            // in the same map: re-attaching the same snapshot is a no-op,
-            // a new one must fit the part count and combined size.
-            let staged_bytes: usize = view
-                .authority
-                .staged
-                .values()
-                .map(Attachment::byte_len)
-                .sum();
-            if view.authority.staged.get(&key) != Some(&attachment)
-                && view.authority.staged.len() >= mercury_engine::MAX_ATTACHMENTS
-            {
-                Err(RpcError::invalid(format!(
-                    "too many staged attachments (cap is {}); detach one first",
-                    mercury_engine::MAX_ATTACHMENTS
-                )))
-            } else if view.authority.staged.get(&key) != Some(&attachment)
-                && staged_bytes + attachment.byte_len()
-                    > mercury_engine::MAX_ATTACHMENT_TOTAL_BYTES
-            {
-                Err(RpcError::invalid(format!(
-                    "staged attachments exceed the {} MiB combined limit; detach one first",
-                    mercury_engine::MAX_ATTACHMENT_TOTAL_BYTES / (1024 * 1024)
-                )))
-            } else {
-                if view.authority.staged.get(&key) != Some(&attachment) {
-                    let mut next = view.authority.clone();
-                    next.staged.insert(key.clone(), attachment.clone());
-                    next.persist(&session.writer, None)
-                        .map_err(RpcError::internal)?;
-                    view.authority = next;
-                }
-                Ok((key, view.authority.staged.len(), attachment))
+            let preview_key = preview.blob_path(&session.dir).to_string_lossy().into_owned();
+            if let Some(error) = crate::authority::staged_cap_error(&view.authority.staged, &preview_key, preview) {
+                return Err(error);
             }
+            let attachment = capture()?;
+            let key = attachment.blob_path(&session.dir).to_string_lossy().into_owned();
+            // The capture closures re-derive the same identity from the
+            // same in-memory bytes; re-check if one ever diverged.
+            if attachment != *preview
+                && let Some(error) = crate::authority::staged_cap_error(&view.authority.staged, &key, &attachment)
+            {
+                return Err(error);
+            }
+            if view.authority.staged.get(&key) != Some(&attachment) {
+                let mut next = view.authority.clone();
+                next.staged.insert(key.clone(), attachment.clone());
+                next.persist(&session.writer, None)
+                    .map_err(RpcError::internal)?;
+                view.authority = next;
+            }
+            Ok((key, view.authority.staged.len(), attachment))
         })
     }
 
@@ -491,11 +507,22 @@ impl Shared {
                 "declared image type does not match the image content: {name}"
             )));
         }
+        // A data-URL wrapper's declared type must equal the magic-byte
+        // type too, exactly like the OpenAI adapter checks.
+        if let Some(declared) = data_url_declared_media(&raw)
+            && declared != media
+        {
+            return Err(RpcError::invalid(format!(
+                "declared image type does not match the image content: {name}"
+            )));
+        }
+        let preview = Attachment::preview_bytes(name.clone(), &data)
+            .map_err(|e| RpcError::invalid(e.to_string()))?;
         let session = self.attached(params, peer).await?;
         let _admissions = lock(&self.admissions);
         self.require_admission()?;
         let summary = lock(&session.summary).clone();
-        let (path, count, _) = self.stage_image(&session, peer, &summary, || {
+        let (path, count, _) = self.stage_image(&session, peer, &summary, &preview, || {
             Attachment::capture_bytes(&session.dir, name.clone(), &data)
                 .map_err(|e| RpcError::invalid(e.to_string()))
         })?;
@@ -545,21 +572,32 @@ impl Shared {
         let _admissions = lock(&self.admissions);
         self.require_admission()?;
         let summary = lock(&session.summary).clone();
-        let (path, count, attachment) = self.stage_image(&session, peer, &summary, || {
-            let attachment = Attachment::capture(&session.dir, source)
-                .map_err(|e| RpcError::invalid(e.to_string()))?;
-            if !attachment.media_type.starts_with("image/") {
-                return Err(RpcError::invalid(format!(
-                    "unsupported image: {}",
-                    attachment.name
-                )));
-            }
-            Ok(attachment)
+        // Read and validate the host file in memory before any blob
+        // write, so the extension-versus-magic check and the staged caps
+        // both run ahead of capture.
+        let opened = std::fs::File::open(source)
+            .map_err(|e| RpcError::invalid(e.to_string()))?;
+        let data = Attachment::read_validated(&file_name, opened)
+            .map_err(|e| RpcError::invalid(e.to_string()))?;
+        let media = Attachment::validate_bytes(&file_name, &data)
+            .map_err(|e| RpcError::invalid(e.to_string()))?;
+        if !media.starts_with("image/") {
+            return Err(RpcError::invalid(format!(
+                "unsupported image: {file_name}"
+            )));
+        }
+        if extension_media(&ext) != Some(media) {
+            return Err(RpcError::invalid(format!(
+                "declared image type does not match the image content: {file_name}"
+            )));
+        }
+        let preview = Attachment::preview_bytes(file_name.clone(), &data)
+            .map_err(|e| RpcError::invalid(e.to_string()))?;
+        let (path, count, attachment) = self.stage_image(&session, peer, &summary, &preview, || {
+            Attachment::capture_bytes(&session.dir, file_name.clone(), &data)
+                .map_err(|e| RpcError::invalid(e.to_string()))
         })?;
         let name = attachment.name.clone();
-        let data = attachment
-            .data(&session.dir)
-            .map_err(|e| RpcError::invalid(e.to_string()))?;
         Ok(attached_image_result(
             &path,
             &name,
@@ -632,6 +670,24 @@ mod tests {
         let oversize = "A".repeat(4 * mercury_engine::MAX_ATTACHMENT_BYTES as usize / 3 + 8);
         let error = decode_image_base64(&oversize).unwrap_err();
         assert!(error.message.contains("image too large"), "{}", error.message);
+    }
+
+    #[test]
+    fn base64_decode_refuses_all_padding_oversize_without_underflowing() {
+        // Regression: an all-`=` payload longer than the cap made the
+        // size estimate `len * 3 / 4 - padding` underflow (panic in
+        // debug, wrap in release). It must refuse instead.
+        let oversize = "=".repeat(4 * mercury_engine::MAX_ATTACHMENT_BYTES as usize / 3 + 8);
+        let error = decode_image_base64(&oversize).unwrap_err();
+        assert_eq!(error.message, "data is not valid base64");
+        let wrapped = format!("data:image/png;base64,{oversize}");
+        assert_eq!(decode_image_base64(&wrapped).unwrap_err().message, "data is not valid base64");
+        // More than two padding characters refuse at any size; honest
+        // padding still decodes.
+        assert_eq!(decode_image_base64("aGVsbG8===").unwrap_err().message, "data is not valid base64");
+        assert_eq!(decode_image_base64("aGVsbG8=").unwrap(), b"hello");
+        assert_eq!(data_url_declared_media("data:image/PNG;base64,AA==").as_deref(), Some("image/png"));
+        assert_eq!(data_url_declared_media("aGVsbG8="), None);
     }
 
     #[test]
