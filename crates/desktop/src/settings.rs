@@ -1,11 +1,11 @@
 //! Native port of official Settings/Providers geometry and copy.
 //!
-//! References at Hermes 0284ce17: app/settings/index.tsx, primitives.tsx,
+//! References at Mercury 0284ce17: app/settings/index.tsx, primitives.tsx,
 //! app/overlays/overlay-{view,split-layout,breadcrumb-header}.tsx,
 //! components/onboarding/{providers,flow}.tsx and i18n/en{,_onboarding}.ts.
 //! Tabler outline icon paths are from tabler/tabler-icons (MIT).
 use crate::appearance::text;
-use super::{Hermes, Message, Screen, ui};
+use super::{Mercury, Message, Screen, ui};
 use iced::{
     Alignment, Border, Color, Element, Fill, Font, Length, Padding,
     widget::{
@@ -28,15 +28,15 @@ pub(super) enum View {
     CustomEndpoints, Chat, Workspace, Safety, Memory, Advanced, Sessions, Appearance, Shortcuts, Notifications, Gateways, Teams, Backup, Voice, About, Vault, Billing,
 }
 
-pub(super) fn provider(app: &Hermes) -> Element<'_, Message> {
+pub(super) fn provider(app: &Mercury) -> Element<'_, Message> {
     responsive(move |size| shell(app, size.width, false)).into()
 }
 
-pub(super) fn imports(app: &Hermes) -> Element<'_, Message> {
+pub(super) fn imports(app: &Mercury) -> Element<'_, Message> {
     responsive(move |size| shell(app, size.width, true)).into()
 }
 
-pub(super) fn page(app: &Hermes, view: View, compact: bool) -> (&'static str, Element<'_, Message>) {
+pub(super) fn page(app: &Mercury, view: View, compact: bool) -> (&'static str, Element<'_, Message>) {
     match view {
         View::Models => (
             "Model",
@@ -68,7 +68,7 @@ pub(super) fn page(app: &Hermes, view: View, compact: bool) -> (&'static str, El
 /// The redesign's Settings page (settings/index.tsx in the portal shell,
 /// portal-pages.css, portal-layout.css): a page nav panel with the "Settings"
 /// title in the display face and 40px rows, then a 640px column with the page H1.
-fn shell(app: &Hermes, width: f32, importing: bool) -> Element<'_, Message> {
+fn shell(app: &Mercury, width: f32, importing: bool) -> Element<'_, Message> {
     const SIDEBAR_WIDTH: f32 = 260.0;
     const COMPACT_WIDTH: f32 = 720.0;
 
@@ -188,7 +188,7 @@ fn shell(app: &Hermes, width: f32, importing: bool) -> Element<'_, Message> {
         .into()
 }
 
-fn navigation<'a>(app: &'a Hermes, view: View, importing: bool) -> Element<'a, Message> {
+fn navigation<'a>(app: &'a Mercury, view: View, importing: bool) -> Element<'a, Message> {
     let p = ui::palette(app.dark);
     let query = app.settings_query.trim().to_lowercase();
     let visible = |label: &str| query.is_empty() || label.to_lowercase().contains(&query);
@@ -248,12 +248,12 @@ fn navigation<'a>(app: &'a Hermes, view: View, importing: bool) -> Element<'a, M
         .into()
 }
 
-fn accounts(app: &Hermes) -> Element<'_, Message> {
+fn accounts(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark);
     let connected = app.portal_connected;
     let mut content = column![
         row![section_heading("key", "Connect an account", app.dark), Space::new().width(Fill), button(text("Have an API key instead?").size(12)).on_press(Message::SettingsView(View::ApiKeys)).style(button::text)].align_y(Alignment::Center),
-        text("Sign in with a subscription — no API key to copy. Hermes runs the browser sign-in for you, right here in the app.").size(12).color(p.muted).line_height(1.5),
+        text("Sign in with a subscription — no API key to copy. Mercury runs the browser sign-in for you, right here in the app.").size(12).color(p.muted).line_height(1.5),
         Space::new().height(1),
     ].spacing(10);
     if let Some(banner)=&app.banner{content=content.push(text(banner.text.as_str()).size(13).color(if banner.error{Color::from_rgb8(192,71,72)}else{p.muted}));}
@@ -296,7 +296,7 @@ fn accounts(app: &Hermes) -> Element<'_, Message> {
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
-                text("One subscription, 300+ frontier models — the recommended way to run Hermes")
+                text("One subscription, 300+ frontier models — the recommended way to run Mercury")
                     .size(12)
                     .color(p.muted)
                     .line_height(1.5),
@@ -430,7 +430,7 @@ fn accounts(app: &Hermes) -> Element<'_, Message> {
     settings_content(content.into())
 }
 
-fn api_keys(app: &Hermes) -> Element<'_, Message> {
+fn api_keys(app: &Mercury) -> Element<'_, Message> {
     use super::models::{Action, Preset};
     let p=ui::palette(app.dark);
     let mut content=column![section_heading("key","API keys",app.dark)].spacing(12);
@@ -454,10 +454,10 @@ fn api_keys(app: &Hermes) -> Element<'_, Message> {
     settings_content(content.into())
 }
 
-fn endpoint_heading(kind: hermes_engine::ProviderKind) -> &'static str {
-    if kind == hermes_engine::ProviderKind::CliProxyApi {
+fn endpoint_heading(kind: mercury_engine::ProviderKind) -> &'static str {
+    if kind == mercury_engine::ProviderKind::CliProxyApi {
         "CLIProxyAPI endpoint"
-    } else if kind == hermes_engine::ProviderKind::OpenCodeGo {
+    } else if kind == mercury_engine::ProviderKind::OpenCodeGo {
         "OpenCode Go endpoint"
     } else if kind.is_commandcode() {
         "Command Code endpoint"
@@ -466,21 +466,21 @@ fn endpoint_heading(kind: hermes_engine::ProviderKind) -> &'static str {
     }
 }
 
-fn endpoint_description(kind: hermes_engine::ProviderKind) -> &'static str {
-    if kind == hermes_engine::ProviderKind::CliProxyApi {
+fn endpoint_description(kind: mercury_engine::ProviderKind) -> &'static str {
+    if kind == mercury_engine::ProviderKind::CliProxyApi {
         "Enter the proxy URL and its client API key, then discover its models."
-    } else if kind == hermes_engine::ProviderKind::OpenCodeGo {
+    } else if kind == mercury_engine::ProviderKind::OpenCodeGo {
         "OpenCode Go uses Bearer auth and a stable session header. Paste your key, then discover models."
     } else if kind.is_commandcode() {
         "Paste your Command Code API key, then discover models. Zero Data Retention is on by default; billing is in Command Code Studio."
     } else {
-        "Point Hermes at an OpenAI-compatible endpoint (vLLM, llama.cpp, Ollama) or a native Anthropic Messages endpoint."
+        "Point Mercury at an OpenAI-compatible endpoint (vLLM, llama.cpp, Ollama) or a native Anthropic Messages endpoint."
     }
 }
 
 fn endpoint_inputs_editable(running: bool) -> bool { !running }
 
-fn endpoints(app: &Hermes) -> Element<'_, Message> {
+fn endpoints(app: &Mercury) -> Element<'_, Message> {
     use super::models::{Action,Preset};
     let p=ui::palette(app.dark);
     let mut endpoint=text_input("https://example.com/v1",&app.config.base_url).id(PROVIDER_BASE_URL_INPUT).padding(9).size(13);
@@ -502,7 +502,7 @@ fn endpoints(app: &Hermes) -> Element<'_, Message> {
             button(text("Choose model").size(12)).on_press_maybe((!app.running).then_some(Message::Models(Action::Open))).padding([7,10]).style(button::secondary),Space::new().width(Fill),
             button(text("Save").size(13)).on_press_maybe((!app.running).then_some(Message::Models(Action::SaveEndpoint))).padding([7,14])].spacing(8),
     ].spacing(12);
-    if app.config.kind == hermes_engine::ProviderKind::CliProxyApi {
+    if app.config.kind == mercury_engine::ProviderKind::CliProxyApi {
         content = content.push(super::models::cliproxyapi::view(app));
     }
     if let Some(error)=&app.models.error {content=content.push(text(error).size(12).color(p.muted));}
@@ -694,14 +694,14 @@ pub(super) fn icon(name: &str, size: f32, color: Color) -> Element<'static, Mess
 
 /// Port of about-settings.tsx: VersionHero (BrandMark, app name, version ·
 /// channel), the Updates section, and the VersionDetails card.
-fn about(app:&Hermes)->Element<'_,Message>{
+fn about(app:&Mercury)->Element<'_,Message>{
     let p=ui::palette(app.dark);
-    let revision=option_env!("HERMES_DESKTOP_SOURCE_REVISION").unwrap_or("0284ce17d9bf9ed2f1832ad8950dfac2394d45ab");
+    let revision=super::statusbar::source_revision();
     let version=crate::updates::current();
     let brand=iced::widget::image(ui::static_image(include_bytes!("../../../assets/icon.png").as_slice()))
         .width(Length::Fixed(64.0)).height(Length::Fixed(64.0));
     let hero=column![brand,
-        column![text("Hermes").size(18).font(ui::medium()),text(format!("Version {version} · Native (Rust)")).size(12).color(p.muted)].spacing(4).align_x(Alignment::Center)]
+        column![text("Mercury").size(18).font(ui::medium()),text(format!("Version {version} · Native (Rust)")).size(12).color(p.muted)].spacing(4).align_x(Alignment::Center)]
         .spacing(12).align_x(Alignment::Center).width(Fill).padding(Padding{top:24.0,bottom:8.0,..Padding::ZERO});
     let card=|content:Element<'static,Message>|container(content).padding([12,12]).width(Fill)
         // The card surface every other settings page uses, so text and links keep their contrast.
@@ -715,23 +715,25 @@ fn about(app:&Hermes)->Element<'_,Message>{
     buttons=buttons.push(button(text(if state.busy {"Working…"} else {"Check for updates"}).size(12)).padding([5,10]).style(ui::quiet_button).on_press_maybe((!state.busy).then(||act(super::updates::Action::Check))))
         .push(button(text("Release notes").size(12)).padding([5,10]).style(ui::quiet_button).on_press(Message::Link(super::updates::RELEASES.into())));
     let updates=card(column![
-        row![text(state.note.clone().unwrap_or_else(||"Hermes asks GitHub for a newer release only when you check.".into())).size(13).width(Fill),buttons].spacing(12).align_y(Alignment::Center),
-        iced::widget::checkbox(state.at_startup).label("Check when Hermes starts").on_toggle(move|on|act(super::updates::Action::AtStartup(on))).size(14).text_size(12),
+        row![text(state.note.clone().unwrap_or_else(||"Check GitHub for a newer Mercury release.".into())).size(13).width(Fill),buttons].spacing(12).align_y(Alignment::Center),
+        iced::widget::checkbox(state.at_startup).label("Check when Mercury starts").on_toggle(move|on|act(super::updates::Action::AtStartup(on))).size(14).text_size(12),
     ].spacing(10).into());
     let row_item=|label:&'static str,value:Element<'static,Message>|row![text(label).size(13).color(p.muted),Space::new().width(Fill),value].spacing(16).align_y(Alignment::Center);
     let plain=|value:String|->Element<'static,Message>{text(value).size(13).into()};
-    let commit:Element<'static,Message>=button(text(revision[..revision.len().min(14)].to_owned()).size(12).font(iced::Font::MONOSPACE).color(p.accent))
-        .padding(0).style(ui::quiet_button).on_press(Message::Link(format!("https://github.com/NousResearch/hermes-agent/commit/{revision}"))).into();
+    let commit:Element<'static,Message>=if let Some(revision)=revision {
+        let repo=super::updates::RELEASES.trim_end_matches("/releases");
+        button(text(revision[..revision.len().min(14)].to_owned()).size(12).font(iced::Font::MONOSPACE).color(p.accent))
+            .padding(0).style(ui::quiet_button).on_press(Message::Link(format!("{repo}/commit/{revision}"))).into()
+    } else { plain("Unavailable".into()) };
+    let revision=revision.unwrap_or("Unavailable");
     let mut details=column![
         row_item("Version",plain(format!("v{version}"))),
         row_item("Commit",commit),
-        row_item("Channel",plain("Development".into())),
-        row_item("Build Origin",plain("Local".into())),
         row_item("Distribution",plain(if cfg!(target_os="macos"){"Desktop app (macOS)".into()}else{"Desktop app".into()})),
         row_item("Runtime",plain("Embedded runtime (Rust)".into())),
         row_item("Platform",plain(format!("{} · {}",std::env::consts::OS,std::env::consts::ARCH))),
     ].spacing(8);
-    let mut copy=format!("Hermes Desktop v{version} (native Rust)\nCommit {revision}\n{} / {}",std::env::consts::OS,std::env::consts::ARCH);
+    let mut copy=format!("Mercury v{version} (native Rust)\nCommit {revision}\n{} / {}",std::env::consts::OS,std::env::consts::ARCH);
     if let Some(library)=&app.library{
         let folder=library.root().display().to_string();
         copy.push_str(&format!("\nData {folder}"));
@@ -746,7 +748,7 @@ fn about(app:&Hermes)->Element<'_,Message>{
             card(details.into()),
             heading("Usage stats","graph-line"),
             card(row![column![text("Share usage stats").size(13).font(ui::medium()),
-                text("Once a day: a random ID, your OS, the app version and that Hermes was used. Never chats or files.").size(12).color(p.muted)].spacing(3).width(Fill),
+                text("Once a day: a random ID, your OS, the app version and that Mercury was used. Never chats or files.").size(12).color(p.muted)].spacing(3).width(Fill),
                 switch(app.usage_stats.sharing(),|on|Message::UsageStats(super::usage_stats::Action::Toggle(on)),app.dark)].spacing(12).align_y(Alignment::Center).into()),
         ].spacing(12).max_width(672),
     ].spacing(16).align_x(Alignment::Center).width(Fill);
@@ -772,7 +774,7 @@ mod endpoint_text_tests {
 
     #[test]
     fn endpoint_headings_and_descriptions_name_each_provider() {
-        use hermes_engine::ProviderKind;
+        use mercury_engine::ProviderKind;
         assert_eq!(endpoint_heading(ProviderKind::CliProxyApi), "CLIProxyAPI endpoint");
         assert_eq!(endpoint_heading(ProviderKind::OpenCodeGo), "OpenCode Go endpoint");
         assert_eq!(endpoint_heading(ProviderKind::CommandCode), "Command Code endpoint");

@@ -9,7 +9,7 @@ use std::{
 };
 
 // A synthetic stock profile. Tests never discover or open the user's own
-// Hermes home.
+// upstream home.
 const STATE: &str = r#"
 PRAGMA journal_mode = WAL;
 PRAGMA wal_autocheckpoint = 0;
@@ -71,7 +71,7 @@ fn add_session(
 
 pub(in crate::import) fn profile() -> Fixture {
     let directory = tempfile::tempdir().unwrap();
-    let root = directory.path().join("hermes-profile");
+    let root = directory.path().join("mercury-profile");
     let first = directory.path().join("work/first");
     let second = directory.path().join("work/second");
     fs::create_dir_all(&first).unwrap();
@@ -196,7 +196,7 @@ fn a_populated_profile_previews_every_disposition_without_writing() {
     assert!(fixture.root.join("state.db-wal").is_file());
     let before = digests(&fixture.root);
 
-    let preview = preview_hermes_profile(&fixture.root).unwrap();
+    let preview = preview_upstream_profile(&fixture.root).unwrap();
 
     assert_eq!(
         before,
@@ -204,27 +204,27 @@ fn a_populated_profile_previews_every_disposition_without_writing() {
         "the preview changed the source profile"
     );
     assert_eq!(preview.schema_version, Some(41));
-    let root = item(&preview, "hermes:session:root");
+    let root = item(&preview, "upstream:session:root");
     assert_eq!(root.disposition, Disposition::Transform);
     assert_eq!(
         root.destination.as_deref(),
         Some("conversation in project Site")
     );
-    let continuation = item(&preview, "hermes:session:root-2");
+    let continuation = item(&preview, "upstream:session:root-2");
     assert_eq!(continuation.kind, PreviewKind::Continuation);
     assert_eq!(
         continuation.destination.as_deref(),
-        Some("hermes:session:root")
+        Some("upstream:session:root")
     );
     assert_eq!(
-        item(&preview, "hermes:session:branch").kind,
+        item(&preview, "upstream:session:branch").kind,
         PreviewKind::Conversation
     );
     assert_eq!(
-        item(&preview, "hermes:session:delegate").disposition,
+        item(&preview, "upstream:session:delegate").disposition,
         Disposition::Skip
     );
-    let whole = item(&preview, "hermes:project:p1");
+    let whole = item(&preview, "upstream:project:p1");
     assert_eq!(whole.disposition, Disposition::Preserve);
     assert!(
         whole
@@ -234,51 +234,51 @@ fn a_populated_profile_previews_every_disposition_without_writing() {
             .ends_with("work/first"),
         "{whole:?}"
     );
-    let partial = item(&preview, "hermes:project:p2");
+    let partial = item(&preview, "upstream:project:p2");
     assert_eq!(partial.disposition, Disposition::Transform);
     assert!(!partial.destination.as_deref().unwrap().contains("gone"));
     assert_eq!(
-        item(&preview, "hermes:file:attachments/diagram.png")
+        item(&preview, "upstream:file:attachments/diagram.png")
             .destination
             .as_deref(),
         Some("attachments/diagram.png")
     );
     assert_eq!(
-        item(&preview, "hermes:file:SOUL.md").disposition,
+        item(&preview, "upstream:file:SOUL.md").disposition,
         Disposition::Preserve
     );
     assert_eq!(
-        item(&preview, "hermes:file:memories/MEMORY.md").disposition,
+        item(&preview, "upstream:file:memories/MEMORY.md").disposition,
         Disposition::Preserve
     );
     assert_eq!(
-        item(&preview, "hermes:skill:skills/writing/release-notes").label,
+        item(&preview, "upstream:skill:skills/writing/release-notes").label,
         "writing/release-notes"
     );
     assert_eq!(
-        item(&preview, "hermes:file:config.yaml").disposition,
+        item(&preview, "upstream:file:config.yaml").disposition,
         Disposition::Transform
     );
     assert_eq!(
-        item(&preview, "hermes:routine:daily")
+        item(&preview, "upstream:routine:daily")
             .destination
             .as_deref(),
         Some("routine Morning brief (paused)")
     );
     assert_eq!(
-        item(&preview, "hermes:secret:OPENAI_API_KEY").disposition,
+        item(&preview, "upstream:secret:OPENAI_API_KEY").disposition,
         Disposition::SignIn
     );
     assert_eq!(
-        item(&preview, "hermes:secret:TELEGRAM_BOT_TOKEN").disposition,
+        item(&preview, "upstream:secret:TELEGRAM_BOT_TOKEN").disposition,
         Disposition::SignIn
     );
     assert_eq!(
-        item(&preview, "hermes:file:auth.json").disposition,
+        item(&preview, "upstream:file:auth.json").disposition,
         Disposition::SignIn
     );
     assert_eq!(
-        item(&preview, "hermes:file:cache").disposition,
+        item(&preview, "upstream:file:cache").disposition,
         Disposition::Skip
     );
     // Preserve: p1, the attachment, SOUL.md, MEMORY.md and the skill.
@@ -294,8 +294,8 @@ fn a_populated_profile_previews_every_disposition_without_writing() {
 #[test]
 fn a_repeated_preview_keeps_origins_and_holds_no_secrets() {
     let fixture = profile();
-    let first = preview_hermes_profile(&fixture.root).unwrap();
-    let second = preview_hermes_profile(&fixture.root).unwrap();
+    let first = preview_upstream_profile(&fixture.root).unwrap();
+    let second = preview_upstream_profile(&fixture.root).unwrap();
     assert_eq!(first, second);
 
     let persisted = serde_json::to_string(&first).unwrap();
@@ -337,12 +337,12 @@ fn a_profile_written_during_the_preview_yields_a_snapshot_or_a_retry() {
         })
     };
     for _ in 0..20 {
-        match preview_hermes_profile(&fixture.root) {
+        match preview_upstream_profile(&fixture.root) {
             Ok(preview) => assert!(
                 preview
                     .items
                     .iter()
-                    .any(|item| item.origin == "hermes:session:root")
+                    .any(|item| item.origin == "upstream:session:root")
             ),
             Err(error) => assert!(
                 error.to_string().contains("retry"),
@@ -352,26 +352,26 @@ fn a_profile_written_during_the_preview_yields_a_snapshot_or_a_retry() {
     }
     stop.store(true, Ordering::SeqCst);
     assert!(writer.join().unwrap() > 0);
-    let quiet = preview_hermes_profile(&fixture.root).unwrap();
+    let quiet = preview_upstream_profile(&fixture.root).unwrap();
     assert!(
         quiet
             .items
             .iter()
-            .any(|item| item.origin.starts_with("hermes:session:live-"))
+            .any(|item| item.origin.starts_with("upstream:session:live-"))
     );
 }
 
 #[test]
 fn an_unsupported_source_is_refused_with_a_reason() {
     let directory = tempfile::tempdir().unwrap();
-    let error = preview_hermes_profile(directory.path()).unwrap_err();
+    let error = preview_upstream_profile(directory.path()).unwrap_err();
     assert!(
-        error.to_string().contains("not a Hermes profile"),
+        error.to_string().contains("not an upstream profile"),
         "{error:#}"
     );
 
     write(&directory.path().join("state.db"), "not sqlite");
-    let error = preview_hermes_profile(directory.path()).unwrap_err();
+    let error = preview_upstream_profile(directory.path()).unwrap_err();
     assert!(
         format!("{error:#}").contains("not a SQLite database"),
         "{error:#}"
@@ -380,7 +380,7 @@ fn an_unsupported_source_is_refused_with_a_reason() {
     fs::remove_file(directory.path().join("state.db")).unwrap();
     write(&directory.path().join("config.yaml"), "{}\n");
     write(&directory.path().join("cron/jobs.json"), "{");
-    let error = preview_hermes_profile(directory.path()).unwrap_err();
+    let error = preview_upstream_profile(directory.path()).unwrap_err();
     assert!(format!("{error:#}").contains("cron/jobs.json"), "{error:#}");
 }
 
@@ -462,45 +462,45 @@ fn edge_cases_get_their_own_dispositions() {
         "not a skill file",
     );
 
-    let preview = preview_hermes_profile(&fixture.root).unwrap();
-    let hidden = item(&preview, "hermes:session:hidden");
+    let preview = preview_upstream_profile(&fixture.root).unwrap();
+    let hidden = item(&preview, "upstream:session:hidden");
     assert_eq!(hidden.disposition, Disposition::Skip);
     assert_eq!(hidden.label, "Untitled conversation");
     assert_eq!(hidden.destination, None);
     assert_eq!(
-        item(&preview, "hermes:session:blank")
+        item(&preview, "upstream:session:blank")
             .destination
             .as_deref(),
         Some("conversation")
     );
     assert_eq!(
-        item(&preview, "hermes:session:elsewhere")
+        item(&preview, "upstream:session:elsewhere")
             .destination
             .as_deref(),
         Some("conversation")
     );
-    let archived = item(&preview, "hermes:project:old");
+    let archived = item(&preview, "upstream:project:old");
     assert_eq!(
         (archived.disposition, archived.reason.as_str()),
-        (Disposition::Skip, "Archived in Hermes")
+        (Disposition::Skip, "Archived in the source profile")
     );
-    let lost = item(&preview, "hermes:project:lost");
+    let lost = item(&preview, "upstream:project:lost");
     assert_eq!(lost.disposition, Disposition::Skip);
     assert_eq!(lost.destination, None);
     let secrets: Vec<_> = preview
         .items
         .iter()
-        .filter(|item| item.origin.starts_with("hermes:secret:"))
+        .filter(|item| item.origin.starts_with("upstream:secret:"))
         .map(|item| item.label.as_str())
         .collect();
     assert_eq!(secrets, ["PLAIN", "SPACED_KEY"]);
-    assert_eq!(item(&preview, "hermes:routine:#0").label, "#0");
-    assert_eq!(item(&preview, "hermes:routine:named").label, "named");
+    assert_eq!(item(&preview, "upstream:routine:#0").label, "#0");
+    assert_eq!(item(&preview, "upstream:routine:named").label, "named");
     assert_eq!(
-        item(&preview, "hermes:file:logs").disposition,
+        item(&preview, "upstream:file:logs").disposition,
         Disposition::Skip
     );
-    assert_eq!(item(&preview, "hermes:skill:skills/top").label, "top");
+    assert_eq!(item(&preview, "upstream:skill:skills/top").label, "top");
     assert!(
         !preview
             .items
@@ -516,15 +516,15 @@ fn small_files_are_read_up_to_the_preview_limit() {
     let fixture = profile();
     let mut env = format!("LARGE_OK=1\n# {}\n", "x".repeat(2 * 1024 * 1024));
     write(&fixture.root.join(".env"), &env);
-    let preview = preview_hermes_profile(&fixture.root).unwrap();
+    let preview = preview_upstream_profile(&fixture.root).unwrap();
     assert_eq!(
-        item(&preview, "hermes:secret:LARGE_OK").disposition,
+        item(&preview, "upstream:secret:LARGE_OK").disposition,
         Disposition::SignIn
     );
 
     env.push_str(&"y".repeat(7 * 1024 * 1024));
     write(&fixture.root.join(".env"), &env);
-    let error = preview_hermes_profile(&fixture.root).unwrap_err();
+    let error = preview_upstream_profile(&fixture.root).unwrap_err();
     assert!(error.to_string().contains("8 MiB"), "{error:#}");
 }
 
@@ -534,7 +534,7 @@ fn the_preview_counts_all_reviewed_attachment_bytes() {
     write(&fixture.path().join("config.yaml"), "{}\n");
     let folder = fixture.path().join("attachments");
     fs::create_dir(&folder).unwrap();
-    let max_file = hermes_engine::MAX_ATTACHMENT_BYTES as usize;
+    let max_file = mercury_engine::MAX_ATTACHMENT_BYTES as usize;
     let count = super::MAX_TRANSCRIPT_BYTES / max_file;
     let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
     png.resize(max_file, 0);
@@ -542,7 +542,7 @@ fn the_preview_counts_all_reviewed_attachment_bytes() {
         fs::write(folder.join(format!("image-{index:02}.png")), &png).unwrap();
     }
 
-    let preview = preview_hermes_profile(fixture.path()).unwrap();
+    let preview = preview_upstream_profile(fixture.path()).unwrap();
     assert_eq!(preview.attachment_digests.len(), count);
     let skipped = preview.items.iter()
         .filter(|item| item.kind == PreviewKind::Attachment && item.disposition == Disposition::Skip)
@@ -554,16 +554,16 @@ fn the_preview_counts_all_reviewed_attachment_bytes() {
 fn a_profile_with_settings_only_previews_without_a_history() {
     let directory = tempfile::tempdir().unwrap();
     write(&directory.path().join("config.yaml"), "{}\n");
-    let preview = preview_hermes_profile(directory.path()).unwrap();
+    let preview = preview_upstream_profile(directory.path()).unwrap();
     assert_eq!(preview.schema_version, None);
     assert_eq!(preview.items.len(), 1);
     assert_eq!(preview.items[0].kind, PreviewKind::Settings);
 
     let missing = directory.path().join("missing");
-    assert!(preview_hermes_profile(&missing).is_err());
+    assert!(preview_upstream_profile(&missing).is_err());
     let file = directory.path().join("config.yaml");
     assert!(
-        preview_hermes_profile(&file)
+        preview_upstream_profile(&file)
             .unwrap_err()
             .to_string()
             .contains("must be a folder")
@@ -584,9 +584,9 @@ fn an_older_history_without_lineage_columns_lists_every_session() {
         )
         .unwrap();
     drop(state);
-    let preview = preview_hermes_profile(directory.path()).unwrap();
+    let preview = preview_upstream_profile(directory.path()).unwrap();
     for id in ["first", "second"] {
-        let conversation = item(&preview, &format!("hermes:session:{id}"));
+        let conversation = item(&preview, &format!("upstream:session:{id}"));
         assert_eq!(conversation.kind, PreviewKind::Conversation);
     }
 }
@@ -604,8 +604,8 @@ fn history_the_import_leaves_behind_is_never_joined_into() {
         )
         .unwrap();
     drop(state);
-    let preview = preview_hermes_profile(&fixture.root).unwrap();
-    let after = item(&preview, "hermes:session:after-hidden");
+    let preview = preview_upstream_profile(&fixture.root).unwrap();
+    let after = item(&preview, "upstream:session:after-hidden");
     assert_eq!(
         (after.kind, after.disposition),
         (PreviewKind::Continuation, Disposition::Skip)
@@ -615,14 +615,14 @@ fn history_the_import_leaves_behind_is_never_joined_into() {
         "Continues a conversation the import leaves behind"
     );
     assert_eq!(after.destination, None);
-    let tail = item(&preview, "hermes:session:hidden-tail");
+    let tail = item(&preview, "upstream:session:hidden-tail");
     assert_eq!(
         (tail.kind, tail.disposition),
         (PreviewKind::Continuation, Disposition::Skip)
     );
     assert!(tail.reason.starts_with("Hidden"), "{tail:?}");
     assert_eq!(
-        item(&preview, "hermes:session:open-root").disposition,
+        item(&preview, "upstream:session:open-root").disposition,
         Disposition::Transform
     );
 }
@@ -658,10 +658,10 @@ fn conversations_join_only_projects_the_import_keeps() {
             .unwrap();
     }
     drop(state);
-    let preview = preview_hermes_profile(&fixture.root).unwrap();
+    let preview = preview_upstream_profile(&fixture.root).unwrap();
     for id in ["in-archived", "in-missing-folder"] {
         assert_eq!(
-            item(&preview, &format!("hermes:session:{id}"))
+            item(&preview, &format!("upstream:session:{id}"))
                 .destination
                 .as_deref(),
             Some("conversation"),
@@ -669,7 +669,7 @@ fn conversations_join_only_projects_the_import_keeps() {
         );
     }
     for id in ["in-unlisted-folder", "hidden-with-missing-folder"] {
-        let conversation = item(&preview, &format!("hermes:session:{id}"));
+        let conversation = item(&preview, &format!("upstream:session:{id}"));
         assert!(conversation.workspace.is_none(), "{id}: no workspace remap is needed");
         assert!(!conversation.reason.contains("Remap the unavailable workspace"), "{id}");
     }
@@ -724,7 +724,7 @@ fn an_unreadable_profile_folder_is_an_error_not_an_empty_folder() {
     let attachments = fixture.root.join("attachments");
     fs::set_permissions(&attachments, fs::Permissions::from_mode(0o000)).unwrap();
     let readable = fs::read_dir(&attachments).is_ok();
-    let result = preview_hermes_profile(&fixture.root);
+    let result = preview_upstream_profile(&fixture.root);
     fs::set_permissions(&attachments, fs::Permissions::from_mode(0o755)).unwrap();
     if !readable {
         assert!(result.is_err(), "{result:?}");
@@ -746,7 +746,7 @@ fn too_many_project_folders_are_refused() {
     }
     projects.execute_batch("COMMIT").unwrap();
     drop(projects);
-    let error = preview_hermes_profile(&fixture.root).unwrap_err();
+    let error = preview_upstream_profile(&fixture.root).unwrap_err();
     assert!(
         format!("{error:#}").contains("more than 20000 project folders"),
         "{error:#}"
@@ -761,7 +761,7 @@ fn a_linked_profile_folder_is_not_followed() {
     write(&outside.join("private.txt"), "outside the profile");
     fs::remove_dir_all(fixture.root.join("attachments")).unwrap();
     std::os::unix::fs::symlink(&outside, fixture.root.join("attachments")).unwrap();
-    let preview = preview_hermes_profile(&fixture.root).unwrap();
+    let preview = preview_upstream_profile(&fixture.root).unwrap();
     assert!(
         !preview
             .items
@@ -785,12 +785,12 @@ fn labs_messaging_integrations_stay_behind_and_say_why() {
         &fixture.root.join("config.yaml"),
         "platforms:\n  yuanbao:\n    home_channel: team\n  telegram:\n    enabled: true\n",
     );
-    let preview = preview_hermes_profile(&fixture.root).unwrap();
+    let preview = preview_upstream_profile(&fixture.root).unwrap();
     for (origin, platform) in [
-        ("hermes:secret:DINGTALK_CLIENT_ID", "DingTalk"),
-        ("hermes:secret:WECOM_CALLBACK_CORP_ID", "WeCom"),
-        ("hermes:secret:YUANBAO_APP_SECRET", "Yuanbao"),
-        ("hermes:platform:yuanbao", "Yuanbao"),
+        ("upstream:secret:DINGTALK_CLIENT_ID", "DingTalk"),
+        ("upstream:secret:WECOM_CALLBACK_CORP_ID", "WeCom"),
+        ("upstream:secret:YUANBAO_APP_SECRET", "Yuanbao"),
+        ("upstream:platform:yuanbao", "Yuanbao"),
     ] {
         let labs = item(&preview, origin);
         assert_eq!(labs.disposition, Disposition::Skip, "{origin}");
@@ -802,14 +802,14 @@ fn labs_messaging_integrations_stay_behind_and_say_why() {
         );
     }
     assert_eq!(
-        item(&preview, "hermes:secret:TELEGRAM_BOT_TOKEN").disposition,
+        item(&preview, "upstream:secret:TELEGRAM_BOT_TOKEN").disposition,
         Disposition::SignIn
     );
     assert!(
         preview
             .items
             .iter()
-            .all(|item| item.origin != "hermes:platform:telegram")
+            .all(|item| item.origin != "upstream:platform:telegram")
     );
     assert!(!serde_json::to_string(&preview).unwrap().contains(SECRET));
 }

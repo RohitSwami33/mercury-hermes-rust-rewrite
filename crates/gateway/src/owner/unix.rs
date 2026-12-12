@@ -99,7 +99,7 @@ impl Listener {
                 if path.as_os_str().as_encoded_bytes().len() >= 100
                     || e.raw_os_error() == Some(libc::EOPNOTSUPP) =>
             {
-                let dir = tempfile::Builder::new().prefix("hermes-gw-").tempdir()?;
+                let dir = tempfile::Builder::new().prefix("mercury-gw-").tempdir()?;
                 let path = dir.path().join("control.sock");
                 let l = UnixListener::bind(&path)?;
                 let pointer = home.join("gateway.sock.path");

@@ -5,7 +5,7 @@ use axum::{
     routing::post,
 };
 use futures_util::stream;
-use hermes_engine::{CancellationToken, Config, Event, Session, Status, usage};
+use mercury_engine::{CancellationToken, Config, Event, Session, Status, usage};
 use serde_json::{Value, json};
 use std::{
     convert::Infallible,
@@ -59,7 +59,7 @@ async fn each_reported_request_is_kept_with_its_turn_and_route_and_sent_to_the_c
     let profile = tempdir().unwrap();
     let chat = tempdir().unwrap();
     let patch = json!({"approval_mode":"off"});
-    hermes_engine::settings::ProfileSettings::update(profile.path(), patch.as_object().unwrap())
+    mercury_engine::settings::ProfileSettings::update(profile.path(), patch.as_object().unwrap())
         .unwrap();
     let config = Config {
         kind: Default::default(),
@@ -222,7 +222,7 @@ async fn a_chat_paused_past_five_minutes_asks_the_cache_for_an_hour_and_keeps_it
     let mut saved = usage::read(chat.path()).unwrap();
     assert_eq!(
         saved[0].cache_ttl,
-        Some(hermes_engine::prompt_cache::Tier::FiveMinutes)
+        Some(mercury_engine::prompt_cache::Tier::FiveMinutes)
     );
     assert_eq!(saved[0].usage.cache_write, 500);
     saved[0].at_ms -= 10 * 60 * 1000;
@@ -252,7 +252,7 @@ async fn a_chat_paused_past_five_minutes_asks_the_cache_for_an_hour_and_keeps_it
         .iter()
         .map(|record| record.cache_ttl)
         .collect();
-    use hermes_engine::prompt_cache::Tier::{FiveMinutes, OneHour};
+    use mercury_engine::prompt_cache::Tier::{FiveMinutes, OneHour};
     assert_eq!(tiers, [Some(FiveMinutes), Some(OneHour), Some(OneHour)]);
 
     let job = tempdir().unwrap();
@@ -274,7 +274,7 @@ async fn a_chat_paused_past_five_minutes_asks_the_cache_for_an_hour_and_keeps_it
     );
 
     let patch = json!({"prompt_cache_ttl":"5m"});
-    hermes_engine::settings::ProfileSettings::update(profile.path(), patch.as_object().unwrap())
+    mercury_engine::settings::ProfileSettings::update(profile.path(), patch.as_object().unwrap())
         .unwrap();
     session
         .turn(

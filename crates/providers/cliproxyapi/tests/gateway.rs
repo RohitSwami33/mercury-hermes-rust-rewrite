@@ -1,10 +1,10 @@
 use axum::{Json, Router, routing::post};
-use hermes_engine::Config;
-use hermes_gateway::{
+use mercury_engine::Config;
+use mercury_gateway::{
     Gateway, GatewayConfig,
     messaging::test_support::{dispatch, set_telegram_transport, transcript},
 };
-use hermes_telegram::{Method, RequestFuture, Token, Transport};
+use mercury_telegram::{Method, RequestFuture, Token, Transport};
 use serde_json::{Value, json};
 use std::sync::{
     Arc, Mutex,
@@ -50,8 +50,8 @@ impl Transport for Telegram {
     }
 }
 
-fn identity() -> hermes_telegram::Identity {
-    hermes_telegram::Identity {
+fn identity() -> mercury_telegram::Identity {
+    mercury_telegram::Identity {
         id: BOT,
         username: "fixture_bot".into(),
         name: "Fixture".into(),
@@ -65,7 +65,7 @@ fn message(id: i64, chat: i64, text: &str) -> Value {
 
 #[tokio::test]
 async fn model_options_lists_cliproxyapi_groups() {
-    hermes_cliproxyapi_plugin::register();
+    mercury_cliproxyapi_plugin::register();
     let app = axum::Router::new().route(
         "/v1/models",
         axum::routing::get(|| async {
@@ -85,12 +85,12 @@ async fn model_options_lists_cliproxyapi_groups() {
         base_url: format!("http://{address}"),
         model: "claude-fixture".into(),
         api_key: String::new(),
-        kind: hermes_engine::ProviderKind::CliProxyApi,
+        kind: mercury_engine::ProviderKind::CliProxyApi,
         commandcode_env_zdr: None,
         cliproxyapi: None,
     };
     let vault =
-        hermes_engine::credentials::EndpointStore::open(&dir.path().join("providers")).unwrap();
+        mercury_engine::credentials::EndpointStore::open(&dir.path().join("providers")).unwrap();
     let secondary = Config {
         model: "codex-fixture".into(),
         api_key: "saved-fixture-client".into(),
@@ -181,13 +181,13 @@ async fn model_options_lists_cliproxyapi_groups() {
 
 #[tokio::test]
 async fn current_group_sessions_require_reselection_after_billing_key_rotation() {
-    hermes_cliproxyapi_plugin::register();
+    mercury_cliproxyapi_plugin::register();
     use axum::http::{HeaderMap, header};
-    use hermes_engine::{
+    use mercury_engine::{
         ProviderKind,
         cliproxyapi::{BillingGateway, CliproxyApiOptions, GroupOverride},
     };
-    use hermes_gateway::RunningGateway;
+    use mercury_gateway::RunningGateway;
     use std::time::Duration;
 
     let calls = Arc::new(Mutex::new(Vec::new()));
@@ -356,10 +356,10 @@ async fn current_group_sessions_require_reselection_after_billing_key_rotation()
 
 #[tokio::test]
 async fn cpa_command_reads_devin_health_and_quota_from_an_attached_private_session() {
-    hermes_cliproxyapi_plugin::register();
+    mercury_cliproxyapi_plugin::register();
     use axum::http::{HeaderMap, StatusCode};
     use axum::routing::get;
-    use hermes_engine::{
+    use mercury_engine::{
         ProviderKind, cliproxyapi::CliproxyApiOptions, credentials::EndpointStore,
     };
 
@@ -520,8 +520,8 @@ async fn cpa_command_reads_devin_health_and_quota_from_an_attached_private_sessi
 
 #[tokio::test]
 async fn telegram_cpa_is_operator_only_and_uses_the_durable_command_reply_in_both_modes() {
-    hermes_cliproxyapi_plugin::register();
-    use hermes_engine::{
+    mercury_cliproxyapi_plugin::register();
+    use mercury_engine::{
         ProviderKind, cliproxyapi::CliproxyApiOptions, credentials::EndpointStore,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -547,12 +547,12 @@ async fn telegram_cpa_is_operator_only_and_uses_the_durable_command_reply_in_bot
     });
     for (agent_replies, key) in [(true, "cli"), (false, "desktop")] {
         let root = tempfile::tempdir().unwrap();
-        let store = hermes_telegram::Store::new(root.path());
+        let store = mercury_telegram::Store::new(root.path());
         store
-            .save_settings(&hermes_telegram::Settings {
+            .save_settings(&mercury_telegram::Settings {
                 version: 1,
                 token: Some(
-                    hermes_telegram::Token::parse("123456:abcdefghijklmnopqrstuvwxyz1234567890")
+                    mercury_telegram::Token::parse("123456:abcdefghijklmnopqrstuvwxyz1234567890")
                         .unwrap(),
                 ),
                 allowed: [42, 43].into_iter().collect(),
@@ -649,7 +649,7 @@ async fn telegram_cpa_is_operator_only_and_uses_the_durable_command_reply_in_bot
 
 #[tokio::test]
 async fn ambiguous_group_names_keep_distinct_structured_choices() {
-    hermes_cliproxyapi_plugin::register();
+    mercury_cliproxyapi_plugin::register();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let app = axum::Router::new().route("/v1/models", axum::routing::get(|| async {
@@ -680,7 +680,7 @@ model: {{provider: cpa-home, default: grok-fixture}}
         .collect();
     assert!(handles.contains(&"endpoint:cpa-home:backup-xai"), "{handles:?}");
     assert!(handles.contains(&"endpoint:cpa-home-backup:xai"), "{handles:?}");
-    let vault = hermes_engine::credentials::EndpointStore::open(&dir.path().join("providers")).unwrap();
+    let vault = mercury_engine::credentials::EndpointStore::open(&dir.path().join("providers")).unwrap();
     let error = vault.model_route("cpa-home-backup-xai").err().expect("ambiguous group name");
     assert!(error.to_string().contains("ambiguous"), "{error}");
     assert_eq!(
@@ -699,7 +699,7 @@ model: {{provider: cpa-home, default: grok-fixture}}
 async fn explicit_inference_base_cannot_redirect_cpa_administration() {
     use axum::{http::HeaderMap, routing::get};
     use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
-    hermes_cliproxyapi_plugin::register();
+    mercury_cliproxyapi_plugin::register();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let status_calls = Arc::new(AtomicUsize::new(0));
@@ -740,9 +740,9 @@ model:
   base_url: http://{address}/inference/v1
 "#)).unwrap();
     let config = Config::from_profile_env(Some(dir.path()));
-    let models = hermes_engine::models::list_catalog(config.clone(), true).await.unwrap();
+    let models = mercury_engine::models::list_catalog(config.clone(), true).await.unwrap();
     assert_eq!(models[0].id, "devin/model");
-    let health = hermes_engine::models::cliproxyapi_status(config, Some("devin"), true, false).await.unwrap();
+    let health = mercury_engine::models::cliproxyapi_status(config, Some("devin"), true, false).await.unwrap();
     assert!(health.contains("1 active"), "{health}");
     assert_eq!(status_calls.load(Ordering::SeqCst), 1);
     assert_eq!(unexpected_admin.load(Ordering::SeqCst), 0);

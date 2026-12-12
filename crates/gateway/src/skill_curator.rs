@@ -1,7 +1,7 @@
 //! The profile owner's deterministic curation deadline and foreground activity fence.
 use super::{Shared, lock};
 use anyhow::Result;
-use hermes_engine::managed_skills::Store;
+use mercury_engine::managed_skills::Store;
 use std::{
     future::pending,
     sync::{Arc, Mutex},

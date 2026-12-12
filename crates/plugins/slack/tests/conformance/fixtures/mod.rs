@@ -9,7 +9,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use hermes_gateway_core::{
+use mercury_gateway_core::{
     RunningGateway,
     messaging::{EnrollmentCredential, test_support::dispatch},
 };

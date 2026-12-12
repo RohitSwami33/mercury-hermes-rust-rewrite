@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn read_aloud_waits_for_stopped_dictation_to_reach_its_draft() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let chat = app
             .library
             .as_ref()
@@ -53,7 +53,7 @@ fn read_aloud_waits_for_stopped_dictation_to_reach_its_draft() {
 #[test]
 fn changing_chat_or_cancelling_dictation_drops_the_deferred_read_aloud() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let library = app.library.as_ref().unwrap();
         let first = library.create_session(None, Some("First")).unwrap();
         let second = library.create_session(None, Some("Second")).unwrap();
@@ -96,7 +96,7 @@ fn changing_chat_or_cancelling_dictation_drops_the_deferred_read_aloud() {
 #[test]
 fn a_gateway_scope_change_cannot_receive_a_deferred_dictation_transcript() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let chat = app
             .library
             .as_ref()
@@ -128,7 +128,7 @@ fn a_gateway_scope_change_cannot_receive_a_deferred_dictation_transcript() {
 #[test]
 fn failed_dictation_keeps_its_error_and_drops_the_deferred_read_aloud() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         app.voice.voices = vec![Voice {
             id: "v".into(),
             name: "Fixture".into(),

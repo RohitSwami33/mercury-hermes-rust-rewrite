@@ -1,6 +1,6 @@
 use super::*;
 use axum::{http::header, response::IntoResponse};
-use hermes_engine::{CancellationToken, Entry, Session, Status};
+use mercury_engine::{CancellationToken, Entry, Session, Status};
 use reliquary_memory::{Gateway, HostCredentialBinding, OwnerGrant, TrustedHostAdmission};
 use std::sync::Mutex;
 

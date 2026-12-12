@@ -1,4 +1,4 @@
-//! Native port of official Hermes v0.23.3 tools/memory_tool{,_store}.py.
+//! Native port of upstream v0.23.3 tools/memory_tool{,_store}.py.
 //!
 //! A profile owns MEMORY.md and USER.md. Its notes projection opens with the
 //! session and is included as current-turn data while that provider is authorized.

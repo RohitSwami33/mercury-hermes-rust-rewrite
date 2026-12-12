@@ -1,6 +1,28 @@
 use super::*;
 
 #[test]
+fn rewinding_a_copied_chat_replays_the_same_head_and_keeps_only_the_surviving_message() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let library = mercury_library::Library::open(temp.path().join("profile"))?;
+    let memory = crate::storage::open(&library, "default", true)?.unwrap();
+    let (source, surviving) = copy_chat(&memory, &library);
+    let (owner, instance) = memory.route(&source.binding)?;
+    let scope = CopyScope::new(source.binding.profile_id.clone(), source.session_id.clone())?;
+    let rewind = || memory.rewind_source(
+        &source.binding, &source.session_id, "rewind-1", source.source_sha256,
+        Some(&surviving), &Config::default(),
+    );
+    let head = rewind()?;
+    assert_eq!(rewind()?, head);
+    assert_ne!(head, source.source_sha256);
+    assert_eq!(
+        instance.read_hermes_copy_active_message_uids(owner, &scope, head, 0, 128)?,
+        Some(vec![surviving]),
+    );
+    Ok(())
+}
+
+#[test]
 fn committed_turn_replays_real_archive_receipt_under_frozen_project_and_principal() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("reliquary");
@@ -35,7 +57,7 @@ fn committed_turn_replays_real_archive_receipt_under_frozen_project_and_principa
     assert!(legacy(tmp.path(), "other").is_err());
     let mem = legacy(tmp.path(), "default").unwrap().unwrap();
     assert!(mem.phy_perception_authority.is_none());
-    let library = hermes_library::Library::open(tmp.path().join("library")).unwrap();
+    let library = mercury_library::Library::open(tmp.path().join("library")).unwrap();
     let mut summary = library.create_session(None, Some("native")).unwrap();
     assert_eq!(
         mem.binding_for_new_session(&summary)

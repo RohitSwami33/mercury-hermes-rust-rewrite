@@ -1,11 +1,11 @@
 use super::*;
-use hermes_engine::memory_capture::CaptureBinding;
+use mercury_engine::memory_capture::CaptureBinding;
 use serde_json::{Value, json};
 use std::{sync::mpsc, thread, time::Duration};
 
 #[test]
 fn persistent_native_profiles_keep_distinct_rel_ids_when_sharing_owners_and_renaming() {
-    use hermes_library::memory_plugin::MemoryStore;
+    use mercury_library::memory_plugin::MemoryStore;
     use reliquary_memory::{
         EgoContextOptions, EgoIdentityPolicy, EgoScope, Gateway, HostCredentialBinding, OwnerGrant,
         RelDependencyScope, TrustedHostAdmission,
@@ -210,6 +210,29 @@ fn legacy_profile(temp: &Path) -> (Library, PathBuf, OwnerId, OwnerId, OwnerId) 
         project.owner_id(),
         phy.owner_id(),
     )
+}
+
+#[test]
+fn root_migration_preserves_managed_identity_and_legacy_owner_paths() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (catalog, work, general, _, _) = legacy_profile(temp.path());
+    let old = catalog.root().canonicalize()?;
+    let new = temp.path().canonicalize()?.join("new");
+    let managed = provision(&old, "default", &data_root(&old))?;
+    fs::rename(&old, &new)?;
+    assert!(relocate_native_profile(&new, &new, &new).is_err());
+    relocate_native_profile(&new, &old, &new)?;
+    let moved = Location::load(&new)?.unwrap();
+    assert_eq!(moved.id, managed.id);
+    assert_eq!(moved.home, new);
+    assert_eq!(moved.root, data_root(&new));
+    assert!(registered_capture_owner(&new, None)?.is_some());
+    let profile = new.join("profiles/work");
+    relocate_native_profile(&profile, &work, &profile)?;
+    let topology = Topology::load(&profile.join("reliquary"), "work", false)?;
+    assert_eq!(topology.owners[&general].path, profile.join("reliquary/general.rel"));
+    assert!(topology.owners.values().any(|o| o.path.ends_with("external.rel") && !o.path.starts_with(&new)));
+    Ok(())
 }
 
 fn legacy_topology(home: &Path) -> Value {
@@ -553,7 +576,7 @@ fn profile_deletion_requires_the_registered_identity_and_respects_a_mount() {
     assert!(!directory.exists());
 }
 
-fn mock_ego_chat(count: usize) -> (hermes_engine::Config, std::thread::JoinHandle<Vec<Value>>) {
+fn mock_ego_chat(count: usize) -> (mercury_engine::Config, std::thread::JoinHandle<Vec<Value>>) {
     use std::{
         io::{BufRead, BufReader, Read, Write},
         net::TcpListener,
@@ -586,7 +609,7 @@ fn mock_ego_chat(count: usize) -> (hermes_engine::Config, std::thread::JoinHandl
         requests
     });
 
-    let config = hermes_engine::Config {
+    let config = mercury_engine::Config {
         kind: Default::default(),
         commandcode_env_zdr: None,
         cliproxyapi: None,
@@ -608,12 +631,12 @@ async fn native_request_keeps_the_persistent_agent_persona_with_pins() {
 }
 
 async fn check_native_ego_request(persistent_agent: bool) {
-    use hermes_engine::{
+    use mercury_engine::{
         CancellationToken, Session, Status,
         native_ego::{PinPriority, PinRequest, PinScope},
         settings::ProfileSettings,
     };
-    use hermes_library::memory_plugin::{MemorySources, MemoryStore};
+    use mercury_library::memory_plugin::{MemorySources, MemoryStore};
     use std::sync::Arc;
 
     struct Sources(CaptureBinding);
@@ -766,7 +789,7 @@ async fn check_native_ego_request(persistent_agent: bool) {
         assert!(prompt(2).find(draft).unwrap() < prompt(2).find("User timezone: UTC.").unwrap());
     }
     for index in 0..3 {
-        assert!(prompt(index).contains("You are Hermes, a helpful desktop agent."));
+        assert!(prompt(index).contains("You are Mercury, a helpful desktop agent."));
         assert!(!prompt(index).contains("Legacy Mercury memory sentinel."));
         assert!(!prompt(index).contains("Legacy Mercury user sentinel."));
         let messages = requests[index]["messages"].as_array().unwrap();
@@ -815,7 +838,7 @@ async fn check_native_ego_request(persistent_agent: bool) {
     assert!(ego.pin(PinRequest::ListPins { scope: PinScope::Phy }).is_err());
 }
 
-// The archive side (the export leaves out the locator) is tested in hermes-library. Here the
+// The archive side (the export leaves out the locator) is tested in mercury-library. Here the
 // restore is copied by hand: this binary holds container file locks, and a child process forked
 // by tar would keep a just-released lock alive long enough to fail another test's reopen.
 #[test]

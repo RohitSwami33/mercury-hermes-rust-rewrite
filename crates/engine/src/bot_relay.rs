@@ -725,9 +725,9 @@ pub fn format_replies_context(replies: &[Value]) -> String {
 /// never the stock registry — upstream's containment gate).
 pub fn spec() -> Value {
     json!({"type":"function","function":{"name":"message_agent",
-        "description":"Send a message to ANOTHER agent (teammate profile/bot) on this install. FIRE-AND-FORGET: it validates targets against the live roster, delivers into each agent's Bot Chat inbox with your attribution prefixed automatically, and returns a dispatch ack at once (status queued + delivery_id + to). It never returns the reply: finish your turn; the reply surfaces in your Bot Chat at your next turn. COMPOSE the message yourself (lead with the point and the concrete ask); never paste the user's words verbatim or share private 1:1 content. Targets: a roster name ('researcher'), an @handle, or 'hermes' for the default agent; up to 8 comma-separated names fan out.",
+        "description":"Send a message to ANOTHER agent (teammate profile/bot) on this install. FIRE-AND-FORGET: it validates targets against the live roster, delivers into each agent's Bot Chat inbox with your attribution prefixed automatically, and returns a dispatch ack at once (status queued + delivery_id + to). It never returns the reply: finish your turn; the reply surfaces in your Bot Chat at your next turn. COMPOSE the message yourself (lead with the point and the concrete ask); never paste the user's words verbatim or share private 1:1 content. Targets: a roster name ('researcher'), an @handle, or 'default' for the default agent. Up to 8 comma-separated names fan out.",
         "parameters":{"type":"object","properties":{
-            "target":{"type":"string","description":"Who to message ('hermes' is the default agent). Up to 8 comma-separated names fan out: one message each."},
+            "target":{"type":"string","description":"Use 'default' for the default agent or enter up to 8 comma-separated roster names."},
             "message":{"type":"string","maxLength":MAX_MESSAGE_CHARS,"description":"The message YOU composed for that agent. Do not include the 'Message from' prefix — it is added automatically."},
             "constraints":{"type":"string","description":"Limits their answer must respect (scope, length, format)."},
             "expecting":{"type":"string","description":"What you need back from them; shown to them as the reply they owe you."},
@@ -810,6 +810,9 @@ mod tests {
         let spec = spec();
         assert_eq!(spec["function"]["name"], "message_agent");
         let params = &spec["function"]["parameters"];
+        for description in [&spec["function"]["description"], &params["properties"]["target"]["description"]] {
+            assert!(description.as_str().unwrap().contains("'default'"));
+        }
         assert_eq!(params["required"], json!(["target"]));
         for key in ["message", "constraints", "expecting", "expects_reply", "cancel"] {
             assert!(params["properties"].get(key).is_some(), "missing {key}");
@@ -827,7 +830,7 @@ mod tests {
     }
 
     #[test]
-    fn hermes_alias_yields_to_a_named_profile() {
+    fn default_alias_yields_to_a_named_profile() {
         let (_dir, root) = install_with(&["work"]);
         let profiles = list_profiles(&root);
         assert!(resolve_profile(&profiles, "  @  ").is_none());

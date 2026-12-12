@@ -5,11 +5,11 @@ const INSIDE: Point = Point::new(100.0, 100.0);
 const OUTSIDE: Point = Point::new(100.0, 175.0);
 const EPOCH: u64 = 7;
 
-type SendMouse<'a> = dyn FnMut(&mut Hermes, mouse::Event, Point) -> Vec<Vec<u8>> + 'a;
+type SendMouse<'a> = dyn FnMut(&mut Mercury, mouse::Event, Point) -> Vec<Vec<u8>> + 'a;
 
-fn with_controlled_screen(test: impl FnOnce(&mut Hermes, &mut SendMouse<'_>)) {
+fn with_controlled_screen(test: impl FnOnce(&mut Mercury, &mut SendMouse<'_>)) {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let home = app.library.as_ref().unwrap().root().join("screen-fixture");
         let (input, writes) = mpsc::channel();
         let state = &mut app.bot_screen;
@@ -56,7 +56,7 @@ fn with_controlled_screen(test: impl FnOnce(&mut Hermes, &mut SendMouse<'_>)) {
             iced_runtime::user_interface::Cache::new(),
             &mut renderer,
         );
-        let mut send_mouse = |app: &mut Hermes, event, at| {
+        let mut send_mouse = |app: &mut Mercury, event, at| {
             let mut messages = Vec::new();
             let _ = ui.update(
                 &[iced::Event::Mouse(event)],

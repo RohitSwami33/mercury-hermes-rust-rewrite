@@ -1,13 +1,13 @@
 use crate::interaction_tests::{click_label, isolated_ui_test};
 use crate::*;
-use hermes_engine::{ProviderKind, models::Model};
+use mercury_engine::{ProviderKind, models::Model};
 
 fn reasoning_model(id: &str) -> Model {
     Model { id: id.into(), name: format!("Model {id}"), supported_parameters: vec!["reasoning".into()], reasoning_efforts: vec!["low".into(), "high".into()], ..Default::default() }
 }
 
-fn chat_with_two_models() -> Hermes {
-    let (mut app, _boot) = Hermes::new();
+fn chat_with_two_models() -> Mercury {
+    let (mut app, _boot) = Mercury::new();
     app.config.kind = ProviderKind::Auto;
     app.config.base_url = "http://127.0.0.1:1/v1".into();
     app.config.model = "first".into();

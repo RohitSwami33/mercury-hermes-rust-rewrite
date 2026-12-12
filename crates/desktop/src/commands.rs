@@ -1,4 +1,4 @@
-//! Native command palette, ported from official Hermes v0.23.3.
+//! Native command palette, ported from official Mercury v0.23.3.
 //!
 //! Sources: app/command-palette/index.tsx (`scoreItem`, `rankGroups`, root
 //! groups, looped selection), app/floating-hud.ts, store/command-palette.ts,
@@ -16,8 +16,8 @@ use iced::{
 };
 use std::fmt;
 
-const INPUT_ID: &str = "hermes-command-palette-input";
-const LIST_ID: &str = "hermes-command-palette-list";
+const INPUT_ID: &str = "mercury-command-palette-input";
+const LIST_ID: &str = "mercury-command-palette-list";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
@@ -283,7 +283,7 @@ const ITEMS: &[Item] = &[
     item!(
         Welcome,
         Settings,
-        "Welcome to Hermes",
+        "Welcome to Mercury",
         &["onboarding", "welcome", "make it yours", "artwork", "accent", "theme"],
         None,
         "home"

@@ -790,7 +790,7 @@ impl Files {
                     column![
                         text("This file is large").size(15),
                         text(format!(
-                            "{} is {} bytes. Hermes will only show the first 512 KB.",
+                            "{} is {} bytes. Mercury will only show the first 512 KB.",
                             preview.name, preview.size
                         ))
                         .size(12),
@@ -1152,7 +1152,7 @@ mod tests {
     impl Tree {
         fn new() -> Self {
             let path = std::env::temp_dir().join(format!(
-                "hermes-files-{}-{}",
+                "mercury-files-{}-{}",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
@@ -1322,12 +1322,14 @@ mod tests {
                 .body,
             PreviewBody::Binary
         ));
-        assert!(matches!(
-            preview(&workspace, Path::new("large.txt"), false)
-                .unwrap()
-                .body,
-            PreviewBody::Large
-        ));
+        let mut files = Files::new();
+        let pending = preview(&workspace, Path::new("large.txt"), false).unwrap();
+        assert!(matches!(pending.body, PreviewBody::Large));
+        files.preview_path = Some("large.txt".into());
+        files.preview = Some(Arc::new(pending));
+        let labels = crate::interaction_tests::element_texts(files.preview_view().unwrap().map(crate::Message::Files));
+        assert!(labels.contains(&format!("large.txt is {} bytes. Mercury will only show the first 512 KB.", PREVIEW_BYTES + 50)));
+        assert!(labels.iter().any(|label| label == "Preview anyway"));
         let large = preview(&workspace, Path::new("large.txt"), true).unwrap();
         assert!(large.truncated);
         assert!(matches!(large.body, PreviewBody::Text(ref text) if text.len() == PREVIEW_BYTES));

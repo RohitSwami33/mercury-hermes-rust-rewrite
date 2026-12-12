@@ -26,7 +26,7 @@ async fn start(fixture: &mut Fixtures, model: &Model, root: &Path) -> (RunningGa
 }
 
 async fn updates(root: &Path, state: &str, count: u32) {
-    let db = hermes_engine::db::open(root).unwrap();
+    let db = mercury_engine::db::open(root).unwrap();
     timeout(LIMIT, async {
         loop {
             let found: u32 = db
@@ -219,7 +219,7 @@ async fn discord_thread_updates_share_the_discord_account_rate_limit() {
         unreachable!()
     };
     wait_reply(&gateway, "discord-message-415").await;
-    let db = hermes_engine::db::open(root.path()).unwrap();
+    let db = mercury_engine::db::open(root.path()).unwrap();
     timeout(LIMIT, async {
         loop {
             let held: bool = db.query_row(

@@ -3,10 +3,10 @@ use axum::{
     http::{HeaderMap, StatusCode, header::AUTHORIZATION},
     routing::{get, post},
 };
-use hermes_engine::{
+use mercury_engine::{
     Config, ProviderKind, cliproxyapi::CliproxyApiOptions, credentials::EndpointStore,
 };
-use hermes_gateway_core::{
+use mercury_gateway_core::{
     RunningGateway,
     messaging::test_support::{Model, dispatch},
 };
@@ -40,7 +40,7 @@ struct Proxy {
 
 impl Proxy {
     async fn install(profile: &Path) -> Self {
-        hermes_cliproxyapi_plugin::register();
+        mercury_cliproxyapi_plugin::register();
         let listings = Arc::new(AtomicUsize::new(0));
         let probes = Arc::new(AtomicUsize::new(0));
         let list_count = listings.clone();
@@ -225,7 +225,7 @@ async fn slack_text_health_stays_in_thread_and_slash_quota_is_private() {
     let proxy = Proxy::install(root.path()).await;
     let model = Model::new()
         .await
-        .with_stock_adapter(hermes_slack_plugin::STOCK_ADAPTER);
+        .with_stock_adapter(mercury_slack_plugin::STOCK_ADAPTER);
     let gateway = model.gateway(root.path(), vec![]).await;
     let fixture = slack::Fixture::start().await;
     let mut settings = fixture.settings(slack::FIRST, true);

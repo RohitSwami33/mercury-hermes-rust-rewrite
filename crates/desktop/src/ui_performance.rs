@@ -8,10 +8,10 @@ async fn composer_frame_timings() {
     if !crate::interaction_tests::in_isolated_profile() {
         return;
     }
-    let dir=std::env::var_os("HERMES_RUST_DATA_DIR").map(PathBuf::from).expect("Set HERMES_RUST_DATA_DIR to an empty temporary directory");
+    let dir=std::env::var_os("MERCURY_DATA_DIR").map(PathBuf::from).expect("Set MERCURY_DATA_DIR to an empty temporary directory");
     assert!(dir.is_absolute() && dir.is_dir() && dir.read_dir().unwrap().next().is_none());
     assert!(std::env::var_os("HERMES_HOME").is_some(),"Set HERMES_HOME to an isolated empty path");
-    let (mut app,_)=Hermes::new();
+    let (mut app,_)=Mercury::new();
     let mut renderer=<iced::Renderer as Headless>::new(iced::Font::DEFAULT,16.into(),None).await.unwrap();
     let mut cache=iced_runtime::user_interface::Cache::new();
     let mut layouts=Vec::new(); let mut frames=Vec::new();

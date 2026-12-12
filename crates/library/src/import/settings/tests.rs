@@ -29,8 +29,8 @@ security:
 ";
 
 fn import(library: &Library, root: &Path) -> ProfileImportReport {
-    let preview = preview_hermes_profile(root).unwrap();
-    library.import_hermes_profile(root, &preview).unwrap()
+    let preview = preview_upstream_profile(root).unwrap();
+    library.import_upstream_profile(root, &preview).unwrap()
 }
 
 fn find<'a>(items: &'a [PreviewItem], origin: &str) -> Option<&'a PreviewItem> {
@@ -79,7 +79,7 @@ fn supported_settings_carry_over_and_mercury_keeps_its_own_choices() {
     );
 
     let config =
-        find(&report.pending, "hermes:file:config.yaml").expect("config.yaml needs a look");
+        find(&report.pending, "upstream:file:config.yaml").expect("config.yaml needs a look");
     assert!(config.reason.contains("Applied timezone, max_turns, approval_mode, checkpoints_enabled, checkpoint_max_snapshots, memory_char_limit"), "{}", config.reason);
     assert!(
         config
@@ -98,16 +98,16 @@ fn supported_settings_carry_over_and_mercury_keeps_its_own_choices() {
         "a null setting is not a choice: {}",
         config.reason
     );
-    let model = find(&report.pending, "hermes:setting:model").unwrap();
+    let model = find(&report.pending, "upstream:setting:model").unwrap();
     assert_eq!(
         model.reason,
-        "Hermes used fixture-model through fixture-cloud and 2 fallback providers. Sign-ins do not move, so choose the provider and model in Mercury and sign in there"
+        "upstream used fixture-model through fixture-cloud and 2 fallback providers. Sign-ins do not move, so choose the provider and model in Mercury and sign in there"
     );
 
     // A second import changes nothing and has nothing to apply.
     let again = import(&library, &fixture.root);
     assert_eq!(ProfileSettings::load(library.root()).unwrap(), settings);
-    let config = find(&again.pending, "hermes:file:config.yaml").unwrap();
+    let config = find(&again.pending, "upstream:file:config.yaml").unwrap();
     assert!(!config.reason.contains("Applied"), "{}", config.reason);
 }
 
@@ -122,18 +122,18 @@ fn a_plain_config_is_applied_and_its_model_named() {
     let directory = tempfile::tempdir().unwrap();
     let library = Library::open(directory.path().join("mercury")).unwrap();
     let report = import(&library, &fixture.root);
-    let config = find(&report.copied, "hermes:file:config.yaml").expect("nothing needs a look");
+    let config = find(&report.copied, "upstream:file:config.yaml").expect("nothing needs a look");
     assert_eq!(config.reason, "Applied timezone");
     assert!(
-        find(&report.pending, "hermes:setting:model")
+        find(&report.pending, "upstream:setting:model")
             .unwrap()
             .reason
-            .starts_with("Hermes used plain-model and 1 fallback provider. ")
+            .starts_with("upstream used plain-model and 1 fallback provider. ")
     );
 
     let again = import(&library, &fixture.root);
     assert_eq!(
-        find(&again.copied, "hermes:file:config.yaml")
+        find(&again.copied, "upstream:file:config.yaml")
             .unwrap()
             .reason,
         "Every supported setting already matches"
@@ -146,7 +146,7 @@ fn a_plain_config_is_applied_and_its_model_named() {
     )
     .unwrap();
     let refused = import(&library, &fixture.root);
-    let config = find(&refused.pending, "hermes:file:config.yaml").unwrap();
+    let config = find(&refused.pending, "upstream:file:config.yaml").unwrap();
     assert!(
         config
             .reason
@@ -164,7 +164,7 @@ fn a_config_that_is_not_yaml_is_reported() {
     let library = Library::open(directory.path().join("mercury")).unwrap();
     let report = import(&library, &fixture.root);
     assert!(
-        find(&report.pending, "hermes:file:config.yaml")
+        find(&report.pending, "upstream:file:config.yaml")
             .unwrap()
             .reason
             .starts_with("config.yaml is not valid YAML")

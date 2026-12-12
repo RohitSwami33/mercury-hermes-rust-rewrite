@@ -1,29 +1,29 @@
 use crate::interaction_tests::{click_label, isolated_ui_test};
 use crate::*;
-use hermes_engine::managed_skills::{FileEdit, Operation, SkillAction, Store};
+use mercury_engine::managed_skills::{FileEdit, Operation, SkillAction, Store};
 use iced::Color;
 
 const SKILL: &str = "---\nname: release-notes\ndescription: House release notes.\n---\nStart with a one-line summary.";
 
-fn propose(app: &Hermes) -> Store {
+fn propose(app: &Mercury) -> Store {
     let store = Store::new(app.library.as_ref().unwrap().root());
     store.propose(vec![Operation { name: "release-notes".into(), action: SkillAction::Create, expected_revision: None,
         files: vec![FileEdit::Put { path: "SKILL.md".into(), content: SKILL.into() }] }]).unwrap();
     store
 }
 
-fn skills_page() -> Hermes {
-    let (mut app, _boot) = Hermes::new();
+fn skills_page() -> Mercury {
+    let (mut app, _boot) = Mercury::new();
     app.screen = Screen::Tools;
     app
 }
 
 /// Click a control on the Capabilities page and run what it sends.
-fn click(app: &mut Hermes, label: &str) {
+fn click(app: &mut Mercury, label: &str) {
     for message in click_label(capabilities::view(app), label) { let _ = app.update(message); }
 }
 
-fn page_text(app: &Hermes) -> String { crate::interaction_tests::element_texts(capabilities::view(app)).join("\n") }
+fn page_text(app: &Mercury) -> String { crate::interaction_tests::element_texts(capabilities::view(app)).join("\n") }
 
 #[test]
 fn refreshing_keeps_the_same_review_open_and_returns_a_replacement_to_the_shelf() {
@@ -241,7 +241,7 @@ fn a_remote_view_and_other_profile_do_not_show_local_review_choices() {
 
         app.connections.config.mode = connections::Mode::Local;
         let profile = app.library.as_ref().unwrap().create_profile("writing").unwrap();
-        app.library = Some(hermes_library::Library::open(&profile.path).unwrap());
+        app.library = Some(mercury_library::Library::open(&profile.path).unwrap());
         assert!(!page_text(&app).contains("Approve"));
         for message in actions { let _ = app.update(message); }
         assert_eq!(store.reviews().unwrap().len(), 1);
@@ -251,7 +251,7 @@ fn a_remote_view_and_other_profile_do_not_show_local_review_choices() {
 #[test]
 fn review_actions_only_work_on_the_skills_list() {
     isolated_ui_test(|| {
-        let open = |app: &mut Hermes| {
+        let open = |app: &mut Mercury| {
             let id = Store::new(app.library.as_ref().unwrap().root()).reviews().unwrap().remove(0).id;
             let _ = app.update(Message::Capability(capabilities::Action::Review(super::Action::Open(id))));
             super::is_open(app)

@@ -1,5 +1,5 @@
 use crate::{common::MediaKind, intake::Source};
-use hermes_gateway_core::messaging::{
+use mercury_gateway_core::messaging::{
     AttachmentRef, Control, DeliveryBody, DeliveryIntent, DeliveryPart, DeliveryResult, Effect,
     EffectDependency, EffectIdentity, EffectObservation, EffectOperation, GatewayError, Ingress,
     Message, PreparationFailure, Prompt, ProviderDeliveryState, ReceiptKind, Response, Room,
@@ -525,7 +525,7 @@ pub(crate) fn mime(artifact: &AttachmentRef) -> (MediaKind, &'static str) {
 pub(crate) fn retry(after: Duration) -> DeliveryResult {
     DeliveryResult::Retryable {
         after,
-        scope: hermes_gateway_core::messaging::RetryScope::Part,
+        scope: mercury_gateway_core::messaging::RetryScope::Part,
     }
 }
 

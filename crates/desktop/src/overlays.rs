@@ -4,8 +4,8 @@
 //!   conversation is listening ("capturing") or waiting ("detected").
 //! - **Desktop pet**: the hatchling egg (components/pet/pet-egg-sheet.png) in
 //!   its own window, reacting to the agent — bouncing while it works, a bubble
-//!   when it needs you or finishes. Drag it anywhere; click to bring Hermes up.
-use super::{Hermes, Message, ui};
+//!   when it needs you or finishes. Drag it anywhere; click to bring Mercury up.
+use super::{Mercury, Message, ui};
 use crate::appearance::text;
 use iced::{Alignment, Color, Element, Fill, Point, Size, Subscription, Task, widget::{column, container, image, mouse_area}, window};
 
@@ -34,21 +34,21 @@ fn frames() -> Vec<image::Handle> {
 }
 
 /// What the pet is doing, from the agent's live state.
-pub(super) fn mood(app: &Hermes) -> (&'static str, Option<&'static str>) {
+pub(super) fn mood(app: &Mercury) -> (&'static str, Option<&'static str>) {
     if !app.approvals.is_empty() { return ("waiting", Some("I need your OK")); }
     if app.running { return ("run", Some("Working on it…")); }
     if app.overlays.celebrate_until.is_some_and(|t| t > std::time::Instant::now()) { return ("jump", Some("Done!")); }
-    if app.history.turns.last().is_some_and(|t| matches!(t.status, hermes_engine::Status::Failed(_))) { return ("failed", Some("That didn't work")); }
+    if app.history.turns.last().is_some_and(|t| matches!(t.status, mercury_engine::Status::Failed(_))) { return ("failed", Some("That didn't work")); }
     ("idle", None)
 }
 
-pub(super) fn subscription(app: &Hermes) -> Subscription<Message> {
+pub(super) fn subscription(app: &Mercury) -> Subscription<Message> {
     if app.overlays.pet.is_none() { return Subscription::none(); }
     let ms = if app.running || !app.approvals.is_empty() || app.overlays.celebrate_until.is_some() { 200 } else { 900 };
     iced::time::every(std::time::Duration::from_millis(ms)).map(|_| Message::Overlay(Action::PetTick))
 }
 
-pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
+pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
     let state = &mut app.overlays;
     match action {
         Action::TogglePet if state.pet_on => { state.pet_on = false; state.pet.take().map_or_else(Task::none, window::close) }
@@ -69,7 +69,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         }
         Action::PetTick => {
             let turns = app.history.turns.len();
-            if !app.running && turns > state.last_turns && app.history.turns.last().is_some_and(|t| t.status == hermes_engine::Status::Complete) {
+            if !app.running && turns > state.last_turns && app.history.turns.last().is_some_and(|t| t.status == mercury_engine::Status::Complete) {
                 state.celebrate_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
             }
             state.last_turns = turns;
@@ -86,7 +86,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
 }
 
 /// Open the wake pill while a voice conversation runs, close it after.
-pub(super) fn sync_wake(app: &mut Hermes) -> Task<Message> {
+pub(super) fn sync_wake(app: &mut Mercury) -> Task<Message> {
     let want = app.voice.conversation;
     let state = &mut app.overlays;
     match (want, state.wake, state.wake_opening) {
@@ -103,7 +103,7 @@ pub(super) fn sync_wake(app: &mut Hermes) -> Task<Message> {
     }
 }
 
-pub(super) fn pet_view(app: &Hermes) -> Element<'_, Message> {
+pub(super) fn pet_view(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark);
     let state = &app.overlays;
     let (mood, bubble) = mood(app);
@@ -125,10 +125,10 @@ pub(super) fn pet_view(app: &Hermes) -> Element<'_, Message> {
     mouse_area(body).on_press(Message::Overlay(Action::PetDrag)).on_double_click(Message::Overlay(Action::PetClick)).into()
 }
 
-pub(super) fn wake_view(app: &Hermes) -> Element<'_, Message> {
+pub(super) fn wake_view(app: &Mercury) -> Element<'_, Message> {
     let capturing = app.voice.recording;
     let glow = Color::from_rgba8(124, 58, 237, if capturing { 0.85 } else { 0.55 });
-    container(container(text(if capturing { "Listening" } else { "Hermes" }).size(12).color(Color::WHITE)).center(Fill)
+    container(container(text(if capturing { "Listening" } else { "Mercury" }).size(12).color(Color::WHITE)).center(Fill)
         .style(move |_| container::Style { background: Some(glow.into()), border: iced::Border { radius: 999.0.into(), width: 1.0, color: Color::from_rgba8(216, 180, 254, 0.82) }, ..Default::default() }))
         .padding(4).width(Fill).height(Fill).into()
 }

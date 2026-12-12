@@ -2,7 +2,7 @@ Visual Studio Code Codicons
 Copyright (c) Microsoft Corporation.
 
 Original unmodified codicon.ttf from @vscode/codicons version 0.0.45, the
-exact version pinned by the official Hermes Desktop source.
+exact version pinned by the official upstream desktop source.
 Package URL: https://registry.npmjs.org/@vscode/codicons/-/codicons-0.0.45.tgz
 Source: https://github.com/microsoft/vscode-codicons
 Pinned package integrity from the upstream pnpm-lock.yaml:

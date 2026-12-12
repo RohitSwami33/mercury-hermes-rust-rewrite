@@ -42,7 +42,7 @@ pub unsafe fn capture_report_environment(gateway_role: bool) {
 
 pub(super) fn start(shared: &Arc<Shared>, root: &Path) {
     let Some(target) = LAUNCH.get() else { return };
-    if hermes_library::profiles::name_for_home(root) != "default" {
+    if mercury_library::profiles::name_for_home(root) != "default" {
         return;
     }
     let Some(leases) = lease_dir() else { return };

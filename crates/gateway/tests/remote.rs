@@ -1,6 +1,6 @@
 mod support;
 
-use hermes_gateway::client::{ClientOptions, GatewayClient};
+use mercury_gateway::client::{ClientOptions, GatewayClient};
 use reqwest::StatusCode;
 use serde_json::json;
 use std::{
@@ -23,7 +23,7 @@ impl Drop for Process {
 }
 
 fn command(root: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_hermes-gateway"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mercury-gateway"));
     command
         .args([
             "gateway",
@@ -34,15 +34,15 @@ fn command(root: &Path) -> Command {
             "--data-dir",
         ])
         .arg(root)
-        .env("HERMES_RUST_BASE_URL", "http://127.0.0.1:1/v1")
-        .env("HERMES_RUST_MODEL", "remote-test")
-        .env_remove("HERMES_RUST_API_KEY")
-        .env_remove("HERMES_RUST_GATEWAY_TOKEN")
-        .env_remove("HERMES_DASHBOARD_PUBLIC_URL")
-        .env_remove("HERMES_DASHBOARD_SESSION_TOKEN")
-        .env_remove("HERMES_DASHBOARD_BASIC_AUTH_USERNAME")
-        .env_remove("HERMES_DASHBOARD_BASIC_AUTH_PASSWORD")
-        .env_remove("HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH")
+        .env("MERCURY_BASE_URL", "http://127.0.0.1:1/v1")
+        .env("MERCURY_MODEL", "remote-test")
+        .env_remove("MERCURY_API_KEY")
+        .env_remove("MERCURY_GATEWAY_SERVER_TOKEN")
+        .env_remove("MERCURY_DASHBOARD_PUBLIC_URL")
+        .env_remove("MERCURY_DASHBOARD_SESSION_TOKEN")
+        .env_remove("MERCURY_DASHBOARD_BASIC_AUTH_USERNAME")
+        .env_remove("MERCURY_DASHBOARD_BASIC_AUTH_PASSWORD")
+        .env_remove("MERCURY_DASHBOARD_BASIC_AUTH_PASSWORD_HASH")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -123,6 +123,42 @@ fn authority(ip: IpAddr, port: u16) -> String {
 }
 
 #[test]
+fn client_prefers_flags_and_rejects_invalid_canonical_settings() {
+    use mercury_engine::environment::legacy;
+    let url = "MERCURY_GATEWAY_URL";
+    let token = "MERCURY_GATEWAY_TOKEN";
+    let dashboard = "MERCURY_DASHBOARD_SESSION_TOKEN";
+    let mut client = Command::new(env!("CARGO_BIN_EXE_mercury-gateway"));
+    client.arg("client")
+        .env_remove(dashboard)
+        .env_remove(legacy(dashboard).unwrap())
+        .env(legacy(url).unwrap(), "http://127.0.0.1:1")
+        .env(url, " ")
+        .env(legacy(token).unwrap(), TOKEN)
+        .env(token, " ");
+    failed(&mut client, "mercury_gateway_url must not be empty");
+    client.env_remove(url);
+    failed(&mut client, "mercury_gateway_token must not be empty");
+    let root = TempDir::new().unwrap();
+    client.env(url, " ").args(["--url", "http://127.0.0.1:1", "--token-file"])
+        .arg(root.path().join("absent"));
+    failed(&mut client, "could not read gateway token file");
+}
+
+#[test]
+fn malformed_provider_setting_never_falls_back_to_the_legacy_value() {
+    let home = TempDir::new().unwrap();
+    let (cert, key) = tls_material(home.path(), IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    let key_name = "MERCURY_BASE_URL";
+    failed(
+        remote_command(home.path(), &cert, &key)
+            .env(mercury_engine::environment::legacy(key_name).unwrap(), "http://127.0.0.1:1")
+            .env(key_name, "invalid"),
+        "invalid mercury_base_url",
+    );
+}
+
+#[test]
 fn a_non_loopback_host_requires_allow_remote() {
     let home = TempDir::new().unwrap();
     failed(
@@ -156,7 +192,7 @@ fn remote_mode_rejects_a_short_deployment_token() {
     let (cert, key) = tls_material(home.path(), IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
     failed(
         remote_command(home.path(), &cert, &key)
-            .env("HERMES_DASHBOARD_SESSION_TOKEN", "short-token"),
+            .env("MERCURY_DASHBOARD_SESSION_TOKEN", "short-token"),
         "remote mode requires",
     );
 }
@@ -168,7 +204,7 @@ async fn remote_mode_serves_loopback_owners_and_keeps_the_local_token_local() {
     let (cert, key) = tls_material(home.path(), ip);
     let _process = Process(
         remote_command(home.path(), &cert, &key)
-            .env("HERMES_DASHBOARD_SESSION_TOKEN", TOKEN)
+            .env("MERCURY_DASHBOARD_SESSION_TOKEN", TOKEN)
             .spawn()
             .unwrap(),
     );
@@ -220,7 +256,7 @@ async fn remote_mode_authenticates_remote_peers_with_the_deployment_token() {
     let (cert, key) = tls_material(home.path(), ip);
     let _process = Process(
         remote_command(home.path(), &cert, &key)
-            .env("HERMES_DASHBOARD_SESSION_TOKEN", TOKEN)
+            .env("MERCURY_DASHBOARD_SESSION_TOKEN", TOKEN)
             .spawn()
             .unwrap(),
     );
@@ -294,7 +330,7 @@ async fn a_probed_certificate_can_be_pinned_and_a_changed_pin_is_refused() {
     let (cert, key) = tls_material(home.path(), ip);
     let _process = Process(
         remote_command(home.path(), &cert, &key)
-            .env("HERMES_DASHBOARD_SESSION_TOKEN", TOKEN)
+            .env("MERCURY_DASHBOARD_SESSION_TOKEN", TOKEN)
             .spawn()
             .unwrap(),
     );
@@ -302,7 +338,7 @@ async fn a_probed_certificate_can_be_pinned_and_a_changed_pin_is_refused() {
     let remote = format!("https://{}", authority(ip, port(&owner.origin)));
 
     // Trust on first use: the same handshake the desktop prompt uses.
-    let certificate = hermes_gateway::client::probe_tls(&remote).await.unwrap();
+    let certificate = mercury_gateway::client::probe_tls(&remote).await.unwrap();
     assert_eq!(certificate.fingerprint.len(), 64);
     let pinned = GatewayClient::new(ClientOptions {
         heartbeat_interval: Duration::ZERO,
@@ -312,7 +348,7 @@ async fn a_probed_certificate_can_be_pinned_and_a_changed_pin_is_refused() {
     });
     pinned.connect_remote(&remote, TOKEN).await.unwrap();
     let reply = pinned.request("rpc.discover", json!({})).await.unwrap();
-    assert_eq!(reply["implementation"], "hermes-rust");
+    assert_eq!(reply["implementation"], "mercury");
     pinned.close();
 
     // A different pin cannot silently accept another certificate.
@@ -325,16 +361,16 @@ async fn a_probed_certificate_can_be_pinned_and_a_changed_pin_is_refused() {
     assert!(wrong.connect_remote(&remote, TOKEN).await.is_err());
 
     // The CLI accepts the probed certificate without a CA file.
-    let output = Command::new(env!("CARGO_BIN_EXE_hermes-gateway"))
+    let output = Command::new(env!("CARGO_BIN_EXE_mercury-gateway"))
         .args(["client", "--url", &remote, "--accept-cert", "--method", "rpc.discover"])
-        .env("HERMES_DASHBOARD_SESSION_TOKEN", TOKEN)
-        .env_remove("HERMES_GATEWAY_URL")
+        .env("MERCURY_DASHBOARD_SESSION_TOKEN", TOKEN)
+        .env_remove("MERCURY_GATEWAY_URL")
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("presented certificate SHA-256"));
-    assert!(stdout.contains("hermes-rust"));
+    assert!(stdout.contains("mercury"));
     owner.stop().await.unwrap();
 }
 
@@ -347,7 +383,7 @@ async fn remote_client_uses_the_deployment_token_and_requires_https() {
     let (cert, key) = tls_material(home.path(), ip);
     let _process = Process(
         remote_command(home.path(), &cert, &key)
-            .env("HERMES_DASHBOARD_SESSION_TOKEN", TOKEN)
+            .env("MERCURY_DASHBOARD_SESSION_TOKEN", TOKEN)
             .spawn()
             .unwrap(),
     );
@@ -363,7 +399,7 @@ async fn remote_client_uses_the_deployment_token_and_requires_https() {
         .request("rpc.discover", json!({}))
         .await
         .unwrap();
-    assert_eq!(reply["implementation"], "hermes-rust");
+    assert_eq!(reply["implementation"], "mercury");
     assert!(
         reply["methods"]
             .as_array()
@@ -380,12 +416,12 @@ async fn remote_client_uses_the_deployment_token_and_requires_https() {
             .is_err()
     );
 
-    let output = Command::new(env!("CARGO_BIN_EXE_hermes-gateway"))
+    let output = Command::new(env!("CARGO_BIN_EXE_mercury-gateway"))
         .args(["client", "--url", &remote, "--tls-ca"])
         .arg(&cert)
         .args(["--method", "rpc.discover"])
-        .env("HERMES_DASHBOARD_SESSION_TOKEN", TOKEN)
-        .env_remove("HERMES_GATEWAY_URL")
+        .env("MERCURY_DASHBOARD_SESSION_TOKEN", TOKEN)
+        .env_remove("MERCURY_GATEWAY_URL")
         .output()
         .unwrap();
     assert!(
@@ -394,13 +430,13 @@ async fn remote_client_uses_the_deployment_token_and_requires_https() {
         String::from_utf8_lossy(&output.stderr)
     );
     let cli: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(cli["implementation"], "hermes-rust");
+    assert_eq!(cli["implementation"], "mercury");
 
     // Without the private CA, the self-signed certificate is rejected.
-    let untrusted = Command::new(env!("CARGO_BIN_EXE_hermes-gateway"))
+    let untrusted = Command::new(env!("CARGO_BIN_EXE_mercury-gateway"))
         .args(["client", "--url", &remote, "--method", "rpc.discover"])
-        .env("HERMES_DASHBOARD_SESSION_TOKEN", TOKEN)
-        .env_remove("HERMES_GATEWAY_URL")
+        .env("MERCURY_DASHBOARD_SESSION_TOKEN", TOKEN)
+        .env_remove("MERCURY_GATEWAY_URL")
         .output()
         .unwrap();
     assert!(!untrusted.status.success());

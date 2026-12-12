@@ -50,5 +50,5 @@ jobs:
           $python = ./scripts/python-runtime.ps1
           "PYO3_PYTHON=$python" >> $env:GITHUB_ENV
           Split-Path $python >> $env:GITHUB_PATH
-      - run: cargo test --locked --workspace --features hermes-cliproxyapi-launcher/gateway --no-run
+      - run: cargo test --locked --workspace --features mercury-cliproxyapi-launcher/gateway --no-run
         shell: bash

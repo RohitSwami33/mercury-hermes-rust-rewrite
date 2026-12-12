@@ -1,7 +1,7 @@
 //! Which rows one page of a stored transcript holds, and the backward cursor stock clients
 //! follow to the page before it.
 //!
-//! Stock Hermes answers a `latest` read with `has_more` and `next_cursor`, and the client sends
+//! The stock gateway answers a `latest` read with `has_more` and `next_cursor`, and the client sends
 //! the cursor back as `before_cursor` to fetch the rows older than the page it already holds.
 //! A cursor identifies the oldest returned row by position and a fingerprint of its ID and
 //! content. Appends keep that row stable. Replacing it, switching profiles or views, or

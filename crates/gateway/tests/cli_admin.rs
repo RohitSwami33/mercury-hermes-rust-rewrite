@@ -1,8 +1,8 @@
 mod support;
 
 use axum::{Router, http::header, routing::post};
-use hermes_engine::settings::{MemoryProvider, ProfileSettings};
-use hermes_gateway::{
+use mercury_engine::settings::{MemoryProvider, ProfileSettings};
+use mercury_gateway::{
     client::{ClientError, GatewayClient},
     owner::OwnerConnection,
 };
@@ -15,7 +15,7 @@ use std::{
 };
 use tokio::{net::TcpListener, process::Command, sync::Notify, time::timeout};
 
-const BINARY: &str = env!("CARGO_BIN_EXE_hermes-gateway");
+const BINARY: &str = env!("CARGO_BIN_EXE_mercury-gateway");
 const DEADLINE: Duration = Duration::from_secs(10);
 
 struct OwnerProcess(Child);
@@ -40,19 +40,19 @@ async fn start_owner_with_endpoint(
     command
         .args(["gateway", "run", "--port", "0", "--data-dir"])
         .arg(home)
-        .env("HERMES_RUST_DATA_DIR", home)
-        .env("HERMES_RUST_BASE_URL", base_url)
+        .env("MERCURY_DATA_DIR", home)
+        .env("MERCURY_BASE_URL", base_url)
         .env("NO_PROXY", "127.0.0.1")
         .env("no_proxy", "127.0.0.1")
-        .env("HERMES_RUST_MODEL", "admin-fixture")
-        .env_remove("HERMES_RUST_API_KEY")
-        .env_remove("HERMES_RUST_PROVIDER_KIND")
-        .env_remove("HERMES_RUST_GATEWAY_TOKEN")
-        .env_remove("HERMES_DASHBOARD_PUBLIC_URL")
-        .env_remove("HERMES_DASHBOARD_BASIC_AUTH_USERNAME")
-        .env_remove("HERMES_DASHBOARD_BASIC_AUTH_PASSWORD")
-        .env_remove("HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH")
-        .env_remove("HERMES_DASHBOARD_SESSION_TOKEN")
+        .env("MERCURY_MODEL", "admin-fixture")
+        .env_remove("MERCURY_API_KEY")
+        .env_remove("MERCURY_PROVIDER_KIND")
+        .env_remove("MERCURY_GATEWAY_SERVER_TOKEN")
+        .env_remove("MERCURY_DASHBOARD_PUBLIC_URL")
+        .env_remove("MERCURY_DASHBOARD_BASIC_AUTH_USERNAME")
+        .env_remove("MERCURY_DASHBOARD_BASIC_AUTH_PASSWORD")
+        .env_remove("MERCURY_DASHBOARD_BASIC_AUTH_PASSWORD_HASH")
+        .env_remove("MERCURY_DASHBOARD_SESSION_TOKEN")
         .stdin(Stdio::null())
         .stdout(Stdio::null());
     if let Some(token_file) = token_file {

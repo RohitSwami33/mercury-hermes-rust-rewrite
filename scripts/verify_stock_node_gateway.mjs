@@ -1,5 +1,5 @@
 // Run with Node 24 against a built Rust gateway and a Git checkout containing
-// the pinned Hermes commit. The original TypeScript modules are not rewritten.
+// the pinned upstream commit. The original TypeScript modules are not rewritten.
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { randomBytes, scryptSync } from 'node:crypto'
@@ -23,7 +23,7 @@ if (!checkout || !executable) {
   process.exit(2)
 }
 const scratchParent = await realpath(tmpdir())
-const scratch = await mkdtemp(join(scratchParent, 'hermes-stock-node-'))
+const scratch = await mkdtemp(join(scratchParent, 'mercury-stock-node-'))
 const source = join(scratch, 'upstream')
 const profile = join(scratch, 'profile')
 const keyPath = join(scratch, 'fixture-key.pem')
@@ -124,11 +124,11 @@ try {
     Object.entries(process.env).filter(([name]) => launchEnvironment.has(name.toUpperCase()))
   )
   Object.assign(environment, {
-    HERMES_DASHBOARD_SESSION_TOKEN: deployment,
-    HERMES_DASHBOARD_PUBLIC_URL: origin,
-    HERMES_RUST_BASE_URL: 'http://127.0.0.1:' + model.address().port + '/v1',
-    HERMES_RUST_MODEL: 'fixture-stock-model',
-    HERMES_RUST_API_KEY: randomBytes(24).toString('base64url')
+    MERCURY_DASHBOARD_SESSION_TOKEN: deployment,
+    MERCURY_DASHBOARD_PUBLIC_URL: origin,
+    MERCURY_BASE_URL: 'http://127.0.0.1:' + model.address().port + '/v1',
+    MERCURY_MODEL: 'fixture-stock-model',
+    MERCURY_API_KEY: randomBytes(24).toString('base64url')
   })
   gateway = spawn(resolve(executable), ['gateway', 'run', '--port', '0', '--ephemeral-token', '--data-dir', profile], {
     env: environment, stdio: ['ignore', 'pipe', 'inherit']
@@ -231,6 +231,6 @@ try {
     await exited
   }
   assert.equal(dirname(scratch), scratchParent)
-  assert.ok(basename(scratch).startsWith('hermes-stock-node-'))
+  assert.ok(basename(scratch).startsWith('mercury-stock-node-'))
   await rm(scratch, { recursive: true, force: true, maxRetries: 3 })
 }

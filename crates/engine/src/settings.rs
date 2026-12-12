@@ -911,7 +911,7 @@ mod tool_result_preview_tests {
         let settings = ProfileSettings::default();
         let mut output = String::new();
         for i in 1..=2600 { output.push_str(&format!("compiling crate number {i}\n")); }
-        output.push_str("error: could not compile `mercury` (bin \"hermes-desktop\")\n");
+        output.push_str("error: could not compile `mercury` (bin \"mercury-desktop\")\n");
         let bounded = settings.bound_tool_result(terminal(&output, 1));
         assert!(bounded.len() <= settings.tool_output_bytes, "{} bytes exceeds {}", bounded.len(), settings.tool_output_bytes);
         let shown: Value = serde_json::from_str(&bounded).expect("the preview is one JSON result");
@@ -919,7 +919,7 @@ mod tool_result_preview_tests {
         assert_eq!(shown["session_id"], HANDLE, "the process handle survives the preview");
         let text = shown["output"].as_str().expect("visible output");
         assert!(text.starts_with("compiling crate number 1\n"), "the beginning is kept");
-        assert!(text.ends_with("error: could not compile `mercury` (bin \"hermes-desktop\")\n"),
+        assert!(text.ends_with("error: could not compile `mercury` (bin \"mercury-desktop\")\n"),
             "the diagnostic at the end is kept");
         let (head, omitted, marker, tail) = elision(text);
         assert!(output.starts_with(&head) && output.ends_with(&tail), "the ends are the command's own bytes");

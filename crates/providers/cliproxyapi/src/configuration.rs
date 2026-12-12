@@ -1,5 +1,5 @@
 //! Read the upstream plugin's profile settings and keep its key references local.
-use hermes_engine::{
+use mercury_engine::{
     CLIPROXYAPI, Config, ProviderKind,
     cliproxyapi::{
         BillingGateway, CatalogMetadataPreference, CliproxyApiOptions, GroupOverride,
@@ -84,7 +84,7 @@ fn variable(name: &str) -> bool {
 }
 
 fn environment(home: &Path) -> BTreeMap<String, String> {
-    hermes_engine::shell::dotenv_values(home)
+    mercury_engine::shell::dotenv_values(home)
 }
 
 fn text(value: &Value) -> Option<&str> {

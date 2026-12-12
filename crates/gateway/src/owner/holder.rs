@@ -69,7 +69,7 @@ pub(crate) async fn address_holder(home: &Path, bind: SocketAddr) -> Option<Addr
             continue;
         }
         return Some(AddressHolder {
-            profile: hermes_library::profiles::name_for_home(&candidate).to_owned(),
+            profile: mercury_library::profiles::name_for_home(&candidate).to_owned(),
             origin: owner.origin,
             state: owner.state,
             accepting_work: owner.accepting_work,
@@ -170,7 +170,7 @@ async fn probe(home: &Path) -> Option<Identity> {
     .ok()?
     .ok()??;
     let endpoint = &reply["endpoint"];
-    if endpoint["implementation"] != "hermes-rust"
+    if !super::native_endpoint(endpoint)
         || !super::same_profile(endpoint["profile_id"].as_str()?, &expected)
     {
         return None;
@@ -227,8 +227,8 @@ mod tests {
     use tokio::task::JoinHandle;
     use tokio_util::sync::CancellationToken;
 
-    fn provider() -> hermes_engine::Config {
-        hermes_engine::Config {
+    fn provider() -> mercury_engine::Config {
+        mercury_engine::Config {
             base_url: "http://127.0.0.1:1/v1".into(),
             model: "bind-diagnostics".into(),
             api_key: String::new(),
@@ -300,7 +300,7 @@ mod tests {
         let (gateway, _router) = crate::Gateway::build_profile(
             GatewayConfig::new(home, provider()),
             profile_id(home).unwrap(),
-            hermes_library::profiles::name_for_home(home).to_owned(),
+            mercury_library::profiles::name_for_home(home).to_owned(),
             lock,
             bound,
             mount.to_owned(),
@@ -356,7 +356,7 @@ mod tests {
         json!({
             "resolve_protocol": 1, "state": state, "accepting_work": state != "draining",
             "attachable": true, "update_fenced": false,
-            "endpoint": {"profile_id": profile_id(home).unwrap(), "implementation": "hermes-rust",
+            "endpoint": {"profile_id": profile_id(home).unwrap(), "implementation": "mercury",
                 "api_origin": origin},
         })
     }

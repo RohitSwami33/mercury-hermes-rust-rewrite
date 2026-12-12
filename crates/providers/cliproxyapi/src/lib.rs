@@ -12,7 +12,7 @@ mod tests;
 
 use anyhow::{Context, Result};
 use futures_util::future::BoxFuture;
-use hermes_engine::{
+use mercury_engine::{
     Config, ProviderKind,
     cliproxyapi::{CliproxyApiOptions, GroupOverride, Wire, root, url, valid_group},
     models::{Model, ModelMetadata as Metadata, ModelRoute, ProviderCatalog, read_catalog, register_cliproxyapi},
@@ -97,14 +97,14 @@ impl ProviderCatalog for CliProxyApi {
         configuration::status_enabled(profile)
     }
 
-    fn fallbacks(&self, profile: &std::path::Path) -> hermes_engine::fallback::ImportedFallbacks {
+    fn fallbacks(&self, profile: &std::path::Path) -> mercury_engine::fallback::ImportedFallbacks {
         configuration::fallbacks(profile)
     }
 
     fn endpoints(
         &self,
         profile: &std::path::Path,
-    ) -> Vec<hermes_engine::models::ConfiguredEndpoint> {
+    ) -> Vec<mercury_engine::models::ConfiguredEndpoint> {
         configuration::endpoints(profile)
     }
 

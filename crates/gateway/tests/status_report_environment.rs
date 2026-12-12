@@ -11,7 +11,7 @@ fn main() {
         Ok(role @ ("gateway" | "desktop")) => {
             assert!(std::env::var_os(STAMP).is_some());
             // SAFETY: no threads have started in this fresh test process.
-            unsafe { hermes_gateway::capture_report_environment(role == "gateway") };
+            unsafe { mercury_gateway::capture_report_environment(role == "gateway") };
             assert!(
                 Command::new(exe)
                     .env(ROLE, "worker")

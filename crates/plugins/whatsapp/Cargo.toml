@@ -1,5 +1,5 @@
 [package]
-name = "hermes-whatsapp-plugin"
+name = "mercury-whatsapp-plugin"
 version.workspace = true
 edition.workspace = true
 publish = false
@@ -11,8 +11,8 @@ test-support = []
 anyhow.workspace = true
 base64 = "0.22"
 futures-util = "0.3"
-hermes-engine = { path = "../../engine" }
-hermes-gateway-core = { path = "../../gateway/core", features = ["voice-codec"] }
+mercury-engine = { path = "../../engine" }
+mercury-gateway-core = { path = "../../gateway/core", features = ["voice-codec"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "stream"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
@@ -25,5 +25,5 @@ unicode-segmentation = "1"
 
 [dev-dependencies]
 axum = "0.8"
-hermes-gateway-core = { path = "../../gateway/core", features = ["test-support"] }
+mercury-gateway-core = { path = "../../gateway/core", features = ["test-support"] }
 ring = "0.17"

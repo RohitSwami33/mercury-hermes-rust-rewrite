@@ -548,7 +548,7 @@ fn an_activation_the_backend_cannot_serve_still_resumes() {
 fn a_backend_that_lacks_a_method_says_so_by_code_or_by_message() {
     let rpc = |code: Option<i64>, message: &str| ClientError::Rpc { code, message: message.into(), data: Value::Null };
     assert!(unknown_method(&rpc(Some(-32601), "no such method")), "the JSON-RPC code alone");
-    assert!(unknown_method(&rpc(Some(4001), "unknown method: session.activate - not available on this Hermes backend")),
+    assert!(unknown_method(&rpc(Some(4001), "unknown method: session.activate - not available on this Mercury backend")),
         "this backend's own wording alone");
     assert!(!unknown_method(&rpc(Some(4007), "session not found")));
     assert!(!unknown_method(&ClientError::Timeout));
@@ -1029,19 +1029,19 @@ fn typed_audiences_never_put_roster_or_retired_chats_in_general() {
     let retired=json!({"project_id":null,"audience":{"kind":"retired"}});
     assert!(in_project_scope(&general,None)); assert!(in_project_scope(&project,Some("p1")));
     for row in [&bot,&group,&retired,&json!({"project_id":null})] {assert!(!in_project_scope(row,None));}
-    let expected=hermes_library::RosterAudience::Bot{registration_id:"b1".into(),profile_name:"ada".into()};
+    let expected=mercury_library::RosterAudience::Bot{registration_id:"b1".into(),profile_name:"ada".into()};
     assert!(snapshot_in_scope(&bot,None,Some(&expected),true));
     assert!(!snapshot_in_scope(&group,None,Some(&expected),true));
     assert!(!snapshot_in_scope(&json!({}),None,Some(&expected),false));
 }
 
 #[tokio::test]
-#[ignore = "requires HERMES_TEST_GATEWAY_EXE pointing at the bundled gateway worker"]
+#[ignore = "requires MERCURY_TEST_GATEWAY_EXE pointing at the bundled gateway worker"]
 async fn real_gateway_roster_opens_typed_bot_and_group_chats() {
     struct Worker(std::process::Child);
     impl Drop for Worker { fn drop(&mut self) {let _=self.0.kill();let _=self.0.wait();} }
     let home=tempfile::tempdir().unwrap();
-    let library=hermes_library::Library::open(home.path()).unwrap();
+    let library=mercury_library::Library::open(home.path()).unwrap();
     let a=library.create_bot("Ada", "", "", "").unwrap();
     let b=library.create_bot("Bo", "", "", "").unwrap();
     let a_id=library.bot_registration(&a.name).unwrap();
@@ -1049,23 +1049,23 @@ async fn real_gateway_roster_opens_typed_bot_and_group_chats() {
     let workspace=home.path().join("project"); std::fs::create_dir(&workspace).unwrap();
     let project=library.add_project(&workspace).unwrap();
     let provider = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), ..Default::default() };
-    let executable=std::env::var_os("HERMES_TEST_GATEWAY_EXE").expect("set HERMES_TEST_GATEWAY_EXE");
+    let executable=std::env::var_os("MERCURY_TEST_GATEWAY_EXE").expect("set MERCURY_TEST_GATEWAY_EXE");
     let mut command=std::process::Command::new(executable);
     command.args(["gateway","run","--ephemeral-token","--port","0","--data-dir"]).arg(home.path())
-        .env("HERMES_HOME",home.path().join("stock-home")).env("HERMES_RUST_BASE_URL","http://127.0.0.1:1/v1").env("HERMES_RUST_MODEL","fixture")
-        .env_remove("HERMES_RUST_API_KEY").env_remove("OPENAI_API_KEY").env_remove("OPENROUTER_API_KEY").env_remove("ANTHROPIC_API_KEY")
+        .env("HERMES_HOME",home.path().join("stock-home")).env("MERCURY_BASE_URL","http://127.0.0.1:1/v1").env("MERCURY_MODEL","fixture")
+        .env_remove("MERCURY_API_KEY").env_remove("OPENAI_API_KEY").env_remove("OPENROUTER_API_KEY").env_remove("ANTHROPIC_API_KEY")
         .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     #[cfg(windows)] {use std::os::windows::process::CommandExt;command.creation_flags(0x08000000);}
     let _worker=Worker(command.spawn().unwrap());
     let deadline=tokio::time::Instant::now()+Duration::from_secs(15);
-    loop {if hermes_gateway::owner::discover(home.path()).await.unwrap().is_some(){break;} assert!(tokio::time::Instant::now()<deadline,"gateway did not start");tokio::time::sleep(Duration::from_millis(50)).await;}
+    loop {if mercury_gateway::owner::discover(home.path()).await.unwrap().is_some(){break;} assert!(tokio::time::Instant::now()<deadline,"gateway did not start");tokio::time::sleep(Duration::from_millis(50)).await;}
     let conn=Connection::new(home.path().to_owned(),Route::Local,provider);
     let bots=conn.request("bots.list",json!({})).await.unwrap();
     assert!(bots["bots"].as_array().unwrap().iter().any(|row|row["id"]==a_id));
     let opened=conn.request("bots.open",json!({"bot_id":a_id})).await.unwrap();
     let bot_session=opened["session_id"].as_str().unwrap();
     let bot=conn.request("session.resume",json!({"session_id":bot_session})).await.unwrap();
-    let expected=hermes_library::RosterAudience::Bot{registration_id:a_id.clone(),profile_name:a.name};
+    let expected=mercury_library::RosterAudience::Bot{registration_id:a_id.clone(),profile_name:a.name};
     assert!(snapshot_in_scope(&bot,None,Some(&expected),true));
     let group=conn.request("groups.create",json!({"name":"Research","members":[a_id,b_id]})).await.unwrap();
     let group_id=group["group"]["id"].as_str().unwrap().to_owned();
@@ -1076,7 +1076,7 @@ async fn real_gateway_roster_opens_typed_bot_and_group_chats() {
     let opened=conn.request("groups.open",json!({"group_id":group_id})).await.unwrap();
     let group_session=opened["session_id"].as_str().unwrap();
     let snapshot=conn.request("session.resume",json!({"session_id":group_session})).await.unwrap();
-    let audience=hermes_library::RosterAudience::Group{group_id:group_id.clone()};
+    let audience=mercury_library::RosterAudience::Group{group_id:group_id.clone()};
     assert!(snapshot_in_scope(&snapshot,None,Some(&audience),true));
     let general=conn.request("session.create",json!({"source":"gui","title":"General"})).await.unwrap();
     let project_chat=conn.request("session.create",json!({"source":"gui","title":"Project","project_id":project.id})).await.unwrap();

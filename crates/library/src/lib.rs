@@ -1,7 +1,7 @@
-//! Durable native conversation catalog and explicit, read-only Hermes history import.
+//! Durable native conversation catalog and explicit, read-only upstream history import.
 //!
 //! The catalog never holds an engine conversation lock. Callers open the directory
-//! returned by [`Library::session_dir`] with `hermes_engine::Session` and call
+//! returned by [`Library::session_dir`] with `mercury_engine::Session` and call
 //! [`Library::touch_session`] after a turn to refresh its title and activity time.
 mod bots;
 mod branches;
@@ -14,8 +14,8 @@ mod lifecycle;
 mod native_backup;
 
 pub use import::{
-    Disposition, HermesArchive, HermesHistory, HermesMessage, HermesSession, ImportPreview,
-    ImportReport, PreviewItem, PreviewKind, ProfileImportReport, preview_hermes_profile,
+    Disposition, UpstreamArchive, UpstreamHistory, UpstreamMessage, UpstreamSession, ImportPreview,
+    ImportReport, PreviewItem, PreviewKind, ProfileImportReport, preview_upstream_profile, upstream_archive_path,
 };
 pub use branches::BranchOrigin;
 pub use bots::{Bot, BotDeletion, Group, RegisteredBot, RosterAudience, BOT_CHAT_TITLE};
@@ -25,7 +25,7 @@ pub use native_backup::{NativeBackupPlan, NativeBackupSummary, NativeRestoreRepo
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{SecondsFormat, Utc};
 use fs2::FileExt;
-use hermes_engine::{History, db};
+use mercury_engine::{History, db};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -54,7 +54,8 @@ pub enum SessionSource {
     Native,
     /// A copy of the pre-catalog Rust conversation, preserving its original file.
     LegacyRust,
-    Hermes {
+    #[serde(alias = "hermes")]
+    Upstream {
         database: PathBuf,
         session_id: String,
         imported_at: String,
@@ -184,7 +185,7 @@ pub struct Library {
 
 impl Library {
     pub fn open_default() -> Result<Self> {
-        Self::open(hermes_engine::Session::default_dir()?)
+        Self::open(mercury_engine::Session::default_dir()?)
     }
 
     pub fn open(root: impl AsRef<Path>) -> Result<Self> { Self::open_holding(root, None) }
@@ -225,7 +226,7 @@ impl Library {
     pub(crate) fn open_holding(root: impl AsRef<Path>, held: Option<&std::fs::File>) -> Result<Self> {
         let root = Self::resolved_for_check(&std::path::absolute(root.as_ref())?)?;
         if held.is_none()
-            && hermes_engine::profile_home::is_named_home(&root)
+            && mercury_engine::profile_home::is_named_home(&root)
             && let Ok(Some(library)) = Self::open_ready_named(&root)
         {
             return Ok(library);
@@ -249,7 +250,7 @@ impl Library {
             // transcript. The old conversation and lock file remain untouched.
             if catalog.sessions.is_empty() && !library.has_catalog()? {
                 // Read as that build did, with the newest streamed response from its checkpoint.
-                let original = hermes_engine::read_original_conversation(&library.root)
+                let original = mercury_engine::read_original_conversation(&library.root)
                     .context("Could not read the original Rust conversation for catalog migration")?;
                 if let Some(history) = original {
                     let mut record = library.new_record(
@@ -261,9 +262,9 @@ impl Library {
                     // Attachments are stored beside their conversation. Copied and checked first,
                     // so the chat is never published without them; the originals stay in place.
                     let copied = history.turns.iter().flat_map(|turn| &turn.attachments).try_for_each(|file| {
-                        hermes_engine::Attachment::capture_bytes(&directory, file.name.clone(), &file.data(&library.root)?).map(|_| ())
+                        mercury_engine::Attachment::capture_bytes(&directory, file.name.clone(), &file.data(&library.root)?).map(|_| ())
                     });
-                    if let Err(error) = copied.and_then(|()| hermes_engine::create_conversation(&directory, &history)) {
+                    if let Err(error) = copied.and_then(|()| mercury_engine::create_conversation(&directory, &history)) {
                         let _ = fs::remove_dir_all(&directory);
                         return Err(error);
                     }
@@ -278,7 +279,7 @@ impl Library {
             for record in &mut catalog.sessions {
                 if record.last_active.is_some() { continue; }
                 let has_turns = match record.source {
-                    SessionSource::Native => hermes_engine::conversation_turns(&library.root.join("sessions").join(&record.id))
+                    SessionSource::Native => mercury_engine::conversation_turns(&library.root.join("sessions").join(&record.id))
                         .is_ok_and(|turns| turns > 0),
                     _ => migrating,
                 };
@@ -307,7 +308,7 @@ impl Library {
     fn open_ready_named(root: &Path) -> Result<Option<Self>> {
         Self::refuse_incomplete_deletion(root)?;
         if !fs::symlink_metadata(root.join("sessions"))?.file_type().is_dir() { return Ok(None) }
-        let Some(identity) = hermes_engine::profile_home::identity(root)? else { return Ok(None) };
+        let Some(identity) = mercury_engine::profile_home::identity(root)? else { return Ok(None) };
         let Some(mut db) = db::open_current_read_only(root)? else { return Ok(None) };
         let Some(document) = db::read_document(&mut db, CATALOG)? else { return Ok(None) };
         let catalog = Catalog::from_document(&document)?;
@@ -323,7 +324,7 @@ impl Library {
         for record in &catalog.sessions {
             let Ok(directory) = library.checked_directory(&record.id) else { continue };
             if record.last_active.is_none() && matches!(record.source, SessionSource::Native)
-                && hermes_engine::conversation_may_have_turns(&db, &directory)?
+                && mercury_engine::conversation_may_have_turns(&db, &directory)?
             {
                 return Ok(None);
             }
@@ -334,7 +335,7 @@ impl Library {
             }
         }
         Self::refuse_incomplete_deletion(root)?;
-        let current = hermes_engine::profile_home::identity(root)?;
+        let current = mercury_engine::profile_home::identity(root)?;
         Ok((current == library.identity).then_some(library))
     }
 
@@ -439,7 +440,7 @@ impl Library {
                 return Ok(self.summary(existing));
             }
             let source_dir = self.checked_directory(source_id)?;
-            let (mut history, _) = hermes_engine::saved_conversation(&source_dir)?
+            let (mut history, _) = mercury_engine::saved_conversation(&source_dir)?
                 .context("nothing to branch — send a message first")?;
             history.turns.retain(|turn| {
                 !turn.prompt.trim().is_empty()
@@ -490,14 +491,14 @@ impl Library {
                 .iter()
                 .flat_map(|turn| &turn.attachments)
                 .try_for_each(|file| {
-                    hermes_engine::Attachment::capture_bytes(
+                    mercury_engine::Attachment::capture_bytes(
                         &directory,
                         file.name.clone(),
                         &file.data(&source_dir)?,
                     )
                     .map(|_| ())
                 })
-                .and_then(|()| hermes_engine::create_conversation(&directory, &history));
+                .and_then(|()| mercury_engine::create_conversation(&directory, &history));
             if let Err(error) = secured {
                 let _ = fs::remove_dir_all(&directory);
                 return Err(error);
@@ -525,8 +526,8 @@ impl Library {
             if request_key.is_none() && title.is_none() && let Some(existing) = catalog.sessions.iter().find(|record| {
                 record.last_active.is_none() && record.bot.is_none() && matches!(record.source, SessionSource::Native) && !record.archived && !record.pinned
                     && record.title == "New chat" && record.project_id.as_deref() == project_id
-                    && hermes_engine::has_conversation(&self.root.join("sessions").join(&record.id)).unwrap_or(false)
-                    && hermes_engine::conversation_turns(&self.root.join("sessions").join(&record.id)).is_ok_and(|turns| turns == 0)
+                    && mercury_engine::has_conversation(&self.root.join("sessions").join(&record.id)).unwrap_or(false)
+                    && mercury_engine::conversation_turns(&self.root.join("sessions").join(&record.id)).is_ok_and(|turns| turns == 0)
             }) {
                 let summary = self.summary(existing);
                 catalog.active_session = Some(existing.id.clone());
@@ -553,7 +554,7 @@ impl Library {
             };
             let summary = self.summary(&record);
             initialize(&summary, workspace.as_deref())?;
-            if !hermes_engine::has_conversation(&directory)? { hermes_engine::create_conversation(&directory, &History::default())?; }
+            if !mercury_engine::has_conversation(&directory)? { mercury_engine::create_conversation(&directory, &History::default())?; }
             if activate {
                 catalog.active_session = Some(record.id.clone());
                 catalog.selected_project = record.project_id.clone();
@@ -581,7 +582,7 @@ impl Library {
     pub fn touch_session(&self, id: &str) -> Result<SessionSummary> {
         self.with_catalog(true, |catalog| {
             let session = find_session_mut(catalog, id)?;
-            let (history, _) = hermes_engine::saved_conversation(&self.checked_directory(id)?)?
+            let (history, _) = mercury_engine::saved_conversation(&self.checked_directory(id)?)?
                 .context("Could not refresh the conversation title")?;
             if session.title == "New chat" && let Some(title) = title_from_history(&history) {
                 session.title = title;
@@ -734,7 +735,7 @@ impl Library {
 
     /// Materialize the default workspace before preparing a new session.
     pub fn default_project(&self) -> Result<Option<Project>> {
-        hermes_engine::settings::ProfileSettings::load(&self.root)?.default_directory
+        mercury_engine::settings::ProfileSettings::load(&self.root)?.default_directory
             .map(|path| self.add_project(&path)).transpose()
     }
 
@@ -840,6 +841,15 @@ impl Library {
         let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(self.root.join("library.lock"))?;
         lock.lock_exclusive().context("Could not lock the native conversation catalog")?;
         f()
+    }
+
+    /// Validate an offline profile copy before publishing a native root move.
+    pub fn validate_staged_catalog(root: &Path) -> Result<()> {
+        if root.join(db::FILE).try_exists()? || root.join("library.json").try_exists()? {
+            let library = Self { root: root.to_owned(), identity: None };
+            library.with_catalog(false, |_| Ok(()))?;
+        }
+        Ok(())
     }
 
     fn with_catalog<T>(&self, save: bool, f: impl FnOnce(&mut Catalog) -> Result<T>) -> Result<T> {

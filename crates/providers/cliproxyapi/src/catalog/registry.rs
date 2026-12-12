@@ -1,6 +1,6 @@
 //! Optional public model metadata. This client never receives a CPA or billing key.
 use super::{Metadata, efforts, number, read};
-use hermes_engine::cliproxyapi::{CatalogMetadataPreference, CliproxyApiOptions, valid_group};
+use mercury_engine::cliproxyapi::{CatalogMetadataPreference, CliproxyApiOptions, valid_group};
 use reqwest::{Client, RequestBuilder};
 use serde_json::{Map, Value};
 use std::{

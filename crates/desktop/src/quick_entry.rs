@@ -2,7 +2,7 @@
 //! mini window, ⌘⇧Space (Ctrl+Shift+Space elsewhere) from any app. One input
 //! plus a session target, nothing else: Enter sends and hides, an empty Enter
 //! does nothing, Escape or clicking away dismisses without sending.
-use super::{Hermes, Message, ui};
+use super::{Mercury, Message, ui};
 use crate::appearance::text;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::{Code, HotKey, Modifiers}};
 use iced::{Alignment, Element, Fill, Size, Subscription, Task, widget::{Space, column, container, pick_list, row, text_input}, window};
@@ -44,7 +44,7 @@ pub(super) struct Retry {
     pub submission: Option<(String, serde_json::Value)>,
 }
 
-/// The hotkey arrives while another app is in front: bring Hermes forward so
+/// The hotkey arrives while another app is in front: bring Mercury forward so
 /// the capture window takes keyboard focus.
 pub(super) fn activate_app() {
     #[cfg(target_os = "macos")]
@@ -87,12 +87,12 @@ impl State {
     }
 }
 
-fn close(app: &mut Hermes) -> Task<Message> {
+fn close(app: &mut Mercury) -> Task<Message> {
     app.quick_entry.text.clear();
     app.quick_entry.window.take().map_or_else(Task::none, window::close)
 }
 
-pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
+pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
     match action {
         Action::Hotkey if app.quick_entry.window.is_some() => close(app),
         Action::Hotkey => {
@@ -156,16 +156,16 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
     }
 }
 
-pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
+pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark);
     let state = &app.quick_entry;
     let target = state.target.unwrap_or(if app.current.is_some() { Target::Current } else { Target::NewChat });
-    let input = text_input("Ask Hermes anything…", &state.text).id(INPUT).on_input(|v| Message::QuickEntry(Action::Text(v)))
+    let input = text_input("Ask Mercury anything…", &state.text).id(INPUT).on_input(|v| Message::QuickEntry(Action::Text(v)))
         .on_submit(Message::QuickEntry(Action::Submit)).size(17).padding([10, 12]).width(Fill);
     let hint = if app.chat.held.applying {
         "Applying chat settings — wait before sending"
     } else if app.running || app.chat.submitting {
-        "Hermes is replying — wait for it to finish"
+        "Mercury is replying — wait for it to finish"
     } else {
         "Enter to send · Esc to dismiss"
     };
@@ -182,10 +182,10 @@ mod tests {
     #[test]
     fn a_busy_submission_preserves_the_quick_entry_window_and_draft() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             let window = window::Id::unique();
             app.quick_entry.window = Some(window);
-            let waiting = "Hermes is replying — wait for it to finish";
+            let waiting = "Mercury is replying — wait for it to finish";
             for (running, submitting, applying, hint) in [
                 (true, false, false, waiting),
                 (false, true, false, waiting),
@@ -211,7 +211,7 @@ mod tests {
     #[test]
     fn a_refused_new_chat_preserves_the_capture_instead_of_using_the_current_chat() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             app.running = false;
             let window = window::Id::unique();
             app.quick_entry.window = Some(window);
@@ -224,7 +224,7 @@ mod tests {
             assert!(app.banner.as_ref().is_some_and(|banner| banner.text.contains("attachment to finish")));
 
             app.draft_files.pending = 0;
-            app.chat.roster_audience = Some(hermes_library::RosterAudience::Group { group_id: "fixture-group".into() });
+            app.chat.roster_audience = Some(mercury_library::RosterAudience::Group { group_id: "fixture-group".into() });
             let _ = update(&mut app, Action::Submit);
             assert_eq!(app.quick_entry.window, Some(window));
             assert_eq!(app.quick_entry.text, "keep this capture");

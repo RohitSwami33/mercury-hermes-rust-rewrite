@@ -1,9 +1,9 @@
 //! Webhooks page (app/webhooks): subscriptions the Rust gateway serves at
 //! `POST /webhooks/<name>`. Create one (the secret is shown once), switch it
 //! on or off, see its recent deliveries, open the chat its runs go to.
-use super::{Hermes, Message, ui};
+use super::{Mercury, Message, ui};
 use crate::appearance::text;
-use hermes_library::webhooks::{SignatureScheme, Webhook};
+use mercury_library::webhooks::{SignatureScheme, Webhook};
 use iced::{Alignment, Color, Element, Fill, Task, widget::{Space, button, column, container, row, scrollable, text_input, toggler}};
 
 #[derive(Debug, Clone)]
@@ -23,7 +23,7 @@ struct Form { name: String, description: String, prompt: String, events: String,
 
 fn split(list: &str) -> Vec<String> { list.split([',', ' ']).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect() }
 
-pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
+pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
     let Some(library) = app.library.clone() else { return Task::none() };
     let state = &mut app.webhooks;
     match action {
@@ -67,7 +67,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
     Task::none()
 }
 
-pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
+pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     let state = &app.webhooks; let p = ui::palette(app.dark);
     let base = app.local_gateway.http_url().map(str::to_owned);
     // Only a running gateway has an address. Without one there is nothing real to copy.

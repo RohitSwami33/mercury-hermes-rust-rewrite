@@ -1,8 +1,8 @@
 //! The tool summary through the real transcript: a call starting, finishing while the model's next
 //! message is still pending, and failing, each as the desktop draws it.
 use crate::interaction_tests::{click_label, element_texts, isolated_ui_test};
-use crate::{Hermes, Message};
-use hermes_engine::{Entry, Status, ToolCall, Turn};
+use crate::{Mercury, Message};
+use mercury_engine::{Entry, Status, ToolCall, Turn};
 
 const CLOCK: &str = r#"{"local":"2026-12-09T07:58:00-07:00"}"#;
 const MCP_FAILURE: &str = r#"{"content":[{"type":"text","text":"server refused the read"}],"isError":true}"#;
@@ -19,9 +19,9 @@ fn turn(entries: Vec<Entry>, status: Status) -> Turn {
     Turn { attachments: vec![], message_times: vec![], prompt: "What time is it?".into(), context: String::new(), model: "m".into(), entries, status }
 }
 
-fn texts(app: &Hermes) -> Vec<String> { element_texts(app.transcript(false)) }
+fn texts(app: &Mercury) -> Vec<String> { element_texts(app.transcript(false)) }
 
-fn click_summary(app: &mut Hermes, label: &str) {
+fn click_summary(app: &mut Mercury, label: &str) {
     let messages = click_label(app.transcript(false), label);
     assert!(messages.iter().any(|message| matches!(message, Message::ToggleToolRun(..))), "summary did not respond to a click: {label}");
     for message in messages { let _ = app.update(message); }
@@ -30,7 +30,7 @@ fn click_summary(app: &mut Hermes, label: &str) {
 #[test]
 fn the_transcript_shows_a_tool_starting_finishing_and_failing() {
     isolated_ui_test(|| {
-        let (mut app, _) = Hermes::new();
+        let (mut app, _) = Mercury::new();
 
         // Started: the model asked for the call and no result has come back.
         app.history.turns = vec![turn(vec![asks("get_current_time")], Status::Running)];

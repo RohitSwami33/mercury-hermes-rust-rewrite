@@ -9,8 +9,8 @@ fn library() -> (tempfile::TempDir, Library) {
 
 fn origin(report: &ImportReport) -> String {
     match &report.session.source {
-        SessionSource::Hermes { session_id, .. } => session_id.clone(),
-        other => panic!("not a Hermes import: {other:?}"),
+        SessionSource::Upstream { session_id, .. } => session_id.clone(),
+        other => panic!("not an upstream import: {other:?}"),
     }
 }
 
@@ -19,9 +19,9 @@ fn a_reviewed_plan_brings_projects_and_conversations_and_reports_the_rest() {
     let fixture = profile();
     fs::write(fixture.root.join("attachments/unlinked.txt"), "A file without a conversation reference").unwrap();
     let (_directory, library) = library();
-    let preview = preview_hermes_profile(&fixture.root).unwrap();
+    let preview = preview_upstream_profile(&fixture.root).unwrap();
     let report = library
-        .import_hermes_profile(&fixture.root, &preview)
+        .import_upstream_profile(&fixture.root, &preview)
         .unwrap();
 
     let names: Vec<_> = report
@@ -71,12 +71,12 @@ fn a_reviewed_plan_brings_projects_and_conversations_and_reports_the_rest() {
     );
 
     let directory = root.archive_path.parent().unwrap();
-    let (history, _) = hermes_engine::read_conversation(directory).unwrap();
+    let (history, _) = mercury_engine::read_conversation(directory).unwrap();
     let attachment = history.turns.iter().flat_map(|turn| &turn.attachments).next().unwrap();
     assert_eq!(attachment.name, "diagram.png");
     assert_eq!(attachment.data(directory).unwrap(), b"png bytes");
-    assert!(!report.pending.iter().any(|item| item.origin == "hermes:file:attachments/diagram.png"));
-    assert!(report.pending.iter().any(|item| item.origin == "hermes:file:attachments/unlinked.txt"));
+    assert!(!report.pending.iter().any(|item| item.origin == "upstream:file:attachments/diagram.png"));
+    assert!(report.pending.iter().any(|item| item.origin == "upstream:file:attachments/unlinked.txt"));
     assert!(report.copied.iter().any(|item| item.kind == PreviewKind::Persona));
 
     let pending: Vec<_> = report.pending.iter().map(|item| item.kind).collect();
@@ -103,12 +103,12 @@ fn a_reviewed_plan_brings_projects_and_conversations_and_reports_the_rest() {
 fn importing_again_reuses_what_the_first_import_made() {
     let fixture = profile();
     let (_directory, library) = library();
-    let preview = preview_hermes_profile(&fixture.root).unwrap();
+    let preview = preview_upstream_profile(&fixture.root).unwrap();
     let first = library
-        .import_hermes_profile(&fixture.root, &preview)
+        .import_upstream_profile(&fixture.root, &preview)
         .unwrap();
     let second = library
-        .import_hermes_profile(&fixture.root, &preview)
+        .import_upstream_profile(&fixture.root, &preview)
         .unwrap();
 
     assert!(
@@ -132,17 +132,17 @@ fn importing_again_reuses_what_the_first_import_made() {
         first.conversations.len()
     );
     assert_eq!(library.projects().unwrap(), first.projects);
-    assert!(!second.pending.iter().any(|item| item.origin == "hermes:file:attachments/diagram.png"));
+    assert!(!second.pending.iter().any(|item| item.origin == "upstream:file:attachments/diagram.png"));
 }
 
 #[test]
 fn changing_attachment_bytes_requires_review_again() {
     let fixture = profile();
     let (_directory, library) = library();
-    let reviewed = preview_hermes_profile(&fixture.root).unwrap();
+    let reviewed = preview_upstream_profile(&fixture.root).unwrap();
     fs::write(fixture.root.join("attachments/diagram.png"), "PNG BYTES").unwrap();
 
-    let error = library.import_hermes_profile(&fixture.root, &reviewed).unwrap_err();
+    let error = library.import_upstream_profile(&fixture.root, &reviewed).unwrap_err();
     assert!(error.to_string().contains("Review the new preview"));
     assert!(library.sessions(None).unwrap().is_empty());
 }
@@ -157,35 +157,35 @@ fn an_unavailable_workspace_can_be_remapped_to_a_local_project() {
     let database = Connection::open(fixture.root.join("state.db")).unwrap();
     database.execute("UPDATE sessions SET cwd = ?1 WHERE id = 'branch'", [missing.to_str().unwrap()]).unwrap();
     drop(database);
-    let reviewed = preview_hermes_profile(&fixture.root).unwrap();
-    let branch = reviewed.items.iter().find(|item| item.origin == "hermes:session:branch").unwrap();
+    let reviewed = preview_upstream_profile(&fixture.root).unwrap();
+    let branch = reviewed.items.iter().find(|item| item.origin == "upstream:session:branch").unwrap();
     assert_eq!(branch.workspace.as_deref(), Some(missing.as_path()));
     assert!(branch.reason.contains("Remap the unavailable workspace"));
-    let first = library.import_hermes_profile(&fixture.root, &reviewed).unwrap();
+    let first = library.import_upstream_profile(&fixture.root, &reviewed).unwrap();
     let first = first.conversations.iter().find(|report| origin(report) == "branch").unwrap();
     assert!(first.session.project_id.is_none());
     assert!(first.warnings.iter().any(|warning| warning.starts_with("Choose a replacement")));
     let directory = library.session_dir(&first.session.id).unwrap();
-    let (before, _) = hermes_engine::read_conversation(&directory).unwrap();
+    let (before, _) = mercury_engine::read_conversation(&directory).unwrap();
     let replacements = BTreeMap::from([(missing, replacement.canonicalize().unwrap())]);
-    let active = hermes_engine::Session::open(&directory).unwrap();
-    let error = library.import_hermes_profile_with_workspaces(&fixture.root, &reviewed, &replacements).unwrap_err();
+    let active = mercury_engine::Session::open(&directory).unwrap();
+    let error = library.import_upstream_profile_with_workspaces(&fixture.root, &reviewed, &replacements).unwrap_err();
     assert!(format!("{error:#}").contains("Close the imported chat"));
     assert!(library.workspace_for_session(&first.session.id).unwrap().is_none());
     drop(active);
 
-    let report = library.import_hermes_profile_with_workspaces(&fixture.root, &reviewed, &replacements).unwrap();
+    let report = library.import_upstream_profile_with_workspaces(&fixture.root, &reviewed, &replacements).unwrap();
     let branch = report.conversations.iter().find(|report| origin(report) == "branch").unwrap();
     assert!(branch.warnings.iter().all(|warning| !warning.starts_with("Choose a replacement")));
     assert_eq!(library.workspace_for_session(&branch.session.id).unwrap(), Some(replacement.canonicalize().unwrap()));
     assert_eq!(branch.session.id, first.session.id);
     let project_id = branch.session.project_id.as_ref().unwrap();
     assert_eq!(report.projects.iter().filter(|project| &project.id == project_id).count(), 1);
-    assert_eq!(hermes_engine::read_conversation(&directory).unwrap().0, before);
+    assert_eq!(mercury_engine::read_conversation(&directory).unwrap().0, before);
 
-    let _active = hermes_engine::Session::open(&directory).unwrap();
-    library.import_hermes_profile_with_workspaces(&fixture.root, &reviewed, &replacements).unwrap();
-    library.import_hermes_profile(&fixture.root, &reviewed).unwrap();
+    let _active = mercury_engine::Session::open(&directory).unwrap();
+    library.import_upstream_profile_with_workspaces(&fixture.root, &reviewed, &replacements).unwrap();
+    library.import_upstream_profile(&fixture.root, &reviewed).unwrap();
     assert_eq!(library.workspace_for_session(&branch.session.id).unwrap(), Some(replacement.canonicalize().unwrap()));
 }
 
@@ -193,7 +193,7 @@ fn an_unavailable_workspace_can_be_remapped_to_a_local_project() {
 fn a_folder_already_in_the_library_keeps_its_project_and_name() {
     let fixture = profile();
     let (_directory, library) = library();
-    let preview = preview_hermes_profile(&fixture.root).unwrap();
+    let preview = preview_upstream_profile(&fixture.root).unwrap();
     let folder = preview
         .items
         .iter()
@@ -205,7 +205,7 @@ fn a_folder_already_in_the_library_keeps_its_project_and_name() {
         .create_project(&folder, Some("My site"), false)
         .unwrap();
     let report = library
-        .import_hermes_profile(&fixture.root, &preview)
+        .import_upstream_profile(&fixture.root, &preview)
         .unwrap();
     assert!(report.projects.contains(&mine));
     assert_eq!(library.projects().unwrap().len(), 2);
@@ -215,7 +215,7 @@ fn a_folder_already_in_the_library_keeps_its_project_and_name() {
 fn a_profile_that_changed_since_its_preview_is_not_imported() {
     let fixture = profile();
     let (_directory, library) = library();
-    let preview = preview_hermes_profile(&fixture.root).unwrap();
+    let preview = preview_upstream_profile(&fixture.root).unwrap();
     fs::create_dir_all(fixture.root.join("skills/new")).unwrap();
     fs::write(
         fixture.root.join("skills/new/SKILL.md"),
@@ -223,7 +223,7 @@ fn a_profile_that_changed_since_its_preview_is_not_imported() {
     )
     .unwrap();
     let error = library
-        .import_hermes_profile(&fixture.root, &preview)
+        .import_upstream_profile(&fixture.root, &preview)
         .unwrap_err();
     assert!(
         error.to_string().contains("changed after it was previewed"),

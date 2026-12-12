@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "rules": [
+    {
+      "id": "mercury-content",
+      "type": "forbid_content",
+      "include_paths": ["**/*"],
+      "exclude_paths": ["**/*.[Mm][Dd]", "tools/pitlord/naming.json", "tools/pitlord/naming-exceptions.json"],
+      "regex": "(?i)hermes",
+      "message": "Use Mercury or register the exact compatibility literal"
+    },
+    {
+      "id": "mercury-path",
+      "type": "forbid_path",
+      "path": "**/*[Hh][Ee][Rr][Mm][Ee][Ss]*",
+      "message": "Use Mercury in file and directory names"
+    }
+  ]
+}

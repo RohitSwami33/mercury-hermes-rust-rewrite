@@ -1,21 +1,21 @@
 [package]
-name = "hermes-cliproxyapi-launcher"
+name = "mercury-cliproxyapi-launcher"
 version.workspace = true
 edition.workspace = true
 publish = false
 
 [features]
-gateway = ["dep:hermes-gateway"]
-desktop = ["dep:hermes-desktop"]
-embedded-herdr = ["desktop", "hermes-desktop/embedded-herdr"]
+gateway = ["dep:mercury-gateway"]
+desktop = ["dep:mercury-desktop"]
+embedded-herdr = ["desktop", "mercury-desktop/embedded-herdr"]
 
 [[bin]]
-name = "hermes-cliproxyapi-gateway"
+name = "mercury-cliproxyapi-gateway"
 path = "src/bin/gateway.rs"
 required-features = ["gateway"]
 
 [[bin]]
-name = "hermes-cliproxyapi-desktop"
+name = "mercury-cliproxyapi-desktop"
 path = "src/bin/desktop.rs"
 required-features = ["desktop"]
 
@@ -25,12 +25,12 @@ required-features = ["gateway"]
 
 [dependencies]
 anyhow.workspace = true
-hermes-cliproxyapi-plugin = { path = "../cliproxyapi" }
-hermes-gateway = { path = "../../gateway", optional = true }
-hermes-desktop = { path = "../../desktop", optional = true }
+mercury-cliproxyapi-plugin = { path = "../cliproxyapi" }
+mercury-gateway = { path = "../../gateway", optional = true }
+mercury-desktop = { path = "../../desktop", optional = true }
 
 [dev-dependencies]
-hermes-engine = { path = "../../engine" }
+mercury-engine = { path = "../../engine" }
 serde_json = "1"
 tempfile = "3"
 tokio = { workspace = true, features = ["process"] }

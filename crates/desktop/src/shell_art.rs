@@ -314,7 +314,7 @@ pub(super) fn set_ground(value: Ground) { *ACTIVE_GROUND.lock().expect("ground l
 #[serde(default)]
 pub(super) struct Choices {
     pub accent: String, pub accent_custom: Option<String>, pub background: String, pub background_custom: Option<String>, pub artwork: Option<String>,
-    /// The classic layout: the earlier Hermes desktop shell, without artwork.
+    /// The classic layout: the earlier Mercury desktop shell, without artwork.
     pub classic: bool,
 }
 fn choices_path(root: &Path) -> std::path::PathBuf { root.join("portal-preferences.json") }

@@ -1,7 +1,7 @@
 //! Host side of the protected service's per-turn Context delivery protocol.
 use super::*;
-use hermes_engine::native_memory::{ContextHandoff, ContextProjection, MemoryTool};
-use hermes_reliquary_plugin::{
+use mercury_engine::native_memory::{ContextHandoff, ContextProjection, MemoryTool};
+use mercury_reliquary_plugin::{
     ContextHistory, GovernedClient, GovernedClientSession, GovernedContextId,
     GovernedContextOperation, GovernedRelTarget, MemoryContextDeliveryOutcome,
     MemoryContextProjection, MemoryDeliveryOperation,

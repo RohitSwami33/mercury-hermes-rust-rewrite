@@ -15,8 +15,8 @@ const JOBS: &str = r#"{"jobs":[
 ]}"#;
 
 fn import(library: &Library, root: &Path) -> ProfileImportReport {
-    let preview = preview_hermes_profile(root).unwrap();
-    library.import_hermes_profile(root, &preview).unwrap()
+    let preview = preview_upstream_profile(root).unwrap();
+    library.import_upstream_profile(root, &preview).unwrap()
 }
 
 fn reason<'a>(report: &'a ProfileImportReport, label: &str) -> &'a str {

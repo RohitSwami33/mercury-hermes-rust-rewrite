@@ -1,4 +1,4 @@
-//! Bot Mode (plugins/hermes-bots): one bot = one profile with a persistent
+//! Bot Mode (plugins/mercury-bots): one bot = one profile with a persistent
 //! identity and ONE canonical forever-chat, identified by NAME. The chat's
 //! identity is (bot, session titled exactly "Bot Chat"); there is no stored
 //! session-id pointer and recency never picks it. Bot chats are hidden from
@@ -65,7 +65,28 @@ struct ProfileOwner {
     id: String,
 }
 
-const PROFILE_OWNER: &str = ".hermes-bot-owner.json";
+const PROFILE_OWNER: &str = ".mercury-bot-owner.json";
+const LEGACY_OWNER: &str = ".hermes-bot-owner.json";
+
+// Called under the roster lock, after validating the directory. A stale or
+// conflicting marker must never authorize adoption or recursive deletion.
+fn owner_marker(profile: &Path, name: &str, expected: Option<&str>) -> Result<PathBuf> {
+    let marker = profile.join(PROFILE_OWNER);
+    let legacy = profile.join(LEGACY_OWNER);
+    let metadata = match fs::symlink_metadata(&legacy) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(marker),
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(metadata.is_file(), "Legacy bot ownership marker must be a regular file");
+    ensure!(matches!(fs::symlink_metadata(&marker), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
+        "Conflicting bot ownership markers; its files were retained");
+    let owner: ProfileOwner = serde_json::from_reader(File::open(&legacy)?)?;
+    ensure!(owner.name == name && Some(owner.id.as_str()) == expected,
+        "Bot profile ownership changed; its files were retained");
+    fs::rename(legacy, &marker)?;
+    Ok(marker)
+}
 
 fn retry_profile_operation<T>(mut operation: impl FnMut() -> Result<T>) -> Result<T> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(if cfg!(windows) { 20 } else { 0 });
@@ -89,7 +110,7 @@ fn remove_owned_profile_once(profile: &Path, name: &str, expected: &str) -> Resu
         Err(error) => return Err(error.into()),
     };
     ensure!(metadata.file_type().is_dir(), "Bot deletion directory must be a regular directory");
-    let marker = profile.join(PROFILE_OWNER);
+    let marker = owner_marker(profile, name, Some(expected))?;
     match fs::symlink_metadata(&marker) {
         Ok(metadata) => {
             ensure!(metadata.file_type().is_file(), "Bot ownership marker must be a regular file");
@@ -129,7 +150,7 @@ fn profile_name(display: &str) -> String {
 
 /// The SOUL a bot is born with (soul.ts), written to its profile's SOUL.md.
 fn soul(bot: &Bot, instructions: &str) -> String {
-    let mut text = format!("# {}\n\nYou are {}, a named Hermes agent.", bot.display_name, bot.display_name);
+    let mut text = format!("# {}\n\nYou are {}, a named Mercury agent.", bot.display_name, bot.display_name);
     if !bot.description.trim().is_empty() { text.push_str(&format!(" {}", bot.description.trim())); }
     if !instructions.trim().is_empty() { text.push_str(&format!("\n\n## How you work\n\n{}", instructions.trim())); }
     text.push('\n');
@@ -165,7 +186,7 @@ impl Library {
         };
         ensure!(metadata.file_type().is_dir(), "Bot profile must be a regular directory");
         ensure!(fs::canonicalize(&profile)? == profile, "Bot profile path does not match its library-owned location");
-        let marker = profile.join(PROFILE_OWNER);
+        let marker = owner_marker(&profile, name, roster.profile_owners.get(name).map(String::as_str))?;
         let owned = match (roster.profile_owners.get(name), fs::symlink_metadata(&marker)) {
             (Some(expected), Ok(metadata)) if metadata.file_type().is_file() => {
                 let owner: ProfileOwner = serde_json::from_reader(File::open(marker)?)?;
@@ -428,7 +449,7 @@ impl Library {
             record.bot = Some(owner.to_owned());
             record.roster_audience = Some(audience);
             let directory = self.create_directory(&record.id)?;
-            if let Err(error) = hermes_engine::create_conversation(&directory, &History::default()) {
+            if let Err(error) = mercury_engine::create_conversation(&directory, &History::default()) {
                 let _ = fs::remove_dir(&directory);
                 return Err(error);
             }
@@ -585,6 +606,37 @@ mod tests {
         assert!(library.bot_chat(&bot.name).is_err());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn owner_marker_propagates_lookup_errors_other_than_not_found() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let error = owner_marker(file.path(), "bot", None).unwrap_err();
+        assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::NotADirectory);
+    }
+
+    #[test]
+    fn only_matching_legacy_owner_is_adopted() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let bot = library.create_bot("Old Bot", "", "", "").unwrap();
+        let profile = library.bot_profile(&bot.name).unwrap();
+        let marker = profile.join(PROFILE_OWNER);
+        let legacy = profile.join(LEGACY_OWNER);
+        let bytes = fs::read(&marker).unwrap();
+        fs::write(&legacy, &bytes).unwrap();
+        let roster = library.read_roster().unwrap();
+        assert!(library.checked_bot_profile(&roster, &bot.name).is_err());
+        fs::remove_file(&marker).unwrap();
+        fs::write(&legacy, br#"{"name":"old-bot","id":"other"}"#).unwrap();
+        assert!(library.checked_bot_profile(&roster, &bot.name).is_err());
+        assert!(legacy.exists() && !marker.exists());
+        fs::write(&legacy, &bytes).unwrap();
+        assert!(library.checked_bot_profile(&roster, &bot.name).unwrap().unwrap().1);
+        assert_eq!(fs::read(marker).unwrap(), bytes);
+        assert!(!legacy.exists());
+        library.delete_bot(&bot.name).unwrap();
+    }
+
     #[test]
     fn failed_profile_removal_keeps_roster_and_chat_retryable() {
         let dir = tempfile::tempdir().unwrap();
@@ -638,7 +690,7 @@ mod tests {
     }
 }
 
-/// A group chat (plugins/hermes-bots group-chat*): a named room of bots that
+/// A group chat (plugins/mercury-bots group-chat*): a named room of bots that
 /// answer the user in turn. Its chat is a hidden session owned by "group:<id>".
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Group { pub id: String, pub name: String, pub members: Vec<String> }

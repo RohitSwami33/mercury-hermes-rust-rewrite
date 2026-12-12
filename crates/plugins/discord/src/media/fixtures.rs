@@ -1,5 +1,5 @@
 use crate::{GatewayConfig, RunningGateway, messaging::*};
-use hermes_engine::{CancellationToken, Config};
+use mercury_engine::{CancellationToken, Config};
 use std::{path::Path, sync::Arc, time::Duration};
 use tempfile::TempDir;
 

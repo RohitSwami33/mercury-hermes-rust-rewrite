@@ -1,5 +1,5 @@
 [package]
-name = "hermes-gateway-core"
+name = "mercury-gateway-core"
 version.workspace = true
 edition.workspace = true
 publish = false
@@ -8,20 +8,20 @@ publish = false
 path = "../src/lib.rs"
 
 [features]
-warlock = ["hermes-engine/warlock"]
+warlock = ["mercury-engine/warlock"]
 default = []
-test-support = ["hermes-reliquary-plugin?/test-support"]
+test-support = ["mercury-reliquary-plugin?/test-support"]
 voice-codec = ["dep:ogg", "dep:opus2"]
-reliquary = ["dep:hermes-reliquary-plugin", "hermes-reliquary-plugin/native", "dep:zeroize"]
+reliquary = ["dep:mercury-reliquary-plugin", "mercury-reliquary-plugin/native", "dep:zeroize"]
 
 [dependencies]
 blake3 = "1"
 reliquary-governance.workspace = true
-hermes-reliquary-plugin = { path = "../../plugins/reliquary", optional = true }
+mercury-reliquary-plugin = { path = "../../plugins/reliquary", optional = true }
 anyhow.workspace = true
-hermes-engine = { path = "../../engine" }
-hermes-library = { path = "../../library" }
-hermes-telegram = { path = "../../telegram" }
+mercury-engine = { path = "../../engine" }
+mercury-library = { path = "../../library" }
+mercury-telegram = { path = "../../telegram" }
 async-channel.workspace = true
 tokio = { workspace = true, features = ["net", "signal", "io-util"] }
 tokio-util = { workspace = true, features = ["io", "rt"] }
@@ -54,9 +54,9 @@ webpki-roots = "0.26"
 
 [dev-dependencies]
 # Exercise the optional Warlock path in tests and mutation checks.
-hermes-gateway-core = { path = ".", features = ["warlock"] }
+mercury-gateway-core = { path = ".", features = ["warlock"] }
 rcgen = "0.14"
-hermes-teams-plugin = { path = "../../plugins/teams" }
+mercury-teams-plugin = { path = "../../plugins/teams" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

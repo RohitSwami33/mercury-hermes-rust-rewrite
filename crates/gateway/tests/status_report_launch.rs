@@ -1,6 +1,6 @@
 mod support;
 
-use hermes_gateway::owner::OwnerConnection;
+use mercury_gateway::owner::OwnerConnection;
 use std::{
     fs,
     path::Path,
@@ -21,7 +21,7 @@ impl Drop for Process {
 
 async fn launch(state: &Path, profile: &Path, stamp: Option<&str>) -> (Process, OwnerConnection) {
     fs::create_dir_all(profile).unwrap();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_hermes-gateway"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mercury-gateway"));
     cmd.args([
         "gateway",
         "run",
@@ -33,7 +33,7 @@ async fn launch(state: &Path, profile: &Path, stamp: Option<&str>) -> (Process, 
     .arg(profile)
     .env("HOME", state)
     .env("HERMES_HOME", profile)
-    .env("HERMES_RUST_DATA_DIR", profile)
+    .env("MERCURY_DATA_DIR", profile)
     .env("XDG_RUNTIME_DIR", state)
     .env("XDG_DATA_HOME", state)
     .env_remove(STAMP)
@@ -84,7 +84,7 @@ async fn only_the_launch_stamped_default_owner_reports_and_a_stalled_receiver_ca
 
 #[test]
 fn malformed_launch_diagnostics_never_include_the_destination_or_credential() {
-    let output = Command::new(env!("CARGO_BIN_EXE_hermes-gateway"))
+    let output = Command::new(env!("CARGO_BIN_EXE_mercury-gateway"))
         .arg("--help")
         .env(
             STAMP,

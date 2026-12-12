@@ -2,7 +2,7 @@
 
 use crate::owner;
 use anyhow::{Context, Result, ensure};
-use hermes_library::{Library, memory_plugin::MemoryPlugin};
+use mercury_library::{Library, memory_plugin::MemoryPlugin};
 use reliquary_governance::{PolicyCatalog, ProfileId, ScopeId, VerifiedIdentity};
 use std::path::Path;
 
@@ -20,8 +20,8 @@ pub struct TeamsPlugin {
 
 #[cfg(test)]
 pub(crate) const TEST_TEAMS: TeamsPlugin = TeamsPlugin {
-    load: hermes_teams_plugin::load,
-    initialize: hermes_teams_plugin::initialize,
+    load: mercury_teams_plugin::load,
+    initialize: mercury_teams_plugin::initialize,
 };
 
 pub fn has_memory_plugin() -> bool {
@@ -30,7 +30,7 @@ pub fn has_memory_plugin() -> bool {
 
 pub(super) fn memory_plugin() -> Option<&'static dyn MemoryPlugin> {
     #[cfg(feature = "reliquary")]
-    return Some(&hermes_reliquary_plugin::Reliquary);
+    return Some(&mercury_reliquary_plugin::Reliquary);
     #[cfg(not(feature = "reliquary"))]
     None
 }
@@ -49,7 +49,7 @@ pub fn delete_profile(library: &Library, name: &str) -> Result<()> {
         }
     };
     let _profiles = owner::lock_profile_renames(&home)?;
-    let _installation = hermes_engine::plugins::lock_profile_plugin_deletion(&home)?;
+    let _installation = mercury_engine::plugins::lock_profile_plugin_deletion(&home)?;
     let active_check = owner::try_local_owner_lock(&home)?
         .context("Stop this profile's gateway before deleting the profile")?;
     // Startup takes the parent fence, so the owner file can be closed before
@@ -58,7 +58,7 @@ pub fn delete_profile(library: &Library, name: &str) -> Result<()> {
     library.delete_profile_with_cleanup(name, |home| purge_profile_data(home, name))
 }
 
-pub(crate) fn delete_bot(library: &Library, name: &str) -> Result<hermes_library::BotDeletion> {
+pub(crate) fn delete_bot(library: &Library, name: &str) -> Result<mercury_library::BotDeletion> {
     library.delete_bot_with_cleanup(name, |home| purge_profile_data(home, name))
 }
 
@@ -79,7 +79,7 @@ pub fn rename_profile(library: &Library, from: &str, to: &str) -> Result<Option<
     ensure!(from != "default", "The default profile can't be renamed");
     let home = library.profile_path(from)?;
     let _renames = owner::lock_profile_renames(&home)?;
-    let _installation = hermes_engine::plugins::lock_profile_plugin_deletion(&home)?;
+    let _installation = mercury_engine::plugins::lock_profile_plugin_deletion(&home)?;
     let active_check = owner::try_local_owner_lock(&home)?
         .context("Stop this profile's gateway before renaming the profile")?;
     drop(active_check);

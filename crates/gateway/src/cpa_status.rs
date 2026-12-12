@@ -9,11 +9,11 @@ pub(super) const UNAVAILABLE: &str = "CLIProxyAPI account status is unavailable 
 
 impl Shared {
     pub(super) fn cpa_command_enabled(&self) -> bool {
-        hermes_engine::models::cliproxyapi_command_enabled(self.library.root())
+        mercury_engine::models::cliproxyapi_command_enabled(self.library.root())
     }
 
     pub(super) async fn cpa_report(&self, args: &str) -> Result<String> {
         anyhow::ensure!(self.cpa_command_enabled(), "{UNAVAILABLE}");
-        hermes_engine::models::run_cliproxyapi_command(self.library.root(), self.profile_model().config, args).await
+        mercury_engine::models::run_cliproxyapi_command(self.library.root(), self.profile_model().config, args).await
     }
 }

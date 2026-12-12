@@ -36,13 +36,17 @@ Compared [Hermes Desktop 1.0.0](https://hermes-assets.nousresearch.com/releases/
 
 ## Downloads
 
-| Platform | Download |
-| --- | --- |
-| Windows (x64) | [Installer](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/download/v0.3.0/Hermes-windows-AMD64-setup.exe) · [zip](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/download/v0.3.0/Hermes-windows-AMD64.zip) |
-| macOS (Apple Silicon) | [Disk image](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/download/v0.3.0/Hermes-macOS.dmg) · [zip](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/download/v0.3.0/Hermes-macOS.zip) |
-| Linux (x86_64) | [Debian package](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/download/v0.3.0/Hermes-linux-amd64.deb) · [tar.gz](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/download/v0.3.0/Hermes-linux-x86_64.tar.gz) |
+Choose a package on the [releases page](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases). The [v0.3.0 release](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/tag/v0.3.0) uses the previous filenames. Builds from this checkout use the following names.
 
-These are the recommended [Mercury v0.3.0](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/tag/v0.3.0) packages. Newer builds are on the [releases page](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases), and **Settings › About** can look for a newer release, download it and check its checksum.
+| Platform | Installer or disk image | Archive |
+| --- | --- | --- |
+| Windows (x64) | `Mercury-windows-AMD64-setup.exe` | `Mercury-windows-AMD64.zip` |
+| macOS (Apple Silicon) | `Mercury-macOS.dmg` | `Mercury-macOS.zip` |
+| Linux (x86_64) | `Mercury-linux-amd64.deb` | `Mercury-linux-x86_64.tar.gz` |
+
+On macOS, open `Mercury-macOS.dmg` and drag `Mercury.app` to Applications. You can keep the official `Hermes.app` alongside it. The legacy ZIP preserves the old bundle name for scripts. Avoid extracting that archive over the official app.
+
+**Settings › About** can find an update, download it and check its checksum. Before switching versions, read the [upgrade and recovery steps](docs/local-runtime.md#upgrade-an-existing-installation).
 
 Mercury is a native rewrite of the [Hermes Agent](https://github.com/NousResearch/hermes-agent) desktop app in Rust. The UI is [Iced](https://iced.rs) and the agent engine (turns, streaming, tools, approvals, MCP, subagents) is Rust too, so the app is one native program: no Electron, Tauri, Node or bundled Chromium, and no separate Python backend to install. The only Python is the CPython interpreter embedded to run Python plugins (see [Python plugins](#python-plugins)).
 
@@ -54,7 +58,7 @@ Start with [your first chat](docs/first-chat.md), [the contributor guide](CONTRI
 
 Every build comes from [the CI workflow](.github/workflows/build.yml), which runs the test suite on all three platforms, then starts each packaged app and requires its window. No build is notarized or signed with a developer certificate yet (the workflow signs when it is given certificates). On macOS, the first time you open the app, right-click it and choose **Open**. For the Linux tar archive, install WebKitGTK 4.1, GTK 3, and the X11 keyboard library (`libxkbcommon-x11-0` on Ubuntu). The Debian package declares these dependencies.
 
-Packages built from this revision embed [Reliquary](https://github.com/Lokee86/Reliquary) for native profile memory. Reliquary is MPL-2.0 software. Each package includes its exact source revision, source-archive link and license links in `Reliquary-NOTICE` (under `Notices`, the macOS app's `Contents/Resources/Notices`, or Linux's `share/licenses/hermes`). The corresponding source for the pinned revision is also available directly from [GitHub](https://github.com/Lokee86/Reliquary/tree/1a18e743c86e4b3ce139af8cf2adf2d04bc7479e).
+Packages built from this revision embed [Reliquary](https://github.com/Lokee86/Reliquary) for native profile memory. Reliquary is MPL-2.0 software. Each package includes its exact source revision, source-archive link and license links in `Reliquary-NOTICE` (under `Notices`, the macOS app's `Contents/Resources/Notices`, or Linux's `share/licenses/mercury`). The corresponding source for the pinned revision is also available directly from [GitHub](https://github.com/Lokee86/Reliquary/tree/1a18e743c86e4b3ce139af8cf2adf2d04bc7479e).
 
 The pinned Core reads fixed-pool Dream journals in a profile's REL and PHY, including unfinished work saved before Mercury reopened the profile. Once the profile contains fixed-pool Dream records, it needs this Core revision or a compatible newer reader. To return to an older Mercury build, use a separate copy of a profile backup made before those records were written.
 
@@ -113,7 +117,7 @@ Desktop can connect to multiple gateways. Each gateway accepts its enrolled owne
 
 ## CLIProxyAPI
 
-Mercury releases use the desktop launcher from the `hermes-cliproxyapi-launcher` crate. It registers the stock provider plugin with the engine and starts the Mercury desktop. The stock `hermes-gateway` and `hermes-desktop` crates build independently.
+Mercury releases use the desktop launcher from the `mercury-cliproxyapi-launcher` crate. It registers the stock provider plugin with the engine and starts the Mercury desktop. The stock `mercury-gateway` and `mercury-desktop` crates build independently.
 
 Under **Providers → Custom Endpoints**, choose **Add CLIProxyAPI endpoint**. Enter the proxy URL and its client API key, then choose **Discover models**. The default URL is `http://127.0.0.1:8317/v1`. Mercury reads the proxy's public catalogs for context and output limits, image input, and supported reasoning levels. The model picker groups models by provider and uses the appropriate Chat Completions, Anthropic Messages, or Responses protocol.
 
@@ -126,10 +130,10 @@ Set a **Billing gateway URL** and key to route inference through that gateway. M
 For a headless gateway with CLIProxyAPI, run the launcher crate's gateway binary with the standard Mercury gateway arguments.
 
 ```bash
-cargo run --locked -p hermes-cliproxyapi-launcher --features gateway --bin hermes-cliproxyapi-gateway -- gateway
+cargo run --locked -p mercury-cliproxyapi-launcher --features gateway --bin mercury-cliproxyapi-gateway -- gateway
 ```
 
-Set `HERMES_RUST_PROVIDER_KIND=cliproxyapi` along with `HERMES_RUST_BASE_URL`, `HERMES_RUST_API_KEY`, and `HERMES_RUST_MODEL`. Optional settings go in the `HERMES_RUST_CLIPROXYAPI_SETTINGS` environment variable as JSON.
+Set `MERCURY_PROVIDER_KIND=cliproxyapi` along with `MERCURY_BASE_URL`, `MERCURY_API_KEY`, and `MERCURY_MODEL`. Optional settings go in the `MERCURY_CLIPROXYAPI_SETTINGS` environment variable as JSON.
 
 ```json
 {
@@ -170,13 +174,13 @@ Command Code only enables Zero Data Retention per request through an `x-cmd-zdr:
 
 ```bash
 # Headless: ZDR is on unless disabled.
-HERMES_RUST_PROVIDER_KIND=commandcode
-HERMES_RUST_API_KEY=...                     # or COMMAND_CODE_API_KEY / CMD_API_KEY
-HERMES_RUST_MODEL=claude-sonnet-5-5         # default: deepseek/deepseek-v4.1-flash
-HERMES_RUST_COMMANDCODE_ZDR=0               # or CMD_ZDR=0 to accept the default retention posture
+MERCURY_PROVIDER_KIND=commandcode
+MERCURY_API_KEY=...                     # or COMMAND_CODE_API_KEY / CMD_API_KEY
+MERCURY_MODEL=claude-sonnet-5-5         # default: deepseek/deepseek-v4.1-flash
+MERCURY_COMMANDCODE_ZDR=0               # or CMD_ZDR=0 to accept the default retention posture
 ```
 
-`HERMES_RUST_COMMANDCODE_ZDR` wins over `CMD_ZDR` for an environment-configured provider. A saved endpoint keeps its own retention setting. There is no usage or credits API; `provider.usage` reports that it is unavailable and billing lives in Command Code Studio (`https://commandcode.ai/studio`). A `403 upgrade_required` is surfaced with that link.
+`MERCURY_COMMANDCODE_ZDR` wins over `CMD_ZDR` for an environment-configured provider. A saved endpoint keeps its own retention setting. There is no usage or credits API; `provider.usage` reports that it is unavailable and billing lives in Command Code Studio (`https://commandcode.ai/studio`). A `403 upgrade_required` is surfaced with that link.
 
 ### Provider fallbacks
 
@@ -218,14 +222,14 @@ For Telegram configured through the desktop's manual setup, add the allowed user
 
 Hermes plugins written in Python (`plugin.yaml` + `__init__.py` with `register(ctx)`) run without installing Python or the Python Hermes agent:
 
-- `hermes-python-host`, a small Rust program, embeds CPython through [PyO3](https://pyo3.rs). Each enabled Python plugin runs in its own host process, so a crashing plugin can't take the app down.
+- `mercury-python-host`, a small Rust program, embeds CPython through [PyO3](https://pyo3.rs). Each enabled Python plugin runs in its own host process, so a crashing plugin can't take the app down.
 - Each package ships a pinned, checksummed CPython 3.13 runtime from [python-build-standalone](https://github.com/astral-sh/python-build-standalone), with tests, IDLE, Tk and headers removed:
 
   | Platform | Interpreter library | Where it ships |
   | --- | --- | --- |
-  | Windows | `python313.dll` | `python\` next to `Hermes.exe` |
-  | macOS | `libpython3.13.dylib` | `Hermes.app/Contents/Resources/python` |
-  | Linux | `libpython3.13.so.1.0` | `lib/hermes/python` |
+  | Windows | `python313.dll` | `python\` next to `Mercury.exe` |
+  | macOS | `libpython3.13.dylib` | `Mercury.app/Contents/Resources/python` |
+  | Linux | `libpython3.13.so.1.0` | `lib/mercury/python` |
 
 - A plugin registers tools (with `check_fn`, `requires_env` and async handlers), hooks, slash commands and a memory provider, and reads its settings with `get_config`. Other `register_*` calls are skipped and listed under **Capabilities › Plugins**.
 - Its tools run beside each other, so a slow one does not hold up other chats. Cancelling a reply stops an async tool at its next `await`; Python cannot interrupt one that blocks.
@@ -269,7 +273,7 @@ Reinstall a legacy plugin from a reviewed catalog pin to record its evidence. Ba
 
 ## Build from source
 
-Install a recent stable Rust (`rustup update stable`), Git, and [Zig 0.16.0](https://ziglang.org/download/). Put `zig` on `PATH`, or set `ZIG` to its absolute executable path. The `embedded-herdr` feature builds the pinned Herdr terminal core into Hermes; the Python plugin host is a separate binary that must be built beside the desktop executable.
+Install a recent stable Rust (`rustup update stable`), Git, and [Zig 0.16.0](https://ziglang.org/download/). Put `zig` on `PATH`, or set `ZIG` to its absolute executable path. The `embedded-herdr` feature builds the pinned Herdr terminal core into Mercury; the Python plugin host is a separate binary that must be built beside the desktop executable.
 
 Platform prerequisites:
 
@@ -294,8 +298,8 @@ while IFS= read -r setting; do
 done <<EOF
 $python_settings
 EOF
-cargo build --locked -p hermes-python-host
-cargo run --locked -p hermes-cliproxyapi-launcher --features embedded-herdr --bin hermes-cliproxyapi-desktop
+cargo build --locked -p mercury-python-host
+cargo run --locked -p mercury-cliproxyapi-launcher --features embedded-herdr --bin mercury-cliproxyapi-desktop
 ```
 
 On Windows, add the Python DLL directory to this shell's `PATH` and stage the pinned ConPTY helpers next to the debug executables:
@@ -303,12 +307,14 @@ On Windows, add the Python DLL directory to this shell's `PATH` and stage the pi
 ```powershell
 $env:PYO3_PYTHON = ./scripts/python-runtime.ps1
 $env:PATH = "$(Split-Path -Parent $env:PYO3_PYTHON);$env:PATH"
-cargo build --locked -p hermes-python-host
+cargo build --locked -p mercury-python-host
 $fixture = ./scripts/prepare-herdr.ps1
 $target = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).target_directory
 Copy-Item -LiteralPath (Join-Path (Split-Path -Parent $fixture) "conpty") -Destination (Join-Path $target "debug") -Recurse -Force
-cargo run --locked -p hermes-cliproxyapi-launcher --features embedded-herdr --bin hermes-cliproxyapi-desktop
+cargo run --locked -p mercury-cliproxyapi-launcher --features embedded-herdr --bin mercury-cliproxyapi-desktop
 ```
+
+To launch the desktop without the CLIProxyAPI provider, run `cargo run --locked -p mercury-desktop --bin mercury` in the same shell.
 
 Run the workspace tests in the same shell after setting up Python:
 
@@ -327,7 +333,7 @@ The [prerelease workflow](.github/workflows/daily-prerelease.yml) is scheduled f
 | `crates/engine` | Agent engine: providers (OpenAI-compatible, Anthropic, Responses), tools, MCP, subagents, accounts, plugins, references |
 | `crates/library` | Local storage: sessions, projects, bots and groups, webhooks, profiles |
 | `crates/gateway` | JSON-RPC gateway server and client, webhook receiver |
-| `crates/desktop` | The Iced app, which also runs the gateway (`hermes-desktop gateway`) |
+| `crates/desktop` | The Iced app, which also runs the gateway (`mercury gateway`) |
 | `crates/python-host` | Embedded CPython that runs Python plugins |
 | `benchmarks/` | Benchmark harness and results |
 
@@ -335,16 +341,16 @@ Chat history and the catalog live in `mercury.db`. The [session storage guide](c
 
 ## Credentials
 
-Saved API keys and sign-in tokens are encrypted with a key kept in the macOS Keychain, Windows Credential Manager or the Linux Secret Service. Without one (a headless Linux host), they stay in files only your account can read. Because builds are not signed with a developer certificate, macOS may ask once after an update whether Hermes may use the key.
+Saved API keys and sign-in tokens are encrypted with a key kept in the macOS Keychain, Windows Credential Manager or the Linux Secret Service. Without one (a headless Linux host), they stay in files only your account can read. Because builds are not signed with a developer certificate, macOS may ask once after an update whether Mercury may use the key.
 
 ## Not done yet
 
 - **Not tried by hand:** Windows and Linux (CI tests them and starts the packaged apps), and connecting to a reachable cloud agent. SSH is tested against a real OpenSSH server on the same machine, with a stand-in for the remote Hermes.
 - **Missing:**
   - signing and notarization, which need paid certificates;
-  - installing updates by itself: Hermes downloads, verifies and opens the installer when you ask;
+  - installing updates by itself: Mercury downloads, verifies and opens the installer when you ask;
   - most of the stock gateway's methods ([`FEATURE_PARITY.md`](FEATURE_PARITY.md) lists them), and desktop plugin surfaces other than pages.
 
 ## License
 
-MIT; see [LICENSE](LICENSE). The app is derived from Hermes Agent by Nous Research, also MIT. Its notice is in [LICENSE-HERMES-AGENT](LICENSE-HERMES-AGENT). Official binaries embed MPL-2.0 Reliquary; see [RELIQUARY-NOTICE](RELIQUARY-NOTICE) for the pinned source and license. The Hermes name, wordmark and icon belong to Nous Research.
+MIT; see [LICENSE](LICENSE). The app is derived from Hermes Agent by Nous Research, also MIT. Its notice is in [LICENSE-UPSTREAM-AGENT](LICENSE-UPSTREAM-AGENT). Official binaries embed MPL-2.0 Reliquary; see [RELIQUARY-NOTICE](RELIQUARY-NOTICE) for the pinned source and license. The Hermes name, wordmark and icon belong to Nous Research.

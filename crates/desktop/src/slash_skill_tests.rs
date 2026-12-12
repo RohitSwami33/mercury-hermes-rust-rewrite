@@ -1,7 +1,7 @@
 use super::*;
-use crate::{Config, Hermes, Message, remote};
+use crate::{Config, Mercury, Message, remote};
 use axum::{Json, Router, http::header, routing::post};
-use hermes_engine::{managed_skills::Store, settings::ProfileSettings};
+use mercury_engine::{managed_skills::Store, settings::ProfileSettings};
 use iced::futures::StreamExt;
 use serde_json::{Value, json};
 use std::{sync::Mutex, time::Duration};
@@ -51,7 +51,7 @@ fn request_retries_and_picker_state_are_scoped_to_the_connection_and_chat() {
 #[test]
 fn skill_errors_restore_only_an_empty_current_composer_submission() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let summary = app.library.as_ref().unwrap().create_session(None, None).unwrap();
         app.open_gateway_chat(summary.clone());
         app.chat.ready = true;
@@ -97,7 +97,7 @@ fn skill_errors_restore_only_an_empty_current_composer_submission() {
 const SKILL: &str =
     "---\nname: procedure\ndescription: A reusable procedure\n---\nFollow these steps.\n";
 
-async fn finish(app: &mut Hermes, task: Task<Message>, lose_reply: bool) -> Value {
+async fn finish(app: &mut Mercury, task: Task<Message>, lose_reply: bool) -> Value {
     tokio::time::timeout(Duration::from_secs(15), async {
         let mut streams = iced::futures::stream::SelectAll::new();
         streams.push(iced_runtime::task::into_stream(task).expect("the command must dispatch"));
@@ -138,7 +138,7 @@ async fn finish(app: &mut Hermes, task: Task<Message>, lose_reply: bool) -> Valu
 fn desktop_learning_stages_reviews_preserves_arguments_and_replays_a_lost_reply() {
     crate::interaction_tests::isolated_ui_test(|| {
         tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
-            let (mut app, boot) = Hermes::new();
+            let (mut app, boot) = Mercury::new();
             drop(boot);
             drop(app.gateway_update(remote::Update::Created(Err("Startup is deferred by this fixture".into()))));
             let root = app.library.as_ref().unwrap().root().to_owned();
@@ -171,8 +171,8 @@ fn desktop_learning_stages_reviews_preserves_arguments_and_replays_a_lost_reply(
                 }))).await.unwrap();
             });
             let config = Config { base_url: format!("http://{address}/v1"), model: "draft-fixture".into(), api_key: String::new(), ..Default::default() };
-            let host = hermes_gateway::GatewayHost::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
-            host.start_profile(hermes_gateway::GatewayConfig::new(&root, config.clone())).await.unwrap();
+            let host = mercury_gateway::GatewayHost::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+            host.start_profile(mercury_gateway::GatewayConfig::new(&root, config.clone())).await.unwrap();
             app.config = config;
             app.project = Some(app.library.as_ref().unwrap().add_project(&root).unwrap());
 
@@ -234,7 +234,7 @@ fn desktop_learning_stages_reviews_preserves_arguments_and_replays_a_lost_reply(
 #[test]
 fn detached_skill_results_leave_the_composer_and_remote_authority_alone() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, boot) = Hermes::new();
+        let (mut app, boot) = Mercury::new();
         drop(boot);
         let summary = app
             .library

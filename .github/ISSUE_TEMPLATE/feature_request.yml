@@ -17,10 +17,10 @@ body:
     validations:
       required: true
   - type: textarea
-    id: hermes
+    id: upstream
     attributes:
-      label: Does Hermes Agent already do this?
-      description: If the stock Hermes Desktop or CLI has this, link the docs or describe how it behaves there. Mercury aims for parity.
+      label: Does the upstream agent already do this?
+      description: If the upstream desktop or CLI has this, link the docs or describe how it behaves there. Mercury aims for parity.
   - type: textarea
     id: alternatives
     attributes:

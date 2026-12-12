@@ -1,10 +1,10 @@
 """Compare a native composer session on the pinned stock and Rust gateway owners.
 
-Use the installed Hermes venv, e.g.:
+Use the installed upstream venv, e.g.:
   python scripts/verify_stock_composer_shell.py --source-checkout ../hermes-agent \
-      --gateway-exe target/debug/hermes-gateway
+      --gateway-exe target/debug/mercury-gateway
 
-On Windows pass hermes-gateway.exe. Omit --gateway-exe for a stock-only baseline.
+On Windows pass mercury-gateway.exe. Omit --gateway-exe for a stock-only baseline.
 Both owners run in the foreground in isolated temporary profiles, and requests use
 the pinned Python client's normal discovery, private-control ticket, and WebSocket.
 """
@@ -136,11 +136,11 @@ def fixture_env(profile, user):
         "PYTHONUTF8": "1",
         "PYTHONDONTWRITEBYTECODE": "1",
         "HERMES_HOME": str(profile),
-        "HERMES_RUST_DATA_DIR": str(profile),
+        "MERCURY_DATA_DIR": str(profile),
         "OPENROUTER_API_KEY": SYNTHETIC_SECRET,
-        "HERMES_RUST_API_KEY": SYNTHETIC_SECRET,
-        "HERMES_RUST_BASE_URL": "http://127.0.0.1:1/v1",
-        "HERMES_RUST_MODEL": "no-inference",
+        "MERCURY_API_KEY": SYNTHETIC_SECRET,
+        "MERCURY_BASE_URL": "http://127.0.0.1:1/v1",
+        "MERCURY_MODEL": "no-inference",
         "COMPOSER_FIXTURE_ENV": "ordinary fixture value",
         **home_vars,
     }
@@ -160,7 +160,7 @@ def owner(name, source, gateway_exe, root, backend):
     if gateway_exe is None:
         argv = [sys.executable, "-m", "hermes_cli.main", "gateway", "run", "--no-supervise"]
     else:
-        launcher = [] if gateway_exe.stem == "hermes-gateway" else ["gateway", "run"]
+        launcher = [] if gateway_exe.stem == "mercury-gateway" else ["gateway", "run"]
         argv = [str(gateway_exe), *launcher, "--ephemeral-token", "--host", "127.0.0.1",
                 "--port", "0", "--data-dir", str(home)]
     log = root / f"{name}.log"
@@ -187,7 +187,8 @@ def owner(name, source, gateway_exe, root, backend):
 async def discover(home, process):
     from hermes_cli.gateway_runtime import discover_gateway_endpoint
 
-    deadline = time.monotonic() + 50
+    # The stock Windows owner imports the full Python gateway on a cold checkout.
+    deadline = time.monotonic() + (120 if WINDOWS else 50)
     while True:
         if process.poll() is not None:
             raise RuntimeError(f"gateway exited during startup with code {process.returncode}")

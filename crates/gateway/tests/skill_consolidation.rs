@@ -2,10 +2,10 @@
 mod support;
 
 use axum::{Json, Router, body::Body, http::header, response::IntoResponse, routing::post};
-use hermes_engine::managed_skills::{
+use mercury_engine::managed_skills::{
     FileEdit, Operation, ProposalOrigin, ProposalSource, SkillAction, Store,
 };
-use hermes_gateway::client::{ClientOptions, GatewayClient};
+use mercury_gateway::client::{ClientOptions, GatewayClient};
 use serde_json::{Value, json};
 use std::{
     process::{Command, Stdio},
@@ -77,7 +77,7 @@ async fn consolidation_is_reviewed_and_replayable() {
         }))).await.unwrap();
     });
     let mut gateway = Gateway(
-        Command::new(env!("CARGO_BIN_EXE_hermes-gateway"))
+        Command::new(env!("CARGO_BIN_EXE_mercury-gateway"))
             .args([
                 "gateway",
                 "run",
@@ -87,12 +87,12 @@ async fn consolidation_is_reviewed_and_replayable() {
                 "--data-dir",
             ])
             .arg(home.path())
-            .env("HERMES_RUST_BASE_URL", url)
-            .env("HERMES_RUST_MODEL", "consolidation-fixture")
-            .env("HERMES_RUST_API_KEY", "")
-            .env("HERMES_RUST_MCP_URL", "")
-            .env_remove("HERMES_RUST_PROVIDER_KIND")
-            .env_remove("HERMES_RUST_CLIPROXYAPI_SETTINGS")
+            .env("MERCURY_BASE_URL", url)
+            .env("MERCURY_MODEL", "consolidation-fixture")
+            .env("MERCURY_API_KEY", "")
+            .env("MERCURY_MCP_URL", "")
+            .env_remove("MERCURY_PROVIDER_KIND")
+            .env_remove("MERCURY_CLIPROXYAPI_SETTINGS")
             .env_remove("APPIMAGE")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -228,7 +228,7 @@ async fn consolidation_is_reviewed_and_replayable() {
             .content
             .contains("Original member")
     );
-    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_hermes-gateway"))
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_mercury-gateway"))
         .args([
             "gateway",
             "skills",

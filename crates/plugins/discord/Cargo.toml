@@ -1,5 +1,5 @@
 [package]
-name = "hermes-discord-plugin"
+name = "mercury-discord-plugin"
 version.workspace = true
 edition.workspace = true
 publish = false
@@ -12,8 +12,8 @@ anyhow.workspace = true
 async-trait = "0.1"
 base64 = "0.22"
 futures-util = "0.3"
-hermes-engine = { path = "../../engine" }
-hermes-gateway-core = { path = "../../gateway/core", features = ["voice-codec"] }
+mercury-engine = { path = "../../engine" }
+mercury-gateway-core = { path = "../../gateway/core", features = ["voice-codec"] }
 ogg = "0.9.2"
 opus2 = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "stream"] }
@@ -32,6 +32,6 @@ uuid = { version = "1", features = ["v4"] }
 async-channel.workspace = true
 axum = { version = "0.8", features = ["ws", "multipart"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-hermes-gateway-core = { path = "../../gateway/core", features = ["test-support"] }
-hermes-library = { path = "../../library" }
+mercury-gateway-core = { path = "../../gateway/core", features = ["test-support"] }
+mercury-library = { path = "../../library" }
 tempfile = "3"

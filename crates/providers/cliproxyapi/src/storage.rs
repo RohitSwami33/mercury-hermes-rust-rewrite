@@ -64,7 +64,7 @@ pub(super) fn index_path(namespace: &str, root: &Url) -> Result<PathBuf> {
         ROOT.path().to_path_buf()
     };
     #[cfg(not(test))]
-    let base = hermes_engine::models::catalog_storage_root()?;
+    let base = mercury_engine::models::catalog_storage_root()?;
     let dir = base.join(namespace);
     fs::create_dir_all(&dir)?;
     ensure!(

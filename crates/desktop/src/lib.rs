@@ -1,4 +1,4 @@
-//! Native Hermes client. Execution and durable transcripts belong to the engine.
+//! Native Mercury client. Execution and durable transcripts belong to the engine.
 mod ui;
 mod session_order;
 mod motion;
@@ -97,8 +97,8 @@ mod handoff_ipc;
 #[cfg(target_os = "macos")] mod macos_uri;
 static HANDOFF_PRIMARY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-use hermes_engine::{CancellationToken, Config, Entry, History, ProviderKind, Session, ToolCall, portal};
-use hermes_library::{ArchiveFilter, Library, Project, SessionQuery, SessionSource, SessionSummary};
+use mercury_engine::{CancellationToken, Config, Entry, History, ProviderKind, Session, ToolCall, portal};
+use mercury_library::{ArchiveFilter, Library, Project, SessionQuery, SessionSource, SessionSummary};
 use iced::{Element, Subscription, Task, Theme, keyboard, widget::{self, markdown, text_editor}};
 use serde::{Deserialize, Serialize};
 use std::{fmt, path::{Path, PathBuf}, sync::Arc};
@@ -130,7 +130,7 @@ struct WindowScope {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     project: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    roster: Option<hermes_library::RosterAudience>,
+    roster: Option<mercury_library::RosterAudience>,
 }
 impl WindowScope {
     /// The child window's arguments for opening `id` here.
@@ -163,37 +163,40 @@ fn group_prompt(prompt: &str) -> (&str, Option<&str>) {
 pub unsafe fn capture_launch_environment() {
     let gateway = std::env::args_os().nth(1).is_some_and(|arg| arg == "gateway");
     // SAFETY: the launcher calls this before starting any other thread.
-    unsafe { hermes_gateway::capture_report_environment(gateway) };
+    unsafe { mercury_gateway::capture_report_environment(gateway) };
 }
 
 #[cfg(any(windows, test))]
-fn gateway_cli_needs_console(command: Option<&std::ffi::OsStr>, missing_output: bool, missing_error: bool) -> bool {
-    matches!(command.and_then(std::ffi::OsStr::to_str), Some("status" | "drain"))
+fn gateway_cli_needs_console(role: Option<&str>, action: Option<&std::ffi::OsStr>, missing_output: bool, missing_error: bool) -> bool {
+    let command = if role == Some("gateway") { action.and_then(std::ffi::OsStr::to_str) } else { role };
+    matches!(command, Some("status" | "drain" | "-h" | "--help" | "-V" | "--version"))
         && missing_output && missing_error
 }
 
 #[test]
 fn gateway_control_attaches_only_when_neither_output_stream_was_inherited() {
-    for command in ["status", "drain", "run", "host"] {
+    for command in ["status", "drain", "--help", "--version", "run", "host"] {
         for (missing_output, missing_error) in [(true, true), (true, false), (false, true), (false, false)] {
             let expected = match command {
-                "status" | "drain" => missing_output && missing_error,
+                "status" | "drain" | "--help" | "--version" => missing_output && missing_error,
                 _ => false,
             };
             assert_eq!(
-                gateway_cli_needs_console(Some(std::ffi::OsStr::new(command)), missing_output, missing_error),
+                gateway_cli_needs_console(Some("gateway"), Some(std::ffi::OsStr::new(command)), missing_output, missing_error),
                 expected,
                 "gateway {command} with missing output {missing_output} and missing error {missing_error}",
             );
         }
     }
-    assert!(!gateway_cli_needs_console(None, true, true));
+    assert!(!gateway_cli_needs_console(Some("gateway"), None, true, true));
+    assert!(gateway_cli_needs_console(Some("--version"), None, true, true));
+    assert!(!gateway_cli_needs_console(Some("--help"), None, false, true));
 }
 
 /// The HUD band names itself; the app window carries the build label, so a development build can be
 /// told apart from a release at a glance (the status bar can be hidden or crowded).
 fn window_title(hud: Option<iced::window::Id>, id: iced::window::Id) -> String {
-    if hud == Some(id) { "Hermes HUD".to_owned() } else { build_title().to_owned() }
+    if hud == Some(id) { "Mercury HUD".to_owned() } else { build_title().to_owned() }
 }
 
 #[cfg(test)]
@@ -201,31 +204,31 @@ fn window_title(hud: Option<iced::window::Id>, id: iced::window::Id) -> String {
 fn the_hud_window_names_itself_and_the_app_window_carries_the_build() {
     let hud = iced::window::Id::unique();
     let app = iced::window::Id::unique();
-    assert_eq!(window_title(Some(hud), hud), "Hermes HUD");
+    assert_eq!(window_title(Some(hud), hud), "Mercury HUD");
     assert_eq!(window_title(Some(hud), app), build_title());
     assert_eq!(window_title(None, app), build_title());
 }
 /// The window title a build label makes, given the label this binary was compiled with.
 fn title_for(version: Option<&str>) -> String {
     match version {
-        Some(version) if !version.trim().is_empty() => format!("Hermes {}", version.trim()),
-        _ => "Hermes".to_owned(),
+        Some(version) if !version.trim().is_empty() => format!("Mercury {}", version.trim()),
+        _ => "Mercury".to_owned(),
     }
 }
 
 pub(crate) fn build_title() -> &'static str {
     static TITLE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    TITLE.get_or_init(|| title_for(option_env!("HERMES_DESKTOP_VERSION")))
+    TITLE.get_or_init(|| title_for(option_env!("MERCURY_DESKTOP_VERSION")))
 }
 
 #[cfg(test)]
 #[test]
 fn a_build_label_names_the_window_and_a_blank_one_falls_back() {
-    assert_eq!(title_for(None), "Hermes");
-    assert_eq!(title_for(Some("")), "Hermes", "an empty label is no label");
-    assert_eq!(title_for(Some("   ")), "Hermes", "nor is a blank one");
-    assert_eq!(title_for(Some(" 1.2.3 ")), "Hermes 1.2.3", "the label is trimmed");
-    assert_eq!(build_title(), title_for(option_env!("HERMES_DESKTOP_VERSION")));
+    assert_eq!(title_for(None), "Mercury");
+    assert_eq!(title_for(Some("")), "Mercury", "an empty label is no label");
+    assert_eq!(title_for(Some("   ")), "Mercury", "nor is a blank one");
+    assert_eq!(title_for(Some(" 1.2.3 ")), "Mercury 1.2.3", "the label is trimmed");
+    assert_eq!(build_title(), title_for(option_env!("MERCURY_DESKTOP_VERSION")));
 }
 
 #[cfg(test)]
@@ -234,7 +237,7 @@ fn toggling_a_folder_folds_it_and_toggling_again_unfolds_it() {
     use crate::interaction_tests::isolated_ui_test;
 
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let _ = app.update(Message::ToggleFolder("fold".to_owned()));
         assert!(app.folded_folders.contains("fold"), "the first click folds");
         let _ = app.update(Message::ToggleFolder("fold".to_owned()));
@@ -242,11 +245,12 @@ fn toggling_a_folder_folds_it_and_toggling_again_unfolds_it() {
     });
 }
 
-pub fn run() -> iced::Result {
-    if let Some(code) = hermes_gateway::owner::dispatch_role() { std::process::exit(code); }
+pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(code) = mercury_gateway::owner::dispatch_role() { std::process::exit(code); }
     // Owner processes must reach their entry point before Iced creates a window.
-    let mut args = std::env::args_os().skip(1);
-    if args.next().is_some_and(|arg| arg == "gateway") {
+    let command = std::env::args_os().nth(1);
+    let role = command.as_deref().and_then(std::ffi::OsStr::to_str);
+    if matches!(role, Some("gateway" | "-h" | "--help" | "-V" | "--version")) {
         #[cfg(windows)]
         {
             use windows_sys::Win32::{
@@ -260,39 +264,49 @@ pub fn run() -> iced::Result {
                 let handle = unsafe { GetStdHandle(stream) };
                 [std::ptr::null_mut(), INVALID_HANDLE_VALUE].contains(&handle)
             });
-            if gateway_cli_needs_console(args.next().as_deref(), missing_output, missing_error) {
+            if gateway_cli_needs_console(role, std::env::args_os().nth(2).as_deref(), missing_output, missing_error) {
                 unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
             }
         }
+        if role != Some("gateway") {
+            println!("Mercury {}", updates::current());
+            if matches!(role, Some("-h" | "--help")) {
+                println!("Usage: mercury [mercury://…]\n       mercury gateway --help\n       mercury --version");
+            }
+            return Ok(());
+        }
         let result = tokio::runtime::Runtime::new().map_err(anyhow::Error::from)
-            .and_then(|runtime| runtime.block_on(hermes_gateway::owner::serve(std::env::args().skip(2))));
+            .and_then(|runtime| runtime.block_on(mercury_gateway::owner::serve(std::env::args().skip(2))));
         if let Err(error) = result {
-            if !hermes_gateway::owner::report_operator_error(&error) {
+            if !mercury_gateway::owner::report_operator_error(&error) {
                 eprintln!("Gateway startup failed: {error:#}");
             }
             std::process::exit(1);
         }
         return Ok(());
     }
-    let root = Session::default_dir().ok();
-    let handoff_guard = root.as_deref().and_then(handoff_ipc::acquire);
+    mercury_engine::environment::validate_provider()?;
+    let root = tokio::runtime::Builder::new_current_thread().enable_all().build()?
+        .block_on(mercury_gateway::owner::default_dir())?;
+    let handoff_guard = handoff_ipc::acquire(&root);
     if handoff_guard.is_none() {
-        if let (Some(root), Some(uri)) = (root.as_deref(), handoff_ipc::argument_link(std::env::args())) {
-            if handoff_ipc::send(root, &uri).is_ok() { return Ok(()); }
+        if let Some(uri) = handoff_ipc::argument_link(std::env::args()) {
+            if handoff_ipc::send(&root, &uri).is_ok() { return Ok(()); }
         }
     }
     HANDOFF_PRIMARY.store(handoff_guard.is_some(), std::sync::atomic::Ordering::Relaxed);
     #[cfg(target_os = "macos")]
     let _macos_url_handler = macos_uri::install();
     // A daemon: the app window plus the HUD band (its own window, as in Electron).
-    iced::daemon(Hermes::new, Hermes::update_synced, Hermes::view_window)
-        .title(|app: &Hermes, id: iced::window::Id| window_title(app.hud.window, id))
-        .subscription(Hermes::subscription).theme(|app: &Hermes, _: iced::window::Id| ui::theme_for(app.dark))
+    iced::daemon(Mercury::new, Mercury::update_synced, Mercury::view_window)
+        .title(|app: &Mercury, id: iced::window::Id| window_title(app.hud.window, id))
+        .subscription(Mercury::subscription).theme(|app: &Mercury, _: iced::window::Id| ui::theme_for(app.dark))
         // Windows paint their own backgrounds, so the pet and wake pill can be see-through.
-        .style(|app: &Hermes, _theme: &iced::Theme| iced::theme::Style { background_color: iced::Color::TRANSPARENT, text_color: ui::palette(app.dark).foreground })
+        .style(|app: &Mercury, _theme: &iced::Theme| iced::theme::Style { background_color: iced::Color::TRANSPARENT, text_color: ui::palette(app.dark).foreground })
         .font(include_bytes!("../assets/fonts/codicon.ttf").as_slice()).font(welcome::FONT_BYTES)
-        .font(appearance::MONO_FONT_BYTES).font(appearance::UI_FONT_FILES[0]).font(appearance::UI_FONT_FILES[1]).font(appearance::UI_FONT_FILES[2]).font(appearance::UI_FONT_FILES[3]).default_font(appearance::UI_FONT).scale_factor(|app: &Hermes, _: iced::window::Id| app.appearance.preferences.ui_scale as f32 / 100.0)
-        .run()
+        .font(appearance::MONO_FONT_BYTES).font(appearance::UI_FONT_FILES[0]).font(appearance::UI_FONT_FILES[1]).font(appearance::UI_FONT_FILES[2]).font(appearance::UI_FONT_FILES[3]).default_font(appearance::UI_FONT).scale_factor(|app: &Mercury, _: iced::window::Id| app.appearance.preferences.ui_scale as f32 / 100.0)
+        .run()?;
+    Ok(())
 }
 
 fn window_settings(ui_scale: f32) -> iced::window::Settings {
@@ -306,7 +320,7 @@ fn window_settings(ui_scale: f32) -> iced::window::Settings {
         exit_on_close_request: false, position, ..Default::default()
     };
     #[cfg(feature = "ui-test")]
-    let settings = if std::env::var_os("HERMES_RUST_TEST_CAPTURE").is_some() {
+    let settings = if std::env::var_os("MERCURY_TEST_CAPTURE").is_some() {
         iced::window::Settings { position: iced::window::Position::Specific(iced::Point::new(-9000.0, -9000.0)), ..settings }
     } else { settings };
     #[cfg(target_os = "macos")]
@@ -317,7 +331,7 @@ fn window_settings(ui_scale: f32) -> iced::window::Settings {
     // (packaging/linux), which gives the window its icon and its place in the taskbar.
     #[cfg(target_os = "linux")]
     let settings = iced::window::Settings { platform_specific: iced::window::settings::PlatformSpecific {
-        application_id: "com.nousresearch.hermes.rust-development".into(), ..Default::default()
+        application_id: "io.github.itsflownium.mercury".into(), ..Default::default()
     }, ..settings };
     // On Linux the window draws its own frame (window_frame.rs).
     let settings = iced::window::Settings { decorations: !window_frame::INTEGRATED, ..settings };
@@ -367,16 +381,19 @@ impl Preferences {
     fn path() -> Result<PathBuf, String> {
         Session::default_dir().map(|p| p.join("desktop-preferences.json")).map_err(|e| e.to_string())
     }
+    fn endpoint_overridden() -> bool {
+        mercury_engine::environment::var_os("MERCURY_BASE_URL").is_some()
+            || mercury_engine::environment::var_os("MERCURY_PROVIDER_KIND").is_some()
+    }
     fn load() -> Config {
         let mut config = Config::from_env();
-        let explicit_endpoint = std::env::var_os("HERMES_RUST_BASE_URL").is_some()
-            || std::env::var_os("HERMES_RUST_PROVIDER_KIND").is_some();
-        let explicit = explicit_endpoint || std::env::var_os("HERMES_RUST_API_KEY").is_some()
+        let explicit_endpoint = Self::endpoint_overridden();
+        let explicit = explicit_endpoint || mercury_engine::environment::var_os("MERCURY_API_KEY").is_some()
             || std::env::var_os("OPENROUTER_API_KEY").is_some()
             || config.cliproxyapi.as_deref().is_some_and(|settings| settings.imported.is_some());
         if !explicit {
             config.base_url = portal::INFERENCE.into();
-            config.model = std::env::var("HERMES_RUST_MODEL").unwrap_or_else(|_| portal::AUTO_MODEL.into());
+            config.model = mercury_engine::environment::var("MERCURY_MODEL").ok().flatten().unwrap_or_else(|| portal::AUTO_MODEL.into());
             config.api_key.clear();
         }
         if let Ok(path) = Self::path()
@@ -386,7 +403,7 @@ impl Preferences {
                 config.base_url = saved.base_url;
                 config.kind = saved.kind;
             }
-            if std::env::var_os("HERMES_RUST_MODEL").is_none() { config.model = saved.model; }
+            if mercury_engine::environment::var_os("MERCURY_MODEL").is_none() { config.model = saved.model; }
             let env = Config::from_env();
             if config.base_url.trim_end_matches('/') != env.base_url.trim_end_matches('/')
                 || config.kind != env.kind
@@ -399,7 +416,7 @@ impl Preferences {
     }
     /// The saved endpoint the last session used, when its URL is still the one being loaded.
     fn endpoint() -> Option<String> {
-        if std::env::var_os("HERMES_RUST_BASE_URL").is_some() || std::env::var_os("HERMES_RUST_PROVIDER_KIND").is_some() { return None; }
+        if Self::endpoint_overridden() { return None; }
         let saved: Self = serde_json::from_slice(&std::fs::read(Self::path().ok()?).ok()?).ok()?;
         saved.endpoint
     }
@@ -539,7 +556,7 @@ struct ArchiveScope {
     gateway: Option<(String, u64)>,
 }
 
-struct Hermes {
+struct Mercury {
     intro_width:f32, backdrop: bool, backdrop_image: Option<iced::widget::image::Handle>, portal_connected: bool, draft_revision:u64, draft_save_pending:bool,
     library: Option<Library>, sessions: Vec<SessionSummary>, current: Option<SessionSummary>,
     project: Option<Project>, projects: Vec<Project>,
@@ -575,7 +592,7 @@ struct Hermes {
     profiles: profiles::State,
     starmap: starmap::State,
     /// Live child agents of the current chat's turn (Agents page spawn tree).
-    subagents: Vec<hermes_engine::subagents::Progress>,
+    subagents: Vec<mercury_engine::subagents::Progress>,
     subagent_open: Option<String>,
     quick_entry: quick_entry::State,
     overlays: overlays::State, window_frame: window_frame::State,
@@ -600,7 +617,7 @@ struct Hermes {
     project_discovery: project_discovery::State,
 }
 
-impl Hermes {
+impl Mercury {
     fn new() -> (Self, Task<Message>) {
         free_tier::reserve_on_first_launch();
         let mut app = Self {
@@ -686,7 +703,7 @@ impl Hermes {
         // the theme query returns.
         initial.insert(0, iced::system::theme().map(Message::SystemTheme).chain(open.map(|id| Message::WindowId(Some(id)))));
         #[cfg(feature = "ui-test")]
-        if std::env::var_os("HERMES_RUST_OPEN_ARTIFACT").is_some() {
+        if std::env::var_os("MERCURY_OPEN_ARTIFACT").is_some() {
             app.onboarding.open = false;
             initial.push(Task::perform(async { tokio::time::sleep(std::time::Duration::from_secs(2)).await; }, |_| Message::Navigate(Screen::Artifacts)));
         }
@@ -696,21 +713,21 @@ impl Hermes {
         if !app.secondary { initial.push(app.scheduled.reset(profile, workspace).map(Message::Scheduled)); }
         // The HUD hook also runs on screen (no capture), so the native frost and fade can be photographed.
         #[cfg(feature = "ui-test")]
-        if std::env::var_os("HERMES_RUST_TEST_HUD").is_some() {
+        if std::env::var_os("MERCURY_TEST_HUD").is_some() {
             app.onboarding.open = false;
             initial.push(Task::perform(async { tokio::time::sleep(std::time::Duration::from_millis(600)).await; }, |_| Message::Hud(hud::Action::Toggle)));
             #[cfg(target_os = "macos")]
-            if std::env::var_os("HERMES_RUST_TEST_HUD_INPUT").is_some() {
+            if std::env::var_os("MERCURY_TEST_HUD_INPUT").is_some() {
                 initial.push(Task::perform(async { tokio::time::sleep(std::time::Duration::from_millis(3000)).await; }, |_| Message::HudTestInput));
             }
         }
         #[cfg(feature = "ui-test")]
-        if std::env::var_os("HERMES_RUST_TEST_CAPTURE").is_some() {
-            if std::env::var_os("HERMES_RUST_TEST_PET").is_some() {
+        if std::env::var_os("MERCURY_TEST_CAPTURE").is_some() {
+            if std::env::var_os("MERCURY_TEST_PET").is_some() {
                 app.onboarding.open = false;
                 initial.push(Task::perform(async { tokio::time::sleep(std::time::Duration::from_millis(500)).await; }, |_| Message::Overlay(overlays::Action::TogglePet)));
             }
-            if std::env::var_os("HERMES_RUST_TEST_QUICK").is_some() {
+            if std::env::var_os("MERCURY_TEST_QUICK").is_some() {
                 app.onboarding.open = false;
                 initial.push(Task::perform(async { tokio::time::sleep(std::time::Duration::from_millis(600)).await; }, |_| Message::QuickEntry(quick_entry::Action::Hotkey)));
                 initial.push(Task::perform(async { tokio::time::sleep(std::time::Duration::from_millis(1000)).await; }, |_| Message::QuickEntry(quick_entry::Action::Text("Summarize my unread mail".into()))));
@@ -777,7 +794,7 @@ impl Hermes {
         self.banner = Some(Banner { text, error: true });
     }
     fn note(&mut self, text: impl Into<String>) { self.banner = Some(Banner { text: text.into(), error: false }); }
-    fn show_memory_recall(&mut self, status: hermes_engine::RecallStatus) {
+    fn show_memory_recall(&mut self, status: mercury_engine::RecallStatus) {
         if status.count == 0 {
             self.note(format!("{} recalled context", status.provider_label));
         } else {
@@ -787,7 +804,7 @@ impl Hermes {
     }
     fn is_portal(&self) -> bool { self.config.kind.is_auto() && portal::is_portal(&self.config.base_url) }
     fn portal_config(&self) -> Config {
-        Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: portal::INFERENCE.into(), model: if self.is_portal() { self.config.model.clone() } else { std::env::var("HERMES_RUST_MODEL").unwrap_or_else(|_| portal::AUTO_MODEL.into()) }, api_key: String::new() }
+        Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: portal::INFERENCE.into(), model: if self.is_portal() { self.config.model.clone() } else { mercury_engine::environment::var("MERCURY_MODEL").ok().flatten().unwrap_or_else(|| portal::AUTO_MODEL.into()) }, api_key: String::new() }
     }
     fn ready(&self) -> bool { self.config.validate().is_ok() && (!self.is_portal() || self.portal_connected) }
     fn workspace(&self) -> Option<PathBuf> {
@@ -859,7 +876,7 @@ impl Hermes {
     fn read_finished_reply(&mut self) -> Task<Message> {
         if self.reads_replies_now()
             && let Some((turn_index, turn))=self.history.turns.iter().enumerate().next_back()
-            && turn.status==hermes_engine::Status::Complete
+            && turn.status==mercury_engine::Status::Complete
             && let Some((entry_index,Entry::Assistant{text,..}))=turn.entries.iter().enumerate().rev().find(|(_,entry)|matches!(entry,Entry::Assistant{text,..} if !text.trim().is_empty())) {
             return self.voice_update(voice::Action::Speak(format!("{turn_index}:{entry_index}"),text.clone()));
         }
@@ -972,7 +989,7 @@ impl Hermes {
         self.create_gateway_chat();
     }
     fn sync_workspace_memory(&self, root: PathBuf) -> Task<Message> {
-        if !hermes_gateway::stock_plugins::has_memory_plugin() {
+        if !mercury_gateway::stock_plugins::has_memory_plugin() {
             return Task::none();
         }
         Task::perform(
@@ -1049,7 +1066,7 @@ impl Hermes {
                 let index = self.tabs.entries.iter().position(|tab| tab.id == id).unwrap_or(0);
                 let offset: f32 = self.tabs.entries.iter().take(index).map(tabs::tab_width).sum();
                 return Task::batch([widget::operation::focus(COMPOSER_ID), widget::operation::snap_to_end(SCROLL_ID),
-                    widget::operation::scroll_to("hermes-session-tabs", widget::operation::AbsoluteOffset { x: Some(offset), y: None })]);
+                    widget::operation::scroll_to("mercury-session-tabs", widget::operation::AbsoluteOffset { x: Some(offset), y: None })]);
             }
             Action::Close(id) => {
                 let current = self.current.as_ref().is_some_and(|current| current.id == id);
@@ -1180,7 +1197,7 @@ impl Hermes {
                 Action::OpenFolder => self.palette_command(commands::Command::OpenFolder),
                 Action::PinSession => self.current.as_ref().map(|current| current.id.clone()).map(|id| self.update(Message::TogglePin(id))).unwrap_or_else(Task::none),
                 Action::ArchiveSession => self.current.as_ref().map(|current| (current.id.clone(), !current.archived)).map(|(id, archived)| self.update(Message::ArchiveSession(id, archived))).unwrap_or_else(Task::none),
-                Action::SearchSessions => { self.sidebar_open = true; self.chat_search = true; widget::operation::focus("hermes-session-search") }
+                Action::SearchSessions => { self.sidebar_open = true; self.chat_search = true; widget::operation::focus("mercury-session-search") }
                 Action::FocusComposer => {
                     if self.screen != Screen::Chat || self.layout_menu || self.attach_menu { return Task::none(); }
                     if let keyboard::Event::KeyPressed { key: keyboard::Key::Character(character), modifiers, .. } = &event
@@ -1251,7 +1268,7 @@ impl Hermes {
             _ => None,
         };
         #[cfg(debug_assertions)]
-        if std::env::var_os("HERMES_RUST_WEBVIEW_TRACE").is_some() {
+        if mercury_engine::environment::var_os("MERCURY_WEBVIEW_TRACE").is_some() {
             eprintln!("cover: screen={:?} commands={} picker={} onboarding={} statusbar={} layout={} attach={} reasoning={} html={:?}", self.screen, self.commands.is_open(), self.models.picker,
                 self.onboarding.open, self.statusbar.menu.is_some(), self.layout_menu, self.attach_menu, self.reasoning.anchor.is_some(), self.artifacts.trace());
         }
@@ -1920,7 +1937,7 @@ impl Hermes {
             Message::OpenPluginLink(link) => { self.webview.clear_offer(); return self.update(Message::Link(link)); }
             Message::BrowseWorkspace if !self.running && !self.browsing => {
                 self.browsing = true;
-                return Task::perform(async { tokio::task::spawn_blocking(choose_folder).await.map_err(|e| e.to_string()).and_then(|r| r) }, Message::FolderChosen);
+                return Task::perform(async { tokio::task::spawn_blocking(|| choose_folder(picker::choose)).await.map_err(|e| e.to_string()).and_then(|r| r) }, Message::FolderChosen);
             }
             Message::BrowseWorkspace => {},
             Message::FolderChosen(result) => {
@@ -2012,7 +2029,7 @@ impl Hermes {
                 return widget::operation::focus(COMPOSER_ID);
             }
             Message::OpenAgentTerminal(terminal_id) => {
-                if !hermes_engine::herdr::valid_id(&terminal_id) {
+                if !mercury_engine::herdr::valid_id(&terminal_id) {
                     self.error("This result does not contain a valid agent terminal ID.");
                     return Task::none();
                 }
@@ -2024,8 +2041,8 @@ impl Hermes {
             Message::Terminal(action) => return self.terminal.update(action).map(Message::Terminal),
             Message::Artifacts(action) => {
                 let (task, effect) = self.artifacts.update(action, self.library.clone(), self.current.clone().map(|summary| (summary, self.history.clone())));
-                #[cfg(feature = "ui-test")]
-                if std::env::var_os("HERMES_RUST_OPEN_ARTIFACT").is_some() && self.artifacts.html_preview().is_some() { self.screen = Screen::Artifacts; }
+                #[cfg(any(test, feature = "ui-test"))]
+                if std::env::var_os("MERCURY_OPEN_ARTIFACT").is_some() && self.artifacts.html_preview().is_some() { self.screen = Screen::Artifacts; }
                 let effect = match effect {
                     Some(artifacts::Effect::OpenSession(id)) => {
                         if let Some(library) = &self.library {
@@ -2172,8 +2189,8 @@ impl Hermes {
                 self.portal_dark = mode == iced::theme::Mode::Dark;
                 self.apply_system_dark();
                 #[cfg(feature = "ui-test")]
-                if std::env::var_os("HERMES_RUST_TEST_CAPTURE").is_some() {
-                    if let Ok(preference) = std::env::var("HERMES_RUST_TEST_THEME") {
+                if std::env::var_os("MERCURY_TEST_CAPTURE").is_some() {
+                    if let Ok(preference) = std::env::var("MERCURY_TEST_THEME") {
                         match preference.as_str() { "light" => { self.dark = false; return Task::none(); }, "dark" => { self.dark = true; return Task::none(); }, _ => {} }
                     }
                 }
@@ -2202,7 +2219,7 @@ impl Hermes {
             Message::ToggleChatSearch => {
                 self.chat_search = !self.chat_search;
                 if !self.chat_search { self.search.clear(); }
-                else { return widget::operation::focus("hermes-session-search"); }
+                else { return widget::operation::focus("mercury-session-search"); }
             }
             Message::FlipPanes => self.flipped = !self.flipped,
             Message::ToggleLayout => self.layout_menu = !self.layout_menu,
@@ -2392,7 +2409,7 @@ impl Hermes {
                 let _ = self.statusbar.update(statusbar::Action::SetApproval(mode), None);
                 if let Some(library) = &self.library {
                     let mut changes = serde_json::Map::new(); changes.insert("approval_mode".into(), serde_json::json!(mode));
-                    match hermes_engine::settings::ProfileSettings::update(library.root(), &changes) {
+                    match mercury_engine::settings::ProfileSettings::update(library.root(), &changes) {
                         Ok(saved) => self.profile_settings.saved = saved,
                         Err(error) => self.error(format!("Could not change the approval mode: {error:#}")),
                     }
@@ -2449,7 +2466,7 @@ impl Hermes {
             Message::Capture => return match self.overlays.pet.or(self.quick_entry.window).or(self.hud.window) { Some(hud) => iced::window::screenshot(hud).map(Message::Captured), None => iced::window::oldest().and_then(iced::window::screenshot).map(Message::Captured) },
             #[cfg(feature = "ui-test")]
             Message::Captured(screenshot) => {
-                if let Some(path) = std::env::var_os("HERMES_RUST_TEST_CAPTURE") {
+                if let Some(path) = std::env::var_os("MERCURY_TEST_CAPTURE") {
                     let path = PathBuf::from(path);
                     if path.is_absolute() {
                         if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
@@ -2486,7 +2503,7 @@ fn hides_as_draft(fresh_draft: bool, remote: bool, current: bool) -> bool {
 
 fn draft_surface(summary: &SessionSummary, history: &History) -> bool {
     history.turns.is_empty() && summary.title == "New chat"
-        && matches!(summary.source, hermes_library::SessionSource::Native | hermes_library::SessionSource::LegacyRust)
+        && matches!(summary.source, mercury_library::SessionSource::Native | mercury_library::SessionSource::LegacyRust)
 }
 
 fn expand_path(value: &str) -> PathBuf {
@@ -2495,8 +2512,10 @@ fn expand_path(value: &str) -> PathBuf {
     }
     PathBuf::from(value)
 }
-fn choose_folder()->Result<Option<PathBuf>,String>{
-    picker::choose("Choose a Hermes workspace",true)
+fn choose_folder(
+    pick: impl FnOnce(&'static str, bool) -> Result<Option<PathBuf>, String>,
+) -> Result<Option<PathBuf>, String> {
+    pick("Choose a Mercury workspace", true)
 }
 
 fn open_url(url: &str) -> Result<(), String> {
@@ -2512,6 +2531,17 @@ fn open_url(url: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn workspace_picker_requests_directories_and_forwards_the_result() {
+        for result in [Ok(Some(PathBuf::from("work space"))), Ok(None), Err("unavailable".to_owned())] {
+            let selected = choose_folder(|title, directories| {
+                assert_eq!(title, "Choose a Mercury workspace");
+                assert!(directories);
+                result.clone()
+            });
+            assert_eq!(selected, result);
+        }
+    }
     #[cfg(test)]
     fn isolated(run: impl FnOnce()) {
         if interaction_tests::in_isolated_profile() {
@@ -2528,7 +2558,7 @@ mod tests {
                 std::env::set_var("XDG_CURRENT_DESKTOP", "KDE");
                 std::env::remove_var("KDE_FULL_SESSION");
             }
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             app.appearance.preferences.mode = appearance::Mode::System;
             app.system_dark = false;
             app.dark = false;
@@ -2552,7 +2582,7 @@ mod tests {
                 std::env::set_var("XDG_CURRENT_DESKTOP", "KDE");
                 std::env::remove_var("KDE_FULL_SESSION");
             }
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             app.appearance.preferences.mode = appearance::Mode::System;
             let system = app.subscription().units();
             app.appearance.preferences.mode = appearance::Mode::Light;
@@ -2570,8 +2600,8 @@ mod tests {
     #[test]
     fn subscriptions_start_and_stop_with_the_wake_word_and_automatic_update_checking() {
         isolated(|| {
-            let (mut app, _boot) = Hermes::new();
-            let units = |app: &Hermes| app.subscription().units();
+            let (mut app, _boot) = Mercury::new();
+            let units = |app: &Mercury| app.subscription().units();
 
             app.voice.preferences.wake_word = false;
             app.voice.wake_listening = false;
@@ -2603,7 +2633,7 @@ mod tests {
         if std::env::args().nth(1).as_deref() == Some("gateway") { let _ = run(); return; }
         let profile = tempfile::tempdir().unwrap();
         let child = std::process::Command::new(std::env::current_exe().unwrap()).args(["gateway", NAME, "--exact", "--nocapture"])
-            .env("HERMES_RUST_DATA_DIR", profile.path().join("data")).env("HERMES_HOME", profile.path().join("home")).output().unwrap();
+            .env("MERCURY_DATA_DIR", profile.path().join("data")).env("HERMES_HOME", profile.path().join("home")).output().unwrap();
         assert_eq!(child.status.code(), Some(1), "the gateway's refusal ends the process");
         assert!(String::from_utf8_lossy(&child.stderr).contains(&format!("Gateway startup failed: Unknown option: {NAME}")));
     }
@@ -2649,7 +2679,7 @@ mod sidebar_row_tests {
     #[test]
     fn opening_a_local_chat_adds_no_row_of_its_own() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             let summary = app.library.as_ref().unwrap().create_session(None, Some("Local")).unwrap();
             app.sessions.clear();
             app.open_gateway_chat(summary);
@@ -2662,7 +2692,7 @@ mod sidebar_row_tests {
     fn an_opened_chat_says_it_is_opening_instead_of_greeting() {
         crate::interaction_tests::isolated_ui_test(|| {
             use crate::interaction_tests::element_texts;
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             let summary = app.library.as_ref().unwrap().create_session(None, Some("Opening")).unwrap();
             app.current = Some(summary);
             app.screen = Screen::Chat;
@@ -2692,14 +2722,14 @@ mod sidebar_row_tests {
     fn only_thinking_with_text_draws_a_pane() {
         crate::interaction_tests::isolated_ui_test(|| {
             use crate::interaction_tests::element_texts;
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             let summary = app.library.as_ref().unwrap().create_session(None, Some("Thinking")).unwrap();
             app.open_gateway_chat(summary);
             app.chat.ready = true;
-            app.history.turns.push(hermes_engine::Turn {
+            app.history.turns.push(mercury_engine::Turn {
                 attachments: vec![], message_times: vec![], prompt: "p".into(), context: String::new(),
-                model: "m".into(), status: hermes_engine::Status::Complete,
-                entries: vec![hermes_engine::Entry::Assistant { text: "the answer".into(), calls: vec![], continuation: None }],
+                model: "m".into(), status: mercury_engine::Status::Complete,
+                entries: vec![mercury_engine::Entry::Assistant { text: "the answer".into(), calls: vec![], continuation: None }],
             });
             app.rendered = vec![vec![None]];
 
@@ -2718,7 +2748,7 @@ mod sidebar_row_tests {
     #[test]
     fn a_thinking_fold_toggles_open_and_closed() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             let _ = app.update_inner(Message::ToggleThinking(0, 1));
             assert!(app.thinking_open.contains(&(0, 1)), "the first click opens the fold");
             let _ = app.update_inner(Message::ToggleThinking(0, 1));
@@ -2729,7 +2759,7 @@ mod sidebar_row_tests {
     #[test]
     fn a_stale_menu_paste_reads_no_text() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             let stale = app.run_id.wrapping_add(1);
             let out = app.update_inner(Message::PastedImage(stale, true, Ok(None)));
             assert!(iced_runtime::task::into_stream(out).is_none(),
@@ -2740,7 +2770,7 @@ mod sidebar_row_tests {
     #[test]
     fn the_agents_menu_toggles_and_a_pick_switches_the_agent() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             app.connections.config.mode = connections::Mode::Cloud;
             app.connections.stock_profiles = vec![
                 crate::remote::StockProfile { name: "worker".into(), model: None },
@@ -2773,7 +2803,7 @@ mod sidebar_row_tests {
     #[test]
     fn a_fresh_local_draft_hides_only_its_own_row() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             let draft = app.library.as_ref().unwrap().create_session(None, Some("Draft")).unwrap();
             let other = app.library.as_ref().unwrap().create_session(None, Some("Other")).unwrap();
             app.current = Some(draft.clone());
@@ -2788,7 +2818,7 @@ mod sidebar_row_tests {
     #[test]
     fn a_paste_aimed_at_another_input_does_not_read_the_clipboard() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             let summary = app.library.as_ref().unwrap().create_session(None, Some("Paste")).unwrap();
             app.open_gateway_chat(summary);
             app.screen = Screen::Chat;
@@ -2829,7 +2859,7 @@ mod sidebar_row_tests {
     #[test]
     fn a_menu_paste_falls_back_to_the_clipboard_text_only_for_the_menu() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             let epoch = app.run_id;
 
             // The menu's Paste asks for the text when the clipboard holds no image ...
@@ -2845,7 +2875,7 @@ mod sidebar_row_tests {
     #[test]
     fn a_current_paste_keeps_its_copy_for_the_capture() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             let summary = app.library.as_ref().unwrap().create_session(None, Some("Paste")).unwrap();
             app.open_gateway_chat(summary);
             app.screen = Screen::Chat;
@@ -2864,7 +2894,7 @@ mod sidebar_row_tests {
     #[test]
     fn a_paste_that_missed_its_chat_removes_its_copy() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             let library = app.library.as_ref().unwrap();
             let old = library.create_session(None, Some("Old draft")).unwrap();
             let new = library.create_session(None, Some("New draft")).unwrap();

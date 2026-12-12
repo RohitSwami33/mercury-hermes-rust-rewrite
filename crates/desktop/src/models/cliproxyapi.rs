@@ -1,6 +1,6 @@
-use super::{Action as ModelAction, Hermes, Message};
+use super::{Action as ModelAction, Mercury, Message};
 use crate::appearance::text;
-use hermes_engine::cliproxyapi::{
+use mercury_engine::cliproxyapi::{
     BillingGateway, CliproxyApiOptions, GroupOverride, Wire, valid_group,
 };
 use iced::{
@@ -49,7 +49,7 @@ pub(crate) struct GroupDraft {
     key: String,
 }
 
-pub(super) fn update(app: &mut Hermes, action: Action) {
+pub(super) fn update(app: &mut Mercury, action: Action) {
     let settings = Arc::make_mut(app.config.cliproxyapi.get_or_insert_with(Default::default));
     let draft = &mut app.models.cliproxyapi_group;
     let changed = match action {
@@ -201,7 +201,7 @@ fn field<'a>(
     column![text(label).size(12), input].spacing(5).into()
 }
 
-pub(crate) fn view(app: &Hermes) -> Element<'_, Message> {
+pub(crate) fn view(app: &Mercury) -> Element<'_, Message> {
     static EMPTY: std::sync::LazyLock<CliproxyApiOptions> =
         std::sync::LazyLock::new(Default::default);
     let options = app.config.cliproxyapi.as_deref().unwrap_or(&EMPTY);

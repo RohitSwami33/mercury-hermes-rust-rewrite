@@ -1,4 +1,4 @@
-use hermes_gateway::owner::{self, OwnerConnection};
+use mercury_gateway::owner::{self, OwnerConnection};
 use std::{future::Future, path::Path, time::Duration};
 use tokio::time::{error::Elapsed, sleep, timeout};
 

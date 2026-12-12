@@ -2,9 +2,9 @@
 //! the native runtime's real local catalog and single interactive session.
 //! Sources: app/command-center/index.tsx, app/agents/index.tsx, overlay primitives.
 use crate::appearance::text;
-use super::{Hermes, Message, Screen, ui};
-use hermes_engine::{Entry, Status};
-use hermes_library::{SessionSource, SessionSummary};
+use super::{Mercury, Message, Screen, ui};
+use mercury_engine::{Entry, Status};
+use mercury_library::{SessionSource, SessionSummary};
 use iced::{
     Alignment, Border, Color, Element, Fill, Font, Padding,
     widget::{Space, button, column, container, row, scrollable, text_input},
@@ -30,14 +30,14 @@ impl Source {
     fn matches(self, session: &SessionSummary) -> bool {
         match self {
             Self::All => true,
-            Self::Native => !matches!(session.source, SessionSource::Hermes { .. }),
-            Self::Imported => matches!(session.source, SessionSource::Hermes { .. }),
+            Self::Native => !matches!(session.source, SessionSource::Upstream { .. }),
+            Self::Imported => matches!(session.source, SessionSource::Upstream { .. }),
             Self::Archived => session.archived,
         }
     }
 }
 
-pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
+pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark);
     let query = app.command_search.trim().to_lowercase();
     let mut matches = app
@@ -148,7 +148,7 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
     shell(app, "Sessions", body.into(), false)
 }
 
-pub(super) fn agents(app: &Hermes) -> Element<'_, Message> {
+pub(super) fn agents(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark);
     let state = if app.stopping {
         "Stop requested"
@@ -284,7 +284,7 @@ pub(super) fn agents(app: &Hermes) -> Element<'_, Message> {
     )
 }
 
-fn session_row<'a>(app: &'a Hermes, session: &'a SessionSummary) -> Element<'a, Message> {
+fn session_row<'a>(app: &'a Mercury, session: &'a SessionSummary) -> Element<'a, Message> {
     let p = ui::palette(app.dark);
     let current = app
         .current
@@ -357,7 +357,7 @@ fn session_row<'a>(app: &'a Hermes, session: &'a SessionSummary) -> Element<'a, 
 }
 
 fn shell<'a>(
-    app: &'a Hermes,
+    app: &'a Mercury,
     section: &'static str,
     body: Element<'a, Message>,
     agents: bool,
@@ -444,11 +444,11 @@ fn source_label(source: &SessionSource) -> &'static str {
     match source {
         SessionSource::Native => "Local",
         SessionSource::LegacyRust => "Legacy Rust",
-        SessionSource::Hermes { .. } => "Imported Hermes",
+        SessionSource::Upstream { .. } => "Imported",
     }
 }
-fn provider_label(app: &Hermes) -> &'static str {
-    if app.config.kind == hermes_engine::ProviderKind::CliProxyApi {
+fn provider_label(app: &Mercury) -> &'static str {
+    if app.config.kind == mercury_engine::ProviderKind::CliProxyApi {
         "CLIProxyAPI"
     } else if app.config.kind.is_commandcode() {
         "Command Code"
@@ -500,7 +500,7 @@ fn choice_style(p: ui::Palette, selected: bool, status: button::Status) -> butto
 
 /// Agents › Spawn tree (app/agents): live subagent activity for the current turn,
 /// grouped by delegation, with each child's state, tool use and answer.
-fn spawn_tree(app: &Hermes) -> Element<'_, Message> {
+fn spawn_tree(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark);
     let list = &app.subagents;
     let mut col = column![text("Spawn tree").size(14).font(medium()), text("Live subagent activity for the current turn.").size(12).color(p.muted)].spacing(6);
@@ -540,7 +540,7 @@ fn spawn_tree(app: &Hermes) -> Element<'_, Message> {
             if open {
                 if let Some(summary) = &agent.summary { card = card.push(container(text(summary.clone()).size(12)).padding(8).width(Fill).style(move |_| ui::panel(p.secondary, 4.0, None))); }
                 if !app.chat.is_remote() && !agent.session_dir.as_os_str().is_empty()
-                    && let Ok(history) = hermes_engine::read_history(&agent.session_dir)
+                    && let Ok(history) = mercury_engine::read_history(&agent.session_dir)
                 {
                     for entry in history.turns.iter().flat_map(|t| &t.entries) {
                         let line = match entry {
@@ -561,12 +561,32 @@ fn spawn_tree(app: &Hermes) -> Element<'_, Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hermes_engine::ProviderKind;
+    use mercury_engine::ProviderKind;
+
+    #[test]
+    fn source_filters_distinguish_imported_chats_from_local_and_legacy_chats() {
+        let mut chat: SessionSummary = serde_json::from_value(serde_json::json!({
+            "id":"chat", "title":"Draft", "directory":".", "created_at":"", "updated_at":"",
+            "source":{"kind":"upstream","database":"state.db","session_id":"original","imported_at":""}
+        })).unwrap();
+        assert_eq!(source_label(&chat.source), "Imported");
+        assert!(Source::All.matches(&chat) && Source::Imported.matches(&chat));
+        assert!(!Source::Native.matches(&chat));
+        assert!(!Source::Archived.matches(&chat));
+        chat.archived = true;
+        assert!(Source::Archived.matches(&chat));
+        for (source, label) in [(SessionSource::Native, "Local"), (SessionSource::LegacyRust, "Legacy Rust")] {
+            chat.source = source;
+            assert_eq!(source_label(&chat.source), label);
+            assert!(Source::Native.matches(&chat));
+            assert!(!Source::Imported.matches(&chat));
+        }
+    }
 
     #[test]
     fn provider_label_names_every_endpoint_the_panel_can_show() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _) = crate::Hermes::new();
+            let (mut app, _) = crate::Mercury::new();
             app.models.selected_endpoint = None;
             app.portal_connected = false;
 
@@ -592,10 +612,10 @@ mod tests {
 #[test]
 fn the_spawn_tree_groups_interleaved_delegations_and_reads_only_local_child_history() {
     use crate::interaction_tests::{element_texts, isolated_ui_test};
-    use hermes_engine::{ConversationWriter, History, Status, Turn, subagents::Progress};
+    use mercury_engine::{ConversationWriter, History, Status, Turn, subagents::Progress};
 
     isolated_ui_test(|| {
-        let (mut app, _) = Hermes::new();
+        let (mut app, _) = Mercury::new();
         let profile = tempfile::tempdir().unwrap();
         let (writer, _) = ConversationWriter::open(profile.path()).unwrap();
         let mut history = History::default();

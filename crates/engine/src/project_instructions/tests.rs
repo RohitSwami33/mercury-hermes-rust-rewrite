@@ -41,20 +41,23 @@ fn agents_files_chain_from_the_git_root_and_an_override_replaces_its_neighbor() 
 }
 
 #[test]
-fn the_nearest_hermes_file_wins_over_every_other_kind() {
+fn the_nearest_mercury_file_wins_over_every_other_kind() {
     let (_directory, root) = repository();
     let workspace = root.join("app");
-    write(&root.join(".hermes.md"), "repo hermes");
-    write(&workspace.join("HERMES.md"), "app hermes");
+    write(&root.join(".mercury.md"), "repo mercury");
+    write(&workspace.join("HERMES.md"), "legacy");
+    assert!(load(&workspace).unwrap().contains("legacy"));
+    write(&workspace.join("MERCURY.md"), "app mercury");
     write(&workspace.join("AGENTS.md"), "agents");
     let context = load(&workspace).unwrap();
-    assert!(context.contains("app hermes"));
-    assert!(!context.contains("repo hermes") && !context.contains("agents"));
+    assert!(context.contains("app mercury"));
+    assert!(!context.contains("repo mercury") && !context.contains("agents"));
 
     fs::remove_file(workspace.join("HERMES.md")).unwrap();
+    fs::remove_file(workspace.join("MERCURY.md")).unwrap();
     let context = load(&workspace).unwrap();
     assert!(
-        context.contains("## .hermes.md\n\nrepo hermes"),
+        context.contains("## .mercury.md\n\nrepo mercury"),
         "{context}"
     );
 }

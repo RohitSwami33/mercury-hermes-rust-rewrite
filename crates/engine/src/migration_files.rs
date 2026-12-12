@@ -17,8 +17,14 @@ impl ProfileHomes {
         for root in stock
             .into_iter()
             .chain(crate::history::Store::default_dir().ok())
+            .chain(crate::native_root::application_dir().ok())
         {
             homes.include(&root);
+        }
+        if let Ok(old) = crate::native_root::legacy_dir() {
+            homes.include(&old);
+            homes.include(&crate::native_root::backup(&old));
+            homes.include(&crate::native_root::pending(&old));
         }
         homes
     }
@@ -99,12 +105,13 @@ mod tests {
     #[test]
     fn configured_homes_include_stock_and_native_roots() {
         let homes = ProfileHomes::configured();
-        let native = crate::history::Store::default_dir().unwrap();
+        let (native, _) = crate::native_root::resolve().unwrap();
+        let old = crate::native_root::legacy_dir().unwrap();
         let stock = std::env::var_os("HERMES_HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| directories::BaseDirs::new().unwrap().home_dir().join(".hermes"));
 
-        for home in [native, stock] {
+        for home in [native, stock, crate::native_root::backup(&old), crate::native_root::pending(&old), old] {
             let home = home.canonicalize().unwrap_or(home);
             assert!(homes.contains_migration_file(&home.join("backend_migration.json")));
         }

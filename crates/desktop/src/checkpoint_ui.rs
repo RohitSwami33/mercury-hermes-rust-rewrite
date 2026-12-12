@@ -1,7 +1,7 @@
 //! Manual rollback surface attached to stock Settings → Safety.
-use super::{Hermes, Message, ui};
+use super::{Mercury, Message, ui};
 use crate::appearance::text;
-use hermes_engine::{
+use mercury_engine::{
     checkpoint::{RestorePlan, Store, Summary},
     settings::ProfileSettings,
 };
@@ -29,7 +29,7 @@ pub struct State {
     busy: bool,
     request: u64,
 }
-fn store(app: &Hermes) -> Result<Store, String> {
+fn store(app: &Mercury) -> Result<Store, String> {
     let root = app
         .library
         .as_ref()
@@ -38,7 +38,7 @@ fn store(app: &Hermes) -> Result<Store, String> {
     let settings = ProfileSettings::load(root).map_err(|error| error.to_string())?;
     Store::open(root, settings.checkpoint_max_snapshots).map_err(|error| format!("{error:#}"))
 }
-pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
+pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
     let profile = app
         .library
         .as_ref()
@@ -163,7 +163,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
     }
     Task::none()
 }
-pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
+pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark);
     let state = &app.checkpoints;
     let mut body=column![row![text("Filesystem checkpoints").size(14).width(Fill),button(text(if state.busy{"Loading..."}else{"Refresh checkpoints"}).size(11)).on_press_maybe((!state.busy).then_some(Message::Checkpoint(Action::Refresh))).style(button::text)].spacing(10).align_y(Alignment::Center),

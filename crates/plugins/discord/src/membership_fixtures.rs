@@ -72,7 +72,7 @@ async fn discord_refreshes_expired_guild_evidence_for_a_waiting_native_claim() {
     .await;
     wait_status(&gateway, |status| status["input"][0]["state"] == "pending").await;
     assert!(model.requests().is_empty());
-    expire_actor(&hermes_engine::db::open(root.path()).unwrap());
+    expire_actor(&mercury_engine::db::open(root.path()).unwrap());
 
     wire.dispatch(3, "RESUMED", json!({})).await;
     let Write::Message {
@@ -106,7 +106,7 @@ async fn discord_ignores_a_membership_lookup_that_races_a_role_revocation() {
     let original = guild_message("454", "must not execute");
     wire.dispatch(2, "MESSAGE_CREATE", original.clone()).await;
     wait_status(&gateway, |status| status["input"][0]["state"] == "pending").await;
-    let db = hermes_engine::db::open(root.path()).unwrap();
+    let db = mercury_engine::db::open(root.path()).unwrap();
     expire_actor(&db);
     wire.dispatch(3, "RESUMED", json!({})).await;
     timeout(LIMIT, entered.notified())
@@ -196,7 +196,7 @@ async fn discord_requires_the_exact_dm_recipient_to_resume_pending_delivery() {
 
     let reads = fixture.transport.direct_reads.load(Ordering::SeqCst);
     *crate::lock(&fixture.transport.direct_recipient) = "8".into();
-    expire_actor(&hermes_engine::db::open(root.path()).unwrap());
+    expire_actor(&mercury_engine::db::open(root.path()).unwrap());
     model.release_waiting_turn();
     let status = wait_status(&gateway, |status| {
         status["input"][0]["state"] == "done"
@@ -257,7 +257,7 @@ async fn discord_renews_both_the_prepared_thread_and_its_original_parent_before_
     wire.dispatch(2, "MESSAGE_CREATE", starter).await;
     wait_for_model(&model).await;
 
-    let db = hermes_engine::db::open(root.path()).unwrap();
+    let db = mercury_engine::db::open(root.path()).unwrap();
     expire_actor(&db);
     model.release_waiting_turn();
     wait_reply(&gateway, "discord-message-456").await;

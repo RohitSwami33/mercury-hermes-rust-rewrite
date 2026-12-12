@@ -4,7 +4,7 @@
 //! renamed, archived or advanced elsewhere shows up here. A 2-second tick
 //! compares the catalog's revision and reloads the chat list when it moved. An open chat's transcript needs no polling: each conversation is
 //! locked to the one window that has it open, so nobody else writes it.
-use super::Hermes;
+use super::Mercury;
 
 #[derive(Default)]
 pub(super) struct State { catalog: Option<i64> }
@@ -13,7 +13,7 @@ pub(super) fn subscription() -> iced::Subscription<super::Message> {
     iced::time::every(std::time::Duration::from_secs(2)).map(|_| super::Message::SyncTick)
 }
 
-pub(super) fn tick(app: &mut Hermes) {
+pub(super) fn tick(app: &mut Mercury) {
     let Some(library) = app.library.clone() else { return };
     super::notifications::refresh(app);
     let catalog = library.catalog_revision();
@@ -31,7 +31,7 @@ mod tests {
         if !crate::interaction_tests::in_isolated_profile() {
             return;
         }
-        let (mut app, _) = Hermes::new();
+        let (mut app, _) = Mercury::new();
         let root = app.library.as_ref().unwrap().root().to_owned();
         // This window holds no chat, so the other process may reuse the empty one it made at launch.
         app.current = None; app.session = None;
@@ -39,11 +39,11 @@ mod tests {
         super::tick(&mut app);
         // Another process opens the same library and makes a chat.
         std::thread::sleep(std::time::Duration::from_millis(20));
-        let other = hermes_library::Library::open(&root).unwrap();
+        let other = mercury_library::Library::open(&root).unwrap();
         let made = other.create_session(None, None).unwrap();
         other.rename_session(&made.id, "Made elsewhere").unwrap();
-        hermes_engine::Session::open(&made.directory).unwrap().record_turn(hermes_engine::Turn { message_times: vec![], context: String::new(), attachments: vec![], prompt: "Hi".into(),
-            model: "m".into(), entries: vec![hermes_engine::Entry::Assistant { continuation: None, text: "Hello".into(), calls: vec![] }], status: hermes_engine::Status::Complete }).unwrap();
+        mercury_engine::Session::open(&made.directory).unwrap().record_turn(mercury_engine::Turn { message_times: vec![], context: String::new(), attachments: vec![], prompt: "Hi".into(),
+            model: "m".into(), entries: vec![mercury_engine::Entry::Assistant { continuation: None, text: "Hello".into(), calls: vec![] }], status: mercury_engine::Status::Complete }).unwrap();
         other.touch_session(&made.id).unwrap();
         assert!(!app.sessions.iter().any(|s| s.id == made.id));
         super::tick(&mut app);

@@ -27,7 +27,7 @@ impl Held {
     fn is_empty(&self) -> bool { self.changes.is_empty() && !self.provider && !self.local }
 }
 
-impl Hermes {
+impl Mercury {
     /// Note a local chat's change made during a reply. Its next submission applies it.
     pub(super) fn hold_local_settings(&mut self) -> Task<Message> {
         self.chat.held.local = true;

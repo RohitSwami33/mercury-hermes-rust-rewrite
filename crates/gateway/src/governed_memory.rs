@@ -60,7 +60,7 @@ impl Shared {
     }
 
     pub(super) fn governed_memory_selected(&self) -> Result<bool> {
-        use hermes_engine::settings::{MemoryProvider, ProfileSettings};
+        use mercury_engine::settings::{MemoryProvider, ProfileSettings};
         if !self.requires_governed_memory()? {
             return Ok(false);
         }
@@ -80,7 +80,7 @@ impl Shared {
         let login = login?;
         if !self.auth.verified_login_is_live(login)
             || summary.archived
-            || !matches!(summary.source, hermes_library::SessionSource::Native)
+            || !matches!(summary.source, mercury_library::SessionSource::Native)
         {
             return None;
         }
@@ -126,7 +126,7 @@ impl Shared {
         summary: &SessionSummary,
         saved: Option<&CaptureBinding>,
     ) -> Result<Option<ProtectedRoute>> {
-        use hermes_engine::settings::{MemoryProvider, ProfileSettings};
+        use mercury_engine::settings::{MemoryProvider, ProfileSettings};
         let Some(plugin) = stock_plugins::memory_plugin() else {
             return Ok(None);
         };
@@ -146,7 +146,7 @@ impl Shared {
         let snapshot = catalog.snapshot(&catalog.trusted_recovery_actor()?)?;
         let profile = catalog.profile();
         let (kind, scope, home, project) = match self.library.roster_audience(&summary.id)? {
-            Some(hermes_library::RosterAudience::Bot {
+            Some(mercury_library::RosterAudience::Bot {
                 registration_id,
                 profile_name,
             }) => (
@@ -155,7 +155,7 @@ impl Shared {
                 self.library.bot_profile(&profile_name)?,
                 None,
             ),
-            Some(hermes_library::RosterAudience::Group { group_id }) => (
+            Some(mercury_library::RosterAudience::Group { group_id }) => (
                 ScopeKind::Group,
                 resource_scope(profile, ScopeKind::Group, &group_id),
                 self.library.root().to_owned(),
@@ -421,11 +421,11 @@ mod tests {
 mod service {
     use super::context::ProtectedContext;
     use super::*;
-    use hermes_engine::native_memory::{
+    use mercury_engine::native_memory::{
         ContextHandoff, ContextProjection, MemoryQuery, MemoryRequest, MemorySelection, MemoryTool,
     };
-    use hermes_library::memory_plugin::MemorySources;
-    use hermes_reliquary_plugin::{
+    use mercury_library::memory_plugin::MemorySources;
+    use mercury_reliquary_plugin::{
         ContextHistory, GovernedClient, GovernedClientSession, GovernedContextOperation,
         GovernedRelOperation, GovernedRelTarget, HostHandoffKey, MemoryContextFollowUp, OwnerId,
     };
@@ -510,9 +510,9 @@ mod service {
     impl ProtectedRoute {
         pub(crate) fn source_identity(
             &self,
-        ) -> Option<hermes_reliquary_plugin::GovernedSourceIdentity> {
+        ) -> Option<mercury_reliquary_plugin::GovernedSourceIdentity> {
             self.source_identity.as_ref().map(|source| {
-                hermes_reliquary_plugin::GovernedSourceIdentity {
+                mercury_reliquary_plugin::GovernedSourceIdentity {
                     profile: source.profile.clone(),
                     principal: source.principal.clone(),
                 }
@@ -804,7 +804,7 @@ mod service {
             )?;
             let encoded = content.to_string();
             ensure!(
-                !hermes_engine::memory_capture::contains_inline_data(&encoded)
+                !mercury_engine::memory_capture::contains_inline_data(&encoded)
                     && (config.api_key.is_empty() || !encoded.contains(&config.api_key)),
                 "The protected memory result contains excluded content"
             );
@@ -831,7 +831,7 @@ mod service {
             .ok()?;
         let summary = lock(&session.summary);
         let settings =
-            hermes_engine::settings::ProfileSettings::load(gateway.library.root()).ok()?;
+            mercury_engine::settings::ProfileSettings::load(gateway.library.root()).ok()?;
         let calendar_zone = if settings.timezone.is_empty() {
             "UTC".into()
         } else {
@@ -886,7 +886,7 @@ pub(super) fn turn_query(
     session: &LiveSession,
     receipt: &Receipt,
 ) -> Option<(
-    Arc<dyn hermes_engine::native_memory::MemoryQuery>,
+    Arc<dyn mercury_engine::native_memory::MemoryQuery>,
     reliquary_governance::PolicyRevision,
 )> {
     service::query(gateway, session, receipt)

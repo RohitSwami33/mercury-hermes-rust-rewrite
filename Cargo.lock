@@ -3771,420 +3771,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hermes-cliproxyapi-launcher"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "hermes-cliproxyapi-plugin",
- "hermes-desktop",
- "hermes-engine",
- "hermes-gateway",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "hermes-cliproxyapi-plugin"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "async-channel",
- "axum",
- "chrono",
- "fs2",
- "futures-util",
- "glob",
- "hermes-discord-plugin",
- "hermes-engine",
- "hermes-gateway",
- "hermes-gateway-core",
- "hermes-slack-plugin",
- "hermes-telegram",
- "hermes-telegram-plugin",
- "hermes-whatsapp-plugin",
- "reqwest",
- "ring",
- "serde",
- "serde_json",
- "serde_yaml",
- "tempfile",
- "tokio",
- "url",
-]
-
-[[package]]
-name = "hermes-desktop"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "arboard",
- "async-channel",
- "axum",
- "base64 0.22.1",
- "block2 0.6.2",
- "cap-std",
- "chrono",
- "core-foundation 0.9.4",
- "cpal",
- "directories",
- "dispatch",
- "fs2",
- "global-hotkey",
- "hermes-cliproxyapi-plugin",
- "hermes-desktop",
- "hermes-engine",
- "hermes-gateway",
- "hermes-library",
- "hermes-reliquary-plugin",
- "hermes-telegram",
- "iced",
- "iced_core",
- "iced_runtime",
- "iced_tiny_skia",
- "image",
- "mutants",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-avf-audio",
- "objc2-foundation 0.3.2",
- "objc2-speech",
- "objc2-user-notifications 0.3.2",
- "percent-encoding",
- "raw-window-handle",
- "regex",
- "reqwest",
- "rfd",
- "ring",
- "same-file",
- "secret-service 5.2.0",
- "serde",
- "serde_json",
- "tempfile",
- "tiny-skia",
- "tokio",
- "tokio-tungstenite 0.30.0",
- "tokio-util",
- "unicode-segmentation",
- "url",
- "uuid",
- "vt100",
- "windows 0.62.2",
- "windows-sys 0.61.2",
- "wry",
- "zbus 5.19.0",
- "zeroize",
-]
-
-[[package]]
-name = "hermes-discord-plugin"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "async-channel",
- "async-trait",
- "axum",
- "base64 0.22.1",
- "chrono",
- "futures-util",
- "hermes-engine",
- "hermes-gateway-core",
- "hermes-library",
- "ogg",
- "opus2",
- "reqwest",
- "ring",
- "rusqlite",
- "serde",
- "serde_json",
- "songbird",
- "tempfile",
- "tokio",
- "tokio-tungstenite 0.30.0",
- "tokio-util",
- "unicode-segmentation",
- "uuid",
-]
-
-[[package]]
-name = "hermes-engine"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "async-channel",
- "axum",
- "axum-server",
- "base64 0.22.1",
- "cap-std",
- "chrono",
- "chrono-tz",
- "directories",
- "eventsource-stream",
- "fancy-regex 0.16.2",
- "flate2",
- "fs2",
- "futures-util",
- "glob",
- "herdr-core",
- "hermes-cliproxyapi-plugin",
- "hermes-engine",
- "hermes-warlock-tools",
- "image",
- "keyring",
- "libc",
- "mercury-native-speech",
- "process-wrap",
- "rcgen",
- "regex",
- "reqwest",
- "ring",
- "rusqlite",
- "rustix 1.1.6",
- "serde",
- "serde_json",
- "serde_yaml",
- "tempfile",
- "tokio",
- "tokio-util",
- "unicode-normalization",
- "winapi-util",
- "windows 0.62.2",
-]
-
-[[package]]
-name = "hermes-gateway"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "axum",
- "base64 0.22.1",
- "chrono",
- "futures-util",
- "hermes-discord-plugin",
- "hermes-engine",
- "hermes-gateway-core",
- "hermes-library",
- "hermes-reliquary-plugin",
- "hermes-slack-plugin",
- "hermes-teams-plugin",
- "hermes-telegram-plugin",
- "hermes-whatsapp-plugin",
- "rcgen",
- "reqwest",
- "ring",
- "rusqlite",
- "serde_json",
- "tempfile",
- "tokio",
- "tokio-tungstenite 0.30.0",
- "uuid",
-]
-
-[[package]]
-name = "hermes-gateway-core"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "async-channel",
- "axum",
- "axum-server",
- "base64 0.22.1",
- "blake3",
- "chrono",
- "directories",
- "fs2",
- "futures-util",
- "hermes-engine",
- "hermes-gateway-core",
- "hermes-library",
- "hermes-reliquary-plugin",
- "hermes-teams-plugin",
- "hermes-telegram",
- "libc",
- "ogg",
- "opus2",
- "percent-encoding",
- "rcgen",
- "reliquary-governance",
- "reqwest",
- "ring",
- "rusqlite",
- "rustls",
- "scrypt",
- "serde",
- "serde_json",
- "serde_yaml",
- "subtle",
- "tempfile",
- "tokio",
- "tokio-tungstenite 0.30.0",
- "tokio-util",
- "tower",
- "uuid",
- "webpki-roots 0.26.11",
- "windows-sys 0.61.2",
- "zeroize",
-]
-
-[[package]]
-name = "hermes-library"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "cap-std",
- "base64 0.22.1",
- "chrono",
- "flate2",
- "fs2",
- "hermes-engine",
- "ring",
- "rusqlite",
- "serde",
- "serde_json",
- "serde_yaml",
- "tar",
- "tempfile",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "hermes-python-host"
-version = "0.3.0"
-dependencies = [
- "libc",
- "pyo3",
- "pyo3-build-config",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "hermes-reliquary-plugin"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "async-channel",
- "axum",
- "blake3",
- "chrono",
- "hermes-engine",
- "hermes-library",
- "reliquary-memory",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "hermes-slack-plugin"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "axum",
- "futures-util",
- "hermes-engine",
- "hermes-gateway-core",
- "hermes-library",
- "reqwest",
- "ring",
- "rusqlite",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tokio-tungstenite 0.30.0",
- "tokio-util",
- "unicode-segmentation",
- "url",
-]
-
-[[package]]
-name = "hermes-teams-plugin"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "reliquary-governance",
- "tempfile",
-]
-
-[[package]]
-name = "hermes-telegram"
-version = "0.3.0"
-dependencies = [
- "fs2",
- "futures-util",
- "hermes-engine",
- "reqwest",
- "ring",
- "rusqlite",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tokio-util",
- "url",
-]
-
-[[package]]
-name = "hermes-telegram-plugin"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "axum",
- "hermes-engine",
- "hermes-gateway-core",
- "hermes-telegram",
- "pulldown-cmark 0.13.6",
- "regex",
- "reqwest",
- "ring",
- "rusqlite",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tokio-util",
- "unicode-segmentation",
-]
-
-[[package]]
-name = "hermes-warlock-tools"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "process-wrap",
- "rmcp",
- "serde_json",
- "tokio",
- "tokio-util",
- "warlock-operations",
-]
-
-[[package]]
-name = "hermes-whatsapp-plugin"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "axum",
- "base64 0.22.1",
- "futures-util",
- "hermes-engine",
- "hermes-gateway-core",
- "pulldown-cmark 0.13.6",
- "reqwest",
- "ring",
- "rusqlite",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tokio-util",
- "unicode-segmentation",
-]
-
-[[package]]
 name = "hermit-abi"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5838,6 +5424,283 @@ dependencies = [
 ]
 
 [[package]]
+name = "mercury-cliproxyapi-launcher"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "mercury-cliproxyapi-plugin",
+ "mercury-desktop",
+ "mercury-engine",
+ "mercury-gateway",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "mercury-cliproxyapi-plugin"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "axum",
+ "chrono",
+ "fs2",
+ "futures-util",
+ "glob",
+ "mercury-discord-plugin",
+ "mercury-engine",
+ "mercury-gateway",
+ "mercury-gateway-core",
+ "mercury-slack-plugin",
+ "mercury-telegram",
+ "mercury-telegram-plugin",
+ "mercury-whatsapp-plugin",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "mercury-desktop"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "arboard",
+ "async-channel",
+ "axum",
+ "base64 0.22.1",
+ "block2 0.6.2",
+ "cap-std",
+ "chrono",
+ "core-foundation 0.9.4",
+ "cpal",
+ "directories",
+ "dispatch",
+ "fs2",
+ "global-hotkey",
+ "iced",
+ "iced_core",
+ "iced_runtime",
+ "iced_tiny_skia",
+ "image",
+ "mercury-cliproxyapi-plugin",
+ "mercury-desktop",
+ "mercury-engine",
+ "mercury-gateway",
+ "mercury-library",
+ "mercury-reliquary-plugin",
+ "mercury-telegram",
+ "mutants",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-avf-audio",
+ "objc2-foundation 0.3.2",
+ "objc2-speech",
+ "objc2-user-notifications 0.3.2",
+ "percent-encoding",
+ "raw-window-handle",
+ "regex",
+ "reqwest",
+ "rfd",
+ "ring",
+ "same-file",
+ "secret-service 5.2.0",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tiny-skia",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "tokio-util",
+ "unicode-segmentation",
+ "url",
+ "uuid",
+ "vt100",
+ "windows 0.62.2",
+ "windows-sys 0.61.2",
+ "wry",
+ "zbus 5.19.0",
+ "zeroize",
+]
+
+[[package]]
+name = "mercury-discord-plugin"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "futures-util",
+ "mercury-engine",
+ "mercury-gateway-core",
+ "mercury-library",
+ "ogg",
+ "opus2",
+ "reqwest",
+ "ring",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "songbird",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "tokio-util",
+ "unicode-segmentation",
+ "uuid",
+]
+
+[[package]]
+name = "mercury-engine"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "axum",
+ "axum-server",
+ "base64 0.22.1",
+ "cap-std",
+ "chrono",
+ "chrono-tz",
+ "directories",
+ "eventsource-stream",
+ "fancy-regex 0.16.2",
+ "flate2",
+ "fs2",
+ "futures-util",
+ "glob",
+ "herdr-core",
+ "image",
+ "keyring",
+ "libc",
+ "mercury-cliproxyapi-plugin",
+ "mercury-engine",
+ "mercury-native-speech",
+ "mercury-warlock-tools",
+ "process-wrap",
+ "rcgen",
+ "regex",
+ "reqwest",
+ "ring",
+ "rusqlite",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "unicode-normalization",
+ "winapi-util",
+ "windows 0.62.2",
+]
+
+[[package]]
+name = "mercury-gateway"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "futures-util",
+ "mercury-discord-plugin",
+ "mercury-engine",
+ "mercury-gateway-core",
+ "mercury-library",
+ "mercury-reliquary-plugin",
+ "mercury-slack-plugin",
+ "mercury-teams-plugin",
+ "mercury-telegram-plugin",
+ "mercury-whatsapp-plugin",
+ "rcgen",
+ "reqwest",
+ "ring",
+ "rusqlite",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "uuid",
+]
+
+[[package]]
+name = "mercury-gateway-core"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "axum",
+ "axum-server",
+ "base64 0.22.1",
+ "blake3",
+ "chrono",
+ "directories",
+ "fs2",
+ "futures-util",
+ "libc",
+ "mercury-engine",
+ "mercury-gateway-core",
+ "mercury-library",
+ "mercury-reliquary-plugin",
+ "mercury-teams-plugin",
+ "mercury-telegram",
+ "ogg",
+ "opus2",
+ "percent-encoding",
+ "rcgen",
+ "reliquary-governance",
+ "reqwest",
+ "ring",
+ "rusqlite",
+ "rustls",
+ "scrypt",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "tokio-util",
+ "tower",
+ "uuid",
+ "webpki-roots 0.26.11",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
+name = "mercury-library"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "cap-std",
+ "chrono",
+ "flate2",
+ "fs2",
+ "mercury-engine",
+ "ring",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tar",
+ "tempfile",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "mercury-native-speech"
 version = "0.3.0"
 dependencies = [
@@ -5848,6 +5711,143 @@ dependencies = [
  "rustfft",
  "serde_json",
  "tokenizers",
+]
+
+[[package]]
+name = "mercury-python-host"
+version = "0.3.0"
+dependencies = [
+ "libc",
+ "pyo3",
+ "pyo3-build-config",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "mercury-reliquary-plugin"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "axum",
+ "blake3",
+ "chrono",
+ "mercury-engine",
+ "mercury-library",
+ "reliquary-memory",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "mercury-slack-plugin"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "futures-util",
+ "mercury-engine",
+ "mercury-gateway-core",
+ "mercury-library",
+ "reqwest",
+ "ring",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "tokio-util",
+ "unicode-segmentation",
+ "url",
+]
+
+[[package]]
+name = "mercury-teams-plugin"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "reliquary-governance",
+ "tempfile",
+]
+
+[[package]]
+name = "mercury-telegram"
+version = "0.3.0"
+dependencies = [
+ "fs2",
+ "futures-util",
+ "mercury-engine",
+ "reqwest",
+ "ring",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "url",
+]
+
+[[package]]
+name = "mercury-telegram-plugin"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "mercury-engine",
+ "mercury-gateway-core",
+ "mercury-telegram",
+ "pulldown-cmark 0.13.6",
+ "regex",
+ "reqwest",
+ "ring",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "unicode-segmentation",
+]
+
+[[package]]
+name = "mercury-warlock-tools"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "process-wrap",
+ "rmcp",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "warlock-operations",
+]
+
+[[package]]
+name = "mercury-whatsapp-plugin"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "futures-util",
+ "mercury-engine",
+ "mercury-gateway-core",
+ "pulldown-cmark 0.13.6",
+ "reqwest",
+ "ring",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "unicode-segmentation",
 ]
 
 [[package]]

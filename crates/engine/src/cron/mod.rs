@@ -1,4 +1,4 @@
-//! Profile-scoped, in-app scheduled prompts, ported from public Hermes cron.
+//! Profile-scoped, in-app scheduled prompts, ported from upstream cron.
 //! No daemon or system crontab is installed. Every run has an independent Session;
 //! unattended tools are denied by the caller and foreground calls require approval.
 //! External-platform delivery is not implemented.

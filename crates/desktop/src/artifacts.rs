@@ -9,8 +9,8 @@ mod portal;
 use crate::appearance::text;
 use base64::Engine;
 use chrono::{Local, TimeZone};
-use hermes_engine::History;
-use hermes_library::{Library, SessionSummary};
+use mercury_engine::History;
+use mercury_library::{Library, SessionSummary};
 use iced::{
     Alignment, Border, Color, Element, Fill, Font, Length, Padding, Task,
     widget::{
@@ -175,7 +175,7 @@ impl Artifacts {
                         self.portal.checked = Some(Local::now());
                         // Test-only (ui-test builds): open the first HTML artifact to verify the native preview.
                         #[cfg(feature = "ui-test")]
-                        let first_html = std::env::var_os("HERMES_RUST_OPEN_ARTIFACT").and_then(|_| index.artifacts.iter()
+                        let first_html = std::env::var_os("MERCURY_OPEN_ARTIFACT").and_then(|_| index.artifacts.iter()
                             .find(|a| a.value.to_ascii_lowercase().ends_with(".html")).map(|a| a.id.clone()));
                         self.index = Some(index);
                         if let Some(id) = self.preview_id.clone() {

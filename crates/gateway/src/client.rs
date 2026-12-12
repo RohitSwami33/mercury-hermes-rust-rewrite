@@ -551,9 +551,9 @@ impl GatewayClient {
     pub async fn connect_native(&self, origin: &str, token: &str) -> Result<(), ClientError> {
         self.connect_ticketed(origin, token, false).await
     }
-    /// A remote Hermes gateway (Settings › Gateways › Remote): the same one-use
+    /// A remote Mercury gateway (Settings › Gateways › Remote): the same one-use
     /// ticket handshake over HTTPS to any host, with an optional path prefix
-    /// such as `/hermes`. Plain HTTP stays loopback-only so a session token
+    /// such as `/mercury`. Plain HTTP stays loopback-only so a session token
     /// never crosses a network unencrypted.
     pub async fn connect_remote(&self, origin: &str, token: &str) -> Result<(), ClientError> {
         self.connect_ticketed(origin, token, true).await
@@ -1012,7 +1012,7 @@ impl Inner {
                 message: error["message"]
                     .as_str()
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("Hermes RPC failed")
+                    .unwrap_or("Mercury RPC failed")
                     .into(),
                 data: error.get("data").cloned().unwrap_or(Value::Null),
             })

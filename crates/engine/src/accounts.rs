@@ -44,7 +44,7 @@ pub const CATALOG: &[Provider] = &[
         description: "Use your ChatGPT Plus, Pro or Business plan" },
     Provider { id: "qwen-oauth", name: "Qwen (via Qwen CLI)", flow: Flow::External, cli_command: "qwen",
         docs_url: "https://github.com/QwenLM/qwen-code", base_url: "https://portal.qwen.ai/v1", default_model: "qwen3-coder-plus",
-        description: "Signs in through the Qwen CLI, then Hermes reuses it" },
+        description: "Signs in through the Qwen CLI, then Mercury reuses it" },
     Provider { id: "minimax-oauth", name: "MiniMax (OAuth)", flow: Flow::DeviceCode, cli_command: "hermes auth add minimax-oauth",
         docs_url: "https://www.minimax.io", base_url: "https://api.minimax.io/anthropic", default_model: "MiniMax-M2",
         description: "MiniMax coding plan" },
@@ -66,7 +66,7 @@ pub fn for_base_url(base: &str) -> Option<&'static Provider> {
 }
 
 fn client() -> Result<Client> {
-    Ok(Client::builder().user_agent(concat!("HermesRust/", env!("CARGO_PKG_VERSION"))).timeout(Duration::from_secs(20)).redirect(reqwest::redirect::Policy::none()).build()?)
+    Ok(Client::builder().user_agent(concat!("Mercury/", env!("CARGO_PKG_VERSION"))).timeout(Duration::from_secs(20)).redirect(reqwest::redirect::Policy::none()).build()?)
 }
 /// MiniMax moved its OAuth endpoints to account.minimax.io behind 307s; follow
 /// those (method and body kept) only within https *.minimax.io.
@@ -76,15 +76,15 @@ fn minimax_client() -> Result<Client> {
             && attempt.url().host_str().is_some_and(|h| h == "minimax.io" || h.ends_with(".minimax.io"));
         if ok { attempt.follow() } else { attempt.stop() }
     });
-    Ok(Client::builder().user_agent(concat!("HermesRust/", env!("CARGO_PKG_VERSION"))).timeout(Duration::from_secs(20)).redirect(policy).build()?)
+    Ok(Client::builder().user_agent(concat!("Mercury/", env!("CARGO_PKG_VERSION"))).timeout(Duration::from_secs(20)).redirect(policy).build()?)
 }
 fn now() -> i64 { chrono::Utc::now().timestamp() }
 
 // ---------------------------------------------------------------- store
-/// The desktop's account store and the Hermes CLI home it may borrow a sign-in from.
+/// The desktop's account store and the upstream CLI home it may borrow a sign-in from.
 struct Store { path: PathBuf, cli_home: Option<PathBuf> }
 impl Store {
-    fn live() -> Result<Self> { Ok(Self { path: Session::default_dir()?.join("accounts-oauth.json"), cli_home: hermes_home() }) }
+    fn live() -> Result<Self> { Ok(Self { path: Session::default_dir()?.join("accounts-oauth.json"), cli_home: upstream_home() }) }
     /// An unreadable store is an error, never an empty one: treating it as empty would let a chat
     /// fall back to another sign-in, and the next save would replace every other account.
     fn read(&self) -> Result<BTreeMap<String, Value>> {
@@ -144,7 +144,7 @@ impl Store {
         state["grant"] = json!(crate::provider::new_grant_identity());
         self.edit(|store| { store.insert(id.into(), state); Ok(()) })
     }
-    /// A provider the Hermes CLI signed in to (~/.hermes/auth.json), read-only.
+    /// A provider the upstream CLI signed in to (~/.hermes/auth.json), read-only.
     fn cli_state(&self, id: &str) -> Option<Value> {
         let store: Value = serde_json::from_slice(&std::fs::read(self.cli_home.as_ref()?.join("auth.json")).ok()?).ok()?;
         let state = store.pointer(&format!("/providers/{id}"))?.clone();
@@ -154,7 +154,7 @@ impl Store {
 }
 fn save(id: &str, state: Value) -> Result<()> { Store::live()?.save(id, state) }
 
-fn hermes_home() -> Option<PathBuf> {
+fn upstream_home() -> Option<PathBuf> {
     std::env::var_os("HERMES_HOME").map(PathBuf::from).or_else(|| directories::BaseDirs::new().map(|d| d.home_dir().join(".hermes")))
 }
 fn qwen_creds_path() -> Option<PathBuf> { directories::BaseDirs::new().map(|d| d.home_dir().join(".qwen/oauth_creds.json")) }
@@ -171,7 +171,7 @@ pub fn status(id: &str) -> Status {
         "claude-code" => if directories::BaseDirs::new().is_some_and(|d| d.home_dir().join(".claude/.credentials.json").is_file()) { return Status { logged_in: true, source: "Claude Code".into() } },
         _ => {}
     }
-    if store.cli_state(id).is_some() { return Status { logged_in: true, source: "Hermes CLI".into() }; }
+    if store.cli_state(id).is_some() { return Status { logged_in: true, source: "upstream CLI".into() }; }
     Status::default()
 }
 pub fn disconnect(id: &str) -> Result<bool> { Store::live()?.edit(|store| Ok(store.remove(id).is_some())) }
@@ -372,11 +372,11 @@ where
     Fut: std::future::Future<Output = Result<Value>>,
 {
     let Some(state) = store.read()?.get(id).cloned() else {
-        // The Hermes CLI owns a grant it signed in with: refreshing it here would spend the CLI's
+        // The upstream CLI owns a grant it signed in with: refreshing it here would spend the CLI's
         // rotating refresh token and leave the CLI signed out, so only a current token is borrowed.
         let cli = store.cli_state(id).with_context(|| format!("Sign in to {} in Settings › Accounts", name(id)))?;
         let cli = if cli.get("tokens").is_some() { cli["tokens"].clone() } else { cli };
-        let key = current(&cli).with_context(|| format!("The Hermes CLI sign-in for {} has expired. Run the Hermes CLI once to renew it, or sign in here in Settings › Accounts", name(id)))?;
+        let key = current(&cli).with_context(|| format!("The upstream CLI sign-in for {} has expired. Run the upstream CLI once to renew it, or sign in here in Settings › Accounts", name(id)))?;
         return Ok((key, None));
     };
     if let Some(token) = current(&state) { return Ok((token, Some(grant(&state)))); }
@@ -472,8 +472,28 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn account_clients_do_not_forward_sign_in_outside_allowed_hosts() {
+        check_oauth_client(client().unwrap()).await;
+        check_oauth_client(minimax_client().unwrap()).await;
+    }
+
+    pub(crate) async fn check_oauth_client(client: Client) {
+        use axum::{Router, http::HeaderMap, routing::post};
+        let app = Router::new().route("/login", post(|headers: HeaderMap| async move {
+            (axum::http::StatusCode::TEMPORARY_REDIRECT, [("location", "/other")],
+                headers.get("user-agent").map_or("", |h| h.to_str().unwrap()).to_owned())
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/login", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let response = client.post(&url).send().await.unwrap();
+        assert_eq!(response.status().as_u16(), 307);
+        assert_eq!(response.text().await.unwrap(), concat!("Mercury/", env!("CARGO_PKG_VERSION")));
+    }
 
     #[tokio::test]
     async fn managed_routes_resolve_only_their_own_oauth_credentials() {
@@ -649,7 +669,7 @@ mod tests {
         assert_eq!(token_from(&store, "openai-codex", never).await.unwrap(), "cli-token");
         cli_sign_in(dir.path(), now() - 10);
         let error = token_from(&store, "openai-codex", never).await.unwrap_err();
-        assert!(error.to_string().contains("Run the Hermes CLI"), "{error:#}");
+        assert!(error.to_string().contains("Run the upstream CLI"), "{error:#}");
         assert!(!store.path.exists(), "the CLI's grant is not copied into this store");
     }
 

@@ -12,6 +12,8 @@ use std::{
 pub(super) use crate::privacy::redact_capture as redact;
 
 const MANAGED_PREFIXES: &[&str] = &[
+    "MERCURY_",
+    "_MERCURY_",
     "HERMES_",
     "_HERMES_",
     "TERMINAL_",
@@ -404,6 +406,8 @@ mod tests {
             "launch_flag",
             "CUSTOM_SETTING",
             "openai_api_key",
+            "MERCURY_DATA_DIR",
+            "_MERCURY_PROFILE",
             "HERMES_RUST_GATEWAY_TOKEN",
             "terminal_env",
             "MCP_EXAMPLE_ENDPOINT",

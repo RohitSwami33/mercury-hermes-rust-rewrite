@@ -26,7 +26,7 @@ async fn profile_project_and_usage_responses_match_the_stored_state() {
     auth["receipts"]=json!([rec(0,stamp-40*86400*1000000000),rec(1,stamp)]);
     history["authority"]=auth;
     let s = shared.library.create_session(None,Some("Active chat")).unwrap();
-    hermes_engine::restore_conversation(&s.directory,history).unwrap();
+    mercury_engine::restore_conversation(&s.directory,history).unwrap();
     let metrics=call("insights.get",json!({"days":1})).await.unwrap();
     assert_eq!(metrics["messages"],2);
     let usage=call("session.usage",json!({"session_id":s.id})).await.unwrap();
@@ -102,7 +102,7 @@ async fn verification_status_reports_recorded_evidence_and_stale_edits() {
         "message_times":[now - 60_000_000_000, now - 10_000_000_000, now]
     }]});
     let session = shared.library.create_session(None, Some("Verification chat")).unwrap();
-    hermes_engine::restore_conversation(&session.directory, history).unwrap();
+    mercury_engine::restore_conversation(&session.directory, history).unwrap();
     let passed = call("verification.status", json!({"session_id": session.id.clone(), "cwd": folder})).await.unwrap()["verification"].clone();
     assert_eq!(passed["status"], "passed");
     assert_eq!(passed["session_id"], json!(session.id));
@@ -163,7 +163,7 @@ async fn usage_bars_returns_contract_shaped_bars_from_insights_data() {
     auth["receipts"] = json!([rec(0, stamp - 40 * 86400 * 1000000000), rec(1, stamp)]);
     history["authority"] = auth;
     let s = shared.library.create_session(None, Some("Active chat")).unwrap();
-    hermes_engine::restore_conversation(&s.directory, history).unwrap();
+    mercury_engine::restore_conversation(&s.directory, history).unwrap();
 
     let bars = call("usage.bars", json!({"days":1})).await.unwrap();
     assert_eq!(bars["available"], true);
@@ -556,8 +556,8 @@ async fn reload_env_isolates_profiles_and_never_changes_the_process() {
     results.sort_by_key(|result| result["updated"].as_u64());
     assert_eq!(results, [json!({"updated":0}), json!({"updated":2})]);
     assert_eq!(reload(&b.shared, json!({}), &local).await.unwrap(), json!({"updated":0}));
-    assert_eq!(hermes_engine::shell::dotenv_values(first.path())[KEY], "rotated value");
-    assert_eq!(hermes_engine::shell::dotenv_values(second.path())[KEY], "second");
+    assert_eq!(mercury_engine::shell::dotenv_values(first.path())[KEY], "rotated value");
+    assert_eq!(mercury_engine::shell::dotenv_values(second.path())[KEY], "second");
     assert_eq!(std::env::var_os(KEY), parent);
     a.shutdown().await.unwrap();
     b.shutdown().await.unwrap();
@@ -1048,8 +1048,8 @@ async fn message_agent_dm_lands_in_bot_delivery_list_and_protocol_is_advertised(
     // path) is visible to the existing gateway sender listing.
     let root = dir.path().to_path_buf();
     let sender_home = root.join("profiles/work");
-    let mut chain = hermes_engine::bot_relay::DmChain::default();
-    let ack = hermes_engine::bot_relay::send_dm(&sender_home, &mut chain, "other", "gateway-visible hello", "", "", true);
+    let mut chain = mercury_engine::bot_relay::DmChain::default();
+    let ack = mercury_engine::bot_relay::send_dm(&sender_home, &mut chain, "other", "gateway-visible hello", "", "", true);
     assert_eq!(ack["status"], "queued", "{ack}");
     let deliveries_list = shared.dispatch("bot_delivery.list", &json!({"profile":"work"}), &local).await.unwrap();
     let rows = deliveries_list["deliveries"].as_array().unwrap();
@@ -1105,7 +1105,7 @@ async fn bot_relay_cancel_and_settle_withdraw_queued_mail() {
     // on the receipt and the claimed file stays put.
     let second = "b".repeat(32);
     call("bot_relay.deliver", json!({"id":second,"profile":"other","message":"second hello","from_profile":"work"})).await.unwrap();
-    assert_eq!(hermes_engine::bot_relay::claim_inbox(&other_home).len(), 1);
+    assert_eq!(mercury_engine::bot_relay::claim_inbox(&other_home).len(), 1);
     let stopping = call("bot_relay.cancel", json!({"id":second,"from_profile":"work"})).await.unwrap();
     assert_eq!(stopping["status"], "stopping");
     assert_eq!(stopping["receipt_status"], "claimed");

@@ -4,8 +4,10 @@ pub use attachment::{Attachment, MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES, MAX_ATTA
 pub const MAX_PROMPT_BYTES: usize = 262_144;
 mod channel_attachments;
 pub use channel_attachments::{ChannelAttachment, ChannelAttachments, MAX_CHANNEL_ATTACHMENT_READ};
+pub mod environment;
 pub mod herdr;
 mod history;
+pub mod native_root;
 pub mod history_search;
 mod hosted_effects;
 #[cfg(feature = "warlock")]
@@ -14,12 +16,12 @@ mod native_warlock;
 /// Reads the linked Warlock manual or one of its tool and skill topics.
 #[cfg(feature = "warlock")]
 pub fn warlock_help(args: &Value) -> Value {
-    hermes_warlock_tools::help(args).unwrap_or_else(|error| error.value())
+    mercury_warlock_tools::help(args).unwrap_or_else(|error| error.value())
 }
 
 /// Lists the native Warlock definitions for profile capability discovery.
 #[cfg(feature = "warlock")]
-pub use hermes_warlock_tools::tool_specs as warlock_tool_specs;
+pub use mercury_warlock_tools::tool_specs as warlock_tool_specs;
 pub use hosted_effects::HostedEffectUnconfirmed;
 pub mod db;
 mod file_lock;
@@ -231,42 +233,7 @@ fn active_provider_route(provider: &Provider) -> inference::ProviderRoute {
 }
 
 #[cfg(test)]
-mod provider_route_tests {
-    use super::*;
-
-    #[test]
-    fn only_a_go_route_without_a_protocol_recovers_the_saved_route() {
-        let go = Config { kind: ProviderKind::OpenCodeGo, ..Default::default() };
-        assert!(needs_saved_native_route(&models::GenerationOptions::default(), &go));
-        assert!(!needs_saved_native_route(&models::GenerationOptions {
-            api_protocol: Some("responses".into()),
-            ..Default::default()
-        }, &go));
-        assert!(!needs_saved_native_route(&models::GenerationOptions::default(), &Config::default()));
-    }
-
-    #[test]
-    fn the_active_provider_route_keeps_the_selected_route() {
-        let provider = Provider::new_with_options(Config {
-            kind: ProviderKind::OpenCodeGo,
-            base_url: OPENCODE_GO.into(),
-            model: "kimi-k3".into(),
-            api_key: "go-fixture-key".into(),
-            ..Default::default()
-        }, models::GenerationOptions {
-            provider_group: Some("team".into()),
-            api_protocol: Some("responses".into()),
-            api_base_url: Some("https://opencode.ai/inference/go/openai/v1".into()),
-            session_id: "ses_fixture".into(),
-            ..Default::default()
-        }).unwrap();
-        let route = active_provider_route(&provider);
-        assert_eq!(route.group.as_deref(), Some("team"));
-        assert_eq!(route.native.protocol.as_deref(), Some("responses"));
-        assert_eq!(route.native.base_url.as_deref(), Some("https://opencode.ai/inference/go/openai/v1"));
-        assert_eq!(route.session_id, "ses_fixture");
-    }
-}
+mod provider_route_tests;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SessionInput {
@@ -473,7 +440,7 @@ impl Session {
 
     fn system_instructions(&self, input: SessionInput, persona: &str) -> String {
         let base = if input == SessionInput::TextOnly {
-            "You are Hermes, a helpful conversation assistant. Reply with plain text."
+            "You are Mercury, a helpful conversation assistant. Reply with plain text."
         } else {
             provider::SYSTEM_PROMPT
         };

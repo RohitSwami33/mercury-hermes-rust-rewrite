@@ -105,6 +105,7 @@ fn protected_part(part: &str) -> bool {
             | ".docker"
             | ".git"
             | ".gnupg"
+            | ".mercury"
             | ".hermes"
             | ".kube"
             | ".ssh"

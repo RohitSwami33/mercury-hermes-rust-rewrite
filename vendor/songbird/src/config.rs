@@ -361,7 +361,7 @@ impl Config {
     }
 
     /// Ensures a global disposer has been set, initializing one if not.
-    // Only the serenity and twilight managers call this; Hermes builds the driver without them.
+    // Only the serenity and twilight managers call this; Mercury builds the driver without them.
     #[cfg(any(feature = "serenity", feature = "twilight"))]
     #[must_use]
     pub(crate) fn initialise_disposer(self) -> Self {

@@ -1,5 +1,5 @@
 //! Port of composer/reasoning-pill.tsx and shell/model-edit-submenu.tsx.
-use super::{Hermes,Message,Screen,appearance::text,ui};
+use super::{Mercury,Message,Screen,appearance::text,ui};
 use iced::{Alignment,Border,Element,Fill,Rectangle,Task,advanced::widget::{self,Id,Operation,operation::Outcome},keyboard,widget::{Space,button,column,container,mouse_area,opaque,pin,row,rule,stack,toggler}};
 pub(super) const TRIGGER:&str="composer.reasoning";
 pub(super) const LEVELS:[(&str,&str);7]=[("minimal","Minimal"),("low","Low"),("medium","Medium"),("high","High"),("xhigh","Extra High"),("max","Max"),("ultra","Ultra")];
@@ -8,51 +8,51 @@ pub(super) const LEVELS:[(&str,&str);7]=[("minimal","Minimal"),("low","Low"),("m
 pub(super) enum Action{Open,Anchor(String,Option<Rectangle>),Close,Pick(&'static str),Toggle,Fast}
 #[derive(Default)]
 pub(super) struct State{pub anchor:Option<Rectangle>,cursor:usize}
-pub(super) fn effective(app:&Hermes)->&str{
+pub(super) fn effective(app:&Mercury)->&str{
     let effort = match app.chat.held.option("reasoning_effort") {
         Some(value) => value.as_str(),
         None => app.composer_options().reasoning_effort.as_deref(),
     };
     effort.unwrap_or(
-        if app.composer_config().kind == hermes_engine::ProviderKind::CliProxyApi { "default" } else { "medium" }
+        if app.composer_config().kind == mercury_engine::ProviderKind::CliProxyApi { "default" } else { "medium" }
     )
 }
 pub(super) fn short(effort:Option<&str>)->&'static str{
     match effort.unwrap_or("medium"){"default"=>"Default","none"=>"Off","minimal"=>"Min","low"=>"Low","medium"=>"Med","high"=>"High","xhigh"=>"XHigh","max"=>"Max","ultra"=>"Ultra→Max",_=>"Med"}
 }
-pub(super) fn label(app: &Hermes) -> &str {
+pub(super) fn label(app: &Mercury) -> &str {
     if !app.chat.is_remote() { return app.models.reasoning_label(app.config.kind); }
     let effort = effective(app);
-    if app.composer_config().kind == hermes_engine::ProviderKind::CliProxyApi && effort == "ultra" {
+    if app.composer_config().kind == mercury_engine::ProviderKind::CliProxyApi && effort == "ultra" {
         "Ultra"
     } else {
         short(Some(effort))
     }
 }
-pub(super) fn supports(app:&Hermes)->bool{app.composer_model().is_some_and(|m|m.supports("reasoning")||m.supports("reasoning_effort"))}
-fn fast(app:&Hermes)->bool{app.composer_model().is_some_and(|m|m.supports("service_tier"))}
-pub(super) fn fast_enabled(app: &Hermes) -> bool {
+pub(super) fn supports(app:&Mercury)->bool{app.composer_model().is_some_and(|m|m.supports("reasoning")||m.supports("reasoning_effort"))}
+fn fast(app:&Mercury)->bool{app.composer_model().is_some_and(|m|m.supports("service_tier"))}
+pub(super) fn fast_enabled(app: &Mercury) -> bool {
     app.chat.held.option("fast").and_then(serde_json::Value::as_bool).unwrap_or(app.composer_options().fast)
 }
-fn allows_off(app:&Hermes)->bool{
+fn allows_off(app:&Mercury)->bool{
     if let Some(model) = app.composer_model()
         && !model.reasoning_efforts.is_empty() {
         return model.reasoning_efforts.iter().any(|level| level == "none");
     }
     !app.composer_config().model.rsplit('/').next().unwrap_or_default().starts_with("gpt-6.1-sol")
 }
-fn levels(app:&Hermes)->Vec<(&'static str, &'static str)> {
+fn levels(app:&Mercury)->Vec<(&'static str, &'static str)> {
     let model = app.composer_model();
     let advertised = model.as_deref().map(|model| model.reasoning_efforts.as_slice()).unwrap_or_default();
     let mut levels = Vec::new();
-    if app.composer_config().kind == hermes_engine::ProviderKind::CliProxyApi {
+    if app.composer_config().kind == mercury_engine::ProviderKind::CliProxyApi {
         levels.push(("default", "Default"));
     }
     levels.extend(LEVELS.into_iter().filter(|(wire, _)| advertised.is_empty() || advertised.iter().any(|level| level == wire)));
     levels
 }
 /// Which model the open menu belongs to: a pick made for another model or group is dropped.
-pub(super) fn key(app: &Hermes) -> String {
+pub(super) fn key(app: &Mercury) -> String {
     let config = app.composer_config();
     format!("{}\n{}\n{}\n{}", app.run_id, config.base_url, config.model,
         app.composer_options().provider_group.as_deref().unwrap_or_default())
@@ -63,7 +63,7 @@ impl Operation<Option<Rectangle>> for FindTrigger{
     fn container(&mut self,id:Option<&Id>,bounds:Rectangle){if id==Some(&Id::new(TRIGGER)){self.0=Some(bounds);}}
     fn finish(&self)->Outcome<Option<Rectangle>>{Outcome::Some(self.0)}
 }
-pub(super) fn update(app:&mut Hermes,action:Action)->Task<Message>{
+pub(super) fn update(app:&mut Mercury,action:Action)->Task<Message>{
     match action{
         Action::Open if app.screen==Screen::Chat && supports(app)=>{
             if app.reasoning.anchor.is_some(){return update(app,Action::Close);}
@@ -76,7 +76,7 @@ pub(super) fn update(app:&mut Hermes,action:Action)->Task<Message>{
         Action::Close=>{app.reasoning.anchor=None;return iced::widget::operation::focus(super::COMPOSER_ID);}
         Action::Toggle if allows_off(app)=>{
             let value=if effective(app)=="none"{
-                if app.composer_config().kind == hermes_engine::ProviderKind::CliProxyApi { "default" } else { "medium" }
+                if app.composer_config().kind == mercury_engine::ProviderKind::CliProxyApi { "default" } else { "medium" }
             }else{"none"};
             return update(app,Action::Pick(value));
         }
@@ -112,7 +112,7 @@ pub(super) fn update(app:&mut Hermes,action:Action)->Task<Message>{
         _=>{}
     }Task::none()
 }
-pub(super) fn keyboard(app:&mut Hermes,event:&keyboard::Event)->Option<Task<Message>>{
+pub(super) fn keyboard(app:&mut Mercury,event:&keyboard::Event)->Option<Task<Message>>{
     if app.reasoning.anchor.is_none(){return None}
     if let keyboard::Event::KeyPressed{key:keyboard::Key::Named(k),..}=event{
         use keyboard::key::Named;
@@ -143,7 +143,7 @@ fn effort_style(p: ui::Palette, index: usize, cursor: usize, status: button::Sta
 }
 
 /// `below`: open under the trigger (the HUD's composer sits at the top of its band).
-pub(super) fn overlay(app:&Hermes,bounds:Rectangle,below:bool)->Element<'_,Message>{
+pub(super) fn overlay(app:&Mercury,bounds:Rectangle,below:bool)->Element<'_,Message>{
     let p=ui::palette(app.dark);let picked=effective(app);
     let mut items=column![text("Options").size(11).color(p.muted)].padding(6).spacing(1);
     if allows_off(app){
@@ -157,7 +157,7 @@ pub(super) fn overlay(app:&Hermes,bounds:Rectangle,below:bool)->Element<'_,Messa
     let cursor = app.reasoning.cursor;
     for (index,(id,label)) in choices.iter().enumerate(){
         let selected=picked==*id;
-        let title=if selected && *id=="ultra" && app.composer_config().kind != hermes_engine::ProviderKind::CliProxyApi{"Ultra (sends Max on this route)"}else{label};
+        let title=if selected && *id=="ultra" && app.composer_config().kind != mercury_engine::ProviderKind::CliProxyApi{"Ultra (sends Max on this route)"}else{label};
         let item=row![text(if selected{"●"}else{""}).size(9).width(13),text(title).size(13),Space::new().width(Fill)].align_y(Alignment::Center);
         items=items.push(button(item).height(26).width(Fill).padding([2,5]).on_press(Message::Reasoning(Action::Pick(id)))
             .style(move |_, status| effort_style(p, index, cursor, status)));
@@ -173,7 +173,7 @@ pub(super) fn overlay(app:&Hermes,bounds:Rectangle,below:bool)->Element<'_,Messa
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hermes_engine::{ProviderKind, models::Model};
+    use mercury_engine::{ProviderKind, models::Model};
 
     #[test]
     fn the_effort_style_highlights_keyboard_focus_hover_and_press() {
@@ -191,7 +191,7 @@ mod tests {
     fn reasoning_menu_keyboard_wraps_and_applies_the_selected_effort() {
         use keyboard::key::Named;
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             app.config.kind = ProviderKind::Auto;
             app.config.base_url = "http://127.0.0.1:1/v1".into();
             app.config.model = "reasoning-model".into();
@@ -202,7 +202,7 @@ mod tests {
                 ..Default::default()
             }];
             app.reasoning.anchor = Some(Rectangle::default());
-            let press = |app: &mut Hermes, named| {
+            let press = |app: &mut Mercury, named| {
                 let key = keyboard::Key::Named(named);
                 assert!(keyboard(app, &keyboard::Event::KeyPressed {
                     key: key.clone(), modified_key: key,
@@ -234,7 +234,7 @@ mod tests {
     #[test]
     fn the_menu_uses_catalog_efforts_and_checks_the_current_chat_before_applying() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             app.config.kind = ProviderKind::Auto;
             app.config.base_url = "http://127.0.0.1:1/v1".into();
             app.config.model = "reasoning-model".into();

@@ -361,7 +361,7 @@ mod tests {
     #[tokio::test]
     async fn http_upload_requires_the_profile_token_and_returns_a_redeemable_receipt() {
         let root = tempfile::tempdir().unwrap();
-        let config = hermes_engine::Config {
+        let config = mercury_engine::Config {
             kind: Default::default(),
             commandcode_env_zdr: None,
             cliproxyapi: None,

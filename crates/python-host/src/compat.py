@@ -39,7 +39,7 @@ def provided():
 
 def get_hermes_home():
     if _HOME is None:
-        raise RuntimeError("No Hermes profile is bound to the plugin host")
+        raise RuntimeError("No Mercury profile is bound to the plugin host")
     return _HOME
 
 
@@ -77,13 +77,13 @@ def _profile_path(path):
     plain = _ordinary_path(path)
     if (not path.is_absolute() or not plain.is_relative_to(_ordinary_path(home))
             or _ordinary_path(path.resolve()) != plain):
-        raise ValueError("Path is outside the bound Hermes profile")
+        raise ValueError("Path is outside the bound Mercury profile")
     return path
 
 
 def set_hermes_home_override(home):
     if profile_name_for_home(home) is None:
-        raise ValueError("Cannot change the bound Hermes profile")
+        raise ValueError("Cannot change the bound Mercury profile")
     return _OVERRIDE.set(str(_HOME))
 
 
@@ -308,7 +308,7 @@ def _configured_selection():
 def _canonical_db(path):
     expected = get_hermes_home() / "state.db"
     if _ordinary_path(path) != _ordinary_path(expected):
-        raise sqlite3.OperationalError("Session store is outside the bound Hermes profile")
+        raise sqlite3.OperationalError("Session store is outside the bound Mercury profile")
     info = expected.lstat()
     if (not S_ISREG(info.st_mode)
             or _ordinary_path(expected.resolve(strict=True)) != _ordinary_path(expected)):
@@ -323,7 +323,7 @@ def _open_owned(path, *, read_only):
         app_id = db.execute("PRAGMA application_id").fetchone()[0]
         version = db.execute("PRAGMA user_version").fetchone()[0]
         if app_id != _APPLICATION_ID or version != _SCHEMA_VERSION:
-            raise sqlite3.OperationalError("Existing state.db is not an owned Hermes Rust projection")
+            raise sqlite3.OperationalError("Existing state.db is not an owned Mercury projection")
         owner = db.execute("SELECT home FROM projection_owner").fetchone()
         if owner is None or _ordinary_path(owner[0]) != _ordinary_path(get_hermes_home()):
             raise sqlite3.OperationalError("Session projection belongs to a different profile")
@@ -441,7 +441,7 @@ class SessionDB:
 
     def __init__(self, path, *, read_only=False):
         if not read_only:
-            raise sqlite3.OperationalError("The Hermes Rust history projection is read-only")
+            raise sqlite3.OperationalError("The Mercury history projection is read-only")
         self._db = _open_owned(path, read_only=True)
 
     def __enter__(self):
@@ -500,10 +500,10 @@ def install(home):
     if home:
         path = Path(home)
         if not path.is_absolute() or not path.is_dir():
-            raise ValueError("Hermes plugin host needs an existing absolute profile home")
+            raise ValueError("upstream plugin host needs an existing absolute profile home")
         resolved = path.resolve(strict=True)
         if _HOME is not None and _ordinary_path(_HOME) != _ordinary_path(resolved):
-            raise ValueError("Cannot rebind the plugin host to another Hermes profile")
+            raise ValueError("Cannot rebind the plugin host to another Mercury profile")
         _HOME = _ordinary_path(resolved)
         # The stock package also opens its own SQLite outbox using File URIs.
         # Bind the ordinary spelling before plugin import and provider initialization.

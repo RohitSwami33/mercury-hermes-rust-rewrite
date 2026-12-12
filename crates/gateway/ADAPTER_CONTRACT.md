@@ -17,7 +17,7 @@ Mercury has one profile gateway owner, native session receipts, and a writer tha
 | Adapter | Platform credential verification, network lifecycle, conversion of platform events and identities, formatting and delivery limits, and evidence from platform requests. |
 | Engine | Provider and tool execution under the settings and permissions supplied by the gateway. |
 
-Put the registry, ingress processing, and outbound coordinator behind a messaging module in `hermes-gateway`. Adapters call a connection-scoped ingress interface. The messaging module uses internal session admission and control methods and publishes results from committed receipts. Routines and webhooks submit outbound intents through the same coordinator. Store messaging records in the owning profile's `mercury.db`, using the existing profile database and conversation writer. Adapters use scoped host operations for staging attachments and reading reply artifacts. [Profile database](../engine/src/db.rs) · [Attachment handling](src/upload.rs)
+Put the registry, ingress processing, and outbound coordinator behind a messaging module in `mercury-gateway`. Adapters call a connection-scoped ingress interface. The messaging module uses internal session admission and control methods and publishes results from committed receipts. Routines and webhooks submit outbound intents through the same coordinator. Store messaging records in the owning profile's `mercury.db`, using the existing profile database and conversation writer. Adapters use scoped host operations for staging attachments and reading reply artifacts. [Profile database](../engine/src/db.rs) · [Attachment handling](src/upload.rs)
 
 ## Interface
 

@@ -2,10 +2,10 @@
 'use strict';
 
 /**
- * Run the pinned stock Hermes browser terminal client against a local Rust gateway and Core:
+ * Run the pinned stock browser terminal client against a local Rust gateway and Core:
  *   node --experimental-transform-types scripts/verify_stock_browser_terminal.cjs \
  *     --stock-checkout C:\\!bin\\workspace\\hermes-agent \
- *     --gateway-exe C:\\path\\to\\hermes-gateway.exe \
+ *     --gateway-exe C:\\path\\to\\mercury-gateway.exe \
  *     --core-exe C:\\path\\to\\herdr-core.exe
  *
  * This imports the unmodified pinned browser-terminal.ts module with synthetic browser globals and
@@ -105,8 +105,8 @@ function minimalEnvironment(dataDir, coreExe) {
   }
   Object.assign(env, {
     HERMES_HOME: dataDir,
-    HERMES_RUST_DATA_DIR: dataDir,
-    HERMES_HERDR_CORE: coreExe
+    MERCURY_DATA_DIR: dataDir,
+    MERCURY_HERDR_CORE: coreExe
   });
   return env;
 }
@@ -193,7 +193,7 @@ async function run() {
     terminalId = first.id;
     let output = '';
     const stopFirst = api.onData(first.id, chunk => { output += chunk; });
-    if (!await api.write(first.id, 'set HERMES_WEBAPP_PROBE=782313\recho STOCK-RESULT=%HERMES_WEBAPP_PROBE%\r')) {
+    if (!await api.write(first.id, 'set MERCURY_WEBAPP_PROBE=782313\recho STOCK-RESULT=%MERCURY_WEBAPP_PROBE%\r')) {
       throw new Error('Stock terminal write was rejected');
     }
     await waitForText(() => output, marker, 12000, 'Pinned Core PTY output was not received');

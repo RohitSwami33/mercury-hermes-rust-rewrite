@@ -1,4 +1,4 @@
-//! Profiles (app/profiles): each one is its own Hermes — own keys, memory,
+//! Profiles (app/profiles): each one is its own Mercury — own keys, memory,
 //! sessions and settings — living at `<root>/profiles/<name>`. The default
 //! profile is the library root itself. Bots are profiles too (Bot Mode), so
 //! they are listed, but renamed and deleted from the Bots page.
@@ -12,6 +12,8 @@ mod backup_archive;
 mod backup_identity;
 #[cfg(test)]
 mod delete_tests;
+#[cfg(test)]
+mod projection_tests;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Profile { pub name: String, pub path: PathBuf, pub is_default: bool, pub is_bot: bool, pub delete_incomplete: bool, pub model: String, pub skill_count: usize, pub sessions: usize }
@@ -40,7 +42,7 @@ fn is_migration_store(name: &std::ffi::OsStr) -> bool {
 }
 
 const LIVE_DATABASE_FILES: [&str; 5] = [
-    hermes_engine::db::FILE,
+    mercury_engine::db::FILE,
     "mercury.db-wal",
     "mercury.db-shm",
     "mercury.db-journal",
@@ -67,7 +69,7 @@ fn map_profile_create_error(error: std::io::Error) -> anyhow::Error {
 
 fn describe(name: &str, path: &Path, is_default: bool, is_bot: bool) -> Profile {
     let prefs: serde_json::Value = fs::read(path.join("desktop-preferences.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    let skill_count = hermes_engine::skill_catalog::status(path).map(|s| s.installed.difference(&s.disabled).count()).unwrap_or(0);
+    let skill_count = mercury_engine::skill_catalog::status(path).map(|s| s.installed.difference(&s.disabled).count()).unwrap_or(0);
     let sessions = crate::session_count(path);
     // A deletion that did not finish is shown as the profile it still is on disk, marked: its
     // remaining files are here, and treating it as a normal profile would start it back up.
@@ -198,10 +200,10 @@ impl Library {
         fs::create_dir(&path).map_err(map_profile_create_error)?;
         // A profile created under a name a deleted one used is a new profile: its id is what tells a
         // stale editor's save apart from this one's.
-        let initialized = hermes_engine::profile_home::write_identity(&path)
+        let initialized = mercury_engine::profile_home::write_identity(&path)
             .and_then(|_| soul.map_or(Ok(()), |text| write_soul(&path, text)));
         if let Err(error) = initialized {
-            let _ = fs::remove_file(path.join(hermes_engine::profile_home::IDENTITY_FILE));
+            let _ = fs::remove_file(path.join(mercury_engine::profile_home::IDENTITY_FILE));
             let _ = fs::remove_dir(&path);
             return Err(error);
         }
@@ -359,7 +361,7 @@ impl Library {
         // the finish operation: it re-runs this same path under this same lock.
         write_delete_state(self.root(), name, DeleteState::Incomplete)?;
         cleanup(&profile).with_context(|| format!("Deleting {name} did not finish; its remaining files are preserved. Delete {name} again to finish the deletion"))?;
-        hermes_engine::plugins::remove_dir(&profile).with_context(|| format!("Deleting {name} did not finish; its remaining files are preserved. Delete {name} again to finish the deletion"))?;
+        mercury_engine::plugins::remove_dir(&profile).with_context(|| format!("Deleting {name} did not finish; its remaining files are preserved. Delete {name} again to finish the deletion"))?;
         // The record is rewritten as finished before it is cleared, under the lock this whole delete
         // holds, so a stop in between leaves a finished record behind — which creating the name
         // clears — instead of an incomplete one over files that are already gone. A rewrite that
@@ -396,7 +398,7 @@ impl Library {
         let path = self.profile_path(name)?;
         let _lock = self.lock_profile_mutations()?;
         Library::refuse_incomplete_deletion(&path)?;
-        hermes_engine::profile_home::ensure_live(&path, expected)?;
+        mercury_engine::profile_home::ensure_live(&path, expected)?;
         write_soul(&path, text)
     }
     /// Save plugin settings in this library's profile. The profile mutation lock covers the check and
@@ -404,7 +406,7 @@ impl Library {
     pub fn set_plugin_config(&self, name: &str, values: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
         let _lock = self.lock_profile_mutations()?;
         Library::refuse_incomplete_deletion(self.root())?;
-        hermes_engine::plugins::set_config(self.root(), name, values, self.identity())
+        mercury_engine::plugins::set_config(self.root(), name, values, self.identity())
     }
     /// Save a validated desktop form for the profile this library opened.
     pub fn save_plugin_config_form(
@@ -415,7 +417,7 @@ impl Library {
     ) -> Result<()> {
         let _lock = self.lock_profile_mutations()?;
         Library::refuse_incomplete_deletion(self.root())?;
-        hermes_engine::plugins::save_config_form(self.root(), name, inputs, cleared_secrets, self.identity())
+        mercury_engine::plugins::save_config_form(self.root(), name, inputs, cleared_secrets, self.identity())
     }
     /// A `.tar.gz` of one named profile (its sessions, memory, settings, keys).
     pub fn export_profile(&self, name: &str, dest: &Path) -> Result<()> {
@@ -503,12 +505,17 @@ impl Library {
         ensure!(only_folders_and_files(&unpacked)?, "The archive holds links, which a profile archive never does");
         // A restored profile is a new profile: the archive carries the identity of the folder it was
         // exported from, which may still exist under its own name.
-        hermes_engine::profile_home::write_identity(&unpacked)?;
+        mercury_engine::profile_home::write_identity(&unpacked)?;
         // The profile is finished in staging, so a failure leaves no half-imported profile blocking
         // a retry under the same name.
         let copy = unpacked.join(EXPORTED_DATABASE);
-        if copy.is_file() {
-            let database = unpacked.join(hermes_engine::db::FILE);
+        if copy.try_exists()? {
+            ensure!(copy.is_file(), "Invalid profile database snapshot");
+            // A live database or its journal could overwrite the exported chats on first open.
+            for file in LIVE_DATABASE_FILES.iter().filter(|file| !file.ends_with(".setup")) {
+                ensure!(!unpacked.join(file).try_exists()?, "Profile archive mixes a database snapshot and live database files");
+            }
+            let database = unpacked.join(mercury_engine::db::FILE);
             fs::rename(copy, &database)?;
             // An archive from an earlier version stored the copy readable by everyone.
             #[cfg(unix)]
@@ -554,6 +561,15 @@ fn projection_owner(profile: &Path) -> Result<Option<String>> {
     Ok(Some(owner.clone()))
 }
 
+/// Validate the source binding before publishing a staged application root.
+pub fn relocate_projection(staged: &Path, old: &Path, new: &Path) -> Result<()> {
+    if let Some(owner) = projection_owner(staged)? {
+        ensure!(Path::new(&owner) == ordinary(old), "Memory projection belongs to another profile");
+        bind_projection_at(staged, new)?;
+    }
+    Ok(())
+}
+
 /// Point an app-owned projection at the folder it occupies now.
 fn bind_projection(profile: &Path) -> Result<()> {
     bind_projection_at(profile, &fs::canonicalize(profile)?)
@@ -587,7 +603,7 @@ fn write_soul(home: &Path, text: &str) -> Result<()> {
 
 /// Hold the registry through named-home initialization and recovery. Export already owns it.
 pub(crate) fn lock_named_open(home: &Path, held: Option<&fs::File>) -> Result<Option<fs::File>> {
-    if !hermes_engine::profile_home::is_named_home(home) { return Ok(None) }
+    if !mercury_engine::profile_home::is_named_home(home) { return Ok(None) }
     let registry = registry_root(home)?;
     let managed = registry.join("profiles.lock").is_file();
     let lock = if held.is_some() { None } else {
@@ -608,8 +624,8 @@ pub(crate) fn lock_named_open(home: &Path, held: Option<&fs::File>) -> Result<Op
 /// The id a profile's home records, minting the first one for a profile that predates identity
 /// records. The default profile records none: its home is the registry root, which nothing retires.
 pub(crate) fn named_home_identity(home: &Path) -> Result<Option<String>> {
-    if !hermes_engine::profile_home::is_named_home(home) { return Ok(None) }
-    hermes_engine::profile_home::ensure_identity(home).map(Some)
+    if !mercury_engine::profile_home::is_named_home(home) { return Ok(None) }
+    mercury_engine::profile_home::ensure_identity(home).map(Some)
 }
 
 fn rename_record_path(registry: &Path) -> PathBuf { registry.join(RENAME_RECORD) }
@@ -816,6 +832,7 @@ fn only_folders_and_files(path: &Path) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::projection_tests::{claimed, owned_projection};
     pub(super) fn listed(library: &Library) -> Vec<String> {
         library.profiles().unwrap().into_iter().map(|profile| profile.name).collect()
     }
@@ -869,7 +886,7 @@ mod tests {
         assert!(output.status.success());
         let listing = String::from_utf8(output.stdout).unwrap();
         assert!(!listing.lines().any(|line| line.to_ascii_lowercase().starts_with("work/backend_migration")));
-        assert!(!listing.lines().any(|line| line.starts_with(&format!("work/{}", hermes_engine::db::FILE))));
+        assert!(!listing.lines().any(|line| line.starts_with(&format!("work/{}", mercury_engine::db::FILE))));
         assert!(listing.lines().any(|line| line == format!("work/{EXPORTED_DATABASE}")));
         assert!(listing.lines().any(|line| line == "work/project/backend_migration/env.bak"));
 
@@ -1011,7 +1028,7 @@ mod tests {
         let office = Library::open(library.profile_path("office").unwrap()).unwrap();
         assert_eq!(office.identity(), identity.as_deref());
         let chat = office.create_session(None, Some("Exported chat")).unwrap();
-        let (_open, _) = hermes_engine::ConversationWriter::open(&chat.directory).unwrap();
+        let (_open, _) = mercury_engine::ConversationWriter::open(&chat.directory).unwrap();
         let archive = dir.path().join("office.tar.gz");
         library.export_profile("office", &archive).unwrap();
         drop(_open);
@@ -1068,18 +1085,18 @@ mod tests {
         assert!(!profile.join(EXPORTED_DATABASE).exists());
         library.delete_profile("work").unwrap();
         library.import_profile(&archive).unwrap();
-        assert_eq!(mode(&profile.join(hermes_engine::db::FILE)), 0o600);
+        assert_eq!(mode(&profile.join(mercury_engine::db::FILE)), 0o600);
 
         // An archive from an earlier version stored its copy readable by everyone.
         let staging = tempfile::tempdir().unwrap();
         fs::create_dir(staging.path().join("old")).unwrap();
-        hermes_engine::db::snapshot(&profile, &staging.path().join("old").join(EXPORTED_DATABASE)).unwrap();
+        mercury_engine::db::snapshot(&profile, &staging.path().join("old").join(EXPORTED_DATABASE)).unwrap();
         fs::set_permissions(staging.path().join("old").join(EXPORTED_DATABASE), fs::Permissions::from_mode(0o644)).unwrap();
         let old = dir.path().join("old.tar.gz");
         assert!(Command::new("tar").arg("-czf").arg(&old).arg("-C").arg(staging.path()).arg("old").status().unwrap().success());
         library.import_profile(&old).unwrap();
-        assert_eq!(mode(&library.profile_path("old").unwrap().join(hermes_engine::db::FILE)), 0o600);
-        assert!(hermes_engine::db::open_existing(&library.profile_path("old").unwrap()).unwrap().is_some());
+        assert_eq!(mode(&library.profile_path("old").unwrap().join(mercury_engine::db::FILE)), 0o600);
+        assert!(mercury_engine::db::open_existing(&library.profile_path("old").unwrap()).unwrap().is_some());
     }
 
     #[test]
@@ -1163,7 +1180,7 @@ mod tests {
         // Symbolic links are left out of the imported profile; hard links refuse the archive.
         assert_eq!(library.import_profile(&symlinked).unwrap(), "symlinked");
         let imported = library.profile_path("symlinked").unwrap();
-        for name in ["SOUL.md", EXPORTED_DATABASE, hermes_engine::db::FILE] {
+        for name in ["SOUL.md", EXPORTED_DATABASE, mercury_engine::db::FILE] {
             assert!(fs::symlink_metadata(imported.join(name)).is_err(), "{name} is not imported as a link");
         }
         // A hard link within the profile imports as two separate files.
@@ -1197,18 +1214,8 @@ mod tests {
         let restored = Library::open(&home).unwrap().session(&chat.id).unwrap().directory.join("workspace");
         assert_eq!(fs::read_to_string(restored.join("mercury.db.notes")).unwrap(), "important", "a nested file with the database's name");
         assert_eq!(fs::read_to_string(home.join("a link to notes.txt")).unwrap(), "notes", "a regular file whose name says link to");
-        let journal = hermes_engine::db::open(&home).unwrap().query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0)).unwrap();
+        let journal = mercury_engine::db::open(&home).unwrap().query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0)).unwrap();
         assert_eq!(journal, "wal");
-    }
-
-    /// The projection this app writes, naming one folder, as the memory host reads it.
-    fn owned_projection(home: &Path, owner: impl AsRef<Path>) {
-        let db = rusqlite::Connection::open(home.join("state.db")).unwrap();
-        db.execute_batch(&format!("PRAGMA application_id={PROJECTION_APPLICATION_ID}; PRAGMA user_version={PROJECTION_VERSION}; CREATE TABLE projection_owner (home TEXT NOT NULL);")).unwrap();
-        db.execute("INSERT INTO projection_owner VALUES (?1)", [owner.as_ref().to_string_lossy()]).unwrap();
-    }
-    fn claimed(home: &Path) -> String {
-        rusqlite::Connection::open(home.join("state.db")).unwrap().query_row("SELECT home FROM projection_owner", [], |row| row.get(0)).unwrap()
     }
 
     #[test]
@@ -1218,7 +1225,7 @@ mod tests {
         let named = source.create_profile("work").unwrap();
         let profile = Library::open(&named.path).unwrap();
         let chat = profile.create_session(None, Some("Saved chat")).unwrap();
-        let (_writer, _) = hermes_engine::ConversationWriter::open(&chat.directory).unwrap();
+        let (_writer, _) = mercury_engine::ConversationWriter::open(&chat.directory).unwrap();
 
         fs::write(named.path.join("mercury.db.setup"), b"live setup").unwrap();
         fs::write(named.path.join("mercury.db.notes"), b"root db notes\x00\xff").unwrap();
@@ -1253,6 +1260,15 @@ mod tests {
         assert_eq!(fs::read(restored.join("project/mercury.db.notes")).unwrap(), b"project db notes");
         assert_eq!(fs::read(restored.join("project/mercury.db-wal.notes")).unwrap(), b"project wal notes");
         assert_eq!(Library::open(&restored).unwrap().session(&chat.id).unwrap().title, "Saved chat");
+
+        // A journal mixed into a snapshot must never be replayed on first open.
+        let mixed = dir.path().join("mixed");
+        fs::create_dir(&mixed).unwrap();
+        fs::write(mixed.join(EXPORTED_DATABASE), b"snapshot").unwrap();
+        fs::write(mixed.join("mercury.db-wal"), b"foreign journal").unwrap();
+        assert!(Command::new("tar").current_dir(dir.path()).arg("-czf").arg(&archive).arg("mixed").status().unwrap().success());
+        assert!(target.import_profile(&archive).unwrap_err().to_string().contains("mixes a database snapshot"));
+        assert!(!target.profiles_dir().join("mixed").exists());
     }
 
     #[test]
@@ -1265,7 +1281,7 @@ mod tests {
         // case-sensitive and case-insensitive filesystems.
         let alias = "db-hardlink-alias.bin";
         fs::hard_link(
-            profile.join(hermes_engine::db::FILE),
+            profile.join(mercury_engine::db::FILE),
             profile.join(alias),
         ).unwrap();
 
@@ -1295,7 +1311,7 @@ mod tests {
             let source = Library::open(dir.path().join("source")).unwrap();
             let named = source.create_profile("alias").unwrap();
             let chat = Library::open(&named.path).unwrap().create_session(None, Some("Alias chat")).unwrap();
-            fs::rename(named.path.join(hermes_engine::db::FILE), named.path.join("MERCURY.DB")).unwrap();
+            fs::rename(named.path.join(mercury_engine::db::FILE), named.path.join("MERCURY.DB")).unwrap();
             fs::write(named.path.join("Mercury.db.setup"), b"setup alias").unwrap();
             let archive = dir.path().join("alias.tar.gz");
             source.export_profile("alias", &archive).unwrap();
@@ -1335,7 +1351,7 @@ mod tests {
                 let alias = source.create_profile("alias").unwrap();
                 let alias_chat = Library::open(&alias.path).unwrap().create_session(None, Some("Aliased chat")).unwrap();
                 fs::write(alias.path.join("mercury.db.setup"), b"setup").unwrap();
-                std::os::unix::fs::symlink(alias.path.join(hermes_engine::db::FILE), alias.path.join("MERCURY.DB")).unwrap();
+                std::os::unix::fs::symlink(alias.path.join(mercury_engine::db::FILE), alias.path.join("MERCURY.DB")).unwrap();
                 std::os::unix::fs::symlink(alias.path.join("mercury.db.setup"), alias.path.join("Mercury.db.setup")).unwrap();
                 let alias_archive = dir.path().join("alias.tar.gz");
                 source.export_profile("alias", &alias_archive).unwrap();
@@ -1364,8 +1380,12 @@ mod tests {
         library.rename_profile("work", "office").unwrap();
         let moved = library.profile_path("office").unwrap();
         assert_eq!(claimed(&moved), ordinary(&fs::canonicalize(&moved).unwrap()).to_string_lossy());
-        let archive = dir.path().join("office.tar.gz");
+        let archive = dir.path().join("office.mercury-profile.tar.gz");
         library.export_profile("office", &archive).unwrap();
+        let legacy = dir.path().join("office.hermes-profile.tar.gz");
+        fs::copy(&archive, &legacy).unwrap();
+        let other = Library::open(dir.path().join("legacy")).unwrap();
+        assert_eq!(other.import_profile(&legacy).unwrap(), "office");
         let target = Library::open(dir.path().join("elsewhere")).unwrap();
         target.import_profile(&archive).unwrap();
         let imported = target.profile_path("office").unwrap();
@@ -1715,11 +1735,11 @@ mod tests {
         owned_projection(&work.path, ordinary(&work.path));
         let opened = Library::open(&work.path).unwrap();
         let chat = opened.create_session(None, Some("Completed chat")).unwrap();
-        let mut history = hermes_engine::History::default();
-        history.turns.push(hermes_engine::Turn {
+        let mut history = mercury_engine::History::default();
+        history.turns.push(mercury_engine::Turn {
             message_times: vec![],
             prompt: "Summarize these notes".into(), model: "fixture".into(), context: String::new(),
-            attachments: vec![], entries: vec![], status: hermes_engine::Status::Complete,
+            attachments: vec![], entries: vec![], status: mercury_engine::Status::Complete,
         });
         crate::tests::save_history(&chat.directory, &history);
         assert!(opened.touch_session(&chat.id).unwrap().last_active.is_some());
@@ -1861,7 +1881,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let library = Library::open(dir.path()).unwrap();
         let work = library.create_profile("work").unwrap().path;
-        assert!(work.join(hermes_engine::profile_home::IDENTITY_FILE).is_file(), "creation records the profile's identity");
+        assert!(work.join(mercury_engine::profile_home::IDENTITY_FILE).is_file(), "creation records the profile's identity");
         // The window that opened the profile before it was deleted elsewhere.
         let window = Library::open(&work).unwrap();
         library.delete_profile("work").unwrap();
@@ -1943,10 +1963,10 @@ mod tests {
         assert_eq!(library.profile_soul("work").unwrap(), "You are focused.");
         let values = serde_json::json!({"volume":"quiet"}).as_object().unwrap().clone();
         window.set_plugin_config("kit", &values).unwrap();
-        assert_eq!(hermes_engine::plugins::config(&work, "kit"), values);
+        assert_eq!(mercury_engine::plugins::config(&work, "kit"), values);
         let form = std::collections::BTreeMap::from([("volume".into(), "loud".into())]);
         window.save_plugin_config_form("kit", &form, &Default::default()).unwrap();
-        assert_eq!(hermes_engine::plugins::config(&work, "kit")["volume"], "loud");
+        assert_eq!(mercury_engine::plugins::config(&work, "kit")["volume"], "loud");
         // The default profile's home is the library root: nothing retires it, and a first run creates it.
         let default = Library::open(dir.path()).unwrap();
         default.set_profile_soul("default", "root persona", None).unwrap();

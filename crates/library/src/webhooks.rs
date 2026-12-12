@@ -91,7 +91,7 @@ where
     Value::deserialize(deserializer).map(Some)
 }
 
-/// Declarative payload filter matching Hermes 1.0's route filter rules.
+/// Declarative payload filter matching Mercury 1.0's route filter rules.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct WebhookFilter {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub field: Option<String>,
@@ -499,12 +499,12 @@ fn decode_hex(hex: &str) -> Option<Vec<u8>> {
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"hermes-webhook-constant-time");
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"mercury-webhook-constant-time");
     let expected = ring::hmac::sign(&key, b);
     ring::hmac::verify(&key, a, expected.as_ref()).is_ok()
 }
 
-/// Compute a Hermes 1.0 generic V2 signature (`hex(HMAC-SHA256(secret, "{timestamp}.{body}"))`).
+/// Compute a Mercury 1.0 generic V2 signature (`hex(HMAC-SHA256(secret, "{timestamp}.{body}"))`).
 pub fn sign_v2(secret: &str, timestamp: i64, body: &[u8]) -> String {
     let ts = timestamp.to_string();
     hex_lower(hmac_sha256_bytes(secret.as_bytes(), &[ts.as_bytes(), b".", body]).as_ref())
@@ -599,10 +599,10 @@ where
         verify_v2_fields(secret, timestamp, v2_sig, body, now_secs)?;
         return Ok(None);
     }
-    if let Some(hermes_sig) = get("x-hermes-signature") {
+    if let Some(mercury_sig) = get("x-hermes-signature") {
         let Some(timestamp) = get("x-hermes-timestamp") else { return Err(VerifyFailure::ObsoleteV1); };
         if scheme != SignatureScheme::Generic { return Err(VerifyFailure::SchemeMismatch); }
-        verify_v2_fields(secret, timestamp, hermes_sig, body, now_secs)?;
+        verify_v2_fields(secret, timestamp, mercury_sig, body, now_secs)?;
         return Ok(None);
     }
     if get("x-webhook-signature").is_some() { return Err(VerifyFailure::ObsoleteV1); }
@@ -864,13 +864,13 @@ mod tests {
         h.insert("x-webhook-signature", sign_linear(secret, body));
         assert_eq!(verify_request(SignatureScheme::Generic, secret, body, now, lookup(&h)), Err(VerifyFailure::MissingTimestamp));
 
-        let mut hermes = HashMap::new();
-        hermes.insert("x-hermes-timestamp", now.to_string());
-        hermes.insert("x-hermes-signature", format!("sha256={}", sign_v2(secret, now, body)));
-        assert_eq!(verify_request(SignatureScheme::Generic, secret, body, now, lookup(&hermes)), Ok(None));
-        assert_eq!(verify_request(SignatureScheme::Linear, secret, body, now, lookup(&hermes)), Err(VerifyFailure::SchemeMismatch));
-        hermes.remove("x-hermes-timestamp");
-        assert_eq!(verify_request(SignatureScheme::Generic, secret, body, now, lookup(&hermes)), Err(VerifyFailure::ObsoleteV1));
+        let mut mercury = HashMap::new();
+        mercury.insert("x-hermes-timestamp", now.to_string());
+        mercury.insert("x-hermes-signature", format!("sha256={}", sign_v2(secret, now, body)));
+        assert_eq!(verify_request(SignatureScheme::Generic, secret, body, now, lookup(&mercury)), Ok(None));
+        assert_eq!(verify_request(SignatureScheme::Linear, secret, body, now, lookup(&mercury)), Err(VerifyFailure::SchemeMismatch));
+        mercury.remove("x-hermes-timestamp");
+        assert_eq!(verify_request(SignatureScheme::Generic, secret, body, now, lookup(&mercury)), Err(VerifyFailure::ObsoleteV1));
         let mut v1 = HashMap::new();
         v1.insert("x-webhook-signature", sign_linear(secret, body));
         assert_eq!(verify_request(SignatureScheme::Generic, secret, body, now, lookup(&v1)), Err(VerifyFailure::ObsoleteV1));
@@ -951,13 +951,13 @@ mod tests {
 
     #[test]
     fn declarative_filters_cover_operators_and_combinators() {
-        let payload = serde_json::json!({"ref": "refs/heads/main", "payload": {"labels": ["hermes", "urgent"], "meta": {"owner": "ops"}, "priority": 4}, "items": [{"id": "first"}]});
+        let payload = serde_json::json!({"ref": "refs/heads/main", "payload": {"labels": ["mercury", "urgent"], "meta": {"owner": "ops"}, "priority": 4}, "items": [{"id": "first"}]});
         let mut headers = HashMap::new();
         headers.insert("x-source", "ci-bot".into());
         let approved_item = WebhookFilter { field: Some("items.0.id".into()), in_values: Some(vec![serde_json::json!("first"), serde_json::json!("second")]), ..Default::default() };
         let filters = vec![
             WebhookFilter { field: Some("ref".into()), equals: Some(serde_json::json!("refs/heads/main")), ..Default::default() },
-            WebhookFilter { field: Some("payload.labels".into()), contains: Some(serde_json::json!("hermes")), ..Default::default() },
+            WebhookFilter { field: Some("payload.labels".into()), contains: Some(serde_json::json!("mercury")), ..Default::default() },
             WebhookFilter { field: Some("payload.meta".into()), contains: Some(serde_json::json!("owner")), ..Default::default() },
             approved_item.clone(),
             WebhookFilter { field: Some("headers.X-Source".into()), contains: Some(serde_json::json!("ci-")), ..Default::default() },

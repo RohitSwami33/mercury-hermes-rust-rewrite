@@ -5,7 +5,7 @@
 //!
 //! A newcomer here is someone the first-time splash welcomed (not the rename splash). What the ideas know (Hide,
 //! Show, the chats in which a task finished) is kept in the data folder.
-use super::{Hermes, Message, Session, onboarding};
+use super::{Mercury, Message, Session, onboarding};
 use crate::appearance::{DISPLAY_FONT, text};
 use crate::portal_shell::roles;
 use crate::ui::{icon, medium};
@@ -38,7 +38,7 @@ pub(super) enum Action {
     SignUp,
 }
 
-/// "How's Hermes going so far?" (discovery/check-in.tsx): its three things to try.
+/// "How's Mercury going so far?" (discovery/check-in.tsx): its three things to try.
 const CHECK_IN_ROWS: [(&str, &str, &str, &str); 3] = [
     ("file", "Turn a video into a page", "A useful way to save what you learn", "Try"),
     ("zap", "Keep me updated weekly", "Let a routine follow a topic for you", "Try"),
@@ -99,9 +99,9 @@ impl State {
     }
 }
 
-fn newcomer(app: &Hermes) -> bool { onboarding::newcomer(app) }
+fn newcomer(app: &Mercury) -> bool { onboarding::newcomer(app) }
 
-pub(super) fn ideas(app: &Hermes) -> Option<Ideas> {
+pub(super) fn ideas(app: &Mercury) -> Option<Ideas> {
     if !newcomer(app) { return None; }
     Some(match app.starter.saved.ideas {
         Choice::Wanted => Ideas::Shown,
@@ -112,14 +112,14 @@ pub(super) fn ideas(app: &Hermes) -> Option<Ideas> {
 }
 
 /// The newest chat the person was in, by its last finished turn.
-fn newest_chat(app: &Hermes) -> Option<(&str, DateTime<Utc>)> {
+fn newest_chat(app: &Mercury) -> Option<(&str, DateTime<Utc>)> {
     app.sessions.iter().filter_map(|session| {
         let at = DateTime::parse_from_rfc3339(session.last_active.as_deref()?).ok()?.with_timezone(&Utc);
         Some((session.id.as_str(), at))
     }).max_by_key(|(_, at)| *at)
 }
 
-pub(super) fn moment(app: &Hermes) -> Option<Moment> {
+pub(super) fn moment(app: &Mercury) -> Option<Moment> {
     if !newcomer(app) { return None; }
     if app.starter.saved.finished.is_empty() { return Some(Moment::First); }
     let away = newest_chat(app).is_some_and(|(_, at)| Utc::now() - at >= chrono::Duration::days(AWAY_AFTER_DAYS));
@@ -127,7 +127,7 @@ pub(super) fn moment(app: &Hermes) -> Option<Moment> {
 }
 
 /// An unsigned local Nous Portal session must wait when the free tier cannot carry the chat.
-pub(super) fn sign_up_required(app: &Hermes) -> bool {
+pub(super) fn sign_up_required(app: &Mercury) -> bool {
     app.connections.config.mode == crate::connections::Mode::Local
         && app.is_portal()
         && !app.portal_connected
@@ -135,7 +135,7 @@ pub(super) fn sign_up_required(app: &Hermes) -> bool {
 }
 
 /// Holds a message typed before sign in in place of sending it. True when it was held.
-pub(super) fn hold(app: &mut Hermes, prompt: &str, from_composer: bool) -> bool {
+pub(super) fn hold(app: &mut Mercury, prompt: &str, from_composer: bool) -> bool {
     if prompt.is_empty() || prompt.starts_with('/') || !sign_up_required(app) { return false; }
     app.starter.held = Some(prompt.to_owned());
     app.starter.held_from_composer = from_composer;
@@ -144,7 +144,7 @@ pub(super) fn hold(app: &mut Hermes, prompt: &str, from_composer: bool) -> bool 
 }
 
 /// After sign in: the held message is sent as if typed again.
-pub(super) fn release(app: &mut Hermes) -> Task<Message> {
+pub(super) fn release(app: &mut Mercury) -> Task<Message> {
     match app.starter.held.take() {
         Some(prompt) if app.starter.held_from_composer => send(app, &prompt),
         Some(prompt) => app.send_prompt(prompt, false),
@@ -153,21 +153,21 @@ pub(super) fn release(app: &mut Hermes) -> Task<Message> {
 }
 
 /// Due once two chats have finished a task, until it is answered or dismissed.
-pub(super) fn check_in_due(app: &Hermes) -> bool {
+pub(super) fn check_in_due(app: &Mercury) -> bool {
     app.starter.check_in_reopened
         || (newcomer(app) && app.starter.saved.finished.len() >= FINISHED_TASK_CHATS_KEPT && app.starter.saved.check_in.is_none())
 }
 
 /// The tray offers a check-in that was put away unanswered.
-pub(super) fn check_in_reopenable(app: &Hermes) -> bool { app.starter.saved.check_in == Some(CheckIn::Dismissed) && !app.starter.check_in_reopened }
+pub(super) fn check_in_reopenable(app: &Mercury) -> bool { app.starter.saved.check_in == Some(CheckIn::Dismissed) && !app.starter.check_in_reopened }
 
 /// A turn in chat `id` finished complete with an answer: counts while the ideas can still leave.
-pub(super) fn note_finished(app: &mut Hermes, id: &str) {
+pub(super) fn note_finished(app: &mut Mercury, id: &str) {
     if !newcomer(app) || app.starter.saved.finished.len() >= FINISHED_TASK_CHATS_KEPT { return; }
     if app.starter.saved.finished.insert(id.to_owned()) { app.starter.save(); }
 }
 
-pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
+pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
     match action {
         Action::Hide => { app.starter.saved.ideas = Choice::Hidden; app.starter.save(); }
         Action::Show => { app.starter.saved.ideas = Choice::Wanted; app.starter.away_ideas = true; app.starter.save(); }
@@ -187,14 +187,14 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
     Task::none()
 }
 
-fn send(app: &mut Hermes, task: &str) -> Task<Message> {
+fn send(app: &mut Mercury, task: &str) -> Task<Message> {
     app.composer = text_editor::Content::new();
     app.composer.perform(text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(task.into()))));
     app.update(Message::Send)
 }
 
 /// The check-in, in place of the landing's heading.
-fn check_in(app: &Hermes) -> Element<'_, Message> {
+fn check_in(app: &Mercury) -> Element<'_, Message> {
     let dark = app.dark;
     let act = Message::Starter;
     let mut rows = column![];
@@ -217,7 +217,7 @@ fn check_in(app: &Hermes) -> Element<'_, Message> {
             text_color: roles::ink(dark, if matches!(status, button::Status::Hovered) { 0.9 } else { 0.55 }), ..Default::default() });
     container(column![
         text(crate::portal_shell::caption("Return visit / Check in")).size(11).font(crate::portal_shell::mono()).color(roles::ink(dark, 0.5)),
-        text("How’s Hermes going so far?").size(40).font(DISPLAY_FONT).line_height(1.1),
+        text("How’s Mercury going so far?").size(40).font(DISPLAY_FONT).line_height(1.1),
         text("Keep going with what works, or try something new.").size(15).color(roles::ink(dark, 0.65)),
         container(rows).width(Fill).style(move |_| crate::ui::panel(roles::ink(dark, 0.04), 12.0, Some(roles::ink(dark, 0.08)))),
         row![going_well, secondary(text("Could be better").size(13).font(medium()).into(), act(Action::CheckInAnswer), dark)].spacing(10),
@@ -225,8 +225,8 @@ fn check_in(app: &Hermes) -> Element<'_, Message> {
     ].spacing(12).align_x(Alignment::Center).max_width(crate::portal_shell::COMPOSER_WIDTH)).center_x(Fill).padding(iced::Padding { bottom: 24.0, ..iced::Padding::ZERO }).into()
 }
 
-/// The held message and Hermes' answer to it, in place of the landing.
-pub(super) fn held_view(app: &Hermes) -> Option<Element<'_, Message>> {
+/// The held message and Mercury's answer to it, in place of the landing.
+pub(super) fn held_view(app: &Mercury) -> Option<Element<'_, Message>> {
     let held = app.starter.held.as_ref()?;
     let dark = app.dark;
     let brand = crate::shell_art::accent().fill();
@@ -247,10 +247,10 @@ pub(super) fn held_view(app: &Hermes) -> Option<Element<'_, Message>> {
 
 /// A chat opened from the list. Even an empty one is not the welcome screen: its pane is the
 /// conversation, not an invitation to look around.
-fn opened_chat(app: &Hermes) -> bool { app.current.is_some() && !app.fresh_draft }
+fn opened_chat(app: &Mercury) -> bool { app.current.is_some() && !app.fresh_draft }
 
 /// The greeting over the composer.
-pub(super) fn greeting(app: &Hermes) -> Option<Element<'_, Message>> {
+pub(super) fn greeting(app: &Mercury) -> Option<Element<'_, Message>> {
     if app.starter.held.is_some() { return held_view(app); }
     let moment = moment(app)?;
     // The check-in is a welcome-screen card. It reads as the app jumping somewhere else when it
@@ -264,7 +264,7 @@ pub(super) fn greeting(app: &Hermes) -> Option<Element<'_, Message>> {
     if opened_chat(app) { return None; }
     let dark = app.dark;
     let (title, line) = match moment {
-        Moment::First => ("Welcome to Hermes", "Assign a task, or pick an idea below."),
+        Moment::First => ("Welcome to Mercury", "Assign a task, or pick an idea below."),
         Moment::Back if ideas(app) == Some(Ideas::Shown) => ("Welcome back.", "Assign a task, or pick an idea below."),
         Moment::Back => ("Welcome back.", "What would you like your agent to work on?"),
         Moment::Away => ("Good to see you again.", "Your chats and Library are here whenever you need them."),
@@ -292,7 +292,7 @@ fn quiet<'a>(label: &'a str, message: Message, dark: bool) -> Element<'a, Messag
 }
 
 /// The ideas under the composer, Hide ideas under them; once gone, Show ideas.
-pub(super) fn ideas_view(app: &Hermes) -> Option<Element<'_, Message>> {
+pub(super) fn ideas_view(app: &Mercury) -> Option<Element<'_, Message>> {
     if app.starter.held.is_some() { return None; }
     let state = ideas(app)?;
     let dark = app.dark;

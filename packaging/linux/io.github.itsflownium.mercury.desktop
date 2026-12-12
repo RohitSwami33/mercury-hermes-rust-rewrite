@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Mercury
+Exec=mercury %u
+Icon=io.github.itsflownium.mercury
+Terminal=false
+MimeType=x-scheme-handler/mercury;
+Categories=Office;Utility;
+StartupWMClass=io.github.itsflownium.mercury

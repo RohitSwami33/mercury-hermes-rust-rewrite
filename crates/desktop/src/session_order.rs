@@ -1,6 +1,6 @@
-//! The sidebar's session ordering (Hermes Agent's sidebar filter menu): most recently active
+//! The sidebar's session ordering (Mercury's sidebar filter menu): most recently active
 //! first, newest created first, or by title. Pinned sessions keep their own manual order.
-use hermes_library::SessionSummary;
+use mercury_library::SessionSummary;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) enum SessionOrder {
@@ -51,7 +51,7 @@ impl SessionOrder {
 #[cfg(test)]
 mod tests {
     use super::SessionOrder;
-    use hermes_library::SessionSummary;
+    use mercury_library::SessionSummary;
 
     fn session(id: &str, title: &str, created: &str, active: &str) -> SessionSummary {
         serde_json::from_value(serde_json::json!({

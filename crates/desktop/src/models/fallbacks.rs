@@ -1,6 +1,6 @@
-use super::{Action as ModelAction, Hermes, Message};
+use super::{Action as ModelAction, Mercury, Message};
 use crate::appearance::text;
-use hermes_engine::{ProviderKind, cliproxyapi::Wire, fallback::FallbackProvider};
+use mercury_engine::{ProviderKind, cliproxyapi::Wire, fallback::FallbackProvider};
 use iced::{
     Element, Fill,
     widget::{button, column, pick_list, row, text_input, toggler},
@@ -65,7 +65,7 @@ pub(crate) enum Action {
     Move(usize, bool),
 }
 
-fn choices(app: &Hermes) -> Vec<Endpoint> {
+fn choices(app: &Mercury) -> Vec<Endpoint> {
     let current = Endpoint {
         provider: "chat".into(),
         label: "Current chat endpoint".into(),
@@ -82,7 +82,7 @@ fn choices(app: &Hermes) -> Vec<Endpoint> {
         .collect()
 }
 
-pub(super) fn update(app: &mut Hermes, action: Action) {
+pub(super) fn update(app: &mut Mercury, action: Action) {
     let draft = &mut app.models.fallback;
     draft.error = None;
     let settings = &app.profile_settings.saved;
@@ -160,7 +160,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) {
     };
     let mut changes = serde_json::Map::new();
     changes.insert(field.into(), serde_json::json!(new));
-    match hermes_engine::settings::ProfileSettings::update(library.root(), &changes) {
+    match mercury_engine::settings::ProfileSettings::update(library.root(), &changes) {
         Ok(saved) => app.profile_settings.saved = saved,
         Err(error) => draft.error = Some(error.to_string()),
     }
@@ -170,7 +170,7 @@ fn message(action: Action) -> Message {
     Message::Models(ModelAction::Fallback(action))
 }
 
-pub(crate) fn view(app: &Hermes) -> Element<'_, Message> {
+pub(crate) fn view(app: &Mercury) -> Element<'_, Message> {
     let draft = &app.models.fallback;
     let settings = &app.profile_settings.saved;
     let delegation = draft.scope == Scope::Delegation;

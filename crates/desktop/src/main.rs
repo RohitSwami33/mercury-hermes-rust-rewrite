@@ -2,6 +2,6 @@
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // SAFETY: this is the binary entry point, before any worker threads start.
-    unsafe { hermes_desktop::capture_launch_environment() };
-    Ok(hermes_desktop::run()?)
+    unsafe { mercury_desktop::capture_launch_environment() };
+    mercury_desktop::run()
 }

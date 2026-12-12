@@ -14,10 +14,30 @@ Run the app using [the platform instructions](../README.md#build-from-source). T
 
 | Surface | How to find it |
 | --- | --- |
-| Active account and model | Choose an account in **Settings → Providers → Accounts** and the model in the chat picker. For a headless owner, the [gateway startup reference](../crates/gateway/README.md#run) documents `HERMES_RUST_BASE_URL`, `HERMES_RUST_MODEL`, `HERMES_RUST_API_KEY`, and `--token-file`. |
-| Profile root | Gateway `--data-dir` selects a catalog. `HERMES_RUST_DATA_DIR` overrides [the default data directory](../crates/engine/src/history.rs) for a test process. Share neither the gateway token nor account keys in a bug report. |
+| Active account and model | Choose an account in **Settings → Providers → Accounts** and the model in the chat picker. For a headless owner, the [gateway startup reference](../crates/gateway/README.md#run) documents `MERCURY_BASE_URL`, `MERCURY_MODEL`, `MERCURY_API_KEY`, and `--token-file`. |
+| Profile root | Gateway `--data-dir` selects a catalog. `MERCURY_DATA_DIR` overrides [the default data directory](../crates/engine/src/history.rs) for a test process. Share neither the gateway token nor account keys in a bug report. |
 | Local chat data | [Storage and concurrency](../crates/library/README.md#storage-and-concurrency) shows `mercury.db`, session attachments and draft files, and how older JSON files migrate. |
 | Backups | The desktop [backup screen](../crates/desktop/src/backup.rs) previews native backups before restoring them through [the library](../crates/library/src/native_backup.rs). A restored chat keeps each message's original send time, including across a later backup and restore. |
+
+## Upgrade an existing installation
+
+Before installing the new build, back up the profile, close all desktop windows and stop shared gateway hosts. On first launch with the default data directory, Mercury drains the native gateway and migrates the old profile. Keep the same operating system account so the app can find the existing credential store. The stock installation under `~/.hermes` stays separate.
+
+| Platform | Previous data directory | Mercury data directory |
+| --- | --- | --- |
+| Windows | `%LOCALAPPDATA%\HermesRust\Hermes Rust Desktop\data` | `%LOCALAPPDATA%\itsflownium\Mercury\data` |
+| macOS | `~/Library/Application Support/org.HermesRust.Hermes-Rust-Desktop` | `~/Library/Application Support/io.github.itsflownium.Mercury` |
+| Linux | `$XDG_DATA_HOME/hermesrustdesktop` | `$XDG_DATA_HOME/mercury` |
+
+On Linux, `XDG_DATA_HOME` defaults to `~/.local/share`. An explicit `--data-dir` or `MERCURY_DATA_DIR` bypasses automatic migration. If you already point at a custom root, keep using that path. Native settings accept legacy aliases when the corresponding Mercury variable is absent. For example, `MERCURY_DATA_DIR` takes precedence over `HERMES_RUST_DATA_DIR`. Remove stale overrides before relying on defaults.
+
+If migration stops, keep both directories and the pending copy. Resolve the reported problem and retry. Mercury refuses to merge conflicting roots. Check the migrated chats, projects, bots and accounts before discarding any backup. To roll back, stop all instances, move the new data directory aside and restore the `mercury-upgrade-backup` directory beside the old root to its original name. Keep the new directory safe because later profile changes exist only there. Opening a vault entry leaves it in its original credential store. Edits and deletions affect that store directly and restoring a profile backup cannot undo them. New credentials use the Mercury service.
+
+Mercury saves a custom SSH executable path in `connection.json` as `ssh.agent_path` and reads the previous `ssh.hermes_path` field. A remote stock installation still uses its own `hermes` command and `HERMES_HOME`.
+
+### Restore an export
+
+For native backups, open the backup screen, choose the JSON file and review the preview before restoring. New files end in `.mercury-native.json` and use `mercury.native.profile-backup` version 1. Existing `.hermes-native.json` files with the old format ID still open. For a profile archive, use the profile importer with either `.mercury-profile.tar.gz` or `.hermes-profile.tar.gz`. Keep the original export until you have checked the restored profile.
 
 ## Choose an SSH profile
 
@@ -71,12 +91,12 @@ Run the [gateway command](../crates/gateway/README.md#run) against a disposable 
 
 ## Check or stop the local gateway after closing the app
 
-The profile gateway can keep running after you close the last window so it can finish turns, serve other clients, and run configured jobs. The installed Windows app can show its status and drain it from PowerShell. Use the same Windows account and sign-in session you used for Hermes. If you started Hermes as administrator, open PowerShell as administrator too.
+The profile gateway can keep running after you close the last window so it can finish turns, serve other clients, and run configured jobs. The installed Windows app can show its status and drain it from PowerShell. Use the same Windows account and sign-in session you used for Mercury. If you started Mercury as administrator, open PowerShell as administrator too.
 
 ```powershell
-$hermes = Join-Path $env:LOCALAPPDATA 'Programs\Hermes Rust\Hermes.exe'
-& $hermes gateway status | Out-Host
-& $hermes gateway drain | Out-Host
+$mercury = Join-Path $env:LOCALAPPDATA 'Programs\Mercury\Mercury.exe'
+& $mercury gateway status | Out-Host
+& $mercury gateway drain | Out-Host
 ```
 
 Use the actual installation path if you installed elsewhere. Without `--data-dir`, the commands target the default local profile. For a named profile or custom data directory, add `--data-dir $profile` before the pipe in both commands. Use the directory shown under **Settings → Gateways → Local** as the value of `$profile`. The drain command gives running work time to settle and prints confirmation when the gateway has released the profile.

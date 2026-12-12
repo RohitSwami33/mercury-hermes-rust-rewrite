@@ -15,6 +15,21 @@ fn artifact(path: &str, base: PathBuf, kind: Kind) -> Artifact {
 }
 
 #[test]
+fn automatic_navigation_waits_for_an_html_preview() {
+    use crate::{Mercury, Screen, interaction_tests::in_profile_with};
+    if !in_profile_with(&[("MERCURY_OPEN_ARTIFACT", "1")]) { return; }
+    let (mut app, _boot) = Mercury::new();
+    app.screen = Screen::Chat;
+    let refresh = || crate::Message::Artifacts(Message::Search(String::new()));
+    let _ = app.update(refresh());
+    assert_eq!(app.screen, Screen::Chat);
+    app.artifacts.preview_id = Some("fixture".into());
+    app.artifacts.preview = Some(Arc::new(Preview::Html { path: "report.html".into(), bytes: 10 }));
+    let _ = app.update(refresh());
+    assert_eq!(app.screen, Screen::Artifacts);
+}
+
+#[test]
 fn explicit_preview_reads_originating_file_and_leaves_original_bytes_unchanged() {
     let temp = tempfile::tempdir().unwrap();
     let first = temp.path().join("first");

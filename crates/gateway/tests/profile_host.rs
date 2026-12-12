@@ -1,11 +1,11 @@
 use axum::{Json, Router, body::Body, http::header, response::Response, routing::post};
-use hermes_engine::Config;
-use hermes_gateway::{
+use mercury_engine::Config;
+use mercury_gateway::{
     Gateway, GatewayConfig, GatewayHost, SessionGrant, SessionOperation,
     client::{ClientMessage, ClientOptions, GatewayClient},
     owner::{self, OwnerConnection},
 };
-use hermes_library::Library;
+use mercury_library::Library;
 use serde_json::{Value, json};
 use std::{net::SocketAddr, path::Path, time::Duration};
 use tempfile::TempDir;
@@ -53,7 +53,7 @@ impl LocalModel {
             base_url: self.base_url.clone(),
             model: "profile-host-fixture".into(),
             api_key: String::new(),
-            kind: hermes_engine::ProviderKind::Auto,
+            kind: mercury_engine::ProviderKind::Auto,
             commandcode_env_zdr: None,
             cliproxyapi: None,
         }

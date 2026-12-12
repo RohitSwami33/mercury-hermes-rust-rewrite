@@ -2,7 +2,7 @@
 //! where the Mercury profile has nothing of its own, and skills wait in a managed-skill review, so
 //! nothing imported is used before the operator accepts it.
 use super::*;
-use hermes_engine::managed_skills::{FileEdit, Operation, ReviewSummary, SkillAction, Store};
+use mercury_engine::managed_skills::{FileEdit, Operation, ReviewSummary, SkillAction, Store};
 use std::io::Write as _;
 
 /// What happened to one kept persona, note or skill.
@@ -44,7 +44,7 @@ impl Library {
     fn copy_profile_file(&self, root: &Path, item: &PreviewItem) -> Result<Staged> {
         let relative = item
             .origin
-            .strip_prefix("hermes:file:")
+            .strip_prefix("upstream:file:")
             .context("A copied file in the preview has no path")?;
         let source = root.join(relative);
         ensure!(
@@ -87,7 +87,7 @@ impl Library {
     fn propose_skill(&self, root: &Path, item: &PreviewItem) -> Result<Staged> {
         let relative = item
             .origin
-            .strip_prefix("hermes:skill:")
+            .strip_prefix("upstream:skill:")
             .context("A skill in the preview has no folder")?;
         let pending = |reason: String| {
             Ok(Staged::Pending(PreviewItem {

@@ -1,7 +1,7 @@
 //! Scoped endpoint choices used by the native model picker and session authority.
 use super::{Config, RpcError, Shared, provider_label};
 use anyhow::{Context, Result, ensure};
-use hermes_engine::{ProviderKind, cliproxyapi::{CliproxyApiOptions, ImportedProfile}, credentials::EndpointStore, inference::{InferenceTarget, ProviderRoute}, models};
+use mercury_engine::{ProviderKind, cliproxyapi::{CliproxyApiOptions, ImportedProfile}, credentials::EndpointStore, inference::{InferenceTarget, ProviderRoute}, models};
 use serde::{Deserialize, Serialize};
 use std::{fs, io::Read, path::Path, sync::Arc};
 
@@ -28,7 +28,7 @@ fn admission_scope(config: &Config) -> Option<[u8; 32]> {
     if config.kind == ProviderKind::CliProxyApi {
         return scope(config);
     }
-    let endpoint = hermes_engine::credentials::scope_for(&config.base_url, config.kind).ok()?;
+    let endpoint = mercury_engine::credentials::scope_for(&config.base_url, config.kind).ok()?;
     let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
     digest.update(b"admitted-provider-v1\0");
     digest.update(endpoint.as_bytes());
@@ -189,7 +189,7 @@ impl Shared {
         }
         if let Some(group) = name.strip_prefix("cpa-current-")
             && current.config.kind == ProviderKind::CliProxyApi
-            && hermes_engine::cliproxyapi::valid_group(group)
+            && mercury_engine::cliproxyapi::valid_group(group)
         {
             current.group = Some(group.into());
             InferenceTarget::Chat.resolve_catalog(self.library.root(),

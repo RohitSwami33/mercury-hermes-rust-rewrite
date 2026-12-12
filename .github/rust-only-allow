@@ -5,7 +5,7 @@ crates/plugins/whatsapp/bridge/*       # WhatsApp's protocol library is Node; it
 crates/plugins/whatsapp/tests/*        # fixtures that drive that bridge
 crates/desktop/assets/plugin-page/*    # plugin pages are web content shown in the webview
 crates/desktop/assets/*.py             # on-device wake word listener runs in the bundled Python
-crates/engine/assets/*.py              # bridge to Hermes' Python plugins
+crates/engine/assets/*.py              # bridge to upstream Python plugins
 crates/python-host/src/*.py            # the host that runs Python plugins
 crates/gateway/tests/*.mjs             # drivers that compare with the stock TypeScript gateway
 scripts/*                              # CI, packaging and parity tooling, not shipped app code

@@ -2,8 +2,8 @@
 mod support;
 
 use axum::{Json, Router, extract::State, http::header, response::IntoResponse, routing::post};
-use hermes_engine::settings::ProfileSettings;
-use hermes_gateway::{
+use mercury_engine::settings::ProfileSettings;
+use mercury_gateway::{
     client::{ClientMessage, ClientOptions, GatewayClient},
     owner,
 };
@@ -113,7 +113,7 @@ struct GatewayProcess(Child);
 
 impl GatewayProcess {
     fn start(home: &Path, provider: &Provider) -> Self {
-        let child = Command::new(env!("CARGO_BIN_EXE_hermes-gateway"))
+        let child = Command::new(env!("CARGO_BIN_EXE_mercury-gateway"))
             .args([
                 "gateway",
                 "run",
@@ -123,11 +123,11 @@ impl GatewayProcess {
                 "--data-dir",
             ])
             .arg(home)
-            .env("HERMES_RUST_BASE_URL", &provider.origin)
-            .env("HERMES_RUST_MODEL", "native-recovery-fixture")
-            .env("HERMES_RUST_API_KEY", PROVIDER_KEY)
+            .env("MERCURY_BASE_URL", &provider.origin)
+            .env("MERCURY_MODEL", "native-recovery-fixture")
+            .env("MERCURY_API_KEY", PROVIDER_KEY)
             .env_remove("TERMINAL_ENV")
-            .env_remove("HERMES_DASHBOARD_PUBLIC_URL")
+            .env_remove("MERCURY_DASHBOARD_PUBLIC_URL")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

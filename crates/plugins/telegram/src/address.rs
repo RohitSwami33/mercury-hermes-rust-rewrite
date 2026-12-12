@@ -1,4 +1,4 @@
-use hermes_gateway_core::messaging::{Room, RoomKind};
+use mercury_gateway_core::messaging::{Room, RoomKind};
 use serde_json::{Map, Value, json};
 
 const MAX_ID: i64 = (1 << 52) - 1;

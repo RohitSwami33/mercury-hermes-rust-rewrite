@@ -4,7 +4,7 @@ use super::{
     skill_commands::{draft_operations, fingerprint},
     skill_reviews::review_error,
 };
-use hermes_engine::{
+use mercury_engine::{
     managed_skills::{ReviewSummary, Store},
     models::GenerationOptions,
     settings::ProfileSettings,
@@ -121,7 +121,7 @@ impl Shared {
         };
         let output = tokio::time::timeout(
             DRAFT_TIMEOUT,
-            hermes_engine::oneshot_with_options(
+            mercury_engine::oneshot_with_options(
                 config,
                 INSTRUCTIONS,
                 &input,

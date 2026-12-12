@@ -4,8 +4,8 @@ use crate::{
     identity::{id, string, timestamp, ts},
     intake::{self, FileSource, attached_files},
 };
-use hermes_engine::ChannelHistoryMessage;
-use hermes_gateway_core::messaging::{
+use mercury_engine::ChannelHistoryMessage;
+use mercury_gateway_core::messaging::{
     Advance, DeferredInput, GatewayError, InboundEvent, Ingress, Message, QuoteHydration,
     QuoteLookup, QuoteReference, RoomKind, ScrollbackReference,
     quotes::{MAX_SCROLLBACK_BYTES, MAX_SCROLLBACK_MESSAGE_BYTES},

@@ -1,7 +1,7 @@
 mod cloud_fixture;
 mod linked_fixture;
 
-use hermes_gateway_core::{
+use mercury_gateway_core::{
     RunningGateway,
     messaging::{
         EnrollmentCredential,

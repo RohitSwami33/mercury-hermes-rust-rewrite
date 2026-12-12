@@ -5,7 +5,7 @@ use super::{
     types::*,
 };
 use crate::{LiveSession, Settings, Shared, authority::ChannelExecution, lock};
-use hermes_engine::{Attachment, CancellationToken};
+use mercury_engine::{Attachment, CancellationToken};
 use serde_json::Value;
 use std::{io::Read, path::Path, sync::Arc};
 
@@ -101,7 +101,7 @@ async fn session_for(
                         }
                         if !settings.source.is_empty()
                             || settings.creation_key.is_some()
-                            || hermes_engine::has_conversation(&summary.directory)?
+                            || mercury_engine::has_conversation(&summary.directory)?
                         {
                             collision = true;
                             anyhow::bail!("Channel route collides with an existing session");
@@ -418,7 +418,7 @@ async fn advance_message(
                             actor: work.event.sender.clone(),
                             session: lock(&session.summary).id.clone(),
                         }),
-                        policy: hermes_engine::ChannelTurnPolicy {
+                        policy: mercury_engine::ChannelTurnPolicy {
                             prompt: policy.prompt,
                             approval_mode,
                             skills: policy.skills,
@@ -811,7 +811,7 @@ fn capture(
 fn attachment_context(
     scope: &Ingress,
     work: &PendingInput,
-) -> Result<Option<hermes_engine::ChannelAttachments>, GatewayError> {
+) -> Result<Option<mercury_engine::ChannelAttachments>, GatewayError> {
     let InboundBody::Message(message) = &work.event.body else { return Ok(None) };
     if message.attachments.is_empty() {
         return Ok(None);
@@ -824,7 +824,7 @@ fn attachment_context(
     for (index, entry) in media.into_iter().enumerate() {
         if !entry.preview {
             let id = db(store::key("input-attachment", &(&scope.connection, &work.event.id, index)))?;
-            files.push(hermes_engine::ChannelAttachment {
+            files.push(mercury_engine::ChannelAttachment {
                 id: id.clone(),
                 filename: entry.file.name.clone(),
                 bytes: entry.size,
@@ -847,7 +847,7 @@ fn attachment_context(
     let reader = scope.clone();
     let read = Arc::new(move |id: &str, offset, limit| -> anyhow::Result<Vec<u8>> {
         let reference = refs.get(id).ok_or(GatewayError::Forbidden)?;
-        anyhow::ensure!(limit > 0 && limit <= hermes_engine::MAX_CHANNEL_ATTACHMENT_READ,
+        anyhow::ensure!(limit > 0 && limit <= mercury_engine::MAX_CHANNEL_ATTACHMENT_READ,
             "Invalid attachment range");
         Ok(reader.checked(true, |state| {
             if !authorized(&reader, state, &work)?
@@ -862,7 +862,7 @@ fn attachment_context(
             }))?.ok_or(GatewayError::Forbidden)
         })?)
     });
-    Ok(Some(hermes_engine::ChannelAttachments { files, recheck, read }))
+    Ok(Some(mercury_engine::ChannelAttachments { files, recheck, read }))
 }
 
 fn outbound_message(scope: &Ingress, session: &Path, text: &str, tools: bool) -> Message {

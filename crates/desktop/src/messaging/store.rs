@@ -1,1 +1,1 @@
-pub(crate) use hermes_telegram::{Inbox, Settings, Store};
+pub(crate) use mercury_telegram::{Inbox, Settings, Store};

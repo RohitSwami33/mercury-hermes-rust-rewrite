@@ -1,6 +1,5 @@
 use crate::db;
 use anyhow::{Context, Result, bail, ensure};
-use directories::ProjectDirs;
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -460,14 +459,17 @@ struct Saved {
 
 impl Store {
     pub fn default_dir() -> Result<PathBuf> {
-        if let Some(path) = std::env::var_os("HERMES_RUST_DATA_DIR") { return Ok(path.into()); }
-        Self::application_dir()
+        let (root, pending) = crate::native_root::resolve()?;
+        anyhow::ensure!(pending.is_none(), "Start Mercury or its gateway to finish migrating native profiles");
+        Ok(root)
     }
 
     pub(crate) fn application_dir() -> Result<PathBuf> {
-        let dirs = ProjectDirs::from("org", "HermesRust", "Hermes Rust Desktop")
-            .context("Could not locate the application data directory")?;
-        Ok(dirs.data_local_dir().to_path_buf())
+        crate::native_root::application_dir()
+    }
+
+    pub(crate) fn legacy_application_dir() -> Result<PathBuf> {
+        crate::native_root::legacy_dir()
     }
 
     pub fn open(dir: &Path) -> Result<(Self, History)> {
@@ -1017,7 +1019,7 @@ mod storage_tests {
         let dir = root.path().join("sessions/chat");
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "history::storage_tests::child_saves_until_killed", "--nocapture"])
-            .env("HERMES_TEST_SAVES", &dir).stdout(std::process::Stdio::null()).spawn().unwrap();
+            .env("MERCURY_TEST_SAVES", &dir).stdout(std::process::Stdio::null()).spawn().unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while read_history(&dir).map_or(0, |history| history.turns.len()) < 5 {
             assert!(std::time::Instant::now() < deadline);
@@ -1034,7 +1036,7 @@ mod storage_tests {
 
     #[test]
     fn child_saves_until_killed() {
-        let Some(dir) = std::env::var_os("HERMES_TEST_SAVES") else { return };
+        let Some(dir) = std::env::var_os("MERCURY_TEST_SAVES") else { return };
         let (store, mut history) = Store::open(Path::new(&dir)).unwrap();
         let mut receipts = Vec::new();
         loop {

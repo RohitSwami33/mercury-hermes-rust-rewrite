@@ -12,16 +12,16 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use hermes_engine::{
+use mercury_engine::{
     Config,
     managed_skills::{FileEdit, Operation, SkillAction, Store},
     settings::ProfileSettings,
 };
-use hermes_gateway::{
+use mercury_gateway::{
     client::{ClientError, ClientMessage, ClientOptions, GatewayClient},
     owner,
 };
-use hermes_library::Library;
+use mercury_library::Library;
 use serde_json::{Value, json};
 use std::{
     net::SocketAddr,
@@ -95,13 +95,13 @@ struct ProcessGateway {
 
 impl ProcessGateway {
     async fn start(home: &Path, provider: &SkillProvider) -> Self {
-        let mut process = Command::new(env!("CARGO_BIN_EXE_hermes-gateway"))
+        let mut process = Command::new(env!("CARGO_BIN_EXE_mercury-gateway"))
             .args(["gateway", "run", "--port", "0", "--data-dir"])
             .arg(home)
-            .env("HERMES_RUST_BASE_URL", &provider.config().base_url)
-            .env("HERMES_RUST_MODEL", &provider.config().model)
-            .env("HERMES_RUST_API_KEY", &provider.config().api_key)
-            .env("HERMES_RUST_GATEWAY_TOKEN", FIXTURE_TOKEN)
+            .env("MERCURY_BASE_URL", &provider.config().base_url)
+            .env("MERCURY_MODEL", &provider.config().model)
+            .env("MERCURY_API_KEY", &provider.config().api_key)
+            .env("MERCURY_GATEWAY_SERVER_TOKEN", FIXTURE_TOKEN)
             .env_remove("APPIMAGE")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())

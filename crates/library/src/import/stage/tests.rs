@@ -9,8 +9,8 @@ fn write(path: &Path, text: &str) {
 }
 
 fn import(library: &Library, root: &Path) -> ProfileImportReport {
-    let preview = preview_hermes_profile(root).unwrap();
-    library.import_hermes_profile(root, &preview).unwrap()
+    let preview = preview_upstream_profile(root).unwrap();
+    library.import_upstream_profile(root, &preview).unwrap()
 }
 
 /// The persona and note files among `items`; settings have their own tests.
@@ -149,7 +149,7 @@ fn mercury_keeps_its_own_persona_and_notes() {
 }
 
 #[test]
-fn a_skill_turned_off_in_hermes_stays_behind_and_the_preview_says_so() {
+fn preview_explains_why_disabled_skills_stay_behind() {
     let fixture = profile();
     for (folder, name) in [
         ("ops/deploy-check", "deploy-check"),
@@ -162,12 +162,12 @@ fn a_skill_turned_off_in_hermes_stays_behind_and_the_preview_says_so() {
             &SKILL.replace("deploy-check", name),
         );
     }
-    // By declared name, by path inside skills/, and Hermes's own skill, which it never turns off.
+    // Disable by name and path, including the built-in skill that always stays enabled.
     write(
         &fixture.root.join("config.yaml"),
         "skills:\n  disabled: [legacy-deploy, notes/by-path, hermes-agent, old-deploy]\n",
     );
-    let preview = preview_hermes_profile(&fixture.root).unwrap();
+    let preview = preview_upstream_profile(&fixture.root).unwrap();
     let skill = |label: &str| {
         preview
             .items
@@ -180,7 +180,7 @@ fn a_skill_turned_off_in_hermes_stays_behind_and_the_preview_says_so() {
         assert_eq!(item.disposition, Disposition::Skip, "{label}");
         assert_eq!(item.destination, None, "{label}");
         assert!(
-            item.reason.contains("turned off in Hermes"),
+            item.reason.contains("turned off in the source profile"),
             "{}",
             item.reason
         );
@@ -192,7 +192,7 @@ fn a_skill_turned_off_in_hermes_stays_behind_and_the_preview_says_so() {
     let directory = tempfile::tempdir().unwrap();
     let library = Library::open(directory.path().join("mercury")).unwrap();
     let report = library
-        .import_hermes_profile(&fixture.root, &preview)
+        .import_upstream_profile(&fixture.root, &preview)
         .unwrap();
     let mut staged: Vec<&str> = report
         .reviews
@@ -211,7 +211,7 @@ fn a_skill_turned_off_in_hermes_stays_behind_and_the_preview_says_so() {
 }
 
 #[test]
-fn a_disabled_list_written_as_one_name_or_a_string_is_read_like_hermes_does() {
+fn disabled_skills_accept_one_name_or_a_stringified_list() {
     for disabled in ["legacy-deploy", "'[\"legacy-deploy\"]'"] {
         let fixture = profile();
         write(
@@ -222,7 +222,7 @@ fn a_disabled_list_written_as_one_name_or_a_string_is_read_like_hermes_does() {
             &fixture.root.join("config.yaml"),
             &format!("skills:\n  disabled: {disabled}\n"),
         );
-        let preview = preview_hermes_profile(&fixture.root).unwrap();
+        let preview = preview_upstream_profile(&fixture.root).unwrap();
         let item = preview
             .items
             .iter()
@@ -269,8 +269,8 @@ fn an_unreadable_mercury_file_stops_the_import_and_stays_as_it_was() {
     let soul = library.root().join("SOUL.md");
     write(&soul, "Mine.\n");
     fs::set_permissions(&soul, fs::Permissions::from_mode(0o000)).unwrap();
-    let preview = preview_hermes_profile(&fixture.root).unwrap();
-    let result = library.import_hermes_profile(&fixture.root, &preview);
+    let preview = preview_upstream_profile(&fixture.root).unwrap();
+    let result = library.import_upstream_profile(&fixture.root, &preview);
     fs::set_permissions(&soul, fs::Permissions::from_mode(0o600)).unwrap();
     assert!(format!("{:#}", result.unwrap_err()).contains("SOUL.md"));
     assert_eq!(fs::read_to_string(&soul).unwrap(), "Mine.\n");

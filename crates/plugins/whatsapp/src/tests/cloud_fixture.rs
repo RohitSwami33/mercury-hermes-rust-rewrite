@@ -157,7 +157,7 @@ async fn cloud_retries_a_partial_signed_batch_after_a_failed_receipt_commit() {
             graph.settings(ACCOUNT1, PHONE1, true),
         )
         .await;
-    let database = hermes_engine::db::open(root.path()).unwrap();
+    let database = mercury_engine::db::open(root.path()).unwrap();
     database
         .execute_batch(
             "CREATE TRIGGER fixture_abort_receipt BEFORE INSERT ON messaging_whatsapp_sources
@@ -767,7 +767,7 @@ async fn a_quoted_text_answer_resolves_a_clarification_without_choices() {
 
 #[tokio::test]
 async fn a_spoken_reply_contains_the_entire_multichunk_message() {
-    use hermes_gateway_core::messaging::{AdapterFuture, AudioService, GatewayError, voice_codec};
+    use mercury_gateway_core::messaging::{AdapterFuture, AudioService, GatewayError, voice_codec};
     #[derive(Default)]
     struct Speech(Mutex<Vec<String>>);
     impl AudioService for Speech {

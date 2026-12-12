@@ -2,9 +2,9 @@
 //! Electron OAuthPicker's provider rows ("Connected" / "Other providers"
 //! disclosure). Device-code providers sign in here; external ones run their
 //! CLI in the Terminal pane, as Electron does.
-use super::{Hermes, Message, Screen, settings, ui};
+use super::{Mercury, Message, Screen, settings, ui};
 use crate::appearance::text;
-use hermes_engine::{CancellationToken, Config, accounts::{self, DeviceLogin, Flow}};
+use mercury_engine::{CancellationToken, Config, accounts::{self, DeviceLogin, Flow}};
 use iced::{Alignment, Border, Color, Element, Fill, Font, Task, widget::{Space, button, column, container, row}};
 
 #[derive(Debug, Clone)]
@@ -19,7 +19,7 @@ pub(super) struct State {
     error: Option<String>, notice: Option<String>, show_all: bool,
 }
 
-pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
+pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
     let state = &mut app.accounts;
     match action {
         Action::Start(id) => {
@@ -78,7 +78,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
     Task::none()
 }
 
-pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
+pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     let state = &app.accounts; let p = ui::palette(app.dark);
     let mut col = column![].spacing(6);
     if let Some(login) = &state.login {

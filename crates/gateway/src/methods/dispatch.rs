@@ -43,7 +43,7 @@ impl Shared {
                         Ok(Ok(_)) => unreachable!(),
                     };
                     let cached = config.clone();
-                    let models = tokio::task::spawn_blocking(move || hermes_engine::models::cached_catalog(&cached)).await.ok().flatten();
+                    let models = tokio::task::spawn_blocking(move || mercury_engine::models::cached_catalog(&cached)).await.ok().flatten();
                     let refused = ["HTTP 401", "HTTP 403"].iter().any(|status| error.contains(status));
                     (models, Some(error), refused.then_some(false))
                 }
@@ -59,7 +59,7 @@ impl Shared {
                 "Current provider".into()
             } else if !entry.name.is_empty() && !config.contains_credential(&entry.name) {
                 entry.name
-            } else if config.kind == hermes_engine::ProviderKind::CliProxyApi {
+            } else if config.kind == mercury_engine::ProviderKind::CliProxyApi {
                 "CLIProxyAPI".into()
             } else {
                 config.base_url.clone()
@@ -76,7 +76,7 @@ impl Shared {
                 "slug":entry.id,"name":name,"total_models":listed.len(),"models":listed,
                 "is_current":current,"api_url":(!member).then_some(&config.base_url),"authenticated":authenticated,"warning":warning,
             });
-            if !member && config.kind == hermes_engine::ProviderKind::CliProxyApi {
+            if !member && config.kind == mercury_engine::ProviderKind::CliProxyApi {
                 let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
                 for model in catalog.iter().flatten() {
                     for group in &model.provider_groups {
@@ -86,7 +86,7 @@ impl Shared {
                 let slug = if current { "cpa-current" } else { &entry.id };
                 provider["groups"] = json!(groups.into_iter().map(|(group, models)| {
                     let name = config.cliproxyapi.as_ref().map_or_else(
-                        || hermes_engine::models::provider_group_label(group),
+                        || mercury_engine::models::provider_group_label(group),
                         |settings| settings.group_label(group),
                     );
                     let alias = format!("{slug}-{group}");
@@ -156,7 +156,7 @@ impl Shared {
             },
             _ => sid,
         };
-        let mut live_turns: Option<Vec<hermes_engine::Turn>> = None;
+        let mut live_turns: Option<Vec<mercury_engine::Turn>> = None;
         let mut live_cwd = None;
         if let Some(sid) = &sid
             && let Some(session) = self.sessions.lock().await.get(sid).cloned()
@@ -167,12 +167,12 @@ impl Shared {
             let view = lock(&session.view);
             live_turns = Some(view.history.turns.clone());
         }
-        let turns: Result<Option<Vec<hermes_engine::Turn>>, anyhow::Error> = match live_turns {
+        let turns: Result<Option<Vec<mercury_engine::Turn>>, anyhow::Error> = match live_turns {
             Some(turns) => Ok(Some(turns)),
             None => {
                 let library = self.library.clone();
                 let history_sid = sid.clone();
-                match blocking(move || -> anyhow::Result<Option<Vec<hermes_engine::Turn>>> {
+                match blocking(move || -> anyhow::Result<Option<Vec<mercury_engine::Turn>>> {
                     let Some(sid) = &history_sid else { return Ok(None) };
                     let Ok(dir) = library.session_dir(sid) else { return Ok(None) };
                     Ok(Some(read_history(&dir)?.turns))
@@ -253,8 +253,8 @@ impl Shared {
         let library = self.library.clone();
         let (summaries, active_id) = blocking(move || {
             // ArchiveFilter::All: the default Active view hides prune's targets.
-            let summaries = library.list_sessions(&hermes_library::SessionQuery {
-                archive: hermes_library::ArchiveFilter::All,
+            let summaries = library.list_sessions(&mercury_library::SessionQuery {
+                archive: mercury_library::ArchiveFilter::All,
                 ..Default::default()
             })?;
             let active = library.active_session()?.map(|summary| summary.id);
@@ -284,7 +284,7 @@ impl Shared {
                 return Err(RpcError::invalid("session.prune filters accepts only older_than_days in the Rust gateway"));
             }
             let cutoff = chrono::Utc::now() - chrono::Duration::seconds((days(filters.get("older_than_days"), "filters.older_than_days")? * 86_400.0) as i64);
-            let matches = |summary: &hermes_library::SessionSummary| {
+            let matches = |summary: &mercury_library::SessionSummary| {
                 summary.archived && !summary.pinned && active_id.as_deref() != Some(summary.id.as_str())
                     && stamp(summary.recency()).is_some_and(|time| time < cutoff)
             };
@@ -292,14 +292,14 @@ impl Shared {
             (summaries.iter().filter(|summary| matches(summary) && !busy.contains(&summary.id)).map(|summary| summary.id.clone()).collect(), skipped, Vec::new())
         } else if let Some(never_active) = never_active {
             let cutoff = chrono::Utc::now() - chrono::Duration::seconds((days(Some(never_active), "never_active_days")? * 86_400.0) as i64);
-            let matches = |summary: &hermes_library::SessionSummary| {
+            let matches = |summary: &mercury_library::SessionSummary| {
                 summary.last_active.is_none() && !summary.pinned && active_id.as_deref() != Some(summary.id.as_str())
                     && stamp(&summary.created_at).is_some_and(|time| time < cutoff)
             };
             let skipped = summaries.iter().filter(|summary| matches(summary) && busy.contains(&summary.id)).count();
             (summaries.iter().filter(|summary| matches(summary) && !busy.contains(&summary.id)).map(|summary| summary.id.clone()).collect(), skipped, Vec::new())
         } else {
-            let matches = |summary: &hermes_library::SessionSummary| {
+            let matches = |summary: &mercury_library::SessionSummary| {
                 summary.is_empty_draft() && !summary.pinned && active_id.as_deref() != Some(summary.id.as_str())
             };
             let skipped = summaries.iter().filter(|summary| matches(summary) && busy.contains(&summary.id)).count();
@@ -356,7 +356,7 @@ impl Shared {
         let library = self.library.clone();
         match method {
             "session.search" => {
-                use hermes_engine::history_search::{Query, Role};
+                use mercury_engine::history_search::{Query, Role};
                 let text = required_string(params, "query")?.to_owned();
                 let roles = match params.get("roles") {
                     None => vec![Role::User, Role::Assistant],
@@ -381,12 +381,12 @@ impl Shared {
                 let query = Query { text, roles, limit: number("limit", 20)?, offset: number("offset", 0)? };
                 query.validate().map_err(|error| RpcError::invalid(error.to_string()))?;
                 let archive = match optional_string(params, "archive")? {
-                    None | Some("active") => hermes_library::ArchiveFilter::Active,
-                    Some("archived") => hermes_library::ArchiveFilter::Archived,
-                    Some("all") => hermes_library::ArchiveFilter::All,
+                    None | Some("active") => mercury_library::ArchiveFilter::Active,
+                    Some("archived") => mercury_library::ArchiveFilter::Archived,
+                    Some("all") => mercury_library::ArchiveFilter::All,
                     Some(_) => return Err(RpcError::invalid("archive must be active, archived, or all")),
                 };
-                let filter = hermes_library::SessionQuery {
+                let filter = mercury_library::SessionQuery {
                     project_id: optional_string(params, "project_id")?.map(str::to_owned),
                     archive,
                     ..Default::default()
@@ -395,7 +395,7 @@ impl Shared {
                     .await
                     .map_err(|_| RpcError::internal("History search failed"))?
                     .map_err(|error| {
-                        if error.is::<hermes_library::UnknownSearchProject>() {
+                        if error.is::<mercury_library::UnknownSearchProject>() {
                             RpcError::invalid("Project is not in this profile")
                         } else {
                             RpcError::internal("History search failed")
@@ -456,15 +456,15 @@ impl Shared {
                 }
                 let definitions = tokens(serde_json::to_string(&tools::tool_specs()).unwrap_or_default().len());
                 let used = messages + results + summary + definitions;
-                let window = hermes_engine::endpoint_window(&config);
+                let window = mercury_engine::endpoint_window(&config);
                 let percent = used * 100 / window.max(1);
                 if method == "session.usage" {
                     // Each model response is saved as an assistant entry; a summary counts its compressions.
                     let calls = history.turns.iter().flat_map(|turn| &turn.entries).filter(|entry| matches!(entry, Entry::Assistant { .. })).count();
                     let compressions = history.active_summary().map_or(0, |summary| summary.compressions.max(1));
                     let dir = session.dir.clone();
-                    let records = blocking(move || hermes_engine::usage::read(&dir)).await?;
-                    let mut usage = usage_fields(model, &hermes_engine::usage::total(&records));
+                    let records = blocking(move || mercury_engine::usage::read(&dir)).await?;
+                    let mut usage = usage_fields(model, &mercury_engine::usage::total(&records));
                     // The lifetime the latest marked request asked for; later requests start from it.
                     if let Some(tier) = records.iter().rev().find_map(|record| record.cache_ttl) {
                         usage["cache_ttl"] = json!(tier);
@@ -630,7 +630,7 @@ impl Shared {
                             // tools.configure; a server this profile does not have applies nothing.
                             let mut known: std::collections::BTreeSet<String> = plugin_records(&home)?.iter()
                                 .flat_map(|(plugin, _)| plugin.servers.iter().filter(|kind| *kind != "python").cloned()).collect();
-                            if hermes_engine::connector::summary(&home)?.url != "" { known.insert("mcp".to_owned()); }
+                            if mercury_engine::connector::summary(&home)?.url != "" { known.insert("mcp".to_owned()); }
                             ensure!(wanted.iter().all(|name| known.contains(name)), "Unknown MCP server");
                             let mut changes = serde_json::Map::new();
                             changes.insert("mcp_tools".to_owned(), json!(!wanted.is_empty()));
@@ -808,7 +808,7 @@ impl Shared {
                             .flat_map(|(plugin, _)| plugin.servers.iter().filter(|kind| *kind != "python"))
                             .cloned().collect();
                         let root = library.root().to_owned();
-                        if blocking(move || hermes_engine::connector::summary(&root)).await?.url != "" {
+                        if blocking(move || mercury_engine::connector::summary(&root)).await?.url != "" {
                             servers.insert("mcp".to_owned());
                         }
                         servers
@@ -877,7 +877,7 @@ impl Shared {
             "mcp.servers.list" => {
                 let mut servers = Vec::new();
                 let root = library.root().to_owned();
-                let summary = blocking(move || hermes_engine::connector::summary(&root)).await?;
+                let summary = blocking(move || mercury_engine::connector::summary(&root)).await?;
                 if !summary.url.is_empty() {
                     servers.push(json!({"name":"mcp","transport":"http","url":summary.url,"args":[],"env":[],"auth":if summary.has_token {"bearer"} else {"none"},"enabled":true,"source":"profile"}));
                 }
@@ -971,7 +971,7 @@ impl Shared {
             "onboarding.state" => Ok(json!({"run":false,"eligible":false})),
             "setup.status" => {
                 let ready = self.provider().validate().is_ok();
-                let credentials = blocking(move || Ok(hermes_engine::secret::policy(library.root()))).await?;
+                let credentials = blocking(move || Ok(mercury_engine::secret::policy(library.root()))).await?;
                 Ok(json!({"provider_configured":ready,"ready":ready,"profile":self.profile_name,"ok":true,"credentials":credentials}))
             }
             "verification.status" => self.verification_status(params, peer).await,
@@ -1060,9 +1060,9 @@ impl Shared {
                 }
                 let _foreground = self.skill_foreground();
                 let selection = self.profile_model();
-                let route = hermes_engine::inference::ProviderRoute::new(selection.config, selection.group)
+                let route = mercury_engine::inference::ProviderRoute::new(selection.config, selection.group)
                     .with_native(self.provider_route());
-                let (text, route) = hermes_engine::oneshot_on_route(route, &instructions, &input).await.map_err(RpcError::internal)?;
+                let (text, route) = mercury_engine::oneshot_on_route(route, &instructions, &input).await.map_err(RpcError::internal)?;
                 if peer.member.is_some() {
                     Ok(json!({"text":text}))
                 } else {
@@ -1321,24 +1321,24 @@ impl Shared {
                 let scope = bot_relay_scope(params, &profiles)?;
                 let expected = bot_expected_author(params, &profiles)?;
                 let write_id = id.clone();
-                let outcome = blocking(move || Ok(hermes_engine::bot_relay::cancel_delivery(
+                let outcome = blocking(move || Ok(mercury_engine::bot_relay::cancel_delivery(
                     &root, &write_id, expected.as_deref(), scope.as_deref()))).await?;
                 match outcome {
                     Ok(outcome) => {
                         let status = match outcome.verdict {
-                            hermes_engine::bot_relay::CancelVerdict::Cancelled => "cancelled",
-                            hermes_engine::bot_relay::CancelVerdict::Stopping => "stopping",
-                            hermes_engine::bot_relay::CancelVerdict::Finished => "finished",
+                            mercury_engine::bot_relay::CancelVerdict::Cancelled => "cancelled",
+                            mercury_engine::bot_relay::CancelVerdict::Stopping => "stopping",
+                            mercury_engine::bot_relay::CancelVerdict::Finished => "finished",
                         };
                         Ok(json!({"delivery_id":id,"status":status,"receipt_status":outcome.receipt_status}))
                     }
-                    Err(hermes_engine::bot_relay::CancelFailure::NotFound) => {
+                    Err(mercury_engine::bot_relay::CancelFailure::NotFound) => {
                         Err(RpcError::new(4094, "not_found", format!("no delivery '{id}' on this gateway")))
                     }
-                    Err(hermes_engine::bot_relay::CancelFailure::NotOwned) => {
+                    Err(mercury_engine::bot_relay::CancelFailure::NotOwned) => {
                         Err(RpcError::new(4091, "permission_denied", format!("delivery {id} is not yours to cancel")))
                     }
-                    Err(hermes_engine::bot_relay::CancelFailure::Write(error)) => {
+                    Err(mercury_engine::bot_relay::CancelFailure::Write(error)) => {
                         Err(RpcError::internal(anyhow::anyhow!(error)))
                     }
                 }
@@ -1355,7 +1355,7 @@ impl Shared {
                 let profiles = blocking(move || bot_profiles(&library)).await?;
                 let scope = bot_relay_scope(params, &profiles)?;
                 let write_id = id.clone();
-                let settled = blocking(move || Ok(hermes_engine::bot_relay::settle_delivery(
+                let settled = blocking(move || Ok(mercury_engine::bot_relay::settle_delivery(
                     &root, &write_id, reason.as_deref(), scope.as_deref()))).await?;
                 match settled {
                     Some(Ok(outcome)) => Ok(bot_delivery_result(&outcome.receipt, &outcome.home, &id)),
@@ -1409,14 +1409,14 @@ impl Shared {
         // Compaction runs on the chat's own provider route and `x-opencode-session`, not a
         // generic Chat Completions fallback with a new identity. Only the route travels:
         // temperature and output limits stay the summarizer's own.
-        let mut options = hermes_engine::models::GenerationOptions::default();
+        let mut options = mercury_engine::models::GenerationOptions::default();
         {
             let settings = lock(&session.settings);
             options.provider_group.clone_from(&settings.generation_options.provider_group);
             options.fill_native_route(&settings.generation_options.native_route());
         }
         options.session_id = engine.opencode_session_id();
-        let changed = hermes_engine::compress_history_with_options(
+        let changed = mercury_engine::compress_history_with_options(
             &mut history, config, self.library.root(), &session.dir, options,
         ).await.map_err(RpcError::internal)?;
         if changed {

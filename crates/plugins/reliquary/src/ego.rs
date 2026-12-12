@@ -2,14 +2,14 @@
 
 use super::memory::EmbeddedMemory;
 use anyhow::{Context, Result, ensure};
-use hermes_engine::{
+use mercury_engine::{
     memory_capture::CaptureBinding,
     native_ego::{
         EgoAccess, EgoPackage, IdentityReview, PinPriority, PinRequest, PinScope, count_context,
     },
     settings::{MemoryProvider, ProfileSettings},
 };
-use hermes_library::memory_plugin::MemorySources;
+use mercury_library::memory_plugin::MemorySources;
 use reliquary_memory::{
     EgoContextOptions, EgoIdentity, EgoIdentityDraft, EgoIdentityPolicy, EgoPin, EgoPinId,
     EgoPinPatch, EgoPinPriority, EgoScope, Instance, OwnerId,

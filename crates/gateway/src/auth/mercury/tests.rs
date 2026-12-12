@@ -4,7 +4,7 @@ use super::*;
 #[path = "governed_tests.rs"]
 mod governed;
 use axum::{Form, Router};
-use hermes_engine::Config as EngineConfig;
+use mercury_engine::Config as EngineConfig;
 use reqwest::{Client, Response as HttpResponse};
 use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
 use tokio_tungstenite::{connect_async, tungstenite::client::IntoClientRequest};

@@ -5,11 +5,12 @@
 use crate::client::{ClientOptions, GatewayClient, TlsCertificate};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::{env, fs, io::{IsTerminal, Write}, path::{Path, PathBuf}, time::Duration};
+use mercury_engine::environment::nonempty;
+use std::{fs, io::{IsTerminal, Write}, path::{Path, PathBuf}, time::Duration};
 
 const USAGE: &str = "Mercury gateway client
 
-Usage: hermes-gateway client --url URL [OPTIONS]
+Usage: mercury-gateway client --url URL [OPTIONS]
 
 Options:
   --url URL                Gateway origin, for example https://gateway.example.com
@@ -22,8 +23,8 @@ Options:
   --timeout SECONDS        Request timeout (default: 120)
   -h, --help               Show this help
 
-The token defaults to $HERMES_DASHBOARD_SESSION_TOKEN, then $HERMES_GATEWAY_TOKEN.
-The gateway URL defaults to $HERMES_GATEWAY_URL.";
+The token defaults to $MERCURY_DASHBOARD_SESSION_TOKEN, then $MERCURY_GATEWAY_TOKEN.
+The gateway URL defaults to $MERCURY_GATEWAY_URL.";
 
 pub(super) fn resolve_token(token: Option<String>, token_file: Option<&Path>) -> Result<String> {
     let token = match (token, token_file) {
@@ -31,16 +32,18 @@ pub(super) fn resolve_token(token: Option<String>, token_file: Option<&Path>) ->
         (Some(token), None) => token,
         (None, Some(path)) => fs::read_to_string(path)
             .with_context(|| format!("Could not read gateway token file {}", path.display()))?,
-        (None, None) => env::var("HERMES_DASHBOARD_SESSION_TOKEN")
-            .or_else(|_| env::var("HERMES_GATEWAY_TOKEN"))
-            .context("Supply --token-file or set HERMES_DASHBOARD_SESSION_TOKEN or HERMES_GATEWAY_TOKEN")?,
+        (None, None) => match nonempty("MERCURY_DASHBOARD_SESSION_TOKEN")? {
+            Some(token) => Some(token),
+            None => nonempty("MERCURY_GATEWAY_TOKEN")?,
+        }
+            .context("Supply --token-file or set MERCURY_DASHBOARD_SESSION_TOKEN or MERCURY_GATEWAY_TOKEN")?,
     };
     ensure!(!token.trim().is_empty(), "The gateway token must not be empty");
     Ok(token)
 }
 
 pub(super) async fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
-    let mut url = env::var("HERMES_GATEWAY_URL").ok();
+    let mut url = None;
     let mut token = None;
     let mut token_file = None;
     let mut tls_ca = None;
@@ -86,11 +89,12 @@ pub(super) async fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
             _ => bail!("Unknown option: {arg}. Use --help"),
         }
     }
+    if url.is_none() { url = nonempty("MERCURY_GATEWAY_URL")?; }
     let url = url
         .as_deref()
         .map(str::trim)
         .filter(|url| !url.is_empty())
-        .context("--url or HERMES_GATEWAY_URL is required")?
+        .context("--url or MERCURY_GATEWAY_URL is required")?
         .trim_end_matches('/')
         .to_owned();
     let token = resolve_token(token, token_file.as_deref())?;

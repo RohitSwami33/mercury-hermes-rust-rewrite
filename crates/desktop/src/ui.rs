@@ -2,7 +2,7 @@
 //! Palette: shared/src/theme-presets.ts; geometry: shell/titlebar.ts and styles.css.
 use super::*;
 use crate::appearance::text;
-use hermes_engine::Status;
+use mercury_engine::Status;
 use iced::{Alignment, Background, Border, Color, Fill, Font, Length, Padding,
     widget::{button, column, container, mouse_area, responsive, row, rule, scrollable, stack, text_input, tooltip, Space}};
 
@@ -44,12 +44,12 @@ pub(super) fn theme_for(dark: bool) -> Theme {
     })
 }
 
-fn agent_pty_session_id(turn: &hermes_engine::Turn, tool_id: &str, name: &str, result: &str) -> Option<String> {
+fn agent_pty_session_id(turn: &mercury_engine::Turn, tool_id: &str, name: &str, result: &str) -> Option<String> {
     if name != "terminal" {
         return None;
     }
     let requested_pty = turn.entries.iter().any(|entry| {
-        let hermes_engine::Entry::Assistant { calls, .. } = entry else { return false };
+        let mercury_engine::Entry::Assistant { calls, .. } = entry else { return false };
         calls.iter().any(|call| {
             if call.id != tool_id || call.name != "terminal" {
                 return false;
@@ -64,7 +64,7 @@ fn agent_pty_session_id(turn: &hermes_engine::Turn, tool_id: &str, name: &str, r
     }
     let id = serde_json::from_str::<serde_json::Value>(result).ok()?
         .get("session_id")?.as_str()?.to_owned();
-    hermes_engine::herdr::valid_id(&id).then_some(id)
+    mercury_engine::herdr::valid_id(&id).then_some(id)
 }
 
 pub(super) fn tool_failed(name: &str, result: &str) -> bool {
@@ -81,16 +81,16 @@ pub(super) fn tool_failed(name: &str, result: &str) -> bool {
 mod agent_pty_tests {
     use super::*;
 
-    fn turn(arguments: &str) -> hermes_engine::Turn {
-        hermes_engine::Turn { message_times: vec![],
+    fn turn(arguments: &str) -> mercury_engine::Turn {
+        mercury_engine::Turn { message_times: vec![],
             attachments: vec![],
             prompt: String::new(),
             context: String::new(),
             model: String::new(),
-            entries: vec![hermes_engine::Entry::Assistant {
+            entries: vec![mercury_engine::Entry::Assistant {
                 continuation: None,
                 text: String::new(),
-                calls: vec![hermes_engine::ToolCall {
+                calls: vec![mercury_engine::ToolCall {
                     id: "call-1".into(),
                     name: "terminal".into(),
                     arguments: arguments.into(),
@@ -123,7 +123,7 @@ mod agent_pty_tests {
     }
 }
 
-impl Hermes {
+impl Mercury {
     /// A plugin's own page. The webview covers the pane (webview.rs).
     fn plugin_page_view(&self) -> Element<'_, Message> {
         let p = palette(self.dark);
@@ -292,8 +292,8 @@ impl Hermes {
         let p = palette(self.dark);
         let ui_state = &self.cron_ui;
         let now = chrono::Utc::now();
-        let next = |j: &hermes_engine::cron::Job| j.next_run_at.as_deref().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map(|t| t.with_timezone(&chrono::Utc));
-        let mut jobs: Vec<&hermes_engine::cron::Job> = self.scheduled.jobs().iter().collect();
+        let next = |j: &mercury_engine::cron::Job| j.next_run_at.as_deref().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map(|t| t.with_timezone(&chrono::Utc));
+        let mut jobs: Vec<&mercury_engine::cron::Job> = self.scheduled.jobs().iter().collect();
         jobs.sort_by(|a, b| match (next(a), next(b)) { (Some(x), Some(y)) if x != y => x.cmp(&y), (None, Some(_)) => std::cmp::Ordering::Greater, (Some(_), None) => std::cmp::Ordering::Less, _ => a.title().cmp(b.title()) });
         let header = button(row![text(spaced("CRON JOBS")).size(10).font(medium()).color(p.accent), text(jobs.len().to_string()).size(10).color(p.muted),
             icon(if ui_state.open { "chevron-down" } else { "chevron-right" }, 10, p.muted)].spacing(6).align_y(Alignment::Center))
@@ -369,7 +369,7 @@ impl Hermes {
             self.nav("symbol-misc", "Capabilities", Screen::Tools), self.nav("comment", "Messaging", Screen::Messaging),
             self.nav("files", "Artifacts", Screen::Artifacts), self.nav("watch", "Routines", Screen::Cron), self.nav("plug", "Webhooks", Screen::Webhooks), self.nav("account", "Profiles", Screen::Profiles), self.nav("sparkle", "Star map", Screen::Starmap),
         ].spacing(1);
-        let search = row![icon("search", 14, p.muted), text_input("Search sessions…", &self.search).id("hermes-session-search").on_input(Message::Search).size(13).padding([5, 0]).style(search_input)]
+        let search = row![icon("search", 14, p.muted), text_input("Search sessions…", &self.search).id("mercury-session-search").on_input(Message::Search).size(13).padding([5, 0]).style(search_input)]
             .spacing(7).align_y(Alignment::Center);
         let mut pinned = column![section_label("PINNED", None, p)].spacing(2);
         let mut chats = column![].spacing(1);
@@ -525,7 +525,7 @@ impl Hermes {
                     .on_exit(Message::Tab(tabs::Action::Hover(None))));
             }
             let visible=self.tabs.entries.iter().map(tabs::tab_width).sum::<f32>().clamp(112.,640.);
-            let tabs_row=row![scrollable(strip).id("hermes-session-tabs")
+            let tabs_row=row![scrollable(strip).id("mercury-session-tabs")
                 .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(1)))
                 .on_scroll(|viewport| Message::Tab(tabs::Action::Scroll(viewport.absolute_offset().x)))
                 .width(visible),
@@ -640,11 +640,11 @@ impl Hermes {
         }
     }
 
-    pub(super) fn composer_options(&self) -> &hermes_engine::models::GenerationOptions {
+    pub(super) fn composer_options(&self) -> &mercury_engine::models::GenerationOptions {
         if self.chat.is_remote() { &self.chat.remote_options } else { &self.models.options }
     }
 
-    pub(super) fn composer_model(&self) -> Option<std::borrow::Cow<'_, hermes_engine::models::Model>> {
+    pub(super) fn composer_model(&self) -> Option<std::borrow::Cow<'_, mercury_engine::models::Model>> {
         let config = self.composer_config();
         self.models.model_for_group(&config.model, self.composer_options().provider_group.as_deref())
     }
@@ -666,7 +666,7 @@ impl Hermes {
         let (through, summary) = self.history.active_summary().map_or((0, 0), |summary| (summary.through, summary.text.len()));
         for turn in &self.history.turns[through..] {
             yours += turn.prompt.len() + turn.context.len();
-            attachments += turn.attachments.iter().map(hermes_engine::Attachment::estimated_tokens).sum::<usize>();
+            attachments += turn.attachments.iter().map(mercury_engine::Attachment::estimated_tokens).sum::<usize>();
             for entry in &turn.entries {
                 match entry { Entry::User { text } => yours += text.len(), Entry::Assistant { text, .. } => replies += text.len(), Entry::Tool { result, .. } => tools += result.len() }
             }
@@ -904,7 +904,7 @@ impl Hermes {
     fn transcript(&self, hud: bool) -> Element<'_, Message> {
         let portal = self.artwork.is_some();
         let p = palette(self.dark);
-        let imported = self.current.as_ref().is_some_and(|s| matches!(s.source, hermes_library::SessionSource::Hermes { .. }));
+        let imported = self.current.as_ref().is_some_and(|s| matches!(s.source, mercury_library::SessionSource::Upstream { .. }));
         let mut messages = column![].spacing(18).padding([20, 24]);
         if imported { messages = messages.push(text("Imported session · Historical tool records do not establish approval in this app.").size(11).color(p.muted)); }
         for (turn_index, turn) in self.history.turns.iter().enumerate() {
@@ -1229,8 +1229,8 @@ impl Hermes {
     fn about(&self) -> Element<'_, Message> {
         let p = palette(self.dark);
         let data = Session::default_dir().map(|p| p.display().to_string()).unwrap_or_default();
-        container(container(column![row![text("About Hermes").size(20).font(medium()), Space::new().width(Fill), icon_button("close", "Close", Message::Navigate(Screen::Chat), p)].align_y(Alignment::Center),
-            text(format!("Hermes Desktop {}", env!("CARGO_PKG_VERSION"))).size(13), text("Local profile: default").size(13),
+        container(container(column![row![text("About Mercury").size(20).font(medium()), Space::new().width(Fill), icon_button("close", "Close", Message::Navigate(Screen::Chat), p)].align_y(Alignment::Center),
+            text(format!("Mercury {}", crate::updates::current())).size(13), text(format!("Local profile: {}", super::profiles::current_name())).size(13),
             text(data).size(11).font(Font::MONOSPACE).color(p.muted),
             button(text("Import sessions").size(12)).on_press(Message::Navigate(Screen::Import)).padding([7, 10]).style(outline_button),
         ].spacing(18)).padding(26).width(600).style(move |_| panel(p.background, 9.0, Some(p.border)))).center_x(Fill).center_y(Fill).height(Fill).into()
@@ -1265,7 +1265,7 @@ fn shortcut_tooltip(label: &str, shortcut: Option<String>) -> String {
         None => label.to_owned(),
     }
 }
-impl Hermes {
+impl Mercury {
     /// A draft can be queued behind a running reply or one that is continuing after a pause.
     pub(super) fn offers_queue(&self, has_payload: bool) -> bool {
         (self.running || self.chat.pause.active()) && has_payload && !self.chat.held.blocks_queue()
@@ -1329,7 +1329,7 @@ fn bar_item<'a>(glyph: &str, label: String, title: &str, message: Message, activ
 /// use-composer-placeholder.ts: a starter (new chat) or continuation (existing
 /// chat), picked once per conversation and stable while it stays open.
 fn composer_placeholder(conversation: Option<&str>, fresh: bool) -> &'static str {
-    const STARTERS: [&str; 7] = ["What are we building?", "Give Hermes a task", "What's on your mind?", "Describe what you need", "What should we tackle?", "Ask anything", "Start with a goal"];
+    const STARTERS: [&str; 7] = ["What are we building?", "Give Mercury a task", "What's on your mind?", "Describe what you need", "What should we tackle?", "Ask anything", "Start with a goal"];
     const FOLLOW_UPS: [&str; 7] = ["Send a follow-up", "Add more context", "Refine the request", "What's next?", "Keep it going", "Push it further", "Adjust or continue"];
     let list = if fresh { &STARTERS } else { &FOLLOW_UPS };
     let seed = conversation.unwrap_or_default().bytes().fold(5381u32, |h, b| h.wrapping_mul(33) ^ b as u32);
@@ -1425,9 +1425,16 @@ mod composer_focus_tests {
     }
 
     #[test]
+    fn the_same_chat_switches_from_a_starter_to_a_follow_up() {
+        assert_eq!(composer_placeholder(Some("chat-3"), true), "Give Mercury a task");
+        assert_eq!(composer_placeholder(Some("chat-3"), false), "Add more context");
+        assert_eq!(composer_placeholder(None, true), "Ask anything");
+    }
+
+    #[test]
     fn opening_and_closing_the_composer_menu_keeps_keyboard_focus() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             let mut tree = Tree::new(app.composer_view().as_widget());
             editor_state(&mut tree).unwrap().focus();
             for menu_open in [true, false] {
@@ -1456,7 +1463,7 @@ const CONVERSATION_BUBBLE: f32 = 560.0;
 
 /// Replies in the bundled faces. iced draws **strong** at `Weight::Bold`, which Mona Sans does not
 /// ship (Regular, Medium, SemiBold), and cosmic-text's fallback then takes another family's bold:
-/// a monospace face mid-sentence. Strong spans take SemiBold, the heaviest face Hermes bundles.
+/// a monospace face mid-sentence. Strong spans take SemiBold, the heaviest face Mercury bundles.
 struct Reply;
 
 impl<'a> markdown::Viewer<'a, Message> for Reply {

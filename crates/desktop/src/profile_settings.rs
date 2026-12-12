@@ -1,11 +1,11 @@
 //! Native settings for the current profile. Apply validates a merged settings
 //! record and commits only the controls edited on this page.
 use crate::appearance::text;
-use super::{Hermes, Message, settings::View, ui};
-use hermes_engine::settings::{MemoryProvider, PERSONALITIES, ProfileSettings};
+use super::{Mercury, Message, settings::View, ui};
+use mercury_engine::settings::{MemoryProvider, PERSONALITIES, ProfileSettings};
 #[cfg(feature = "reliquary")]
-use hermes_reliquary_plugin::{EmbeddingNormalization, HostedEmbeddingSettings, HostedModelRoute, HostedSwitchboardConfig, ModelSlot};
-use hermes_library::{ArchiveFilter,Library,SessionQuery,SessionSource,SessionSummary};
+use mercury_reliquary_plugin::{EmbeddingNormalization, HostedEmbeddingSettings, HostedModelRoute, HostedSwitchboardConfig, ModelSlot};
+use mercury_library::{ArchiveFilter,Library,SessionQuery,SessionSource,SessionSummary};
 use iced::{Alignment, Element, Fill, Task, widget::{button,column,container,pick_list,row,text_input,Space}};
 use std::{collections::BTreeMap,path::{Path,PathBuf},process::Child};
 #[cfg(target_os = "macos")]
@@ -29,19 +29,19 @@ const FIELDS:&[Field]=&[
     field(View::Safety,"approval_timeout","Approval timeout","Seconds to wait for a response before declining a tool request.",Kind::Count),
     field(View::Safety,"checkpoints_enabled","Filesystem checkpoints","Create rollback snapshots before approved native file writes.",Kind::Check),
     field(View::Safety,"checkpoint_max_snapshots","Checkpoint retention","Maximum retained file snapshots (1–100).",Kind::Count),
-    field(View::Advanced,"clock_tools","System clock","Allow Hermes to request the local time tool.",Kind::Check),
-    field(View::Advanced,"file_tools","File tools","Allow Hermes to request directory listing, search, read and write tools.",Kind::Check),
-    field(View::Advanced,"skill_tools","Skills","Allow Hermes to discover and read workspace skills.",Kind::Check),
-    field(View::Advanced,"memory_tool","Memory tools","Allow Hermes to call the selected provider’s memory tools.",Kind::Check),
-    field(View::Advanced,"mcp_tools","MCP tools","Connect to the configured MCP server and offer its tools to Hermes.",Kind::Check),
-    field(View::Advanced,"plugin_auto_update","Update plugins automatically","Each time Hermes starts and once a day, refresh the plugin catalog, show newly published plugins and move installed plugins to the newest versions in the catalog. Plugins you switched off stay off.",Kind::Check),
+    field(View::Advanced,"clock_tools","System clock","Allow Mercury to request the local time tool.",Kind::Check),
+    field(View::Advanced,"file_tools","File tools","Allow Mercury to request directory listing, search, read and write tools.",Kind::Check),
+    field(View::Advanced,"skill_tools","Skills","Allow Mercury to discover and read workspace skills.",Kind::Check),
+    field(View::Advanced,"memory_tool","Memory tools","Allow Mercury to call the selected provider’s memory tools.",Kind::Check),
+    field(View::Advanced,"mcp_tools","MCP tools","Connect to the configured MCP server and offer its tools to Mercury.",Kind::Check),
+    field(View::Advanced,"plugin_auto_update","Update plugins automatically","Each time Mercury starts and once a day, refresh the plugin catalog, show newly published plugins and move installed plugins to the newest versions in the catalog. Plugins you switched off stay off.",Kind::Check),
     field(View::Advanced,"max_turns","Maximum iterations","Maximum tool-call rounds per agent turn.",Kind::Count),
     field(View::Advanced,"prompt_cache_ttl","Prompt cache lifetime","auto, 5m or 1h. Auto keeps routines on 5 minutes and moves a chat to 1 hour after its first pause longer than 5 minutes.",Kind::Text),
     field(View::Advanced,"tool_output_bytes","Maximum output bytes","Size limit for each tool result.",Kind::Count),
     field(View::Advanced,"tool_output_lines","Maximum output lines","Line limit for tool output.",Kind::Count),
     field(View::Advanced,"tool_output_line_length","Maximum line length","Character limit for each line of tool output.",Kind::Count),
     #[cfg(target_os="macos")]
-    field(View::Advanced,"keep_awake","Keep computer awake","Prevent idle system sleep while Hermes Desktop is open.",Kind::Check),
+    field(View::Advanced,"keep_awake","Keep computer awake","Prevent idle system sleep while Mercury is open.",Kind::Check),
     field(View::Sessions,"auto_archive","Auto-archive inactive sessions","Automatically archive inactive sessions. Pinned chats stay in your session list.",Kind::Check),
     field(View::Sessions,"auto_archive_days","Days of inactivity","How long to wait before archiving an inactive chat.",Kind::Count),
 ];
@@ -95,7 +95,7 @@ pub(super) struct State {
 struct MemoryChoice { id:String, label:String }
 impl std::fmt::Display for MemoryChoice { fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result { f.write_str(&self.label) } }
 
-pub(super) fn load_memory_providers(app:&mut Hermes)->Task<Message>{
+pub(super) fn load_memory_providers(app:&mut Mercury)->Task<Message>{
     let Some(root) = app.library.as_ref().map(|library| library.root().to_owned()) else {
         return Task::none();
     };
@@ -135,7 +135,7 @@ impl State {
         }
         #[cfg(feature = "reliquary")]
         {
-            match hermes_reliquary_plugin::switchboard_config(root) {
+            match mercury_reliquary_plugin::switchboard_config(root) {
                 Ok(config) => state.switchboard = Some(config),
                 Err(error) => state.feedback=Some(Err(format!("Could not load Reliquary Switchboard settings: {error:#}"))),
             }
@@ -213,13 +213,13 @@ fn switchboard_edit(state: &mut State, slot: ModelSlot, route: Option<HostedMode
 fn nonempty(value: String) -> Option<String> {
     let value=value.trim().to_owned(); (!value.is_empty()).then_some(value)
 }
-pub(super) fn update(app:&mut Hermes,action:Action)->Task<Message>{
+pub(super) fn update(app:&mut Mercury,action:Action)->Task<Message>{
     match action {
         Action::SetMemoryProviderId(id) => return set_memory_provider(app,id),
         action => return update_other(app,action),
     }
 }
-fn set_memory_provider(app:&mut Hermes,id:String)->Task<Message>{
+fn set_memory_provider(app:&mut Mercury,id:String)->Task<Message>{
     let Some(root) = app.library.as_ref().map(|library| library.root().to_owned()) else {
         return Task::none();
     };
@@ -235,9 +235,9 @@ fn set_memory_provider(app:&mut Hermes,id:String)->Task<Message>{
     )
 }
 /// The settings the page shows: the viewed agent's on its agent page, else this window's.
-fn settings(app:&Hermes)->&State{ super::profiles::owner_settings(app).unwrap_or(&app.profile_settings) }
+fn settings(app:&Mercury)->&State{ super::profiles::owner_settings(app).unwrap_or(&app.profile_settings) }
 
-fn update_other(app:&mut Hermes,action:Action)->Task<Message>{
+fn update_other(app:&mut Mercury,action:Action)->Task<Message>{
     let Some(lib)=app.library.clone() else{return Task::none()};
     let state=&mut app.profile_settings;
     match action {
@@ -328,7 +328,7 @@ fn update_other(app:&mut Hermes,action:Action)->Task<Message>{
                     switchboard_edit(state, slot, Some(route));
                     embedding_applied = true;
                 }
-                let saved = hermes_reliquary_plugin::save_switchboard_config(
+                let saved = mercury_reliquary_plugin::save_switchboard_config(
                     lib.root(), &state.switchboard_edits,
                 )?;
                 Ok((saved, embedding_applied))
@@ -391,7 +391,7 @@ fn update_other(app:&mut Hermes,action:Action)->Task<Message>{
             let result=state.apply(page,lib.root());let applied=result.is_ok();state.feedback=Some(result.map(|_|"Settings saved".into()));
             if applied && page==View::Sessions{return update(app,Action::Maintain)}
         }
-        Action::Browse=>return Task::perform(async {tokio::task::spawn_blocking(super::choose_folder).await.map_err(|e|e.to_string()).and_then(|r|r)},|r|Message::ProfileSetting(Action::DirectoryChosen(r))),
+        Action::Browse=>return Task::perform(async {tokio::task::spawn_blocking(|| super::choose_folder(super::picker::choose)).await.map_err(|e|e.to_string()).and_then(|r|r)},|r|Message::ProfileSetting(Action::DirectoryChosen(r))),
         Action::DirectoryChosen(Ok(Some(folder)))=>return update(app,Action::Edit("default_directory",folder.display().to_string())),
         Action::DirectoryChosen(Err(e))=>state.feedback=Some(Err(e)),
         Action::DirectoryChosen(Ok(None))=>{}
@@ -494,8 +494,8 @@ fn slot_name(slot: ModelSlot) -> &'static str {
     }
 }
 #[cfg(feature = "reliquary")]
-fn switchboard_route_row(app: &Hermes, slot: ModelSlot) -> Element<'_, Message> {
-    use hermes_engine::{accounts, inference::InferenceTarget};
+fn switchboard_route_row(app: &Mercury, slot: ModelSlot) -> Element<'_, Message> {
+    use mercury_engine::{accounts, inference::InferenceTarget};
 
     let current = switchboard_route(settings(app), slot);
     let endpoint = current.map(|route| route.endpoint.as_str()).unwrap_or("");
@@ -561,9 +561,9 @@ fn switchboard_route_row(app: &Hermes, slot: ModelSlot) -> Element<'_, Message> 
         }
     }
     let description = match slot {
-        ModelSlot::General => "Default completion route for Reliquary. Initially uses the Hermes chat model.",
+        ModelSlot::General => "Default completion route for Reliquary. Initially uses the Mercury chat model.",
         ModelSlot::GeneralDecision => "Shared decision route. Perception requires this route for verification and review.",
-        ModelSlot::EntityResolution => "Required for completed-turn processing. Initially uses the Hermes chat model.",
+        ModelSlot::EntityResolution => "Required for completed-turn processing. Initially uses the Mercury chat model.",
         ModelSlot::EntityExtraction => "Optional route for entity extraction.",
         ModelSlot::Embedding if app.models.endpoints.is_empty() => "Add a saved OpenAI-compatible endpoint under Models.",
         ModelSlot::Embedding => "Choose the endpoint used for indexing and recall.",
@@ -577,7 +577,7 @@ fn switchboard_route_row(app: &Hermes, slot: ModelSlot) -> Element<'_, Message> 
 }
 
 #[cfg(feature = "reliquary")]
-fn switchboard_rows(app: &Hermes) -> Vec<Element<'_, Message>> {
+fn switchboard_rows(app: &Mercury) -> Vec<Element<'_, Message>> {
     let mut rows = ModelSlot::ALL.into_iter()
         .map(|slot| switchboard_route_row(app, slot))
         .collect::<Vec<_>>();
@@ -617,7 +617,7 @@ fn switchboard_rows(app: &Hermes) -> Vec<Element<'_, Message>> {
     rows
 }
 
-pub(super) fn view(app:&Hermes,page:View)->Element<'_,Message>{
+pub(super) fn view(app:&Mercury,page:View)->Element<'_,Message>{
     let p=ui::palette(app.dark);let state=settings(app);
     let title=match page {View::Chat=>"Behavior",View::Workspace=>"Projects & files",View::Memory=>"Persistent memory",View::Safety=>"Approvals",View::Advanced=>"Runtime & tool output",View::Sessions=>"Sessions",_=>""};
     let dark=app.dark;
@@ -634,7 +634,7 @@ pub(super) fn view(app:&Hermes,page:View)->Element<'_,Message>{
     if page == View::Memory {
         use MemoryProvider::{Auto, External, Notes, Off, Reliquary};
         let saved = &state.saved;
-        let stock = hermes_gateway::stock_plugins::has_memory_plugin();
+        let stock = mercury_gateway::stock_plugins::has_memory_plugin();
         let description = match &saved.memory_provider {
             Auto if stock => "Use Reliquary if this profile is already enrolled. Otherwise use its Markdown notes.",
             Auto => "Use this profile’s Markdown notes.",
@@ -729,9 +729,37 @@ pub(super) fn view(app:&Hermes,page:View)->Element<'_,Message>{
     super::settings::settings_content(container(body).width(Fill).into())
 }
 
+#[test]
+fn selected_workspace_stages_the_default_directory() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let _ = update(&mut app, Action::DirectoryChosen(Ok(Some("work space".into()))));
+        assert_eq!(app.profile_settings.edits["default_directory"], "work space");
+    });
+}
+
 #[cfg(test)]
 mod switchboard_tests {
     use super::effective_route;
+
+    #[cfg(feature = "reliquary")]
+    #[test]
+    fn switchboard_rows_explain_their_distinct_routing_requirements() {
+        use super::{Mercury, ModelSlot, switchboard_route_row};
+        use crate::interaction_tests::{element_texts, isolated_ui_test};
+
+        isolated_ui_test(|| {
+            let (app, _boot) = Mercury::new();
+            for (slot, explanation) in [
+                (ModelSlot::General, "Default completion route for Reliquary"),
+                (ModelSlot::GeneralDecision, "Perception requires this route for verification and review"),
+                (ModelSlot::EntityResolution, "Required for completed-turn processing"),
+            ] {
+                let labels = element_texts(switchboard_route_row(&app, slot));
+                assert!(labels.iter().any(|label| label.contains(explanation)), "{labels:?}");
+            }
+        });
+    }
 
     #[test]
     fn staged_clear_hides_saved_route_and_staged_route_replaces_it() {

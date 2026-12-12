@@ -1,5 +1,5 @@
 //! Teams administration on the selected authenticated gateway.
-use super::{Hermes, Message, remote, settings, ui};
+use super::{Mercury, Message, remote, settings, ui};
 use crate::appearance::text;
 use iced::{Alignment, Element, Fill, Task, widget::{button, checkbox, column, container, pick_list, row, text_input}};
 use serde_json::{Value, json};
@@ -32,7 +32,7 @@ pub(super) struct State {
     notice: Option<String>, error: Option<String>,
 }
 
-fn connection(app: &mut Hermes) -> Result<(String, Arc<remote::Connection>), String> {
+fn connection(app: &mut Mercury) -> Result<(String, Arc<remote::Connection>), String> {
     let conn = app.chat_connection()?;
     let root = app.library.as_ref().ok_or("Open a profile first")?.root().to_string_lossy();
     let key = format!("{}:{}", root, conn.route.view_key().unwrap_or_else(|| "local".into()));
@@ -75,7 +75,7 @@ fn call(conn: Arc<remote::Connection>, method: &'static str, params: Value, key:
         result: fn(String,u64,Reply)->Action) -> Task<Message> {
     Task::perform(async move { conn.request_reason(method, params).await }, move |r| Message::Teams(result(key.clone(), generation, r)))
 }
-fn refresh(app: &mut Hermes) -> Task<Message> {
+fn refresh(app: &mut Mercury) -> Task<Message> {
     if app.teams.saving { return Task::none(); }
     let (key, conn) = match connection(app) { Ok(v)=>v, Err(e)=> { app.teams.error=Some(e); return Task::none(); } };
     let state=&mut app.teams;
@@ -84,7 +84,7 @@ fn refresh(app: &mut Hermes) -> Task<Message> {
     state.notice=None; state.role=None; state.member=None; state.name.clear(); state.tier.clear(); state.grants.clear(); state.role_scopes.clear(); state.show_permissions=false; state.resources.clear(); state.resource=None; state.phy_owner.clear(); state.rel=None; state.rel_owner.clear(); state.confirm_retire=false;
     call(conn,"teams.status",json!({}),key,state.generation,Action::Status)
 }
-fn projections(app: &mut Hermes) -> Task<Message> {
+fn projections(app: &mut Mercury) -> Task<Message> {
     let (key,conn)=match connection(app) { Ok(v)=>v, Err(e)=>{app.teams.error=Some(e); return Task::none()} };
     let state=&app.teams; if state.key != key { return Task::none(); }
     let generation=state.generation; let owner=state.status["owner"]==true;
@@ -106,11 +106,11 @@ fn projections(app: &mut Hermes) -> Task<Message> {
     }
     Task::batch(tasks)
 }
-fn apply(app: &mut Hermes, change: Value, operation: &str) -> Task<Message> {
+fn apply(app: &mut Mercury, change: Value, operation: &str) -> Task<Message> {
     apply_changes(app, vec![change], operation)
 }
 
-fn apply_changes(app: &mut Hermes, changes: Vec<Value>, operation: &str) -> Task<Message> {
+fn apply_changes(app: &mut Mercury, changes: Vec<Value>, operation: &str) -> Task<Message> {
     if !active(&app.teams,operation) { return Task::none(); }
     let Some(revision)=app.teams.status["revision"].as_u64() else { app.teams.error=Some("Reload the policy before saving.".into()); return Task::none() };
     let (key,conn)=match connection(app) { Ok(v)=>v, Err(e)=>{app.teams.error=Some(e); return Task::none()} };
@@ -140,7 +140,7 @@ fn finish_apply(state: &mut State, result: Reply) {
     }
 }
 /// A policy event fences displayed data and in-flight reads. A save result still reports its conflict.
-pub(super) fn invalidate(app:&mut Hermes, route:&remote::Route) {
+pub(super) fn invalidate(app:&mut Mercury, route:&remote::Route) {
     let Some(root)=app.library.as_ref().map(|l|l.root().to_string_lossy().into_owned()) else{return};
     let key=format!("{}:{}",root,route.view_key().unwrap_or_else(||"local".into()));
     if app.teams.key!=key { return; }
@@ -150,17 +150,17 @@ pub(super) fn invalidate(app:&mut Hermes, route:&remote::Route) {
     app.teams.role=None; app.teams.member=None; app.teams.name.clear(); app.teams.tier.clear(); app.teams.grants.clear(); app.teams.role_scopes.clear(); app.teams.phy_owner.clear(); app.teams.rel=None; app.teams.rel_owner.clear(); app.teams.confirm_retire=false;
     app.teams.notice=Some("Policy changed. Reload and review it before making changes.".into());
 }
-pub(super) fn clear(app: &mut Hermes) {
+pub(super) fn clear(app: &mut Mercury) {
     let generation = app.teams.generation.wrapping_add(1);
     let operation = app.teams.operation.wrapping_add(1);
     app.teams = State { generation, operation, ..Default::default() };
 }
-pub(super) fn disconnected(app:&mut Hermes, route:&remote::Route) {
+pub(super) fn disconnected(app:&mut Mercury, route:&remote::Route) {
     let old_generation=app.teams.generation;
     invalidate(app,route);
     if app.teams.generation!=old_generation {app.teams.notice=Some("Gateway disconnected. Reconnect and reload Teams.".into());}
 }
-pub(super) fn update(app:&mut Hermes, action:Action)->Task<Message> {
+pub(super) fn update(app:&mut Mercury, action:Action)->Task<Message> {
     match action {
         Action::Refresh => return refresh(app),
         Action::Status(key,generation,result) if same(&app.teams,&key,generation) => {
@@ -367,7 +367,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener,server).await.unwrap(); });
         let root=tempfile::tempdir().unwrap();
         let route=remote::Route::Remote{profile:None,origin:base,stock_base:None,token:"fixture".into(),binding:"fixture".into(),tls_ca:None,tls_pin:None};
-        let config = hermes_engine::Config::default();
+        let config = mercury_engine::Config::default();
         let conn=remote::Connection::new(root.path().to_owned(),route,config);
         let result=conn.request_reason("teams.apply",json!({"request_id":uuid::Uuid::new_v4().to_string(),"expected_revision":7,"changes":[{"kind":"assign_role","assignment":{"member":"m","role":"r","scope":"s"}}]})).await;
         let mut state=State::default(); finish_apply(&mut state,result);
@@ -376,7 +376,7 @@ mod tests {
     }
 }
 
-pub(super) fn view(app:&Hermes)->Element<'_,Message> {
+pub(super) fn view(app:&Mercury)->Element<'_,Message> {
     let s=&app.teams; let dark=app.dark; let p=ui::palette(dark);
     let action=|label:&'static str,enabled:bool,a:Action| button(text(label).size(12)).padding([6,10]).on_press_maybe(enabled.then_some(Message::Teams(a)));
     let mut body=column![row![text("Teams").size(18).font(ui::medium()), iced::widget::Space::new().width(Fill), action("Reload",!s.loading&&!s.saving,Action::Refresh)].align_y(Alignment::Center)].spacing(12);

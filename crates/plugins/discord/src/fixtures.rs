@@ -702,8 +702,8 @@ async fn discord_identifies_resumes_deduplicates_and_routes_threads_through_the_
 
 #[tokio::test]
 async fn discord_verified_thread_receives_routine_and_signed_webhook_without_a_chat() {
-    use hermes_engine::cron::{Draft, RunStatus, Store};
-    use hermes_library::webhooks::Webhook;
+    use mercury_engine::cron::{Draft, RunStatus, Store};
+    use mercury_library::webhooks::Webhook;
 
     let root = tempfile::tempdir().unwrap();
     let model = Model::new().await.with_stock_adapter(crate::STOCK_ADAPTER);
@@ -726,19 +726,19 @@ async fn discord_verified_thread_receives_routine_and_signed_webhook_without_a_c
     })
     .await;
 
-    let db = hermes_engine::db::open(root.path()).unwrap();
+    let db = mercury_engine::db::open(root.path()).unwrap();
     let route: String = db.query_row(
         "SELECT r.id FROM messaging_routes r JOIN messaging_verified_destinations d ON d.route=r.id
          WHERE json_extract(r.room,'$.thread')='22' AND r.session IS NULL",
         [], |row| row.get(0),
     ).unwrap();
     let destination = format!("channel:{route}");
-    let library = hermes_library::Library::open(root.path()).unwrap();
+    let library = mercury_library::Library::open(root.path()).unwrap();
     let hook = library
         .create_webhook(Webhook {
             name: "fixture-hook".into(),
             prompt: "Deploy notification".into(),
-            signature: hermes_library::webhooks::SignatureScheme::Github,
+            signature: mercury_library::webhooks::SignatureScheme::Github,
             deliver: destination.clone(),
             deliver_only: true,
             ..Default::default()
@@ -1153,7 +1153,7 @@ async fn discord_resume_never_skips_a_dispatch_that_failed_to_commit() {
         state["connections"][0]["health"] == "ready"
     })
     .await;
-    let db = hermes_engine::db::open(root.path()).unwrap();
+    let db = mercury_engine::db::open(root.path()).unwrap();
     db.execute_batch(
         "CREATE TRIGGER reject_test_dispatch BEFORE INSERT ON messaging_ingress
          WHEN NEW.event = 'discord-message-300'

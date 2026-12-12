@@ -7,7 +7,7 @@ use crate::{
     reactions,
     settings::PeerBotMode,
 };
-use hermes_gateway_core::messaging::{
+use mercury_gateway_core::messaging::{
     ActorKind, AttachmentManifest, Command, Control, DeferredInput, Disposition, GatewayError,
     Handoff, HandoffItem, InboundBody, InboundEvent, Ingress, MediaPurpose, MediaSource,
     MemberEvidence, Message, Preparation, PreparationPurpose, RequesterCommand,
@@ -202,7 +202,7 @@ pub(crate) async fn receive(
         }
         if committed {
             let response = response.map(|body| {
-                let plain = hermes_engine::secret::unseal(&body)?;
+                let plain = mercury_engine::secret::unseal(&body)?;
                 Ok::<_, anyhow::Error>(serde_json::from_str(&plain)?)
             }).transpose()?;
             return Ok(WireState::Done(response));
@@ -255,7 +255,7 @@ pub(crate) async fn receive(
     blocking(move || scope.checked(true, |_| db(scope.storage().write(|tx| {
         let sealed = body.map(|body| {
             let json = serde_json::to_string(&body)?;
-            hermes_engine::secret::seal(scope.root(), &json)
+            mercury_engine::secret::seal(scope.root(), &json)
         }).transpose()?;
         tx.execute("UPDATE messaging_slack_wire SET committed=1,response=?3 WHERE app=?1 AND wire=?2",
             params![app,wire,sealed])?;
@@ -1153,7 +1153,7 @@ fn parse_command(text: &str) -> Option<Command> {
                 input: input.trim().into(),
             }
         }
-        "mute" => Command::Mute { change: hermes_gateway_core::messaging::MuteChange::parse(argument) },
+        "mute" => Command::Mute { change: mercury_gateway_core::messaging::MuteChange::parse(argument) },
         "voice" => Command::SpokenReplies {
             change: match argument {
                 "off" => SpokenReplyChange::Set(SpokenReplyMode::Off),
@@ -1239,7 +1239,7 @@ async fn slash(
     let result = ingress
         .commit_requester_command(
             request.clone(),
-            hermes_gateway_core::messaging::Advance {
+            mercury_gateway_core::messaging::Advance {
                 stream,
                 previous,
                 checkpoint: "committed".into(),

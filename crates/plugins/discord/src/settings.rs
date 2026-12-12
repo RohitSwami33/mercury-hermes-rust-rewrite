@@ -870,7 +870,7 @@ fn deployment_credential(root: &Path, name: &str) -> Result<EnrollmentCredential
         (value.len() as u64) <= MAX_DEPLOYMENT_SECRET_BYTES,
         "Discord deployment secret is too large"
     );
-    let value = hermes_engine::secret::unseal(value.trim_end_matches(['\n', '\r']))?;
+    let value = mercury_engine::secret::unseal(value.trim_end_matches(['\n', '\r']))?;
     Ok(EnrollmentCredential::new(value)?)
 }
 

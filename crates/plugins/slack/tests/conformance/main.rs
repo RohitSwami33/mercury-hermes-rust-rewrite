@@ -3,14 +3,14 @@ mod thread_history;
 
 use axum::http::StatusCode;
 use fixtures::{ACTOR, APP, FIRST, Fixture, Peer, SECOND, bot, event, state, until};
-use hermes_gateway_core::{
+use mercury_gateway_core::{
     RunningGateway,
     messaging::{
         DeliveryResolution,
         test_support::{Model, dispatch},
     },
 };
-use hermes_slack_plugin::STOCK_ADAPTER;
+use mercury_slack_plugin::STOCK_ADAPTER;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
@@ -262,9 +262,9 @@ async fn scheduler_signed_webhook_and_background_use_the_verified_slack_thread()
     })
     .await;
 
-    let hook = hermes_library::Library::open(root.path())
+    let hook = mercury_library::Library::open(root.path())
         .unwrap()
-        .create_webhook(hermes_library::webhooks::Webhook {
+        .create_webhook(mercury_library::webhooks::Webhook {
             name: "slack-producer-fixture".into(),
             prompt: "signed Slack result".into(),
             deliver: destination,
@@ -276,7 +276,7 @@ async fn scheduler_signed_webhook_and_background_use_the_verified_slack_thread()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64;
-    let signed = hermes_library::webhooks::sign_v2(&hook.secret, timestamp, body.as_bytes());
+    let signed = mercury_library::webhooks::sign_v2(&hook.secret, timestamp, body.as_bytes());
     let http = reqwest::Client::new();
     for _ in 0..2 {
         let response = http
@@ -1779,14 +1779,14 @@ async fn agent_stop(finalized: bool) {
 
 struct Speech;
 
-impl hermes_gateway_core::messaging::AudioService for Speech {
+impl mercury_gateway_core::messaging::AudioService for Speech {
     fn transcribe<'a>(
         &'a self,
         _: &'a std::path::Path,
         wav: &'a [u8],
-    ) -> hermes_gateway_core::messaging::AdapterFuture<
+    ) -> mercury_gateway_core::messaging::AdapterFuture<
         'a,
-        Result<String, hermes_gateway_core::messaging::GatewayError>,
+        Result<String, mercury_gateway_core::messaging::GatewayError>,
     > {
         Box::pin(async move {
             assert!(wav.starts_with(b"RIFF"));
@@ -1798,13 +1798,13 @@ impl hermes_gateway_core::messaging::AudioService for Speech {
         &'a self,
         _: &'a std::path::Path,
         text: &'a str,
-    ) -> hermes_gateway_core::messaging::AdapterFuture<
+    ) -> mercury_gateway_core::messaging::AdapterFuture<
         'a,
-        Result<Vec<u8>, hermes_gateway_core::messaging::GatewayError>,
+        Result<Vec<u8>, mercury_gateway_core::messaging::GatewayError>,
     > {
         Box::pin(async move {
             assert!(text.contains("fixture speech"));
-            Ok(hermes_gateway_core::messaging::voice_codec::pcm_wave(
+            Ok(mercury_gateway_core::messaging::voice_codec::pcm_wave(
                 &[512; 320],
             ))
         })
@@ -1824,7 +1824,7 @@ async fn authorized_audio_uses_profile_transcription_and_uploads_the_spoken_repl
     settings["access"]["direct_spoken_replies"] = json!(true);
     settings["access"]["scope"]["spoken_reply_default"] = json!("voice_notes");
     let mut peer = receiver(&fixture, &gateway, settings).await;
-    let wav = hermes_gateway_core::messaging::voice_codec::pcm_wave(&[512; 320]);
+    let wav = mercury_gateway_core::messaging::voice_codec::pcm_wave(&[512; 320]);
     fixture
         .service
         .lock()

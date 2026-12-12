@@ -1,6 +1,6 @@
 mod support;
 
-use hermes_gateway::{
+use mercury_gateway::{
     client::{ClientOptions, GatewayClient},
     owner,
 };
@@ -21,7 +21,7 @@ impl Drop for Process {
 }
 fn launch(root: &Path) -> Process {
     Process(
-        Command::new(env!("CARGO_BIN_EXE_hermes-gateway"))
+        Command::new(env!("CARGO_BIN_EXE_mercury-gateway"))
             .args([
                 "gateway",
                 "run",
@@ -31,9 +31,9 @@ fn launch(root: &Path) -> Process {
                 "--data-dir",
             ])
             .arg(root)
-            .env("HERMES_RUST_BASE_URL", "http://127.0.0.1:1/v1")
-            .env("HERMES_RUST_MODEL", "curator-test")
-            .env_remove("HERMES_RUST_API_KEY")
+            .env("MERCURY_BASE_URL", "http://127.0.0.1:1/v1")
+            .env("MERCURY_MODEL", "curator-test")
+            .env_remove("MERCURY_API_KEY")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .spawn()
@@ -47,7 +47,7 @@ async fn connect(root: &Path) -> (owner::OwnerConnection, GatewayClient) {
     (owner, client)
 }
 fn cli(root: &Path, args: &[&str]) -> Value {
-    let output = Command::new(env!("CARGO_BIN_EXE_hermes-gateway"))
+    let output = Command::new(env!("CARGO_BIN_EXE_mercury-gateway"))
         .args(["gateway", "skills"])
         .args(args)
         .arg("--data-dir")

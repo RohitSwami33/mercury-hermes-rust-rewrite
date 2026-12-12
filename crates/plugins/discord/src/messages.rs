@@ -16,7 +16,7 @@ use super::{
     media::{self, AttachmentSource},
     socket::intake_failure,
 };
-use hermes_engine::ChannelHistoryMessage;
+use mercury_engine::ChannelHistoryMessage;
 use reqwest::Method;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};

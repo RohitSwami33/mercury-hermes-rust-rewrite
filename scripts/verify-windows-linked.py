@@ -1,5 +1,5 @@
-# Windows linked-role smoke for a staged Hermes.exe and its packaged ConPTY helpers.
-# Install websockets==15.0.1 in the test interpreter, then pass the absolute Hermes.exe path.
+# Windows linked-role smoke for a staged Mercury.exe and its packaged ConPTY helpers.
+# Install websockets==15.0.1 in the test interpreter, then pass the absolute Mercury.exe path.
 import asyncio
 import json
 import os
@@ -19,11 +19,12 @@ NEW_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 async def start_gateway(exe, profile, token):
     env = dict(os.environ)
+    env.pop("MERCURY_HERDR_CORE", None)
     env.pop("HERMES_HERDR_CORE", None)
-    env["HERMES_RUST_BASE_URL"] = "http://127.0.0.1:1/v1"
-    env["HERMES_RUST_MODEL"] = "packaging-smoke"
-    env["HERMES_RUST_API_KEY"] = ""
-    env["HERMES_RUST_GATEWAY_TOKEN"] = token
+    env["MERCURY_BASE_URL"] = "http://127.0.0.1:1/v1"
+    env["MERCURY_MODEL"] = "packaging-smoke"
+    env["MERCURY_API_KEY"] = ""
+    env["MERCURY_GATEWAY_SERVER_TOKEN"] = token
     child = await asyncio.create_subprocess_exec(
         str(exe), "gateway", "run", "--port", "0", "--data-dir", str(profile),
         cwd=exe.parent, env=env, stdout=asyncio.subprocess.PIPE,
@@ -35,7 +36,7 @@ async def start_gateway(exe, profile, token):
             diagnostic = await asyncio.wait_for(child.stderr.read(4000), 2)
             raise RuntimeError(f"Gateway never published readiness: {diagnostic.decode(errors='replace')}")
         ready = json.loads(line)
-        assert ready["implementation"] == "hermes-rust", ready
+        assert ready["implementation"] == "mercury", ready
         return child, ready["http_url"]
     except BaseException:
         await stop_gateway(child)
@@ -75,10 +76,10 @@ async def output(ws, marker):
     raise AssertionError(f"Missing terminal evidence: {marker!r}")
 
 def embedded_role_pids(exe):
-    env = dict(os.environ, HERMES_PACKAGED_SMOKE_EXE=str(exe))
+    env = dict(os.environ, MERCURY_PACKAGED_SMOKE_EXE=str(exe))
     query = """
-$records = Get-CimInstance Win32_Process -Filter "Name='Hermes.exe'" |
-    Where-Object { $_.ExecutablePath -eq $env:HERMES_PACKAGED_SMOKE_EXE } |
+$records = Get-CimInstance Win32_Process -Filter "Name='Mercury.exe'" |
+    Where-Object { $_.ExecutablePath -eq $env:MERCURY_PACKAGED_SMOKE_EXE } |
     Select-Object ProcessId,CommandLine
 ConvertTo-Json -InputObject @($records) -Compress
 """
@@ -106,7 +107,7 @@ async def verify(exe):
                          capture_output=True, creationflags=NEW_WINDOW_FLAGS)
     assert lic.returncode == 0 and len(lic.stdout) > 100, (lic.returncode, lic.stderr[:400])
     print(f"Embedded --licenses exit=0, output bytes={len(lic.stdout)}", flush=True)
-    profile = Path(tempfile.mkdtemp(prefix="hermes-linked-profile-", dir=exe.parent.parent))
+    profile = Path(tempfile.mkdtemp(prefix="mercury-linked-profile-", dir=exe.parent.parent))
     script = profile / "child.py"
     script.write_text(
         "import os\n"
@@ -128,7 +129,7 @@ async def verify(exe):
             await initial.send(b"cd\r")
             await output(initial, os.fsencode(profile))
             await initial.send("\x1b[RESIZE:93;31]")
-            await initial.send(b"set HERMES_PACKAGE_SMOKE=retained\r")
+            await initial.send(b"set MERCURY_PACKAGE_SMOKE=retained\r")
             await initial.send(f'"{sys.executable}" -u child.py\r'.encode())
             evidence = await output(initial, b" READY")
             fingerprint = re.search(rb"CHILD=(\d+) SHELL=(\d+) READY", evidence)
@@ -148,7 +149,7 @@ async def verify(exe):
             await output(resumed, f"CHILD={child} SHELL={shell} READY".encode())
             await resumed.send(b"continue-package-smoke\r")
             await output(resumed, f"RESULT={child}:continue-package-smoke".encode())
-            await resumed.send(b"echo STATE=%HERMES_PACKAGE_SMOKE%\r")
+            await resumed.send(b"echo STATE=%MERCURY_PACKAGE_SMOKE%\r")
             await output(resumed, b"STATE=retained")
             assert await asyncio.to_thread(embedded_role_pids, exe) == roles
             close = await terminal(base, token, {"attach": terminal_id, "action": "close"}, base)
@@ -161,7 +162,7 @@ async def verify(exe):
             await wait_for_exit(shell)
         finally:
             await resumed.close()
-        print(f"Same staged Hermes.exe ran gateway {old_gateway_pid}->{owner.pid}, Core {roles['serve']}, "
+        print(f"Same staged Mercury.exe ran gateway {old_gateway_pid}->{owner.pid}, Core {roles['serve']}, "
               f"holder {roles['hold']}, shell {shell}, and foreground child {child}; reattach and explicit close passed.",
               flush=True)
     finally:

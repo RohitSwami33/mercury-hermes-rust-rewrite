@@ -84,7 +84,7 @@ impl State {
             opened: Some(Instant::now()), ..Default::default() }
     }
     pub fn shows(&self, id: &str) -> bool { !self.preferences.hidden.contains(id) }
-    /// Reads a `usage` object from `session.usage`. Hermes leaves `cache_hit_pct` out when nothing was read.
+    /// Reads a `usage` object from `session.usage`. The stock gateway leaves `cache_hit_pct` out when nothing was read.
     pub fn usage_reported(&mut self, usage: &serde_json::Value) {
         if usage.get("prompt").and_then(serde_json::Value::as_u64).is_some_and(|prompt| prompt > 0) {
             self.cache = usage["cache_hit_pct"].as_u64().map_or(Cache::Missed, Cache::Hit);
@@ -132,12 +132,22 @@ impl State {
 }
 
 pub(super) fn build_label() -> Option<(String, String)> {
-    if let Some(version) = option_env!("HERMES_DESKTOP_VERSION").filter(|version| !version.trim().is_empty()) {
-        return Some((format!("v{}", version.trim_start_matches('v')), format!("Hermes Desktop {version}")));
+    label_for(option_env!("MERCURY_DESKTOP_VERSION"), option_env!("MERCURY_DESKTOP_SOURCE_REVISION"))
+}
+
+fn label_for(version: Option<&str>, revision: Option<&str>) -> Option<(String, String)> {
+    if let Some(version) = version.map(str::trim).filter(|version| !version.is_empty()) {
+        return Some((format!("v{}", version.trim_start_matches('v')), format!("Mercury {version}")));
     }
-    option_env!("HERMES_DESKTOP_SOURCE_REVISION")
-        .filter(|revision| revision.len() >= 7 && revision.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .map(|revision| (format!("git.{}", &revision[..7]), format!("commit {revision}")))
+    valid_revision(revision).map(|revision| (format!("git.{}", &revision[..7]), format!("commit {revision}")))
+}
+
+pub(super) fn source_revision() -> Option<&'static str> {
+    valid_revision(option_env!("MERCURY_DESKTOP_SOURCE_REVISION"))
+}
+
+fn valid_revision(revision: Option<&str>) -> Option<&str> {
+    revision.filter(|revision| revision.len() >= 7 && revision.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
 /// `m:ss` / `h:mm:ss`, as LiveDuration renders it.
@@ -204,6 +214,29 @@ pub(super) fn sample_gpu() -> Option<Gpu> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_build_label_precedes_the_verified_commit() {
+        let revision = Some("Abc1234f");
+        assert_eq!(label_for(Some(" v1.2.3 "), revision), Some(("v1.2.3".into(), "Mercury v1.2.3".into())));
+        assert_eq!(label_for(Some(" "), revision), Some(("git.Abc1234".into(), "commit Abc1234f".into())));
+        assert_eq!(label_for(None, None), None);
+        assert_eq!(valid_revision(Some("abc1234")), Some("abc1234"));
+        assert_eq!(valid_revision(Some("abc123")), None);
+        assert_eq!(label_for(None, Some("abcdefg")), None);
+    }
+
+    #[test]
+    fn about_and_status_show_the_compiled_build_metadata() {
+        let revision = valid_revision(option_env!("MERCURY_DESKTOP_SOURCE_REVISION"));
+        assert_eq!(source_revision(), revision);
+        let expected = match option_env!("MERCURY_DESKTOP_VERSION").map(str::trim) {
+            Some(version) if !version.is_empty() => Some((format!("v{}", version.trim_start_matches('v')), format!("Mercury {version}"))),
+            _ => revision.map(|sha| (format!("git.{}", &sha[..7]), format!("commit {sha}"))),
+        };
+        assert_eq!(build_label(), expected);
+    }
+
     #[test]
     fn a_gpu_reading_is_parsed_from_ioreg_or_nvidia_smi() {
         let ioreg = r#"| |   "PerformanceStatistics" = {"In use system memory (driver)"=0,"Alloc system memory"=5601280000,"Device Utilization %"=22,"In use system memory"=824983552}"#;

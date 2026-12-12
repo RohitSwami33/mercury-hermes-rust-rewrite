@@ -15,7 +15,7 @@ use std::{
 
 use crate::provider::Protocol;
 
-pub const SETTINGS_ENV: &str = "HERMES_RUST_CLIPROXYAPI_SETTINGS";
+pub const SETTINGS_ENV: &str = "MERCURY_CLIPROXYAPI_SETTINGS";
 const MAX_SETTINGS_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -121,7 +121,7 @@ impl From<Wire> for Protocol {
 
 impl CliproxyApiOptions {
     pub(crate) fn from_env() -> Option<Self> {
-        let raw = std::env::var_os(SETTINGS_ENV)?;
+        let raw = crate::environment::var_os(SETTINGS_ENV)?;
         let parsed = raw
             .to_str()
             .filter(|raw| raw.len() <= MAX_SETTINGS_BYTES)

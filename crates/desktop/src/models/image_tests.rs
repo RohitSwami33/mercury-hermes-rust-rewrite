@@ -1,5 +1,5 @@
-use super::{Action, Config, Hermes, Message, Model, ProviderKind, Session, State, portal, scope_for};
-use hermes_engine::{
+use super::{Action, Config, Mercury, Message, Model, ProviderKind, Session, State, portal, scope_for};
+use mercury_engine::{
     cliproxyapi::{BillingGateway, CliproxyApiOptions, ImportedProfile, ImportedSelection},
     models::ModelMetadata,
 };
@@ -35,7 +35,7 @@ fn a_cached_proxy_catalog_restores_its_endpoint_scope() {
     crate::interaction_tests::isolated_ui_test(|| {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(async {
-            hermes_cliproxyapi_plugin::register();
+            mercury_cliproxyapi_plugin::register();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mut config = Config {
                 base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
@@ -48,7 +48,7 @@ fn a_cached_proxy_catalog_restores_its_endpoint_scope() {
                     "architecture":{"input_modalities":["text"]}}]}))
             }));
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-            hermes_engine::models::discover(config.clone()).await.unwrap();
+            mercury_engine::models::discover(config.clone()).await.unwrap();
             server.abort();
             let _ = server.await;
 
@@ -93,7 +93,7 @@ fn image_support_uses_the_selected_groups_own_verdict() {
 #[test]
 fn a_catalog_from_the_previous_endpoint_never_decides_image_support() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _) = Hermes::new();
+        let (mut app, _) = Mercury::new();
         app.config = config();
         app.models = text_only_catalog(&app.config);
         let first = scope_for(&app.config.base_url, app.config.kind).unwrap();
@@ -122,7 +122,7 @@ fn a_catalog_from_the_previous_endpoint_never_decides_image_support() {
 #[test]
 fn a_failed_refresh_leaves_picker_rows_without_an_attachment_verdict() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _) = Hermes::new();
+        let (mut app, _) = Mercury::new();
         app.config = config();
         app.models = text_only_catalog(&app.config);
         assert_eq!(verdict(&app.models, &app.config), Some(false));

@@ -474,6 +474,8 @@ mod tests {
             wake_command("Hey Jerry", "Hey, Jerry! Open my notes."),
             Some("Open my notes.")
         );
+        assert_eq!(wake_command("Hey Mercury", "HEY, MERCURY! Read this."), Some("Read this."));
+        assert_eq!(wake_command("Hey Mercury", "Hey Mercuryish"), None);
         assert_eq!(wake_command("hey jerry", "HEY JERRY."), Some(""));
         assert_eq!(wake_command("hey jerry", "Okay, hey Jerry."), None);
         assert_eq!(wake_command("hey jerry", "Hey Terry!"), None);

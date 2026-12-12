@@ -3,7 +3,7 @@ use axum::{
     extract::{Path as UrlPath, State},
     http::HeaderMap,
 };
-use hermes_gateway_core::messaging::{EnrollmentCredential, runtime::now};
+use mercury_gateway_core::messaging::{EnrollmentCredential, runtime::now};
 use ring::hmac;
 use std::sync::Mutex;
 
@@ -88,7 +88,7 @@ async fn health_and_quota_follow_the_authorized_whatsapp_conversation() {
     let proxy = Proxy::install(root.path()).await;
     let model = Model::new()
         .await
-        .with_stock_adapter(hermes_whatsapp_plugin::CLOUD_ADAPTER);
+        .with_stock_adapter(mercury_whatsapp_plugin::CLOUD_ADAPTER);
     let gateway = model.gateway(root.path(), vec![]).await;
     let replies = Arc::new(Mutex::new(Vec::new()));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -201,8 +201,8 @@ async fn linked_whatsapp_quotes_the_authorized_health_and_quota_request() {
     let non_operator = format!("{NON_OPERATOR}@s.whatsapp.net");
     let model = Model::new()
         .await
-        .with_stock_adapter(hermes_whatsapp_plugin::LINKED_ADAPTER);
-    let adapter = hermes_whatsapp_plugin::fixture_linked_adapter(
+        .with_stock_adapter(mercury_whatsapp_plugin::LINKED_ADAPTER);
+    let adapter = mercury_whatsapp_plugin::fixture_linked_adapter(
         root.path(),
         "linked",
         json!({"account":"15550000000@s.whatsapp.net","mode":"bot",

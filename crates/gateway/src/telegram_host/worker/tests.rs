@@ -1,7 +1,7 @@
 use super::*;
 use crate::{Config, Gateway, GatewayConfig, RunningGateway, client::GatewayClient};
 use axum::{Json, Router, http::header, routing::post};
-use hermes_telegram::{
+use mercury_telegram::{
     Error, Incoming, Method, RequestFuture, Settings as TelegramSettings, Transport,
 };
 use serde_json::{Value, json};
@@ -216,7 +216,7 @@ fn head_connector(store: Store, telegram: Arc<Telegram>) -> Connector {
 async fn telegram_deduplicates_routes_dms_and_delivers_only_committed_text() {
     let dir = tempfile::tempdir().unwrap();
     let store = setup(dir.path(), &[42, 43, 44]);
-    let library = hermes_library::Library::open(dir.path()).unwrap();
+    let library = mercury_library::Library::open(dir.path()).unwrap();
     library
         .create_background_session("Unrelated conversation", "telegram-route:123456:44", |_| {
             Ok(())
@@ -255,7 +255,7 @@ async fn telegram_deduplicates_routes_dms_and_delivers_only_committed_text() {
     assert!(gateway.shared.library.active_session().unwrap().is_none());
     let perm_chat = gateway.shared.library.session(&ids[0]).unwrap();
     assert!(perm_chat.project_id.is_none());
-    let (history, _) = hermes_engine::read_conversation(&perm_chat.directory).unwrap();
+    let (history, _) = mercury_engine::read_conversation(&perm_chat.directory).unwrap();
     assert_eq!(history.turns.len(), 3);
     assert!(
         history
@@ -265,11 +265,11 @@ async fn telegram_deduplicates_routes_dms_and_delivers_only_committed_text() {
     );
     assert!(matches!(
         history.turns[2].status,
-        hermes_engine::Status::Failed(_)
+        mercury_engine::Status::Failed(_)
     ));
     let perm_other = gateway.shared.library.session(&ids[1]).unwrap();
     assert_eq!(
-        hermes_engine::read_conversation(&perm_other.directory)
+        mercury_engine::read_conversation(&perm_other.directory)
             .unwrap()
             .0
             .turns
@@ -372,7 +372,7 @@ async fn telegram_restart_resumes_received_queued_and_complete_but_fences_starte
         else {
             panic!("invalid fixture route");
         };
-        let submission = submission_key(BOT_ID, input.update_id, &hermes_telegram::incoming_identity(input.chat_id, input.message_id, &input.text));
+        let submission = submission_key(BOT_ID, input.update_id, &mercury_telegram::incoming_identity(input.chat_id, input.message_id, &input.text));
         gateway
             .shared
             .submit_telegram(session.clone(), input.text.clone(), submission.clone())

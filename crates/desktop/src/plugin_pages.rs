@@ -25,7 +25,7 @@ fn valid(id: &str) -> bool {
 }
 
 /// The profile's enabled plugins that have a desktop part.
-pub(super) fn discover(root: &Path, installed: &[hermes_engine::plugins::Installed]) -> Vec<Page> {
+pub(super) fn discover(root: &Path, installed: &[mercury_engine::plugins::Installed]) -> Vec<Page> {
     let mut pages: Vec<Page> = installed.iter().filter(|plugin| plugin.enabled && valid(&plugin.name))
         .map(|plugin| Page { id: plugin.name.clone(), source: root.join("plugins").join(&plugin.name).join("desktop/plugin.js") })
         .collect();
@@ -151,7 +151,7 @@ export default {
             fs::create_dir_all(root.path().join(folder)).unwrap();
             fs::write(root.path().join(folder).join("plugin.js"), PLUGIN).unwrap();
         }
-        let plugin = |name: &str, enabled| hermes_engine::plugins::Installed { name: name.into(), enabled, ..Default::default() };
+        let plugin = |name: &str, enabled| mercury_engine::plugins::Installed { name: name.into(), enabled, ..Default::default() };
         let pages = discover(root.path(), &[plugin("on", true), plugin("off", false), plugin("no-page", true)]);
         assert_eq!(pages.iter().map(|page| page.id.as_str()).collect::<Vec<_>>(), ["hello", "on"]);
         let file = build(root.path(), &pages[0], [Color::WHITE, Color::BLACK, Color::BLACK, Color::BLACK]).unwrap();
@@ -162,11 +162,11 @@ export default {
         assert_eq!(html.matches("</script>").count(), 6);
     }
 
-    /// Writes a page for checking in a browser: `HERMES_RUST_DATA_DIR=<dir> cargo test -- --ignored writes_a_demo_plugin_page`
+    /// Writes a page for checking in a browser: `MERCURY_DATA_DIR=<dir> cargo test -- --ignored writes_a_demo_plugin_page`
     #[test]
     #[ignore = "writes a page for manual verification"]
     fn writes_a_demo_plugin_page() {
-        let root = PathBuf::from(std::env::var_os("HERMES_RUST_DATA_DIR").unwrap());
+        let root = PathBuf::from(std::env::var_os("MERCURY_DATA_DIR").unwrap());
         let source = root.join("demo.js");
         fs::write(&source, r#"
 import { host, useValue, MissingControl, useMissing } from '@hermes/plugin-sdk'

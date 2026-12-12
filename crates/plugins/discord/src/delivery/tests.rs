@@ -11,7 +11,7 @@ use axum::{
     extract::{Request, State},
     response::{IntoResponse, Response},
 };
-use hermes_engine::Config;
+use mercury_engine::Config;
 use reqwest::header::HeaderMap;
 use std::path::Path;
 use std::sync::{

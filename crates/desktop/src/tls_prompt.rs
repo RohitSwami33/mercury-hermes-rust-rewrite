@@ -1,5 +1,5 @@
 //! Trust-on-first-use dialog for a remote gateway's TLS certificate.
-use super::{Hermes, Message, tls_trust, ui};
+use super::{Mercury, Message, tls_trust, ui};
 use crate::appearance::text;
 use iced::{Alignment, Color, Element, Fill, Task, widget::{Space, button, column, container, row}};
 use std::path::{Path, PathBuf};
@@ -28,7 +28,7 @@ pub(super) fn load(root: &Path, origin: &str) -> Option<Prompt> {
     })
 }
 
-pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
+pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
     let Some(prompt) = app.tls_prompt.take() else {
         return Task::none();
     };
@@ -50,7 +50,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
     Task::none()
 }
 
-pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
+pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark);
     let Some(prompt) = &app.tls_prompt else {
         return Space::new().into();

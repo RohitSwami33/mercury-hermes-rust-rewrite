@@ -58,7 +58,7 @@ pub(crate) struct Mcp {
     /// Exposed name → (server-side tool name, definition).
     tools: BTreeMap<String, Value>,
     prefix: String,
-    /// Hermes lifecycle hooks the server serves through `hermes/hook` (hermes-python-host).
+    /// Mercury lifecycle hooks the server serves through `hermes/hook` (mercury-python-host).
     hooks: Vec<String>,
     authority: Option<Authority>,
     /// Which of the server's tools are offered, kept across a refresh of the list.
@@ -114,6 +114,7 @@ impl Mcp {
     async fn open_stdio(spec: Stdio, prefix: &str, admission: Option<PluginAdmission>) -> Result<Self> {
         let mut command = tokio::process::Command::new(&spec.command);
         command.args(&spec.args).envs(spec.env.iter().map(|(k, v)| (k, v))).current_dir(&spec.cwd)
+            .env_remove(crate::environment::legacy(crate::cliproxyapi::SETTINGS_ENV).unwrap())
             .env_remove(crate::cliproxyapi::SETTINGS_ENV)
             .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).kill_on_drop(true);
         if let Some(admission) = &admission {
@@ -165,7 +166,7 @@ impl Mcp {
     }
 
     async fn handshake(mut self) -> Result<Self> {
-        let hello = tokio::time::timeout(Duration::from_secs(30), self.request("initialize", json!({"protocolVersion":VERSION, "capabilities":{}, "clientInfo":{"name":"hermes-desktop-rust","version":env!("CARGO_PKG_VERSION")}}))).await.context("MCP server did not answer initialize")??;
+        let hello = tokio::time::timeout(Duration::from_secs(30), self.request("initialize", json!({"protocolVersion":VERSION, "capabilities":{}, "clientInfo":{"name":"mercury","version":env!("CARGO_PKG_VERSION")}}))).await.context("MCP server did not answer initialize")??;
         let protocol = hello["protocolVersion"].as_str().context("No MCP protocol version")?;
         ensure!([VERSION, "2025-03-26", "2024-11-05"].contains(&protocol), "Unsupported MCP protocol version {protocol}");
         self.version = protocol.to_owned();
@@ -382,7 +383,7 @@ impl Mcp {
     }
     pub fn contains(&self, name: &str) -> bool { self.tools.contains_key(name) }
     pub(crate) fn has_hook(&self, hook: &str) -> bool { self.hooks.iter().any(|h| h == hook) }
-    /// Run a Hermes lifecycle hook on the server; its callbacks' non-null results.
+    /// Run a Mercury lifecycle hook on the server; its callbacks' non-null results.
     pub(crate) async fn hook(&mut self, hook: &str, kwargs: Value) -> Result<Vec<Value>> {
         if let Some(source) = &self.authority
             && !crate::settings::ProfileSettings::load(&source.profile).is_ok_and(|settings| {

@@ -1,6 +1,6 @@
 //! Device-local desktop alerts. Only event types emitted by the native runtime
 //! are offered in the preferences. Provider prompts and chat text stay private.
-use super::{Hermes, Message, remote, ui};
+use super::{Mercury, Message, remote, ui};
 use iced::{Element, Task, widget::{button, column, container, text}};
 use serde::{Deserialize,Serialize};
 use std::{io::Write,path::Path};
@@ -34,7 +34,7 @@ impl State{
         }
     }
 }
-pub(super) fn refresh(app:&mut Hermes){
+pub(super) fn refresh(app:&mut Mercury){
     if let Some(library)=&app.library{app.notifications.refresh(library.root());}
 }
 pub(super) fn focus(event:iced::Event,_:iced::event::Status,_:iced::window::Id)->Option<Message>{
@@ -44,11 +44,11 @@ pub(super) fn focus(event:iced::Event,_:iced::event::Status,_:iced::window::Id)-
         _=>None,
     }
 }
-pub(super) fn on_event(app:&mut Hermes,event:&Message)->Task<Message>{
+pub(super) fn on_event(app:&mut Mercury,event:&Message)->Task<Message>{
     match alert_for(app,event) { Some(body)=>send(body,app.notifications.prefs.mute,false), None=>Task::none() }
 }
 /// Refresh device preferences just before a background delivery on the current connection.
-fn alert_for(app:&mut Hermes,event:&Message)->Option<&'static str>{
+fn alert_for(app:&mut Mercury,event:&Message)->Option<&'static str>{
     let Message::Gateway(epoch,update)=event else {return None};
     if *epoch!=app.run_id || app.notifications.focused {return None;}
     if !matches!(update,remote::Update::Snapshot(_))
@@ -75,8 +75,8 @@ fn alert(prefs:&Prefs,known:&[&str],current_generation:u64,update:&remote::Updat
             // turn's frame is not stale; the chat records it for the snapshot that follows.
             if remote::frame_generation(frame,current_generation)<current_generation {return None;}
             match remote::terminal_status(&frame["payload"])? {
-                hermes_engine::Status::Complete if prefs.ready=>Some("Response ready"),
-                hermes_engine::Status::Failed(_) if prefs.failed=>Some("Turn failed"),
+                mercury_engine::Status::Complete if prefs.ready=>Some("Response ready"),
+                mercury_engine::Status::Failed(_) if prefs.failed=>Some("Turn failed"),
                 _=>None,
             }
         }
@@ -86,7 +86,7 @@ fn alert(prefs:&Prefs,known:&[&str],current_generation:u64,update:&remote::Updat
 fn send(body:&'static str,mute:bool,test:bool)->Task<Message>{
     Task::perform(deliver(body,mute),move|r|Message::Notification(Action::Receipt(r,test)))
 }
-pub(super) fn update(app:&mut Hermes,action:Action)->Task<Message>{
+pub(super) fn update(app:&mut Mercury,action:Action)->Task<Message>{
     if matches!(&action,Action::Focus(_)|Action::Test){refresh(app);}
     let state=&mut app.notifications;
     match action{
@@ -111,7 +111,7 @@ pub(super) fn update(app:&mut Hermes,action:Action)->Task<Message>{
         Action::Receipt(Ok(()),false)=>{}
     } Task::none()
 }
-pub(super) fn view(app:&Hermes)->Element<'_,Message>{
+pub(super) fn view(app:&Mercury)->Element<'_,Message>{
     let p=ui::palette(app.dark);
     let state=&app.notifications;
     let mut body=column![text("OS notifications. Per device.").size(13).color(p.muted)].spacing(16);
@@ -119,7 +119,7 @@ pub(super) fn view(app:&Hermes)->Element<'_,Message>{
     for (kind,name,description,on) in [
         (Kind::All,"Enable notifications","Off silences every notification below.",state.prefs.enabled),
         (Kind::Approval,"Approval needed","A command is waiting for you to approve or reject it.",state.prefs.approval),
-        (Kind::Ready,"Response ready","A turn finished while Hermes was in the background.",state.prefs.ready),
+        (Kind::Ready,"Response ready","A turn finished while Mercury was in the background.",state.prefs.ready),
         (Kind::Failed,"Turn failed","Background turn errors.",state.prefs.failed),
         (Kind::Mute,"Mute notification sounds","Deliver OS notifications silently.",state.prefs.mute),
     ]{
@@ -134,43 +134,55 @@ pub(super) fn view(app:&Hermes)->Element<'_,Message>{
     super::settings::settings_content(body.into())
 }
 #[cfg(target_os="linux")]
-async fn deliver(body:&str,mute:bool)->Result<(),String>{
-    use std::collections::HashMap;
+type Notification<'a> = (&'static str, u32, &'static str, &'static str, &'a str, Vec<String>,
+    std::collections::HashMap<&'static str, zbus::zvariant::Value<'static>>, i32);
+
+#[cfg(target_os="linux")]
+fn notification_payload(body: &str, mute: bool) -> Notification<'_> {
     use zbus::zvariant::Value;
+    const ID: &str = "io.github.itsflownium.mercury";
+    let hints = std::collections::HashMap::from([
+        ("suppress-sound", Value::from(mute)),
+        ("desktop-entry", Value::from(ID)),
+    ]);
+    ("Mercury", 0, ID, "Mercury", body, Vec::new(), hints, -1)
+}
+
+#[cfg(target_os="linux")]
+async fn deliver(body:&str,mute:bool)->Result<(),String>{
     let connection=zbus::Connection::session().await.map_err(|e|e.to_string())?;
     let proxy=zbus::Proxy::new(&connection,"org.freedesktop.Notifications","/org/freedesktop/Notifications","org.freedesktop.Notifications").await.map_err(|e|e.to_string())?;
-    let mut hints=HashMap::new();hints.insert("suppress-sound",Value::from(mute));
-    hints.insert("desktop-entry",Value::from("com.nousresearch.hermes.rust-development"));
-    let _:u32=proxy.call("Notify",&("Hermes",0u32,"com.nousresearch.hermes.rust-development","Hermes",body,Vec::<String>::new(),hints,-1i32)).await.map_err(|e|e.to_string())?;
+    let _:u32=proxy.call("Notify",&notification_payload(body,mute)).await.map_err(|e|e.to_string())?;
     Ok(())
 }
 #[cfg(target_os="windows")]
 async fn deliver(body:&str,mute:bool)->Result<(),String>{
-    const APP_ID:&str="NousResearch.Hermes.RustDevelopment";
+    const APP_ID:&str="io.github.itsflownium.mercury";
     let body=body.to_owned();
     tokio::task::spawn_blocking(move||{
         use std::{os::windows::ffi::OsStrExt,ffi::OsStr,ptr};
         use windows_sys::Win32::System::Registry::*;
         fn wide(s:&OsStr)->Vec<u16>{s.encode_wide().chain(Some(0)).collect()}
+        // Reject malformed toast content before registering the app for this user.
+        use windows::{Data::Xml::Dom::XmlDocument, UI::Notifications::{ToastNotification, ToastNotificationManager}, core::HSTRING};
+        let escape=|t:&str|t.replace('&',"&amp;").replace('<',"&lt;").replace('>',"&gt;").replace('"',"&quot;");
+        let audio=if mute {"<audio silent=\"true\"/>"} else {""};
+        let xml=format!("<toast><visual><binding template=\"ToastGeneric\"><text>Mercury</text><text>{}</text></binding></visual>{audio}</toast>",escape(&body));
+        let document=XmlDocument::new().map_err(|e|e.to_string())?;
+        document.LoadXml(&HSTRING::from(xml.as_str())).map_err(|e|e.to_string())?;
         let mut key=ptr::null_mut();
         let app=wide(OsStr::new(&format!("Software\\Classes\\AppUserModelId\\{APP_ID}")));
         unsafe{
             let status=RegCreateKeyExW(HKEY_CURRENT_USER,app.as_ptr(),0,ptr::null(),REG_OPTION_NON_VOLATILE,KEY_SET_VALUE,ptr::null(),&mut key,ptr::null_mut());
             if status!=0{return Err(std::io::Error::from_raw_os_error(status as i32).to_string())}
-            let name=wide(OsStr::new("DisplayName"));let value=wide(OsStr::new("Hermes"));
+            let name=wide(OsStr::new("DisplayName"));let value=wide(OsStr::new("Mercury"));
             let status=RegSetValueExW(key,name.as_ptr(),0,REG_SZ,value.as_ptr().cast(),(value.len()*2) as u32);
             RegCloseKey(key);
             if status!=0{return Err(std::io::Error::from_raw_os_error(status as i32).to_string())}
         }
         // A WinRT toast through the current `windows` crate (winrt-notification's windows 0.24
         // import library bound enclave APIs to vertdll.dll, which fails to load in a normal process).
-        use windows::{Data::Xml::Dom::XmlDocument, UI::Notifications::{ToastNotification, ToastNotificationManager}, core::HSTRING};
-        let escape=|t:&str|t.replace('&',"&amp;").replace('<',"&lt;").replace('>',"&gt;").replace('"',"&quot;");
-        let audio=if mute {"<audio silent=\"true\"/>"} else {""};
-        let xml=format!("<toast><visual><binding template=\"ToastGeneric\"><text>Hermes</text><text>{}</text></binding></visual>{audio}</toast>",escape(&body));
         let show=||->windows::core::Result<()>{
-            let document=XmlDocument::new()?;
-            document.LoadXml(&HSTRING::from(xml.as_str()))?;
             let toast=ToastNotification::CreateToastNotification(&document)?;
             ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_ID))?.Show(&toast)
         };
@@ -189,9 +201,9 @@ async fn deliver(body:&str,mute:bool)->Result<(),String>{
     // scopes. Only the owned Rust channels cross suspension points.
     let (send,auth)=async_channel::bounded(1);
     unsafe{
-        if NSBundle::mainBundle().bundleIdentifier().is_none(){return Err("Open the packaged Hermes app to send macOS notifications.".into());}
+        if NSBundle::mainBundle().bundleIdentifier().is_none(){return Err("Open the packaged Mercury app to send macOS notifications.".into());}
         let callback=RcBlock::new(move|granted:Bool,error:*mut NSError|{
-            let outcome=if let Some(err)=error.as_ref(){Err(err.localizedDescription().to_string())}else if granted.as_bool(){Ok(())}else{Err("Allow Hermes notifications in macOS System Settings.".into())};
+            let outcome=if let Some(err)=error.as_ref(){Err(err.localizedDescription().to_string())}else if granted.as_bool(){Ok(())}else{Err("Allow Mercury notifications in macOS System Settings.".into())};
             let _=send.try_send(outcome);
         });
         UNUserNotificationCenter::currentNotificationCenter().requestAuthorizationWithOptions_completionHandler(Options::Alert|Options::Sound,&callback);
@@ -200,10 +212,10 @@ async fn deliver(body:&str,mute:bool)->Result<(),String>{
     let (send,delivered)=async_channel::bounded(1);
     unsafe{
         let content=UNMutableNotificationContent::new();
-        content.setTitle(&NSString::from_str("Hermes"));content.setBody(&NSString::from_str(body));
+        content.setTitle(&NSString::from_str("Mercury"));content.setBody(&NSString::from_str(body));
         if !mute{content.setSound(Some(&UNNotificationSound::defaultSound()));}
         static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
-        let id=NSString::from_str(&format!("hermes.{}.{}",std::process::id(),NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed)));
+        let id=NSString::from_str(&format!("mercury.{}.{}",std::process::id(),NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed)));
         let request=UNNotificationRequest::requestWithIdentifier_content_trigger(&id,&content,None);
         let callback=RcBlock::new(move|error:*mut NSError|{let _=send.try_send(error.as_ref().map_or(Ok(()),|e|Err(e.localizedDescription().to_string())));});
         UNUserNotificationCenter::currentNotificationCenter().addNotificationRequest_withCompletionHandler(&request,Some(&callback));
@@ -216,11 +228,54 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_notification_uses_desktop_identity_and_server_timeout() {
+        use zbus::zvariant::Value;
+        for mute in [false, true] {
+            let (app, replaces, icon, title, body, actions, hints, timeout) = notification_payload("Response ready", mute);
+            assert_eq!((app, replaces, icon, title, body, timeout),
+                ("Mercury", 0, "io.github.itsflownium.mercury", "Mercury", "Response ready", -1));
+            assert!(actions.is_empty());
+            assert_eq!(hints["desktop-entry"], Value::from(icon));
+            assert_eq!(hints["suppress-sound"], Value::from(mute));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn native_notification_reports_a_missing_session_bus() {
+        // Only the child sees this impossible socket. Never contact the user's notification service.
+        const OFFLINE: &str = "unix:path=/dev/null/notifications";
+        if std::env::var("DBUS_SESSION_BUS_ADDRESS").as_deref() == Ok(OFFLINE) {
+            assert!(deliver("Response ready", true).await.is_err());
+            return;
+        }
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+            .env("DBUS_SESSION_BUS_ADDRESS", OFFLINE).output().unwrap();
+        assert!(child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+            "{}", String::from_utf8_lossy(&child.stderr));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn native_notification_rejects_invalid_xml_before_registration() {
+        assert!(deliver("Invalid XML character \u{1}", true).await.is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn native_notification_requires_the_app_bundle() {
+        assert_eq!(deliver("Response ready", true).await.unwrap_err(),
+            "Open the packaged Mercury app to send macOS notifications.");
+    }
+
     #[test]
     fn preferences_changed_in_another_window_apply_before_alerts_and_on_sync() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut first, _boot) = Hermes::new();
-            let (mut second, _boot) = Hermes::new();
+            let (mut first, _boot) = Mercury::new();
+            let (mut second, _boot) = Mercury::new();
             let complete = Message::Gateway(second.run_id, remote::Update::Event(json!({
                 "type":"message.complete", "payload":{"status":"complete"}
             })));
@@ -282,7 +337,7 @@ mod tests {
     #[test]
     fn alert_refresh_only_reads_preferences_for_current_unfocused_delivery_events() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             let path = app
                 .library
                 .as_ref()
@@ -368,7 +423,7 @@ mod tests {
     #[test]
     fn a_background_window_announces_only_this_connections_current_turn() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app,_boot)=crate::Hermes::new();
+            let (mut app,_boot)=crate::Mercury::new();
             app.run_id=4;
             app.chat.generation=12;
             app.notifications.focused=false;

@@ -1,5 +1,5 @@
 use crate::common::lock;
-use hermes_gateway_core::messaging::ConnectionFailure;
+use mercury_gateway_core::messaging::ConnectionFailure;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -94,11 +94,11 @@ pub(super) enum CallFailure {
 }
 
 /// The Bun runtime for the linked-device bridge. Mercury runs the bridge under Bun only;
-/// there is no Node fallback. An explicit `HERMES_BUN` wins, then `PATH`, then the standard
+/// there is no Node fallback. An explicit `MERCURY_BUN` wins, then `PATH`, then the standard
 /// per-user install locations (the desktop may be launched without a shell profile).
 fn bun_runtime() -> Option<PathBuf> {
     let name = if cfg!(windows) { "bun.exe" } else { "bun" };
-    if let Some(configured) = std::env::var_os("HERMES_BUN") {
+    if let Some(configured) = std::env::var_os("MERCURY_BUN").or_else(|| std::env::var_os("HERMES_BUN")) {
         let configured = PathBuf::from(configured);
         if configured.is_file() {
             return Some(configured);

@@ -3,7 +3,7 @@ use crate::{
     settings::{Settings, loopback},
 };
 use futures_util::TryStreamExt;
-use hermes_gateway_core::messaging::{
+use mercury_gateway_core::messaging::{
     ConnectionFailure, GatewayError, Ingress,
     runtime::{db, now},
 };
@@ -118,7 +118,7 @@ impl Api {
             .build()
             .map_err(|_| Failure::Configuration)?;
         let base = settings.api_origin().map_err(|_| Failure::Configuration)?;
-        let credential_binding = hermes_gateway_core::messaging::storage::key(
+        let credential_binding = mercury_gateway_core::messaging::storage::key(
             "slack-bot-credential",
             &credential.bot_token,
         )

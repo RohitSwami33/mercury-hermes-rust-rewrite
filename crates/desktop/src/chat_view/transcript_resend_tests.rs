@@ -9,7 +9,7 @@ fn image_submission_uses_only_the_selected_route_verdict() {
 
     crate::interaction_tests::isolated_ui_test(|| {
         tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             let library = app.library.as_ref().unwrap().clone();
             let root = library.root();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -27,9 +27,9 @@ fn image_submission_uses_only_the_selected_route_verdict() {
                 ..Default::default()
             };
             let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
-            let gateway = hermes_gateway::GatewayHost::bind(([127, 0, 0, 1], 0).into()).await.unwrap();
+            let gateway = mercury_gateway::GatewayHost::bind(([127, 0, 0, 1], 0).into()).await.unwrap();
             gateway.start_profile(
-                hermes_gateway::GatewayConfig::new(root, selected.clone()),
+                mercury_gateway::GatewayConfig::new(root, selected.clone()),
             ).await.unwrap();
             let conn = remote::Connection::new(root.to_owned(), remote::Route::Local, selected.clone());
             let image = ("image.png", &b"\x89PNG\r\n\x1a\n"[..]);
@@ -46,7 +46,7 @@ fn image_submission_uses_only_the_selected_route_verdict() {
             for (name, vision, (file_name, contents), previous, effective, fallback, blocked) in cases {
                 let routes = if fallback { json!([{"provider":"chat","model":"fallback"}]) } else { json!([]) };
                 let settings = json!({"fallback_providers": routes});
-                hermes_engine::settings::ProfileSettings::update(root, settings.as_object().unwrap()).unwrap();
+                mercury_engine::settings::ProfileSettings::update(root, settings.as_object().unwrap()).unwrap();
                 let created = conn.request("session.create", json!({})).await.unwrap();
                 let id = created["session_id"].as_str().unwrap().to_owned();
                 let session = library.session(&id).unwrap();
@@ -57,15 +57,15 @@ fn image_submission_uses_only_the_selected_route_verdict() {
                 app.current = Some(session.clone());
                 app.composer = text_editor::Content::with_text("Keep this draft");
                 app.draft_files = Default::default();
-                let file = hermes_engine::Attachment::capture_bytes(&session.directory, file_name.into(), contents).unwrap();
+                let file = mercury_engine::Attachment::capture_bytes(&session.directory, file_name.into(), contents).unwrap();
                 app.draft_files.replace(&session.directory, vec![file.clone()]).unwrap();
                 app.save_draft().unwrap();
 
                 app.config = selected.clone();
                 if let Some(previous) = previous { app.config.base_url = previous.into(); }
-                let source = hermes_engine::credentials::scope_for(&app.config.base_url, app.config.kind).unwrap();
+                let source = mercury_engine::credentials::scope_for(&app.config.base_url, app.config.kind).unwrap();
                 let endpoint = effective.unwrap_or(&app.config.base_url).to_owned();
-                let model = hermes_engine::models::Model {
+                let model = mercury_engine::models::Model {
                     id: app.config.model.clone(), supports_vision: vision, ..Default::default()
                 };
                 app.models = models::State::default();
@@ -114,11 +114,11 @@ fn image_submission_uses_only_the_selected_route_verdict() {
 #[test]
 fn paced_deltas_respect_utf16_offsets_and_correction_boundaries() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _) = Hermes::new();
-        app.history.turns.push(hermes_engine::Turn {
+        let (mut app, _) = Mercury::new();
+        app.history.turns.push(mercury_engine::Turn {
             message_times: vec![],
             prompt: "question".into(), context: String::new(), model: "fixture".into(),
-            attachments: vec![], entries: vec![], status: hermes_engine::Status::Running,
+            attachments: vec![], entries: vec![], status: mercury_engine::Status::Running,
         });
         app.rebuild_markdown();
         let chunk = |offset, text| json!({"payload":{"offset":offset,"text":text}});
@@ -135,7 +135,7 @@ fn paced_deltas_respect_utf16_offsets_and_correction_boundaries() {
 #[test]
 fn the_first_remote_session_list_can_request_certificate_trust() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let root = app.library.as_ref().unwrap().root().to_owned();
         let origin = "https://stock-gateway.example";
         app.connections.config.mode = crate::connections::Mode::Remote;
@@ -156,7 +156,7 @@ fn the_first_remote_session_list_can_request_certificate_trust() {
 #[test]
 fn stock_profile_selection_keeps_sibling_connections_until_the_sign_in_changes() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _) = Hermes::new();
+        let (mut app, _) = Mercury::new();
         let root = app.library.as_ref().unwrap().root().to_owned();
         let base = "https://cloud.example";
         let other = "https://unrelated.example";
@@ -212,7 +212,7 @@ fn stock_chat_lists_use_local_search_and_report_errors_after_connecting() {
                     }));
                 axum::serve(listener, router).await.unwrap();
             });
-            let (mut app, _) = Hermes::new();
+            let (mut app, _) = Mercury::new();
             app.banner = None;
             let _ = app.gateway_update(remote::Update::Listed(Err("Local listing failed".into())));
             assert_eq!(app.banner.take().unwrap().text, "Local listing failed");
@@ -292,7 +292,7 @@ fn a_listing_that_omits_the_chat_on_screen_leaves_its_row_alone() {
                     }));
                 axum::serve(listener, router).await.unwrap();
             });
-            let (mut app, _) = Hermes::new();
+            let (mut app, _) = Mercury::new();
             let root = app.library.as_ref().unwrap().root().to_owned();
             gateway_oauth::save_stock_fixture_login(&root, &origin);
             app.connections.config.mode = connections::Mode::Remote;
@@ -342,7 +342,7 @@ fn a_listing_that_omits_the_chat_on_screen_leaves_its_row_alone() {
 #[test]
 fn reply_pause_events_follow_the_gateway_and_drop_with_the_chat() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let event = |kind: &str, payload: Value| remote::Update::Event(json!({"type": kind, "payload": payload, "execution_generation": 1}));
         let _ = app.gateway_update(event("message.complete", json!({"status": "interrupted"})));
         assert!(!app.chat.pause.active(), "a real stop is not a pause");
@@ -355,7 +355,7 @@ fn reply_pause_events_follow_the_gateway_and_drop_with_the_chat() {
         app.chat.pause.completed(true, Some(1));
         app.chat.ready = false;
         let _ = app.submit_gateway_prompt("held".into(), false);
-        let waiting = |app: &Hermes| app.banner.as_ref().is_some_and(|banner| banner.text.contains("Wait for the chat to connect"));
+        let waiting = |app: &Mercury| app.banner.as_ref().is_some_and(|banner| banner.text.contains("Wait for the chat to connect"));
         assert!(!waiting(&app), "a paused chat holds the send");
         app.chat.pause = Default::default();
         let _ = app.submit_gateway_prompt("early".into(), false);
@@ -378,10 +378,10 @@ fn reply_pause_events_follow_the_gateway_and_drop_with_the_chat() {
         let _ = app.gateway_update(remote::Update::Offline("gone".into()));
         assert!(app.chat.pending.is_none());
 
-        let group = hermes_library::RosterAudience::Group { group_id: "g1".into() };
+        let group = mercury_library::RosterAudience::Group { group_id: "g1".into() };
         app.open_gateway_chat(summary.clone());
         app.chat.pause.completed(true, Some(1));
-        app.open_remote_roster(hermes_library::SessionSummary { id: "group-chat".into(), roster_audience: Some(group.clone()), ..summary });
+        app.open_remote_roster(mercury_library::SessionSummary { id: "group-chat".into(), roster_audience: Some(group.clone()), ..summary });
         assert_eq!(app.chat.roster_audience, Some(group));
         assert!(!app.chat.pause.active());
         app.chat.pause.completed(true, Some(1));
@@ -394,16 +394,16 @@ fn reply_pause_events_follow_the_gateway_and_drop_with_the_chat() {
 #[test]
 fn a_late_completion_cannot_settle_the_next_turn() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         app.chat.generation = 7;
         app.running = true;
-        app.history.turns.push(hermes_engine::Turn { message_times: vec![],
+        app.history.turns.push(mercury_engine::Turn { message_times: vec![],
             prompt: "next prompt".into(),
             context: String::new(),
             model: "fixture".into(),
             attachments: vec![],
             entries: vec![],
-            status: hermes_engine::Status::Running,
+            status: mercury_engine::Status::Running,
         });
         let verdict = |generation, status, text| remote::Update::Event(json!({
             "type": "message.complete",
@@ -411,22 +411,22 @@ fn a_late_completion_cannot_settle_the_next_turn() {
             "payload": { "status": status, "text": text, "error": text },
         }));
         let _ = app.gateway_update(verdict(json!(6), "error", "old turn failed"));
-        assert_eq!(app.history.turns[0].status, hermes_engine::Status::Running);
+        assert_eq!(app.history.turns[0].status, mercury_engine::Status::Running);
         assert!(app.chat.terminal_status.is_none());
 
         let _ = app.gateway_update(verdict(json!(8), "complete", "a newer reply"));
-        assert_eq!(app.history.turns[0].status, hermes_engine::Status::Running);
-        assert_eq!(app.chat.terminal_status, Some((8, hermes_engine::Status::Complete)));
+        assert_eq!(app.history.turns[0].status, mercury_engine::Status::Running);
+        assert_eq!(app.chat.terminal_status, Some((8, mercury_engine::Status::Complete)));
 
         let _ = app.gateway_update(verdict(json!(7), "complete", "HTTP 200 OK"));
-        assert_eq!(app.history.turns[0].status, hermes_engine::Status::Complete);
-        assert_eq!(app.chat.terminal_status, Some((8, hermes_engine::Status::Complete)));
+        assert_eq!(app.history.turns[0].status, mercury_engine::Status::Complete);
+        assert_eq!(app.chat.terminal_status, Some((8, mercury_engine::Status::Complete)));
 
         // Older gateways may omit the execution generation on a terminal frame.
         app.chat.generation = 9;
         let _ = app.gateway_update(verdict(Value::Null, "interrupted", ""));
-        assert_eq!(app.history.turns[0].status, hermes_engine::Status::Interrupted);
-        assert_eq!(app.chat.terminal_status, Some((9, hermes_engine::Status::Interrupted)));
+        assert_eq!(app.history.turns[0].status, mercury_engine::Status::Interrupted);
+        assert_eq!(app.chat.terminal_status, Some((9, mercury_engine::Status::Interrupted)));
     });
 }
 
@@ -434,10 +434,10 @@ fn a_late_completion_cannot_settle_the_next_turn() {
 fn resends_the_original_prompt_and_preserves_the_composer() {
     crate::interaction_tests::isolated_ui_test(|| {
         tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             let root = app.library.as_ref().unwrap().root().to_owned();
             let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
-            let gateway = hermes_gateway::Gateway::start(hermes_gateway::GatewayConfig::new(&root, config.clone())).await.unwrap();
+            let gateway = mercury_gateway::Gateway::start(mercury_gateway::GatewayConfig::new(&root, config.clone())).await.unwrap();
             let origin = gateway.http_url();
             connections::save_test_token(&root, &origin, gateway.token()).unwrap();
             let route = remote::Route::remote(&root, &origin, "").unwrap();
@@ -454,9 +454,9 @@ fn resends_the_original_prompt_and_preserves_the_composer() {
             app.chat.ready = true;
 
             let prompt = "Repeat the prompt from the transcript";
-            app.history.turns.push(hermes_engine::Turn { message_times: vec![],
+            app.history.turns.push(mercury_engine::Turn { message_times: vec![],
                 attachments: Vec::new(), prompt: prompt.into(), context: String::new(),
-                model: "fixture".into(), entries: Vec::new(), status: hermes_engine::Status::Complete,
+                model: "fixture".into(), entries: Vec::new(), status: mercury_engine::Status::Complete,
             });
             app.composer = text_editor::Content::with_text(prompt);
             let task = app.update(Message::Resend(app.run_id, 0));

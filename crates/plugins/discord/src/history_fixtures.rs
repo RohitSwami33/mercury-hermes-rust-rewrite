@@ -131,7 +131,7 @@ async fn discord_history_exposes_only_delivered_turns_from_the_requesters_exact_
     );
     assert_eq!(presentation["allowed_mentions"]["parse"], json!([]));
     assert_eq!(model.requests().len(), 3);
-    let db = hermes_engine::db::open(root.path()).unwrap();
+    let db = mercury_engine::db::open(root.path()).unwrap();
     let outcome: String = db
         .query_row(
             "SELECT outcome FROM messaging_native_invocations WHERE event=?1",

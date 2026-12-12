@@ -9,7 +9,7 @@ use crate::{
     outbound,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use hermes_gateway_core::messaging::{
+use mercury_gateway_core::messaging::{
     AdapterFuture, ConnectionFailure, DeliveryBody, DeliveryResult, GatewayError, Ingress,
     ProviderDeliveryState, Room, RoomKind, SendAttempt,
     runtime::{db, now},
@@ -247,7 +247,7 @@ fn pending(ingress: &Ingress) -> Result<Vec<Value>, GatewayError> {
     })?;
     rows.into_iter()
         .map(|sealed| {
-            let plain = db(hermes_engine::secret::unseal(&sealed))?;
+            let plain = db(mercury_engine::secret::unseal(&sealed))?;
             serde_json::from_str(&plain).map_err(|_| GatewayError::Invalid)
         })
         .collect()
@@ -284,7 +284,7 @@ async fn handoff(
     }
     let digest = db(storage::key("linked-handoff", updates))?;
     let json = db(serde_json::to_string(data).map_err(anyhow::Error::from))?;
-    let sealed = db(hermes_engine::secret::seal(ingress.root(), &json))?;
+    let sealed = db(mercury_engine::secret::seal(ingress.root(), &json))?;
     let (saved,complete) = ingress.checked_admission(|_| db(ingress.storage().write(|tx| {
         tx.execute("INSERT OR IGNORE INTO messaging_whatsapp_linked_handoffs(connection,envelope,digest,body)
                     VALUES(?1,?2,?3,?4)",params![ingress.connection_name(),id,digest,sealed])?;

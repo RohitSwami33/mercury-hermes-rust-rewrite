@@ -1,10 +1,10 @@
 //! Native Scheduled jobs overlay, projected from stock 0284ce17 app/cron.
-//! The in-app ticker serves this native profile while Hermes is open. External
+//! The in-app ticker serves this native profile while Mercury is open. External
 //! delivery, blueprints, scripts and monitor jobs remain outside this port.
 use crate::appearance::text;
 use crate::ui;
 use chrono::Utc;
-use hermes_engine::{
+use mercury_engine::{
     Config,
     cron::{self, Draft, Job, Run, Store},
 };
@@ -407,7 +407,7 @@ impl Scheduled {
                     ..Draft::default()
                 };
                 if let Some(profile) = &self.profile
-                    && let Ok(settings) = hermes_engine::settings::ProfileSettings::load(profile)
+                    && let Ok(settings) = mercury_engine::settings::ProfileSettings::load(profile)
                     && !settings.timezone.is_empty()
                 {
                     draft.timezone = settings.timezone;
@@ -754,7 +754,7 @@ impl Scheduled {
                 } else {
                     "No scheduled jobs yet"
                 };
-                container(column![text(title).size(14),text(if query.is_empty(){"Schedule a prompt to run on a cron expression. Hermes will run it and deliver results to the destination you pick."}else{"Try a broader search query."}).size(12).style(muted)].spacing(7).max_width(400)).center_x(Fill).center_y(Fill).padding(24).height(Fill).into()
+                container(column![text(title).size(14),text(if query.is_empty(){"Schedule a prompt to run on a cron expression. Mercury will run it and deliver results to the destination you pick."}else{"Try a broader search query."}).size(12).style(muted)].spacing(7).max_width(400)).center_x(Fill).center_y(Fill).padding(24).height(Fill).into()
             };
             row![scrollable(list).width(208).height(Fill), detail]
                 .spacing(20)
@@ -1251,7 +1251,7 @@ fn delivery_label(deliver: &str) -> &str {
 #[cfg(test)]
 mod trigger_tests {
     use super::*;
-    use hermes_engine::cron::Outcome;
+    use mercury_engine::cron::Outcome;
     use iced::futures::StreamExt;
     use serde_json::json;
 

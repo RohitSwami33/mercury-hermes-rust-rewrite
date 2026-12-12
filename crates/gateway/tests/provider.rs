@@ -1,8 +1,8 @@
 mod support;
 
 use axum::response::IntoResponse;
-use hermes_engine::Config;
-use hermes_gateway::{
+use mercury_engine::Config;
+use mercury_gateway::{
     Gateway, GatewayConfig,
     client::{ClientError, ClientOptions, GatewayClient},
 };
@@ -89,7 +89,7 @@ impl Drop for Process {
 
 fn launch(root: &Path, cert: &Path, key: &Path) -> Process {
     Process(
-        Command::new(env!("CARGO_BIN_EXE_hermes-gateway"))
+        Command::new(env!("CARGO_BIN_EXE_mercury-gateway"))
             .args([
                 "gateway",
                 "run",
@@ -106,12 +106,12 @@ fn launch(root: &Path, cert: &Path, key: &Path) -> Process {
             .arg(key)
             .arg("--data-dir")
             .arg(root)
-            .env("HERMES_RUST_BASE_URL", "http://127.0.0.1:1/v1")
-            .env("HERMES_RUST_MODEL", "environment-model")
-            .env("HERMES_RUST_API_KEY", "environment-key")
-            .env("HERMES_DASHBOARD_SESSION_TOKEN", DEPLOYMENT)
-            .env_remove("HERMES_DASHBOARD_PUBLIC_URL")
-            .env_remove("HERMES_DASHBOARD_BASIC_AUTH_USERNAME")
+            .env("MERCURY_BASE_URL", "http://127.0.0.1:1/v1")
+            .env("MERCURY_MODEL", "environment-model")
+            .env("MERCURY_API_KEY", "environment-key")
+            .env("MERCURY_DASHBOARD_SESSION_TOKEN", DEPLOYMENT)
+            .env_remove("MERCURY_DASHBOARD_PUBLIC_URL")
+            .env_remove("MERCURY_DASHBOARD_BASIC_AUTH_USERNAME")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -413,7 +413,7 @@ impl FakeProvider {
 
 #[tokio::test]
 async fn the_next_turn_uses_the_provider_saved_over_the_gateway_rpc() {
-    use hermes_gateway::client::ClientMessage;
+    use mercury_gateway::client::ClientMessage;
 
     let provider = FakeProvider::start().await;
     let dir = TempDir::new().unwrap();
@@ -499,7 +499,7 @@ async fn the_next_turn_uses_the_provider_saved_over_the_gateway_rpc() {
 
 #[tokio::test]
 async fn opencode_go_remote_inference_sends_the_session_and_bare_model() {
-    use hermes_gateway::client::ClientMessage;
+    use mercury_gateway::client::ClientMessage;
 
     let provider = FakeProvider::start().await;
     let dir = TempDir::new().unwrap();
@@ -571,7 +571,7 @@ async fn opencode_go_remote_inference_sends_the_session_and_bare_model() {
 
 #[tokio::test]
 async fn opencode_go_remote_native_protocol_routes_to_responses() {
-    use hermes_gateway::client::ClientMessage;
+    use mercury_gateway::client::ClientMessage;
 
     let provider = FakeProvider::start().await;
     let dir = TempDir::new().unwrap();
@@ -692,11 +692,11 @@ async fn provider_set_accepts_commandcode_with_native_route_and_zdr() {
 
 #[tokio::test]
 async fn commandcode_remote_turn_sends_zdr_bearer_and_route() {
-    use hermes_gateway::client::ClientMessage;
+    use mercury_gateway::client::ClientMessage;
     let provider = FakeProvider::start().await;
     let dir = TempDir::new().unwrap();
     let mut config = provider_config();
-    config.kind = hermes_engine::ProviderKind::CommandCode;
+    config.kind = mercury_engine::ProviderKind::CommandCode;
     config.commandcode_env_zdr = Some(false);
     let gateway = Gateway::start(GatewayConfig::new(dir.path(), config))
         .await

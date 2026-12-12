@@ -1,4 +1,4 @@
-//! Stock Reliquary memory plugin for Hermes profiles.
+//! Stock Reliquary memory plugin for Mercury profiles.
 // Isolated package tests, including cargo-mutants, must exercise the native adapter.
 #![cfg(any(feature = "native", test))]
 
@@ -9,6 +9,7 @@ mod query;
 mod storage;
 mod switchboard;
 
+pub use storage::relocate_native_profile;
 pub use switchboard::{
     EmbeddingNormalization, HostedEmbeddingSettings, HostedModelRoute, HostedSwitchboardConfig,
     ModelSlot, save_switchboard_config, switchboard_config,
@@ -18,8 +19,8 @@ pub use memory::copied_turn_payload;
 pub use query::ContextHistory;
 pub use reliquary_memory::{
     GovernedClient, GovernedClientSession, GovernedContextId, GovernedContextOperation,
-    GovernedRelOperation, GovernedRelTarget, GovernedSourceIdentity, HermesCopiedMessage,
-    HermesCopiedRole, HostHandoffKey, MemoryContextDeliveryOutcome, MemoryContextFollowUp,
+    GovernedRelOperation, GovernedRelTarget, GovernedSourceIdentity, HermesCopiedMessage as CopiedMessage,
+    HermesCopiedRole as CopiedRole, HostHandoffKey, MemoryContextDeliveryOutcome, MemoryContextFollowUp,
     MemoryContextProjection, MemoryDeliveryOperation, OwnerId, ProductError, ProductErrorKind,
 };
 
@@ -36,7 +37,7 @@ pub use reliquary_memory::{
 pub use storage::enrolled_fixture_rel;
 
 use anyhow::Result;
-use hermes_library::{
+use mercury_library::{
     Library,
     memory_plugin::{MemoryPlugin, MemoryStore},
 };

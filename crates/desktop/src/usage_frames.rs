@@ -21,7 +21,7 @@
 //! The open day has one slot in the journal and every window merges its own new counts into it, so two
 //! windows of one profile report the day as one package. A window that restored the slot adds only what
 //! it measured on top of it, and the slot is frozen once when the day rolls over.
-use super::{Hermes, Message};
+use super::{Mercury, Message};
 use chrono::{DateTime, Duration as Chrono, NaiveDate, SecondsFormat, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -597,7 +597,7 @@ pub(super) enum Action {
 
 /// Only while this profile shares, and only for the main window: the HUD, quick entry and pet windows
 /// are not the foreground desktop the histogram describes.
-pub(super) fn subscription(app: &Hermes) -> iced::Subscription<Message> {
+pub(super) fn subscription(app: &Mercury) -> iced::Subscription<Message> {
     if !app.usage_stats.sharing() {
         return iced::Subscription::none();
     }
@@ -621,7 +621,7 @@ pub(super) async fn post(scope: &Path, day: &Day, attempt: &str, url: &str, now:
     super::usage_stats::send(url, &body).await
 }
 
-pub(super) fn update(app: &mut Hermes, action: Action) -> iced::Task<Message> {
+pub(super) fn update(app: &mut Mercury, action: Action) -> iced::Task<Message> {
     let now = Utc::now();
     match action {
         Action::Frame { window, started, seen } => {
@@ -909,7 +909,7 @@ mod tests {
             "name": METRIC, "type": "counter",
             "dimensions": { "frame_bucket": "none", "visible_minutes_bucket": "5m_to_30m" }, "value": 1,
         }]));
-        if let Ok(path) = std::env::var("HERMES_USAGE_FRAMES_NONE_OUT") { std::fs::write(path, clean.to_string()).unwrap(); }
+        if let Ok(path) = std::env::var("MERCURY_USAGE_FRAMES_NONE_OUT") { std::fs::write(path, clean.to_string()).unwrap(); }
 
         assert!(package(&install_id(), &mine("2026-12-05", 0, &[]), at("2026-12-06T01:00:00Z")).is_none());
     }
@@ -927,13 +927,13 @@ mod tests {
         }
         assert_eq!(body["install_id"], install_id());
         assert_eq!(body["resource"], super::super::usage_stats::resource());
-        if let Ok(path) = std::env::var("HERMES_USAGE_FRAMES_OUT") { std::fs::write(path, body.to_string()).unwrap(); }
+        if let Ok(path) = std::env::var("MERCURY_USAGE_FRAMES_OUT") { std::fs::write(path, body.to_string()).unwrap(); }
     }
 
     #[test]
     fn only_a_redraw_of_the_main_window_counts_as_one_of_this_desktops_frames() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _) = Hermes::new();
+            let (mut app, _) = Mercury::new();
             let file = crate::usage_stats::path().unwrap();
             crate::usage_stats::change_saved(&file, |saved| saved.answer = Some(crate::usage_stats::Answer::Shared)).unwrap();
             app.usage_stats.refresh_consent();
@@ -1227,7 +1227,7 @@ mod tests {
     #[test]
     fn reload_follows_the_profiles_saved_answer() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _) = Hermes::new();
+            let (mut app, _) = Mercury::new();
             let file = crate::usage_stats::path().unwrap();
             crate::usage_stats::change_saved(&file, |saved| saved.answer = Some(crate::usage_stats::Answer::Shared)).unwrap();
             app.usage_frames.reload();
@@ -1241,7 +1241,7 @@ mod tests {
     #[test]
     fn only_a_sharing_profile_subscribes_to_frames() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _) = Hermes::new();
+            let (mut app, _) = Mercury::new();
             let file = crate::usage_stats::path().unwrap();
             crate::usage_stats::change_saved(&file, |saved| saved.answer = Some(crate::usage_stats::Answer::Declined)).unwrap();
             app.usage_stats.refresh_consent();
@@ -1255,7 +1255,7 @@ mod tests {
     #[test]
     fn the_minute_beat_credits_a_visible_window_and_asks_again_for_a_minimized_one() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _) = Hermes::new();
+            let (mut app, _) = Mercury::new();
             let file = crate::usage_stats::path().unwrap();
             crate::usage_stats::change_saved(&file, |saved| saved.answer = Some(crate::usage_stats::Answer::Shared)).unwrap();
             app.usage_stats.refresh_consent();
@@ -1278,7 +1278,7 @@ mod tests {
     #[test]
     fn a_finished_day_is_not_delivered_from_a_test_build() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _) = Hermes::new();
+            let (mut app, _) = Mercury::new();
             let file = crate::usage_stats::path().unwrap();
             crate::usage_stats::change_saved(&file, |saved| saved.answer = Some(crate::usage_stats::Answer::Shared)).unwrap();
             app.usage_stats.refresh_consent();
@@ -1293,7 +1293,7 @@ mod tests {
     #[test]
     fn closing_a_minimized_window_credits_no_visible_time() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _) = Hermes::new();
+            let (mut app, _) = Mercury::new();
             let file = crate::usage_stats::path().unwrap();
             crate::usage_stats::change_saved(&file, |saved| saved.answer = Some(crate::usage_stats::Answer::Shared)).unwrap();
             app.usage_stats.refresh_consent();

@@ -1,6 +1,6 @@
 //! A terminal client for the same turn engine used by the native window.
 use anyhow::{Result, ensure};
-use hermes_engine::{CancellationToken, Config, Entry, Event, Session, Status};
+use mercury_engine::{CancellationToken, Config, Entry, Event, Session, Status};
 use std::io::{self, Write};
 
 #[tokio::main]

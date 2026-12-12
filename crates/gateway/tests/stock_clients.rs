@@ -2,9 +2,9 @@ mod support;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::{SinkExt, StreamExt};
-use hermes_engine::{Config, Entry, History, Status, Turn};
-use hermes_gateway::{Gateway, GatewayConfig, RunningGateway};
-use hermes_library::Library;
+use mercury_engine::{Config, Entry, History, Status, Turn};
+use mercury_gateway::{Gateway, GatewayConfig, RunningGateway};
+use mercury_library::Library;
 use reqwest::{Client, Response, StatusCode, header};
 use serde_json::{Value, json};
 use std::{
@@ -20,8 +20,8 @@ use tokio_tungstenite::{
     tungstenite::{Error, Message, client::IntoClientRequest},
 };
 
-const HOST: &str = "hermes.example.test";
-const ORIGIN: &str = "https://hermes.example.test";
+const HOST: &str = "mercury.example.test";
+const ORIGIN: &str = "https://mercury.example.test";
 const TOKEN: &str = "integration-fixture-deployment-token-0123456789";
 const PASSWORD: &str = "fixture password";
 const PASSWORD_HASH: &str =
@@ -41,7 +41,7 @@ async fn value(response: Response) -> Value {
 
 async fn password_gateway(home: &Path) -> RunningGateway {
     fs::write(home.join("config.yaml"), format!(
-        "webapp:\n  public_url: {ORIGIN}/hermes\ndashboard:\n  basic_auth:\n    username: fixture\n    password_hash: {PASSWORD_HASH}\n",
+        "webapp:\n  public_url: {ORIGIN}/mercury\ndashboard:\n  basic_auth:\n    username: fixture\n    password_hash: {PASSWORD_HASH}\n",
     )).unwrap();
     Gateway::start(GatewayConfig::new(home, Config::from_env()))
         .await
@@ -76,7 +76,7 @@ fn provision_password(
     shadow: Option<&str>,
 ) -> std::process::Output {
     use std::io::Write;
-    let mut command = Command::new(env!("CARGO_BIN_EXE_hermes-gateway"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mercury-gateway"));
     command
         .args(["gateway", "password", "--data-dir"])
         .arg(home)
@@ -85,7 +85,7 @@ fn provision_password(
         command.args(["--username", name]);
     }
     for key in ["USERNAME", "PASSWORD", "PASSWORD_HASH"] {
-        command.env_remove(format!("HERMES_DASHBOARD_BASIC_AUTH_{key}"));
+        command.env_remove(format!("MERCURY_DASHBOARD_BASIC_AUTH_{key}"));
     }
     if let Some(key) = shadow {
         command.env(key, "override-fixture");
@@ -116,7 +116,7 @@ async fn cli_provisions_and_rotates_only_the_selected_published_password() {
     let path = home.path().join("config.yaml");
     fs::write(
         &path,
-        format!("webapp:\n  public_url: {ORIGIN}/hermes\nother: keep\n"),
+        format!("webapp:\n  public_url: {ORIGIN}/mercury\nother: keep\n"),
     )
     .unwrap();
     let start = || Gateway::start(GatewayConfig::new(home.path(), Config::from_env()));
@@ -147,9 +147,9 @@ async fn cli_provisions_and_rotates_only_the_selected_published_password() {
     gateway.shutdown().await.unwrap();
     let before = fs::read(&path).unwrap();
     let key = if cfg!(windows) {
-        "hermes_dashboard_basic_auth_password"
+        "mercury_dashboard_basic_auth_password"
     } else {
-        "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD"
+        "MERCURY_DASHBOARD_BASIC_AUTH_PASSWORD"
     };
     assert!(
         !provision_password(home.path(), None, new, Some(key))
@@ -178,7 +178,7 @@ async fn cli_provisions_and_rotates_only_the_selected_published_password() {
     );
     gateway.shutdown().await.unwrap();
 
-    let shared = hermes_gateway::GatewayHost::bind("127.0.0.1:0".parse().unwrap())
+    let shared = mercury_gateway::GatewayHost::bind("127.0.0.1:0".parse().unwrap())
         .await
         .unwrap();
     let mounted = shared
@@ -256,10 +256,10 @@ async fn published_password_login_and_tickets_are_bound_to_profile_purpose_and_a
         .await
         .unwrap();
     let cookie_header = login.headers()[header::SET_COOKIE].to_str().unwrap();
-    assert!(cookie_header.contains("Path=/hermes"));
+    assert!(cookie_header.contains("Path=/mercury"));
     assert!(cookie_header.contains("Secure; HttpOnly; SameSite=Lax"));
     let login_cookie = cookie(&login);
-    assert_eq!(value(login).await["next"], "/hermes/");
+    assert_eq!(value(login).await["next"], "/mercury/");
 
     let identity = value(
         client
@@ -460,8 +460,8 @@ async fn stock_history_pages_are_read_only_and_use_canonical_rows() {
             },
         ],
     });
-    hermes_engine::restore_conversation(&summary.directory, serde_json::to_value(&history).unwrap()).unwrap();
-    let original = hermes_engine::conversation_json(&summary.directory).unwrap();
+    mercury_engine::restore_conversation(&summary.directory, serde_json::to_value(&history).unwrap()).unwrap();
+    let original = mercury_engine::conversation_json(&summary.directory).unwrap();
     let gateway = Gateway::start(GatewayConfig::new(home.path(), Config::from_env()))
         .await
         .unwrap();
@@ -562,7 +562,7 @@ async fn stock_history_pages_are_read_only_and_use_canonical_rows() {
             .status(),
         StatusCode::NOT_FOUND
     );
-    assert_eq!(hermes_engine::conversation_json(&summary.directory).unwrap(), original);
+    assert_eq!(mercury_engine::conversation_json(&summary.directory).unwrap(), original);
 
     let ticket = value(
         client
@@ -728,7 +728,7 @@ async fn published_deployment_token_authenticates_stock_desktop_and_tickets() {
     let root = home.path();
     fs::write(root.join("token.fixture"), format!("\u{feff}{TOKEN}\n")).unwrap();
     let _process = Process(
-        Command::new(env!("CARGO_BIN_EXE_hermes-gateway"))
+        Command::new(env!("CARGO_BIN_EXE_mercury-gateway"))
             .args([
                 "gateway",
                 "run",
@@ -738,12 +738,12 @@ async fn published_deployment_token_authenticates_stock_desktop_and_tickets() {
                 "--data-dir",
             ])
             .arg(root)
-            .env("HERMES_DASHBOARD_PUBLIC_URL", ORIGIN)
+            .env("MERCURY_DASHBOARD_PUBLIC_URL", ORIGIN)
             .env(
-                "HERMES_DASHBOARD_SESSION_TOKEN",
+                "MERCURY_DASHBOARD_SESSION_TOKEN",
                 format!("file:{}", root.join("token.fixture").display()),
             )
-            .env_remove("HERMES_DASHBOARD_BASIC_AUTH_USERNAME")
+            .env_remove("MERCURY_DASHBOARD_BASIC_AUTH_USERNAME")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .spawn()

@@ -6,10 +6,10 @@ mod skills;
 mod telegram;
 mod password;
 
-use super::{discover, serve_control, transport};
+use super::{default_dir, discover, migration::existing_dir, serve_control, transport};
 use crate::{Gateway, GatewayConfig, GatewayHost, TlsConfig};
 use anyhow::{Context, Result, bail, ensure};
-use hermes_engine::{Config, Session};
+use mercury_engine::Config;
 use std::{
     fs::{self, OpenOptions},
     io::Write,
@@ -28,9 +28,9 @@ pub fn dispatch_role() -> Option<i32> {
     #[cfg(feature = "reliquary")]
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "--licenses") {
         println!("{}", include_str!("../../../../RELIQUARY-NOTICE"));
-        return Some(hermes_engine::herdr::dispatch_role().unwrap_or(0));
+        return Some(mercury_engine::herdr::dispatch_role().unwrap_or(0));
     }
-    hermes_engine::herdr::dispatch_role()
+    mercury_engine::herdr::dispatch_role()
 }
 
 pub async fn serve(
@@ -81,6 +81,10 @@ pub async fn serve(
         match arg.as_str() {
             "--ephemeral-token" => ephemeral = true,
             "--hosted-rooms" => hosted_rooms = true,
+            "--version" | "-V" => {
+                println!("mercury-gateway {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
             "--bound-provider-env" => bound_provider = true,
             "--port" => {
                 port = args
@@ -119,10 +123,10 @@ pub async fn serve(
             }
             "--help" | "-h" => {
                 println!(
-                    "Hermes Rust gateway\n\nUsage: hermes-gateway [--host 127.0.0.1] [--port 8765] [--data-dir PATH] [--token-file PATH] [--allow-remote --tls-cert PATH --tls-key PATH] [--hosted-rooms]\n       hermes-gateway client --url URL [--token TOKEN] [--token-file PATH] [--tls-ca PATH | --accept-cert] [--method NAME] [--params JSON]\n\nProvider: HERMES_RUST_BASE_URL, HERMES_RUST_MODEL, HERMES_RUST_API_KEY\nSet HERMES_RUST_PROVIDER_KIND=cliproxyapi for a CLIProxyAPI endpoint. Optional settings use HERMES_RUST_CLIPROXYAPI_SETTINGS JSON.\nAuthentication: HERMES_RUST_GATEWAY_TOKEN or a private generated token file\nRemote mode: --allow-remote requires a non-loopback --host, --tls-cert, --tls-key, and HERMES_DASHBOARD_SESSION_TOKEN or dashboard basic auth\nClient token: HERMES_DASHBOARD_SESSION_TOKEN or HERMES_GATEWAY_TOKEN\nHosted rooms require --hosted-rooms.\nSupports a documented subset of Hermes' legacy and hermes-gateway-v1 WebSocket protocols.\nUse rpc.discover for the supported method list.\nUse hermes-gateway gateway skills --help for managed skill reviews.\nUse hermes-gateway gateway telegram --help for headless Telegram.\nUse gateway password --help for published sign-in.\nUse gateway status for private readiness and gateway drain to settle work before restart. Ctrl-C or SIGTERM shuts down immediately."
+                    "Mercury gateway\n\nUsage: mercury-gateway [--host 127.0.0.1] [--port 8765] [--data-dir PATH] [--token-file PATH] [--allow-remote --tls-cert PATH --tls-key PATH] [--hosted-rooms]\n       mercury-gateway client --url URL [--token TOKEN] [--token-file PATH] [--tls-ca PATH | --accept-cert] [--method NAME] [--params JSON]\n\nProvider: MERCURY_BASE_URL, MERCURY_MODEL, MERCURY_API_KEY\nSet MERCURY_PROVIDER_KIND=cliproxyapi for a CLIProxyAPI endpoint. Optional settings use MERCURY_CLIPROXYAPI_SETTINGS JSON.\nAuthentication: MERCURY_GATEWAY_SERVER_TOKEN or a private generated token file\nRemote mode: --allow-remote requires a non-loopback --host, --tls-cert, --tls-key, and MERCURY_DASHBOARD_SESSION_TOKEN or dashboard basic auth\nClient token: MERCURY_DASHBOARD_SESSION_TOKEN or MERCURY_GATEWAY_TOKEN\nHosted rooms require --hosted-rooms.\nSupports a documented subset of the upstream legacy and hermes-gateway-v1 WebSocket protocols.\nUse rpc.discover for the supported method list.\nUse mercury-gateway gateway skills --help for managed skill reviews.\nUse mercury-gateway gateway telegram --help for headless Telegram.\nUse mercury-gateway gateway password --help for published sign-in.\nUse mercury-gateway gateway status for private readiness and mercury-gateway gateway drain to settle work before restart. Ctrl-C or SIGTERM shuts down immediately."
                 );
                 println!(
-                    "\nUse hermes-gateway [gateway] chat --help for terminal chat.\nUse hermes-gateway [gateway] admin --help for owner administration."
+                    "\nUse mercury-gateway [gateway] chat --help for terminal chat.\nUse mercury-gateway [gateway] admin --help for owner administration."
                 );
                 return Ok(());
             }
@@ -142,9 +146,10 @@ pub async fn serve(
         host.is_loopback() || tls.is_some(),
         "Remote mode requires --tls-cert and --tls-key"
     );
+    mercury_engine::environment::validate_provider()?;
     let root = match root {
         Some(root) => root,
-        None => Session::default_dir()?,
+        None => default_dir().await?,
     };
     fs::create_dir_all(&root).context("Could not create the data directory")?;
     let root = fs::canonicalize(&root)?;
@@ -163,25 +168,24 @@ pub async fn serve(
     config.tls = tls;
     let token_path = if ephemeral {
         None
-    } else if let Ok(token) = std::env::var("HERMES_RUST_GATEWAY_TOKEN") {
-        ensure!(
-            !token.is_empty(),
-            "HERMES_RUST_GATEWAY_TOKEN must not be empty"
-        );
+    } else if let Some(file) = token_file {
+        config.token = read_or_create_token(&file)?;
+        Some(file)
+    } else if let Some(token) = mercury_engine::environment::nonempty("MERCURY_GATEWAY_SERVER_TOKEN")? {
         config.token = token;
         None
     } else {
-        let file = token_file.unwrap_or_else(|| root.join("gateway.token"));
+        let file = root.join("gateway.token");
         config.token = read_or_create_token(&file)?;
         Some(file)
     };
     let control = transport::Listener::bind(&root)?;
     let profile = super::profile_id(&root)?;
-    let name = hermes_library::profiles::name_for_home(&root);
+    let name = mercury_library::profiles::name_for_home(&root);
     let gateway = Gateway::start_profile(config, profile, name.into(), lock).await?;
     println!(
         "{}",
-        serde_json::json!({"implementation":"hermes-rust","http_url":gateway.http_url(),"websocket_url":gateway.websocket_url(),"token_file":token_path,"protocol":"hermes-gateway-v1","scope":"documented subset"})
+        serde_json::json!({"implementation":"mercury","http_url":gateway.http_url(),"websocket_url":gateway.websocket_url(),"token_file":token_path,"protocol":"hermes-gateway-v1","scope":"documented subset"})
     );
 
     crate::status_report::start(&gateway.shared, &root);
@@ -214,13 +218,13 @@ async fn control(command: &str, mut args: impl Iterator<Item = String>) -> Resul
             }
             "--help" | "-h" => {
                 let options = if drain { " [--grace-seconds 0-60]" } else { "" };
-                println!("hermes-gateway gateway {command} [--data-dir PATH]{options}");
+                println!("mercury-gateway gateway {command} [--data-dir PATH]{options}");
                 return Ok(());
             }
             _ => bail!("Unknown {command} option {arg}. Use --help"),
         }
     }
-    let root = match root { Some(root) => root, None => Session::default_dir()? };
+    let root = match root { Some(root) => root, None => existing_dir()? };
     let owner = discover(&root).await?.context("No gateway owns this profile")?;
     if drain {
         owner.drain(grace).await?;
@@ -254,7 +258,7 @@ async fn serve_host(
             )),
             "--hosted-rooms" => hosted_rooms = true,
             "--help" | "-h" => {
-                println!("hermes-gateway gateway host [--host 127.0.0.1] [--port 8765] [--hosted-rooms] --profile PATH [--profile PATH ...]");
+                println!("mercury-gateway gateway host [--host 127.0.0.1] [--port 8765] [--hosted-rooms] --profile PATH [--profile PATH ...]");
                 return Ok(());
             }
             _ => bail!("Unknown host option {arg}. Use --help"),
@@ -262,6 +266,7 @@ async fn serve_host(
     }
     ensure!(!homes.is_empty(), "Supply at least one --profile home");
     let gateway = GatewayHost::bind((host, port).into()).await?;
+    mercury_engine::environment::validate_provider()?;
     let mut plugins = GatewayConfig::new(&homes[0], Config::from_env());
     configure_stock_plugins(&mut plugins);
     let mut profiles = Vec::new();
@@ -280,7 +285,7 @@ async fn serve_host(
             Err(error) => json!({"home":home,"state":"error","message":error.to_string()}),
         });
     }
-    println!("{}", json!({"implementation":"hermes-rust","http_url":format!("http://{}", gateway.address()),"profiles":profiles}));
+    println!("{}", json!({"implementation":"mercury","http_url":format!("http://{}", gateway.address()),"profiles":profiles}));
     if served == 0 {
         gateway.shutdown().await?;
         bail!("Could not start any requested profile");

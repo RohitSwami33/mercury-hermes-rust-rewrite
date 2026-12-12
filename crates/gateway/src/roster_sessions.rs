@@ -1,7 +1,7 @@
 //! Gateway views over canonical Bot Chat and Group Chat transcripts.
 use super::*;
 use crate::teams::{general_scope, resource_scope};
-use hermes_library::{Group, RegisteredBot};
+use mercury_library::{Group, RegisteredBot};
 use reliquary_governance::{ScopeId, ScopeKind};
 
 pub(super) const METHODS: &[&str] = &[
@@ -406,7 +406,7 @@ fn group_members(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hermes_library::RosterAudience;
+    use mercury_library::RosterAudience;
     use reliquary_governance::{
         Assignment, MemberId, MembershipSource, Permission, PolicyChange, PolicyMutation,
         RequestId, RoleDefinition, RoleId, ScopeDefinition,

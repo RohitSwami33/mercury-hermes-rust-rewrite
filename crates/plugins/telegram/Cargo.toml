@@ -1,13 +1,13 @@
 [package]
-name = "hermes-telegram-plugin"
+name = "mercury-telegram-plugin"
 version.workspace = true
 edition.workspace = true
 publish = false
 
 [dependencies]
 anyhow.workspace = true
-hermes-gateway-core = { path = "../../gateway/core", features = ["voice-codec"] }
-hermes-telegram = { path = "../../telegram" }
+mercury-gateway-core = { path = "../../gateway/core", features = ["voice-codec"] }
+mercury-telegram = { path = "../../telegram" }
 pulldown-cmark = { version = "0.13", default-features = false }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
@@ -21,6 +21,6 @@ unicode-segmentation = "1"
 
 [dev-dependencies]
 axum = { version = "0.8", features = ["multipart"] }
-hermes-engine = { path = "../../engine" }
-hermes-gateway-core = { path = "../../gateway/core", features = ["test-support"] }
+mercury-engine = { path = "../../engine" }
+mercury-gateway-core = { path = "../../gateway/core", features = ["test-support"] }
 tempfile = "3"

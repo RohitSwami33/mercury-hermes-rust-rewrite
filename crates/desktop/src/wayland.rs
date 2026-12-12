@@ -64,7 +64,7 @@ pub(super) fn composer_input<'a, M: Clone + 'a>(editor: Editor<'a, M>) -> Elemen
     static DIRECT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
         direct_input(
             plasma_wayland(),
-            std::env::var("HERMES_WAYLAND_IME").ok().as_deref(),
+            mercury_engine::environment::var("MERCURY_WAYLAND_IME").ok().flatten().as_deref(),
             configured_ime,
         )
     });

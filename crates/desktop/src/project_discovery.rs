@@ -2,9 +2,9 @@
 //! store/projects.ts and settings/constants.ts. Filesystem traversal runs only
 //! on a bounded blocking worker after the user opens Projects or chooses Scan.
 //! Empty configured roots use registered projects; no implicit home traversal.
-use crate::{Hermes, Message, appearance::text, settings::View, ui};
+use crate::{Mercury, Message, appearance::text, settings::View, ui};
 use fs2::FileExt;
-use hermes_library::Project;
+use mercury_library::Project;
 use iced::{
     Alignment, Element, Fill, Font, Length, Task,
     widget::{Space, button, checkbox, column, container, row, scrollable, text_editor},
@@ -145,6 +145,15 @@ impl Default for State {
         }
     }
 }
+#[test]
+fn selected_workspace_is_added_to_roots_and_cancellation_leaves_it_intact() {
+    let mut state = State::default();
+    let _ = state.update(Action::RootChosen(Ok(Some("work space".into()))), vec![]);
+    assert!(state.dirty);
+    let _ = state.update(Action::RootChosen(Ok(None)), vec![]);
+    assert_eq!(state.roots.text().trim(), "work space");
+}
+
 impl Drop for State {
     fn drop(&mut self) {
         if let Some(cancel) = self.cancel.take() {
@@ -250,7 +259,7 @@ impl State {
                 return (
                     Task::perform(
                         async {
-                            tokio::task::spawn_blocking(choose_root)
+                            tokio::task::spawn_blocking(|| super::choose_folder(super::picker::choose))
                                 .await
                                 .map_err(|_| "Could not open the folder picker".to_owned())
                                 .and_then(|result| result)
@@ -360,7 +369,7 @@ impl State {
     }
 }
 
-pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
+pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     let state = &app.project_discovery;
     let p = ui::palette(app.dark);
     let enabled = row![
@@ -457,7 +466,7 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
     }
     body.into()
 }
-pub(super) fn suggestions(app: &Hermes) -> Element<'_, Message> {
+pub(super) fn suggestions(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark);
     let state = &app.project_discovery;
     let header = row![
@@ -837,7 +846,4 @@ fn scan(policy: Policy, projects: Vec<Project>, cancel: Arc<AtomicBool>) -> Resu
             .then_with(|| a.path.cmp(&b.path))
     });
     Ok(report)
-}
-fn choose_root() -> Result<Option<PathBuf>, String> {
-    super::choose_folder()
 }

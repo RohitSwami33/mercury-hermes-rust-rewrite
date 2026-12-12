@@ -1,7 +1,7 @@
 //! Gateway-owned scheduler. Durable claim, authority admission and publication
 //! are separately reconciled by the run identity after an owner restart.
 use super::*;
-use hermes_engine::cron::{self, Claim, DeliveryStatus, Outcome, RunDelivery, RunStatus, Store};
+use mercury_engine::cron::{self, Claim, DeliveryStatus, Outcome, RunDelivery, RunStatus, Store};
 use std::collections::{BTreeMap, HashSet};
 use tokio::sync::mpsc;
 
@@ -163,7 +163,7 @@ fn prepare_workspace(store: &Store, claim: &Claim, config: &mut Config) -> Resul
 
 struct SavedAdmission {
     receipt: Receipt,
-    turn: Option<hermes_engine::Turn>,
+    turn: Option<mercury_engine::Turn>,
 }
 
 fn saved_admission(shared: &Shared, claim: &Claim, submission: &str) -> Result<Option<SavedAdmission>> {
@@ -299,7 +299,7 @@ async fn publish_routine_turn(
     shared: &Arc<Shared>,
     store: &Store,
     claim: &Claim,
-    turn: &hermes_engine::Turn,
+    turn: &mercury_engine::Turn,
     notification: Option<(&str, &str)>,
 ) -> Result<RoutinePublication> {
     let producer = ("cron", &claim.run.id);
@@ -442,7 +442,7 @@ async fn run(shared: Arc<Shared>, store: Store, claim: Claim) -> Result<()> {
                 }
                 // A started script can have effects without an agent receipt.
                 // Preserve its run identity and never execute it again after recovery.
-                fail_unadmitted(&store, &claim, "Hermes restarted while this job's script was running")?;
+                fail_unadmitted(&store, &claim, "Mercury restarted while this job's script was running")?;
                 return Ok(());
             }
             if store.cancellation_requested(&claim.run.id)? {
@@ -525,10 +525,10 @@ async fn run(shared: Arc<Shared>, store: Store, claim: Claim) -> Result<()> {
     let turn = finished.turn;
     let mut outcome = match &turn {
         Some(turn) => match &turn.status {
-            hermes_engine::Status::Complete => Outcome::Completed { output: cron::assistant_output(turn) },
-            hermes_engine::Status::Interrupted => Outcome::Cancelled { reason: "Stopped by the user".into() },
-            hermes_engine::Status::Failed(error) => Outcome::Failed { error: error.clone() },
-            hermes_engine::Status::Running => Outcome::Failed { error: "Run ended without a terminal status".into() },
+            mercury_engine::Status::Complete => Outcome::Completed { output: cron::assistant_output(turn) },
+            mercury_engine::Status::Interrupted => Outcome::Cancelled { reason: "Stopped by the user".into() },
+            mercury_engine::Status::Failed(error) => Outcome::Failed { error: error.clone() },
+            mercury_engine::Status::Running => Outcome::Failed { error: "Run ended without a terminal status".into() },
         },
         None if finished.receipt.outcome.as_deref() == Some("cancelled") => Outcome::Cancelled { reason: "Stopped by the user".into() },
         None => Outcome::Failed { error: "Run ended without a conversation turn".into() },
@@ -834,7 +834,7 @@ mod tests {
                 let run_dir = gateway.shared.library.session_dir(result.gateway_session.as_deref().unwrap()).unwrap();
                 let record = read_record(&run_dir).unwrap();
                 assert!(record.history.turns[0].entries.iter().any(|entry| {
-                    matches!(entry, hermes_engine::Entry::Assistant { text, .. } if text == "`[SILENT]`")
+                    matches!(entry, mercury_engine::Entry::Assistant { text, .. } if text == "`[SILENT]`")
                 }));
             } else {
                 assert_eq!(result.delivery.unwrap().status, DeliveryStatus::MissingRoute);
@@ -876,10 +876,10 @@ mod tests {
         let (gateway, server) = isolated_gateway(dir.path()).await;
         let store = &gateway.shared.scheduler;
         let (claim, _) = bound_claim(&gateway).await;
-        let turn = hermes_engine::Turn { message_times: vec![],
+        let turn = mercury_engine::Turn { message_times: vec![],
             prompt: "scheduled".into(), context: String::new(), attachments: vec![], model: "fixture".into(),
-            entries: vec![hermes_engine::Entry::Assistant { continuation: None, text: "done".into(), calls: vec![] }],
-            status: hermes_engine::Status::Complete,
+            entries: vec![mercury_engine::Entry::Assistant { continuation: None, text: "done".into(), calls: vec![] }],
+            status: mercury_engine::Status::Complete,
         };
         assert!(matches!(
             publish_routine_turn(&gateway.shared, store, &claim, &turn, None).await.unwrap(),
@@ -907,12 +907,12 @@ mod tests {
         let library = Library::open(dir.path()).unwrap();
         let run = library.create_session(None, Some("Run · nightly")).unwrap();
         Settings { source: "scheduled".into(), ..Default::default() }.save(&run.directory).unwrap();
-        let mut history = hermes_engine::History::default();
-        history.turns.push(hermes_engine::Turn { message_times: vec![],
+        let mut history = mercury_engine::History::default();
+        history.turns.push(mercury_engine::Turn { message_times: vec![],
             prompt: "scheduled".into(), context: String::new(), attachments: vec![], model: "fixture".into(),
-            entries: vec![hermes_engine::Entry::Assistant { continuation: None, text: "done".into(), calls: vec![] }], status: hermes_engine::Status::Complete,
+            entries: vec![mercury_engine::Entry::Assistant { continuation: None, text: "done".into(), calls: vec![] }], status: mercury_engine::Status::Complete,
         });
-        hermes_engine::restore_conversation(&run.directory, serde_json::to_value(&history).unwrap()).unwrap();
+        mercury_engine::restore_conversation(&run.directory, serde_json::to_value(&history).unwrap()).unwrap();
         let (gateway, server) = isolated_gateway(dir.path()).await;
         let sidebar: Value = reqwest::Client::new()
             .get(format!("{}/api/profiles/sessions/sidebar?recents_profile=default&recents_exclude=cron", gateway.http_url()))
@@ -1041,16 +1041,16 @@ mod tests {
         let path = session.dir.clone();
         gateway.shared.sessions.lock().await.remove(&id);
         drop(session);
-        let mut record = hermes_engine::conversation_json(&path).unwrap().unwrap();
+        let mut record = mercury_engine::conversation_json(&path).unwrap().unwrap();
         record["authority"]["receipts"][0]["status"] = json!("started");
         record["authority"]["receipts"][0]["outcome"] = Value::Null;
         record["authority"]["receipts"][0]["result"] = Value::Null;
         record["turns"][0]["status"] = json!({"state":"running"});
-        hermes_engine::restore_conversation(&path, record.clone()).unwrap();
+        mercury_engine::restore_conversation(&path, record.clone()).unwrap();
         fs::remove_dir(&workspace).unwrap();
 
         assert!(run(gateway.shared.clone(), gateway.shared.scheduler.clone(), claim.clone()).await.is_err());
-        assert_eq!(hermes_engine::conversation_json(&path).unwrap().unwrap(), record, "an uncertain admission must retain its original identity and disposition");
+        assert_eq!(mercury_engine::conversation_json(&path).unwrap().unwrap(), record, "an uncertain admission must retain its original identity and disposition");
         assert_eq!(gateway.shared.scheduler.runs(&claim.job.id).unwrap()[0].status, RunStatus::Running);
         gateway.shared.scheduler.finish(&claim, Outcome::Cancelled { reason: "test complete".into() }, chrono::Utc::now()).unwrap();
         gateway.shutdown().await.unwrap();
@@ -1059,7 +1059,7 @@ mod tests {
 
     #[tokio::test]
     async fn completed_run_publishes_after_restart_without_its_provider_or_workspace() {
-        use hermes_engine::cron::{Draft, RunStatus};
+        use mercury_engine::cron::{Draft, RunStatus};
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let base = format!("http://{}/v1", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, Router::new().route("/v1/chat/completions", post(model))).await.unwrap(); });
@@ -1104,7 +1104,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_script_only_job_finishes_without_the_model() {
-        use hermes_engine::cron::{Draft, RunStatus};
+        use mercury_engine::cron::{Draft, RunStatus};
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join("scripts")).unwrap();
         fs::write(dir.path().join("scripts/report.py"), "print('disk ok')").unwrap();

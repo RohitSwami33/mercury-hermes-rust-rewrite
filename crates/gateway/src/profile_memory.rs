@@ -1,7 +1,7 @@
 //! Select and run the profile's stock memory plugin.
 use super::*;
-use hermes_engine::settings::{MemoryProvider, ProfileSettings};
-use hermes_library::memory_plugin::{MemoryStore, MemoryTurn};
+use mercury_engine::settings::{MemoryProvider, ProfileSettings};
+use mercury_library::memory_plugin::{MemoryStore, MemoryTurn};
 
 pub(super) struct NativeSlot {
     library: Library,
@@ -15,9 +15,9 @@ pub(super) struct NativeSlot {
 }
 
 impl NativeSlot {
-    fn profile_route(&self) -> hermes_engine::inference::ProviderRoute {
+    fn profile_route(&self) -> mercury_engine::inference::ProviderRoute {
         let selection = super::provider_catalog::profile_model(self.library.root(), &self.provider());
-        hermes_engine::inference::ProviderRoute::new(selection.config, selection.group)
+        mercury_engine::inference::ProviderRoute::new(selection.config, selection.group)
     }
 
     pub(super) fn new(
@@ -78,12 +78,12 @@ impl NativeSlot {
         self.slot_for_audience(self.library.roster_audience(&summary.id)?.as_ref())
     }
 
-    pub(super) fn slot_for_audience(self: &Arc<Self>, audience: Option<&hermes_library::RosterAudience>) -> Result<Option<Arc<Self>>> {
+    pub(super) fn slot_for_audience(self: &Arc<Self>, audience: Option<&mercury_library::RosterAudience>) -> Result<Option<Arc<Self>>> {
         match audience {
-            Some(hermes_library::RosterAudience::Bot { registration_id, profile_name }) => {
+            Some(mercury_library::RosterAudience::Bot { registration_id, profile_name }) => {
                 self.bot_slot(registration_id, profile_name)
             }
-            Some(hermes_library::RosterAudience::Group { .. }) => Ok(None),
+            Some(mercury_library::RosterAudience::Group { .. }) => Ok(None),
             None => Ok(Some(self.clone())),
         }
     }
@@ -231,7 +231,7 @@ impl Shared {
         let query = required_string(params, "query")?.trim().to_owned();
         if query.is_empty()
             || query.len() > 4096
-            || hermes_engine::memory_capture::contains_inline_data(&query)
+            || mercury_engine::memory_capture::contains_inline_data(&query)
         {
             return Err(RpcError::invalid("Enter a bounded Archive search query"));
         }
@@ -259,7 +259,7 @@ impl Shared {
             let project_id = lock(&session.summary).project_id.clone();
             let config = lock(&session.config).clone();
             let group = lock(&session.settings).generation_options.provider_group.clone();
-            (project_id, hermes_engine::inference::ProviderRoute::new(config, group))
+            (project_id, mercury_engine::inference::ProviderRoute::new(config, group))
         } else if params.get("project_id").is_some() {
             (requested_project.map(str::to_owned), self.memory.profile_route())
         } else {
@@ -418,14 +418,14 @@ impl Selected {
         &self,
         library: &Library,
         session: &LiveSession,
-    ) -> Result<Option<Arc<dyn hermes_engine::native_ego::EgoAccess>>> {
+    ) -> Result<Option<Arc<dyn mercury_engine::native_ego::EgoAccess>>> {
         let Some(memory) = &self.native else {
             return Ok(None);
         };
         let summary = lock(&session.summary).clone();
         if summary.archived
             || summary.bot.is_some()
-            || !matches!(summary.source, hermes_library::SessionSource::Native)
+            || !matches!(summary.source, mercury_library::SessionSource::Native)
             || memory_capture::source_ended(&session.dir)
         {
             return Ok(None);
@@ -453,7 +453,7 @@ impl Selected {
                 || summary.archived
                 || memory_capture::source_ended(&session.dir)
                 || !admission.attachments.is_empty()
-                || !hermes_engine::references::parse(&admission.text).is_empty()
+                || !mercury_engine::references::parse(&admission.text).is_empty()
             {
                 return None;
             }

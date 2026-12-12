@@ -47,17 +47,22 @@ jobs:
           fi
 
           gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/prerelease" \
-            --name Hermes-Linux --name Hermes-macOS --name Hermes-Windows
-          shopt -s nullglob
+            --name Mercury-Linux --name Mercury-macOS --name Mercury-Windows
           packages=()
           for platform in Linux macOS Windows; do
-            platform_packages=("$RUNNER_TEMP/prerelease/Hermes-$platform"/Hermes-*)
-            if (( ${#platform_packages[@]} == 0 )); then
-              echo "::error::Build $run_number has no $platform packages."
-              exit 1
-            fi
-            packages+=("${platform_packages[@]}")
+            case $platform in
+              Linux) suffixes=(linux-x86_64.tar.gz linux-amd64.deb) ;;
+              macOS) suffixes=(macOS.dmg macOS.zip) ;;
+              Windows) suffixes=(windows-AMD64-setup.exe windows-AMD64.zip) ;;
+            esac
+            for suffix in "${suffixes[@]}"; do
+              for name in Mercury Hermes; do
+                file="$RUNNER_TEMP/prerelease/Mercury-$platform/$name-$suffix"
+                test -s "$file" || { echo "::error::Missing release asset $file"; exit 1; }
+                packages+=("$file")
+              done
+            done
           done
           gh release create "v${version}-main.${run_number}" "${packages[@]}" \
             --repo "$GITHUB_REPOSITORY" --target "$sha" --prerelease --generate-notes \
-            --title "Hermes (Rust) ${version} · build ${run_number}"
+            --title "Mercury ${version} · build ${run_number}"

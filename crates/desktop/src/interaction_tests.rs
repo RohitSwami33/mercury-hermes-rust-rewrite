@@ -13,14 +13,14 @@ impl Drop for FixtureProcess {
 }
 
 pub(crate) struct Window {
-    pub(crate) app: Hermes,
+    pub(crate) app: Mercury,
     tx: tokio::sync::mpsc::UnboundedSender<Message>,
     rx: tokio::sync::mpsc::UnboundedReceiver<Message>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 impl Window {
     fn new() -> Self {
-        let (app, boot) = Hermes::new();
+        let (app, boot) = Mercury::new();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let mut window = Self {
             app,
@@ -50,7 +50,7 @@ impl Window {
         let work = self.app.update(msg);
         self.schedule(work);
     }
-    pub(crate) async fn until(&mut self, ready: impl Fn(&Hermes) -> bool) {
+    pub(crate) async fn until(&mut self, ready: impl Fn(&Mercury) -> bool) {
         tokio::time::timeout(Duration::from_secs(30), async {
             while !ready(&self.app) {
                 let message = self.rx.recv().await.expect("window tasks disappeared");
@@ -83,38 +83,45 @@ mod fixture_host;
 
 fn test_root() -> PathBuf {
     let path = PathBuf::from(
-        std::env::var_os("HERMES_RUST_DATA_DIR").expect("provide an empty scratch profile"),
+        std::env::var_os("MERCURY_DATA_DIR").expect("provide an empty scratch profile"),
     );
     assert!(path.is_absolute() && path.is_dir() && path.read_dir().unwrap().next().is_none());
     path
 }
 
+fn isolated_command() -> std::process::Command {
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    for key in ["MERCURY_BASE_URL", "MERCURY_PROVIDER_KIND", "MERCURY_API_KEY", "MERCURY_MODEL"] {
+        child.env_remove(key).env_remove(mercury_engine::environment::legacy(key).unwrap());
+    }
+    child
+}
+
 #[test]
 fn saved_credentials_precede_chat_bootstrap_and_remote_tabs_keep_their_targets() {
-    const CHILD: &str = "HERMES_DESKTOP_ISOLATED_BOOTSTRAP_TEST";
+    const CHILD: &str = "MERCURY_DESKTOP_ISOLATED_BOOTSTRAP_TEST";
     if std::env::var_os(CHILD).is_none() {
         let isolated = tempfile::tempdir().unwrap();
         let profile = isolated.path().join("profile");
         std::fs::create_dir(&profile).unwrap();
-        let result = std::process::Command::new(std::env::current_exe().unwrap())
+        let result = isolated_command()
             .args(["--exact", "interaction_tests::saved_credentials_precede_chat_bootstrap_and_remote_tabs_keep_their_targets", "--test-threads=1", "--nocapture"])
-            .env(CHILD, "1").env("HERMES_RUST_DATA_DIR", &profile)
+            .env(CHILD, "1").env("MERCURY_DATA_DIR", &profile)
             .env("HERMES_HOME", isolated.path().join("stock-home"))
-            .env_remove("HERMES_RUST_BASE_URL").env_remove("HERMES_RUST_API_KEY").env_remove("HERMES_RUST_MODEL")
             .env_remove("OPENROUTER_API_KEY").env_remove("OPENAI_API_KEY").env_remove("ANTHROPIC_API_KEY")
             .output().unwrap();
         assert!(result.status.success(), "isolated bootstrap failed:\n{}\n{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
         return;
     }
     let root = test_root();
-    assert!(std::env::var_os("HERMES_RUST_BASE_URL").is_none());
-    assert!(std::env::var_os("HERMES_RUST_API_KEY").is_none());
-    assert!(std::env::var_os("HERMES_RUST_MODEL").is_none());
-    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: hermes_engine::OPENAI.into(), model: "saved-model".into(), api_key: "synthetic-saved-key".into() };
-    let vault = hermes_engine::credentials::EndpointStore::open(&root.join("providers")).unwrap();
+    assert!(std::env::var_os("MERCURY_BASE_URL").is_none());
+    assert!(std::env::var_os("MERCURY_API_KEY").is_none());
+    assert!(std::env::var_os("MERCURY_MODEL").is_none());
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: mercury_engine::OPENAI.into(), model: "saved-model".into(), api_key: "synthetic-saved-key".into() };
+    let vault = mercury_engine::credentials::EndpointStore::open(&root.join("providers")).unwrap();
     vault.save(None, "Saved provider", &config).unwrap();
     Preferences::save(&config, None).unwrap();
-    let (mut app, boot) = Hermes::new();
+    let (mut app, boot) = Mercury::new();
     assert!(app.chat.has_startup_provider(&config), "the gateway captures the restored credential");
     drop(boot);
     let root = app.library.as_ref().unwrap().root().to_owned();
@@ -137,7 +144,7 @@ fn saved_credentials_precede_chat_bootstrap_and_remote_tabs_keep_their_targets()
     assert_eq!(app.current.as_ref().unwrap().id, "remote-a");
     let c = remote::remote_summary(&root, &view_key, &json!({"id":"remote-c","title":"C"})).unwrap();
     app.open_gateway_chat(c);
-    let order = |app: &Hermes| app.tabs.entries.iter().map(|tab| tab.id.clone()).collect::<Vec<_>>();
+    let order = |app: &Mercury| app.tabs.entries.iter().map(|tab| tab.id.clone()).collect::<Vec<_>>();
     assert_eq!(order(&app), ["remote-b", "remote-a", "remote-c"]);
     // Dragging a tab over another moves it there; the drag ends with the button.
     let _ = app.tab_action(tabs::Action::Press("remote-c".into()));
@@ -209,7 +216,7 @@ async fn two_desktop_viewers_resume_the_same_tool_turn() {
     });
     let mut changes = serde_json::Map::new();
     changes.insert("approval_mode".into(), json!("manual"));
-    hermes_engine::settings::ProfileSettings::update(&root, &changes).unwrap();
+    mercury_engine::settings::ProfileSettings::update(&root, &changes).unwrap();
     let config = Config {
         kind: Default::default(),
         commandcode_env_zdr: None,
@@ -220,7 +227,7 @@ async fn two_desktop_viewers_resume_the_same_tool_turn() {
     };
     let mut child = None;
     let mut remote_owner = None;
-    if let Some(exe) = std::env::var_os("HERMES_TEST_DESKTOP_EXE") {
+    if let Some(exe) = std::env::var_os("MERCURY_TEST_DESKTOP_EXE") {
         use std::process::{Command, Stdio};
         Preferences::save(&config, None).unwrap();
         let mut command = Command::new(exe);
@@ -234,10 +241,10 @@ async fn two_desktop_viewers_resume_the_same_tool_turn() {
                 "--data-dir",
             ])
             .arg(&root)
-            .env("HERMES_RUST_DATA_DIR", &root)
-            .env("HERMES_RUST_BASE_URL", &config.base_url)
-            .env("HERMES_RUST_MODEL", &config.model)
-            .env("HERMES_RUST_API_KEY", "")
+            .env("MERCURY_DATA_DIR", &root)
+            .env("MERCURY_BASE_URL", &config.base_url)
+            .env("MERCURY_MODEL", &config.model)
+            .env("MERCURY_API_KEY", "")
             .stdin(Stdio::null());
         #[cfg(windows)]
         {
@@ -251,7 +258,7 @@ async fn two_desktop_viewers_resume_the_same_tool_turn() {
         ));
         tokio::time::timeout(Duration::from_secs(15), async {
             loop {
-                if hermes_gateway::owner::discover(&root)
+                if mercury_gateway::owner::discover(&root)
                     .await
                     .unwrap()
                     .is_some()
@@ -269,7 +276,7 @@ async fn two_desktop_viewers_resume_the_same_tool_turn() {
         .expect("independent owner did not publish a control endpoint");
     } else {
         let gateway =
-            hermes_gateway::Gateway::start(hermes_gateway::GatewayConfig::new(&root, config))
+            mercury_gateway::Gateway::start(mercury_gateway::GatewayConfig::new(&root, config))
                 .await
                 .unwrap();
         std::fs::write(
@@ -290,10 +297,10 @@ async fn two_desktop_viewers_resume_the_same_tool_turn() {
         a.app.free_tier.status = None;
     }
     #[cfg(windows)]
-    let terminal = if std::env::var_os("HERMES_TEST_INCLUDE_TERMINAL").is_some() {
+    let terminal = if std::env::var_os("MERCURY_TEST_INCLUDE_TERMINAL").is_some() {
         assert!(
             child.is_some(),
-            "joint test requires HERMES_TEST_DESKTOP_EXE"
+            "joint test requires MERCURY_TEST_DESKTOP_EXE"
         );
         Some(crate::terminal::acceptance::open(&mut a).await)
     } else {
@@ -361,7 +368,7 @@ async fn two_desktop_viewers_resume_the_same_tool_turn() {
                     .history
                     .turns
                     .last()
-                    .is_some_and(|t| matches!(t.status, hermes_engine::Status::Failed(_)))
+                    .is_some_and(|t| matches!(t.status, mercury_engine::Status::Failed(_)))
         })
         .await;
     reopened.send("clock");
@@ -376,7 +383,7 @@ async fn two_desktop_viewers_resume_the_same_tool_turn() {
                     .history
                     .turns
                     .last()
-                    .is_some_and(|t| t.status == hermes_engine::Status::Interrupted)
+                    .is_some_and(|t| t.status == mercury_engine::Status::Interrupted)
         })
         .await;
     drop(reopened);
@@ -384,7 +391,7 @@ async fn two_desktop_viewers_resume_the_same_tool_turn() {
         gateway.shutdown().await.unwrap();
     }
     if child.is_some() {
-        hermes_gateway::owner::discover(&root)
+        mercury_gateway::owner::discover(&root)
             .await
             .unwrap()
             .unwrap()
@@ -420,7 +427,7 @@ async fn nous_qwen_send_approve_stream_and_reopen() {
                         .history
                         .turns
                         .last()
-                        .is_some_and(|t| t.status != hermes_engine::Status::Running))
+                        .is_some_and(|t| t.status != mercury_engine::Status::Running))
         })
         .await;
         let Some(card) = a
@@ -443,7 +450,7 @@ async fn nous_qwen_send_approve_stream_and_reopen() {
     let expected = a.app.history.clone();
     assert_eq!(
         expected.turns.last().unwrap().status,
-        hermes_engine::Status::Complete
+        mercury_engine::Status::Complete
     );
     let summary = a.app.current.clone().unwrap();
     a.dispatch(Message::Close);
@@ -462,6 +469,10 @@ async fn nous_qwen_send_approve_stream_and_reopen() {
 /// profile is process-wide. Returns `true` in the child, where the test body runs, and `false` in the
 /// parent once the child passed. The test is found by its thread name, so call it on the test thread.
 pub(crate) fn in_isolated_profile() -> bool {
+    in_profile_with(&[])
+}
+
+pub(super) fn in_profile_with(vars: &[(&str, &str)]) -> bool {
     const CHILD: &str = "MERCURY_ISOLATED_UI_TEST";
     let current = std::thread::current();
     let name = current.name().unwrap();
@@ -471,13 +482,13 @@ pub(crate) fn in_isolated_profile() -> bool {
     let scratch = tempfile::tempdir().unwrap();
     let profile = scratch.path().join("native");
     std::fs::create_dir(&profile).unwrap();
-    let result = std::process::Command::new(std::env::current_exe().unwrap())
+    let result = isolated_command()
         .args(["--exact", name, "--include-ignored", "--nocapture"])
         .env(CHILD, name)
-        .env("HERMES_RUST_DATA_DIR", &profile)
+        .env("MERCURY_DATA_DIR", &profile)
         .env("HERMES_HOME", scratch.path().join("stock"))
         .env("TZ", "America/New_York")
-        .env_remove("HERMES_RUST_BASE_URL").env_remove("HERMES_RUST_API_KEY").env_remove("HERMES_RUST_MODEL")
+        .envs(vars.iter().copied())
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&result.stdout);
@@ -489,6 +500,8 @@ pub(crate) fn in_isolated_profile() -> bool {
     );
     false
 }
+
+mod profile_environment;
 
 pub(super) fn isolated_ui_test(run: impl FnOnce()) {
     if in_isolated_profile() {
@@ -518,7 +531,7 @@ pub(super) fn label_shown(mut element: Element<'_, Message>, window: iced::Size,
 fn a_rail_button_shows_its_label_beside_it_on_the_side_that_faces_into_the_window() {
     isolated_ui_test(|| {
         let window = iced::Size::new(1220.0, 800.0);
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let _ = app.update(Message::Onboarding(onboarding::Action::Close));
         // Terminal, the developer rail's second button: 30 wide in the middle of its column.
         let terminal = iced::Point::new(window.width - portal_shell::DEV_RAIL / 2.0, portal_shell::DEV_RAIL_TOP + 65.0);
@@ -537,7 +550,7 @@ fn a_rail_button_shows_its_label_beside_it_on_the_side_that_faces_into_the_windo
 fn the_developer_rail_fills_the_button_of_the_pane_that_is_open() {
     isolated_ui_test(|| {
         use iced_core::renderer::Headless;
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let _ = app.update(Message::Onboarding(onboarding::Action::Close));
         app.right_pane = Some(RightPane::Files);
         let theme = ui::theme_for(app.dark);
@@ -560,14 +573,14 @@ fn the_developer_rail_fills_the_button_of_the_pane_that_is_open() {
 #[test]
 fn a_first_launch_reserves_the_free_tier_and_its_sign_in_leads_to_the_nous_account() {
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let status = app.free_tier.status.clone().unwrap();
         assert!(status.enabled && !status.available && !status.has_guest, "a new install may claim the trial");
         assert!(!app.free_tier.sign_in_open(), "nothing to sign out of before a claim");
         // A later launch of the same install still knows it was new.
-        let (again, _boot) = Hermes::new();
+        let (again, _boot) = Mercury::new();
         assert!(again.free_tier.status.unwrap().enabled);
-        app.free_tier.status = Some(hermes_engine::free_tier::Status { has_guest: true, available: true, ..status });
+        app.free_tier.status = Some(mercury_engine::free_tier::Status { has_guest: true, available: true, ..status });
         assert!(app.free_tier.sign_in_open());
         let _ = app.update(Message::FreeTier(free_tier::Action::SignIn));
         assert_eq!((app.screen, app.settings_view), (Screen::Provider, settings::View::Accounts));
@@ -583,7 +596,7 @@ fn library_image_cards_are_laid_out_on_the_page() {
         fn text(&mut self, _id: Option<&Id>, bounds: Rectangle, text: &str) { self.0.push((text.to_owned(), bounds)); }
     }
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         screens::seed_library(&app);
         app.artifacts.load_now(app.library.as_ref().unwrap());
         let _ = app.update(Message::Navigate(Screen::Artifacts));
@@ -607,14 +620,14 @@ fn library_image_cards_are_laid_out_on_the_page() {
 #[test]
 fn releasing_a_pinned_drag_off_any_row_keeps_the_order_and_ends_the_drag() {
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let library = app.library.as_ref().unwrap();
         let ids: Vec<String> = ["A", "B", "C"].iter().map(|title| {
             let session = library.create_session(None, Some(title)).unwrap();
             library.set_pinned(&session.id, true).unwrap();
             session.id
         }).collect();
-        let order = |app: &Hermes| app.library.as_ref().unwrap()
+        let order = |app: &Mercury| app.library.as_ref().unwrap()
             .list_sessions(&SessionQuery { pinned: Some(true), ..Default::default() }).unwrap()
             .into_iter().map(|s| s.id).collect::<Vec<_>>();
         let before = order(&app);
@@ -647,7 +660,7 @@ fn releasing_a_pinned_drag_off_any_row_keeps_the_order_and_ends_the_drag() {
 #[test]
 fn selecting_a_sidebar_chat_keeps_an_in_flight_attachment_with_its_owner() {
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let library = app.library.as_ref().unwrap();
         let a = library.create_session(None, Some("A")).unwrap();
         let b = library.create_session(None, Some("B")).unwrap();
@@ -661,7 +674,7 @@ fn selecting_a_sidebar_chat_keeps_an_in_flight_attachment_with_its_owner() {
 }
 
 /// Every text the window draws at 1220×800.
-fn texts(app: &Hermes) -> Vec<String> {
+fn texts(app: &Mercury) -> Vec<String> {
     element_texts(app.view())
 }
 
@@ -690,7 +703,7 @@ pub(super) fn element_text_layout(element: Element<'_, Message>) -> Vec<(String,
 #[test]
 fn agents_overview_is_drawn_once_in_both_shells() {
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         app.current = None;
         app.screen = Screen::Agents;
         for artwork in [None, Some(shell_art::Artwork::Ascend)] {
@@ -737,17 +750,17 @@ pub(super) fn click_label(element: Element<'_, Message>, label: &str) -> Vec<Mes
 
 #[test]
 fn connections_opens_webhooks_from_the_default_shell() {
-    fn click(app: &mut Hermes, label: &str) {
+    fn click(app: &mut Mercury, label: &str) {
         let messages = click_label(app.view(), label);
         assert!(!messages.is_empty(), "control did not respond to a click: {label}");
         for message in messages { let _ = app.update(message); }
     }
 
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         assert!(app.artwork.is_some(), "use the default portal shell");
         let _ = app.update(Message::Onboarding(onboarding::Action::Close));
-        app.library.as_ref().unwrap().create_webhook(hermes_library::webhooks::Webhook {
+        app.library.as_ref().unwrap().create_webhook(mercury_library::webhooks::Webhook {
             name: "deployment-events".into(), description: "Build notifications".into(), deliver_only: true,
             ..Default::default()
         }).unwrap();
@@ -764,7 +777,7 @@ fn connections_opens_webhooks_from_the_default_shell() {
         click(&mut app, "Edit signature");
         click(&mut app, "GitLab");
         let edited = app.library.as_ref().unwrap().webhooks().unwrap().pop().unwrap();
-        assert_eq!(edited.signature, hermes_library::webhooks::SignatureScheme::Gitlab);
+        assert_eq!(edited.signature, mercury_library::webhooks::SignatureScheme::Gitlab);
         assert_eq!(edited.secret, original_secret, "editing keeps the existing sender secret");
         click(&mut app, "Rotate secret");
         let rotated_secret = app.library.as_ref().unwrap().webhooks().unwrap()[0].secret.clone();
@@ -787,7 +800,7 @@ fn connections_opens_webhooks_from_the_default_shell() {
         click(&mut app, "Create");
         let hooks = app.library.as_ref().unwrap().webhooks().unwrap();
         let saved = hooks.iter().find(|hook| hook.name == "gh-events").unwrap();
-        assert_eq!(saved.signature, hermes_library::webhooks::SignatureScheme::Github);
+        assert_eq!(saved.signature, mercury_library::webhooks::SignatureScheme::Github);
         assert_eq!(saved.description, "Build completed");
         assert_eq!(saved.prompt, "Review the latest report.");
         assert_eq!(saved.events, ["push", "workflow_run"]);
@@ -801,7 +814,7 @@ fn connections_opens_webhooks_from_the_default_shell() {
 #[test]
 fn portal_tabs_show_the_context_menu_for_the_current_target() {
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         app.artwork = Some(shell_art::Artwork::Ascend);
         let _ = app.update(Message::Onboarding(onboarding::Action::Close));
         app.tabs.entries = ["First", "Second", "Third"].into_iter().map(|name| {
@@ -822,7 +835,7 @@ fn portal_tabs_show_the_context_menu_for_the_current_target() {
 #[test]
 fn an_agents_settings_tab_trades_the_agent_list_for_its_menu_and_draws_each_section_in_place() {
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         app.artwork = Some(shell_art::Artwork::Ascend);
         let _ = app.update(Message::Onboarding(onboarding::Action::Close));
         let _ = app.update(Message::Navigate(Screen::Profiles));
@@ -847,9 +860,9 @@ fn an_agents_settings_tab_trades_the_agent_list_for_its_menu_and_draws_each_sect
 #[test]
 fn the_capabilities_page_draws_in_place_of_the_chat() {
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let _ = app.update(Message::Onboarding(onboarding::Action::Close));
-        let titles = |app: &Hermes| texts(app).iter().filter(|t| *t == "Capabilities").count();
+        let titles = |app: &Mercury| texts(app).iter().filter(|t| *t == "Capabilities").count();
         let in_chat = titles(&app);
         let _ = app.update(Message::Navigate(Screen::Tools));
         assert_eq!(titles(&app), in_chat + 1, "the page adds its own Capabilities title");
@@ -861,13 +874,13 @@ fn the_capabilities_page_draws_in_place_of_the_chat() {
 #[test]
 fn the_check_in_waits_for_the_welcome_screen_instead_of_covering_an_opened_chat() {
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         app.artwork = Some(shell_art::Artwork::Ascend);
         let _ = app.update(Message::Onboarding(onboarding::Action::Close));
         starter::note_finished(&mut app, "a");
         starter::note_finished(&mut app, "b");
         assert!(starter::check_in_due(&app));
-        let due = |app: &Hermes| texts(app).iter().any(|text| text == "How’s Hermes going so far?");
+        let due = |app: &Mercury| texts(app).iter().any(|text| text == "How’s Mercury going so far?");
         assert!(due(&app), "the welcome screen carries the check-in");
 
         let root = app.library.as_ref().unwrap().root().to_owned();
@@ -889,18 +902,18 @@ fn the_check_in_waits_for_the_welcome_screen_instead_of_covering_an_opened_chat(
 #[test]
 fn a_newcomers_starter_ideas_leave_after_two_finished_chats_or_a_hide_and_show_ideas_brings_them_back() {
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         app.artwork = Some(shell_art::Artwork::Ascend);
         let _ = app.update(Message::Onboarding(onboarding::Action::Close));
         assert_eq!(starter::moment(&app), Some(starter::Moment::First));
         assert_eq!(starter::ideas(&app), Some(starter::Ideas::Shown));
-        assert!(texts(&app).iter().any(|t| t == "Welcome to Hermes") && texts(&app).iter().any(|t| t == "Send me a morning briefing"));
+        assert!(texts(&app).iter().any(|t| t == "Welcome to Mercury") && texts(&app).iter().any(|t| t == "Send me a morning briefing"));
         starter::note_finished(&mut app, "a");
         starter::note_finished(&mut app, "a");
         assert_eq!((starter::moment(&app), starter::ideas(&app)), (Some(starter::Moment::Back), Some(starter::Ideas::Shown)), "the same chat counts once");
         starter::note_finished(&mut app, "b");
         assert_eq!(starter::ideas(&app), Some(starter::Ideas::Retired));
-        assert!(starter::check_in_due(&app) && texts(&app).iter().any(|t| t == "How’s Hermes going so far?"), "two finished chats bring the check-in");
+        assert!(starter::check_in_due(&app) && texts(&app).iter().any(|t| t == "How’s Mercury going so far?"), "two finished chats bring the check-in");
         let _ = app.update(Message::Starter(starter::Action::CheckInDismiss));
         assert!(!starter::check_in_due(&app) && starter::check_in_reopenable(&app), "a dismissed check-in waits in the tray");
         let _ = app.update(Message::Tray(tray::Action::Run(tray::Item::CheckIn)));
@@ -920,11 +933,11 @@ fn a_newcomers_starter_ideas_leave_after_two_finished_chats_or_a_hide_and_show_i
 #[test]
 fn someone_with_chats_from_before_meets_the_rename_splash_and_is_not_a_newcomer() {
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         app.artwork = Some(shell_art::Artwork::Ascend);
         let root = app.library.as_ref().unwrap().root().to_owned();
         app.onboarding = onboarding::State::load(&root, true);
-        assert!(app.onboarding.open && texts(&app).iter().any(|t| t == "Hermes got a new look"));
+        assert!(app.onboarding.open && texts(&app).iter().any(|t| t == "Mercury got a new look"));
         let _ = app.update(Message::Onboarding(onboarding::Action::Go(Screen::Cron)));
         assert!(!app.onboarding.open && app.screen == Screen::Cron, "a row goes to its new home");
         app.onboarding = onboarding::State::load(&root, false);
@@ -936,7 +949,7 @@ fn someone_with_chats_from_before_meets_the_rename_splash_and_is_not_a_newcomer(
 #[test]
 fn another_agents_settings_are_edited_in_place_and_saved_to_its_own_folder() {
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         app.artwork = Some(shell_art::Artwork::Ascend);
         let _ = app.update(Message::Onboarding(onboarding::Action::Close));
         let _ = app.update(Message::Navigate(Screen::Profiles));
@@ -944,20 +957,20 @@ fn another_agents_settings_are_edited_in_place_and_saved_to_its_own_folder() {
         let _ = app.update(Message::Profile(profiles::Action::NewName("work".into())));
         let _ = app.update(Message::Profile(profiles::Action::Create));
         let own = app.library.as_ref().unwrap().root().to_owned();
-        let before = hermes_engine::settings::ProfileSettings::load(&own).unwrap().redact_secrets;
+        let before = mercury_engine::settings::ProfileSettings::load(&own).unwrap().redact_secrets;
         let _ = app.update(Message::Profile(profiles::Action::Settings(Some(profiles::Section::Safety))));
         assert!(profiles::owner_active(&app) && !texts(&app).iter().any(|t| t.contains("changed in its own window")), "{:?}", texts(&app));
         let _ = app.update(Message::ProfileSetting(profile_settings::Action::Set("redact_secrets", (!before).to_string(), settings::View::Safety)));
         let work = app.library.as_ref().unwrap().registry().unwrap().root().join("profiles/work");
-        assert_eq!(hermes_engine::settings::ProfileSettings::load(&work).unwrap().redact_secrets, !before, "saved to work's folder");
-        assert_eq!(hermes_engine::settings::ProfileSettings::load(&own).unwrap().redact_secrets, before, "this window's agent is untouched");
+        assert_eq!(mercury_engine::settings::ProfileSettings::load(&work).unwrap().redact_secrets, !before, "saved to work's folder");
+        assert_eq!(mercury_engine::settings::ProfileSettings::load(&own).unwrap().redact_secrets, before, "this window's agent is untouched");
         assert_eq!(app.library.as_ref().unwrap().root(), own, "the window keeps its own library");
     });
 }
 
 /// A profile as the desktop's list describes it, for the lifecycle decision.
-fn stated(name: &str, is_default: bool, is_bot: bool, delete_incomplete: bool) -> hermes_library::profiles::Profile {
-    hermes_library::profiles::Profile { name: name.into(), path: std::path::PathBuf::new(), is_default, is_bot, delete_incomplete, model: String::new(), skill_count: 0, sessions: 0 }
+fn stated(name: &str, is_default: bool, is_bot: bool, delete_incomplete: bool) -> mercury_library::profiles::Profile {
+    mercury_library::profiles::Profile { name: name.into(), path: std::path::PathBuf::new(), is_default, is_bot, delete_incomplete, model: String::new(), skill_count: 0, sessions: 0 }
 }
 
 #[test]
@@ -974,7 +987,7 @@ fn the_lifecycle_actions_leave_an_unfinished_deletion_its_one_recovery() {
     assert_eq!(profiles::lifecycle(&stated("helper", false, true, true)), finish, "a bot profile's leftovers still offer the finish");
     assert_eq!(profiles::damaged_red(), iced::Color::from_rgb8(0xd1, 0x43, 0x43), "the warning is drawn in the danger red");
     // The agents page header draws these icons; their labels are tooltips, so the plan is asserted.
-    let labels = |profile: &hermes_library::profiles::Profile| profiles::stage_actions(profile).into_iter().map(|(_, label, _)| label).collect::<Vec<_>>();
+    let labels = |profile: &mercury_library::profiles::Profile| profiles::stage_actions(profile).into_iter().map(|(_, label, _)| label).collect::<Vec<_>>();
     assert_eq!(labels(&stated("work", false, false, false)), ["Export", "Rename", "Delete"], "a named profile draws all three icons");
     assert_eq!(labels(&stated("work", false, false, true)), ["Finish delete"], "an unfinished deletion draws only the finish icon");
     assert_eq!(labels(&stated("helper", false, true, false)), ["Export"], "a bot's rename and delete belong to the Bots page");
@@ -985,7 +998,7 @@ fn the_lifecycle_actions_leave_an_unfinished_deletion_its_one_recovery() {
 #[test]
 fn the_classic_shell_offers_the_finish_action_for_an_unfinished_deletion() {
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         // No artwork: the classic profile page draws (ui.rs `Screen::Profiles`), not the agents page.
         app.artwork = None;
         let _ = app.update(Message::Onboarding(onboarding::Action::Close));
@@ -1021,7 +1034,7 @@ fn the_classic_shell_offers_the_finish_action_for_an_unfinished_deletion() {
 #[test]
 fn a_profile_whose_deletion_did_not_finish_is_marked_and_finished_from_the_list() {
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         app.artwork = Some(shell_art::Artwork::Ascend);
         let _ = app.update(Message::Onboarding(onboarding::Action::Close));
         let _ = app.update(Message::Navigate(Screen::Profiles));
@@ -1029,7 +1042,7 @@ fn a_profile_whose_deletion_did_not_finish_is_marked_and_finished_from_the_list(
         let _ = app.update(Message::Profile(profiles::Action::Select("work".into())));
         assert!(!texts(&app).iter().any(|t| t.contains("Delete incomplete")), "a normal profile carries no incomplete mark: {:?}", texts(&app));
         assert!(texts(&app).iter().any(|t| t == "Open in its window"), "the stage is showing the new profile: {:?}", texts(&app));
-        let named = |delete_incomplete: bool| hermes_library::profiles::Profile { name: "work".into(), path: std::path::PathBuf::new(), is_default: false, is_bot: false, delete_incomplete, model: String::new(), skill_count: 0, sessions: 0 };
+        let named = |delete_incomplete: bool| mercury_library::profiles::Profile { name: "work".into(), path: std::path::PathBuf::new(), is_default: false, is_bot: false, delete_incomplete, model: String::new(), skill_count: 0, sessions: 0 };
         assert_eq!(profiles::delete_copy(&named(false)), ("Delete work and everything in it?".to_string(), "Delete", "Delete\u{2026}"));
         assert_eq!(profiles::delete_copy(&named(true)), ("Finish deleting work and everything left in it?".to_string(), "Finish delete", "Finish delete\u{2026}"));
         // A normal profile's Manage card carries all three lifecycle buttons.
@@ -1072,7 +1085,7 @@ fn a_profile_whose_deletion_did_not_finish_is_marked_and_finished_from_the_list(
 #[test]
 fn a_profile_whose_deletion_finished_removing_but_not_recording_is_listed_until_finished() {
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         app.artwork = Some(shell_art::Artwork::Ascend);
         let _ = app.update(Message::Onboarding(onboarding::Action::Close));
         let _ = app.update(Message::Navigate(Screen::Profiles));
@@ -1095,7 +1108,7 @@ fn a_profile_whose_deletion_finished_removing_but_not_recording_is_listed_until_
 #[test]
 fn a_message_typed_before_portal_sign_in_is_held_not_lost_and_sign_up_starts_the_sign_in() {
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         app.artwork = Some(shell_art::Artwork::Ascend);
         let _ = app.update(Message::Onboarding(onboarding::Action::Close));
         app.config = app.portal_config();
@@ -1117,14 +1130,14 @@ fn a_message_typed_before_portal_sign_in_is_held_not_lost_and_sign_up_starts_the
 #[test]
 fn usage_stats_are_asked_from_the_tray_shared_only_on_a_yes_and_switched_off_in_settings() {
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         app.artwork = Some(shell_art::Artwork::Ascend);
         let _ = app.update(Message::Onboarding(onboarding::Action::Close));
         assert!(!app.usage_stats.sharing() && app.usage_stats.unanswered(), "nothing is shared until asked");
         let _ = app.update(Message::Tray(tray::Action::Toggle));
         assert!(texts(&app).iter().any(|t| t == "Share usage stats?"));
         let _ = app.update(Message::Tray(tray::Action::Run(tray::Item::UsageStats)));
-        assert!(app.usage_stats.dialog && texts(&app).iter().any(|t| t == "Help improve Hermes"));
+        assert!(app.usage_stats.dialog && texts(&app).iter().any(|t| t == "Help improve Mercury"));
         let _ = app.update(Message::UsageStats(usage_stats::Action::Close));
         assert!(!app.usage_stats.dialog && app.usage_stats.unanswered(), "Not now leaves it unanswered");
         let _ = app.update(Message::UsageStats(usage_stats::Action::Answer(usage_stats::Answer::Shared)));
@@ -1138,7 +1151,7 @@ fn usage_stats_are_asked_from_the_tray_shared_only_on_a_yes_and_switched_off_in_
 #[test]
 fn the_make_it_yours_choices_are_saved_when_their_swatch_is_picked() {
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let root = app.library.as_ref().unwrap().root().to_owned();
         let _ = app.update(Message::PortalAccent(shell_art::Accent::Green));
         assert_eq!(shell_art::load_choices(&root).accent, "green", "the accent choice is written");
@@ -1154,14 +1167,14 @@ fn the_make_it_yours_choices_are_saved_when_their_swatch_is_picked() {
 
 #[test]
 fn the_portal_library_counts_its_kinds_and_steps_through_an_open_image_by_keyboard() {
-    fn press(app: &mut Hermes, named: keyboard::key::Named) {
+    fn press(app: &mut Mercury, named: keyboard::key::Named) {
         let key = keyboard::Key::Named(named);
         let _ = app.dispatch_keyboard(keyboard::Event::KeyPressed { key: key.clone(), modified_key: key, physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified),
             location: keyboard::Location::Standard, modifiers: keyboard::Modifiers::empty(), text: None, repeat: false }, iced::event::Status::Ignored);
     }
-    let page = |app: &mut Hermes, message: artifacts::PortalMsg| { let _ = app.update(Message::Artifacts(artifacts::Message::Portal(message))); app.artifacts.portal_settle(); };
+    let page = |app: &mut Mercury, message: artifacts::PortalMsg| { let _ = app.update(Message::Artifacts(artifacts::Message::Portal(message))); app.artifacts.portal_settle(); };
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         app.artwork = Some(shell_art::Artwork::Ascend);
         let _ = app.update(Message::Onboarding(onboarding::Action::Close));
         screens::seed_library(&app);
@@ -1194,7 +1207,7 @@ fn the_portal_library_counts_its_kinds_and_steps_through_an_open_image_by_keyboa
 #[test]
 fn the_bell_lights_for_unseen_news_and_a_cleared_row_stays_cleared_until_it_has_news_again() {
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         app.artwork = Some(shell_art::Artwork::Ascend);
         let _ = app.update(Message::Onboarding(onboarding::Action::Close));
         assert!(tray::has_news(&app), "a seen introduction is news once");
@@ -1217,7 +1230,7 @@ fn the_bell_lights_for_unseen_news_and_a_cleared_row_stays_cleared_until_it_has_
 #[test]
 fn a_running_app_hears_once_about_each_merged_release_when_checking_automatically() {
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let found = |version: &str| Message::Updates(updates::Action::Checked(false, Ok(Some(updates::Update::for_test(version)))));
         app.updates.at_startup = false;
         let _ = app.update(Message::Updates(updates::Action::Recheck));
@@ -1237,7 +1250,7 @@ fn a_running_app_hears_once_about_each_merged_release_when_checking_automaticall
 #[test]
 fn another_agents_model_voice_and_providers_are_edited_on_its_page_and_saved_to_its_folder_only() {
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         app.artwork = Some(shell_art::Artwork::Ascend);
         let _ = app.update(Message::Onboarding(onboarding::Action::Close));
         let _ = app.update(Message::Navigate(Screen::Profiles));
@@ -1253,9 +1266,9 @@ fn another_agents_model_voice_and_providers_are_edited_on_its_page_and_saved_to_
         for step in [agent_prefs::Action::FormName("Local".into()), agent_prefs::Action::FormUrl("http://127.0.0.1:8080/v1".into()), agent_prefs::Action::FormModel("llama".into()), agent_prefs::Action::Add] {
             let _ = app.update(prefs(step));
         }
-        let saved = hermes_engine::credentials::EndpointStore::open(&work.join("providers")).unwrap().list().unwrap();
+        let saved = mercury_engine::credentials::EndpointStore::open(&work.join("providers")).unwrap().list().unwrap();
         assert_eq!(saved.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["Local"], "saved to work's providers");
-        assert!(hermes_engine::credentials::EndpointStore::open(&own.join("providers")).unwrap().list().unwrap().iter().all(|e| e.name != "Local"), "not this window's");
+        assert!(mercury_engine::credentials::EndpointStore::open(&own.join("providers")).unwrap().list().unwrap().iter().all(|e| e.name != "Local"), "not this window's");
 
         let _ = app.update(Message::Profile(profiles::Action::Settings(Some(profiles::Section::Model))));
         assert!(texts(&app).iter().any(|t| t == "Nous Portal") && texts(&app).iter().any(|t| t == "Local"));
@@ -1276,7 +1289,7 @@ fn another_agents_model_voice_and_providers_are_edited_on_its_page_and_saved_to_
         assert_eq!(voice["voice_id"], "selected-in-agent-window");
         assert!(!app.voice.preferences.auto_read, "this window's voice is untouched");
 
-        let endpoint_store = hermes_engine::credentials::EndpointStore::open(&work.join("providers")).unwrap();
+        let endpoint_store = mercury_engine::credentials::EndpointStore::open(&work.join("providers")).unwrap();
         let proxy = endpoint_store.save(None, "Proxy", &Config {
             base_url: "http://127.0.0.1:8317/v1".into(),
             model: "initial-proxy-model".into(),
@@ -1302,7 +1315,7 @@ fn another_agents_model_voice_and_providers_are_edited_on_its_page_and_saved_to_
         let _ = app.update(Message::Profile(profiles::Action::Settings(Some(profiles::Section::Providers))));
         let _ = app.update(prefs(agent_prefs::Action::Remove(saved[0].id.clone())));
         let model = read(work.join("desktop-preferences.json")).unwrap();
-        assert_eq!(model["base_url"], hermes_engine::portal::INFERENCE, "removing the endpoint it used returns it to Nous Portal");
+        assert_eq!(model["base_url"], mercury_engine::portal::INFERENCE, "removing the endpoint it used returns it to Nous Portal");
 
         let _ = app.update(Message::Profile(profiles::Action::Settings(Some(profiles::Section::Browser))));
         assert!(profiles::owner_active(&app) && !texts(&app).iter().any(|t| t.contains("changed in its own window")));
@@ -1319,13 +1332,13 @@ fn the_composers_effort_pill_is_where_the_reasoning_menu_opens() {
             fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) { operate(self) }
             fn container(&mut self, id: Option<&Id>, bounds: Rectangle) { if id == Some(&Id::new(reasoning::TRIGGER)) { self.0 = Some(bounds); } }
         }
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         app.artwork = None;
         let _ = app.update(Message::Onboarding(onboarding::Action::Close));
-        app.models.catalog = vec![hermes_engine::models::Model { id: app.config.model.clone(), name: "Reasoner".into(), context_length: None,
+        app.models.catalog = vec![mercury_engine::models::Model { id: app.config.model.clone(), name: "Reasoner".into(), context_length: None,
             max_output_tokens: None, supported_parameters: vec!["reasoning".into()], free: true, ..Default::default() }];
         let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(appearance::UI_FONT, 16.into(), None)).unwrap();
-        let click = |app: &Hermes, renderer: &mut iced::Renderer| {
+        let click = |app: &Mercury, renderer: &mut iced::Renderer| {
             let mut ui = iced_runtime::UserInterface::build(app.view(), iced::Size::new(1220.0, 800.0), iced_runtime::user_interface::Cache::new(), renderer);
             let mut found = Trigger(None);
             ui.operate(renderer, &mut found);
@@ -1358,18 +1371,18 @@ fn the_composers_effort_pill_is_where_the_reasoning_menu_opens() {
 #[test]
 fn the_reasoning_menu_marks_the_current_effort_and_explains_the_ultra_fallback() {
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
-        app.config.kind = hermes_engine::ProviderKind::Auto;
-        app.models.catalog = vec![hermes_engine::models::Model {
+        let (mut app, _boot) = Mercury::new();
+        app.config.kind = mercury_engine::ProviderKind::Auto;
+        app.models.catalog = vec![mercury_engine::models::Model {
             id: app.config.model.clone(),
             reasoning_efforts: vec!["high".into(), "max".into(), "ultra".into()],
             ..Default::default()
         }];
-        let menu = |app: &Hermes| element_texts(reasoning::overlay(app, iced::Rectangle::default(), true));
+        let menu = |app: &Mercury| element_texts(reasoning::overlay(app, iced::Rectangle::default(), true));
         for (kind, effort, title) in [
-            (hermes_engine::ProviderKind::Auto, "ultra", "Ultra (sends Max on this route)"),
-            (hermes_engine::ProviderKind::Auto, "high", "High"),
-            (hermes_engine::ProviderKind::CliProxyApi, "ultra", "Ultra"),
+            (mercury_engine::ProviderKind::Auto, "ultra", "Ultra (sends Max on this route)"),
+            (mercury_engine::ProviderKind::Auto, "high", "High"),
+            (mercury_engine::ProviderKind::CliProxyApi, "ultra", "Ultra"),
         ] {
             app.config.kind = kind;
             app.models.options.reasoning_effort = Some(effort.into());
@@ -1386,7 +1399,7 @@ fn the_reasoning_menu_marks_the_current_effort_and_explains_the_ultra_fallback()
 #[test]
 fn a_bots_screen_card_opens_the_live_pane_and_only_the_viewer_in_control_drives_it() {
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         app.artwork = Some(shell_art::Artwork::Ascend);
         let _ = app.update(Message::Onboarding(onboarding::Action::Close));
         for step in [bots::Action::New, bots::Action::Name("Ada".into()), bots::Action::Save] { let _ = app.update(Message::Bot(step)); }
@@ -1396,13 +1409,13 @@ fn a_bots_screen_card_opens_the_live_pane_and_only_the_viewer_in_control_drives_
         assert_eq!(name, "ada");
         let shown = texts(&app);
         assert!(shown.iter().any(|t| t == "Screen"), "{shown:?}");
-        if !hermes_engine::bot_desktop::supported_host() {
+        if !mercury_engine::bot_desktop::supported_host() {
             assert!(shown.iter().any(|t| t == "Not available on this host"), "{shown:?}");
         }
 
         // As a Linux host with the screen running reports it.
-        let running = hermes_engine::bot_desktop::Status { profile: name.clone(), supported: true, installed: true, running: true, ..Default::default() };
-        app.bot_screen.seen(home.clone(), running, hermes_engine::bot_desktop::lease::Lease::default());
+        let running = mercury_engine::bot_desktop::Status { profile: name.clone(), supported: true, installed: true, running: true, ..Default::default() };
+        app.bot_screen.seen(home.clone(), running, mercury_engine::bot_desktop::lease::Lease::default());
         assert!(texts(&app).iter().any(|t| t == "Live · agent in control") && texts(&app).iter().any(|t| t == "Open live"));
         let _ = app.update(Message::BotScreen(bot_screen::Action::OpenLive(name.clone(), home.clone())));
         assert!(app.bot_screen.live_open());
@@ -1415,7 +1428,7 @@ fn a_bots_screen_card_opens_the_live_pane_and_only_the_viewer_in_control_drives_
         assert!(sent.try_recv().is_err(), "nothing reaches the screen while the agent is in control");
 
         let viewer = app.bot_screen.viewer().to_owned();
-        let held = hermes_engine::bot_desktop::lease::acquire(&home, &viewer, "take over").unwrap();
+        let held = mercury_engine::bot_desktop::lease::acquire(&home, &viewer, "take over").unwrap();
         let epoch = held.epoch;
         let _ = app.update(Message::BotScreen(bot_screen::Action::Leased(home.clone(), viewer.clone(), Ok(held.clone()))));
         let shown = texts(&app);
@@ -1425,7 +1438,7 @@ fn a_bots_screen_card_opens_the_live_pane_and_only_the_viewer_in_control_drives_
         let _ = app.update(Message::BotScreen(bot_screen::Action::Key(true, 0x61)));
         assert_eq!(sent.try_recv().unwrap(), bot_screen::ScreenWrite::Input { epoch, bytes: vec![4, 1, 0, 0, 0, 0, 0, 0x61] });
 
-        let other = hermes_engine::bot_desktop::lease::release(&home, "", true).and_then(|_| hermes_engine::bot_desktop::lease::acquire(&home, "someone-else", "")).unwrap();
+        let other = mercury_engine::bot_desktop::lease::release(&home, "", true).and_then(|_| mercury_engine::bot_desktop::lease::acquire(&home, "someone-else", "")).unwrap();
         let _ = app.update(Message::BotScreen(bot_screen::Action::Leased(home.clone(), viewer.clone(), Ok(other))));
         assert!(texts(&app).iter().any(|t| t == "Hand back (force)"));
         let _ = app.update(Message::BotScreen(bot_screen::Action::Pointer(1, 1)));
@@ -1475,11 +1488,11 @@ async fn message_context_menu_toggles_and_ignores_stale_actions() {
 #[test]
 fn the_transcript_marks_failed_mcp_results_without_treating_tool_data_as_status() {
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         app.artwork = None;
         let saved_turn = json!({
             "prompt": "Use the tool", "context": "", "model": "fixture",
-            "entries": [], "status": hermes_engine::Status::Complete
+            "entries": [], "status": mercury_engine::Status::Complete
         });
         app.history.turns.push(serde_json::from_value(saved_turn).unwrap());
         // This is the envelope returned by the Python host's `broken` fixture.
@@ -1542,9 +1555,9 @@ async fn composer_context_menu_actions() {
 fn transcript_text_is_paced_for_voice_and_hidden_windows() {
     use stream_pacing::Mode;
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let _ = app.update(Message::Onboarding(onboarding::Action::Close));
-        let mode = |app: &mut Hermes| { let _ = app.update_synced(Message::Frame(std::time::Instant::now())); *app.stream_mode.borrow() };
+        let mode = |app: &mut Mercury| { let _ = app.update_synced(Message::Frame(std::time::Instant::now())); *app.stream_mode.borrow() };
         assert_eq!(mode(&mut app), Mode::Visible);
         let current = app.visibility_revision;
         let _ = app.update(Message::WindowMinimized(current, Some(true)));
@@ -1589,7 +1602,7 @@ async fn draining_a_task_that_awaits_runtime_io_does_not_deadlock() {
 #[tokio::test]
 async fn the_composer_takes_focus_only_after_the_main_window_opens() {
     if !in_isolated_profile() { return; }
-    let (mut app, boot) = Hermes::new();
+    let (mut app, boot) = Mercury::new();
     let main = app.webview.window.expect("startup reserves the main window");
     // The boot batch runs every startup task in parallel, so walk it only up to
     // the window-open acknowledgement.
@@ -1642,7 +1655,7 @@ fn the_portal_theme_returns_when_the_kde_scheme_disappears() {
             std::env::remove_var("KDE_FULL_SESSION");
             std::env::remove_var("XDG_CONFIG_HOME");
         }
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         app.appearance.preferences.mode = appearance::Mode::System;
         let _ = app.update(Message::SystemTheme(iced::theme::Mode::Light));
         assert!(app.system_dark, "the KDE scheme overrides the light portal event");
@@ -1665,7 +1678,7 @@ fn the_portal_theme_returns_when_the_kde_scheme_disappears() {
 #[test]
 fn a_focus_change_probes_the_window_with_a_new_revision_and_only_real_windows_are_ready() {
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let _ = app.update(Message::WindowId(None));
         assert!(!app.main_window_ready);
         let main = app.webview.window.expect("startup reserves the main window");
@@ -1683,13 +1696,13 @@ fn a_focus_change_probes_the_window_with_a_new_revision_and_only_real_windows_ar
 #[test]
 fn a_paused_reply_reads_as_continuing_and_lets_drafts_queue() {
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let _ = app.update(Message::Onboarding(onboarding::Action::Close));
-        app.history.turns.push(hermes_engine::Turn {
+        app.history.turns.push(mercury_engine::Turn {
             message_times: vec![],
             attachments: vec![], prompt: "Write a long answer".into(), context: String::new(), model: "m".into(),
             entries: vec![Entry::Assistant { continuation: None, text: "Partial".into(), calls: vec![] }],
-            status: hermes_engine::Status::Interrupted,
+            status: mercury_engine::Status::Interrupted,
         });
         app.rebuild_markdown();
         let shown = texts(&app);
@@ -1708,11 +1721,11 @@ fn a_paused_reply_reads_as_continuing_and_lets_drafts_queue() {
 #[test]
 fn a_redirected_remote_reply_streams_into_its_own_entry() {
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
-        app.history.turns.push(hermes_engine::Turn { message_times: vec![],
+        let (mut app, _boot) = Mercury::new();
+        app.history.turns.push(mercury_engine::Turn { message_times: vec![],
             attachments: vec![], prompt: "Write a long answer".into(), context: String::new(), model: "m".into(),
             entries: vec![Entry::Assistant { continuation: None, text: "The old partial answer".into(), calls: vec![] }],
-            status: hermes_engine::Status::Running,
+            status: mercury_engine::Status::Running,
         });
         app.rebuild_markdown();
         let event = |kind: &str, payload: Value| remote::Update::Event(json!({"type": kind, "payload": payload}));
@@ -1725,14 +1738,14 @@ fn a_redirected_remote_reply_streams_into_its_own_entry() {
     });
 }
 
-fn compacted_history(app: &mut Hermes, summary: &str) {
-    let turn = |prompt: String, reply: &str| hermes_engine::Turn { message_times: vec![],
+fn compacted_history(app: &mut Mercury, summary: &str) {
+    let turn = |prompt: String, reply: &str| mercury_engine::Turn { message_times: vec![],
         attachments: vec![], prompt, context: String::new(), model: "m".into(),
         entries: vec![
             Entry::Tool { id: "t".into(), name: "clock".into(), approved: true, result: "12345678".into(), content: None },
             Entry::Assistant { continuation: None, text: reply.into(), calls: vec![] },
         ],
-        status: hermes_engine::Status::Complete,
+        status: mercury_engine::Status::Complete,
     };
     app.history.turns = vec![turn("a".repeat(4000), &"b".repeat(4000)), turn("p".repeat(1000), "done")];
     if !summary.is_empty() {
@@ -1745,7 +1758,7 @@ fn compacted_history(app: &mut Hermes, summary: &str) {
 #[test]
 fn the_context_gauge_counts_the_summary_in_place_of_compacted_turns() {
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         compacted_history(&mut app, &"s".repeat(400));
         assert_eq!(app.context_parts(), [("Your messages", 250), ("Replies", 1), ("Tool results", 2), ("Summary", 100)]);
     });
@@ -1754,10 +1767,10 @@ fn the_context_gauge_counts_the_summary_in_place_of_compacted_turns() {
 #[test]
 fn the_context_gauge_counts_retained_references_and_attachments() {
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let session = tempfile::tempdir().unwrap();
-        let text = hermes_engine::Attachment::capture_bytes(session.path(), "notes.txt".into(), &vec![b'a'; 120_000]).unwrap();
-        let image = hermes_engine::Attachment::capture_bytes(session.path(), "image.png".into(), b"\x89PNG\r\n\x1a\nfixture").unwrap();
+        let text = mercury_engine::Attachment::capture_bytes(session.path(), "notes.txt".into(), &vec![b'a'; 120_000]).unwrap();
+        let image = mercury_engine::Attachment::capture_bytes(session.path(), "image.png".into(), b"\x89PNG\r\n\x1a\nfixture").unwrap();
         compacted_history(&mut app, &"s".repeat(400));
         // Compacted source material is represented by the summary, not counted twice.
         app.history.turns[0].context = "old reference".repeat(10_000);
@@ -1771,11 +1784,11 @@ fn the_context_gauge_counts_retained_references_and_attachments() {
 #[test]
 fn the_context_popup_reports_the_share_used_and_lists_a_summary_only_when_there_is_one() {
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         app.artwork = None;
         app.statusbar.preferences.hidden.remove("context-usage");
         // 2,251 tokens of 9,004: exactly a quarter.
-        app.models.catalog = vec![hermes_engine::models::Model { id: app.config.model.clone(), name: "Fixture".into(), context_length: Some(9004), ..Default::default() }];
+        app.models.catalog = vec![mercury_engine::models::Model { id: app.config.model.clone(), name: "Fixture".into(), context_length: Some(9004), ..Default::default() }];
         app.statusbar.menu = Some(statusbar::Menu::Context);
         compacted_history(&mut app, "");
         for turn in &mut app.history.turns { turn.entries.retain(|entry| !matches!(entry, Entry::Tool { .. })); }
@@ -1792,11 +1805,11 @@ fn the_context_popup_reports_the_share_used_and_lists_a_summary_only_when_there_
 #[test]
 fn the_composer_offers_reasoning_for_a_model_that_supports_either_parameter() {
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         app.artwork = None;
         let label = app.models.reasoning_label(app.config.kind).to_owned();
-        let count = |app: &Hermes| texts(app).iter().filter(|text| **text == label).count();
-        let model = |parameter: &str| hermes_engine::models::Model { id: app.config.model.clone(), name: "Fixture".into(), supported_parameters: vec![parameter.into()], ..Default::default() };
+        let count = |app: &Mercury| texts(app).iter().filter(|text| **text == label).count();
+        let model = |parameter: &str| mercury_engine::models::Model { id: app.config.model.clone(), name: "Fixture".into(), supported_parameters: vec![parameter.into()], ..Default::default() };
         app.models.catalog = vec![model("temperature")];
         let without = count(&app);
         for parameter in ["reasoning", "reasoning_effort"] {
@@ -1809,7 +1822,7 @@ fn the_composer_offers_reasoning_for_a_model_that_supports_either_parameter() {
 #[test]
 fn scrolling_back_to_the_bottom_reanchors_once() {
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         let offset = widget::scrollable::AbsoluteOffset { x: 0.0, y: 400.0 };
         app.follow_stream = false;
         let resumed = app.update_inner(Message::Scrolled(false, true, offset));
@@ -1823,9 +1836,9 @@ fn scrolling_back_to_the_bottom_reanchors_once() {
 #[test]
 fn a_finished_reply_is_read_while_the_wake_listener_holds_the_microphone() {
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         app.voice.voices = vec![voice::Voice { id: "v".into(), name: "Fixture".into() }];
-        let reads = |app: &mut Hermes, edit: &dyn Fn(&mut voice::State)| {
+        let reads = |app: &mut Mercury, edit: &dyn Fn(&mut voice::State)| {
             let voice = &mut app.voice;
             (voice.preferences.auto_read, voice.conversation, voice.recording, voice.authorizing, voice.finishing, voice.wake_listening) =
                 (false, false, false, false, false, false);
@@ -1845,7 +1858,7 @@ fn a_finished_reply_is_read_while_the_wake_listener_holds_the_microphone() {
 #[test]
 fn a_new_window_carries_the_remote_scope_of_the_chat_it_opens() {
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         app.chat.scope = Some("p1".into());
         assert_eq!(app.window_scope("chat"), WindowScope::default(), "a local chat has no remote scope");
         let root = app.library.as_ref().unwrap().root().to_owned();
@@ -1858,7 +1871,7 @@ fn a_new_window_carries_the_remote_scope_of_the_chat_it_opens() {
         let summary = remote::remote_summary(&root, &view_key, &json!({"id":"remote-a"})).unwrap();
         app.open_gateway_chat(summary.clone());
         app.chat.scope = Some("p1".into());
-        let group = hermes_library::RosterAudience::Group { group_id: "g1".into() };
+        let group = mercury_library::RosterAudience::Group { group_id: "g1".into() };
         app.sessions = vec![SessionSummary { id: "group-chat".into(), roster_audience: Some(group.clone()), ..summary }];
         assert_eq!(app.window_scope("group-chat"), WindowScope { project: None, roster: Some(group) });
         let project = app.window_scope("remote-a");
@@ -1870,7 +1883,7 @@ fn a_new_window_carries_the_remote_scope_of_the_chat_it_opens() {
 #[test]
 fn a_prompt_is_not_queued_without_its_loading_attachment() {
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         app.running = true;
         app.draft_files.pending = 1;
         app.composer = text_editor::Content::with_text("What is in this file?");
@@ -1888,10 +1901,10 @@ fn a_prompt_is_not_queued_without_its_loading_attachment() {
 #[test]
 fn a_draft_with_only_a_finished_file_can_be_sent_from_the_button() {
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         assert!(!app.composer_has_payload());
         let dir = tempfile::tempdir().unwrap();
-        let file = hermes_engine::Attachment::capture_bytes(dir.path(), "notes.txt".into(), b"fixture notes").unwrap();
+        let file = mercury_engine::Attachment::capture_bytes(dir.path(), "notes.txt".into(), b"fixture notes").unwrap();
         app.draft_files.files.push(file);
         assert!(app.composer_has_payload());
     });
@@ -1899,7 +1912,7 @@ fn a_draft_with_only_a_finished_file_can_be_sent_from_the_button() {
 
 #[test]
 fn a_new_window_starts_in_the_scope_of_the_chat_it_opens() {
-    let group = WindowScope { project: None, roster: Some(hermes_library::RosterAudience::Group { group_id: "g1".into() }) };
+    let group = WindowScope { project: None, roster: Some(mercury_library::RosterAudience::Group { group_id: "g1".into() }) };
     let project = WindowScope { project: Some("p1".into()), roster: None };
     for scope in [group, project] {
         let args = ["mercury", "--open-session", "s1", "--open-scope"].map(String::from).into_iter()
@@ -1938,8 +1951,8 @@ async fn an_open_files_pane_follows_a_switch_to_another_chat() {
 #[test]
 fn the_agents_destination_is_a_page_in_the_portal_and_an_overlay_in_the_classic_shell() {
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
-        let count = |app: &Hermes| element_texts(app.view()).iter().filter(|text| *text == "Provider").count();
+        let (mut app, _boot) = Mercury::new();
+        let count = |app: &Mercury| element_texts(app.view()).iter().filter(|text| *text == "Provider").count();
         for (artwork, floating) in [(Some(shell_art::Artwork::Ascend), None), (None, Some("Agents".to_owned()))] {
             app.artwork = artwork;
             app.screen = Screen::Chat;
@@ -1954,14 +1967,14 @@ fn the_agents_destination_is_a_page_in_the_portal_and_an_overlay_in_the_classic_
 #[test]
 fn the_cache_item_shows_what_the_gateway_reported_about_the_prompt_cache() {
     isolated_ui_test(|| {
-        let (mut app, _boot) = Hermes::new();
+        let (mut app, _boot) = Mercury::new();
         app.artwork = None;
         app.statusbar.preferences.hidden.remove("cache-hit-rate");
         let event = |usage: Value| remote::Update::Event(json!({"type": "session.usage", "payload": {"usage": usage}}));
         assert!(texts(&app).iter().any(|text| text == "—"), "nothing reported yet");
         let _ = app.gateway_update(event(json!({"prompt": 400, "cache_read": 300, "cache_hit_pct": 75})));
         assert!(texts(&app).iter().any(|text| text == "75%"), "{:?}", texts(&app));
-        // Stock Hermes leaves the share out when nothing was read from the cache.
+        // The stock gateway leaves the share out when nothing was read from the cache.
         let _ = app.gateway_update(event(json!({"prompt": 400, "cache_read": 0})));
         assert_eq!(app.statusbar.cache, statusbar::Cache::Missed);
         assert!(!texts(&app).iter().any(|text| text == "75%"));

@@ -3,7 +3,7 @@
 //! provider are named for the operator to choose again, since their sign-ins do not move.
 use super::stage::Staged;
 use super::*;
-use hermes_engine::settings::ProfileSettings;
+use mercury_engine::settings::ProfileSettings;
 
 /// Where each supported setting lives in `config.yaml`, and its Mercury name. The first path
 /// found wins, so `agent.max_turns` is read before the older top-level `max_turns`.
@@ -117,7 +117,7 @@ impl Library {
         if let Some(model) = model_note(&config) {
             staged.push(Staged::Pending(PreviewItem {
                 kind: PreviewKind::Settings,
-                origin: "hermes:setting:model".into(),
+                origin: "upstream:setting:model".into(),
                 label: "model".into(),
                 disposition: Disposition::Transform,
                 destination: None,
@@ -156,7 +156,7 @@ fn model_note(config: &Value) -> Option<String> {
         n => format!(" and {n} fallback providers"),
     };
     Some(format!(
-        "Hermes used {name}{provider}{fallbacks}. Sign-ins do not move, so choose the provider and model in Mercury and sign in there"
+        "upstream used {name}{provider}{fallbacks}. Sign-ins do not move, so choose the provider and model in Mercury and sign in there"
     ))
 }
 

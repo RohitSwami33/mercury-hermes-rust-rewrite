@@ -2,9 +2,9 @@
 //! The skills catalog is the published snapshot (`docs/api/skills.json`, ~104k rows),
 //! decoded off the UI thread on first open. Installing, removing and switching a skill
 //! writes the profile's skill library, which the agent reads on its next tool call.
-use super::{Hermes, Message, ui};
+use super::{Mercury, Message, ui};
 use crate::appearance::text;
-use hermes_engine::{connector, skill_catalog::{self, Entry}, tools, settings::ProfileSettings};
+use mercury_engine::{connector, skill_catalog::{self, Entry}, tools, settings::ProfileSettings};
 use iced::{Alignment, Border, Color, ContentFit, Element, Fill, Length, Task,
     widget::{Space, button, column, container, image, pick_list, row, rule, stack, text_input, toggler}};
 use serde_json::{Value, json};
@@ -42,11 +42,11 @@ pub(super) enum Action {
     WarlockManual,
     /// Open the review of a catalog row before installing or updating it.
     PluginReview(String), PluginReviewCancel, PluginCheckCompatibility,
-    PluginCompatibilityChecked(uuid::Uuid, Result<std::sync::Arc<hermes_engine::plugins::ReviewedCatalogPlugin>, String>),
+    PluginCompatibilityChecked(uuid::Uuid, Result<std::sync::Arc<mercury_engine::plugins::ReviewedCatalogPlugin>, String>),
     PluginConfirm(uuid::Uuid),
     PluginInstalled(String, Result<String, String>), PluginEnable(String, bool), PluginRemove(String), PluginsInstalledOnly(bool),
-    PluginsCheck, PluginsChecked(Result<hermes_engine::plugins::updates::Status, String>),
-    LaunchPluginsChecked(Result<hermes_engine::plugins::updates::Status, String>),
+    PluginsCheck, PluginsChecked(Result<mercury_engine::plugins::updates::Status, String>),
+    LaunchPluginsChecked(Result<mercury_engine::plugins::updates::Status, String>),
     PluginOpen(String), PluginClose, PluginField(String, String), PluginClearSecret(String), PluginSaveConfig, PluginSignIn(String), PluginSignedIn(String, Result<usize, String>),
     DiscoverSkills, SkillsReady(u64, Result<Value, String>), RuntimePlugins(Result<Value,String>),
     Url(String), Token(String), Save(bool), DiscoverTools, ToolsReady(u64, Result<Vec<String>, String>),
@@ -69,7 +69,7 @@ pub(super) struct State {
     source: Option<String>, category: Option<String>, installed_only: bool, sort: Sort, limit: usize, hero: usize,
     status: skill_catalog::Status, installing: BTreeSet<String>, detail: Option<String>, document: Option<String>,
     sources: Vec<Facet>, categories: Vec<Facet>, plugin_category: Option<String>,
-    plugins_installed: Vec<hermes_engine::plugins::Installed>, plugin_catalog: Vec<Plugin>, plugin_updates: hermes_engine::plugins::updates::Status, plugin_checking: bool, plugin_busy: BTreeSet<String>, plugins_installed_only: bool, plugin_pages: Vec<super::plugin_pages::Page>,
+    plugins_installed: Vec<mercury_engine::plugins::Installed>, plugin_catalog: Vec<Plugin>, plugin_updates: mercury_engine::plugins::updates::Status, plugin_checking: bool, plugin_busy: BTreeSet<String>, plugins_installed_only: bool, plugin_pages: Vec<super::plugin_pages::Page>,
     plugin_detail: Option<String>,
     plugin_review: Option<PluginReview>,
     plugin_form: std::collections::BTreeMap<String, String>, plugin_clear_secrets: BTreeSet<String>, gateway_plugins: Vec<Value>,
@@ -83,7 +83,7 @@ pub(super) struct State {
 
 // ---------------------------------------------------------------- plugins snapshot
 /// A catalog row: the bundled catalog, or the newer one fetched at launch or by the daily update.
-type Plugin = hermes_engine::plugins::updates::Row;
+type Plugin = mercury_engine::plugins::updates::Row;
 
 // ---------------------------------------------------------------- artwork
 const ART_ONE: &[u8] = include_bytes!("../assets/catalog/official-art-card-one.jpg");
@@ -112,7 +112,7 @@ fn crop(bytes: &'static [u8], aspect: f32) -> image::Handle {
 }
 
 // ---------------------------------------------------------------- update
-pub(super) fn open(app: &mut Hermes) -> Task<Message> {
+pub(super) fn open(app: &mut Mercury) -> Task<Message> {
     let root = app.library.as_ref().map(|lib| lib.root().to_owned());
     let state = &mut app.capabilities;
     state.detail = None; state.document = None; state.error = None; state.token.clear(); state.limit = PAGE;
@@ -139,7 +139,7 @@ pub(super) fn open(app: &mut Hermes) -> Task<Message> {
     Task::batch(tasks)
 }
 
-pub(super) fn open_skills(app: &mut Hermes) -> Task<Message> {
+pub(super) fn open_skills(app: &mut Mercury) -> Task<Message> {
     app.capabilities.page = Page::Skills;
     app.update(Message::Navigate(super::Screen::Tools))
 }
@@ -150,29 +150,29 @@ impl State {
 }
 
 fn load_plugins(state: &mut State, root: &std::path::Path) {
-    state.plugins_installed = hermes_engine::plugins::installed(root).unwrap_or_default();
-    state.plugin_catalog = hermes_engine::plugins::updates::catalog(root);
-    state.plugin_updates = hermes_engine::plugins::updates::status(root);
+    state.plugins_installed = mercury_engine::plugins::installed(root).unwrap_or_default();
+    state.plugin_catalog = mercury_engine::plugins::updates::catalog(root);
+    state.plugin_updates = mercury_engine::plugins::updates::status(root);
     state.plugin_pages = super::plugin_pages::discover(root, &state.plugins_installed);
 }
 
 /// Refresh the plugin catalog and apply plugin updates when the app starts. The gateway does the
 /// same when it starts, but it may still be running from an earlier launch.
-pub(super) fn at_launch(app: &Hermes) -> Task<Message> {
+pub(super) fn at_launch(app: &Mercury) -> Task<Message> {
     let Some(root) = app.library.as_ref().map(|library| library.root().to_owned()) else { return Task::none() };
     if !app.profile_settings.saved.plugin_auto_update { return Task::none(); }
-    Task::perform(async move { hermes_engine::plugins::updates::run(&root).await.map_err(|e| format!("{e:#}")) },
+    Task::perform(async move { mercury_engine::plugins::updates::run(&root).await.map_err(|e| format!("{e:#}")) },
         |result| pressed(Action::LaunchPluginsChecked(result)))
 }
 
 fn reset_paging(state: &mut State) { state.limit = PAGE; state.detail = None; state.document = None; state.review.close(); }
 
-fn refresh_runtime_plugins(app:&mut Hermes)->Task<Message>{
+fn refresh_runtime_plugins(app:&mut Mercury)->Task<Message>{
     let Ok(conn)=app.chat_connection() else{return Task::none()};
     Task::perform(async move{conn.request("commands.catalog",json!({})).await},|result|Message::Capability(Action::RuntimePlugins(result)))
 }
 
-pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
+pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
     let status_conn = if matches!(&action,Action::Show(Page::Plugins)){app.chat_connection().ok()}else{None};
     let root = app.library.as_ref().map(|lib| lib.root().to_owned());
     let review_root = root.as_deref().filter(|_| review::local_root(app).is_some());
@@ -235,7 +235,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             state.installing.remove(&id);
             let name = id.rsplit('/').next().unwrap_or(&id).to_owned();
             match result {
-                Ok(status) => { state.status = status; state.notice = Some(format!("Installed {name}. Hermes can use it in your next message."));
+                Ok(status) => { state.status = status; state.notice = Some(format!("Installed {name}. Mercury can use it in your next message."));
                     if state.detail.as_deref() == Some(id.as_str()) { state.document = root.as_ref().and_then(|r| skill_catalog::document(r, &id).ok().flatten()); } }
                 Err(e) => state.error = Some(format!("Could not install {name}: {e}")),
             }
@@ -256,8 +256,8 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         Action::PluginCategory(f) => { state.plugin_category = f.value; state.limit = PAGE; }
         Action::PluginsInstalledOnly(on) => { state.plugins_installed_only = on; state.limit = PAGE; }
         Action::PluginOpen(name) => if let Some(root) = &root {
-            let values = hermes_engine::plugins::config(root, &name);
-            state.plugin_form = hermes_engine::plugins::config_schema(root, &name).into_iter()
+            let values = mercury_engine::plugins::config(root, &name);
+            state.plugin_form = mercury_engine::plugins::config_schema(root, &name).into_iter()
                 .map(|f| {
                     let v = if f.secret {
                         String::new()
@@ -283,7 +283,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         Action::PluginSaveConfig => if let (Some(library), Some(name)) = (app.library.as_ref(), &state.plugin_detail) {
             match library.save_plugin_config_form(name, &state.plugin_form, &state.plugin_clear_secrets) {
                 Ok(()) => {
-                    for field in hermes_engine::plugins::config_schema(library.root(), name).into_iter().filter(|f| f.secret) {
+                    for field in mercury_engine::plugins::config_schema(library.root(), name).into_iter().filter(|f| f.secret) {
                         state.plugin_form.insert(field.key, String::new());
                     }
                     state.plugin_clear_secrets.clear();
@@ -300,7 +300,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             state.notice = Some("Finish signing in in your browser…".into()); state.error = None;
             let target = name.clone();
             return Task::perform(async move {
-                hermes_engine::plugins::sign_in(&root, &target, |url: &str| { let _ = super::open_url(url); }).await.map_err(|e| format!("{e:#}"))
+                mercury_engine::plugins::sign_in(&root, &target, |url: &str| { let _ = super::open_url(url); }).await.map_err(|e| format!("{e:#}"))
             }, move |r| pressed(Action::PluginSignedIn(name.clone(), r)));
         }
         Action::PluginSignedIn(name, result) => {
@@ -322,7 +322,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             let id = review.id;
             let entry = review.plugin.entry.clone();
             return Task::perform(async move {
-                tokio::task::spawn_blocking(move || hermes_engine::plugins::review_catalog_plugin(&root, &entry)
+                tokio::task::spawn_blocking(move || mercury_engine::plugins::review_catalog_plugin(&root, &entry)
                     .map(std::sync::Arc::new).map_err(|error| format!("{error:#}")))
                     .await.unwrap_or_else(|error| Err(error.to_string()))
             }, move |result| pressed(Action::PluginCompatibilityChecked(id, result)));
@@ -340,7 +340,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             let name = review.plugin.name.clone();
             if state.plugin_busy.contains(&name) { return Task::none(); }
             // A refresh can change the source, revision or disclosure of the reviewed item.
-            state.plugin_catalog = hermes_engine::plugins::updates::catalog(&root);
+            state.plugin_catalog = mercury_engine::plugins::updates::catalog(&root);
             let plugin = match recheck(&state.plugin_catalog, &review.plugin) {
                 Recheck::Reviewed(plugin) => plugin,
                 Recheck::Moved(plugin) => {
@@ -381,15 +381,15 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             let Some(root) = root else { return Task::none() };
             if state.plugin_checking { return Task::none(); }
             state.plugin_checking = true; state.error = None; state.notice = Some("Checking for plugin updates…".into());
-            return Task::perform(async move { hermes_engine::plugins::updates::run(&root).await.map_err(|e| format!("{e:#}")) },
+            return Task::perform(async move { mercury_engine::plugins::updates::run(&root).await.map_err(|e| format!("{e:#}")) },
                 |result| pressed(Action::PluginsChecked(result)));
         }
         Action::PluginsChecked(result) => {
             state.plugin_checking = false;
             match result {
                 Ok(status) => {
-                    state.notice = Some(hermes_engine::plugins::updates::summary(&status.outcomes).unwrap_or_else(|| "Every installed plugin is up to date.".into()));
-                    let updated = status.outcomes.iter().any(|o| matches!(o, hermes_engine::plugins::updates::Outcome::Updated { .. }));
+                    state.notice = Some(mercury_engine::plugins::updates::summary(&status.outcomes).unwrap_or_else(|| "Every installed plugin is up to date.".into()));
+                    let updated = status.outcomes.iter().any(|o| matches!(o, mercury_engine::plugins::updates::Outcome::Updated { .. }));
                     if let Some(root) = &root { load_plugins(state, root); }
                     if updated { return refresh_runtime_plugins(app); }
                 }
@@ -400,13 +400,13 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         Action::LaunchPluginsChecked(result) => {
             let Ok(status) = result else { return Task::none() };
             if let Some(root) = &root { load_plugins(state, root); }
-            if let Some(line) = hermes_engine::plugins::updates::summary(&status.outcomes) { app.note(line); }
-            if status.outcomes.iter().any(|o| matches!(o, hermes_engine::plugins::updates::Outcome::Updated { .. })) {
+            if let Some(line) = mercury_engine::plugins::updates::summary(&status.outcomes) { app.note(line); }
+            if status.outcomes.iter().any(|o| matches!(o, mercury_engine::plugins::updates::Outcome::Updated { .. })) {
                 return refresh_runtime_plugins(app);
             }
         }
         Action::PluginEnable(name, on) => if let Some(root) = &root {
-            if let Err(e) = hermes_engine::plugins::set_enabled(root, &name, on) { state.error = Some(format!("{e:#}")); }
+            if let Err(e) = mercury_engine::plugins::set_enabled(root, &name, on) { state.error = Some(format!("{e:#}")); }
             load_plugins(state, root);
             return refresh_runtime_plugins(app);
         },
@@ -417,7 +417,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             let removed = name.clone();
             // Windows may have to wait for the plugin to stop.
             return Task::perform(async move {
-                tokio::task::spawn_blocking(move || hermes_engine::plugins::uninstall(&root, &removed).map(|()| "Plugin removed.".to_owned()).map_err(|e| format!("{e:#}"))).await.unwrap_or_else(|e| Err(e.to_string()))
+                tokio::task::spawn_blocking(move || mercury_engine::plugins::uninstall(&root, &removed).map(|()| "Plugin removed.".to_owned()).map_err(|e| format!("{e:#}"))).await.unwrap_or_else(|e| Err(e.to_string()))
             }, move |result| pressed(Action::PluginInstalled(name.clone(), result)));
         }
         #[cfg(feature = "warlock")]
@@ -515,7 +515,7 @@ fn filtered(state: &State) -> Vec<&'static Entry> {
 // ---------------------------------------------------------------- view
 fn pressed(action: Action) -> Message { Message::Capability(action) }
 
-pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
+pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     let state = &app.capabilities; let p = ui::palette(app.dark);
     let skills_count = state.status.installed.len();
     // The Tools page lists toolsets, so its badge counts the toolsets that are switched on.
@@ -561,7 +561,7 @@ fn search_bar<'a>(placeholder: &'a str, value: &'a str, p: ui::Palette, trailing
         .padding([4, 12]).width(Fill).style(move |_| ui::panel(p.card, 8.0, Some(p.border))).into()
 }
 
-fn skills(app: &Hermes) -> Element<'_, Message> {
+fn skills(app: &Mercury) -> Element<'_, Message> {
     let state = &app.capabilities; let p = ui::palette(app.dark);
     if let Some(id) = &state.detail { return detail(app, id); }
     if review::is_open(app) { return review::detail(app); }
@@ -610,7 +610,7 @@ fn skills(app: &Hermes) -> Element<'_, Message> {
     }
     let installed_rows: Vec<&Entry> = skill_catalog::entries().iter().filter(|e| installed(state, e) && e.featured == 0).collect();
     if !installed_rows.is_empty() {
-        col = col.push(section("Installed", "Skills Hermes can use now. Switch one off to hide it from the agent.", Some(Action::InstalledOnly(true)), p))
+        col = col.push(section("Installed", "Skills Mercury can use now. Switch one off to hide it from the agent.", Some(Action::InstalledOnly(true)), p))
             .push(grid(app, installed_rows.into_iter().take(SHELF).collect()));
     }
     let mut shelves: Vec<(&str, Vec<&Entry>)> = Vec::new();
@@ -643,7 +643,7 @@ fn section<'a>(title: &str, blurb: &str, see_all: Option<Action>, p: ui::Palette
     container(head).padding(iced::Padding { top: 10.0, ..Default::default() }).into()
 }
 
-fn hero(app: &Hermes, entry: &'static Entry, count: usize) -> Element<'static, Message> {
+fn hero(app: &Mercury, entry: &'static Entry, count: usize) -> Element<'static, Message> {
     let state = &app.capabilities; let p = ui::palette(app.dark);
     let backdrop: Element<'static, Message> = match artwork(entry) {
         Some(handle) => image(handle).content_fit(ContentFit::Fill).width(Fill).height(260).into(),
@@ -696,7 +696,7 @@ fn install_control(state: &State, entry: &'static Entry, prominent: bool, p: ui:
             text_color: Color::WHITE, border: Border { radius: 6.0.into(), ..Default::default() }, ..Default::default() }).into()
 }
 
-fn card(app: &Hermes, entry: &'static Entry) -> Element<'static, Message> {
+fn card(app: &Mercury, entry: &'static Entry) -> Element<'static, Message> {
     let state = &app.capabilities; let p = ui::palette(app.dark);
     let chip = |label: String| container(text(label).size(10).color(p.muted)).padding([2, 6]).style(move |_| ui::panel(p.secondary, 4.0, None));
     let mut tags = row![chip(source_label(&entry.source).to_owned())].spacing(5);
@@ -713,7 +713,7 @@ fn card(app: &Hermes, entry: &'static Entry) -> Element<'static, Message> {
             border: Border { radius: 10.0.into(), width: 1.0, color: if status == button::Status::Hovered { Color { a: 0.5, ..p.accent } } else { p.border } }, ..Default::default() }).into()
 }
 
-fn grid(app: &Hermes, entries: Vec<&'static Entry>) -> Element<'static, Message> {
+fn grid(app: &Mercury, entries: Vec<&'static Entry>) -> Element<'static, Message> {
     let mut rows = column![].spacing(12);
     for chunk in entries.chunks(3) {
         let mut line = row![].spacing(12);
@@ -724,7 +724,7 @@ fn grid(app: &Hermes, entries: Vec<&'static Entry>) -> Element<'static, Message>
     rows.into()
 }
 
-fn detail<'a>(app: &'a Hermes, id: &'a str) -> Element<'a, Message> {
+fn detail<'a>(app: &'a Mercury, id: &'a str) -> Element<'a, Message> {
     let state = &app.capabilities; let p = ui::palette(app.dark);
     let back = button(row![ui::icon("chevron-left", 12, p.muted), text("Skills").size(12).color(p.muted)].spacing(4).align_y(Alignment::Center))
         .on_press(pressed(Action::CloseDetail)).style(ui::quiet_button);
@@ -772,7 +772,7 @@ impl PluginReview {
 enum Compatibility {
     Unchecked,
     Checking,
-    Checked(Result<std::sync::Arc<hermes_engine::plugins::ReviewedCatalogPlugin>, String>),
+    Checked(Result<std::sync::Arc<mercury_engine::plugins::ReviewedCatalogPlugin>, String>),
 }
 
 #[derive(Debug, PartialEq)]
@@ -790,7 +790,7 @@ fn recheck<'a>(catalog: &'a [Plugin], reviewed: &Plugin) -> Recheck<'a> {
     }
 }
 
-fn plugin_review<'a>(app: &'a Hermes, review: &'a PluginReview) -> Element<'a, Message> {
+fn plugin_review<'a>(app: &'a Mercury, review: &'a PluginReview) -> Element<'a, Message> {
     let p = ui::palette(app.dark);
     let plugin = &review.plugin;
     let source = if plugin.entry.subdir.is_empty() { plugin.entry.repo.clone() } else { format!("{} · {}", plugin.entry.repo, plugin.entry.subdir) };
@@ -835,15 +835,15 @@ fn review_install_label(state: &State, plugin: &Plugin) -> &'static str {
 fn display(plugin: &Plugin) -> String { if plugin.entry.title.is_empty() { plugin.name.clone() } else { plugin.entry.title.clone() } }
 
 fn plugin_field_placeholder<'a>(
-    field: &'a hermes_engine::plugins::Field,
-    secret_state: Option<hermes_engine::plugins::SecretState>,
+    field: &'a mercury_engine::plugins::Field,
+    secret_state: Option<mercury_engine::plugins::SecretState>,
     clearing: bool,
 ) -> &'a str {
     if field.secret && clearing {
         "will clear on save"
-    } else if secret_state == Some(hermes_engine::plugins::SecretState::Unreadable) {
+    } else if secret_state == Some(mercury_engine::plugins::SecretState::Unreadable) {
         "saved (unreadable) · paste to replace"
-    } else if secret_state == Some(hermes_engine::plugins::SecretState::Saved) {
+    } else if secret_state == Some(mercury_engine::plugins::SecretState::Saved) {
         "saved · paste to replace"
     } else if field.default.is_empty() {
         &field.kind
@@ -852,19 +852,19 @@ fn plugin_field_placeholder<'a>(
     }
 }
 
-fn plugin_detail<'a>(app: &'a Hermes, name: &'a str) -> Element<'a, Message> {
+fn plugin_detail<'a>(app: &'a Mercury, name: &'a str) -> Element<'a, Message> {
     let state = &app.capabilities; let p = ui::palette(app.dark);
     let root = app.library.as_ref().map(|l| l.root().to_owned()).unwrap_or_default();
     let Some(record) = state.plugins_installed.iter().find(|i| i.name == name) else { return Space::new().into() };
     let catalog = state.plugin_catalog.iter().find(|p| p.name == name);
     let busy = state.plugin_busy.contains(name);
     let mut actions = row![].spacing(8).align_y(Alignment::Center);
-    if let Some(entry) = catalog && hermes_engine::plugins::update_available(record, &entry.entry.sha) {
+    if let Some(entry) = catalog && mercury_engine::plugins::update_available(record, &entry.entry.sha) {
         actions = actions.push(button(text(if busy { "Updating…" } else { "Update" }).size(12)).padding([5, 12]).on_press_maybe((!busy).then(|| pressed(Action::PluginReview(name.to_owned())))));
     }
-    let http = hermes_engine::plugins::http_servers(&root, name).unwrap_or_default();
+    let http = mercury_engine::plugins::http_servers(&root, name).unwrap_or_default();
     if !http.is_empty() {
-        let signed = hermes_engine::plugins::signed_in(&root, name);
+        let signed = mercury_engine::plugins::signed_in(&root, name);
         actions = actions.push(button(text(if busy { "Signing in…" } else if signed { "Sign in again" } else { "Sign in" }).size(12)).padding([5, 12]).style(ui::quiet_button)
             .on_press_maybe((!busy).then(|| pressed(Action::PluginSignIn(name.to_owned())))));
     }
@@ -874,20 +874,20 @@ fn plugin_detail<'a>(app: &'a Hermes, name: &'a str) -> Element<'a, Message> {
     let mut body = column![text(record.title.clone()).size(18).font(ui::medium()), text(facts).size(12).color(p.muted)].spacing(8);
     if !record.description.is_empty() { body = body.push(text(record.description.clone()).size(13).color(p.muted)); }
     if !record.skills.is_empty() { body = body.push(text(format!("Skills: {}", record.skills.join(", "))).size(12).color(p.muted)); }
-    let schema = hermes_engine::plugins::config_schema(&root, name);
+    let schema = mercury_engine::plugins::config_schema(&root, name);
     if !schema.is_empty() {
-        let secret_states = hermes_engine::plugins::secret_states(&root, name);
+        let secret_states = mercury_engine::plugins::secret_states(&root, name);
         body = body.push(text("Settings").size(13).font(ui::medium()));
         for field in schema {
             let value = state.plugin_form.get(&field.key).cloned().unwrap_or_default();
             let key = field.key.clone();
-            let secret_state = field.secret.then(|| secret_states.get(&field.key).copied().unwrap_or(hermes_engine::plugins::SecretState::Unset));
+            let secret_state = field.secret.then(|| secret_states.get(&field.key).copied().unwrap_or(mercury_engine::plugins::SecretState::Unset));
             let clearing = state.plugin_clear_secrets.contains(&field.key);
             let placeholder = plugin_field_placeholder(&field, secret_state, clearing);
             let input = text_input(placeholder, &value).secure(field.secret).size(13).padding([6, 9]).width(320)
                 .on_input(move |v| pressed(Action::PluginField(key.clone(), v)));
             let mut control = row![input].spacing(8).align_y(Alignment::Center);
-            if matches!(secret_state, Some(hermes_engine::plugins::SecretState::Saved | hermes_engine::plugins::SecretState::Unreadable)) {
+            if matches!(secret_state, Some(mercury_engine::plugins::SecretState::Saved | mercury_engine::plugins::SecretState::Unreadable)) {
                 let clear_key = field.key.clone();
                 control = control.push(button(text(if clearing { "Undo" } else { "Clear" }).size(11)).padding([5, 9]).style(ui::quiet_button)
                     .on_press(pressed(Action::PluginClearSecret(clear_key))));
@@ -901,7 +901,7 @@ fn plugin_detail<'a>(app: &'a Hermes, name: &'a str) -> Element<'a, Message> {
 }
 
 /// "Plugins update at launch and daily · checked 3 hours ago  [Check now]" above the catalog.
-fn update_line(app: &Hermes, p: ui::Palette) -> Element<'_, Message> {
+fn update_line(app: &Mercury, p: ui::Palette) -> Element<'_, Message> {
     let state = &app.capabilities;
     let auto = app.profile_settings.saved.plugin_auto_update;
     let checked = state.plugin_updates.checked_at.map_or_else(|| "not checked yet".to_owned(), |at| format!("checked {}", ago(chrono::Utc::now().timestamp() - at)));
@@ -919,11 +919,11 @@ fn ago(seconds: i64) -> String {
     format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
 }
 
-fn plugins(app: &Hermes) -> Element<'_, Message> {
+fn plugins(app: &Mercury) -> Element<'_, Message> {
     let state = &app.capabilities; let p = ui::palette(app.dark);
     let mut counts = std::collections::BTreeMap::<&str, usize>::new();
     for plugin in &state.plugin_catalog { *counts.entry(&plugin.category).or_default() += 1; }
-    let stock = hermes_gateway::stock_plugins::has_memory_plugin();
+    let stock = mercury_gateway::stock_plugins::has_memory_plugin();
     if stock { *counts.entry("Memory").or_default() += 1; }
     let options: Vec<Facet> = std::iter::once(all("All categories")).chain(counts.iter().map(|(c, n)| facet(c, *n))).collect();
     let selected = options.iter().find(|f| f.value == state.plugin_category).cloned();
@@ -1029,7 +1029,7 @@ fn can_discover(state: &State) -> bool {
     !state.busy && !state.url.is_empty() && state.url == state.saved_url && state.token.is_empty()
 }
 
-fn connectors(app: &Hermes) -> Element<'_, Message> {
+fn connectors(app: &Mercury) -> Element<'_, Message> {
     let state = &app.capabilities; let p = ui::palette(app.dark);
     let configured = app.library.is_some() && !state.url.is_empty();
     let token_hint = if state.has_token { "Saved token · enter a replacement" } else { "Bearer token (optional)" };
@@ -1049,7 +1049,7 @@ fn connectors(app: &Hermes) -> Element<'_, Message> {
             Space::new().width(Fill),
             button(text("Disconnect").size(12)).padding([5, 12]).style(ui::quiet_button).on_press_maybe(configured.then_some(pressed(Action::Save(true))))].spacing(8),
     ].spacing(12);
-    if state.environment && configured { card = card.push(text("Using the endpoint from HERMES_RUST_MCP_URL.").size(12).color(p.muted)); }
+    if state.environment && configured { card = card.push(text("Using the endpoint from MERCURY_MCP_URL.").size(12).color(p.muted)); }
     if state.busy { card = card.push(text("Discovering tools…").size(12).color(p.muted)); }
     if !state.tools.is_empty() {
         let mut list = column![text(format!("{} tools", state.tools.len())).size(12).color(p.muted)].spacing(4);
@@ -1058,7 +1058,7 @@ fn connectors(app: &Hermes) -> Element<'_, Message> {
     }
     let enabled = app.profile_settings.saved.mcp_tools;
     column![container(card).padding(18).width(Fill).style(move |_| ui::panel(p.card, 10.0, Some(p.border))),
-        row![toggler(enabled).size(15).on_toggle(|on| pressed(Action::Toolset("mcp_tools", on))), text("Offer MCP tools to Hermes").size(13)].spacing(8).align_y(Alignment::Center),
+        row![toggler(enabled).size(15).on_toggle(|on| pressed(Action::Toolset("mcp_tools", on))), text("Offer MCP tools to Mercury").size(13)].spacing(8).align_y(Alignment::Center),
     ].spacing(14).into()
 }
 
@@ -1070,10 +1070,10 @@ const TOOLSETS: [(&str, &str, &str); 5] = [
     ("mcp_tools", "MCP", "Tools from the connected MCP server."),
 ];
 
-fn toolsets(app: &Hermes) -> Element<'_, Message> {
+fn toolsets(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark); let saved = &app.profile_settings.saved;
     let specs = tools::tool_specs();
-    let mut col = column![text("Switch a toolset off to stop Hermes from requesting its tools. Changes apply to the next message.").size(12).color(p.muted)].spacing(12);
+    let mut col = column![text("Switch a toolset off to stop Mercury from requesting its tools. Changes apply to the next message.").size(12).color(p.muted)].spacing(12);
     for (key, title, blurb) in TOOLSETS {
         let on = serde_json::to_value(saved).ok().and_then(|v| v[key].as_bool()).unwrap_or(false);
         let members: Vec<String> = specs.iter().filter_map(|s| s["function"]["name"].as_str()).filter(|name| {
@@ -1111,7 +1111,7 @@ fn toolsets(app: &Hermes) -> Element<'_, Message> {
             ].spacing(8).align_y(Alignment::Center),
         ].spacing(8);
         if state.warlock_manual {
-            let manual = hermes_engine::warlock_help(&json!({"topic":"manual"}));
+            let manual = mercury_engine::warlock_help(&json!({"topic":"manual"}));
             warlock = warlock.push(text(manual["text"].as_str().unwrap_or_default().to_owned()).size(13));
         }
         col = col.push(container(warlock).padding(14).width(Fill).style(move |_| ui::panel(p.card, 10.0, Some(p.border))));
@@ -1124,7 +1124,7 @@ mod catalog_tests {
     use super::*;
 
     fn row(name: &str, sha: char, description: &str) -> Plugin {
-        let entry = hermes_engine::plugins::CatalogEntry {
+        let entry = mercury_engine::plugins::CatalogEntry {
             name: name.into(), title: format!("{name} title"), repo: "https://github.com/example/plugin".into(),
             sha: sha.to_string().repeat(40), subdir: String::new(),
         };
@@ -1147,11 +1147,11 @@ mod catalog_tests {
     #[test]
     fn an_installed_plugin_reviews_its_update_and_sign_in_results_settle() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _) = Hermes::new();
+            let (mut app, _) = Mercury::new();
             let mut newer = row("kit", 'b', "Kit");
             newer.platforms = vec!["windows".into()];
             app.capabilities.plugin_catalog = vec![newer, row("fresh", 'c', "Fresh")];
-            app.capabilities.plugins_installed = vec![hermes_engine::plugins::Installed {
+            app.capabilities.plugins_installed = vec![mercury_engine::plugins::Installed {
                 name: "kit".into(), title: "Kit".into(), sha: 'a'.to_string().repeat(40), enabled: true, ..Default::default()
             }];
 
@@ -1179,7 +1179,7 @@ mod catalog_tests {
     #[test]
     fn install_shows_the_whole_disclosure_and_starts_nothing_until_confirmed() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _) = Hermes::new();
+            let (mut app, _) = Mercury::new();
             let disclosure = format!("{} Reviewer note: it reads your clipboard and runs only on Windows.", "A pet that lives on the desktop. ".repeat(6));
             assert!(disclosure.chars().count() > 100, "longer than the card preview");
             app.capabilities.plugin_catalog = vec![row("fixture-pet", 'c', &disclosure)];
@@ -1222,7 +1222,7 @@ mod catalog_tests {
     #[test]
     fn plugin_runtime_view_describes_each_activation_boundary() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _) = Hermes::new();
+            let (mut app, _) = Mercury::new();
             app.capabilities.gateway_plugins = vec![json!({
                 "id":"fixture", "title":"Fixture",
                 "contributions":[
@@ -1248,6 +1248,45 @@ mod catalog_tests {
     }
 
     #[test]
+    fn completed_install_refreshes_only_the_selected_skill() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let id = "example/notes".to_owned();
+            let status = skill_catalog::put_documents(app.library.as_ref().unwrap().root(),
+                "example/", vec![(id.clone(), "Notes guide".into())]).unwrap();
+            app.capabilities.detail = Some(id.clone());
+            app.capabilities.installing.insert(id.clone());
+            let _ = update(&mut app, Action::Installed(id.clone(), Ok(status.clone())));
+            assert!(!app.capabilities.installing.contains(&id));
+            assert!(app.capabilities.status.installed.contains(&id));
+            assert_eq!(app.capabilities.notice.as_deref(), Some("Installed notes. Mercury can use it in your next message."));
+            assert_eq!(app.capabilities.document.as_deref(), Some("Notes guide"));
+
+            app.capabilities.detail = Some("example/calendar".into());
+            app.capabilities.document = Some("Calendar guide".into());
+            let _ = update(&mut app, Action::Installed(id, Ok(status)));
+            assert_eq!(app.capabilities.document.as_deref(), Some("Calendar guide"));
+        });
+    }
+
+    #[test]
+    fn environment_notice_requires_a_configured_connector() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            for (environment, url, shown) in [
+                (true, "https://example.test/mcp", true),
+                (false, "https://example.test/mcp", false),
+                (true, "", false),
+            ] {
+                app.capabilities.environment = environment;
+                app.capabilities.url = url.into();
+                let labels = crate::interaction_tests::element_texts(connectors(&app));
+                assert_eq!(labels.iter().any(|line| line.contains("MERCURY_MCP_URL")), shown, "{labels:?}");
+            }
+        });
+    }
+
+    #[test]
     fn discovery_requires_the_visible_connector_to_match_saved_settings() {
         let mut state = State { url:"https://example.test/new".into(), saved_url:"https://example.test/old".into(), ..Default::default() };
         assert!(!can_discover(&state));
@@ -1260,7 +1299,7 @@ mod catalog_tests {
 
     #[test]
     fn plugin_settings_form_validates_saves_and_clears_secrets() {
-        use hermes_engine::plugins::{Field, SecretState, config, secret_states};
+        use mercury_engine::plugins::{Field, SecretState, config, secret_states};
 
         // Cover every placeholder state branch.
         let secret_field = Field { key: "api_key".into(), kind: "str".into(), description: String::new(), default: String::new(), secret: true };
@@ -1272,9 +1311,9 @@ mod catalog_tests {
         assert_eq!(plugin_field_placeholder(&plain_field, None, true), "3");
 
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _) = Hermes::new();
+            let (mut app, _) = Mercury::new();
             let profile = app.library.as_ref().unwrap().create_profile("work").unwrap();
-            app.library = Some(hermes_library::Library::open(&profile.path).unwrap());
+            app.library = Some(mercury_library::Library::open(&profile.path).unwrap());
             let root = app.library.as_ref().unwrap().root().to_owned();
             std::fs::write(root.join(".sealed-in-tests"), "").unwrap();
             let package = root.join("plugins").join("kit");
@@ -1335,7 +1374,7 @@ mod warlock_tests {
     #[test]
     fn controls_apply_only_their_field_to_current_profile_settings() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _) = Hermes::new();
+            let (mut app, _) = Mercury::new();
             let root = app.library.as_ref().unwrap().root().to_owned();
             let _ = open(&mut app);
             let bundle = root.join("warlock-bundle");

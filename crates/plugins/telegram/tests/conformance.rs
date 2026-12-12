@@ -2,13 +2,13 @@ mod fixtures;
 
 use axum::http::StatusCode;
 use fixtures::*;
-use hermes_gateway_core::{
+use mercury_gateway_core::{
     RunningGateway,
     messaging::{
         AdapterFuture, AudioService, GatewayError, test_support::{Model, dispatch}, voice_codec,
     },
 };
-use hermes_telegram_plugin::STOCK_ADAPTER;
+use mercury_telegram_plugin::STOCK_ADAPTER;
 use serde_json::json;
 use std::sync::Arc;
 
@@ -181,7 +181,7 @@ async fn an_ambiguous_send_blocks_its_route_across_restart_while_another_route_d
                 held["id"].as_str().unwrap().into(),
                 held["part"].as_u64().unwrap() as u32,
                 held["attempt"].as_u64().unwrap() as u32,
-                hermes_gateway_core::messaging::DeliveryResolution::Delivered,
+                mercury_gateway_core::messaging::DeliveryResolution::Delivered,
             )
             .await
             .unwrap()
@@ -504,9 +504,9 @@ async fn voice_note_uses_profile_speech_in_both_directions_and_sends_ogg_opus() 
 #[tokio::test]
 async fn previous_sqlite_inbox_prevents_the_stock_adapter_from_acknowledging_the_bot() {
     let (root, _model, fixture, gateway) = opening().await;
-    let store = hermes_telegram::Store::new(root.path());
+    let store = mercury_telegram::Store::new(root.path());
     store
-        .load_inbox(&hermes_telegram::telegram::Identity {
+        .load_inbox(&mercury_telegram::telegram::Identity {
             id: BOT,
             username: "fixture_bot".into(),
             name: "Fixture".into(),

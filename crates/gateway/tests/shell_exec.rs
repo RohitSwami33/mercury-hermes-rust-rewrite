@@ -1,6 +1,6 @@
 mod support;
 
-use hermes_gateway::{
+use mercury_gateway::{
     client::{ClientError, ClientOptions, GatewayClient},
     owner::OwnerConnection,
 };
@@ -25,7 +25,7 @@ impl Drop for Process {
 
 fn launch(root: &Path) -> Process {
     Process(
-        Command::new(env!("CARGO_BIN_EXE_hermes-gateway"))
+        Command::new(env!("CARGO_BIN_EXE_mercury-gateway"))
             .args([
                 "gateway",
                 "run",
@@ -36,8 +36,8 @@ fn launch(root: &Path) -> Process {
             ])
             .arg(root)
             .env_remove("TERMINAL_ENV")
-            .env_remove("HERMES_DASHBOARD_PUBLIC_URL")
-            .env("HERMES_RUST_API_KEY", PROVIDER_SECRET)
+            .env_remove("MERCURY_DASHBOARD_PUBLIC_URL")
+            .env("MERCURY_API_KEY", PROVIDER_SECRET)
             .env("OPENROUTER_API_KEY", PROVIDER_SECRET)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -98,7 +98,7 @@ async fn composer_capture_requires_private_local_provenance_and_a_frozen_local_w
         .await
         .unwrap();
 
-    let project = hermes_library::Library::open(root)
+    let project = mercury_library::Library::open(root)
         .unwrap()
         .add_project(&cwd)
         .unwrap();

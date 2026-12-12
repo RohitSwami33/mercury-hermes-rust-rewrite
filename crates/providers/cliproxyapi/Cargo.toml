@@ -1,12 +1,12 @@
 [package]
-name = "hermes-cliproxyapi-plugin"
+name = "mercury-cliproxyapi-plugin"
 version.workspace = true
 edition.workspace = true
 publish = false
 
 [dependencies]
 anyhow.workspace = true
-hermes-engine = { path = "../../engine" }
+mercury-engine = { path = "../../engine" }
 tokio.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 fs2 = "0.4"
@@ -22,11 +22,11 @@ tempfile = "3"
 [dev-dependencies]
 axum = { version = "0.8", features = ["multipart", "ws"] }
 async-channel.workspace = true
-hermes-gateway = { path = "../../gateway" }
-hermes-gateway-core = { path = "../../gateway/core", features = ["test-support", "voice-codec"] }
-hermes-discord-plugin = { path = "../../plugins/discord", features = ["test-support"] }
-hermes-slack-plugin = { path = "../../plugins/slack" }
-hermes-telegram = { path = "../../telegram" }
-hermes-telegram-plugin = { path = "../../plugins/telegram" }
-hermes-whatsapp-plugin = { path = "../../plugins/whatsapp", features = ["test-support"] }
+mercury-gateway = { path = "../../gateway" }
+mercury-gateway-core = { path = "../../gateway/core", features = ["test-support", "voice-codec"] }
+mercury-discord-plugin = { path = "../../plugins/discord", features = ["test-support"] }
+mercury-slack-plugin = { path = "../../plugins/slack" }
+mercury-telegram = { path = "../../telegram" }
+mercury-telegram-plugin = { path = "../../plugins/telegram" }
+mercury-whatsapp-plugin = { path = "../../plugins/whatsapp", features = ["test-support"] }
 url = "2"

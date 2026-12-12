@@ -107,7 +107,7 @@ fn plugin_config_validates_schema_types_rejects_malformed_and_handles_secrets() 
     form.insert("api_key".into(), "another-secret".into());
     save_config_form(root.path(), "kit", &form, &empty_clears, None).unwrap();
     let raw = fs::read_to_string(config_path(root.path(), "kit")).unwrap();
-    let damaged = raw.replace("hermes-sealed:1:", "hermes-sealed:1:AAAA");
+    let damaged = raw.replace("mercury-sealed:1:", "mercury-sealed:1:AAAA");
     fs::write(config_path(root.path(), "kit"), &damaged).unwrap();
     assert_eq!(secret_states(root.path(), "kit")["api_key"], SecretState::Unreadable);
     form.insert("api_key".into(), String::new());

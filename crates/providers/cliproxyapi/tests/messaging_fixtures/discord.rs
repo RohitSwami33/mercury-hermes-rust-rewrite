@@ -7,7 +7,7 @@ use axum::{
     },
     response::{IntoResponse, Response},
 };
-use hermes_gateway_core::messaging::{EnrollmentCredential, runtime::now};
+use mercury_gateway_core::messaging::{EnrollmentCredential, runtime::now};
 use tokio::sync::mpsc;
 
 const BOT_TOKEN: &str = "fixture-discord-token";
@@ -137,7 +137,7 @@ async fn health_and_quota_return_only_as_private_discord_interactions() {
     let proxy = Proxy::install(root.path()).await;
     let model = Model::new()
         .await
-        .with_stock_adapter(hermes_discord_plugin::STOCK_ADAPTER);
+        .with_stock_adapter(mercury_discord_plugin::STOCK_ADAPTER);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (wire, mut wires) = mpsc::channel(8);
@@ -157,7 +157,7 @@ async fn health_and_quota_return_only_as_private_discord_interactions() {
         "guilds":{"11":{"channels":{"21":{}}}},
     }))
     .unwrap();
-    let adapter = hermes_discord_plugin::fixture_adapter(
+    let adapter = mercury_discord_plugin::fixture_adapter(
         root.path(),
         "discord-fixture",
         settings,

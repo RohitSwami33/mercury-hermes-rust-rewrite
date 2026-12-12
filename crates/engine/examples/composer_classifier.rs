@@ -1,5 +1,5 @@
 //! Input-only driver for the stock composer differential test.
-use hermes_engine::shell::Command;
+use mercury_engine::shell::Command;
 use serde::Deserialize;
 use std::{io, path::PathBuf};
 

@@ -1,6 +1,6 @@
 //! Selected Python memory and replay of committed provider handoffs.
 use super::*;
-use hermes_engine::{
+use mercury_engine::{
     plugins::{PythonMemory, PythonPlugin},
     settings::{MemoryProvider, ProfileSettings},
 };
@@ -143,7 +143,7 @@ struct PythonSource {
     settings: Settings,
     history: History,
     authority: Authority,
-    route: hermes_engine::inference::ProviderRoute,
+    route: mercury_engine::inference::ProviderRoute,
 }
 
 impl PythonSource {
@@ -325,7 +325,7 @@ impl Shared {
         summary: &SessionSummary,
         settings: &Settings,
     ) -> bool {
-        matches!(summary.source, hermes_library::SessionSource::Native)
+        matches!(summary.source, mercury_library::SessionSource::Native)
             && summary.bot.is_none()
             && !summary.archived
             && !summary
@@ -348,7 +348,7 @@ impl Shared {
         let selection = self.configured_python()?;
         // A prompt receipt must not wait for Python worker startup. The
         // configured ID is pinned here, and preparation verifies its handle.
-        hermes_engine::plugins::installed(self.library.root())
+        mercury_engine::plugins::installed(self.library.root())
             .ok()?
             .iter()
             .any(|plugin| {
@@ -524,7 +524,7 @@ impl Shared {
             .map(|live| {
                 let settings = lock(&live.settings);
                 let config = lock(&live.config).clone();
-                hermes_engine::inference::ProviderRoute::new(config, settings.generation_options.provider_group.clone())
+                mercury_engine::inference::ProviderRoute::new(config, settings.generation_options.provider_group.clone())
             })
             .unwrap_or_else(|| {
                 let (mut config, group) = if let Some(endpoint) = &settings.model_endpoint {
@@ -540,7 +540,7 @@ impl Shared {
                 if let Some(model) = &settings.model {
                     config.model.clone_from(model);
                 }
-                hermes_engine::inference::ProviderRoute::new(config, group)
+                mercury_engine::inference::ProviderRoute::new(config, group)
             });
         let Some(record) = CommittedRecord::read(&summary.directory)? else {
             return Ok(None);
@@ -1002,7 +1002,7 @@ impl Shared {
         let mut file = NamedTempFile::new_in(&dir)?;
         serde_json::to_writer(&mut file, fence)?;
         file.as_file().sync_all()?;
-        hermes_engine::persist_with_retry(file, &self.python_fence_path(id)?)?;
+        mercury_engine::persist_with_retry(file, &self.python_fence_path(id)?)?;
         #[cfg(unix)]
         File::open(dir)?.sync_all()?;
         Ok(())

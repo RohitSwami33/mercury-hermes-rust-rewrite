@@ -1,6 +1,6 @@
 mod support;
 
-use hermes_gateway::{
+use mercury_gateway::{
     client::{ClientOptions, GatewayClient},
     owner,
 };
@@ -20,20 +20,20 @@ impl Drop for Process {
     }
 }
 fn gateway_command(root: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_hermes-gateway"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mercury-gateway"));
     command
         .args(["gateway", "run", "--ephemeral-token", "--port", "0", "--data-dir"])
         .arg(root)
-        .env("HERMES_RUST_DATA_DIR", root)
-        .env("HERMES_RUST_BASE_URL", "http://127.0.0.1:1/v1")
-        .env("HERMES_RUST_MODEL", "owner-test")
-        .env_remove("HERMES_RUST_API_KEY")
-        .env_remove("HERMES_RUST_PROVIDER_KIND")
-        .env_remove("HERMES_DASHBOARD_PUBLIC_URL")
-        .env_remove("HERMES_DASHBOARD_SESSION_TOKEN")
-        .env_remove("HERMES_DASHBOARD_BASIC_AUTH_USERNAME")
-        .env_remove("HERMES_DASHBOARD_BASIC_AUTH_PASSWORD")
-        .env_remove("HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH")
+        .env("MERCURY_DATA_DIR", root)
+        .env("MERCURY_BASE_URL", "http://127.0.0.1:1/v1")
+        .env("MERCURY_MODEL", "owner-test")
+        .env_remove("MERCURY_API_KEY")
+        .env_remove("MERCURY_PROVIDER_KIND")
+        .env_remove("MERCURY_DASHBOARD_PUBLIC_URL")
+        .env_remove("MERCURY_DASHBOARD_SESSION_TOKEN")
+        .env_remove("MERCURY_DASHBOARD_BASIC_AUTH_USERNAME")
+        .env_remove("MERCURY_DASHBOARD_BASIC_AUTH_PASSWORD")
+        .env_remove("MERCURY_DASHBOARD_BASIC_AUTH_PASSWORD_HASH")
         .stdin(Stdio::null())
         .stdout(Stdio::null());
     command
@@ -46,17 +46,17 @@ async fn ready(home: &Path) -> owner::OwnerConnection {
 }
 
 fn profile_cli(home: &Path, one_shot: bool) -> tokio::process::Command {
-    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_hermes-gateway"));
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_mercury-gateway"));
     if one_shot {
         command.args(["client", "--method", "profiles.describe"]);
     } else {
         command.args(["admin", "profiles", "describe"]);
     }
+    for key in ["MERCURY_GATEWAY_URL", "MERCURY_DASHBOARD_SESSION_TOKEN", "MERCURY_GATEWAY_TOKEN"] {
+        command.env_remove(key).env_remove(mercury_engine::environment::legacy(key).unwrap());
+    }
     command
-        .env("HERMES_RUST_DATA_DIR", home)
-        .env_remove("HERMES_GATEWAY_URL")
-        .env_remove("HERMES_DASHBOARD_SESSION_TOKEN")
-        .env_remove("HERMES_GATEWAY_TOKEN")
+        .env("MERCURY_DATA_DIR", home)
         .env("NO_PROXY", "127.0.0.1")
         .env("no_proxy", "127.0.0.1")
         .stdin(Stdio::null())
@@ -67,6 +67,23 @@ fn profile_cli(home: &Path, one_shot: bool) -> tokio::process::Command {
 async fn cli_output(command: &mut tokio::process::Command) -> Output {
     tokio::time::timeout(Duration::from_secs(10), command.output())
         .await.expect("profile CLI did not exit").unwrap()
+}
+
+#[tokio::test]
+async fn invalid_provider_never_creates_the_gateway_home() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().join("uninitialized");
+    let output = cli_output(tokio::process::Command::new(env!("CARGO_BIN_EXE_mercury-gateway"))
+        .args(["gateway", "run", "--ephemeral-token", "--port", "0"])
+        .env("MERCURY_DATA_DIR", &root)
+        .env("MERCURY_PROVIDER_KIND", "auto")
+        .env("MERCURY_COMMANDCODE_ZDR", "on")
+        .env(mercury_engine::environment::legacy("MERCURY_BASE_URL").unwrap(), "http://127.0.0.1:1")
+        .env("MERCURY_BASE_URL", "file:///invalid")
+        .kill_on_drop(true)).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success() && stderr.contains("Invalid MERCURY_BASE_URL"), "{stderr}");
+    assert!(!root.try_exists().unwrap());
 }
 
 async fn assert_cli_profile(command: &mut tokio::process::Command, expected: &str) {
@@ -100,20 +117,21 @@ async fn operator_profile_selection_uses_the_owning_registry() {
     let cli = || profile_cli(&work, false);
     assert_cli_profile(&mut cli(), "work").await;
     for blank in ["", " \t "] {
-        assert_cli_profile(cli().env("HERMES_GATEWAY_URL", blank), "work").await;
+        let refusal = cli_refusal(cli().env("MERCURY_GATEWAY_URL", blank), "arguments").await;
+        assert_eq!(refusal["error"]["message"], "MERCURY_GATEWAY_URL must not be empty");
     }
     assert_cli_profile(cli().args(["--profile", "work"]), "work").await;
     let configured = || {
         let mut command = cli();
-        command.env("HERMES_GATEWAY_URL", "not a gateway URL");
+        command.env("MERCURY_GATEWAY_URL", "not a gateway URL");
         command
     };
     assert_cli_profile(configured().args(["--profile", "default"]), "default").await;
     assert_cli_profile(configured().args(["--profile", "sibling"]), "sibling").await;
     assert_cli_profile(configured().arg("--data-dir").arg(&sibling), "sibling").await;
-    cli_refusal(configured().env("HERMES_GATEWAY_TOKEN", "fixture"), "connect").await;
+    cli_refusal(configured().env("MERCURY_GATEWAY_TOKEN", "fixture"), "connect").await;
     cli_refusal(
-        cli().args(["--url", " \t "]).env("HERMES_GATEWAY_TOKEN", "fixture"),
+        cli().args(["--url", " \t "]).env("MERCURY_GATEWAY_TOKEN", "fixture"),
         "connect",
     ).await;
 
@@ -152,36 +170,45 @@ async fn operator_configured_gateway_shares_token_order_and_requires_tls_trust()
     for one_shot in [false, true] {
         let configured = || {
             let mut command = cli(one_shot);
-            command.env("HERMES_GATEWAY_URL", &url).arg("--tls-ca").arg(&ca);
+            command.env("MERCURY_GATEWAY_URL", &url).arg("--tls-ca").arg(&ca);
             command
         };
-        assert_cli_profile(configured().env("HERMES_GATEWAY_TOKEN", &token), "default").await;
-        assert_cli_profile(configured()
-            .env("HERMES_DASHBOARD_SESSION_TOKEN", &token)
-            .env("HERMES_GATEWAY_TOKEN", "wrong"), "default").await;
+        assert_cli_profile(configured().env("MERCURY_GATEWAY_TOKEN", &token), "default").await;
+        let legacy = |key| mercury_engine::environment::legacy(key).unwrap();
         assert_cli_profile(cli(one_shot)
-            .env("HERMES_GATEWAY_URL", "not a gateway URL")
-            .env("HERMES_DASHBOARD_SESSION_TOKEN", "wrong")
-            .env("HERMES_GATEWAY_TOKEN", "wrong")
+            .env(legacy("MERCURY_GATEWAY_URL"), &url)
+            .env(legacy("MERCURY_GATEWAY_TOKEN"), &token)
+            .arg("--tls-ca").arg(&ca), "default").await;
+        assert_cli_profile(configured()
+            .env(legacy("MERCURY_GATEWAY_URL"), "invalid")
+            .env(legacy("MERCURY_GATEWAY_TOKEN"), "wrong")
+            .env("MERCURY_GATEWAY_TOKEN", &token), "default").await;
+        assert_cli_profile(configured()
+            .env("MERCURY_DASHBOARD_SESSION_TOKEN", &token)
+            .env("MERCURY_GATEWAY_TOKEN", "wrong"), "default").await;
+        assert_cli_profile(cli(one_shot)
+            .env("MERCURY_GATEWAY_URL", "not a gateway URL")
+            .env("MERCURY_DASHBOARD_SESSION_TOKEN", "wrong")
+            .env("MERCURY_GATEWAY_TOKEN", "wrong")
             .args(["--url", &url]).arg("--tls-ca").arg(&ca)
             .arg("--token-file").arg(&token_file), "default").await;
     }
 
     let refused = cli_refusal(cli(false)
-        .env("HERMES_GATEWAY_URL", &url)
-        .env("HERMES_DASHBOARD_SESSION_TOKEN", "wrong")
-        .env("HERMES_GATEWAY_TOKEN", &token)
+        .env("MERCURY_GATEWAY_URL", &url)
+        .env("MERCURY_DASHBOARD_SESSION_TOKEN", "wrong")
+        .env("MERCURY_GATEWAY_TOKEN", &token)
         .arg("--tls-ca").arg(&ca), "connect").await;
     assert_eq!(refused["error"]["reason"], "unauthorized");
     let untrusted = cli_refusal(cli(false)
-        .env("HERMES_GATEWAY_URL", &url)
-        .env("HERMES_GATEWAY_TOKEN", &token), "connect").await;
+        .env("MERCURY_GATEWAY_URL", &url)
+        .env("MERCURY_GATEWAY_TOKEN", &token), "connect").await;
     assert_ne!(untrusted["error"]["reason"], "unauthorized", "{untrusted}");
 }
 
 #[tokio::test]
 async fn managed_skill_cli_uses_the_private_owner_and_exact_review() {
-    use hermes_engine::managed_skills::{FileEdit, Operation, SkillAction, Store};
+    use mercury_engine::managed_skills::{FileEdit, Operation, SkillAction, Store};
 
     let dir = tempfile::tempdir().unwrap();
     let gateway = launch(dir.path());
@@ -197,7 +224,7 @@ async fn managed_skill_cli_uses_the_private_owner_and_exact_review() {
         }],
     }]).unwrap();
     let invoke = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_hermes-gateway"))
+        Command::new(env!("CARGO_BIN_EXE_mercury-gateway"))
             .args(["gateway", "skills"])
             .args(args)
             .arg("--data-dir")
@@ -399,7 +426,7 @@ async fn native_command_manifest_resolution_completion_and_execution_are_consist
             .contains_key("/rollback")
     );
     let settings = serde_json::json!({"checkpoints_enabled":true});
-    hermes_engine::settings::ProfileSettings::update(dir.path(), settings.as_object().unwrap())
+    mercury_engine::settings::ProfileSettings::update(dir.path(), settings.as_object().unwrap())
         .unwrap();
     let enabled_catalog = native.request("commands.catalog", json!({})).await.unwrap();
     assert!(
@@ -422,7 +449,7 @@ async fn native_command_manifest_resolution_completion_and_execution_are_consist
         .unwrap();
     assert_eq!(mode["result"]["approval_mode"], "manual");
     assert_eq!(
-        hermes_engine::settings::ProfileSettings::load(dir.path())
+        mercury_engine::settings::ProfileSettings::load(dir.path())
             .unwrap()
             .approval_mode,
         "manual"
@@ -546,7 +573,7 @@ async fn private_catalog_controls_coordinate_viewers_and_preserve_user_workspace
 }
 
 fn seed_search_chat(
-    library: &hermes_library::Library,
+    library: &mercury_library::Library,
     project_id: &str,
     title: &str,
     archived: bool,
@@ -555,19 +582,19 @@ fn seed_search_chat(
     tool_result: &str,
 ) -> String {
     let session = library.create_session(Some(project_id), Some(title)).unwrap();
-    let mut history = hermes_engine::History::default();
-    history.turns.push(hermes_engine::Turn { message_times: vec![],
+    let mut history = mercury_engine::History::default();
+    history.turns.push(mercury_engine::Turn { message_times: vec![],
         attachments: Vec::new(),
         prompt: prompt.to_owned(),
         context: String::new(),
         model: "fixture".into(),
         entries: vec![
-            hermes_engine::Entry::Assistant {
+            mercury_engine::Entry::Assistant {
                 continuation: None,
                 text: assistant.to_owned(),
                 calls: Vec::new(),
             },
-            hermes_engine::Entry::Tool {
+            mercury_engine::Entry::Tool {
                 content: None,
                 id: "fixture-tool".into(),
                 name: "fixture_tool".into(),
@@ -575,9 +602,9 @@ fn seed_search_chat(
                 result: tool_result.to_owned(),
             },
         ],
-        status: hermes_engine::Status::Complete,
+        status: mercury_engine::Status::Complete,
     });
-    hermes_engine::restore_conversation(
+    mercury_engine::restore_conversation(
         &session.directory,
         serde_json::to_value(&history).unwrap(),
     )
@@ -596,7 +623,7 @@ async fn native_history_search_is_profile_scoped_filtered_and_rebuildable() {
     let profile_root = root.join("profiles").join("work");
     std::fs::create_dir_all(&profile_root).unwrap();
 
-    let library = hermes_library::Library::open(root).unwrap();
+    let library = mercury_library::Library::open(root).unwrap();
     let project_one_path = root.join("project-one");
     let project_two_path = root.join("project-two");
     std::fs::create_dir_all(&project_one_path).unwrap();
@@ -636,23 +663,23 @@ async fn native_history_search_is_profile_scoped_filtered_and_rebuildable() {
     );
     let bot = library.create_bot("Hidden Search Bot", "", "", "").unwrap();
     let bot_chat = library.bot_chat(&bot.name).unwrap();
-    let mut bot_history = hermes_engine::History::default();
-    bot_history.turns.push(hermes_engine::Turn { message_times: vec![],
+    let mut bot_history = mercury_engine::History::default();
+    bot_history.turns.push(mercury_engine::Turn { message_times: vec![],
         attachments: Vec::new(),
         prompt: "moonstone finch hidden bot marker".into(),
         context: String::new(),
         model: "fixture".into(),
         entries: Vec::new(),
-        status: hermes_engine::Status::Complete,
+        status: mercury_engine::Status::Complete,
     });
-    hermes_engine::restore_conversation(
+    mercury_engine::restore_conversation(
         &bot_chat.directory,
         serde_json::to_value(&bot_history).unwrap(),
     )
     .unwrap();
     library.touch_session(&bot_chat.id).unwrap();
 
-    let other_library = hermes_library::Library::open(&profile_root).unwrap();
+    let other_library = mercury_library::Library::open(&profile_root).unwrap();
     let other_workspace_path = profile_root.join("workspace");
     std::fs::create_dir_all(&other_workspace_path).unwrap();
     let other_project = other_library
@@ -836,8 +863,8 @@ async fn a_dragged_pin_moves_before_its_target_or_to_the_end() {
     }
     let moved = client.request("catalog.session.move_pin",json!({"session_id":ids[2],"before_session_id":ids[0]})).await.unwrap();
     assert_eq!(moved["moved"],ids[2]);
-    let pinned = || hermes_library::Library::open(dir.path()).unwrap()
-        .list_sessions(&hermes_library::SessionQuery{pinned:Some(true),..Default::default()}).unwrap()
+    let pinned = || mercury_library::Library::open(dir.path()).unwrap()
+        .list_sessions(&mercury_library::SessionQuery{pinned:Some(true),..Default::default()}).unwrap()
         .into_iter().map(|s|s.id).collect::<Vec<_>>();
     assert_eq!(pinned(),[ids[2].clone(),ids[0].clone(),ids[1].clone()]);
     // No target is the end of the list.
@@ -853,10 +880,10 @@ async fn a_dragged_pin_moves_before_its_target_or_to_the_end() {
 async fn the_free_tier_answers_from_local_state_and_only_its_owner_changes_it() {
     let dir = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
-    let _gateway = Process(Command::new(env!("CARGO_BIN_EXE_hermes-gateway"))
+    let _gateway = Process(Command::new(env!("CARGO_BIN_EXE_mercury-gateway"))
         .args(["gateway", "run", "--ephemeral-token", "--port", "0", "--data-dir"]).arg(dir.path())
-        .env("HERMES_RUST_DATA_DIR", data.path())
-        .env("HERMES_RUST_BASE_URL","http://127.0.0.1:1/v1").env("HERMES_RUST_MODEL","owner-test").env_remove("HERMES_RUST_API_KEY")
+        .env("MERCURY_DATA_DIR", data.path())
+        .env("MERCURY_BASE_URL","http://127.0.0.1:1/v1").env("MERCURY_MODEL","owner-test").env_remove("MERCURY_API_KEY")
         .stdin(Stdio::null()).stdout(Stdio::null()).spawn().unwrap());
     let owner = ready(dir.path()).await;
     let client = GatewayClient::new(ClientOptions::default());
@@ -971,8 +998,8 @@ async fn competing_processes_converge_and_secondary_profile_is_isolated() {
 
 #[tokio::test]
 async fn private_owner_reports_saved_approval_mode_for_attached_session() {
-    use hermes_engine::settings::ProfileSettings;
-    use hermes_gateway::client::ClientMessage;
+    use mercury_engine::settings::ProfileSettings;
+    use mercury_gateway::client::ClientMessage;
 
     let dir = tempfile::tempdir().unwrap();
     let _gateway = launch(dir.path());
@@ -1021,15 +1048,15 @@ async fn private_owner_reports_saved_approval_mode_for_attached_session() {
 
 /// The real binary for `root` on an explicit port, with the fixture provider.
 fn command(root: &Path, port: u16) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_hermes-gateway"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mercury-gateway"));
     command
         .args(["gateway", "run", "--ephemeral-token", "--port"])
         .arg(port.to_string())
         .arg("--data-dir")
         .arg(root)
-        .env("HERMES_RUST_BASE_URL", "http://127.0.0.1:1/v1")
-        .env("HERMES_RUST_MODEL", "owner-test")
-        .env_remove("HERMES_RUST_API_KEY")
+        .env("MERCURY_BASE_URL", "http://127.0.0.1:1/v1")
+        .env("MERCURY_MODEL", "owner-test")
+        .env_remove("MERCURY_API_KEY")
         .stdin(Stdio::null());
     command
 }
@@ -1073,14 +1100,14 @@ fn a_shared_listener_bind_failure_names_the_address() {
     let directory = tempfile::tempdir().unwrap();
     let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = held.local_addr().unwrap().port();
-    let output = Command::new(env!("CARGO_BIN_EXE_hermes-gateway"))
+    let output = Command::new(env!("CARGO_BIN_EXE_mercury-gateway"))
         .args(["gateway", "host", "--port"])
         .arg(port.to_string())
         .arg("--profile")
         .arg(directory.path())
-        .env("HERMES_RUST_BASE_URL", "http://127.0.0.1:1/v1")
-        .env("HERMES_RUST_MODEL", "owner-test")
-        .env_remove("HERMES_RUST_API_KEY")
+        .env("MERCURY_BASE_URL", "http://127.0.0.1:1/v1")
+        .env("MERCURY_MODEL", "owner-test")
+        .env_remove("MERCURY_API_KEY")
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -1129,12 +1156,12 @@ async fn a_bind_failure_names_the_sibling_owner_and_its_readiness() {
 
 /// The real host command serving named profiles on one shared listener.
 fn host_command(homes: &[&Path]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_hermes-gateway"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mercury-gateway"));
     command
         .args(["gateway", "host", "--port", "0"])
-        .env("HERMES_RUST_BASE_URL", "http://127.0.0.1:1/v1")
-        .env("HERMES_RUST_MODEL", "owner-test")
-        .env_remove("HERMES_RUST_API_KEY")
+        .env("MERCURY_BASE_URL", "http://127.0.0.1:1/v1")
+        .env("MERCURY_MODEL", "owner-test")
+        .env_remove("MERCURY_API_KEY")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1263,7 +1290,7 @@ async fn a_wildcard_bind_failure_names_the_owner_through_gateway_startup() {
         .arg("--tls-key")
         .arg(&key_path)
         .env(
-            "HERMES_DASHBOARD_SESSION_TOKEN",
+            "MERCURY_DASHBOARD_SESSION_TOKEN",
             "wildcard-bind-fixture-token-0123456789",
         )
         .stderr(Stdio::null())

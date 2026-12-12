@@ -2,7 +2,7 @@
 use super::{configuration, provider_group, status::bounded_report};
 use anyhow::{Result, ensure};
 use futures_util::{StreamExt, stream};
-use hermes_engine::{
+use mercury_engine::{
     Config, ProviderKind,
     cliproxyapi::valid_group,
     credentials::EndpointStore,

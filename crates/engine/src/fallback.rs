@@ -157,7 +157,7 @@ fn catalog_model(config: &Config, group: Option<&str>) -> Option<Model> {
         .map(|model| model.for_provider_group(group))
 }
 
-/// Hermes 1.0 `provider_routing` cost/privacy/allowlist preferences, applied both as
+/// Mercury 1.0 `provider_routing` cost/privacy/allowlist preferences, applied both as
 /// OpenRouter's `provider` object and as eligibility checks during profile fallback.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]

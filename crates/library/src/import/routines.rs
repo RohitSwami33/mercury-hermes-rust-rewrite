@@ -3,7 +3,7 @@
 //! two installations.
 use super::stage::Staged;
 use super::*;
-use hermes_engine::cron::{Draft, Store};
+use mercury_engine::cron::{Draft, Store};
 
 impl Library {
     pub(super) fn stage_routines(
@@ -34,7 +34,7 @@ impl Library {
                 .get("id")
                 .and_then(Value::as_str)
                 .map_or_else(|| format!("#{index}"), str::to_owned);
-            let Some(item) = wanted.get(format!("hermes:routine:{id}").as_str()) else {
+            let Some(item) = wanted.get(format!("upstream:routine:{id}").as_str()) else {
                 continue;
             };
             staged.push(stage_routine(&store, item, job)?);
@@ -89,7 +89,7 @@ fn stage_routine(store: &Store, item: &PreviewItem, job: &Value) -> Result<Stage
     }
 }
 
-/// The paused Mercury routine for one Hermes job, and what changed on the way. A job Mercury
+/// The paused Mercury routine for one upstream job, and what changed on the way. A job Mercury
 /// cannot hold as it is gives the reason instead.
 fn routine_draft(job: &Value) -> std::result::Result<(Draft, Vec<String>), String> {
     let text = |key: &str| {
@@ -126,7 +126,7 @@ fn routine_draft(job: &Value) -> std::result::Result<(Draft, Vec<String>), Strin
     // Channel routes do not move, so every routine starts with the default local delivery.
     if let Some(target) = text("deliver").filter(|target| *target != "local") {
         notes.push(format!(
-            "It delivered to {target} in Hermes and delivers locally until you choose a channel"
+            "It delivered to {target} in upstream and delivers locally until you choose a channel"
         ));
     }
     let workdir = text("workdir").map(PathBuf::from).filter(|folder| {

@@ -64,7 +64,7 @@ pub(super) struct View {
     pub remote_workspaces: std::collections::HashMap<String, String>,
     pub scope: Option<String>,
     pub scopes_available: bool,
-    pub roster_audience: Option<hermes_library::RosterAudience>,
+    pub roster_audience: Option<mercury_library::RosterAudience>,
     audience_available: bool,
     /// The turn the open chat is on. A terminal frame older than this one is stale.
     pub generation: u64,
@@ -75,13 +75,13 @@ pub(super) struct View {
     pub(super) held: super::settings_hold::Held,
     /// The model the remote session runs, from its last snapshot; local settings do not apply to it.
     pub remote_model: Option<String>,
-    pub remote_provider_kind: Option<hermes_engine::ProviderKind>,
-    pub remote_options: hermes_engine::models::GenerationOptions,
+    pub remote_provider_kind: Option<mercury_engine::ProviderKind>,
+    pub remote_options: mercury_engine::models::GenerationOptions,
     settings_revision: u64,
     creating: bool,
     create_params: Option<Value>,
     quick_prompt: Option<String>,
-    terminal_status: Option<(u64, hermes_engine::Status)>,
+    terminal_status: Option<(u64, mercury_engine::Status)>,
     /// The reasoning a turn streamed, per `(turn, entry)`: the gateway's `reasoning.delta`
     /// frames are not part of the assistant text, so they ride beside it and render folded.
     pub thinking: std::collections::BTreeMap<(usize, usize), String>,
@@ -135,7 +135,7 @@ struct PendingSubmission {
     from_composer: bool,
 }
 
-impl Hermes {
+impl Mercury {
     /// A Quick Entry retry sends its capture under the submission it was first sent with, even
     /// after opening the chat again cleared the pending one.
     pub(super) fn restore_capture_submission(&mut self, id: String, params: Value) {
@@ -924,7 +924,7 @@ impl Hermes {
         )
     }
     fn append_streamed_text(&mut self, frames: &[Value]) {
-        let Some(turn) = self.history.turns.last_mut().filter(|turn| turn.status == hermes_engine::Status::Running) else { return };
+        let Some(turn) = self.history.turns.last_mut().filter(|turn| turn.status == mercury_engine::Status::Running) else { return };
         if !matches!(turn.entries.last(), Some(Entry::Assistant { calls, .. }) if calls.is_empty()) {
             turn.entries.push(Entry::Assistant { continuation: None, text: String::new(), calls: vec![] });
             if let Some(items) = self.rendered.last_mut() { items.push(Some(markdown::Content::parse(""))); }
@@ -958,7 +958,7 @@ impl Hermes {
             None => return,
         };
         let turn = match self.history.turns.last_mut() {
-            Some(turn) if turn.status == hermes_engine::Status::Running => turn,
+            Some(turn) if turn.status == mercury_engine::Status::Running => turn,
             _ => return,
         };
         if !matches!(turn.entries.last(), Some(Entry::Assistant { calls, .. }) if calls.is_empty()) {
@@ -1186,7 +1186,7 @@ impl Hermes {
                 }
                 if let Some(tasks) = snapshot["delegations"].as_array() {
                     self.subagents = tasks.iter().filter_map(|task| {
-                        serde_json::from_value::<hermes_engine::subagents::Progress>(task.clone()).ok()
+                        serde_json::from_value::<mercury_engine::subagents::Progress>(task.clone()).ok()
                     }).collect();
                 }
                 if self.chat.is_remote() {
@@ -1250,14 +1250,14 @@ impl Hermes {
                     && active["turn_index"].as_u64() == Some(history.turns.len() as u64)
                     && let Some(prompt) = active["text"].as_str()
                 {
-                    history.turns.push(hermes_engine::Turn { message_times: vec![],
+                    history.turns.push(mercury_engine::Turn { message_times: vec![],
                         prompt: prompt.into(),
                         model: active["model"].as_str().unwrap_or_default().into(),
                         context: String::new(),
                         attachments: serde_json::from_value(active["attachments"].clone())
                             .unwrap_or_default(),
                         entries: vec![],
-                        status: hermes_engine::Status::Running,
+                        status: mercury_engine::Status::Running,
                     });
                 }
                 if snapshot.get("native_history").is_none()
@@ -1281,7 +1281,7 @@ impl Hermes {
                 self.accept_snapshot(history);
                 let plugin= self.chat.sid.clone().map(|sid|self.dispatch_pending_plugin(&sid)).unwrap_or_else(Task::none);
                 if was_running && !self.running && let Some(sid) = self.chat.sid.clone()
-                    && self.history.turns.last().is_some_and(|turn| turn.status == hermes_engine::Status::Complete
+                    && self.history.turns.last().is_some_and(|turn| turn.status == mercury_engine::Status::Complete
                         && turn.entries.iter().any(|entry| matches!(entry, Entry::Assistant { text, .. } if !text.trim().is_empty()))) {
                     super::starter::note_finished(self, &sid);
                 }
@@ -1329,7 +1329,7 @@ impl Hermes {
                         {
                             if self.chat.terminal_status.as_ref().is_none_or(|(cached, _)| generation >= *cached) {
                                 self.chat.terminal_status = Some((generation, status.clone()));
-                                self.chat.pause.completed(status == hermes_engine::Status::Interrupted && p["paused"] == true, frame["execution_generation"].as_u64());
+                                self.chat.pause.completed(status == mercury_engine::Status::Interrupted && p["paused"] == true, frame["execution_generation"].as_u64());
                             }
                             if generation != self.chat.generation {
                                 return Task::none();
@@ -1337,7 +1337,7 @@ impl Hermes {
                             if let Some(turn) = self.history.turns.last_mut() {
                                 turn.status = status.clone();
                             }
-                            if let hermes_engine::Status::Failed(e) = status {
+                            if let mercury_engine::Status::Failed(e) = status {
                                 self.error(e);
                             }
                         }
@@ -1354,7 +1354,7 @@ impl Hermes {
                     // entry, and the reply that follows restarts its offsets in a new assistant entry.
                     "message.correction" => {
                         if let Some(turn) = self.history.turns.last_mut()
-                            .filter(|t| t.status == hermes_engine::Status::Running)
+                            .filter(|t| t.status == mercury_engine::Status::Running)
                         {
                             turn.entries.push(Entry::User { text: p["text"].as_str().unwrap_or_default().into() });
                             if let Some(items) = self.rendered.last_mut() {
@@ -1373,7 +1373,7 @@ impl Hermes {
                     }
                     "subagent.progress" => {
                         if let Ok(progress) =
-                            serde_json::from_value::<hermes_engine::subagents::Progress>(p.clone())
+                            serde_json::from_value::<mercury_engine::subagents::Progress>(p.clone())
                         {
                             if let Some(old) =
                                 self.subagents.iter_mut().find(|s| s.id == progress.id)
@@ -1534,11 +1534,11 @@ mod thinking_tests {
     #[test]
     fn a_reasoning_delta_lands_beside_the_reply_and_not_in_it() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _) = Hermes::new();
-            app.history.turns.push(hermes_engine::Turn {
+            let (mut app, _) = Mercury::new();
+            app.history.turns.push(mercury_engine::Turn {
                 message_times: vec![],
                 prompt: "question".into(), context: String::new(), model: "fixture".into(),
-                attachments: vec![], entries: vec![], status: hermes_engine::Status::Running,
+                attachments: vec![], entries: vec![], status: mercury_engine::Status::Running,
             });
             app.rebuild_markdown();
             let frame = |kind: &'static str, text: &str| json!({"type": kind, "payload": {"text": text}});
@@ -1555,11 +1555,11 @@ mod thinking_tests {
     #[test]
     fn a_completed_reasoning_block_still_shows_when_no_text_streams() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _) = Hermes::new();
-            app.history.turns.push(hermes_engine::Turn {
+            let (mut app, _) = Mercury::new();
+            app.history.turns.push(mercury_engine::Turn {
                 message_times: vec![],
                 prompt: "question".into(), context: String::new(), model: "fixture".into(),
-                attachments: vec![], entries: vec![], status: hermes_engine::Status::Running,
+                attachments: vec![], entries: vec![], status: mercury_engine::Status::Running,
             });
             app.rebuild_markdown();
             let event = json!({"type": "reasoning.available", "payload": {"text": "the whole block"}});
@@ -1655,10 +1655,10 @@ mod open_and_attach_tests {
     #[test]
     fn reasoning_lands_only_on_the_running_reply() {
         isolated_ui_test(|| {
-            let (mut app, _boot) = Hermes::new();
-            let turn = hermes_engine::Turn {
+            let (mut app, _boot) = Mercury::new();
+            let turn = mercury_engine::Turn {
                 attachments: vec![], message_times: vec![], prompt: "p".into(), context: String::new(),
-                model: "m".into(), entries: vec![], status: hermes_engine::Status::Running,
+                model: "m".into(), entries: vec![], status: mercury_engine::Status::Running,
             };
             app.history.turns.push(turn);
             app.rendered.push(vec![]);
@@ -1668,7 +1668,7 @@ mod open_and_attach_tests {
                 "a running reply keeps its reasoning");
             assert_eq!(app.rendered[0].len(), 1, "the reply gets a slot for the text that follows");
 
-            app.history.turns[0].status = hermes_engine::Status::Complete;
+            app.history.turns[0].status = mercury_engine::Status::Complete;
             app.append_streamed_thinking(&reasoning_frame("too late"));
             assert_eq!(app.chat.thinking.get(&(0, 0)).map(String::as_str), Some("planning the answer"),
                 "a finished turn takes no more reasoning");
@@ -1683,7 +1683,7 @@ mod open_and_attach_tests {
     #[test]
     fn renaming_the_open_chat_keeps_its_thinking() {
         isolated_ui_test(|| {
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             let chat = app.library.as_ref().unwrap().create_session(None, Some("First")).unwrap();
             app.open_gateway_chat(chat.clone());
             app.chat.ready = true;
@@ -1727,7 +1727,7 @@ mod kept_row_tests {
 
         assert!(keep_open_row(None, &rows, &workspaces).is_none(), "no open chat, nothing to keep");
         let mut roster = summary(root.path(), "group");
-        roster.roster_audience = Some(hermes_library::RosterAudience::Group { group_id: "g1".into() });
+        roster.roster_audience = Some(mercury_library::RosterAudience::Group { group_id: "g1".into() });
         assert!(keep_open_row(Some(&roster), &rows, &workspaces).is_none(),
             "a roster chat belongs to its roster list, not the general one");
     }

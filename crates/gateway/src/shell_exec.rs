@@ -1,6 +1,6 @@
 //! Human-initiated captured shell commands for a proven local session.
 use super::*;
-use hermes_engine::shell::{Command, Error};
+use mercury_engine::shell::{Command, Error};
 
 #[derive(Clone, Deserialize, Serialize)]
 pub(super) struct Policy {

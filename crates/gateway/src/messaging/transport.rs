@@ -310,7 +310,7 @@ impl Ingress {
                 let credential = live
                     .sealed_credential
                     .map(|value| {
-                        EnrollmentCredential::new(db(hermes_engine::secret::unseal(&value))?)
+                        EnrollmentCredential::new(db(mercury_engine::secret::unseal(&value))?)
                     })
                     .transpose()?;
                 Ok(TransportAuthority {
@@ -384,7 +384,7 @@ impl Ingress {
             };
             let secret = credential
                 .as_ref()
-                .map(|credential| hermes_engine::secret::seal(ingress.root(), credential.secret()))
+                .map(|credential| mercury_engine::secret::seal(ingress.root(), credential.secret()))
                 .transpose();
             let secret = db(secret)?;
             ingress.checked(true, |state| {
@@ -453,7 +453,7 @@ impl Ingress {
                     safe_endpoint(&use_.endpoint, &scope.origin).ok_or(GatewayError::Forbidden)?;
                 let credential = match secret {
                     Some(value) => Some(EnrollmentCredential::new(db(
-                        hermes_engine::secret::unseal(&value),
+                        mercury_engine::secret::unseal(&value),
                     )?)?),
                     None => None,
                 };

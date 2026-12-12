@@ -8,7 +8,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use api::{Api, Credential, Failure};
-use hermes_gateway_core::messaging::{
+use mercury_gateway_core::messaging::{
     AccessPolicy, Adapter, AdapterFactory, AdapterFuture, CONTRACT_VERSION, Capabilities,
     ConnectionFailure, DeliveryIntent, DeliveryPart, DeliveryResult, Descriptor,
     EffectCapabilities, EnrollmentCredential, GatewayError, Ingress, PreparationFailure,
@@ -725,7 +725,7 @@ fn payload(msg: &Value) -> Option<Payload> {
         voice: kind == "audio" && fields["voice"] == true,
         name: fields["filename"]
             .as_str()
-            .filter(|name| hermes_gateway_core::messaging::media::valid_name(name))
+            .filter(|name| mercury_gateway_core::messaging::media::valid_name(name))
             .map(str::to_owned),
         locator: None,
     });

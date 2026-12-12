@@ -13,8 +13,8 @@ Windows and Linux use Mercury's Rust recognizer for dictation and conversation i
 ## Get started
 
 1. Open **Voice & Audio** and use the microphone button. Mercury downloads about 77 MiB of model files on first use and verifies them before loading. Subsequent recognition works offline.
-2. To listen while Mercury is idle on Windows or Linux, enter a phrase like **Hey Hermes**, save, and turn on **Listen for a wake phrase**. The microphone is not armed at startup unless wake listening was enabled. Existing wake preferences are preserved.
-3. Say the phrase on its own to start a voice conversation, or continue with your request in the same breath. If you already have a draft, the request is appended without sending it. On macOS, use the fixed **Hey Hermes** phrase via `/wake on` if the system recognizer is available.
+2. To listen while Mercury is idle on Windows or Linux, enter a phrase like **Hey Mercury**, save, and turn on **Listen for a wake phrase**. The microphone is not armed at startup unless wake listening was enabled. Existing wake preferences are preserved.
+3. Say the phrase on its own to start a voice conversation, or continue with your request in the same breath. If you already have a draft, the request is appended without sending it. On macOS, use the fixed **Hey Mercury** phrase via `/wake on` if the system recognizer is available.
 
 For dictation, leave Language blank for language detection, or set a code such as `fr`. For wake detection, blank uses English; set the language explicitly for a phrase in another language.
 
@@ -33,7 +33,7 @@ You can preinstall the three pinned files below under `speech-models/whisper-bas
 ## Test it
 
 - Recognizer: `cargo test --locked -p mercury-native-speech`.
-- Desktop voice: `cargo test --locked -p hermes-desktop --lib voice::`.
+- Desktop voice: `cargo test --locked -p mercury-desktop --lib voice::`.
 - Warm-model probe: `cargo run --locked --release -p mercury-native-speech --example wake_probe -- MODEL_DIR "Hey Jerry" CLIP.pcm ...`. Use 16 kHz signed 16-bit little-endian mono PCM. The probe reports each transcript, match and inference time. Compare first-use setup and a warm recognizer separately.
 
 ## Related docs

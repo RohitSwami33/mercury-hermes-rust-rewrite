@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Stock Ink hook/renderer + Rust gateway live RPC conformance.
-// In the pinned checkout install the workspace with its pinned pnpm and build ui-tui/packages/hermes-ink.
-// Set HERMES_PYTHON to the interpreter used for the stock gateway.
+// In the pinned checkout install the workspace with its pinned pnpm and build the stock Ink package.
+// Set HERMES_PYTHON to the interpreter used by the stock TUI bootstrap.
 // Use the ui-tui tsx loader with a file URL, for example:
 // node --import file:///C:/path/to/stock/ui-tui/node_modules/tsx/dist/loader.mjs scripts/verify_stock_ink_composer.mjs --stock-checkout STOCK --gateway-exe GATEWAY
 import assert from 'node:assert/strict'
@@ -67,8 +67,8 @@ try {
   const pass = new Set(['PATH','PATHEXT','SYSTEMROOT','SYSTEMDRIVE','WINDIR','COMSPEC','TEMP','TMP','TMPDIR',
     'HOME','USERPROFILE','APPDATA','LOCALAPPDATA','PROGRAMFILES','PROGRAMFILES(X86)','PROGRAMW6432','PYTHONPATH','VIRTUAL_ENV'])
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => pass.has(key.toUpperCase())))
-  Object.assign(env, { HERMES_RUST_BASE_URL: 'http://127.0.0.1:' + provider.address().port + '/v1',
-    HERMES_RUST_MODEL: 'stock-ink-fixture', HERMES_RUST_API_KEY: 'stock-ink-fixture-key', HERMES_HOME: profile })
+  Object.assign(env, { MERCURY_BASE_URL: 'http://127.0.0.1:' + provider.address().port + '/v1',
+    MERCURY_MODEL: 'stock-ink-fixture', MERCURY_API_KEY: 'stock-ink-fixture-key', HERMES_HOME: profile })
   server = spawn(gatewayExe, ['gateway','run','--host','127.0.0.1','--port','0','--data-dir',profile],
     { env, stdio:['ignore','pipe','pipe'], windowsHide:true })
   let start = '', stderr = ''

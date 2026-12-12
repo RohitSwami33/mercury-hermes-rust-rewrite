@@ -1,6 +1,6 @@
 use super::{Connection, DeliveryResult, failure, part, retry};
 use crate::identity::id;
-use hermes_gateway_core::messaging::{
+use mercury_gateway_core::messaging::{
     AttachmentRef, DeliveryBody, DeliveryIntent, DeliveryPart, Effect, EffectDependency,
     EffectOperation, EffectReceipt, GatewayError, Ingress, Message, PreparationFailure,
     ReceiptKind, SendAttempt, SpokenReplyMode, UploadStep,
@@ -227,7 +227,7 @@ async fn allocate(
         .validate_upload(&endpoint)
         .map_err(|_| DeliveryResult::Uncertain)?;
     let root = ingress.root().to_owned();
-    let protected = blocking(move || db(hermes_engine::secret::seal(&root, &endpoint)))
+    let protected = blocking(move || db(mercury_engine::secret::seal(&root, &endpoint)))
         .await
         .map_err(|_| DeliveryResult::Uncertain)?;
     ingress.checked(false, |_| db(ingress.storage().write(|tx| {
@@ -258,7 +258,7 @@ async fn transfer(
         return Ok(());
     }
     let sealed = file.endpoint.clone();
-    let endpoint = blocking(move || db(hermes_engine::secret::unseal(&sealed)))
+    let endpoint = blocking(move || db(mercury_engine::secret::unseal(&sealed)))
         .await
         .map_err(|_| retry(Duration::from_secs(5)))?;
     if ingress.recheck_send(attempt).await.is_err() {

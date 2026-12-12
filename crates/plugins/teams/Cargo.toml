@@ -1,5 +1,5 @@
 [package]
-name = "hermes-teams-plugin"
+name = "mercury-teams-plugin"
 version.workspace = true
 edition.workspace = true
 publish = false

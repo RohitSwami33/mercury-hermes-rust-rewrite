@@ -1,5 +1,5 @@
 //! Read-only lookup of routine chats owned and published by the gateway.
-use hermes_library::Library;
+use mercury_library::Library;
 use std::collections::BTreeMap;
 
 pub(super) fn job_of(library: &Library, session: &str) -> Option<String> {

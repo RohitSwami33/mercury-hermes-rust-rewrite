@@ -8,17 +8,25 @@ fn main() {
         println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
         println!("cargo:rustc-link-arg=/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'");
     }
-    println!("cargo:rerun-if-env-changed=HERMES_DESKTOP_VERSION");
-    println!("cargo:rerun-if-env-changed=HERMES_DESKTOP_SOURCE_REVISION");
-    for key in ["HERMES_DESKTOP_VERSION", "HERMES_DESKTOP_SOURCE_REVISION"] {
-        if let Ok(value) = env::var(key) {
-            if !value.contains(['\n', '\r']) {
-                println!("cargo:rustc-env={key}={value}");
-            }
+    for (key, legacy) in [
+        ("MERCURY_BUILD", "HERMES_BUILD"),
+        ("MERCURY_DESKTOP_VERSION", "HERMES_DESKTOP_VERSION"),
+        ("MERCURY_DESKTOP_SOURCE_REVISION", "HERMES_DESKTOP_SOURCE_REVISION"),
+    ] {
+        println!("cargo:rerun-if-env-changed={key}");
+        println!("cargo:rerun-if-env-changed={legacy}");
+        let Some(raw) = env::var_os(key).or_else(|| env::var_os(legacy)) else {
+            continue;
+        };
+        let value = raw.to_str().unwrap_or_else(|| panic!("Invalid Unicode in {key}"));
+        assert!(!value.trim().is_empty() && !value.contains(['\n', '\r']), "Invalid {key}");
+        if key == "MERCURY_BUILD" {
+            assert!(value.parse::<u64>().is_ok(), "Invalid {key}");
         }
-    }
-    if env::var_os("HERMES_DESKTOP_SOURCE_REVISION").is_some() {
-        return;
+        println!("cargo:rustc-env={key}={value}");
+        if key == "MERCURY_DESKTOP_SOURCE_REVISION" {
+            return;
+        }
     }
     let Some(root) = env::var_os("CARGO_MANIFEST_DIR")
         .map(PathBuf::from)
@@ -41,6 +49,6 @@ fn main() {
     if let Some(revision) = git(&["rev-parse", "HEAD"])
         .filter(|value| value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
     {
-        println!("cargo:rustc-env=HERMES_DESKTOP_SOURCE_REVISION={revision}");
+        println!("cargo:rustc-env=MERCURY_DESKTOP_SOURCE_REVISION={revision}");
     }
 }

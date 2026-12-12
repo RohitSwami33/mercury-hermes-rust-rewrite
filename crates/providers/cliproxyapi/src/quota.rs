@@ -3,7 +3,7 @@ mod usage;
 pub(super) use usage::{Usage, iso, recorded};
 
 use super::catalog::{ReadError, read, request};
-use hermes_engine::cliproxyapi::url;
+use mercury_engine::cliproxyapi::url;
 use chrono::{DateTime, Utc};
 use reqwest::{Client, StatusCode, Url};
 use serde::Deserialize;

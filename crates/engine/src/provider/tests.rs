@@ -103,10 +103,10 @@ fn provider_kinds_keep_their_wire_names() {
 #[test]
 fn provider_config_takes_the_explicit_environment_keys() {
     let _env = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let _kind = EnvVar::set("HERMES_RUST_PROVIDER_KIND", "opencode_go");
-    let _model = EnvVar::set("HERMES_RUST_MODEL", "kimi-k3");
-    let _key = EnvVar::set("HERMES_RUST_API_KEY", "explicit-fixture-key");
-    let _base = EnvVar::remove("HERMES_RUST_BASE_URL");
+    let _kind = EnvVar::set("MERCURY_PROVIDER_KIND", "opencode_go");
+    let _model = EnvVar::set("MERCURY_MODEL", "kimi-k3");
+    let _key = EnvVar::set("MERCURY_API_KEY", "explicit-fixture-key");
+    let _base = EnvVar::remove("MERCURY_BASE_URL");
     let _official = EnvVar::set("OPENCODE_GO_API_KEY", "official-fixture-key");
     let config = Config::from_profile_env(None);
     assert_eq!(config.kind, ProviderKind::OpenCodeGo);
@@ -116,11 +116,24 @@ fn provider_config_takes_the_explicit_environment_keys() {
 }
 
 #[test]
+fn cliproxyapi_environment_selects_the_plugin_and_its_settings() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let _kind = EnvVar::set("MERCURY_PROVIDER_KIND", "cliproxyapi");
+    let _base = EnvVar::set("MERCURY_BASE_URL", "http://127.0.0.1:1/v1");
+    let _model = EnvVar::set("MERCURY_MODEL", "fixture-model");
+    let _key = EnvVar::set("MERCURY_API_KEY", "fixture-key");
+    let _options = EnvVar::set("MERCURY_CLIPROXYAPI_SETTINGS", r#"{"management_api_key":"fixture-admin"}"#);
+    let config = Config::from_profile_env(None);
+    assert_eq!(config.kind, ProviderKind::CliProxyApi);
+    assert_eq!(config.cliproxyapi.unwrap().management_api_key, "fixture-admin");
+}
+
+#[test]
 fn provider_config_falls_back_to_an_official_key() {
     let _env = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let _kind = EnvVar::remove("HERMES_RUST_PROVIDER_KIND");
-    let _base = EnvVar::set("HERMES_RUST_BASE_URL", OPENCODE_GO);
-    let _key = EnvVar::remove("HERMES_RUST_API_KEY");
+    let _kind = EnvVar::remove("MERCURY_PROVIDER_KIND");
+    let _base = EnvVar::set("MERCURY_BASE_URL", OPENCODE_GO);
+    let _key = EnvVar::remove("MERCURY_API_KEY");
     let _official = EnvVar::set("OPENCODE_GO_API_KEY", "official-fixture-key");
     let config = Config::from_profile_env(None);
     assert_eq!(config.kind, ProviderKind::Auto);
@@ -599,7 +612,7 @@ async fn openai_stream_assembles_parallel_tool_deltas_over_real_http() {
     assert_eq!(headers["authorization"], "Bearer unit-test-key");
     assert_eq!(
         headers["user-agent"],
-        concat!("HermesRust/", env!("CARGO_PKG_VERSION"))
+        concat!("Mercury/", env!("CARGO_PKG_VERSION"))
     );
     assert!(!headers.contains_key("x-api-key"));
     assert_eq!(body["tools"], json!([custom_tool]));
@@ -3221,16 +3234,16 @@ mod commandcode_tests {
         let _env = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let _cmd = EnvVar::remove("CMD_ZDR");
         for value in ["1", "true", "on", " true "] {
-            let _hermes = EnvVar::set("HERMES_RUST_COMMANDCODE_ZDR", value);
+            let _mercury = EnvVar::set("MERCURY_COMMANDCODE_ZDR", value);
             assert_eq!(commandcode_zdr_env(), Some(true), "{value}");
         }
         for value in ["0", "false", "off"] {
-            let _hermes = EnvVar::set("HERMES_RUST_COMMANDCODE_ZDR", value);
+            let _mercury = EnvVar::set("MERCURY_COMMANDCODE_ZDR", value);
             assert_eq!(commandcode_zdr_env(), Some(false), "{value}");
         }
-        let _hermes = EnvVar::set("HERMES_RUST_COMMANDCODE_ZDR", "junk");
+        let _mercury = EnvVar::set("MERCURY_COMMANDCODE_ZDR", "junk");
         assert_eq!(commandcode_zdr_env(), None, "unrecognized values leave the default alone");
-        let _hermes = EnvVar::remove("HERMES_RUST_COMMANDCODE_ZDR");
+        let _mercury = EnvVar::remove("MERCURY_COMMANDCODE_ZDR");
         assert_eq!(commandcode_zdr_env(), None);
         let _cmd = EnvVar::set("CMD_ZDR", "on");
         assert_eq!(commandcode_zdr_env(), Some(true), "falls back to CMD_ZDR");
@@ -3239,13 +3252,13 @@ mod commandcode_tests {
     #[test]
     fn commandcode_zdr_defaults_on_from_env() {
         let _env = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-        let _kind = EnvVar::set("HERMES_RUST_PROVIDER_KIND", "commandcode");
-        let _model = EnvVar::set("HERMES_RUST_MODEL", "claude-sonnet-5-5");
-        let _key = EnvVar::remove("HERMES_RUST_API_KEY");
-        let _base = EnvVar::remove("HERMES_RUST_BASE_URL");
+        let _kind = EnvVar::set("MERCURY_PROVIDER_KIND", "commandcode");
+        let _model = EnvVar::set("MERCURY_MODEL", "claude-sonnet-5-5");
+        let _key = EnvVar::remove("MERCURY_API_KEY");
+        let _base = EnvVar::remove("MERCURY_BASE_URL");
         let _official = EnvVar::set("COMMAND_CODE_API_KEY", "cc-env-key");
         let _cmd = EnvVar::remove("CMD_ZDR");
-        let _hermes = EnvVar::remove("HERMES_RUST_COMMANDCODE_ZDR");
+        let _mercury = EnvVar::remove("MERCURY_COMMANDCODE_ZDR");
         let config = Config::from_profile_env(None);
         assert_eq!(config.kind, ProviderKind::CommandCode);
         assert_eq!(config.api_key, "cc-env-key");
@@ -3253,7 +3266,7 @@ mod commandcode_tests {
         assert!(provider.options().zdr);
 
         for env_choice in [false, true] {
-            let _choice = EnvVar::set("HERMES_RUST_COMMANDCODE_ZDR", if env_choice { "1" } else { "0" });
+            let _choice = EnvVar::set("MERCURY_COMMANDCODE_ZDR", if env_choice { "1" } else { "0" });
             let config = Config::from_profile_env(None);
             let provider = Provider::new_with_options(config.clone(), crate::models::GenerationOptions::default()).unwrap();
             assert_eq!(provider.options().zdr, env_choice);
@@ -3278,9 +3291,9 @@ mod commandcode_tests {
     #[test]
     fn commandcode_headless_default_model_is_documented() {
         let _env = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-        let _kind = EnvVar::set("HERMES_RUST_PROVIDER_KIND", "commandcode");
-        let _model = EnvVar::remove("HERMES_RUST_MODEL");
-        let _base = EnvVar::remove("HERMES_RUST_BASE_URL");
+        let _kind = EnvVar::set("MERCURY_PROVIDER_KIND", "commandcode");
+        let _model = EnvVar::remove("MERCURY_MODEL");
+        let _base = EnvVar::remove("MERCURY_BASE_URL");
         let config = Config::from_profile_env(None);
         assert_eq!(config.base_url, COMMANDCODE);
         assert_eq!(config.model, "deepseek/deepseek-v4.1-flash");

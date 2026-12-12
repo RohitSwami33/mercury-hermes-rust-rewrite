@@ -111,6 +111,11 @@ jobs:
           cp "$CARGO_TARGET_DIR/release/lexicon" "$CARGO_TARGET_DIR/release/arcana" "$bin/"
           (cd tool-sources/pitlord && GOTOOLCHAIN=local go build -trimpath -buildvcs=false -o "$bin/pitlord" ./cmd/pitlord)
           echo "$bin" >> "$GITHUB_PATH"
+      - name: Enforce Mercury naming on tracked files
+        working-directory: mercury
+        run: |
+          PITLORD=pitlord python -B scripts/test_standards.py Naming
+          python -B scripts/check_semantic_architecture.py --naming-only
       - name: Enforce the current Rust graph
         working-directory: mercury
         run: python -B scripts/check_semantic_architecture.py --adapters "$GITHUB_WORKSPACE/tool-sources/lexicon-arcana/lexicon/adapters"

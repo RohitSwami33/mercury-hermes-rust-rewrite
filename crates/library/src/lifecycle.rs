@@ -19,7 +19,7 @@ pub struct SessionQuery {
     pub project_id: Option<String>,
     pub archive: ArchiveFilter,
     pub pinned: Option<bool>,
-    /// Case-insensitive title, native ID, or imported Hermes origin ID.
+    /// Case-insensitive title, native ID, or imported Mercury origin ID.
     pub search: String,
     /// Leave out native chats with no messages, as the original sidebar does.
     pub hide_empty: bool,
@@ -29,7 +29,7 @@ pub struct SessionQuery {
 #[derive(Debug, Serialize)]
 pub struct HistorySearchHit {
     #[serde(flatten)]
-    pub matched: hermes_engine::history_search::Match,
+    pub matched: mercury_engine::history_search::Match,
     pub title: String,
     pub project_id: Option<String>,
     pub archived: bool,
@@ -153,7 +153,7 @@ impl Library {
             for id in &catalog.pending_deletion {
                 ensure!(safe_id(id) && !catalog.sessions.iter().any(|r|&r.id==id),"Invalid pending session removal");
                 let dir=self.root.join("sessions").join(id);
-                hermes_engine::delete_conversation(&dir)?;
+                mercury_engine::delete_conversation(&dir)?;
                 match fs::symlink_metadata(&dir){
                     Ok(meta)=>ensure!(meta.file_type().is_dir(),"Invalid archived session directory"),
                     Err(e) if e.kind()==std::io::ErrorKind::NotFound=>continue,
@@ -187,7 +187,7 @@ impl Library {
             if session.bot.is_some() { return false; }
             if query.hide_empty && session.last_active.is_none() && matches!(session.source, SessionSource::Native) { return false; }
             search.is_empty() || session.title.to_lowercase().contains(&search) || session.id.to_lowercase().contains(&search)
-                || matches!(&session.source, SessionSource::Hermes {session_id,..} if session_id.to_lowercase().contains(&search))
+                || matches!(&session.source, SessionSource::Upstream {session_id,..} if session_id.to_lowercase().contains(&search))
         }).collect())
     }
 
@@ -203,7 +203,7 @@ impl Library {
     }
 
     /// Search only catalog-visible sessions while the catalog lock prevents scope changes.
-    pub fn search_history(&self, filter: &SessionQuery, query: &hermes_engine::history_search::Query) -> Result<HistorySearchPage> {
+    pub fn search_history(&self, filter: &SessionQuery, query: &mercury_engine::history_search::Query) -> Result<HistorySearchPage> {
         self.with_catalog(false, |catalog| {
             if filter.project_id.as_ref().is_some_and(|id| ensure_project(catalog, id).is_err()) {
                 return Err(UnknownSearchProject.into());
@@ -215,7 +215,7 @@ impl Library {
             sessions.sort_by(|a, b| recency(b).cmp(recency(a)).then_with(|| a.id.cmp(&b.id)));
             let ids = sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>();
             let metadata: HashMap<_, _> = sessions.into_iter().map(|session| (session.id.as_str(), session)).collect();
-            let page = hermes_engine::history_search::search(self.root(), &ids, query)?;
+            let page = mercury_engine::history_search::search(self.root(), &ids, query)?;
             let hits = page.hits.into_iter().filter_map(|matched| {
                 let session = metadata.get(matched.session_id.as_str())?;
                 Some(HistorySearchHit { title: session.title.clone(), project_id: session.project_id.clone(), archived: session.archived, matched })
@@ -229,7 +229,7 @@ impl Library {
         self.with_catalog(false, |catalog| {
             let filter = SessionQuery { archive: ArchiveFilter::All, ..Default::default() };
             let ids = self.matching_sessions(catalog, &filter)?.into_iter().map(|session| session.id.clone()).collect::<Vec<_>>();
-            hermes_engine::history_search::rebuild(self.root(), &ids)
+            mercury_engine::history_search::rebuild(self.root(), &ids)
         })
     }
 
@@ -285,7 +285,7 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hermes_engine::{Session, Status, Turn};
+    use mercury_engine::{Session, Status, Turn};
 
     #[test]
     fn archive_and_restore_survive_restart_without_rewriting_locked_transcript() {
@@ -304,7 +304,7 @@ mod tests {
         });
         crate::tests::save_history(&summary.directory, &history);
         let owned = Session::open(&summary.directory).unwrap();
-        let before = hermes_engine::conversation_json(&summary.directory).unwrap();
+        let before = mercury_engine::conversation_json(&summary.directory).unwrap();
         library.set_pinned(&summary.id, true).unwrap();
         library.set_archived(&summary.id, true).unwrap();
         assert!(library.active_session().unwrap().is_none());
@@ -319,7 +319,7 @@ mod tests {
         assert_eq!(archived.len(), 1);
         assert!(archived[0].archived && archived[0].pinned);
         assert_eq!(
-            hermes_engine::conversation_json(&summary.directory).unwrap(),
+            mercury_engine::conversation_json(&summary.directory).unwrap(),
             before
         );
         assert_eq!(owned.history(), &history);
@@ -343,7 +343,7 @@ mod tests {
             summary.updated_at
         );
         assert_eq!(
-            hermes_engine::conversation_json(&summary.directory).unwrap(),
+            mercury_engine::conversation_json(&summary.directory).unwrap(),
             before
         );
     }
@@ -421,9 +421,9 @@ mod tests {
         let active = library.create_session(None, Some("Release notes")).unwrap();
         library
             .with_catalog(true, |catalog| {
-                find_session_mut(catalog, &archived.id)?.source = SessionSource::Hermes {
+                find_session_mut(catalog, &archived.id)?.source = SessionSource::Upstream {
                     database: temp.path().join("synthetic.db"),
-                    session_id: "Hermes-ORIGIN-42".into(),
+                    session_id: "Mercury-ORIGIN-42".into(),
                     imported_at: now(),
                 };
                 Ok(())
@@ -474,7 +474,7 @@ mod tests {
         let bound = library.create_session(None, Some("Copied")).unwrap();
         let plain = library.create_session(None, Some("Not copied")).unwrap();
         let saved = serde_json::json!({"version":1,"turns":[],"authority":{"receipts":[{"capture":{"staging":true}}]}});
-        hermes_engine::restore_conversation(&bound.directory, saved).unwrap();
+        mercury_engine::restore_conversation(&bound.directory, saved).unwrap();
         fs::write(bound.directory.join("gateway.json"), br#"{"memory_binding":{"rel_id":"r"}}"#).unwrap();
         library.create_session(None, Some("Open")).unwrap();
         for chat in [&bound, &plain] {

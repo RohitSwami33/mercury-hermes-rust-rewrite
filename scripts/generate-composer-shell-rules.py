@@ -1,4 +1,4 @@
-"""Export regex rules from the pinned, locally available stock Hermes commit."""
+"""Export regex rules from the pinned, locally available stock commit."""
 import argparse
 import importlib.abc
 import importlib.util

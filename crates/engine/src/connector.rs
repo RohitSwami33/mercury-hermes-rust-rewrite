@@ -21,7 +21,7 @@ fn read(root:&Path)->Result<Option<Endpoint>>{
 fn effective(root:&Path)->Result<(Endpoint,bool)>{
     match read(root)?{
         Some(ep)=>Ok((ep,false)),
-        None=>Ok((Endpoint{url:std::env::var("HERMES_RUST_MCP_URL").unwrap_or_default(),token:std::env::var("HERMES_RUST_MCP_TOKEN").ok()},true))
+        None=>Ok((Endpoint{url:crate::environment::nonempty("MERCURY_MCP_URL")?.unwrap_or_default(),token:crate::environment::var("MERCURY_MCP_TOKEN")?},true))
     }
 }
 pub fn summary(root:&Path)->Result<Summary>{

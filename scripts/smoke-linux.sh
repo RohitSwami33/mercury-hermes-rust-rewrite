@@ -4,13 +4,15 @@ set -euo pipefail
 archive=$1; picture=$2
 work=$(mktemp -d)
 tar -C "$work" -xzf "$archive"
+tar -C "$work" -xzf "$(dirname "$archive")/Hermes-linux-$(uname -m).tar.gz"
+MERCURY_DATA_DIR="$work/data" "$work/Hermes/bin/hermes" gateway --help
 # No GPU here; the app's own software renderer.
-HERMES_RUST_DATA_DIR="$work/data" ICED_BACKEND=tiny-skia "$work/Hermes/bin/hermes" > "$work/log" 2>&1 &
+MERCURY_DATA_DIR="$work/data" ICED_BACKEND=tiny-skia "$work/Mercury/bin/mercury" > "$work/log" 2>&1 &
 app=$!
 trap 'kill $app 2>/dev/null || true' EXIT
 for _ in $(seq 1 60); do
-    if ! kill -0 $app 2>/dev/null; then cat "$work/log"; echo "Hermes exited" >&2; exit 1; fi
-    window=$(xdotool search --onlyvisible --name Hermes 2>/dev/null | head -1 || true)
+    if ! kill -0 $app 2>/dev/null; then cat "$work/log"; echo "Mercury exited" >&2; exit 1; fi
+    window=$(xdotool search --onlyvisible --name Mercury 2>/dev/null | head -1 || true)
     if [ -n "$window" ]; then
         sleep 8
         kill -0 $app || { cat "$work/log"; exit 1; }

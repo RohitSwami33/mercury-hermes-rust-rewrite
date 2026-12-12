@@ -1,6 +1,6 @@
 //! Authenticated loopback WebSocket gateway for the native Rust engine.
 //!
-//! This is a documented subset of Hermes' legacy and `hermes-gateway-v1` wires,
+//! This is a documented subset of the upstream legacy and `hermes-gateway-v1` wires,
 //! not an implementation of the entire upstream dashboard or session authority.
 
 pub mod client;
@@ -62,7 +62,7 @@ mod turn_control;
 use authority::{Authority, Receipt};
 pub use host::GatewayHost;
 mod telegram_host;
-use hermes_engine::{
+use mercury_engine::{
     Attachment, ConversationWriter,
     memory_capture::{CaptureBinding, PendingMemoryCapture},
     models::{GenerationOptions, NativeRoute},
@@ -79,8 +79,8 @@ use axum::{
     routing::{get, post},
 };
 use futures_util::{Sink, SinkExt, StreamExt};
-use hermes_engine::{CancellationToken, Config, Entry, Event, History, Session, Status};
-use hermes_library::{Library, SessionSummary};
+use mercury_engine::{CancellationToken, Config, Entry, Event, History, Session, Status};
+use mercury_library::{Library, SessionSummary};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -111,7 +111,7 @@ const MAX_SESSIONS: usize = 64;
 const MAX_CONNECTIONS: usize = 32;
 const MAX_REPLAY_EVENTS: usize = 512;
 const MAX_REPLAY_BYTES: usize = 524_288;
-const MAX_PROMPT_BYTES: usize = hermes_engine::MAX_PROMPT_BYTES;
+const MAX_PROMPT_BYTES: usize = mercury_engine::MAX_PROMPT_BYTES;
 
 /// Methods implemented by this crate. Other methods return JSON-RPC -32601.
 pub const METHODS: &[&str] = &[
@@ -229,7 +229,7 @@ pub struct GatewayConfig {
     pub teams_plugin: Option<stock_plugins::TeamsPlugin>,
     pub messaging_audio: Option<Arc<dyn messaging::AudioService>>,
     #[cfg(any(test, feature = "test-support"))]
-    telegram_transport: Option<Arc<dyn hermes_telegram::Transport>>,
+    telegram_transport: Option<Arc<dyn mercury_telegram::Transport>>,
     #[cfg(test)]
     oauth_fixture: Option<String>,
 }
@@ -378,7 +378,7 @@ impl Gateway {
     pub async fn start(config: GatewayConfig) -> Result<RunningGateway> {
         fs::create_dir_all(&config.library_root)?;
         let lock = owner::try_profile_lock(&config.library_root)?.context("An owner is running for this profile")?;
-        let name = hermes_library::profiles::name_for_home(&config.library_root).to_owned();
+        let name = mercury_library::profiles::name_for_home(&config.library_root).to_owned();
         Self::start_profile(config, "default".into(), name, lock).await
     }
     async fn start_profile(
@@ -481,7 +481,7 @@ impl Gateway {
         let (provider_config, provider_route) =
             saved_provider.unwrap_or_else(|| (config.provider.clone(), Default::default()));
         let messaging = messaging::Host::open(library.root(), config.messaging_audio, config.stock_adapters)?;
-        let scheduler_store = hermes_engine::cron::Store::open_gateway(library.root())?;
+        let scheduler_store = mercury_engine::cron::Store::open_gateway(library.root())?;
         // A wildcard bind serves remote peers, but the local control plane and
         // native clients still address loopback.
         let address = if bound.ip().is_unspecified() {
@@ -508,7 +508,7 @@ impl Gateway {
         }
         ensure!(
             bound.ip().is_loopback() || auth.has_remote_credential(),
-            "Remote mode requires HERMES_DASHBOARD_SESSION_TOKEN or dashboard basic-auth credentials"
+            "Remote mode requires MERCURY_DASHBOARD_SESSION_TOKEN or dashboard basic-auth credentials"
         );
         let shutdown = CancellationToken::new();
         let profile_released = CancellationToken::new();
@@ -532,7 +532,7 @@ impl Gateway {
             hosted_rooms: config.hosted_rooms,
             profile_id,
             memory: profile_memory::NativeSlot::new(library.clone(), &profile_name, provider.clone()),
-            plugins: hermes_engine::plugins::PluginRuntime::for_profile(
+            plugins: mercury_engine::plugins::PluginRuntime::for_profile(
                 library.root().to_owned(), profile_name.clone(), Some(provider_config),
             ),
             other_plugin_profiles: Mutex::new(HashMap::new()),
@@ -702,9 +702,9 @@ async fn restore_authority_host(
 fn new_id() -> String {
     Uuid::new_v4().simple().to_string()
 }
-/// Token counts under the names stock Hermes uses in `usage`. `prompt` counts every prompt token,
-/// and `cache_hit_pct` is left out when nothing was read from the cache, as Hermes does.
-fn usage_fields(model: &str, usage: &hermes_engine::usage::Usage) -> Value {
+/// Token counts under the names the stock gateway uses in `usage`. `prompt` counts every prompt token,
+/// and `cache_hit_pct` is left out when nothing was read from the cache.
+fn usage_fields(model: &str, usage: &mercury_engine::usage::Usage) -> Value {
     let mut fields = json!({"model":model,"input":usage.input,"output":usage.output,"cache_read":usage.cache_read,
         "cache_write":usage.cache_write,"prompt":usage.prompt(),"completion":usage.output,"total":usage.prompt().saturating_add(usage.output)});
     if let Some(percent) = usage.cache_hit_percent() {
@@ -736,7 +736,7 @@ struct ListFilter {
     title: Option<String>,
     query: Option<String>,
     workspace: Option<PathBuf>,
-    archive: hermes_library::ArchiveFilter,
+    archive: mercury_library::ArchiveFilter,
     live_only: bool,
     canonical: bool,
     compact: bool,
@@ -749,8 +749,8 @@ struct Shared {
     profile_id: String,
     profile_name: String,
     memory: Arc<profile_memory::NativeSlot>,
-    plugins: Arc<hermes_engine::plugins::PluginRuntime>,
-    other_plugin_profiles: Mutex<HashMap<PathBuf, Arc<hermes_engine::plugins::PluginRuntime>>>,
+    plugins: Arc<mercury_engine::plugins::PluginRuntime>,
+    other_plugin_profiles: Mutex<HashMap<PathBuf, Arc<mercury_engine::plugins::PluginRuntime>>>,
     python_memory: python_memory::PythonSlot,
     memory_task: Mutex<Option<JoinHandle<()>>>,
     library: Library,
@@ -787,7 +787,7 @@ struct Shared {
     turns: StdMutex<Vec<JoinHandle<()>>>,
     connections: AtomicUsize,
     gateway_tasks: tokio_util::task::TaskTracker,
-    scheduler: hermes_engine::cron::Store,
+    scheduler: mercury_engine::cron::Store,
     scheduler_notify: tokio::sync::Notify,
     skill_curator: skill_curator::SkillCurator,
     webhook_watches: Mutex<std::collections::HashSet<(String, String)>>,
@@ -960,7 +960,7 @@ impl Settings {
         serde_json::to_writer_pretty(&mut file, self)?;
         file.write_all(b"\n")?;
         file.as_file().sync_all()?;
-        hermes_engine::persist_with_retry(file, &dir.join("gateway.json"))
+        mercury_engine::persist_with_retry(file, &dir.join("gateway.json"))
             .context("Could not save gateway settings")?;
         Ok(())
     }
@@ -973,17 +973,17 @@ struct LiveSession {
     settings: StdMutex<Settings>,
     config: StdMutex<Config>,
     engine: Arc<Mutex<Session>>,
-    processes: hermes_engine::ProcessControls,
-    delegations: hermes_engine::subagents::DelegationControls,
+    processes: mercury_engine::ProcessControls,
+    delegations: mercury_engine::subagents::DelegationControls,
     member_engines: Mutex<HashMap<String, Session>>,
-    member_controls: StdMutex<HashMap<String, hermes_engine::ProcessControls>>,
+    member_controls: StdMutex<HashMap<String, mercury_engine::ProcessControls>>,
     writer: Arc<ConversationWriter>,
     view: StdMutex<View>,
     peers: StdMutex<HashMap<String, Peer>>,
 }
 
 fn operator_conversation(summary: &SessionSummary, settings: &Settings) -> bool {
-    matches!(summary.source, hermes_library::SessionSource::Native)
+    matches!(summary.source, mercury_library::SessionSource::Native)
         && !summary.archived
         && summary.bot.is_none()
         && settings.channel_route.is_none()
@@ -1008,7 +1008,7 @@ fn delegation_snapshot(session: &LiveSession, peer: &Peer, snapshot: &mut Value)
         snapshot["delegations"] = if peer.local_native {
             json!(rows)
         } else {
-            json!(rows.iter().map(hermes_engine::subagents::outcome).collect::<Vec<_>>())
+            json!(rows.iter().map(mercury_engine::subagents::outcome).collect::<Vec<_>>())
         };
     }
 }
@@ -1016,7 +1016,7 @@ fn delegation_snapshot(session: &LiveSession, peer: &Peer, snapshot: &mut Value)
 impl LiveSession {
     // Read the saved fallback before taking session locks.
     fn configured_approval_mode(&self) -> String {
-        hermes_engine::settings::ProfileSettings::load(&self.profile_root)
+        mercury_engine::settings::ProfileSettings::load(&self.profile_root)
             .map(|settings| settings.approval_mode)
             .unwrap_or_else(|_| "unknown".into())
     }
@@ -1046,7 +1046,7 @@ struct View {
     // Current idle queue blocker, scoped to this live view and never persisted.
     queued_claim_failure: Option<Value>,
     turn_approval_mode: Option<String>,
-    corrections: Option<(async_channel::Sender<hermes_engine::TurnCorrection>, async_channel::Receiver<hermes_engine::TurnCorrection>)>,
+    corrections: Option<(async_channel::Sender<mercury_engine::TurnCorrection>, async_channel::Receiver<mercury_engine::TurnCorrection>)>,
     correction_receipts: VecDeque<(String, ring::digest::Digest)>,
     clarifications: BTreeMap<String, Clarification>,
     approvals: BTreeMap<String, Approval>,
@@ -1288,12 +1288,12 @@ impl Shared {
         for runtime in live { runtime.retire_stale().await; }
     }
 
-    async fn plugin_runtime(&self, profile: &Path) -> Arc<hermes_engine::plugins::PluginRuntime> {
+    async fn plugin_runtime(&self, profile: &Path) -> Arc<mercury_engine::plugins::PluginRuntime> {
         if profile == self.library.root() {
             return self.plugins.clone();
         }
         self.other_plugin_profiles.lock().await.entry(profile.to_owned()).or_insert_with(|| {
-            hermes_engine::plugins::PluginRuntime::new(profile.to_owned(), Some(self.provider()))
+            mercury_engine::plugins::PluginRuntime::new(profile.to_owned(), Some(self.provider()))
         }).clone()
     }
 
@@ -1433,7 +1433,7 @@ impl Shared {
             _ => self.library.root().to_owned(),
         };
         let engine = if settings.channel_route.is_some() {
-            if !hermes_engine::has_conversation(&dir).map_err(RpcError::internal)? {
+            if !mercury_engine::has_conversation(&dir).map_err(RpcError::internal)? {
                 return Err(RpcError::new(4004, "not_found", "The channel conversation is missing"));
             }
             Session::open_channel(&dir, &profile)
@@ -1453,7 +1453,7 @@ impl Shared {
                 )
             })?;
         // Opening the engine now holds the same conversation lock as workspace remapping.
-        if matches!(&summary.source, hermes_library::SessionSource::Hermes { .. }) && settings.source != "scheduled"
+        if matches!(&summary.source, mercury_library::SessionSource::Upstream { .. }) && settings.source != "scheduled"
             && self.library.workspace_for_session(id).map_err(RpcError::internal)?.or_else(|| settings.cwd.clone()) != workspace
         {
             return Err(RpcError::new(4001, "session_busy", "The imported chat's workspace changed while opening. Open it again."));
@@ -1467,7 +1467,7 @@ impl Shared {
             engine.set_plugin_runtime(self.plugin_runtime(&profile).await);
         }
         // Canonical Bot Chat: roster protocol + message_agent DM tool gate.
-        if summary.title == hermes_library::BOT_CHAT_TITLE
+        if summary.title == mercury_library::BOT_CHAT_TITLE
             && let Some(name) = summary.bot.as_deref().filter(|name| !name.starts_with("group:"))
         {
             engine.set_bot_chat(name.to_owned());
@@ -1633,7 +1633,7 @@ impl Shared {
         let provider = match (endpoint, group) {
             (Some(id), Some(group)) => format!("{id}-{group}"),
             (Some(id), None) => id.to_owned(),
-            (None, Some(group)) if config.kind == hermes_engine::ProviderKind::CliProxyApi => {
+            (None, Some(group)) if config.kind == mercury_engine::ProviderKind::CliProxyApi => {
                 format!("cpa-current-{group}")
             }
             _ => provider_label(config).to_owned(),
@@ -1652,7 +1652,7 @@ impl Shared {
             "credential_warning": if provider_changed {
                 Some(provider_catalog::PROVIDER_CHANGED)
             } else if config.api_key.is_empty() && config.base_url.contains("openrouter.ai") {
-                Some("Set HERMES_RUST_API_KEY or OPENROUTER_API_KEY before starting the gateway")
+                Some("Set MERCURY_API_KEY or OPENROUTER_API_KEY before starting the gateway")
             } else { None }
         })
     }
@@ -1828,7 +1828,7 @@ impl Shared {
                     .map(|method| (*method).to_owned())
                     .chain(self.messaging.stock_methods().into_iter().filter(|_| peer.member.is_none()))
                     .filter(|method| self.allows_method(peer, method)).collect();
-                Ok(json!({"implementation":"hermes-rust","version":env!("CARGO_PKG_VERSION"),"protocols":protocols,
+                Ok(json!({"implementation":"mercury","version":env!("CARGO_PKG_VERSION"),"protocols":protocols,
                     "methods":methods,"limitations":["one running turn per session","event replay is bounded to the current process"]}))
             }
             "gateway.capabilities" => Ok(json!({"per_session_exclusive_submit":true,
@@ -2074,7 +2074,7 @@ impl Shared {
                 } else {
                     0
                 };
-                let results = session.delegations.list(id).iter().map(hermes_engine::subagents::outcome).collect::<Vec<_>>();
+                let results = session.delegations.list(id).iter().map(mercury_engine::subagents::outcome).collect::<Vec<_>>();
                 Ok(json!({"results":results,"cancelled":cancelled}))
             }
             "approval.pending" => {
@@ -2220,8 +2220,8 @@ impl Shared {
                 let attempt = params["attempt"].as_i64().filter(|n| *n > 0)
                     .ok_or_else(|| RpcError::invalid("A positive attempt is required"))?;
                 let resolution = match required_string(params, "resolution")? {
-                    "delivered" => hermes_telegram::DeliveryResolution::Delivered,
-                    "discard" => hermes_telegram::DeliveryResolution::Discard,
+                    "delivered" => mercury_telegram::DeliveryResolution::Delivered,
+                    "discard" => mercury_telegram::DeliveryResolution::Discard,
                     _ => return Err(RpcError::invalid("resolution must be delivered or discard")),
                 };
                 if !self.telegram.resolve_delivery(bot_id, update_id, attempt, resolution).await.map_err(RpcError::internal)? {
@@ -2454,7 +2454,7 @@ impl Shared {
             || config.base_url.to_ascii_lowercase().contains("inference-api.nousresearch.com");
         let mut lines = Vec::new();
         if config.kind.is_opencode_go()
-            && let Ok(usage) = hermes_engine::models::opencode_go_usage(config).await
+            && let Ok(usage) = mercury_engine::models::opencode_go_usage(config).await
         {
             for (label, window) in [
                 ("Rolling", usage.rolling),
@@ -2584,7 +2584,7 @@ impl Shared {
         if let Some(effort) = optional_string(params, "reasoning_effort")? { options.reasoning_effort = Some(effort.into()); }
         if let Some(group) = &provider.group { options.provider_group = Some(group.clone()); }
         options.validate().map_err(|e| RpcError::invalid(e.to_string()))?;
-        if provider.config.kind == hermes_engine::ProviderKind::CliProxyApi {
+        if provider.config.kind == mercury_engine::ProviderKind::CliProxyApi {
             let mut config = provider.config.clone();
             if let Some(model) = &model {
                 config.model.clone_from(model);
@@ -2825,9 +2825,9 @@ impl Shared {
             return Err(RpcError::invalid("scope must be live or stored"));
         }
         let archive = match optional_string(params, "archive")? {
-            None | Some("active") => hermes_library::ArchiveFilter::Active,
-            Some("archived") => hermes_library::ArchiveFilter::Archived,
-            Some("all") => hermes_library::ArchiveFilter::All,
+            None | Some("active") => mercury_library::ArchiveFilter::Active,
+            Some("archived") => mercury_library::ArchiveFilter::Archived,
+            Some("all") => mercury_library::ArchiveFilter::All,
             Some(_) => return Err(RpcError::invalid("archive must be active, archived, or all")),
         };
         let filter = ListFilter {
@@ -2865,7 +2865,7 @@ impl Shared {
         let mut rows = Vec::new();
         for summary in self
             .library
-            .list_sessions(&hermes_library::SessionQuery {
+            .list_sessions(&mercury_library::SessionQuery {
                 archive: filter.archive,
                 ..Default::default()
             })
@@ -3355,7 +3355,7 @@ impl Shared {
                 if peer.member.is_some() && group != settings.generation_options.provider_group.as_deref() && group.is_some() {
                     return Err(RpcError::unsupported("Provider group changes require the private profile client"));
                 }
-                if target.kind == hermes_engine::ProviderKind::CliProxyApi {
+                if target.kind == mercury_engine::ProviderKind::CliProxyApi {
                     let mut target = target.clone();
                     target.model = model.into();
                     target.validate_model_route(group)
@@ -3636,7 +3636,7 @@ impl Shared {
                 }
             });
         }
-        let controls = hermes_engine::TurnControls {
+        let controls = mercury_engine::TurnControls {
             restricted,
             unattended: admission.unattended,
             corrections: lock(&session.view).corrections.as_ref().map(|(_, receiver)| receiver.clone()),
@@ -3725,7 +3725,7 @@ impl Shared {
             } else { &mut *engine };
             let prompt = match &admission.group {
                 Some(member) if member.first => format!("{}\u{2063}{}\u{2063}\n\n(Group chat \"{}\": you are {}. Reply in your own voice; the other members answer after you.)", admission.text, member.display, member.title, member.display),
-                _ if admission.peer_admission.is_some() => hermes_engine::references::inert(&admission.text),
+                _ if admission.peer_admission.is_some() => mercury_engine::references::inert(&admission.text),
                 _ => admission.text.clone(),
             };
             if restricted {
@@ -3791,7 +3791,7 @@ impl Shared {
                 && let Err(error) = target.release_abandoned_turn(initial_count).await
             {
                 if hosted {
-                    result = Err(anyhow::Error::new(hermes_engine::HostedEffectUnconfirmed)
+                    result = Err(anyhow::Error::new(mercury_engine::HostedEffectUnconfirmed)
                         .context(format!("Could not settle hosted processes: {error:#}")));
                 } else {
                     self.emit(&session, "error", json!({"message":format!("Could not release abandoned processes: {error:#}")}));
@@ -3820,7 +3820,7 @@ impl Shared {
         }
         drop(members);
         let mut committing_engine = (hosted || admission.loop_occurrence.is_some()).then_some(engine);
-        let unconfirmed_effect = result.as_ref().is_err_and(|error| error.is::<hermes_engine::HostedEffectUnconfirmed>());
+        let unconfirmed_effect = result.as_ref().is_err_and(|error| error.is::<mercury_engine::HostedEffectUnconfirmed>());
         let (status, error) = match result {
             Err(error) => ("error", Some(format!("{error:#}"))),
             Ok(()) => match history.turns.get(initial_count).map(|t| &t.status) {
@@ -4051,7 +4051,7 @@ impl Shared {
         match event {
             Event::Subagent(progress) => self.emit(session, "subagent.progress", serde_json::to_value(&progress).unwrap_or_default()),
             Event::MemoryRecall(status) => self.emit(session, "memory.recall", serde_json::to_value(status).unwrap_or_default()),
-            // Stock Hermes sends `session.usage` with a `usage` object; this one describes the latest request.
+            // The stock gateway sends `session.usage` with a `usage` object; this one describes the latest request.
             Event::Usage(record) => {
                 let mut usage = usage_fields(&record.model, &record.usage);
                 if let Some(tier) = record.cache_ttl {
@@ -4253,16 +4253,16 @@ fn reject_options(params: &Value, names: &[&str]) -> std::result::Result<(), Rpc
 }
 
 fn provider_label(config: &Config) -> &'static str {
-    if config.kind == hermes_engine::ProviderKind::CliProxyApi {
+    if config.kind == mercury_engine::ProviderKind::CliProxyApi {
         return config.kind.as_str();
     }
     if config.kind.is_commandcode() {
         return "commandcode";
     }
     let base = config.base_url.trim_end_matches('/');
-    if hermes_engine::portal::is_portal(base) {
+    if mercury_engine::portal::is_portal(base) {
         "nous"
-    } else if base == hermes_engine::OPENROUTER {
+    } else if base == mercury_engine::OPENROUTER {
         "openrouter"
     } else if base.starts_with("https://api.anthropic.com/") || base.ends_with("/messages") {
         "anthropic"
@@ -4273,7 +4273,7 @@ fn provider_label(config: &Config) -> &'static str {
     }
 }
 fn tool_names() -> Vec<String> {
-    hermes_engine::tools::tool_specs()
+    mercury_engine::tools::tool_specs()
         .iter()
         .filter_map(|tool| {
             tool.pointer("/function/name")
@@ -4292,7 +4292,7 @@ struct StoredConversation {
 }
 
 fn read_record(dir: &Path) -> Result<StoredConversation> {
-    let (history, authority) = hermes_engine::read_conversation(dir)?;
+    let (history, authority) = mercury_engine::read_conversation(dir)?;
     let authority = authority.map(serde_json::from_value).transpose().context("Could not read conversation state")?;
     Ok(StoredConversation { history, authority })
 }
@@ -5098,7 +5098,7 @@ async fn health(
         (StatusCode::SERVICE_UNAVAILABLE, state.as_str())
     };
     let accepting_work = state != readiness::State::Draining;
-    (code, Json(json!({"state":state,"status":status,"accepting_work":accepting_work,"implementation":"hermes-rust","version":env!("CARGO_PKG_VERSION")}))).into_response()
+    (code, Json(json!({"state":state,"status":status,"accepting_work":accepting_work,"implementation":"mercury","version":env!("CARGO_PKG_VERSION")}))).into_response()
 }
 impl Shared {
     fn issue_ticket(&self) -> Option<String> {
@@ -5634,20 +5634,20 @@ mod scoped_projection_tests {
         assert_eq!(message_count(&empty), transcript("sid", &empty, None).len());
 
         let mut single_prompt = History::default();
-        single_prompt.turns.push(hermes_engine::Turn {
+        single_prompt.turns.push(mercury_engine::Turn {
             prompt: "hello".into(),
             attachments: Vec::new(),
             context: String::new(),
             model: "test".into(),
             entries: Vec::new(),
-            status: hermes_engine::Status::Complete,
+            status: mercury_engine::Status::Complete,
             message_times: Vec::new(),
         });
         assert_eq!(message_count(&single_prompt), 1);
         assert_eq!(message_count(&single_prompt), transcript("sid", &single_prompt, None).len());
 
         let mut multi = single_prompt.clone();
-        multi.turns.push(hermes_engine::Turn {
+        multi.turns.push(mercury_engine::Turn {
             prompt: "next".into(),
             attachments: Vec::new(),
             context: String::new(),
@@ -5662,7 +5662,7 @@ mod scoped_projection_tests {
                     content: None,
                 },
             ],
-            status: hermes_engine::Status::Complete,
+            status: mercury_engine::Status::Complete,
             message_times: Vec::new(),
         });
         assert_eq!(message_count(&multi), 4);
@@ -5671,8 +5671,8 @@ mod scoped_projection_tests {
 }
 
 #[cfg(test)]
-fn install_python_fixture(root: &Path, mut record: hermes_engine::plugins::Installed) {
-    use hermes_engine::plugins::{CatalogEntry, PluginProvenance, PluginSource};
+fn install_python_fixture(root: &Path, mut record: mercury_engine::plugins::Installed) {
+    use mercury_engine::plugins::{CatalogEntry, PluginProvenance, PluginSource};
     let generation = "generation-0000000000000000";
     let packages = root.join("plugin-data").join(&record.name)
         .join("python-package-generations").join(generation);

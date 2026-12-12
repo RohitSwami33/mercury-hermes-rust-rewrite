@@ -1,5 +1,5 @@
 [package]
-name = "hermes-gateway"
+name = "mercury-gateway"
 version.workspace = true
 edition.workspace = true
 publish = false
@@ -12,19 +12,19 @@ name = "status_report_environment"
 harness = false
 
 [features]
-warlock = ["hermes-gateway-core/warlock"]
+warlock = ["mercury-gateway-core/warlock"]
 default = ["reliquary"]
-reliquary = ["hermes-gateway-core/reliquary", "dep:hermes-reliquary-plugin"]
+reliquary = ["mercury-gateway-core/reliquary", "dep:mercury-reliquary-plugin"]
 
 [dependencies]
 anyhow.workspace = true
-hermes-gateway-core = { path = "core" }
-hermes-discord-plugin = { path = "../plugins/discord" }
-hermes-telegram-plugin = { path = "../plugins/telegram" }
-hermes-slack-plugin = { path = "../plugins/slack" }
-hermes-teams-plugin = { path = "../plugins/teams" }
-hermes-whatsapp-plugin = { path = "../plugins/whatsapp" }
-hermes-reliquary-plugin = { path = "../plugins/reliquary", optional = true }
+mercury-gateway-core = { path = "core" }
+mercury-discord-plugin = { path = "../plugins/discord" }
+mercury-telegram-plugin = { path = "../plugins/telegram" }
+mercury-slack-plugin = { path = "../plugins/slack" }
+mercury-teams-plugin = { path = "../plugins/teams" }
+mercury-whatsapp-plugin = { path = "../plugins/whatsapp" }
+mercury-reliquary-plugin = { path = "../plugins/reliquary", optional = true }
 tokio.workspace = true
 
 [dev-dependencies]
@@ -32,8 +32,8 @@ axum = { version = "0.8", features = ["ws", "multipart"] }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 futures-util = "0.3"
-hermes-engine = { path = "../engine" }
-hermes-library = { path = "../library" }
+mercury-engine = { path = "../engine" }
+mercury-library = { path = "../library" }
 rcgen = "0.14"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 ring = "0.17"

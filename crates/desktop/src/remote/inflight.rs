@@ -1,5 +1,5 @@
 //! The stock gateway saves a prompt and tool rounds before it saves the final reply.
-use hermes_engine::{Entry, History, Status, Turn};
+use mercury_engine::{Entry, History, Status, Turn};
 use serde_json::Value;
 
 fn row_text(row: &Value) -> &str {

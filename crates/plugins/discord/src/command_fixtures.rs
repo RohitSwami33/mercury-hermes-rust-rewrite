@@ -58,7 +58,7 @@ async fn open_model_picker(
         .pointer("/components/0/components/0")
         .unwrap()
         .clone();
-    let db = hermes_engine::db::open(root).unwrap();
+    let db = mercury_engine::db::open(root).unwrap();
     timeout(LIMIT, async {
         loop {
             let message: Option<String> = db
@@ -277,7 +277,7 @@ async fn discord_reset_rotates_an_idle_native_session_once_and_preserves_the_old
         .unwrap();
     let old_route = original["route"].as_str().unwrap();
     let old_session = original["session"].as_str().unwrap();
-    let db = hermes_engine::db::open(root.path()).unwrap();
+    let db = mercury_engine::db::open(root.path()).unwrap();
     let revision = |id| {
         db.query_row(
             "SELECT revision FROM messaging_routes WHERE id = ?1",
@@ -340,8 +340,8 @@ async fn discord_reset_rotates_an_idle_native_session_once_and_preserves_the_old
         .unwrap();
     assert_eq!(current["route"], old_route);
     assert_ne!(current["session"], old_session);
-    let prior = hermes_library::Library::open(root.path()).unwrap().session(old_session).unwrap();
-    let (history, _) = hermes_engine::read_conversation(&prior.directory).unwrap();
+    let prior = mercury_library::Library::open(root.path()).unwrap().session(old_session).unwrap();
+    let (history, _) = mercury_engine::read_conversation(&prior.directory).unwrap();
     assert!(
         history
             .turns

@@ -2,8 +2,9 @@
 use super::hosted::{GeneralDecisionCompletion, HostedRuntime};
 use super::switchboard::{ModelSlot, general_decision_route, switchboard_config};
 use crate::storage::{Enrollment, Topology};
+use crate::{CopiedMessage, CopiedRole};
 use anyhow::{Context, Result, ensure};
-use hermes_engine::{
+use mercury_engine::{
     Config, Turn,
     inference::ProviderRoute,
     memory_capture::{CaptureBinding, CaptureReceipt, CapturedEchoKind, PendingMemoryCapture},
@@ -11,14 +12,16 @@ use hermes_engine::{
     native_memory::MemoryQuery,
     settings::ProfileSettings,
 };
-use hermes_library::{
+use mercury_library::{
     Project, SessionSource, SessionSummary,
     memory_plugin::{MemorySources, MemoryStore, MemoryTurn, MoveReceipt, UserArchiveHit},
 };
 use reliquary_memory::{
-    ActivePhyRecall, CapabilityRouter, EgoWorkerHandle, Gateway, HermesCopiedEcho,
-    HermesCopiedEchoKind, HermesCopiedMessage, HermesCopiedRole, HermesCopiedSnapshot,
-    HermesCopiedToolOutcome, HermesCopyScope, HostCredentialBinding, Instance, NativeImportPlan,
+    ActivePhyRecall, CapabilityRouter, EgoWorkerHandle, Gateway,
+    HermesCopiedAuthor as CopiedAuthor, HermesCopiedEcho as CopiedEcho,
+    HermesCopiedEchoKind as CopiedEchoKind, HermesCopiedSnapshot as CopiedSnapshot,
+    HermesCopiedToolOutcome as CopiedToolOutcome, HermesCopyScope as CopyScope,
+    HermesCopySourceChange as CopySourceChange, HostCredentialBinding, Instance, NativeImportPlan,
     NativeImportState, OwnerGrant, OwnerId, OwnerKind, OwnerProcessingJob, PhyPerceptionWorker,
     ProcessOptions, ProductErrorKind, RelDependencyScope, TrustedHostAdmission,
 };
@@ -39,21 +42,21 @@ pub fn copied_turn_payload(
     capture: &PendingMemoryCapture,
     turn: &Turn,
     author: Option<(&str, &str)>,
-) -> Result<(Vec<HermesCopiedMessage>, Vec<HermesCopiedEcho>)> {
+) -> Result<(Vec<CopiedMessage>, Vec<CopiedEcho>)> {
     let rows = capture.verified_rows(turn)?;
     let messages = rows
                 .into_iter()
-                .map(|row| HermesCopiedMessage {
+                .map(|row| CopiedMessage {
                     author: author.filter(|(uid, _)| *uid == row.message_uid).map(|(_, principal)| {
-                        reliquary_memory::HermesCopiedAuthor { id: Some(principal.to_owned()), is_bot: Some(false) }
+                        CopiedAuthor { id: Some(principal.to_owned()), is_bot: Some(false) }
                     }),
                     message_uid: row.message_uid,
                     role: if row.role == "user" {
-                        HermesCopiedRole::User
+                        CopiedRole::User
                     } else if row.commentary {
-                        HermesCopiedRole::Commentary
+                        CopiedRole::Commentary
                     } else {
-                        HermesCopiedRole::Assistant
+                        CopiedRole::Assistant
                     },
                     timestamp_ns: row.timestamp_ns,
                     content: row.content,
@@ -63,34 +66,34 @@ pub fn copied_turn_payload(
             .verified_echo(turn)?
             .into_iter()
             .map(|event| {
-                Ok(HermesCopiedEcho {
+                Ok(CopiedEcho {
                     timestamp_ns: capture.committed_ns,
                     message_uid: event.message_uid,
                     sequence: event.sequence.try_into()?,
                     model_round: event.model_round.try_into()?,
                     kind: match event.kind {
                         CapturedEchoKind::ModelRoundStarted => {
-                            HermesCopiedEchoKind::ModelRoundStarted
+                            CopiedEchoKind::ModelRoundStarted
                         }
                         CapturedEchoKind::ModelRoundCompleted => {
-                            HermesCopiedEchoKind::ModelRoundCompleted
+                            CopiedEchoKind::ModelRoundCompleted
                         }
-                        CapturedEchoKind::ToolCall => HermesCopiedEchoKind::ToolCall {
+                        CapturedEchoKind::ToolCall => CopiedEchoKind::ToolCall {
                             call_id: event.correlation_id,
                             tool_name: event.name,
                             redacted_arguments: event.content,
                         },
-                        CapturedEchoKind::ToolResult => HermesCopiedEchoKind::ToolResult {
+                        CapturedEchoKind::ToolResult => CopiedEchoKind::ToolResult {
                             call_id: event.correlation_id,
                             outcome: if event.succeeded {
-                                HermesCopiedToolOutcome::Succeeded
+                                CopiedToolOutcome::Succeeded
                             } else {
-                                HermesCopiedToolOutcome::Failed
+                                CopiedToolOutcome::Failed
                             },
                             redacted_result: event.content,
                         },
                         CapturedEchoKind::ReasoningSummary => {
-                            HermesCopiedEchoKind::ReasoningSummary {
+                            CopiedEchoKind::ReasoningSummary {
                                 redacted_summary: event.content,
                             }
                         }
@@ -188,7 +191,7 @@ impl EmbeddedMemory {
         lease: File,
     ) -> Result<Self> {
         enrollment.validate()?;
-        HermesCopyScope::new(topology.profile_id.clone(), "profile-check".into())?;
+        CopyScope::new(topology.profile_id.clone(), "profile-check".into())?;
         let gateway = Gateway::new();
         if topology.persistent_agent {
             let primary = topology.main_rel;
@@ -626,7 +629,7 @@ impl EmbeddedMemory {
     }
 
     fn source_path(&self, session_id: &str) -> Result<PathBuf> {
-        let scope = HermesCopyScope::new(self.profile_id.clone(), session_id.to_owned())?;
+        let scope = CopyScope::new(self.profile_id.clone(), session_id.to_owned())?;
         let key = scope.conversation_id();
         let digest = key
             .strip_prefix("hermes-copy:")
@@ -705,7 +708,7 @@ impl EmbeddedMemory {
                 if status.is_some_and(|s| s.source_key != hex(&source.source_sha256) || s.receipt_digest.is_none()) {
                     return Ok(false);
                 }
-                let scope = HermesCopyScope::new(self.profile_id.clone(), source.session_id.clone())?;
+                let scope = CopyScope::new(self.profile_id.clone(), source.session_id.clone())?;
                 // An open Root import epoch may defer this operation. The host
                 // fence already prevents further source extensions.
                 if instance
@@ -714,7 +717,7 @@ impl EmbeddedMemory {
                         &scope,
                         source.source_sha256,
                         &format!("delete-{}", source.session_id),
-                        reliquary_memory::HermesCopySourceChange::Delete,
+                        CopySourceChange::Delete,
                     )
                     .is_err()
                 {
@@ -1017,11 +1020,11 @@ impl MemoryStore for EmbeddedMemory {
         &self,
         binding: &CaptureBinding,
         key: [u8; 32],
-    ) -> Result<Option<hermes_engine::memory_capture::MemoryRetentionBinding>> {
+    ) -> Result<Option<mercury_engine::memory_capture::MemoryRetentionBinding>> {
         self.check_active_phy_scope()?;
         let (owner, instance) = self.route(binding)?;
         let retained = instance.prepare_memory_retention(owner, key, self.retention_phy)?;
-        Ok(Some(hermes_engine::memory_capture::MemoryRetentionBinding {
+        Ok(Some(mercury_engine::memory_capture::MemoryRetentionBinding {
             request_id: retained.request_id,
             owner: retained.owner,
             history_generation: retained.history_generation,
@@ -1037,7 +1040,7 @@ impl MemoryStore for EmbeddedMemory {
     ) -> Result<Option<serde_json::Value>> {
         self.check_active_phy_scope()?;
         let (owner, instance) = self.route(binding)?;
-        let conversation = HermesCopyScope::new(self.profile_id.clone(), session.to_owned())?.conversation_id();
+        let conversation = CopyScope::new(self.profile_id.clone(), session.to_owned())?.conversation_id();
         instance.memory_retention_status(owner, request, Some(&conversation))?
             .map(|status| serde_json::to_value(status).map_err(Into::into))
             .transpose()
@@ -1057,8 +1060,8 @@ impl MemoryStore for EmbeddedMemory {
         let (messages, echo) = copied_turn_payload(
             capture, turn, explicit_uid.as_deref().map(|uid| (uid, instance.principal())),
         )?;
-        let snapshot = HermesCopiedSnapshot {
-            scope: HermesCopyScope::new(self.profile_id.clone(), capture.session_id.clone())?,
+        let snapshot = CopiedSnapshot {
+            scope: CopyScope::new(self.profile_id.clone(), capture.session_id.clone())?,
             branch_id: None,
             source_revision: Some(format!("generation-{}", capture.generation)),
             messages,
@@ -1207,7 +1210,7 @@ impl MemoryStore for EmbeddedMemory {
                             return Ok(false);
                         }
                         let scope =
-                            HermesCopyScope::new(self.profile_id.clone(), session_id.to_owned())?;
+                            CopyScope::new(self.profile_id.clone(), session_id.to_owned())?;
                         if instance
                             .read_hermes_copy_source(owner, &scope, proof.source_sha256, uid, uid)?
                             .is_none()
@@ -1317,7 +1320,7 @@ impl MemoryStore for EmbeddedMemory {
         );
         let receipt_id = format!("move:{move_id}");
         if saved.binding == *to && saved.import_id == receipt_id {
-            let scope = HermesCopyScope::new(self.profile_id.clone(), session_id.to_owned())?;
+            let scope = CopyScope::new(self.profile_id.clone(), session_id.to_owned())?;
             let proof =
                 self.move_authority
                     .move_hermes_copy(source, destination, &scope, head, move_id)?;
@@ -1337,7 +1340,7 @@ impl MemoryStore for EmbeddedMemory {
         let next = if source == destination {
             MoveReceipt::unchanged(head)
         } else {
-            let scope = HermesCopyScope::new(self.profile_id.clone(), session_id.to_owned())?;
+            let scope = CopyScope::new(self.profile_id.clone(), session_id.to_owned())?;
             self.bind_move_embeddings(from, to)?;
             let receipt = self.move_authority.move_hermes_copy(source, destination, &scope, head, move_id)?;
             saved.import_id = receipt_id;
@@ -1401,7 +1404,6 @@ impl MemoryStore for EmbeddedMemory {
         last_surviving_message_uid: Option<&str>,
         config: &Config,
     ) -> Result<[u8; 32]> {
-        use reliquary_memory::HermesCopySourceChange;
         let _guard = self.source_index.lock().expect("memory source index lock");
         let (owner, instance) = self.route(binding)?;
         if let Some(file) = regular_file(&self.source_path(session_id)?)? {
@@ -1412,14 +1414,14 @@ impl MemoryStore for EmbeddedMemory {
             );
             self.stop_before_removal(owner, instance, &source, config)?;
         }
-        let scope = HermesCopyScope::new(self.profile_id.clone(), session_id.to_owned())?;
+        let scope = CopyScope::new(self.profile_id.clone(), session_id.to_owned())?;
         instance
             .apply_hermes_copy_source_change(
                 owner,
                 &scope,
                 preceding_head,
                 event_id,
-                HermesCopySourceChange::Rewind {
+                CopySourceChange::Rewind {
                     last_surviving_message_uid: last_surviving_message_uid.map(str::to_owned),
                 },
             )?
@@ -1458,7 +1460,7 @@ impl MemoryStore for EmbeddedMemory {
             };
             let search = match instance.search_archive(
                 owner,
-                &hermes_engine::native_memory::redact_text(query),
+                &mercury_engine::native_memory::redact_text(query),
                 options,
                 &runtime,
             ) {
@@ -1505,12 +1507,12 @@ impl MemoryStore for EmbeddedMemory {
                     .map(|row| row.archive.content)
                     .collect::<Vec<_>>()
                     .join("\n");
-                if hermes_engine::memory_capture::contains_inline_data(&excerpt)
+                if mercury_engine::memory_capture::contains_inline_data(&excerpt)
                     || (!route.config.api_key.is_empty() && excerpt.contains(&route.config.api_key))
                 {
                     continue;
                 }
-                excerpt = hermes_engine::native_memory::redact_text(&excerpt);
+                excerpt = mercury_engine::native_memory::redact_text(&excerpt);
                 excerpt.truncate(excerpt.floor_char_boundary(excerpt.len().min(2000)));
                 hits.push((
                     hit.score,
@@ -1589,14 +1591,14 @@ pub(super) fn hex(digest: &[u8; 32]) -> String {
 mod tests {
     use super::*;
     use crate::storage::legacy;
-    use hermes_engine::{Entry, Status};
+    use mercury_engine::{Entry, Status};
     use serde_json::json;
     use std::fs;
 
     #[test]
     fn project_archive_search_uses_the_primary_capture_rel_and_honors_source_projects() {
         let temp = tempfile::tempdir().unwrap();
-        let library = hermes_library::Library::open(temp.path().join("profile")).unwrap();
+        let library = mercury_library::Library::open(temp.path().join("profile")).unwrap();
         let mut projects = Vec::new();
         for name in ["first", "second"] {
             let path = temp.path().join(name);
@@ -1617,7 +1619,7 @@ mod tests {
         assert!(memory.archive_source_visible(&copied,&projects,None,true));
     }
 
-    fn copy_chat(memory: &EmbeddedMemory, library: &hermes_library::Library) -> (CopiedSource, String) {
+    fn copy_chat(memory: &EmbeddedMemory, library: &mercury_library::Library) -> (CopiedSource, String) {
         // Unnamed empty chats can be reused, but each import here needs its own source.
         let chat = library.create_session(None, Some("Copied conversation")).unwrap();
         let binding = memory.binding_for_new_session(&chat).unwrap().unwrap();
@@ -1688,7 +1690,7 @@ mod tests {
     #[test]
     fn moving_vectors_requires_the_same_embedding_identity_at_both_owners() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let library = hermes_library::Library::open(temp.path().join("profile"))?;
+        let library = mercury_library::Library::open(temp.path().join("profile"))?;
         let workspace = temp.path().join("workspace");
         fs::create_dir(&workspace)?;
         let project = library.add_project(&workspace)?;
@@ -1739,7 +1741,7 @@ mod tests {
         let (runtime, contacts) = fixture_runtime();
         for (persistent, shared_project) in [(false,false),(true,false),(true,true)] {
             let temp = tempfile::tempdir().unwrap();
-            let library = hermes_library::Library::open(temp.path().join("profile")).unwrap();
+            let library = mercury_library::Library::open(temp.path().join("profile")).unwrap();
             fs::create_dir(temp.path().join("workspace")).unwrap();
             let project = library.add_project(&temp.path().join("workspace")).unwrap();
             let memory = crate::storage::open(&library,"default",true).unwrap().unwrap();
@@ -1748,7 +1750,7 @@ mod tests {
             let (owner, instance) = memory.route(&binding).unwrap();
             let topology = Topology::read(&memory.directory).unwrap();
             let original_path = topology.owner_path(&memory.directory,&topology.owners[&owner]).unwrap();
-            let scope = HermesCopyScope::new(binding.profile_id.clone(),chat.id.clone()).unwrap();
+            let scope = CopyScope::new(binding.profile_id.clone(),chat.id.clone()).unwrap();
             let turn = Turn { message_times: vec![],prompt:"Temporary note".into(),entries:vec![Entry::Assistant {continuation:None,text:"Noted".into(),calls:vec![]}],
                 status:Status::Complete,model:"fixture".into(),attachments:vec![],context:String::new()};
             let capture = PendingMemoryCapture::new(&binding,&chat.id,"admission",1,0,10,11,&turn).unwrap();
@@ -1778,6 +1780,8 @@ mod tests {
             }
             let config = Config {base_url:String::new(),model:String::new(),api_key:String::new(), ..Default::default() };
             let before = contacts.load(Ordering::Relaxed);
+            let error = memory.rewind_source(&foreign, &chat.id, "rewind", imported.source_sha256, Some(&message), &config).unwrap_err();
+            assert!(error.to_string().contains("another principal"));
             if persistent {
                 // A rejected Core operation must restore the knowledge reader before returning.
                 let mut source: CopiedSource = read_state(File::open(&path).unwrap()).unwrap();
@@ -1817,7 +1821,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_query_restarts_once_from_a_new_cut_and_rechecks_the_session() {
         use axum::{Json, Router, routing::post};
-        use hermes_engine::credentials::EndpointStore;
+        use mercury_engine::credentials::EndpointStore;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use tokio::sync::Notify;
         #[derive(Default)]
@@ -1858,7 +1862,7 @@ mod tests {
         });
         let (temp,memory,binding,session,config,manager,owner)=tokio::task::spawn_blocking(move || {
             let temp=tempfile::tempdir().unwrap();
-            let library=hermes_library::Library::open(temp.path().join("profile")).unwrap();
+            let library=mercury_library::Library::open(temp.path().join("profile")).unwrap();
             let config=Config {base_url:format!("http://{address}/v1"),model:"fixture".into(),api_key:String::new(), ..Default::default() };
             let endpoint=EndpointStore::open(&library.root().join("providers")).unwrap().save(Some("embedding"),"Fixture",&config).unwrap();
             ProfileSettings::update(library.root(),json!({"memory_context_enabled":false,
@@ -1883,7 +1887,7 @@ mod tests {
             gate.queries.store(0,Ordering::Relaxed);
             gate.hold.store(true,Ordering::Release);
             let config=config.clone();
-            let operation=tokio::task::spawn_blocking(move || query.invoke(hermes_engine::native_memory::MemoryRequest::Query {query:"needle".into()},&config));
+            let operation=tokio::task::spawn_blocking(move || query.invoke(mercury_engine::native_memory::MemoryRequest::Query {query:"needle".into()},&config));
             for write in 0..writes {
                 tokio::time::timeout(std::time::Duration::from_secs(10),gate.entered.notified()).await.expect("Query never reached its held embedding");
                 let manager=manager.clone();
@@ -1901,7 +1905,7 @@ mod tests {
             let result=operation.await.unwrap();
             match case {
                 "fresh" => {
-                    let hermes_engine::native_memory::MemorySelection::Result {count,content,check_disclosure}=result.unwrap() else {
+                    let mercury_engine::native_memory::MemorySelection::Result {count,content,check_disclosure}=result.unwrap() else {
                         panic!("Fresh query must return a valid selection");
                     };
                     assert_eq!(count,0);
@@ -1951,12 +1955,12 @@ mod tests {
             fs::write(dir.join("capture-enrollment-v1.json"), br#"{"version":1,"cutoff":1}"#).unwrap();
             fs::write(dir.join("topology-v1.json"), serde_json::to_vec(&topology).unwrap()).unwrap();
             let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: format!("http://{address}/v1"), model: "fixture".into(), api_key: String::new() };
-            let endpoint = hermes_engine::credentials::EndpointStore::open(&tmp.path().join("providers")).unwrap()
+            let endpoint = mercury_engine::credentials::EndpointStore::open(&tmp.path().join("providers")).unwrap()
                 .save(Some("embedding"), "Embedding", &config).unwrap();
             let settings = json!({"memory_embedding":{"endpoint_id":endpoint.id,"dimensions":8}});
             ProfileSettings::update(tmp.path(), settings.as_object().unwrap()).unwrap();
             let mem = legacy(tmp.path(), "default").unwrap().unwrap();
-            let library = hermes_library::Library::open(tmp.path().join("library")).unwrap();
+            let library = mercury_library::Library::open(tmp.path().join("library")).unwrap();
             let chat = library.create_session(None, Some("Private")).unwrap();
             let binding = mem.binding_for_new_session(&chat).unwrap().unwrap();
             let turn = Turn { message_times: vec![], prompt: "a private message".into(), entries: vec![Entry::Assistant { continuation: None, text: "noted".into(), calls: vec![] }],

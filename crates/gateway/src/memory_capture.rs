@@ -1,7 +1,7 @@
 //! Reconcile copied-source receipts from the committed native record.
 use super::*;
-use hermes_engine::memory_capture::CapturedReasoningSummary;
-use hermes_library::{
+use mercury_engine::memory_capture::CapturedReasoningSummary;
+use mercury_library::{
     SessionSource,
     memory_plugin::{MemorySources, MemoryStore},
 };
@@ -134,7 +134,7 @@ pub(super) fn retention_handler(
     let session = Arc::downgrade(session);
     let id = admission.id.clone();
     let generation = admission.generation;
-    let key = hermes_engine::memory_capture::retention_turn_key(session_id, &id, generation);
+    let key = mercury_engine::memory_capture::retention_turn_key(session_id, &id, generation);
     Arc::new(move || {
         let session = session.upgrade().context("Memory source is unavailable")?;
         let summary = lock(&session.summary);
@@ -737,7 +737,7 @@ pub(super) fn read_committed(summary: &SessionSummary) -> Result<Option<Committe
 
 impl CommittedRecord {
     pub(super) fn read(directory: &Path) -> Result<Option<Self>> {
-        hermes_engine::saved_conversation(directory)?.map(|(history, authority)| {
+        mercury_engine::saved_conversation(directory)?.map(|(history, authority)| {
             Ok(Self { history, authority: authority.map(serde_json::from_value).transpose()? })
         }).transpose()
     }
@@ -748,7 +748,7 @@ impl Shared {
     pub(super) async fn read_protected_source(
         self: &Arc<Self>, params: &Value, peer: &Peer,
     ) -> RpcResult {
-        use hermes_reliquary_plugin::GovernedRelOperation;
+        use mercury_reliquary_plugin::GovernedRelOperation;
         use reliquary_governance::{AccessRequest, Permission};
         let id = required_string(params, "session_id")?.to_owned();
         let admission = required_string(params, "admission_id")?.to_owned();
@@ -824,7 +824,7 @@ impl Shared {
         history: &History,
         authority: &Authority,
     ) -> Result<Option<SourceUpdate>> {
-        use hermes_reliquary_plugin::{ProductError, ProductErrorKind};
+        use mercury_reliquary_plugin::{ProductError, ProductErrorKind};
         let settings = Settings::read(&summary.directory)?;
         let Some(route) = settings.governed_memory.as_ref() else { return Ok(None) };
         ensure!(self.protected_route(summary, settings.memory_binding.as_ref())?.as_ref() == Some(route),
@@ -861,7 +861,7 @@ impl Shared {
             let result = self.operate_protected(
                 target,
                 &login,
-                hermes_reliquary_plugin::GovernedRelOperation::ResumeMove {
+                mercury_reliquary_plugin::GovernedRelOperation::ResumeMove {
                     conversation: summary.id.clone(),
                     move_id: m.id.clone(),
                     source_identity: target.source_identity(),
@@ -972,7 +972,7 @@ impl Shared {
         marker: &PendingMemoryCapture,
         previous: Option<[u8; 32]>,
     ) -> Result<Option<SourceUpdate>> {
-        use hermes_reliquary_plugin::{GovernedRelOperation, copied_turn_payload};
+        use mercury_reliquary_plugin::{GovernedRelOperation, copied_turn_payload};
         use reliquary_governance::{AccessRequest, Permission};
 
         ensure!(
@@ -1078,7 +1078,7 @@ impl Shared {
         &self, actor: &ProtectedSourceActor, session: &str, head: [u8; 32],
         event: &str, surviving: Option<&str>, delete: bool,
     ) -> Result<Option<[u8; 32]>> {
-        use hermes_reliquary_plugin::GovernedRelOperation;
+        use mercury_reliquary_plugin::GovernedRelOperation;
         let login = self.auth.current_verified_login(&actor.login).context("Protected source is waiting for its verified account")?;
         let result = self.operate_protected(&actor.route, &login, GovernedRelOperation::ChangeSource {
             conversation:session.to_owned(), source_identity:actor.route.source_identity(),
@@ -1168,7 +1168,7 @@ fn stage_next(
     config: &Config,
     home: &std::path::Path,
 ) -> Result<Option<SourceUpdate>> {
-    if !matches!(summary.source, hermes_library::SessionSource::Native) {
+    if !matches!(summary.source, mercury_library::SessionSource::Native) {
         return Ok(None);
     }
     let Some(binding) = Settings::read(&summary.directory)?.memory_binding else {
@@ -1336,7 +1336,7 @@ fn stage_next(
                 let retention = marker
                     .memory_retention
                     .map(|r| -> Result<_> {
-                        let key = hermes_engine::memory_capture::retention_turn_key(
+                        let key = mercury_engine::memory_capture::retention_turn_key(
                             &marker.session_id,
                             &marker.admission_id,
                             marker.generation,
@@ -1440,7 +1440,7 @@ fn install_source_update(authority: &mut Authority, update: SourceUpdate) -> Res
 
 enum CaptureUpdate {
     Staging,
-    Staged(hermes_engine::memory_capture::CaptureReceipt),
+    Staged(mercury_engine::memory_capture::CaptureReceipt),
     Settled,
 }
 
@@ -1531,11 +1531,11 @@ fn eligible_source(summary: &SessionSummary, binding: Option<&CaptureBinding>) -
 
 impl MemorySources for CaptureSources {
     fn check_session(&self, session_id: &str, binding: &CaptureBinding) -> Result<()> {
-        use hermes_engine::settings::{MemoryProvider, ProfileSettings};
+        use mercury_engine::settings::{MemoryProvider, ProfileSettings};
         let summary = self.0.session(session_id)?;
         let profile = match self.0.active_roster_audience(&summary)? {
-            Some(hermes_library::RosterAudience::Bot { profile_name, .. }) => self.0.bot_profile(&profile_name)?,
-            Some(hermes_library::RosterAudience::Group { .. }) => anyhow::bail!("Group memory uses its registered protected owner"),
+            Some(mercury_library::RosterAudience::Bot { profile_name, .. }) => self.0.bot_profile(&profile_name)?,
+            Some(mercury_library::RosterAudience::Group { .. }) => anyhow::bail!("Group memory uses its registered protected owner"),
             None => self.0.root().to_owned(),
         };
         let settings = ProfileSettings::load(&profile)?;
@@ -1641,7 +1641,7 @@ mod tests {
         lock(&requests).clear();
         say("after-rewind").await;
         assert!(!lock(&requests).iter().any(|body| body.contains("removed-turn")), "{requests:?}");
-        let saved = hermes_engine::conversation_json(&session.dir).unwrap().unwrap();
+        let saved = mercury_engine::conversation_json(&session.dir).unwrap().unwrap();
         let prompts: Vec<_> = saved["turns"].as_array().unwrap().iter().map(|turn| turn["prompt"].as_str().unwrap()).collect();
         assert_eq!(prompts, ["kept-turn", "after-rewind"]);
         gateway.shutdown().await.unwrap();

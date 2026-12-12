@@ -143,12 +143,12 @@ struct Password {
 
 impl Password {
     fn load(config: BasicConfig) -> Result<Option<Self>> {
-        let username = setting("HERMES_DASHBOARD_BASIC_AUTH_USERNAME", config.username);
-        let env_password = setting("HERMES_DASHBOARD_BASIC_AUTH_PASSWORD", None);
+        let username = setting("MERCURY_DASHBOARD_BASIC_AUTH_USERNAME", config.username)?;
+        let env_password = setting("MERCURY_DASHBOARD_BASIC_AUTH_PASSWORD", None)?;
         let password_hash = setting(
-            "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH",
+            "MERCURY_DASHBOARD_BASIC_AUTH_PASSWORD_HASH",
             config.password_hash,
-        );
+        )?;
         let password = env_password.clone().or(config.password);
         let Some(username) = username.filter(|s| !s.is_empty()) else {
             return Ok(None);
@@ -156,8 +156,8 @@ impl Password {
         if password.is_none() && password_hash.is_none() {
             return Ok(None);
         }
-        let ttl = setting("HERMES_DASHBOARD_BASIC_AUTH_TTL_SECONDS", None)
-            .and_then(|s| s.parse().ok())
+        let ttl = setting("MERCURY_DASHBOARD_BASIC_AUTH_TTL_SECONDS", None)?
+            .map(|s| s.parse::<u64>().context("Invalid MERCURY_DASHBOARD_BASIC_AUTH_TTL_SECONDS")).transpose()?
             .or(config.session_ttl_seconds)
             .unwrap_or(43_200)
             .clamp(60, 2_592_000);
@@ -218,12 +218,12 @@ impl Password {
 
 pub(crate) fn password_overridden() -> bool {
     [
-        "HERMES_DASHBOARD_BASIC_AUTH_USERNAME",
-        "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD",
-        "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH",
+        "MERCURY_DASHBOARD_BASIC_AUTH_USERNAME",
+        "MERCURY_DASHBOARD_BASIC_AUTH_PASSWORD",
+        "MERCURY_DASHBOARD_BASIC_AUTH_PASSWORD_HASH",
     ]
     .iter()
-    .any(|key| setting(key, None).is_some())
+    .any(|key| mercury_engine::environment::var_os(key).is_some())
 }
 
 fn derive_password(password: &str) -> Result<(scrypt::Params, Vec<u8>, Vec<u8>)> {
@@ -254,13 +254,10 @@ fn invalid_password_hash() -> anyhow::Error {
     anyhow::anyhow!("Invalid dashboard password hash parameters")
 }
 
-fn setting(key: &str, configured: Option<String>) -> Option<String> {
-    std::env::var(key)
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or(configured)
+fn setting(key: &str, configured: Option<String>) -> Result<Option<String>> {
+    Ok(mercury_engine::environment::nonempty(key)?.or(configured)
         .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty()))
 }
 
 struct Published {
@@ -383,7 +380,7 @@ impl Auth {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => ConfigFile::default(),
             Err(error) => return Err(error).context("Could not open profile config.yaml"),
         };
-        let published = setting("HERMES_DASHBOARD_PUBLIC_URL", config.webapp.public_url)
+        let published = setting("MERCURY_DASHBOARD_PUBLIC_URL", config.webapp.public_url)?
             .map(|raw| -> Result<Published> {
                 let parsed = reqwest::Url::parse(&raw)
                     .map_err(|_| anyhow::anyhow!("Invalid Webapp public URL"))?;
@@ -420,7 +417,7 @@ impl Auth {
         let deployment_token = if config.dashboard.session_token_auth.enabled == Some(false) {
             None
         } else {
-            setting("HERMES_DASHBOARD_SESSION_TOKEN", None)
+            setting("MERCURY_DASHBOARD_SESSION_TOKEN", None)?
                 .map(|token| -> Result<String> {
                     let token = match token.strip_prefix("file:") {
                         Some(path) => fs::read_to_string(path)
@@ -773,7 +770,7 @@ fn private_owner(shared: &Shared, headers: &HeaderMap) -> bool {
         && header_token(headers).is_some_and(|token| same_secret(token, &shared.token))
 }
 fn local_origin(origin: &str, address: SocketAddr) -> bool {
-    matches!(origin, "file://" | "app://hermes")
+    matches!(origin, "file://" | "app://mercury" | "app://hermes")
         || matches!(
             origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://"))
                 .and_then(|s| s.parse::<Authority>().ok()), Some(host)
@@ -813,7 +810,7 @@ pub(super) fn credential_count(headers: &HeaderMap) -> usize {
     if count > 1 {
         return count;
     }
-    // A proxy's HTTP Basic header is independent of the Hermes session header.
+    // A proxy's HTTP Basic header is independent of the Mercury session header.
     let bearer = authorization
         .iter()
         .any(|value| value.to_str().is_ok_and(|s| s.starts_with("Bearer ")));
@@ -894,7 +891,7 @@ pub(super) async fn status(
         }
         providers.push("google");
     }
-    let mut status = json!({"version":env!("CARGO_PKG_VERSION"),"implementation":"hermes-rust",
+    let mut status = json!({"version":env!("CARGO_PKG_VERSION"),"implementation":"mercury",
         "gateway_running":true,"gateway_state":"running","auth_required":gated,
         "auth_flows":flows,"auth_providers":providers,"peer_access":0});
     if auth.authorize(&shared.token, shared.address, &headers, peer)
@@ -924,7 +921,7 @@ pub(super) async fn landing(
     match auth.authorize(&shared.token, shared.address, &headers, peer) {
         Ok(_) => (
             [(header::CACHE_CONTROL, "no-store")],
-            Html("<!doctype html><title>Hermes</title><h1>Signed in to Hermes</h1>"),
+            Html("<!doctype html><title>Mercury</title><h1>Signed in to Mercury</h1>"),
         )
             .into_response(),
         Err(_) if auth.password.is_some() || auth.oauth.configured() => {

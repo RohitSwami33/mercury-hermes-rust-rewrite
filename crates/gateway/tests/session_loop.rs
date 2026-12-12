@@ -3,8 +3,8 @@ mod support;
 use axum::{
     Json, Router, body::Body, extract::State, http::header, response::Response, routing::post,
 };
-use hermes_engine::Config;
-use hermes_gateway::{
+use mercury_engine::Config;
+use mercury_gateway::{
     client::{ClientOptions, GatewayClient},
     owner::OwnerConnection,
 };
@@ -97,7 +97,7 @@ impl Drop for Process {
 }
 fn launch(root: &Path, config: &Config) -> Process {
     Process(
-        Command::new(env!("CARGO_BIN_EXE_hermes-gateway"))
+        Command::new(env!("CARGO_BIN_EXE_mercury-gateway"))
             .args([
                 "gateway",
                 "run",
@@ -107,11 +107,11 @@ fn launch(root: &Path, config: &Config) -> Process {
                 "--data-dir",
             ])
             .arg(root)
-            .env("HERMES_RUST_BASE_URL", &config.base_url)
-            .env("HERMES_RUST_MODEL", &config.model)
-            .env_remove("HERMES_RUST_API_KEY")
-            .env_remove("HERMES_RUST_PROVIDER_KIND")
-            .env_remove("HERMES_RUST_CLIPROXYAPI_SETTINGS")
+            .env("MERCURY_BASE_URL", &config.base_url)
+            .env("MERCURY_MODEL", &config.model)
+            .env_remove("MERCURY_API_KEY")
+            .env_remove("MERCURY_PROVIDER_KIND")
+            .env_remove("MERCURY_CLIPROXYAPI_SETTINGS")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .spawn()

@@ -485,7 +485,7 @@ pub(super) fn zhipu_keys(text: &str) -> Cow<'_, str> {
 pub(super) fn signin_links(text: &str) -> Cow<'_, str> {
     static LINK: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"((?:^|[^A-Za-z0-9_-])hermes-session=|/webapp/launch#(?:[^\s#]*?&)?ticket=)[A-Za-z0-9_-]{20,}",
+            r"((?:^|[^A-Za-z0-9_-])(?:mercury|hermes)-session=|/webapp/launch#(?:[^\s#]*?&)?ticket=)[A-Za-z0-9_-]{20,}",
         )
         .unwrap()
     });

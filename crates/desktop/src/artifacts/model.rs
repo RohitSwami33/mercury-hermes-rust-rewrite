@@ -1,7 +1,7 @@
 //! Port of official v0.23.3 (caafe5389) `app/artifacts/artifact-utils.ts`.
 //! Native adapters supply saved engine turns and explicit imported archive rows.
-use hermes_engine::{Entry, History};
-use hermes_library::{HermesArchive, Library, SessionSummary};
+use mercury_engine::{Entry, History};
+use mercury_library::{UpstreamArchive, Library, SessionSummary};
 use percent_encoding::percent_decode_str;
 use regex::Regex;
 use serde_json::{Value, json};
@@ -529,7 +529,7 @@ fn native_messages(history: &History, base_dir: &Path) -> Vec<Message> {
         })
         .collect()
 }
-fn archive_messages(archive: &HermesArchive, fallback: &Path) -> Vec<Message> {
+fn archive_messages(archive: &UpstreamArchive, fallback: &Path) -> Vec<Message> {
     let cwd: HashMap<_, _> = archive
         .sessions
         .iter()
@@ -610,10 +610,11 @@ pub fn load(library: &Library, live: Option<(SessionSummary, History)>) -> Resul
             {
                 history.clone()
             } else {
-                hermes_engine::read_history(&directory).map_err(|error| format!("{error:#}"))?
+                mercury_engine::read_history(&directory).map_err(|error| format!("{error:#}"))?
             };
-            let mut messages = if directory.join("hermes-source.json").is_file() {
-                archive_messages(&read_json(&directory.join("hermes-source.json"))?, &base)
+            let archive = mercury_library::upstream_archive_path(&directory);
+            let mut messages = if archive.is_file() {
+                archive_messages(&read_json(&archive)?, &base)
             } else {
                 vec![]
             };

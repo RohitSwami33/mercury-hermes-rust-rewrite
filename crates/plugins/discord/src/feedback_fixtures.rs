@@ -42,7 +42,7 @@ async fn discord_feedback_is_scoped_once_and_an_ambiguous_reaction_does_not_dela
     assert_eq!(model.requests().len(), 1);
     assert_eq!(crate::lock(&fixture.transport.feedbacks).len(), 2);
 
-    let db = hermes_engine::db::open(root.path()).unwrap();
+    let db = mercury_engine::db::open(root.path()).unwrap();
     let count: u32 = db.query_row(
         "SELECT count(*) FROM messaging_discord_feedback WHERE (kind='typing' AND state='confirmed')
            OR (kind='reaction' AND state='uncertain')",

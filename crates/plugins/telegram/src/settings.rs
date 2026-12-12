@@ -1,7 +1,7 @@
 use super::{Factory, address::Destination};
 use anyhow::{Context, Result, ensure};
-use hermes_gateway_core::messaging::{AccessPolicy, Room, StockConfiguration};
-use hermes_telegram::telegram::Endpoints;
+use mercury_gateway_core::messaging::{AccessPolicy, Room, StockConfiguration};
+use mercury_telegram::telegram::Endpoints;
 use regex::{RegexSet, RegexSetBuilder};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};

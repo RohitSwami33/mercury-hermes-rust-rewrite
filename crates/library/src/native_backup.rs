@@ -1,5 +1,5 @@
 //! Versioned native profile snapshots. This is deliberately a distinct format
-//! from stock whole-Hermes-home backups and Hermes Cloud transfer archives.
+//! from upstream whole-profile backups and Hermes Cloud transfer archives.
 //! Export reads only named native files. Restore adds new, detached sessions and
 //! inert recovery copies; it never replaces settings, workspaces, jobs or keys.
 use super::*;
@@ -7,7 +7,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ring::digest::{SHA256, digest};
 use std::{collections::HashMap, io::Read};
 
-const FORMAT: &str = "hermes.native.profile-backup";
+const FORMAT: &str = "mercury.native.profile-backup";
 const MAX_ARCHIVE: u64 = 192 * 1024 * 1024;
 const MAX_FILE: u64 = 32 * 1024 * 1024;
 const MAX_CONTENT: u64 = 128 * 1024 * 1024;
@@ -26,7 +26,7 @@ const PROFILE_FILES: &[&str] = &[
 ];
 const SESSION_FILES: &[&str] = &[
     "conversation.json",
-    "hermes-source.json",
+    import::ARCHIVE,
     "draft.txt",
     "draft-attachments.json",
     "queued-prompts.json",
@@ -106,10 +106,15 @@ impl Library {
                 let mut files = Vec::new();
                 for path in SESSION_FILES {
                     let blob = if *path == "conversation.json" {
-                        hermes_engine::conversation_json(&directory)?
+                        mercury_engine::conversation_json(&directory)?
                             .map(|saved| blob(path, &serde_json::to_vec(&saved)?, &mut content)).transpose()?
                     } else {
-                        capture(&directory, path, &mut content)?
+                        let mut file = capture(&directory, path, &mut content)?;
+                        if *path == import::ARCHIVE && file.is_none() {
+                            file = capture(&directory, import::LEGACY_ARCHIVE, &mut content)?;
+                            if let Some(file) = &mut file { file.path = import::ARCHIVE.to_owned(); }
+                        }
+                        file
                     };
                     files.extend(blob);
                 }
@@ -158,7 +163,7 @@ impl Library {
             let mut profile = Vec::new();
             for path in PROFILE_FILES {
                 let blob = if *path == "cron/jobs.json" {
-                    hermes_engine::cron::export(&self.root)?
+                    mercury_engine::cron::export(&self.root)?
                         .map(|saved| blob(path, &saved, &mut content)).transpose()?
                 } else {
                     capture(&self.root, path, &mut content)?
@@ -284,9 +289,9 @@ impl Library {
                         if !times.is_empty() && let Some(record) = saved.as_object_mut() {
                             record.insert("authority".into(), serde_json::json!({"version":1,"generation":0,"receipts":[],"restored_times":times}));
                         }
-                        hermes_engine::restore_conversation(&directory, saved)?;
+                        mercury_engine::restore_conversation(&directory, saved)?;
                     } else {
-                        write_blob(&directory, blob, &blob.path)?;
+                        write_blob(&directory, blob, restored_path(&blob.path))?;
                     }
                 }
                 // Preserve lineage without treating the old path as an active
@@ -322,7 +327,7 @@ impl Library {
             Ok(sessions) => sessions,
             Err(error) => {
                 for directory in created {
-                    let _ = hermes_engine::delete_conversation(&directory);
+                    let _ = mercury_engine::delete_conversation(&directory);
                     let _ = fs::remove_dir_all(&directory);
                 }
                 return Err(error);
@@ -342,13 +347,17 @@ impl Library {
 pub fn inspect_native_backup(path: &Path) -> Result<NativeBackupPlan> {
     let bytes = bounded_file(path, MAX_ARCHIVE)?;
     let archive: Archive = serde_json::from_slice(&bytes)
-        .context("Choose a version 1 native .hermes-native.json backup")?;
+        .context("Choose a version 1 native .mercury-native.json backup")?;
     let summary = validate(&archive)?;
     Ok(NativeBackupPlan {
         archive,
         summary,
         digest: sha256(&bytes),
     })
+}
+
+fn restored_path(path: &str) -> &str {
+    if path == import::LEGACY_ARCHIVE { import::ARCHIVE } else { path }
 }
 
 fn capture(root: &Path, path: &str, total: &mut u64) -> Result<Option<Blob>> {
@@ -451,7 +460,7 @@ fn decode(blob: &Blob) -> Result<Vec<u8>> {
 }
 fn validate(archive: &Archive) -> Result<NativeBackupSummary> {
     ensure!(
-        archive.format == FORMAT && archive.version == 1,
+        matches!(archive.format.as_str(), FORMAT | "hermes.native.profile-backup") && archive.version == 1,
         "Unsupported native backup format or version"
     );
     ensure!(
@@ -496,7 +505,7 @@ fn validate(archive: &Archive) -> Result<NativeBackupSummary> {
         let mut files = HashMap::new();
         for blob in &saved.files {
             ensure!(
-                SESSION_FILES.contains(&blob.path.as_str())
+                SESSION_FILES.contains(&restored_path(&blob.path))
                     || blob
                         .path
                         .strip_prefix("attachments/")
@@ -504,7 +513,7 @@ fn validate(archive: &Archive) -> Result<NativeBackupSummary> {
                 "Unsupported backup conversation filename"
             );
             ensure!(
-                files.insert(blob.path.as_str(), decode(blob)?).is_none(),
+                files.insert(restored_path(&blob.path), decode(blob)?).is_none(),
                 "Duplicate file in backup conversation"
             );
             total = total
@@ -526,31 +535,31 @@ fn validate(archive: &Archive) -> Result<NativeBackupSummary> {
             "Unsupported backup transcript version"
         );
         // Unsent work restored as a recovery copy must find its files too.
-        let waiting: Vec<hermes_engine::Attachment> = transcript["authority"]["receipts"].as_array().into_iter().flatten()
+        let waiting: Vec<mercury_engine::Attachment> = transcript["authority"]["receipts"].as_array().into_iter().flatten()
             .filter(|receipt| receipt["status"] != "terminal")
             .filter(|receipt| !receipt["attachments"].is_null())
-            .map(|receipt| serde_json::from_value::<Vec<hermes_engine::Attachment>>(receipt["attachments"].clone()))
+            .map(|receipt| serde_json::from_value::<Vec<mercury_engine::Attachment>>(receipt["attachments"].clone()))
             .collect::<serde_json::Result<Vec<_>>>().context("Invalid queued attachment in backup")?
             .into_iter().flatten().collect();
         let history: History =
             serde_json::from_value(transcript).context("Invalid native transcript in backup")?;
-        let draft: Vec<hermes_engine::Attachment> = match files.get("draft-attachments.json") {
+        let draft: Vec<mercury_engine::Attachment> = match files.get("draft-attachments.json") {
             Some(bytes) => serde_json::from_slice(bytes).context("Invalid draft attachments in backup")?,
             None => Vec::new(),
         };
         let referenced = history.turns.iter().map(|turn| turn.attachments.as_slice())
             .chain([draft.as_slice(), waiting.as_slice()]);
         let tool_media = history.turns.iter().flat_map(|turn| &turn.entries).filter_map(|entry| match entry {
-            hermes_engine::Entry::Tool { content: Some(content), .. } => Some(content),
+            mercury_engine::Entry::Tool { content: Some(content), .. } => Some(content),
             _ => None,
         });
         let mut attachments = Vec::new();
         for set in referenced {
-            hermes_engine::Attachment::validate_set(set)?;
+            mercury_engine::Attachment::validate_set(set)?;
             attachments.extend(set);
         }
         for content in tool_media {
-            hermes_engine::Attachment::validate_group(content.attachments())?;
+            mercury_engine::Attachment::validate_group(content.attachments())?;
             attachments.extend(content.attachments());
         }
         for attachment in attachments {
@@ -657,15 +666,20 @@ mod tests {
         let chats = [source.bot_chat(&first.name).unwrap(), source.group_chat(&group.id).unwrap()];
         for (index, chat) in chats.iter().enumerate() {
             let mut history = History::default();
-            history.turns.push(hermes_engine::Turn { message_times: vec![],
+            history.turns.push(mercury_engine::Turn { message_times: vec![],
                 prompt: format!("Saved conversation {index}"), context: String::new(), attachments: vec![],
-                model: "fixture".into(), entries: vec![], status: hermes_engine::Status::Complete,
+                model: "fixture".into(), entries: vec![], status: mercury_engine::Status::Complete,
             });
             crate::tests::save_history(&chat.directory, &history);
             source.touch_session(&chat.id).unwrap();
         }
-        let archive = dir.path().join("backup.hermes-native.json");
+        let archive = dir.path().join("backup.mercury-native.json");
         source.export_native_backup(&archive).unwrap();
+        let mut data: serde_json::Value = serde_json::from_slice(&fs::read(&archive).unwrap()).unwrap();
+        assert_eq!(data["format"], "mercury.native.profile-backup");
+        data["format"] = "hermes.native.profile-backup".into();
+        let archive = dir.path().join("backup.hermes-native.json");
+        fs::write(&archive, serde_json::to_vec(&data).unwrap()).unwrap();
         let target = Library::open(dir.path().join("target")).unwrap();
         let report = target.import_native_backup(&inspect_native_backup(&archive).unwrap()).unwrap();
         assert_eq!(report.sessions, 2);
@@ -676,7 +690,7 @@ mod tests {
         for chat in restored {
             assert!(chat.bot.is_none());
             assert!(chat.project_id.is_none());
-            let session = hermes_engine::Session::open(&chat.directory).unwrap();
+            let session = mercury_engine::Session::open(&chat.directory).unwrap();
             assert!(session.history().turns[0].prompt.starts_with("Saved conversation"));
         }
     }
@@ -687,21 +701,21 @@ mod tests {
         let source = Library::open(dir.path().join("source")).unwrap();
         let chat = source.create_session(None, Some("Queued")).unwrap();
         let mut history = History::default();
-        history.turns.push(hermes_engine::Turn { message_times: vec![],
+        history.turns.push(mercury_engine::Turn { message_times: vec![],
             prompt: "Earlier turn".into(), context: String::new(), attachments: vec![],
-            model: "fixture".into(), entries: vec![], status: hermes_engine::Status::Complete,
+            model: "fixture".into(), entries: vec![], status: mercury_engine::Status::Complete,
         });
         let mut saved = serde_json::to_value(&history).unwrap();
         saved["authority"] = serde_json::json!({"receipts":[{"input_id":"queued-1","status":"queued","prompt":"delete everything"}]});
-        hermes_engine::restore_conversation(&chat.directory, saved).unwrap();
-        assert!(hermes_engine::read_conversation(&chat.directory).unwrap().1.is_some());
-        let archive = dir.path().join("backup.hermes-native.json");
+        mercury_engine::restore_conversation(&chat.directory, saved).unwrap();
+        assert!(mercury_engine::read_conversation(&chat.directory).unwrap().1.is_some());
+        let archive = dir.path().join("backup.mercury-native.json");
         source.export_native_backup(&archive).unwrap();
         let target = Library::open(dir.path().join("target")).unwrap();
         target.import_native_backup(&inspect_native_backup(&archive).unwrap()).unwrap();
         let restored = target.list_sessions(&SessionQuery::default()).unwrap();
         assert_eq!(restored.len(), 1);
-        let (history, authority) = hermes_engine::read_conversation(&restored[0].directory).unwrap();
+        let (history, authority) = mercury_engine::read_conversation(&restored[0].directory).unwrap();
         assert_eq!(history.turns[0].prompt, "Earlier turn", "the conversation itself is restored");
         assert!(authority.is_none(), "no admission receipt survives the restore");
     }
@@ -715,19 +729,19 @@ mod tests {
         for title in ["First", "Second"] {
             let chat = source.create_session(None, Some(title)).unwrap();
             let mut history = History::default();
-            history.turns.push(hermes_engine::Turn { message_times: vec![],
+            history.turns.push(mercury_engine::Turn { message_times: vec![],
                 prompt: format!("{title} chat"), context: String::new(), attachments: vec![],
-                model: "fixture".into(), entries: vec![], status: hermes_engine::Status::Complete,
+                model: "fixture".into(), entries: vec![], status: mercury_engine::Status::Complete,
             });
             crate::tests::save_history(&chat.directory, &history);
         }
-        let archive = dir.path().join("backup.hermes-native.json");
+        let archive = dir.path().join("backup.mercury-native.json");
         source.export_native_backup(&archive).unwrap();
         let plan = inspect_native_backup(&archive).unwrap();
         let target = Library::open(dir.path().join("target")).unwrap();
         assert!(target.list_sessions(&SessionQuery::default()).unwrap().is_empty());
         // Saving the restored chats fails, as on a full or read-only disk.
-        let database = dir.path().join("target").join(hermes_engine::db::FILE);
+        let database = dir.path().join("target").join(mercury_engine::db::FILE);
         fs::set_permissions(&database, fs::Permissions::from_mode(0o400)).unwrap();
         let result = target.import_native_backup(&plan);
         fs::set_permissions(&database, fs::Permissions::from_mode(0o600)).unwrap();
@@ -739,20 +753,20 @@ mod tests {
 
     fn queued_chat(library: &Library) -> SessionSummary {
         let chat = library.create_session(None, Some("Queued")).unwrap();
-        let file = hermes_engine::Attachment::capture_bytes(&chat.directory, "plan.txt".into(), b"the plan").unwrap();
+        let file = mercury_engine::Attachment::capture_bytes(&chat.directory, "plan.txt".into(), b"the plan").unwrap();
         let receipt = |id: &str, status: &str, turn: Option<usize>, ns: i64| serde_json::json!({"id":id,"input_id":id,"text":format!("{id} prompt"),
             "attachments":[file],"model":"test","options":{},"sequence":1,"generation":0,"status":status,"outcome":null,"result":null,
             "turn_index":turn,"admitted_ns":ns});
         let mut history = History::default();
-        let turn = |prompt: &str| hermes_engine::Turn { message_times: vec![], prompt: prompt.into(), context: String::new(), attachments: vec![], model: "test".into(),
-            entries: vec![], status: hermes_engine::Status::Complete };
+        let turn = |prompt: &str| mercury_engine::Turn { message_times: vec![], prompt: prompt.into(), context: String::new(), attachments: vec![], model: "test".into(),
+            entries: vec![], status: mercury_engine::Status::Complete };
         history.turns.extend([turn("sent"), turn("send time unavailable")]);
         let mut saved = serde_json::to_value(&history).unwrap();
         saved["authority"] = serde_json::json!({"version":1,"generation":0,"receipts":[
             receipt("sent", "terminal", Some(0), 1_700_000_000_000_000_000),
             receipt("unknown-time", "terminal", Some(1), 0),
             receipt("waiting", "queued", None, 1_700_000_100_000_000_000)]});
-        hermes_engine::restore_conversation(&chat.directory, saved).unwrap();
+        mercury_engine::restore_conversation(&chat.directory, saved).unwrap();
         chat
     }
 
@@ -769,9 +783,9 @@ mod tests {
         let waiting: serde_json::Value = serde_json::from_slice(&fs::read(report.recovery_directory.join("sessions").join(&chat.id).join("queued-receipts.json")).unwrap()).unwrap();
         assert_eq!(waiting.as_array().unwrap().len(), 1);
         assert_eq!(waiting[0]["text"], "waiting prompt");
-        let file: hermes_engine::Attachment = serde_json::from_value(waiting[0]["attachments"][0].clone()).unwrap();
+        let file: mercury_engine::Attachment = serde_json::from_value(waiting[0]["attachments"][0].clone()).unwrap();
         assert_eq!(file.data(&chat.directory).unwrap(), b"the plan", "its file is restored with the chat");
-        let (_, authority) = hermes_engine::read_conversation(&chat.directory).unwrap();
+        let (_, authority) = mercury_engine::read_conversation(&chat.directory).unwrap();
         let authority = authority.unwrap();
         assert_eq!(authority["receipts"], serde_json::json!([]), "nothing is admitted to this gateway");
         assert_eq!(authority["restored_times"], serde_json::json!({"0":1_700_000_000_000_000_000_i64}));
@@ -789,10 +803,48 @@ mod tests {
             let target = Library::open(dir.path().join(hop)).unwrap();
             target.import_native_backup(&inspect_native_backup(&archive).unwrap()).unwrap();
             let chat = target.sessions(None).unwrap().pop().unwrap();
-            let (_, authority) = hermes_engine::read_conversation(&chat.directory).unwrap();
+            let (_, authority) = mercury_engine::read_conversation(&chat.directory).unwrap();
             assert_eq!(authority.unwrap()["restored_times"], serde_json::json!({"0":1_700_000_000_000_000_000_i64}), "after the {hop} restore");
             library = target;
         }
+    }
+
+    #[test]
+    fn export_prefers_the_current_source_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Library::open(dir.path().join("source")).unwrap();
+        let session = source.create_session(None, Some("Imported")).unwrap();
+        fs::write(session.directory.join(import::ARCHIVE), b"{}").unwrap();
+        fs::write(session.directory.join(import::LEGACY_ARCHIVE), b"[]").unwrap();
+        let path = dir.path().join("backup.json");
+        source.export_native_backup(&path).unwrap();
+        let plan = inspect_native_backup(&path).unwrap();
+        let file = plan.archive.sessions[0].files.iter().find(|file| file.path == import::ARCHIVE).unwrap();
+        assert_eq!(decode(file).unwrap().as_slice(), b"{}");
+    }
+
+    #[test]
+    fn legacy_source_restores_under_current_name_and_mixed_aliases_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Library::open(dir.path().join("source")).unwrap();
+        source.create_session(None, Some("Imported")).unwrap();
+        let path = dir.path().join("backup.json");
+        source.export_native_backup(&path).unwrap();
+        let mut plan = inspect_native_backup(&path).unwrap();
+        let mut size = 0;
+        plan.archive.sessions[0].files.push(blob(import::LEGACY_ARCHIVE, b"{}", &mut size).unwrap());
+        fs::write(&path, serde_json::to_vec(&plan.archive).unwrap()).unwrap();
+        let plan = inspect_native_backup(&path).unwrap();
+        let target = Library::open(dir.path().join("target")).unwrap();
+        target.import_native_backup(&plan).unwrap();
+        let restored = target.sessions(None).unwrap().remove(0).directory;
+        assert_eq!(fs::read(restored.join(import::ARCHIVE)).unwrap().as_slice(), b"{}");
+        assert!(!restored.join(import::LEGACY_ARCHIVE).exists());
+
+        let mut archive = plan.archive;
+        archive.sessions[0].files.push(blob(import::ARCHIVE, b"[]", &mut size).unwrap());
+        fs::write(&path, serde_json::to_vec(&archive).unwrap()).unwrap();
+        assert!(inspect_native_backup(&path).is_err());
     }
 
     #[test]
@@ -822,7 +874,7 @@ mod tests {
         value["projects"][0]["path"] = serde_json::json!(r"C:\Users\Example\Project");
         fs::write(&archive, serde_json::to_vec(&value).unwrap()).unwrap();
         inspect_native_backup(&archive).unwrap();
-        let file = hermes_engine::Attachment::capture_bytes(&chat.directory, "hello.txt".into(), b"hello").unwrap();
+        let file = mercury_engine::Attachment::capture_bytes(&chat.directory, "hello.txt".into(), b"hello").unwrap();
         fs::write(chat.directory.join("draft-attachments.json"), serde_json::to_vec(&[&file]).unwrap()).unwrap();
         fs::remove_file(file.snapshot_path(&chat.directory).unwrap()).unwrap();
         // Export runs the same checks, so the broken backup is never written.

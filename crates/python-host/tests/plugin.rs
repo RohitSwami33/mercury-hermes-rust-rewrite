@@ -33,7 +33,7 @@ def register(ctx):
     ctx.register_tool("greet", "shout", schema("greet"), _later, is_async=True)
     ctx.register_tool("broken", "shout", schema("broken"), _broken)
     ctx.register_tool("hidden", "shout", schema("hidden"), _shout, check_fn=lambda: False)
-    ctx.register_tool("needs_key", "shout", schema("needs_key"), _shout, requires_env=["HERMES_TEST_UNSET_KEY"])
+    ctx.register_tool("needs_key", "shout", schema("needs_key"), _shout, requires_env=["MERCURY_TEST_UNSET_KEY"])
     ctx.register_hook("pre_tool_call", _guard)
     ctx.register_command("shout", lambda raw: raw)
     ctx.register_tool("config_echo", "shout", schema("config_echo"), lambda args: ctx.get_config("volume", "quiet"))
@@ -111,7 +111,7 @@ fn a_plugin_registers_tools_and_hooks_through_the_rust_ctx() {
     std::fs::write(plugin.join("plugin.yaml"), "name: shout\n").unwrap();
     std::fs::write(plugin.join("__init__.py"), PLUGIN).unwrap();
     let mut cmd = fixture_command(&dir, &plugin);
-    cmd.env("PLUGIN_CONFIG_VOLUME", "loud").env_remove("HERMES_TEST_UNSET_KEY");
+    cmd.env("PLUGIN_CONFIG_VOLUME", "loud").env_remove("MERCURY_TEST_UNSET_KEY");
     let mut host = Host::spawn(cmd);
 
     let hello = host.request("initialize", json!({"protocolVersion": "2025-06-18"}));
@@ -171,7 +171,7 @@ def register(ctx):
 #[test]
 fn a_package_needing_a_missing_upstream_submodule_names_it_in_the_reply() {
     let dir = tempfile::tempdir().unwrap();
-    let plugin = dir.path().join("needs-hermes");
+    let plugin = dir.path().join("needs-mercury");
     std::fs::create_dir_all(&plugin).unwrap();
     std::fs::write(plugin.join("__init__.py"), "from hermes_cli.config import load_config\ndef register(ctx): pass\n").unwrap();
     let mut host = Host::spawn(fixture_command(&dir, &plugin));
@@ -406,14 +406,25 @@ def register(ctx):
     host.expect_exit();
 }
 
+#[test]
+fn run_executes_the_script_and_propagates_its_exit_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("exit code.py");
+    std::fs::write(&script, "import sys\nprint(__name__)\nsys.exit(23)\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_mercury-python-host"))
+        .arg("run").arg(&script).output().unwrap();
+    assert_eq!(output.status.code(), Some(23), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "__main__");
+}
+
 fn fixture_command(dir: &tempfile::TempDir, plugin: &Path) -> Command {
-    let hermes_home = std::path::absolute(dir.path()).unwrap().join("hermes-home");
-    std::fs::create_dir_all(&hermes_home).unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_hermes-python-host"));
+    let stock_home = std::path::absolute(dir.path()).unwrap().join("mercury-home");
+    std::fs::create_dir_all(&stock_home).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mercury-python-host"));
     command
         .arg("serve")
         .arg(plugin)
-        .env("HERMES_HOME", hermes_home)
+        .env("HERMES_HOME", stock_home)
         .env_remove("HERMES_PLUGIN_SERVICES");
     command
 }

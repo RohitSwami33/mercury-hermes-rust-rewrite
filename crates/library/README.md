@@ -1,10 +1,10 @@
 # Native session library
 
-`hermes-library` owns the desktop/gateway conversation catalog. It uses native
+`mercury-library` owns the desktop/gateway conversation catalog. It uses native
 Rust filesystem and SQLite libraries and does not invoke the Python Hermes CLI.
 
 ```rust,no_run
-use hermes_library::{HermesHistory, Library};
+use mercury_library::{UpstreamHistory, Library};
 use std::path::Path;
 
 let library = Library::open_default()?;
@@ -12,15 +12,15 @@ let project = library.add_project(Path::new("/chosen/workspace"))?;
 library.select_project(Some(&project.id))?;
 let chat = library.create_session(Some(&project.id), None)?;
 let workspace = library.workspace_for_session(&chat.id)?.unwrap();
-let mut session = hermes_engine::Session::open_in(&chat.directory, &workspace)?;
+let mut session = mercury_engine::Session::open_in(&chat.directory, &workspace)?;
 // Drive session.turn(...), then refresh the sidebar's title and activity:
 library.touch_session(&chat.id)?;
 
 // Only after the user chooses an existing database and a listed conversation:
-let history = HermesHistory::open(Path::new("/chosen/hermes/state.db"))?;
+let history = UpstreamHistory::open(Path::new("/chosen/upstream/state.db"))?;
 let available = history.sessions()?;
 if let Some(chosen) = available.first() {
-    let result = library.import_hermes(&history, &chosen.id, Some(&project.id))?;
+    let result = library.import_upstream(&history, &chosen.id, Some(&project.id))?;
     // Display result.warnings and switch to result.session.
 }
 # Ok::<(), anyhow::Error>(())
@@ -28,8 +28,8 @@ if let Some(chosen) = available.first() {
 
 ## Storage and concurrency
 
-The default root is `hermes_engine::Session::default_dir()` and can be overridden
-with `HERMES_RUST_DATA_DIR`. Tests pass private temporary directories explicitly.
+The default root is `mercury_engine::Session::default_dir()` and can be overridden
+with `MERCURY_DATA_DIR`. Tests pass private temporary directories explicitly.
 
 ```
 mercury.db                     # chats, gateway turn records, catalog, routines and runs (SQLite)
@@ -38,10 +38,10 @@ sessions/<native-id>/
   session.lock                 # engine's exclusive conversation lock
   attachments/                 # files sent with the chat
   gateway.json, draft.txt, …   # settings and unsent text for the chat
-  hermes-source.json           # imported upstream rows, when applicable
+  upstream-source.json           # imported upstream rows, when applicable
 ```
 
-`mercury.db` is Mercury's own file ([`hermes_engine::db`](../engine/src/db.rs)). It is not a Hermes
+`mercury.db` is Mercury's own file ([`mercury_engine::db`](../engine/src/db.rs)). It is not a Hermes
 profile's `state.db`, which Mercury only reads to import. Each turn and each gateway receipt is a
 row, so a reply writes its own rows rather than the whole chat, and a chat's transcript and gateway
 state are saved in one transaction. The database uses WAL, full syncing, and overwrites what is
@@ -64,7 +64,7 @@ A named-profile archive records which private workspace belongs to each session.
 Earlier versions kept a `conversation.json` per chat, `library.json` and `cron/jobs.json`. A chat
 moves when its owner next opens it, the catalog when the library opens, and routines at their next
 change. Each is written, read back where it is a chat, and only then is its file renamed to
-`*.before-sqlite`. Those files are kept: Hermes does not read them again, and a chat's goes when the
+`*.before-sqlite`. Those files are kept: Mercury does not read them again, and a chat's goes when the
 chat is deleted. Until a chat moves, readers use its file. A version from before the database does
 not see chats that have moved.
 
@@ -120,6 +120,10 @@ A deleted bot or group leaves its transcript archived for the owner. The record 
 
 ## Manual Hermes import
 
+The catalog writes `"kind":"upstream"` for imported chats and accepts
+`"kind":"hermes"` in existing records. REST clients continue to receive
+`"source":"hermes"` and can filter with `source=hermes`.
+
 The compatibility reader follows upstream `persistence/sqlite/_schema_ddl.py`
 and `persistence/sqlite/conversation/_store/messages.py`. It validates real
 `sessions` and `messages` tables, reads optional newer columns when present,
@@ -140,7 +144,7 @@ database, WAL, and shared-memory file are not written or migrated.
 
 The native copy supports text conversation and recorded tool transcripts.
 Every selected lineage row, including inactive messages, multimodal JSON,
-reasoning, and unknown columns, is retained in `hermes-source.json`. BLOBs use a
+reasoning, and unknown columns, is retained in `upstream-source.json`. BLOBs use a
 typed hexadecimal wrapper. Import does not install upstream system prompts or
 provider settings, resolve attachments, or execute historical tools. Historical
 tool entries use `approved=false` because native approval cannot be inferred
@@ -156,7 +160,7 @@ changes do not overwrite native conversation progress.
 
 ## Preview a whole Hermes profile
 
-`preview_hermes_profile(folder)` is the preflight for importing a stock Hermes
+`preview_upstream_profile(folder)` is the preflight for importing a stock Hermes
 Agent profile. It reads the folder and returns an `ImportPreview`: one item per
 conversation, compression continuation, project, attachment, persona, memory
 file, skill, routine, settings file and credential, each with a disposition and
@@ -184,7 +188,7 @@ private path except project folders, which the operator confirms.
 
 ## Import a reviewed profile
 
-`Library::import_hermes_profile(root, &preview)` applies a preview the operator
+`Library::import_upstream_profile(root, &preview)` applies a preview the operator
 reviewed. It previews the profile again first and refuses to run if anything
 changed, so the operator approves exactly what gets imported.
 
@@ -193,7 +197,7 @@ already has keeps its project and its name. Each kept conversation, with its
 compression continuations joined in, is imported into the project whose folder
 holds its working directory. If the recorded workspace is unavailable, pass a
 map from the old folder to an existing local folder to
-`Library::import_hermes_profile_with_workspaces`. A conversation with no available
+`Library::import_upstream_profile_with_workspaces`. A conversation with no available
 or remapped project folder is imported without a project. Close an existing chat before remapping its workspace.
 
 Referenced supported files inside the source profile's `attachments/` folder
@@ -246,7 +250,7 @@ kept and nothing is duplicated. Credentials remain in `pending`.
 
 ## Run the tests
 
-Run `cargo test --locked -p hermes-library` from the repository root. The
+Run `cargo test --locked -p mercury-library` from the repository root. The
 [contributor guide](../../CONTRIBUTING.md#run-your-first-test) walks through a
 single test. The import tests use synthetic SQLite databases and check that
 reading them preserves the source file contents and modification times.

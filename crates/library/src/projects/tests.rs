@@ -1,6 +1,6 @@
 use super::*;
 use crate::tests::save_history;
-use hermes_engine::{Attachment, History, Status, Turn};
+use mercury_engine::{Attachment, History, Status, Turn};
 use std::fs;
 
 fn turn(prompt: &str, attachments: Vec<Attachment>) -> Turn {
@@ -36,7 +36,7 @@ fn a_moved_chat_keeps_its_files_lineage_and_follows_the_destination_workspace() 
     save_history(&chat.directory, &history);
     library.touch_session(&chat.id).unwrap();
     let branch = library.branch_session(&chat.id, 1, None).unwrap();
-    let transcript = hermes_engine::read_history(&chat.directory).unwrap();
+    let transcript = mercury_engine::read_history(&chat.directory).unwrap();
     let before = library.session(&chat.id).unwrap();
 
     let moved = library.move_session(&chat.id, Some(&to.id)).unwrap();
@@ -52,12 +52,12 @@ fn a_moved_chat_keeps_its_files_lineage_and_follows_the_destination_workspace() 
         "moving a chat does not change when it happened or reorder the sidebar"
     );
     assert_eq!(
-        hermes_engine::read_history(&chat.directory).unwrap(),
+        mercury_engine::read_history(&chat.directory).unwrap(),
         transcript,
         "the transcript is not rewritten"
     );
     assert_eq!(
-        hermes_engine::read_history(&branch.directory)
+        mercury_engine::read_history(&branch.directory)
             .unwrap()
             .turns
             .len(),

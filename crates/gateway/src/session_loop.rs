@@ -6,7 +6,7 @@
 //! against the goal's current revision.
 
 use super::{LiveSession, Receipt, RpcError, RpcResult, Shared, lock, new_id};
-use hermes_engine::Config;
+use mercury_engine::Config;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
@@ -892,7 +892,7 @@ impl Shared {
                     ));
                 }
                 if !view.authority.allows_background()
-                    || !matches!(summary.source, hermes_library::SessionSource::Native)
+                    || !matches!(summary.source, mercury_library::SessionSource::Native)
                     || settings.channel_route.is_some()
                     || settings.is_telegram_session()
                     || matches!(settings.source.as_str(), "scheduled" | "webhook")
@@ -1116,7 +1116,7 @@ impl Shared {
         };
         tokio::select! {
             _ = self.shutdown.cancelled() => None,
-            result = tokio::time::timeout(Duration::from_secs(20), hermes_engine::oneshot_with_group(
+            result = tokio::time::timeout(Duration::from_secs(20), mercury_engine::oneshot_with_group(
                 config.clone(), instructions, &input, admission.options.provider_group.clone(),
             )) => {
                 serde_json::from_str(result.ok()?.ok()?.trim()).ok()

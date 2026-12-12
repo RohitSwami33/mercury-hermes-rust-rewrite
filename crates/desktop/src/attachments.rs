@@ -1,5 +1,5 @@
 //! Files the user chose in the composer. Drafts belong to a single native chat.
-use hermes_engine::Attachment;
+use mercury_engine::Attachment;
 use iced::widget::{button, column, row, text};
 use iced::{Alignment, Element};
 use std::{
@@ -102,7 +102,7 @@ pub(super) fn clipboard_image() -> Result<Option<PathBuf>, String> {
     let Ok(image) = clipboard.get_image() else { return Ok(None) };
     let buffer = image::RgbaImage::from_raw(image.width as u32, image.height as u32, image.bytes.into_owned())
         .ok_or("The clipboard image is malformed")?;
-    let mut file = tempfile::Builder::new().prefix("hermes-paste-").suffix(".png").tempfile()
+    let mut file = tempfile::Builder::new().prefix("mercury-paste-").suffix(".png").tempfile()
         .map_err(|error| format!("Could not create the pasted image: {error}"))?;
     buffer.write_to(file.as_file_mut(), image::ImageFormat::Png)
         .map_err(|error| format!("Could not save the pasted image: {error}"))?;
@@ -114,7 +114,7 @@ pub(super) fn choose() -> Result<Option<PathBuf>, String> {
     crate::picker::choose("Attach a file",false)
 }
 
-impl super::Hermes {
+impl super::Mercury {
     pub(super) fn attachment_action(&mut self, action: Action) -> iced::Task<super::Message> {
         use super::Message;
         use iced::Task;
@@ -252,11 +252,11 @@ pub(super) fn drop_event(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Hermes, Message};
+    use crate::{Mercury, Message};
     use iced::widget::text_editor;
     use serde_json::json;
 
-    fn open_chat(app: &mut Hermes, title: &str) -> hermes_library::SessionSummary {
+    fn open_chat(app: &mut Mercury, title: &str) -> mercury_library::SessionSummary {
         let summary = app.library.as_ref().unwrap().create_session(None, Some(title)).unwrap();
         app.open_gateway_chat(summary.clone());
         app.chat.ready = true;
@@ -267,7 +267,7 @@ mod tests {
     #[test]
     fn archiving_the_current_chat_waits_for_its_loading_attachment() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             let chat = open_chat(&mut app, "Attachment draft");
             let epoch = app.run_id;
             let source = tempfile::tempdir().unwrap();
@@ -306,7 +306,7 @@ mod tests {
     #[test]
     fn a_pasted_image_counts_while_it_loads() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             let _chat = open_chat(&mut app, "Paste counts");
             let source = tempfile::tempdir().unwrap();
             let path = source.path().join("paste.png");
@@ -321,7 +321,7 @@ mod tests {
     #[test]
     fn a_paste_counts_the_attachments_already_waiting_against_the_limit() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             let _chat = open_chat(&mut app, "Paste at the limit");
             let source = tempfile::tempdir().unwrap();
             let note = source.path().join("note.txt");
@@ -344,7 +344,7 @@ mod tests {
     #[test]
     fn a_paste_outside_the_chat_screen_is_dropped_with_its_copy() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             let _chat = open_chat(&mut app, "Paste elsewhere");
             app.screen = crate::Screen::Workspaces;
             let source = tempfile::tempdir().unwrap();
@@ -361,7 +361,7 @@ mod tests {
     #[test]
     fn a_paste_while_archiving_is_dropped_and_its_copy_removed() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             let chat = open_chat(&mut app, "Paste while archiving");
             app.draft_files.archive_pending = Some((chat.id.clone(), app.run_id));
             let source = tempfile::tempdir().unwrap();
@@ -378,7 +378,7 @@ mod tests {
     #[test]
     fn an_open_picker_holds_archiving_so_its_choice_stays_attached() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             let chat = open_chat(&mut app, "Picker open");
             let epoch = app.run_id;
             let source = tempfile::tempdir().unwrap();
@@ -406,7 +406,7 @@ mod tests {
     #[test]
     fn a_second_choose_while_the_picker_is_open_is_ignored() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             let chat = open_chat(&mut app, "Picker twice");
             let epoch = app.run_id;
             let source = tempfile::tempdir().unwrap();
@@ -428,7 +428,7 @@ mod tests {
     #[test]
     fn a_cancelled_picker_releases_archiving() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             let chat = open_chat(&mut app, "Picker cancelled");
             let epoch = app.run_id;
             let _ = app.attachment_action(Action::Choose);
@@ -441,7 +441,7 @@ mod tests {
     #[test]
     fn an_outstanding_archive_blocks_late_file_selection_until_failure() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             let chat = open_chat(&mut app, "Archive request");
             let epoch = app.run_id;
             let source = tempfile::tempdir().unwrap();
@@ -471,7 +471,7 @@ mod tests {
     #[test]
     fn late_archive_and_capture_results_leave_the_next_chat_alone() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             let first = open_chat(&mut app, "First chat");
             let old_epoch = app.run_id;
             let archive = app.update_inner(Message::ArchiveSession(first.id.clone(), true));
@@ -510,7 +510,7 @@ mod tests {
     #[test]
     fn restoring_the_current_chat_keeps_it_open_and_other_runs_change_nothing() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _boot) = Hermes::new();
+            let (mut app, _boot) = Mercury::new();
             let chat = open_chat(&mut app, "Archived chat");
             let epoch = app.run_id;
             app.current.as_mut().unwrap().archived = true;

@@ -1,9 +1,9 @@
-//! Bot Mode screens: port of plugins/hermes-bots roster pane, create dialog
+//! Bot Mode screens: port of plugins/mercury-bots roster pane, create dialog
 //! and edit-profile dialog; the open bot's Screen card heads the roster (`bot_screen`). A bot row always opens that bot's
 //! canonical "Bot Chat" (resolved by name in the library, every time).
-use super::{Hermes, Message, Screen, ui};
+use super::{Mercury, Message, Screen, ui};
 use crate::appearance::text;
-use hermes_library::Bot;
+use mercury_library::Bot;
 use iced::{Alignment, Border, Color, Element, Fill, Task,
     widget::{Space, button, column, container, row, rule, scrollable, text_editor, text_input}};
 use serde::{Deserialize, Serialize};
@@ -58,7 +58,7 @@ pub(super) struct State {
     dialog: Option<SectionDialog>,
     row_menu: Option<String>,
     section_menu: Option<String>,
-    pub groups: Vec<hermes_library::Group>,
+    pub groups: Vec<mercury_library::Group>,
     group_form: Option<(String, std::collections::BTreeSet<String>)>,
     remote_key: String, remote_revision:u64, remote_open:u64, remote_write:u64,
     remote_bots:Vec<RemoteBot>, remote_groups:Vec<RemoteGroup>, remote_editing:Option<String>, remote_busy:bool,
@@ -67,7 +67,7 @@ pub(super) struct State {
 struct Form { editing: Option<String>, name: String, description: String, emoji: String, soul: text_editor::Content }
 
 impl Form {
-    fn refresh_profile(&self, app: &Hermes) -> Option<std::path::PathBuf> {
+    fn refresh_profile(&self, app: &Mercury) -> Option<std::path::PathBuf> {
         if self.name.trim().is_empty() {
             return None;
         }
@@ -85,7 +85,7 @@ impl State {
         self.remote_key.clear(); self.remote_revision=self.remote_revision.wrapping_add(1); self.remote_open=self.remote_open.wrapping_add(1); self.remote_write=self.remote_write.wrapping_add(1);
         self.remote_bots.clear(); self.remote_groups.clear(); self.remote_editing=None; self.remote_busy=false; self.group_form=None; self.deleting=None; self.error=None;
     }
-    pub fn refresh(&mut self, library: Option<&hermes_library::Library>) {
+    pub fn refresh(&mut self, library: Option<&mercury_library::Library>) {
         if let Some(library) = library {
             let prefs: Preferences = std::fs::read(library.root().join("bots-preferences.json")).ok()
                 .and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
@@ -95,18 +95,18 @@ impl State {
             match library.groups() { Ok(groups) => self.groups = groups, Err(e) => self.error = Some(format!("Could not read your group chats: {e:#}")) }
         }
     }
-    fn save(&self, library: &hermes_library::Library) -> Result<(), String> {
+    fn save(&self, library: &mercury_library::Library) -> Result<(), String> {
         let prefs = Preferences { activity_toasts: Some(self.toasts), sections: self.sections.clone(), assigned: self.assigned.clone() };
         std::fs::write(library.root().join("bots-preferences.json"), serde_json::to_vec_pretty(&prefs).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
     }
     /// The bot whose canonical chat is open, if any.
-    pub fn active<'a>(&'a self, app: &'a Hermes) -> Option<&'a Bot> {
+    pub fn active<'a>(&'a self, app: &'a Mercury) -> Option<&'a Bot> {
         let name = app.current.as_ref()?.bot.as_deref()?;
         self.bots.iter().find(|bot| bot.name == name)
     }
 }
 
-pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
+pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
     let library = app.library.clone();
     let refresh_profile = if matches!(action, Action::SaveAndRefresh) {
         let Some(profile) = app.bots.form.as_ref().and_then(|form| form.refresh_profile(app)) else { return Task::none() };
@@ -280,7 +280,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
     Task::none()
 }
 
-fn remote_current(app:&Hermes,key:&str,epoch:u64)->bool {
+fn remote_current(app:&Mercury,key:&str,epoch:u64)->bool {
     app.chat.connected() && remote_view_matches(key,epoch,app.chat.route_key().as_deref(),app.run_id,&app.bots.remote_key)
 }
 fn remote_view_matches(key:&str,epoch:u64,current_key:Option<&str>,current_epoch:u64,roster_key:&str)->bool {
@@ -297,23 +297,23 @@ mod remote_tests {
         let root=tempfile::tempdir().unwrap();
         let response=json!({"session_id":"s1","bot":{"id":"b1","name":"ada","display_name":"Ada"}});
         let summary=roster_summary(root.path(),"gateway-a",true,"b1",&response).unwrap();
-        assert_eq!(summary.roster_audience,Some(hermes_library::RosterAudience::Bot{registration_id:"b1".into(),profile_name:"ada".into()}));
+        assert_eq!(summary.roster_audience,Some(mercury_library::RosterAudience::Bot{registration_id:"b1".into(),profile_name:"ada".into()}));
         assert!(roster_summary(root.path(),"gateway-a",true,"b2",&response).is_err());
         assert_ne!(summary.directory,roster_summary(root.path(),"gateway-b",true,"b1",&response).unwrap().directory);
     }
 }
-fn roster_summary(root:&std::path::Path,key:&str,bot:bool,id:&str,value:&Value)->Result<hermes_library::SessionSummary,String> {
+fn roster_summary(root:&std::path::Path,key:&str,bot:bool,id:&str,value:&Value)->Result<mercury_library::SessionSummary,String> {
     let session=value["session_id"].as_str().filter(|s|!s.is_empty()&&s.len()<=256).ok_or("The gateway returned no chat.")?;
     let entry=if bot {&value["bot"]} else {&value["group"]};
     if entry["id"].as_str()!=Some(id) {return Err("The gateway returned a different roster entry.".into());}
     let audience=if bot {
         let name=entry["name"].as_str().filter(|s|!s.is_empty()).ok_or("The gateway returned an invalid bot.")?;
-        hermes_library::RosterAudience::Bot {registration_id:id.into(),profile_name:name.into()}
-    } else {hermes_library::RosterAudience::Group {group_id:id.into()}};
+        mercury_library::RosterAudience::Bot {registration_id:id.into(),profile_name:name.into()}
+    } else {mercury_library::RosterAudience::Group {group_id:id.into()}};
     let title=entry["display_name"].as_str().or_else(||entry["name"].as_str()).unwrap_or("Chat");
     super::remote::remote_summary(root,key,&json!({"id":session,"title":title,"project_id":null,"roster_audience":audience})).ok_or_else(||"The gateway returned an invalid chat.".into())
 }
-fn remote_refresh(app:&mut Hermes)->Task<Message> {
+fn remote_refresh(app:&mut Mercury)->Task<Message> {
     let (Some(key),Some(conn))=(app.chat.route_key(),app.chat.connection()) else { app.bots.error=Some("Select a signed-in gateway first.".into()); return Task::none() };
     if app.bots.remote_key!=key { app.bots.clear_remote(); app.bots.remote_key=key.clone(); }
     app.bots.error=None;
@@ -325,7 +325,7 @@ fn remote_refresh(app:&mut Hermes)->Task<Message> {
         Task::perform(async move {conn.request("groups.list",json!({})).await},move |result|Message::Bot(Action::RemoteLoaded(key.clone(),epoch,revision,false,result))),
     ])
 }
-fn remote_open(app:&mut Hermes,id:String,bot:bool)->Task<Message> {
+fn remote_open(app:&mut Mercury,id:String,bot:bool)->Task<Message> {
     if app.running || app.bots.remote_busy { app.bots.error=Some("Wait for the current work before switching chats.".into()); return Task::none(); }
     let (Some(key),Some(conn))=(app.chat.route_key(),app.chat.connection()) else { return Task::none() };
     if app.bots.remote_key!=key { return Task::none(); }
@@ -333,7 +333,7 @@ fn remote_open(app:&mut Hermes,id:String,bot:bool)->Task<Message> {
     let params=if bot {json!({"bot_id":id})} else {json!({"group_id":id})};
     Task::perform(async move {conn.request(if bot {"bots.open"} else {"groups.open"},params).await},move |result|Message::Bot(Action::RemoteOpened(key.clone(),epoch,serial,bot,id.clone(),result)))
 }
-fn remote_write(app:&mut Hermes,method:&'static str,params:Value,deleted:bool,id:String)->Task<Message> {
+fn remote_write(app:&mut Mercury,method:&'static str,params:Value,deleted:bool,id:String)->Task<Message> {
     if app.bots.remote_busy || app.running { return Task::none(); }
     let (Some(key),Some(conn))=(app.chat.route_key(),app.chat.connection()) else {return Task::none()};
     if app.bots.remote_key!=key { return Task::none(); }
@@ -341,7 +341,7 @@ fn remote_write(app:&mut Hermes,method:&'static str,params:Value,deleted:bool,id
     let serial=app.bots.remote_write; let epoch=app.run_id;
     Task::perform(async move {conn.request(method,params).await},move |result|Message::Bot(Action::RemoteSaved(key.clone(),epoch,serial,deleted,id.clone(),result)))
 }
-pub(super) fn update_remote(app:&mut Hermes,action:Action)->Task<Message> {
+pub(super) fn update_remote(app:&mut Mercury,action:Action)->Task<Message> {
     match action {
         Action::Roster(on)=>{
             if !on && app.chat.roster_audience.is_some() && app.running {app.note("Wait for the current turn before changing scope.");return Task::none();}
@@ -391,7 +391,7 @@ pub(super) fn update_remote(app:&mut Hermes,action:Action)->Task<Message> {
                     let created=!deleted && app.bots.remote_editing.is_none();
                     app.bots.group_form=None;app.bots.remote_editing=None;app.bots.deleting=None;app.bots.error=None;app.screen=Screen::Chat;
                     if created && value["group"]["scope_id"].is_string() {app.note("Group created. An administrator must register its scope and grant access in Teams.");}
-                    if deleted && matches!(&app.chat.roster_audience,Some(hermes_library::RosterAudience::Group{group_id}) if *group_id==id) {app.close_deleted_roster();}
+                    if deleted && matches!(&app.chat.roster_audience,Some(mercury_library::RosterAudience::Group{group_id}) if *group_id==id) {app.close_deleted_roster();}
                     return remote_refresh(app);
                 }
                 Err(error)=>app.bots.error=Some(error),
@@ -404,7 +404,7 @@ pub(super) fn update_remote(app:&mut Hermes,action:Action)->Task<Message> {
     Task::none()
 }
 
-fn remote_sidebar(app:&Hermes)->Element<'_,Message> {
+fn remote_sidebar(app:&Mercury)->Element<'_,Message> {
     let state=&app.bots; let p=ui::palette(app.dark);
     let mut content=column![row![text("GATEWAY BOTS").size(11).font(ui::medium()).color(p.muted),Space::new().width(Fill),
         button(text("Refresh").size(11)).padding([4,6]).style(ui::quiet_button).on_press(Message::Bot(Action::RemoteRefresh)),
@@ -412,12 +412,12 @@ fn remote_sidebar(app:&Hermes)->Element<'_,Message> {
     if let Some(error)=&state.error {content=content.push(text(error).size(12).color(Color::from_rgb8(220,80,80)));}
     for bot in &state.remote_bots {
         let label=if bot.emoji.is_empty() {bot.display_name.clone()} else {format!("{} {}",bot.emoji,bot.display_name)};
-        let selected=matches!(&app.chat.roster_audience,Some(hermes_library::RosterAudience::Bot{registration_id,..}) if registration_id==&bot.id);
+        let selected=matches!(&app.chat.roster_audience,Some(mercury_library::RosterAudience::Bot{registration_id,..}) if registration_id==&bot.id);
         content=content.push(button(text(label).size(13)).padding([6,8]).width(Fill).style(move |theme,status|{let mut style=ui::quiet_button(theme,status);if selected {style.background=Some(Color{a:0.08,..p.accent}.into());}style}).on_press(Message::Bot(Action::Open(bot.id.clone()))));
     }
     if !state.remote_groups.is_empty(){content=content.push(text("GROUP CHATS").size(11).font(ui::medium()).color(p.muted));}
     for group in &state.remote_groups {
-        let selected=matches!(&app.chat.roster_audience,Some(hermes_library::RosterAudience::Group{group_id}) if group_id==&group.id);
+        let selected=matches!(&app.chat.roster_audience,Some(mercury_library::RosterAudience::Group{group_id}) if group_id==&group.id);
         content=content.push(row![button(text(&group.name).size(13)).padding([6,8]).width(Fill).style(move |theme,status|{let mut style=ui::quiet_button(theme,status);if selected {style.background=Some(Color{a:0.08,..p.accent}.into());}style}).on_press(Message::Bot(Action::OpenGroup(group.id.clone()))),
             button(text("Edit").size(11)).padding([4,6]).style(ui::quiet_button).on_press(Message::Bot(Action::EditGroup(group.id.clone()))),
             button(text("Delete").size(11)).padding([4,6]).style(ui::quiet_button).on_press(Message::Bot(Action::DeleteGroup(group.id.clone())))].align_y(Alignment::Center));
@@ -426,7 +426,7 @@ fn remote_sidebar(app:&Hermes)->Element<'_,Message> {
     scrollable(container(content).padding([8,10])).height(Fill).into()
 }
 
-fn remote_view(app:&Hermes)->Element<'_,Message> {
+fn remote_view(app:&Mercury)->Element<'_,Message> {
     let state=&app.bots; let p=ui::palette(app.dark);
     let mut body=column![].spacing(14).max_width(720);
     if let Some(error)=&state.error {body=body.push(text(error).size(12).color(Color::from_rgb8(220,80,80)));}
@@ -470,7 +470,7 @@ fn avatar(bot: &Bot, size: u16, p: ui::Palette) -> Element<'static, Message> {
 
 /// The roster that replaces the session list while the BOTS tab is active
 /// (roster-pane-toolbar.tsx + roster-pane-content.tsx).
-pub(super) fn sidebar(app: &Hermes) -> Element<'_, Message> {
+pub(super) fn sidebar(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark); let state = &app.bots;
     if app.chat.is_remote() || app.connections.config.mode != super::connections::Mode::Local { return remote_sidebar(app); }
     let active = state.active(app).map(|b| b.name.clone());
@@ -569,7 +569,7 @@ fn clip(value: &str, max: usize) -> String {
 }
 
 /// Main area for the BOTS tab: hero, roster cards, and the create/edit/delete dialogs.
-pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
+pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark); let state = &app.bots;
     if app.chat.is_remote() || app.connections.config.mode != super::connections::Mode::Local { return remote_view(app); }
     let mut body = column![].spacing(18).max_width(820);
@@ -617,7 +617,7 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
         let (description, action) = if name.starts_with("group:") {
             ("Its conversation moves to Archived sessions.", "Delete group")
         } else {
-            ("Its chat moves to Archived sessions. Hermes deletes the profile files only when it can verify this bot owns them.", "Delete bot")
+            ("Its chat moves to Archived sessions. Mercury deletes the profile files only when it can verify this bot owns them.", "Delete bot")
         };
         body = body.push(text(format!("Delete {label}?")).size(20).font(ui::medium()))
             .push(text(description).size(13).color(p.muted))

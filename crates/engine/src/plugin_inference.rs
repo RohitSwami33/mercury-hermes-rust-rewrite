@@ -1,4 +1,4 @@
-//! Route embedded plugin inference through the bound Hermes profile.
+//! Route embedded plugin inference through the bound Mercury profile.
 use crate::{
     inference::{CompletionInference, EmbeddingInference, InferenceTarget, ModelIdentity, ProviderRoute},
     models::GenerationOptions,
@@ -27,7 +27,18 @@ pub(crate) async fn serve(home: &Path, chat: Option<&ProviderRoute>, params: &Va
 fn identity(route: &ModelIdentity) -> String {
     let digest = ring::digest::digest(&ring::digest::SHA256, route.provider.as_bytes());
     let suffix: String = digest.as_ref()[..16].iter().map(|byte| format!("{byte:02x}")).collect();
-    format!("hermes-{suffix}")
+    format!("mercury-{suffix}")
+}
+
+#[test]
+fn plugin_identity_is_stable_per_provider_across_models() {
+    let mut route = ModelIdentity { provider: "openai".into(), model: "first".into(), group: None, wire: None };
+    let id = identity(&route);
+    assert_eq!(id, "mercury-7d3194f79e645c42e4396dda38be0476");
+    route.model = "second".into();
+    assert_eq!(identity(&route), id);
+    route.provider = "another".into();
+    assert_ne!(identity(&route), id);
 }
 
 async fn embed(home: &Path, args: &Value, kwargs: &Value) -> Result<Value> {

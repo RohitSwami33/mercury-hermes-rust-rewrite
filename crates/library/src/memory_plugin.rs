@@ -2,7 +2,7 @@
 
 use crate::{Library, Project, SessionSummary};
 use anyhow::Result;
-use hermes_engine::{
+use mercury_engine::{
     Config, Turn,
     inference::ProviderRoute,
     memory_capture::{CaptureBinding, CaptureReceipt, MemoryRetentionBinding, PendingMemoryCapture},

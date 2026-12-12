@@ -1,6 +1,6 @@
 use crate::{Connection, api::Failure, hub::Hub, intake, lock};
 use futures_util::{SinkExt, StreamExt};
-use hermes_gateway_core::messaging::{ConnectionFailure, GatewayError, Ingress, ReceiverLease};
+use mercury_gateway_core::messaging::{ConnectionFailure, GatewayError, Ingress, ReceiverLease};
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::{

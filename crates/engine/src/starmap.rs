@@ -1,4 +1,4 @@
-//! Star map data (app/starmap, types StarmapGraph): what Hermes has learned
+//! Star map data (app/starmap, types StarmapGraph): what Mercury has learned
 //! for a profile — its enabled skills as nodes clustered by category and linked
 //! by their declared `related_skills`, plus freeform memory as cards.
 use serde::{Deserialize, Serialize};
@@ -74,7 +74,7 @@ mod tests {
         assert_eq!(related("---\nrelated_skills:\n  - b\n  - c\nother: 1\n---"), ["b", "c"]);
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("memories")).unwrap();
-        std::fs::write(dir.path().join("memories/MEMORY.md"), "Likes Rust\n§\nWorks on Hermes").unwrap();
+        std::fs::write(dir.path().join("memories/MEMORY.md"), "Likes Rust\n§\nWorks on Mercury").unwrap();
         let g = graph(dir.path());
         assert_eq!(g.memory.len(), 2);
         assert!(!g.nodes.is_empty(), "built-in skills are on the map");

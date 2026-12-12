@@ -1,4 +1,4 @@
-use hermes_gateway_core::messaging::{
+use mercury_gateway_core::messaging::{
     AccessPolicy, ActorKind, Command, GatewayError, Ingress, MemberEvidence, Room, RoomKind,
     Sender, SpokenReplyChange, SpokenReplyMode,
     runtime::{db, now},
@@ -211,7 +211,7 @@ pub(crate) fn action(text: &str) -> Option<Command> {
                 input: input.trim().into(),
             }
         }
-        "mute" => Command::Mute { change: hermes_gateway_core::messaging::MuteChange::parse(argument) },
+        "mute" => Command::Mute { change: mercury_gateway_core::messaging::MuteChange::parse(argument) },
         "voice" => Command::SpokenReplies {
             change: match argument {
                 "on" => SpokenReplyChange::Set(SpokenReplyMode::Always),

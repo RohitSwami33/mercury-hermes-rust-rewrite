@@ -213,7 +213,7 @@ impl Store {
         root: &Path,
         service: Option<std::sync::Arc<dyn super::AudioService>>,
     ) -> Result<Self> {
-        let connection = hermes_engine::db::open(root)?;
+        let connection = mercury_engine::db::open(root)?;
         connection.execute_batch(TABLES)?;
         connection.execute_batch(super::media::TABLES)?;
         connection.execute_batch(effect_store::TABLES)?;

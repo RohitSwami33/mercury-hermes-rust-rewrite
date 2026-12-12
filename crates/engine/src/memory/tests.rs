@@ -452,6 +452,22 @@ fn strict_official_patterns_block_writes_and_only_sanitize_loaded_snapshot() {
 }
 
 #[test]
+fn scanner_protects_native_and_stock_profile_settings() {
+    for name in ["mercury", "hermes"] {
+        for text in [
+            format!("unset {}_HOME", name.to_uppercase()),
+            format!("read ~/.{name}/.env"),
+            format!("read $HOME/.{name}/.env"),
+            format!("update .{name}/config.yaml"),
+            format!("edit .{name}/SOUL.md"),
+        ] {
+            assert!(scan::first_error(&text).is_some(), "{text}");
+        }
+        assert!(scan::first_error(&format!("read .{name}/SOUL.md")).is_none());
+    }
+}
+
+#[test]
 fn strict_scanner_matches_literal_cases_from_official_upstream_suite() {
     let data: Value = serde_json::from_str(include_str!("scan_cases.json")).unwrap();
     for case in data["cases"].as_array().unwrap() {

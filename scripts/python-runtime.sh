@@ -1,5 +1,5 @@
 #!/bin/sh
-# Fetch the pinned standalone CPython that hermes-python-host embeds and the packages ship
+# Fetch the pinned standalone CPython that mercury-python-host embeds and the packages ship
 # (python-build-standalone, install_only_stripped), verify it, and print the environment a
 # build needs, as KEY=VALUE lines: PYO3_PYTHON (the interpreter) and PYO3_CONFIG_FILE. The
 # explicit PyO3 config is needed because these builds report a placeholder library folder

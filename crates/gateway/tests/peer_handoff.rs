@@ -4,13 +4,13 @@
 //! route generations, attenuated peer tickets, durable admission identity, and result recovery.
 
 use axum::{Json, Router, extract::State, http::header, response::IntoResponse, routing::post};
-use hermes_engine::Config;
-use hermes_gateway::{
+use mercury_engine::Config;
+use mercury_gateway::{
     GatewayConfig, GatewayHost, SessionGrant, SessionOperation,
     client::{ClientOptions, GatewayClient},
     owner::OwnerConnection,
 };
-use hermes_library::Library;
+use mercury_library::Library;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -157,7 +157,7 @@ async fn try_handoff(
     expected_route_generation: u64,
     request_id: &str,
     identity: Option<Value>,
-) -> Result<Value, hermes_gateway::client::ClientError> {
+) -> Result<Value, mercury_gateway::client::ClientError> {
     native
         .request(
             "session.handoff",
@@ -185,7 +185,7 @@ async fn peer_submit(
     request_id: &str,
     identity: &Value,
     text: &str,
-) -> Result<Value, hermes_gateway::client::ClientError> {
+) -> Result<Value, mercury_gateway::client::ClientError> {
     client
         .request(
             "peer.submit",
@@ -205,7 +205,7 @@ async fn peer_result(
     session_id: &str,
     route_generation: u64,
     request_id: &str,
-) -> Result<Value, hermes_gateway::client::ClientError> {
+) -> Result<Value, mercury_gateway::client::ClientError> {
     client
         .request(
             "peer.result",
@@ -292,7 +292,7 @@ async fn wait_for_http_receipt(
     .expect("HTTP admission did not settle")
 }
 
-fn assert_reason(error: hermes_gateway::client::ClientError, expected: &[&str]) {
+fn assert_reason(error: mercury_gateway::client::ClientError, expected: &[&str]) {
     let reason = error.reason().unwrap_or_default();
     assert!(
         expected.contains(&reason),

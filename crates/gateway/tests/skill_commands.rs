@@ -6,8 +6,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use hermes_engine::{managed_skills::Store, settings::ProfileSettings};
-use hermes_gateway::{
+use mercury_engine::{managed_skills::Store, settings::ProfileSettings};
+use mercury_gateway::{
     client::{ClientMessage, ClientOptions, GatewayClient},
     owner,
 };
@@ -156,15 +156,15 @@ impl Gateway {
             ]),
         )
         .unwrap();
-        let mut process = Command::new(env!("CARGO_BIN_EXE_hermes-gateway"))
+        let mut process = Command::new(env!("CARGO_BIN_EXE_mercury-gateway"))
             .args(["gateway", "run", "--port", "0", "--data-dir"])
             .arg(home)
-            .env("HERMES_RUST_BASE_URL", &provider.url)
-            .env("HERMES_RUST_MODEL", "skill-command-fixture")
-            .env("HERMES_RUST_API_KEY", "")
-            .env("HERMES_RUST_MCP_URL", "")
-            .env_remove("HERMES_RUST_PROVIDER_KIND")
-            .env_remove("HERMES_RUST_CLIPROXYAPI_SETTINGS")
+            .env("MERCURY_BASE_URL", &provider.url)
+            .env("MERCURY_MODEL", "skill-command-fixture")
+            .env("MERCURY_API_KEY", "")
+            .env("MERCURY_MCP_URL", "")
+            .env_remove("MERCURY_PROVIDER_KIND")
+            .env_remove("MERCURY_CLIPROXYAPI_SETTINGS")
             .env_remove("APPIMAGE")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())

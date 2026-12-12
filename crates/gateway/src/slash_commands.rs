@@ -7,7 +7,7 @@ use super::native_commands::{
 use super::{
     LiveSession, Peer, RpcError, RpcResult, Shared, lock, optional_string, required_string,
 };
-use hermes_engine::{
+use mercury_engine::{
     plugins::{PluginCommand, PluginStatus, PythonPlugin},
     settings::ProfileSettings,
 };
@@ -838,7 +838,7 @@ mod tests {
 
     #[tokio::test]
     async fn attached_clients_discover_and_execute_local_plugin_without_model_turn() {
-        if hermes_engine::plugins::python_host().is_none() {
+        if mercury_engine::plugins::python_host().is_none() {
             return;
         }
         let home = TempDir::new().unwrap();
@@ -864,7 +864,7 @@ def register(host):
 "#,
         )
         .unwrap();
-        crate::install_python_fixture(home.path(), hermes_engine::plugins::Installed {
+        crate::install_python_fixture(home.path(), mercury_engine::plugins::Installed {
             name: "fixture-command".into(), title: "Fixture Command".into(), version: "0.0.1".into(),
             enabled: true, servers: vec!["python".into()], ..Default::default()
         });
@@ -966,7 +966,7 @@ def register(host):
             .await
             .is_err()
         );
-        hermes_engine::plugins::set_enabled(
+        mercury_engine::plugins::set_enabled(
             gateway.shared.library.root(),
             "fixture-command",
             false,

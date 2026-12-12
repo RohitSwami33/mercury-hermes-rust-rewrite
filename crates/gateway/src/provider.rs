@@ -4,9 +4,9 @@
 //! deployment token (or as the local owner), replace it. The key is write-only:
 //! it is stored in the profile's credential store and never returned.
 use super::*;
-use hermes_engine::credentials::{EndpointStore, scope_for};
-use hermes_engine::models::NativeRoute;
-use hermes_engine::ProviderKind;
+use mercury_engine::credentials::{EndpointStore, scope_for};
+use mercury_engine::models::NativeRoute;
+use mercury_engine::ProviderKind;
 
 const ACTIVE: &str = "active";
 const ACTIVE_NAME: &str = "Remote provider";
@@ -91,7 +91,7 @@ pub(super) async fn usage(shared: &Shared) -> RpcResult {
     if !config.kind.is_opencode_go() {
         return Err(RpcError::invalid("OpenCode Go usage is only available for the OpenCode Go provider"));
     }
-    let usage = hermes_engine::models::opencode_go_usage(config).await
+    let usage = mercury_engine::models::opencode_go_usage(config).await
         .map_err(|error| RpcError::invalid(format!("OpenCode Go usage unavailable: {error:#}")))?;
     serde_json::to_value(usage).map_err(|error| RpcError::internal(error.to_string()))
 }
@@ -219,7 +219,7 @@ async fn apply(shared: &Shared, body: Configure) -> std::result::Result<(), Erro
             continue;
         }
         let (_, authority) =
-            hermes_engine::read_conversation(&summary.directory).map_err(internal)?;
+            mercury_engine::read_conversation(&summary.directory).map_err(internal)?;
         let pending = authority.unwrap_or_default()["receipts"]
             .as_array()
             .into_iter()
@@ -423,7 +423,7 @@ mod tests {
         apply(
             &gateway.shared,
             Configure {
-                base_url: hermes_engine::OPENCODE_GO.into(),
+                base_url: mercury_engine::OPENCODE_GO.into(),
                 model: "kimi-k3".into(),
                 api_key: Some("go-fixture-key".into()),
                 kind: ProviderKind::OpenCodeGo,
@@ -437,7 +437,7 @@ mod tests {
         .await
         .unwrap();
         let shown = value(&gateway.shared);
-        assert_eq!(shown["base_url"], hermes_engine::OPENCODE_GO);
+        assert_eq!(shown["base_url"], mercury_engine::OPENCODE_GO);
         assert_eq!(shown["kind"], "opencode_go");
         assert_eq!(shown["protocol"], "responses");
         assert_eq!(shown["api_base_url"], "https://opencode.ai/inference/go/openai/v1");
@@ -449,7 +449,7 @@ mod tests {
         let gateway = Gateway::start(gateway_config(dir.path())).await.unwrap();
         let provider = gateway.shared.provider();
         assert_eq!(provider.kind, ProviderKind::OpenCodeGo);
-        assert_eq!(provider.base_url, hermes_engine::OPENCODE_GO);
+        assert_eq!(provider.base_url, mercury_engine::OPENCODE_GO);
         assert_eq!(provider.model, "kimi-k3");
         assert_eq!(provider.api_key, "go-fixture-key");
         assert_eq!(gateway.shared.provider_protocol().as_deref(), Some("responses"));
@@ -464,7 +464,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let gateway = Gateway::start(gateway_config(dir.path())).await.unwrap();
         apply(&gateway.shared, Configure {
-            base_url: hermes_engine::OPENCODE_GO.into(),
+            base_url: mercury_engine::OPENCODE_GO.into(),
             model: "claude-sonnet-5-5".into(),
             api_key: Some("go-fixture-key".into()),
             kind: ProviderKind::OpenCodeGo,
@@ -501,7 +501,7 @@ mod tests {
         );
 
         let go = |protocol: &str, base: &str| Configure {
-            base_url: hermes_engine::OPENCODE_GO.into(),
+            base_url: mercury_engine::OPENCODE_GO.into(),
             model: "kimi-k3".into(),
             api_key: Some("go-fixture-key".into()),
             kind: ProviderKind::OpenCodeGo,
@@ -619,7 +619,7 @@ mod tests {
             })
         };
         let (writer, _history) =
-            hermes_engine::ConversationWriter::open(&summary.directory).unwrap();
+            mercury_engine::ConversationWriter::open(&summary.directory).unwrap();
         writer.commit(None, &receipt("queued")).unwrap();
         drop(writer);
 
@@ -636,7 +636,7 @@ mod tests {
         assert_busy(busy);
 
         let (writer, _history) =
-            hermes_engine::ConversationWriter::open(&summary.directory).unwrap();
+            mercury_engine::ConversationWriter::open(&summary.directory).unwrap();
         writer.commit(None, &receipt("terminal")).unwrap();
         drop(writer);
         apply(

@@ -60,5 +60,5 @@ body:
     attributes:
       label: Terminal output or screenshots
       description: |
-        Starting Mercury from a terminal shows its log. On macOS run `/Applications/Hermes.app/Contents/MacOS/hermes-desktop`, then reproduce the problem and paste what it printed. Screenshots help for display problems.
+        Starting Mercury from a terminal shows its log. On macOS run `/Applications/Mercury.app/Contents/MacOS/mercury`, then reproduce the problem and paste what it printed. Screenshots help for display problems.
       render: text

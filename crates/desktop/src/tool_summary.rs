@@ -1,11 +1,11 @@
-//! A turn's tool activity as one line (the official Hermes chat's "✓ Read 48 new emails · 36s ⌄"):
+//! A turn's tool activity as one line (the official Mercury chat's "✓ Read 48 new emails · 36s ⌄"):
 //! consecutive tool calls fold into a summary pill that opens the per-call rows underneath. A run
 //! with a failed or refused call starts open, so a problem is not hidden behind the fold; its
 //! chevron still folds it like any other run. A call the model asked for that has no result yet is
 //! "waiting": it may be queued or awaiting approval, and the history does not say it has started.
 use super::{Element, Message, ui};
 use crate::appearance::text;
-use hermes_engine::{Entry, Status, Turn};
+use mercury_engine::{Entry, Status, Turn};
 use iced::{Alignment, Border, Color, Fill, widget::{button, row}};
 use ui::icon;
 
@@ -91,7 +91,7 @@ fn pill_style(palette: ui::Palette, status: button::Status) -> button::Style {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hermes_engine::ToolCall;
+    use mercury_engine::ToolCall;
 
     fn tool(name: &str, approved: bool, result: &str) -> Entry {
         Entry::Tool { id: name.into(), name: name.into(), approved, result: result.into(), content: None }

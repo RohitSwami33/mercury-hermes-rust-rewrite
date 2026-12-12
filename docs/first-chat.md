@@ -4,14 +4,14 @@
 
 ## Connect a provider and send a message
 
-1. Download the package for your platform from [Mercury downloads](../README.md#downloads), or follow [Build from source](../README.md#build-from-source). Open Hermes. On the welcome screen choose **Make it yours** to continue.
+1. Download the package for your platform from [Mercury downloads](../README.md#downloads), or follow [Build from source](../README.md#build-from-source). Open Mercury. On the welcome screen choose **Make it yours** to continue.
 2. Use the settings gear to open **Providers**. Choose **Accounts** to connect a supported account, **API keys** to save a key for a provider, or **Custom Endpoints** to supply an endpoint URL, model, and its key. Save changes before sending a chat.
 3. Choose **New session** in the sidebar, select the connected model from the model picker, and send a simple prompt such as **Say hello in one sentence**. A successful send shows your message followed by a streamed reply.
 4. Open the chat again from the sidebar. A stock gateway can return the unfinished reply alongside its saved transcript. While a turn is running, the chat shows its saved tool rounds and continues the live reply after the latest correction.
 
 You can choose a different model or reasoning effort during a reply for your next message.
 
-![Hermes Desktop welcome screen on Windows](../assets/docs/first-launch.png)
+![Mercury welcome screen on Windows](../assets/docs/first-launch.png)
 
 ![An example prompt and reply above the desktop composer](../assets/docs/first-chat.png)
 
@@ -29,7 +29,7 @@ A link to `mercury://launch` opens Mercury or brings its main window forward. It
 
 ## Open a Hermes Cloud chat
 
-Open **Settings → Gateways → Hermes Cloud**. Choose **Account**, sign in, select a cloud agent, and choose **Connect**. If Hermes prompts for certificate trust, check the gateway and certificate before accepting.
+Open **Settings → Gateways → Hermes Cloud**. Choose **Account**, sign in, select a cloud agent, and choose **Connect**. If Mercury prompts for certificate trust, check the gateway and certificate before accepting.
 
 The **Agents** section of the chat sidebar lists profiles on the connected cloud gateway. Select a profile to see its chats. Every profile on that gateway uses the same dashboard sign-in, and a chat opens with the history saved under its selected profile.
 
@@ -71,7 +71,7 @@ A reply's tool calls fold into one line above it, such as **Read system clock an
 
 Choose **Manual**, **Smart**, or **Off** in **Settings → Safety → Approval mode** to set the local profile’s tool approval policy.
 
-When a turn reaches a tool requiring approval, Hermes shows **Approval required** in the transcript. Read the tool name and arguments, then choose **Allow once** or **Deny**. If the connection drops while the card is open, reopen the same chat to recover its pending request. Use [the recovery guide](local-runtime.md#recover-a-chat-without-resending) if the active outcome is uncertain after a restart.
+When a turn reaches a tool requiring approval, Mercury shows **Approval required** in the transcript. Read the tool name and arguments, then choose **Allow once** or **Deny**. If the connection drops while the card is open, reopen the same chat to recover its pending request. Use [the recovery guide](local-runtime.md#recover-a-chat-without-resending) if the active outcome is uncertain after a restart.
 
 ![The pending approval card showing tool details with Deny and Allow once buttons](../assets/docs/tool-approval.png)
 
@@ -115,6 +115,6 @@ On Linux the window has no desktop title bar. Use the Minimize, Maximize and Clo
 
 Right-click the composer to paste, or select text and right-click to copy or cut. Opening the menu keeps the composer’s selection.
 
-On Plasma Wayland the composer uses direct keyboard input when no input method is configured. Set `HERMES_WAYLAND_IME=1` before launching Mercury to enable native composition, or `HERMES_WAYLAND_IME=0` to use direct input if Backspace or symbols stop working.
+On Plasma Wayland the composer uses direct keyboard input when no input method is configured. Set `MERCURY_WAYLAND_IME=1` before launching Mercury to enable native composition, or `MERCURY_WAYLAND_IME=0` to use direct input if Backspace or symbols stop working.
 
 Mercury draws with the GPU and uses its software renderer only when no GPU renderer starts. If the window flickers or fails to draw, set `ICED_BACKEND=tiny-skia` before launch to select the software renderer.

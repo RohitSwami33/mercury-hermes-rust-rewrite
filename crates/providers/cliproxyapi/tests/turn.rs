@@ -1,6 +1,6 @@
 use axum::{Json, Router, extract::State, response::{Sse, sse::Event as SseEvent}, routing::post};
 use futures_util::stream;
-use hermes_engine::{CancellationToken, Config, Entry, Session, Status, models::GenerationOptions};
+use mercury_engine::{CancellationToken, Config, Entry, Session, Status, models::GenerationOptions};
 use serde_json::{Value, json};
 use std::{convert::Infallible, sync::{Arc, Mutex}};
 use tempfile::tempdir;
@@ -9,9 +9,9 @@ type Requests = Arc<Mutex<Vec<Value>>>;
 
 #[tokio::test]
 async fn provider_fallbacks_reach_messaging_and_scheduled_turns() {
-    hermes_cliproxyapi_plugin::register();
+    mercury_cliproxyapi_plugin::register();
     use axum::{http::StatusCode, response::IntoResponse};
-    use hermes_engine::{ProviderKind, TurnControls, credentials::EndpointStore, settings::ProfileSettings};
+    use mercury_engine::{ProviderKind, TurnControls, credentials::EndpointStore, settings::ProfileSettings};
 
     let main_calls = Requests::default();
     let backup_calls = Requests::default();
@@ -77,9 +77,9 @@ async fn provider_fallbacks_reach_messaging_and_scheduled_turns() {
 
 #[tokio::test]
 async fn provider_fallback_keeps_completed_tools_and_restores_primary_next_turn() {
-    hermes_cliproxyapi_plugin::register();
+    mercury_cliproxyapi_plugin::register();
     use axum::{http::{HeaderMap, StatusCode}, response::{IntoResponse, Response}, routing::get};
-    use hermes_engine::{ProviderKind, credentials::EndpointStore, settings::ProfileSettings};
+    use mercury_engine::{ProviderKind, credentials::EndpointStore, settings::ProfileSettings};
 
     fn sse(chunks: Vec<Value>) -> Response {
         let chunks = chunks.into_iter().map(|value| Ok::<_, Infallible>(SseEvent::default().data(value.to_string())))
@@ -179,9 +179,9 @@ async fn provider_fallback_keeps_completed_tools_and_restores_primary_next_turn(
 
 #[tokio::test]
 async fn cliproxyapi_responses_preserves_reasoning_through_tools_and_reopen() {
-    hermes_cliproxyapi_plugin::register();
+    mercury_cliproxyapi_plugin::register();
     use axum::{http::{HeaderMap, StatusCode}, response::{IntoResponse, Response}, routing::get};
-    use hermes_engine::ProviderKind;
+    use mercury_engine::ProviderKind;
 
     fn reasoning(id: &str) -> Value {
         json!({"type":"reasoning","id":id,"summary":[],"encrypted_content":format!("sealed-{id}")})
@@ -232,7 +232,7 @@ async fn cliproxyapi_responses_preserves_reasoning_through_tools_and_reopen() {
     let chat = tempdir().unwrap();
     let workspace = tempdir().unwrap();
     std::fs::write(workspace.path().join("fixture.txt"), "scoped fixture content").unwrap();
-    hermes_engine::settings::ProfileSettings::update(profile.path(), json!({
+    mercury_engine::settings::ProfileSettings::update(profile.path(), json!({
         "approval_mode":"off","memory_provider":"off","redact_secrets":true,
     }).as_object().unwrap()).unwrap();
     let config = Config {
@@ -287,9 +287,9 @@ async fn cliproxyapi_responses_preserves_reasoning_through_tools_and_reopen() {
 #[tokio::test]
 async fn imported_route_keeps_url_wire_effort_and_billing_identity() {
     use axum::http::HeaderMap;
-    use hermes_engine::models::GenerationOptions;
+    use mercury_engine::models::GenerationOptions;
     use std::fs;
-    hermes_cliproxyapi_plugin::register();
+    mercury_cliproxyapi_plugin::register();
 
     let requests = Requests::default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -361,9 +361,9 @@ agent:
 #[tokio::test]
 async fn imported_fallback_reuses_the_native_chain_and_an_empty_native_list_wins() {
     use axum::{http::{HeaderMap, StatusCode}, routing::get};
-    use hermes_engine::settings::ProfileSettings;
+    use mercury_engine::settings::ProfileSettings;
     use std::fs;
-    hermes_cliproxyapi_plugin::register();
+    mercury_cliproxyapi_plugin::register();
 
     let seen = Requests::default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -430,10 +430,10 @@ fallback_providers:
 #[tokio::test]
 async fn first_turn_uses_the_public_wire_while_picker_waits_on_management() {
     use axum::routing::get;
-    use hermes_engine::{ProviderKind, cliproxyapi::CliproxyApiOptions, models};
+    use mercury_engine::{ProviderKind, cliproxyapi::CliproxyApiOptions, models};
     use std::time::Duration;
     use tokio::sync::Notify;
-    hermes_cliproxyapi_plugin::register();
+    mercury_cliproxyapi_plugin::register();
 
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
@@ -501,7 +501,7 @@ async fn first_turn_uses_the_public_wire_while_picker_waits_on_management() {
 async fn delegated_turns_use_the_imported_delegation_chain_and_respect_empty_override() {
     use axum::{http::StatusCode, response::{IntoResponse, Response}, routing::get};
     use std::fs;
-    hermes_cliproxyapi_plugin::register();
+    mercury_cliproxyapi_plugin::register();
 
     fn reply(event: Value) -> Response {
         Sse::new(stream::iter([

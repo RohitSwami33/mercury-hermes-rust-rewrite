@@ -14,7 +14,7 @@ use axum::{
     routing::post,
 };
 use futures_util::stream;
-use hermes_engine::{
+use mercury_engine::{
     CancellationToken, Config, Entry, Event, Session, Status, settings::ProfileSettings,
 };
 use serde_json::{Value, json};
@@ -95,7 +95,7 @@ async fn warlock_stdio_uses_mercury_approval_and_switches_back_to_native() {
 }
 
 fn hook_that_blocks_indexing(profile: &std::path::Path) {
-    use hermes_engine::plugins::{CatalogEntry, Installed, PluginProvenance, PluginSource};
+    use mercury_engine::plugins::{CatalogEntry, Installed, PluginProvenance, PluginSource};
 
     let checkout = profile.join("plugins/index-guard");
     fs::create_dir_all(&checkout).unwrap();
@@ -439,15 +439,15 @@ async fn exercise_warlock(executable: Option<std::path::PathBuf>) {
         .unwrap()
         .as_millis() as i64;
     for controls in [
-        hermes_engine::TurnControls {
+        mercury_engine::TurnControls {
             unattended: true,
             ..Default::default()
         },
-        hermes_engine::TurnControls {
+        mercury_engine::TurnControls {
             restricted: true,
             ..Default::default()
         },
-        hermes_engine::TurnControls {
+        mercury_engine::TurnControls {
             hosted_lease_expires_at_ms: Some(lease),
             ..Default::default()
         },

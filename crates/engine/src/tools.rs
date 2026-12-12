@@ -188,7 +188,7 @@ pub struct Approval {
 }
 
 /// OpenAI-compatible schemas. Names and the common file/skill arguments follow
-/// Hermes tools; this desktop subset explicitly documents its bounded behavior.
+/// Mercury tools; this desktop subset explicitly documents its bounded behavior.
 pub fn tool_specs() -> Vec<Value> {
     let mut specs = vec![
         spec(
@@ -241,7 +241,7 @@ pub fn tool_specs() -> Vec<Value> {
         ),
         spec(
             "skills_list",
-            "Discover workspace SKILL.md files and return their names, descriptions, paths and unique IDs. Searches the workspace, including skills/, .agents/skills/, .codex/skills/ and .hermes/skills/, with bounded traversal. Use skill_view to read instructions.",
+            "Discover workspace SKILL.md files and return their names, descriptions, paths and unique IDs. Searches the workspace, including skills/, .agents/skills/, .codex/skills/ and .mercury/skills/, with bounded traversal. Use skill_view to read instructions.",
             json!({
                 "category":{"type":"string","description":"Optional category or directory-segment filter"}
             }),
@@ -1290,7 +1290,7 @@ fn write_file(context: &Context, path: &Path, content: &str) -> Result<Value> {
     let mut temporary = None;
     for _ in 0..16 {
         let name = format!(
-            ".hermes-write-{}-{}.tmp",
+            ".mercury-write-{}-{}.tmp",
             std::process::id(),
             NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
         );

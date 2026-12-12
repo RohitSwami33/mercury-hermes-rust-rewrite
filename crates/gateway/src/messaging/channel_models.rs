@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{Config, Shared};
 use anyhow::{Context, Result};
-use hermes_engine::{
+use mercury_engine::{
     ProviderKind,
     credentials::EndpointStore,
     models::{self, Model},

@@ -179,7 +179,7 @@ mod tests {
     use serde_json::json;
 
     #[tokio::test]
-    #[ignore = "requires pinned Herdr Core via HERMES_HERDR_CORE"]
+    #[ignore = "requires pinned Herdr Core via MERCURY_HERDR_CORE"]
     async fn approved_agent_pty_is_reattachable_only_by_its_owner() -> Result<()> {
         let profile = tempfile::tempdir()?;
         let _fixture_host = fixture_host::FixtureHost::for_profile(profile.path());

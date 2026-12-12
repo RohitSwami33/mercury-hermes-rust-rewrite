@@ -102,7 +102,7 @@ impl Google {
         let client_id = setting(
             "MERCURY_GOOGLE_DESKTOP_CLIENT_ID",
             option_env!("MERCURY_GOOGLE_DESKTOP_CLIENT_ID").map(str::to_owned),
-        );
+        )?;
         #[cfg(test)]
         let client_id = if fixture.is_some() {
             Some("mercury-fixture".into())
@@ -118,7 +118,7 @@ impl Google {
         );
         let provider = Self {
             client_id,
-            client_secret: setting("MERCURY_GOOGLE_DESKTOP_CLIENT_SECRET", None),
+            client_secret: setting("MERCURY_GOOGLE_DESKTOP_CLIENT_SECRET", None)?,
             authorize: "https://accounts.google.com/o/oauth2/v2/auth".into(),
             token: "https://oauth2.googleapis.com/token".into(),
             jwks: "https://www.googleapis.com/oauth2/v3/certs".into(),

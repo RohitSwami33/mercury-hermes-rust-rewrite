@@ -105,7 +105,7 @@ async fn a_scoped_controller_cannot_settle_an_operators_tool_approval() {
 async fn reconnect_recovers_delegations_for_the_attached_parent_only() {
     use super::client::{ClientOptions, GatewayClient};
     use super::permissions::{SessionGrant, SessionOperation};
-    use hermes_engine::subagents::Progress;
+    use mercury_engine::subagents::Progress;
     use std::collections::BTreeMap;
 
     let profile = tempfile::tempdir().unwrap();
@@ -161,7 +161,7 @@ async fn reconnect_recovers_delegations_for_the_attached_parent_only() {
 #[tokio::test]
 async fn plugin_inventory_reports_revocation_and_keeps_the_saved_enablement() {
     use super::client::{ClientOptions, GatewayClient};
-    use hermes_engine::plugins::{CatalogEntry, Installed, PluginPolicy, PluginProvenance, PluginSource, Revocation, write_policy};
+    use mercury_engine::plugins::{CatalogEntry, Installed, PluginPolicy, PluginProvenance, PluginSource, Revocation, write_policy};
     let profile = tempfile::tempdir().unwrap();
     let root = profile.path();
     let checkout = root.join("plugins/portable-fixture");
@@ -214,10 +214,10 @@ async fn plugin_inventory_reports_revocation_and_keeps_the_saved_enablement() {
 #[tokio::test]
 async fn deleting_a_bot_releases_its_embedded_python_file_lock() {
     use super::client::{ClientOptions, GatewayClient};
-    use hermes_engine::plugins::{Installed, python_host};
+    use mercury_engine::plugins::{Installed, python_host};
 
     if python_host().is_none() {
-        eprintln!("Build hermes-python-host to exercise the embedded plugin in this test");
+        eprintln!("Build mercury-python-host to exercise the embedded plugin in this test");
         return;
     }
 

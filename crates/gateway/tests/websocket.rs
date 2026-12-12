@@ -7,8 +7,8 @@ use axum::{
     routing::post,
 };
 use futures_util::{SinkExt, StreamExt, stream};
-use hermes_engine::Config;
-use hermes_gateway::{Gateway, GatewayConfig, RunningGateway};
+use mercury_engine::Config;
+use mercury_gateway::{Gateway, GatewayConfig, RunningGateway};
 use serde_json::{Value, json};
 use std::{
     convert::Infallible,
@@ -239,7 +239,7 @@ impl Provider {
         // These tests drive the approval prompt, so they pin the Manual approval mode.
         let mut changes = serde_json::Map::new();
         changes.insert("approval_mode".into(), serde_json::json!("manual"));
-        hermes_engine::settings::ProfileSettings::update(root.path(), &changes).unwrap();
+        mercury_engine::settings::ProfileSettings::update(root.path(), &changes).unwrap();
         Gateway::start(GatewayConfig::new(root.path(), self.config()))
             .await
             .unwrap()
@@ -261,7 +261,7 @@ async fn model(
     Json(request): Json<Value>,
 ) -> Response {
     if let Some(schema) = request["response_format"].get("json_schema") {
-        assert_hermes_inference(&headers);
+        assert_mercury_inference(&headers);
         let updated_decision = schema["name"] == "decision_answers"
             && request["model"] == "fixture-updated-decision";
         let route = match schema["name"].as_str().unwrap() {
@@ -418,24 +418,24 @@ async fn model(
             .into_response();
     }
     let system = messages.first().and_then(|m| m["content"].as_str()).unwrap_or_default();
-    if system.contains("You are Ada, a named Hermes agent") && last["role"] == "user" && last["content"].as_str().is_some_and(|content| content.contains("group-job")) {
+    if system.contains("You are Ada, a named Mercury agent") && last["role"] == "user" && last["content"].as_str().is_some_and(|content| content.contains("group-job")) {
         let body = event(json!({"tool_calls":[{"index":0,"id":"group_job","function":{"name":"terminal","arguments":json!({"command":"read -r line","background":true}).to_string()}}]}), Some("tool_calls"));
         return ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response();
     }
-    if system.contains("You are Ada, a named Hermes agent") && last["content"].as_str().is_some_and(|content| content.contains("hold-group")) {
+    if system.contains("You are Ada, a named Mercury agent") && last["content"].as_str().is_some_and(|content| content.contains("hold-group")) {
         let body = stream::once(async move { Ok::<_, Infallible>(Bytes::from(event(json!({"content":"Waiting"}), None))) }).chain(stream::pending());
         return ([(header::CONTENT_TYPE, "text/event-stream")], Body::from_stream(body)).into_response();
     }
-    if system.contains("You are Ada, a named Hermes agent") && last["content"].as_str().is_some_and(|content| content.contains("fail-group")) {
+    if system.contains("You are Ada, a named Mercury agent") && last["content"].as_str().is_some_and(|content| content.contains("fail-group")) {
         return ([(header::CONTENT_TYPE, "text/event-stream")], "data: {\"error\":{\"message\":\"group fixture failed\"}}\n\n").into_response();
     }
-    if system.contains("You are Grace, a named Hermes agent") && messages.iter().any(|message| {
+    if system.contains("You are Grace, a named Mercury agent") && messages.iter().any(|message| {
         message["content"].as_str().is_some_and(|text| text.contains("fail-final-member"))
     }) {
         return ([(header::CONTENT_TYPE, "text/event-stream")], "data: {\"error\":{\"message\":\"group fixture failed\"}}\n\n").into_response();
     }
-    if system.contains("You are Ada, a named Hermes agent") || system.contains("You are Grace, a named Hermes agent") {
-        let reply = if system.contains("You are Ada, a named Hermes agent") { "Ada here" }
+    if system.contains("You are Ada, a named Mercury agent") || system.contains("You are Grace, a named Mercury agent") {
+        let reply = if system.contains("You are Ada, a named Mercury agent") { "Ada here" }
             else if messages.iter().any(|message| message["content"].as_str().is_some_and(|content| content.contains("Ada here"))) { "Grace saw Ada" }
             else { "Grace missed Ada" };
         return ([(header::CONTENT_TYPE, "text/event-stream")], event(json!({"content":reply}), Some("stop"))).into_response();
@@ -472,7 +472,7 @@ async fn model(
         }}]}),Some("tool_calls"))
     } else if last["content"] == "run verification fixture" {
         event(json!({"tool_calls":[{"index":0,"id":"verification_fixture","function":{
-            "name":"terminal","arguments":json!({"command":"python3 -m unittest discover -q"}).to_string()
+            "name":"terminal","arguments":json!({"command":VERIFICATION_COMMAND}).to_string()
         }}]}),Some("tool_calls"))
     } else if last["content"] == "run pipe fixture" {
         assert!(request["tools"].as_array().unwrap().iter().any(|s|s["function"]["name"]=="terminal"));
@@ -505,6 +505,12 @@ async fn model(
         .into_response()
 }
 
+const VERIFICATION_COMMAND: &str = if cfg!(windows) {
+    "python -m unittest discover -q"
+} else {
+    "python3 -m unittest discover -q"
+};
+
 const PROJECT_FACT: &str = "The workspace project is Amethyst Lantern 741.";
 const REQUEST_QUERY: &str = "Look up the project name in memory.";
 const REQUEST_OBSERVATION: &str = "Look up the verified Observation about the lantern.";
@@ -523,10 +529,10 @@ fn context_report(completed: &Value) -> Value {
         .unwrap_or_else(|error| panic!("invalid context probe response: {error}: {completed}"))
 }
 
-fn assert_hermes_inference(headers: &HeaderMap) {
+fn assert_mercury_inference(headers: &HeaderMap) {
     let user_agent = headers.get(header::USER_AGENT).and_then(|value| value.to_str().ok());
-    assert!(user_agent.is_some_and(|value| value.starts_with("HermesRust/")),
-        "expected the Hermes provider transport");
+    assert!(user_agent.is_some_and(|value| value.starts_with("Mercury/")),
+        "expected the Mercury provider transport");
 }
 
 fn assert_memory_route(headers: &HeaderMap, request: &Value, route: &str) {
@@ -540,7 +546,7 @@ async fn embed_memory_fixture(
     headers: HeaderMap,
     Json(request): Json<Value>,
 ) -> Json<Value> {
-    assert_hermes_inference(&headers);
+    assert_mercury_inference(&headers);
     assert_memory_route(&headers, &request, "embedding");
     memory_requests.fetch_add(1, Ordering::Relaxed);
     let inputs = request["input"].as_array().unwrap();
@@ -704,7 +710,7 @@ fn structured_memory_fixture(request: &Value, schema: &Value) -> Value {
 }
 
 fn saved_json(directory: &std::path::Path) -> Value {
-    hermes_engine::conversation_json(directory).unwrap().expect("a saved conversation")
+    mercury_engine::conversation_json(directory).unwrap().expect("a saved conversation")
 }
 
 #[tokio::test]
@@ -803,7 +809,7 @@ async fn stale_stream_identity_is_fenced_after_close_and_reopen_with_overlapping
     let old_sequence = old_snapshot["last_sequence"].as_u64().unwrap();
     old.ok("session.close", json!({"session_id":sid})).await;
     old.socket.close(None).await.unwrap();
-    let library = hermes_library::Library::open(root.path()).unwrap();
+    let library = mercury_library::Library::open(root.path()).unwrap();
     let fillers: Vec<_> = (0..64)
         .map(|index| library.create_session(None, Some(&format!("Eviction filler {index}"))).unwrap().id)
         .collect();
@@ -833,7 +839,7 @@ async fn stale_stream_identity_is_fenced_after_close_and_reopen_with_overlapping
 #[tokio::test]
 async fn detach_others_failures_preserve_the_original_attachment() {
     let root = TempDir::new().unwrap();
-    let library = hermes_library::Library::open(root.path()).unwrap();
+    let library = mercury_library::Library::open(root.path()).unwrap();
     let ids: Vec<_> = (0..65).map(|index| library.create_session(None, Some(&format!("Switch fixture {index}"))).unwrap().id).collect();
     let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
     let gateway = Gateway::start(GatewayConfig::new(root.path(), config)).await.unwrap();
@@ -886,7 +892,7 @@ async fn detach_others_failures_preserve_the_original_attachment() {
 #[tokio::test]
 async fn successful_detach_others_releases_the_old_session_only() {
     let root = TempDir::new().unwrap();
-    let library = hermes_library::Library::open(root.path()).unwrap();
+    let library = mercury_library::Library::open(root.path()).unwrap();
     let old = library.create_session(None, Some("Old switch target")).unwrap().id;
     let new = library.create_session(None, Some("New switch target")).unwrap().id;
     let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
@@ -904,7 +910,7 @@ async fn successful_detach_others_releases_the_old_session_only() {
 async fn memory_capture_receipt(
     record_path: &std::path::Path,
     index: usize,
-) -> hermes_engine::memory_capture::CaptureReceipt {
+) -> mercury_engine::memory_capture::CaptureReceipt {
     timeout(Duration::from_secs(40), async {
         loop {
             let record: Value = saved_json(record_path);
@@ -976,7 +982,7 @@ async fn wait_for_observation(client: &mut Client, sid: &str, prompt: &str) -> V
 #[tokio::test]
 async fn foreground_chat_switches_release_only_that_viewers_old_attachments() {
     let home = TempDir::new().unwrap();
-    let library = hermes_library::Library::open(home.path()).unwrap();
+    let library = mercury_library::Library::open(home.path()).unwrap();
     let ids: Vec<_> = (0..65).map(|index| {
         library.create_session(None, Some(&format!("Saved chat {index}"))).unwrap().id
     }).collect();
@@ -1012,10 +1018,10 @@ impl PortableGateway {
         use tokio::io::{AsyncBufReadExt, BufReader};
         let mut process = tokio::process::Command::new(binary)
             .args(["gateway", "run", "--port", "0", "--data-dir"]).arg(home)
-            .env("HERMES_RUST_BASE_URL", &config.base_url)
-            .env("HERMES_RUST_MODEL", &config.model)
-            .env("HERMES_RUST_API_KEY", &config.api_key)
-            .env("HERMES_RUST_GATEWAY_TOKEN", Self::TOKEN)
+            .env("MERCURY_BASE_URL", &config.base_url)
+            .env("MERCURY_MODEL", &config.model)
+            .env("MERCURY_API_KEY", &config.api_key)
+            .env("MERCURY_GATEWAY_SERVER_TOKEN", Self::TOKEN)
             .env_remove("APPIMAGE")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -1040,7 +1046,7 @@ impl PortableGateway {
     }
 
     async fn private_request(&self, method: &str, params: Value) -> Value {
-        use hermes_gateway::{client::{ClientOptions, GatewayClient}, owner};
+        use mercury_gateway::{client::{ClientOptions, GatewayClient}, owner};
         let control = owner::discover(&self.home).await.unwrap().unwrap();
         let client = GatewayClient::new(ClientOptions::default());
         control.connect(&client).await.unwrap();
@@ -1050,7 +1056,7 @@ impl PortableGateway {
     }
 
     async fn rewind(&self, session_id: &str, keep_turns: usize) -> Value {
-        use hermes_gateway::{client::{ClientOptions, GatewayClient}, owner};
+        use mercury_gateway::{client::{ClientOptions, GatewayClient}, owner};
         let control = owner::discover(&self.home).await.unwrap().unwrap();
         let client = GatewayClient::new(ClientOptions::default());
         control.connect(&client).await.unwrap();
@@ -1072,16 +1078,16 @@ impl PortableGateway {
     }
 
     async fn shutdown(mut self) {
-        hermes_gateway::owner::discover(&self.home).await.unwrap().unwrap().stop().await.unwrap();
+        mercury_gateway::owner::discover(&self.home).await.unwrap().unwrap().stop().await.unwrap();
         assert!(self.process.wait().await.unwrap().success());
     }
 }
 
 #[cfg(feature = "reliquary")]
-fn enrolled_library(sandbox: &TempDir, provider: &Provider) -> hermes_library::Library {
-    use hermes_engine::{credentials::EndpointStore, settings::ProfileSettings};
-    use hermes_library::Library;
-    use hermes_reliquary_plugin::{
+fn enrolled_library(sandbox: &TempDir, provider: &Provider) -> mercury_library::Library {
+    use mercury_engine::{credentials::EndpointStore, settings::ProfileSettings};
+    use mercury_library::Library;
+    use mercury_reliquary_plugin::{
         EmbeddingNormalization, HostedEmbeddingSettings, HostedModelRoute, ModelSlot,
         save_switchboard_config,
     };
@@ -1127,7 +1133,7 @@ async fn conversation_move_round_trip_reopens_and_continues_capture() {
     let workspace = sandbox.path().join("Destination");
     std::fs::create_dir(&workspace).unwrap();
     let project = library.add_project(&workspace).unwrap();
-    let binary = std::path::Path::new(env!("CARGO_BIN_EXE_hermes-gateway"));
+    let binary = std::path::Path::new(env!("CARGO_BIN_EXE_mercury-gateway"));
     let gateway = PortableGateway::start(binary, library.root(), &provider.config()).await;
     assert_eq!(gateway.reconcile_memory().await["enrolled"], true);
     gateway.shutdown().await;
@@ -1226,7 +1232,7 @@ async fn conversation_move_round_trip_during_explicit_capture() {
     let workspace = sandbox.path().join("Future");
     std::fs::create_dir(&workspace).unwrap();
     let project = library.add_project(&workspace).unwrap();
-    let binary = std::path::Path::new(env!("CARGO_BIN_EXE_hermes-gateway"));
+    let binary = std::path::Path::new(env!("CARGO_BIN_EXE_mercury-gateway"));
     let gateway = PortableGateway::start(binary, library.root(), &provider.config()).await;
     assert_eq!(gateway.reconcile_memory().await["enrolled"], true);
     let mut client = gateway.client().await;
@@ -1342,7 +1348,7 @@ async fn explicit_memory_native_chat_receipt_reopens() {
     let sandbox = TempDir::new().unwrap();
     let library = enrolled_library(&sandbox, &provider);
     let home = library.root();
-    let binary = Path::new(env!("CARGO_BIN_EXE_hermes-gateway"));
+    let binary = Path::new(env!("CARGO_BIN_EXE_mercury-gateway"));
     let gateway = PortableGateway::start(binary, home, &provider.config()).await;
     assert_eq!(gateway.reconcile_memory().await["enrolled"], true);
     let mut client = gateway.client().await;
@@ -1384,9 +1390,9 @@ async fn explicit_memory_native_chat_receipt_reopens() {
 #[cfg(feature = "reliquary")]
 #[tokio::test]
 async fn stock_reliquary_enrolls_renames_and_recalls_only_on_request() {
-    use hermes_engine::{credentials::EndpointStore, settings::ProfileSettings};
-    use hermes_library::Library;
-    use hermes_reliquary_plugin::{
+    use mercury_engine::{credentials::EndpointStore, settings::ProfileSettings};
+    use mercury_library::Library;
+    use mercury_reliquary_plugin::{
         EmbeddingNormalization, HostedEmbeddingSettings, HostedModelRoute, ModelSlot,
         save_switchboard_config, switchboard_config,
     };
@@ -1397,7 +1403,7 @@ async fn stock_reliquary_enrolls_renames_and_recalls_only_on_request() {
     let sandbox = TempDir::new().unwrap();
     let install = sandbox.path().join("install");
     fs::create_dir(&install).unwrap();
-    let compiled = Path::new(env!("CARGO_BIN_EXE_hermes-gateway"));
+    let compiled = Path::new(env!("CARGO_BIN_EXE_mercury-gateway"));
     let binary = install.join(compiled.file_name().unwrap());
     fs::copy(compiled, &binary).unwrap();
 
@@ -1518,7 +1524,7 @@ async fn stock_reliquary_enrolls_renames_and_recalls_only_on_request() {
     assert!(!state.join("projects").join("Lantern.rel").exists());
     assert!(state.join("projects").join("Amethyst.rel").is_file());
     assert_eq!(read_topology(&state)["projects"][&project.id]["rel_id"], rel_id);
-    assert!(hermes_gateway::stock_plugins::rename_profile(&profiles, "work", "office").is_err());
+    assert!(mercury_gateway::stock_plugins::rename_profile(&profiles, "work", "office").is_err());
     drop(client);
     gateway.shutdown().await;
 
@@ -1537,7 +1543,7 @@ async fn stock_reliquary_enrolls_renames_and_recalls_only_on_request() {
     fs::write(&sidecar, serde_json::to_vec(&saved).unwrap()).unwrap();
     fs::write(sidecar.with_extension("terminal"), serde_json::to_vec(source_id).unwrap()).unwrap();
 
-    assert_eq!(hermes_gateway::stock_plugins::rename_profile(&profiles, "work", "office").unwrap(), None);
+    assert_eq!(mercury_gateway::stock_plugins::rename_profile(&profiles, "work", "office").unwrap(), None);
     assert!(!state.exists());
     let state = store.join("office");
     assert!(state.join("office.phy").is_file());
@@ -1852,10 +1858,10 @@ async fn stock_reliquary_enrolls_renames_and_recalls_only_on_request() {
         }
     }).await.expect("the independent Memory was withheld after the removal settled");
     drop(next);
-    assert!(hermes_gateway::stock_plugins::delete_profile(&profiles, "office").is_err());
+    assert!(mercury_gateway::stock_plugins::delete_profile(&profiles, "office").is_err());
     assert!(state.is_dir());
     restarted.shutdown().await;
-    hermes_gateway::stock_plugins::delete_profile(&profiles, "office").unwrap();
+    mercury_gateway::stock_plugins::delete_profile(&profiles, "office").unwrap();
     assert!(!state.exists(), "the managed Archive and Echo copies should be removed");
     assert!(!library.root().exists());
     assert!(store.is_dir(), "the shared store root belongs to all profiles");
@@ -1863,8 +1869,8 @@ async fn stock_reliquary_enrolls_renames_and_recalls_only_on_request() {
 
 #[tokio::test]
 async fn disabled_memory_ignores_broken_enrollment_and_profile_notes() {
-    use hermes_engine::settings::ProfileSettings;
-    use hermes_library::Library;
+    use mercury_engine::settings::ProfileSettings;
+    use mercury_library::Library;
     use std::fs;
 
     let provider = Provider::start().await;
@@ -2067,7 +2073,7 @@ async fn native_turn_survives_reconnect_approval_and_restart_with_rust_history()
     let generation = approval["execution_generation"].as_u64().unwrap();
     assert_eq!(approval["payload"]["choices"], json!(["once", "deny"]));
     let edits = json!({"approval_mode":"off"});
-    hermes_engine::settings::ProfileSettings::update(root.path(), edits.as_object().unwrap())
+    mercury_engine::settings::ProfileSettings::update(root.path(), edits.as_object().unwrap())
         .unwrap();
     assert_eq!(
         client.ok("gateway.ping", json!({})).await["ok"],
@@ -2244,7 +2250,7 @@ async fn legacy_stream_offsets_busy_and_native_interrupt_are_real_transport_oper
     native.socket.close(None).await.unwrap();
     legacy.socket.close(None).await.unwrap();
     gateway.shutdown().await.unwrap();
-    let summaries = hermes_library::Library::open(root.path())
+    let summaries = mercury_library::Library::open(root.path())
         .unwrap()
         .sessions(None)
         .unwrap();
@@ -2387,7 +2393,7 @@ async fn denial_provider_errors_and_shutdown_persist_their_real_outcomes() {
         .await;
     client.event("message.delta").await;
     gateway.shutdown().await.unwrap();
-    let library = hermes_library::Library::open(root.path()).unwrap();
+    let library = mercury_library::Library::open(root.path()).unwrap();
     let history: Value = saved_json(&library.session_dir(&sid).unwrap());
     assert_eq!(history["turns"][1]["status"]["state"], "failed");
     assert_eq!(history["turns"][2]["status"]["state"], "interrupted");
@@ -2395,7 +2401,7 @@ async fn denial_provider_errors_and_shutdown_persist_their_real_outcomes() {
 
 #[tokio::test]
 async fn ported_rust_client_replays_native_completion_after_a_real_disconnect() {
-    use hermes_gateway::client::{
+    use mercury_gateway::client::{
         ClientError, ClientMessage, ClientOptions, ConnectionState, GatewayClient,
     };
     let provider = Provider::start().await;
@@ -2489,7 +2495,7 @@ async fn ported_rust_client_replays_native_completion_after_a_real_disconnect() 
         4,
         "RPCs multiplex on the same socket"
     );
-    let cancel = hermes_engine::CancellationToken::new();
+    let cancel = mercury_engine::CancellationToken::new();
     cancel.cancel();
     assert!(matches!(
         client
@@ -2557,7 +2563,7 @@ async fn verification_status_reads_the_live_transcript_after_a_real_terminal_run
     assert_eq!(status["evidence"]["status"], "passed");
     assert_eq!(status["evidence"]["kind"], "test");
     assert_eq!(status["evidence"]["exit_code"], 0);
-    assert_eq!(status["evidence"]["command"], "python3 -m unittest discover -q");
+    assert_eq!(status["evidence"]["command"], VERIFICATION_COMMAND);
     assert_eq!(status["changed_paths"], Value::Null);
     gateway.shutdown().await.unwrap();
 }
@@ -2647,7 +2653,7 @@ async fn group_member_process_remains_controllable_after_viewer_detach() {
     let provider = Provider::start().await;
     let root = TempDir::new().unwrap();
     let gateway = provider.gateway(&root).await;
-    let library = hermes_library::Library::open(root.path()).unwrap();
+    let library = mercury_library::Library::open(root.path()).unwrap();
     let ada = library.create_bot("Ada", "", "", "").unwrap();
     let grace = library.create_bot("Grace", "", "", "").unwrap();
     let group = library.create_group("Review", &[ada.name, grace.name]).unwrap();
@@ -2676,7 +2682,7 @@ async fn group_member_process_remains_controllable_after_viewer_detach() {
 /// a real gateway on this computer.
 #[tokio::test]
 async fn remote_connect_runs_a_whole_turn_with_approval() {
-    use hermes_gateway::client::{ClientMessage, ClientOptions, GatewayClient};
+    use mercury_gateway::client::{ClientMessage, ClientOptions, GatewayClient};
     let provider = Provider::start().await;
     let root = TempDir::new().unwrap();
     let gateway = provider.gateway(&root).await;
@@ -2707,8 +2713,8 @@ async fn signed_webhook_runs_the_agent_into_its_own_chat() {
     let provider = Provider::start().await;
     let root = TempDir::new().unwrap();
     let gateway = provider.gateway(&root).await;
-    let library = hermes_library::Library::open(root.path()).unwrap();
-    let hook = library.create_webhook(hermes_library::webhooks::Webhook { name: "deploys".into(), prompt: "Read the clock".into(), events: vec!["push".into()], signature: hermes_library::webhooks::SignatureScheme::Github, ..Default::default() }).unwrap();
+    let library = mercury_library::Library::open(root.path()).unwrap();
+    let hook = library.create_webhook(mercury_library::webhooks::Webhook { name: "deploys".into(), prompt: "Read the clock".into(), events: vec!["push".into()], signature: mercury_library::webhooks::SignatureScheme::Github, ..Default::default() }).unwrap();
     let body = br#"{"ref":"refs/heads/main"}"#.to_vec();
     let tag = ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, hook.secret.as_bytes()), &body);
     let signature = format!("sha256={}", tag.as_ref().iter().map(|b| format!("{b:02x}")).collect::<String>());
@@ -2735,10 +2741,10 @@ async fn signed_webhook_runs_the_agent_into_its_own_chat() {
     let hook = library.webhooks().unwrap().remove(0);
     let chat = library.session(hook.session_id.as_deref().unwrap()).unwrap();
     assert_eq!(chat.title, "Webhook · deploys");
-    let history: hermes_engine::History = timeout(Duration::from_secs(20), async {
+    let history: mercury_engine::History = timeout(Duration::from_secs(20), async {
         loop {
-            if let Ok(history) = hermes_engine::read_history(&chat.directory)
-                && history.turns.len() == 3 && history.turns.last().is_some_and(|turn| matches!(turn.status, hermes_engine::Status::Complete)) { break history; }
+            if let Ok(history) = mercury_engine::read_history(&chat.directory)
+                && history.turns.len() == 3 && history.turns.last().is_some_and(|turn| matches!(turn.status, mercury_engine::Status::Complete)) { break history; }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }).await.unwrap();
@@ -2767,9 +2773,9 @@ async fn signed_webhook_runs_the_agent_into_its_own_chat() {
     let retry: Value = response.json().await.unwrap();
     assert_eq!(retry["receipt"]["admission_id"], first["receipt"]["admission_id"]);
     assert_eq!(retry["receipt"]["status"], "terminal");
-    let history: hermes_engine::History = serde_json::from_value(saved_json(&chat.directory)).unwrap();
+    let history: mercury_engine::History = serde_json::from_value(saved_json(&chat.directory)).unwrap();
     assert_eq!(history.turns.len(), 3);
-    library.record_delivery("deploys", hermes_library::webhooks::Delivery { at: "now".into(), event: "push".into(), status: "test".into(), id: None }, Some("missing-session".into())).unwrap();
+    library.record_delivery("deploys", mercury_library::webhooks::Delivery { at: "now".into(), event: "push".into(), status: "test".into(), id: None }, Some("missing-session".into())).unwrap();
     let unavailable = http.post(format!("{}/webhooks/deploys", gateway.http_url()))
         .header("x-hub-signature-256", &signature).header("x-github-event", "push")
         .header("x-github-delivery", "delivery-1").body(body.clone()).send().await.unwrap();
@@ -2782,15 +2788,15 @@ async fn legacy_flight_hint_does_not_claim_a_matching_historical_row() {
     let provider = Provider::start().await;
     let root = TempDir::new().unwrap();
     let workspace = TempDir::new().unwrap();
-    let library = hermes_library::Library::open(root.path()).unwrap();
+    let library = mercury_library::Library::open(root.path()).unwrap();
     let project = library.add_project(workspace.path()).unwrap();
     let chat = library.create_session(Some(&project.id), Some("Populated legacy chat")).unwrap();
     library.set_archived(&chat.id, true).unwrap();
     let dir = &chat.directory;
-    let file = hermes_engine::Attachment::capture_data_url(dir, "note.txt".into(), "data:text/plain;base64,aGVsbG8=").unwrap();
+    let file = mercury_engine::Attachment::capture_data_url(dir, "note.txt".into(), "data:text/plain;base64,aGVsbG8=").unwrap();
     let history = json!({"version":1,"turns":[{"prompt":"same text","model":"old-model","attachments":[file],
         "entries":[{"role":"assistant","text":"old answer","calls":[]}],"status":{"state":"complete"}}]});
-    hermes_engine::restore_conversation(dir, history.clone()).unwrap();
+    mercury_engine::restore_conversation(dir, history.clone()).unwrap();
     std::fs::write(dir.join("gateway.json"),br#"{"model":"old-model"}"#).unwrap();
     let queue = json!({"parked":true,"next_id":10,
         "in_flight":{"entry":{"id":9,"text":"same text","attachments":[file]},"turn_index":0},
@@ -3109,10 +3115,10 @@ async fn rollback_session_diff_diffs_earliest_checkpoint_without_mutating() {
     std::fs::create_dir(&empty_workspace).unwrap();
     let mut changes = serde_json::Map::new();
     changes.insert("checkpoints_enabled".into(), json!(true));
-    hermes_engine::settings::ProfileSettings::update(root.path(), &changes).unwrap();
+    mercury_engine::settings::ProfileSettings::update(root.path(), &changes).unwrap();
 
     std::fs::write(workspace.join("edit.txt"), "original\n").unwrap();
-    let store = hermes_engine::checkpoint::Store::open(root.path(), 20).unwrap();
+    let store = mercury_engine::checkpoint::Store::open(root.path(), 20).unwrap();
     let token = store
         .capture(&workspace, std::path::Path::new("edit.txt"), Some("original\n"), Some("changed\nsecond line\n"))
         .unwrap();
@@ -3190,12 +3196,12 @@ async fn rollback_session_diff_never_follows_symlinks_out_of_the_workspace() {
     std::fs::create_dir(ws_parent.join("sub")).unwrap();
     let mut changes = serde_json::Map::new();
     changes.insert("checkpoints_enabled".into(), json!(true));
-    hermes_engine::settings::ProfileSettings::update(root.path(), &changes).unwrap();
+    mercury_engine::settings::ProfileSettings::update(root.path(), &changes).unwrap();
 
     // Two checkpointed files: one plain, one under a subdirectory.
     std::fs::write(workspace.join("edit.txt"), "original\n").unwrap();
     std::fs::write(ws_parent.join("sub").join("edit.txt"), "original\n").unwrap();
-    let store = hermes_engine::checkpoint::Store::open(root.path(), 20).unwrap();
+    let store = mercury_engine::checkpoint::Store::open(root.path(), 20).unwrap();
     let token = store
         .capture(&workspace, std::path::Path::new("edit.txt"), Some("original\n"), Some("changed\n"))
         .unwrap();
@@ -3243,7 +3249,7 @@ async fn rollback_session_diff_never_follows_symlinks_out_of_the_workspace() {
 
 #[tokio::test]
 async fn due_routine_runs_and_publishes_with_no_desktop() {
-    use hermes_engine::cron::{Draft, RunStatus, Store};
+    use mercury_engine::cron::{Draft, RunStatus, Store};
     let provider = Provider::start().await;
     let root = TempDir::new().unwrap();
     let store = Store::open_view(root.path()).unwrap();
@@ -3259,16 +3265,16 @@ async fn due_routine_runs_and_publishes_with_no_desktop() {
     assert!(run.gateway_session.is_some());
     let index: Value = serde_json::from_slice(&std::fs::read(root.path().join("routine-chats.json")).unwrap()).unwrap();
     let chat_id = index[&job.id].as_str().unwrap();
-    let library = hermes_library::Library::open(root.path()).unwrap();
+    let library = mercury_library::Library::open(root.path()).unwrap();
     let chat = library.session(chat_id).unwrap();
-    let history: hermes_engine::History = serde_json::from_value(saved_json(&chat.directory)).unwrap();
+    let history: mercury_engine::History = serde_json::from_value(saved_json(&chat.directory)).unwrap();
     assert_eq!(history.turns.len(), 1);
     assert_eq!(history.turns[0].prompt, "Read the clock");
     assert!(run.output.contains("Tool denied."), "scheduled approval requests are denied unattended");
     gateway.shutdown().await.unwrap();
     let gateway = provider.gateway(&root).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let history: hermes_engine::History = serde_json::from_value(saved_json(&chat.directory)).unwrap();
+    let history: mercury_engine::History = serde_json::from_value(saved_json(&chat.directory)).unwrap();
     assert_eq!(history.turns.len(), 1);
     assert_eq!(store.runs(&job.id).unwrap().len(), 1);
     gateway.shutdown().await.unwrap();
@@ -3276,7 +3282,7 @@ async fn due_routine_runs_and_publishes_with_no_desktop() {
 
 #[tokio::test]
 async fn manual_routine_retry_reuses_run_and_accepts_approval() {
-    use hermes_engine::cron::{DeliveryStatus, Draft, RunStatus, Store};
+    use mercury_engine::cron::{DeliveryStatus, Draft, RunStatus, Store};
     let provider = Provider::start().await;
     let root = TempDir::new().unwrap();
     let store = Store::open_view(root.path()).unwrap();
@@ -3327,7 +3333,7 @@ async fn manual_routine_retry_reuses_run_and_accepts_approval() {
 async fn group_round_runs_each_profile_without_desktop_and_deduplicates_retry() {
     let provider = Provider::start().await;
     let root = TempDir::new().unwrap();
-    let library = hermes_library::Library::open(root.path()).unwrap();
+    let library = mercury_library::Library::open(root.path()).unwrap();
     let ada = library.create_bot("Ada", "", "Be terse.", "").unwrap();
     let grace = library.create_bot("Grace", "", "Be kind.", "").unwrap();
     let group = library.create_group("Review", &[ada.name, grace.name]).unwrap();
@@ -3338,12 +3344,12 @@ async fn group_round_runs_each_profile_without_desktop_and_deduplicates_retry() 
     let request = json!({"session_id":chat.id,"submission_id":"round-once","text":"Review this plan"});
     let receipt = client.ok("prompt.submit", request.clone()).await;
     client.socket.close(None).await.unwrap();
-    let history: hermes_engine::History = timeout(Duration::from_secs(20), async { loop {
-        if let Ok(history) = hermes_engine::read_history(&chat.directory)
-            && history.turns.len() == 2 && history.turns.last().is_some_and(|turn| matches!(turn.status, hermes_engine::Status::Complete)) { break history; }
+    let history: mercury_engine::History = timeout(Duration::from_secs(20), async { loop {
+        if let Ok(history) = mercury_engine::read_history(&chat.directory)
+            && history.turns.len() == 2 && history.turns.last().is_some_and(|turn| matches!(turn.status, mercury_engine::Status::Complete)) { break history; }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }}).await.unwrap();
-    let replies: Vec<_> = history.turns.iter().map(|turn| turn.entries.iter().find_map(|entry| if let hermes_engine::Entry::Assistant { text, .. } = entry { Some(text.as_str()) } else { None }).unwrap()).collect();
+    let replies: Vec<_> = history.turns.iter().map(|turn| turn.entries.iter().find_map(|entry| if let mercury_engine::Entry::Assistant { text, .. } = entry { Some(text.as_str()) } else { None }).unwrap()).collect();
     assert_eq!(replies, ["Ada here", "Grace saw Ada"]);
     gateway.shutdown().await.unwrap();
     // Reconstruct the durable checkpoint after Ada committed and before Grace
@@ -3356,7 +3362,7 @@ async fn group_round_runs_each_profile_without_desktop_and_deduplicates_retry() 
     let child_id = child["id"].clone();
     child["status"] = json!("queued"); child["generation"] = json!(0);
     child["outcome"] = Value::Null; child["result"] = Value::Null; child["turn_index"] = Value::Null;
-    hermes_engine::restore_conversation(&path, checkpoint).unwrap();
+    mercury_engine::restore_conversation(&path, checkpoint).unwrap();
     let gateway = provider.gateway(&root).await;
     timeout(Duration::from_secs(20), async { loop {
         let record: Value = saved_json(&path);
@@ -3368,7 +3374,7 @@ async fn group_round_runs_each_profile_without_desktop_and_deduplicates_retry() 
     client.ok("session.resume", json!({"session_id":chat.id})).await;
     let retry = client.ok("prompt.submit", request).await;
     assert_eq!(receipt["admission_id"], retry["admission_id"]);
-    let saved: hermes_engine::History = serde_json::from_value(saved_json(&chat.directory)).unwrap();
+    let saved: mercury_engine::History = serde_json::from_value(saved_json(&chat.directory)).unwrap();
     assert_eq!(saved.turns.len(), 2);
     let failed = client.ok("prompt.submit", json!({"session_id":chat.id,"submission_id":"fail-once","text":"fail-group"})).await;
     timeout(Duration::from_secs(20), async { loop {
@@ -3397,7 +3403,7 @@ async fn group_round_runs_each_profile_without_desktop_and_deduplicates_retry() 
 async fn group_round_boundary_replays_and_recovers_by_root_receipt() {
     let provider = Provider::start().await;
     let root = TempDir::new().unwrap();
-    let library = hermes_library::Library::open(root.path()).unwrap();
+    let library = mercury_library::Library::open(root.path()).unwrap();
     let ada = library.create_bot("Ada", "", "Be terse.", "").unwrap();
     let grace = library.create_bot("Grace", "", "Be kind.", "").unwrap();
     let group = library.create_group("Review", &[ada.name, grace.name]).unwrap();
@@ -3419,9 +3425,9 @@ async fn group_round_boundary_replays_and_recovers_by_root_receipt() {
     assert_eq!(settled["payload"]["group_round_id"], submitted["admission_id"]);
     assert_eq!(settled["payload"]["status"], "complete");
 
-    let output = timeout(Duration::from_secs(20), tokio::process::Command::new(env!("CARGO_BIN_EXE_hermes-gateway"))
+    let output = timeout(Duration::from_secs(20), tokio::process::Command::new(env!("CARGO_BIN_EXE_mercury-gateway"))
         .args(["chat", "--url", &gateway.http_url(), "--session", &chat.id, "fail-final-member"])
-        .env("HERMES_DASHBOARD_SESSION_TOKEN", gateway.token())
+        .env("MERCURY_DASHBOARD_SESSION_TOKEN", gateway.token())
         .env("NO_PROXY", "127.0.0.1").env("no_proxy", "127.0.0.1")
         .kill_on_drop(true).output()).await.unwrap().unwrap();
     assert!(!output.status.success());
@@ -3479,7 +3485,7 @@ async fn group_round_boundary_replays_and_recovers_by_root_receipt() {
 async fn interrupted_group_and_cancelled_parked_round_replay_committed_outcomes() {
     let provider = Provider::start().await;
     let root = TempDir::new().unwrap();
-    let library = hermes_library::Library::open(root.path()).unwrap();
+    let library = mercury_library::Library::open(root.path()).unwrap();
     let ada = library.create_bot("Ada", "", "Be terse.", "").unwrap();
     let grace = library.create_bot("Grace", "", "Be kind.", "").unwrap();
     let lin = library.create_bot("Lin", "", "Be direct.", "").unwrap();
@@ -3574,7 +3580,7 @@ async fn interrupted_group_and_cancelled_parked_round_replay_committed_outcomes(
 async fn transient_group_child_claim_failure_retries_to_one_committed_settlement() {
     let provider = Provider::start().await;
     let root = TempDir::new().unwrap();
-    let library = hermes_library::Library::open(root.path()).unwrap();
+    let library = mercury_library::Library::open(root.path()).unwrap();
     let ada = library.create_bot("Ada", "", "", "").unwrap();
     let grace = library.create_bot("Grace", "", "", "").unwrap();
     let group = library.create_group("Review", &[ada.name, grace.name]).unwrap();
@@ -3604,9 +3610,9 @@ async fn transient_group_child_claim_failure_retries_to_one_committed_settlement
     // the queue until the CLI has exited with an actionable error.
     use tokio::io::{AsyncBufReadExt, BufReader};
     let chat_resume = || {
-        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_hermes-gateway"));
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_mercury-gateway"));
         command.args(["chat", "--url", &gateway.http_url(), "--session", &chat.id, "--resume"])
-            .env("HERMES_DASHBOARD_SESSION_TOKEN", gateway.token())
+            .env("MERCURY_DASHBOARD_SESSION_TOKEN", gateway.token())
             .env("NO_PROXY", "127.0.0.1").env("no_proxy", "127.0.0.1")
             .kill_on_drop(true);
         command
@@ -3745,12 +3751,12 @@ async fn transient_group_child_claim_failure_retries_to_one_committed_settlement
 #[cfg(feature = "reliquary")]
 #[tokio::test]
 async fn native_gateway_captures_the_verified_ego_package_and_reviews_identity() {
-    use hermes_engine::settings::ProfileSettings;
-    use hermes_gateway::{
+    use mercury_engine::settings::ProfileSettings;
+    use mercury_gateway::{
         client::{ClientMessage, ClientOptions, GatewayClient},
         owner,
     };
-    use hermes_library::Library;
+    use mercury_library::Library;
     use std::{fs, path::{Path, PathBuf}, sync::Mutex};
 
     let fixture = std::env::var_os("MERCURY_EGO_CAPTURE_FIXTURE").map(PathBuf::from);
@@ -3810,7 +3816,7 @@ async fn native_gateway_captures_the_verified_ego_package_and_reviews_identity()
     let provider = tokio::spawn(async move { axum::serve(address, router).await.unwrap(); });
     let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url, model: "fixture".into(), api_key: String::new() };
 
-    let binary = Path::new(env!("CARGO_BIN_EXE_hermes-gateway"));
+    let binary = Path::new(env!("CARGO_BIN_EXE_mercury-gateway"));
     let gateway = PortableGateway::start(binary, &home, &config).await;
     assert_eq!(gateway.reconcile_memory().await["enrolled"], true);
     let mut chat = gateway.client().await;
@@ -3851,7 +3857,7 @@ async fn native_gateway_captures_the_verified_ego_package_and_reviews_identity()
         assert!(!prompt.contains(absent));
         assert!(!turn_prompt.contains(absent));
     }
-    assert!(prompt.starts_with("You are Hermes, a helpful desktop agent."));
+    assert!(prompt.starts_with("You are Mercury, a helpful desktop agent."));
     assert_eq!(request["messages"][1]["content"], "Earlier conversation sentinel.");
     assert_eq!(request["messages"][2]["content"], "Fixture reply");
     if let Some(path) = std::env::var_os("MERCURY_EGO_CAPTURE_REQUEST") {
@@ -3941,7 +3947,7 @@ async fn native_gateway_captures_the_verified_ego_package_and_reviews_identity()
 }
 
 #[tokio::test]
-async fn hermes_import_rewind_removes_superseded_copies_from_history_and_provider_request() {
+async fn mercury_import_rewind_removes_superseded_copies_from_history_and_provider_request() {
     let root = TempDir::new().unwrap();
     let source_path = root.path().join("state.db");
     let connection = rusqlite::Connection::open(&source_path).unwrap();
@@ -3994,9 +4000,9 @@ async fn hermes_import_rewind_removes_superseded_copies_from_history_and_provide
     drop(connection);
 
     let original_bytes = std::fs::read(&source_path).unwrap();
-    let source = hermes_library::HermesHistory::open(&source_path).unwrap();
-    let library = hermes_library::Library::open(root.path()).unwrap();
-    let imported = library.import_hermes(&source, "rewound", None).unwrap();
+    let source = mercury_library::UpstreamHistory::open(&source_path).unwrap();
+    let library = mercury_library::Library::open(root.path()).unwrap();
+    let imported = library.import_upstream(&source, "rewound", None).unwrap();
 
     let archive: Value =
         serde_json::from_slice(&std::fs::read(&imported.archive_path).unwrap()).unwrap();
@@ -4023,7 +4029,7 @@ async fn hermes_import_rewind_removes_superseded_copies_from_history_and_provide
     let mut client = Client::native(&gateway).await;
     let sid = imported.session.id;
     let resumed = client.ok("session.resume", json!({"session_id":sid})).await;
-    let history: hermes_engine::History =
+    let history: mercury_engine::History =
         serde_json::from_value(resumed["native_history"].clone()).unwrap();
     let prompts: Vec<_> = history.turns.iter().map(|turn| turn.prompt.as_str()).collect();
     assert_eq!(
@@ -4040,7 +4046,7 @@ async fn hermes_import_rewind_removes_superseded_copies_from_history_and_provide
     assert_eq!(imported.imported_messages, prompts.len());
     assert!(history.turns.iter().all(|turn| {
         turn.entries.iter().all(|entry| {
-            !matches!(entry, hermes_engine::Entry::Assistant { text, .. } if text == "Rewound response")
+            !matches!(entry, mercury_engine::Entry::Assistant { text, .. } if text == "Rewound response")
         })
     }));
 
@@ -4098,14 +4104,14 @@ async fn hermes_import_rewind_removes_superseded_copies_from_history_and_provide
 async fn session_export_renders_jsonl_json_and_markdown_and_refuses_unknown_sessions() {
     let provider = Provider::start().await;
     let root = TempDir::new().unwrap();
-    let library = hermes_library::Library::open(root.path()).unwrap();
+    let library = mercury_library::Library::open(root.path()).unwrap();
     let chat = library.create_session(None, Some("Export fixture")).unwrap();
     let secret = format!("sk-live{}", "SECRET1234567890");
     let history = json!({"version":1,"turns":[{"prompt":"Export prompt text sk-liveSECRET1234567890 password=hunter2secret {\"password\":\"jsonsecret99\"} password=\"alpha bravo charlie\"","model":"fixture-model","attachments":[],"entries":[
         {"role":"assistant","text":"Export answer text","calls":[]},
         {"role":"tool","id":"call-export","name":"fixture_tool","approved":true,"result":"tool output text"}
     ],"status":{"state":"complete"}}]});
-    hermes_engine::restore_conversation(&chat.directory, history).unwrap();
+    mercury_engine::restore_conversation(&chat.directory, history).unwrap();
     let gateway = provider.gateway(&root).await;
     let mut client = Client::native(&gateway).await;
     let discovered = client.ok("rpc.discover", json!({})).await;
@@ -4194,13 +4200,13 @@ async fn session_export_renders_jsonl_json_and_markdown_and_refuses_unknown_sess
 async fn session_transcript_and_stats_match_history_and_refuse_unknown_sessions() {
     let provider = Provider::start().await;
     let root = TempDir::new().unwrap();
-    let library = hermes_library::Library::open(root.path()).unwrap();
+    let library = mercury_library::Library::open(root.path()).unwrap();
     let chat = library.create_session(None, Some("Transcript fixture")).unwrap();
     let history = json!({"version":1,"turns":[{"prompt":"Transcript prompt text","model":"fixture-model","attachments":[],"entries":[
         {"role":"assistant","text":"Transcript answer text","calls":[]},
         {"role":"tool","id":"call-transcript","name":"fixture_tool","approved":true,"result":"tool output text"}
     ],"status":{"state":"complete"}}]});
-    hermes_engine::restore_conversation(&chat.directory, history).unwrap();
+    mercury_engine::restore_conversation(&chat.directory, history).unwrap();
     let gateway = provider.gateway(&root).await;
     let mut client = Client::native(&gateway).await;
     let discovered = client.ok("rpc.discover", json!({})).await;

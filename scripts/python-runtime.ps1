@@ -1,4 +1,4 @@
-# Fetch the pinned standalone CPython that hermes-python-host embeds and the Windows package
+# Fetch the pinned standalone CPython that mercury-python-host embeds and the Windows package
 # ships (python-build-standalone, install_only_stripped), verify it, and print python.exe's
 # path. Build with PYO3_PYTHON set to it:  $env:PYO3_PYTHON = ./scripts/python-runtime.ps1
 $ErrorActionPreference = "Stop"

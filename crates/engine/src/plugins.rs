@@ -4,12 +4,12 @@
 //! (README rule 2) and copies the entry's subdir to <root>/plugins/<name>;
 //! its skills join the skill store and its MCP servers (streamable-http or
 //! stdio) are connected for every turn while the plugin is enabled. Python
-//! (`plugin.yaml` + `__init__.py`) plugins run in hermes-python-host, which
+//! (`plugin.yaml` + `__init__.py`) plugins run in mercury-python-host, which
 //! embeds the CPython runtime shipped with the app and implements PluginHost;
 //! their `python_dependencies` are installed (wheels only) into a per-install
-//! package generation in the plugin's data folder. Plugins that import Hermes
-//! internals fall back to the installed Hermes Python agent. The bridge loads them with
-//! Hermes's own PluginManager.
+//! package generation in the plugin's data folder. Plugins that import upstream
+//! internals fall back to the installed Python agent. The bridge loads them with
+//! the upstream PluginManager.
 use crate::mcp::{Mcp, Stdio};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -331,13 +331,13 @@ fn check_update_source(list: &[Installed], name: &str, pin: &PluginSource, expec
 }
 
 fn install_python_dependencies(target: &Path, requirements: &[String]) -> Result<()> {
-    let host = python_host().context("This plugin needs Python packages, and this build of Hermes has no Python runtime")?;
+    let host = python_host().context("This plugin needs Python packages, and this build of Mercury has no Python runtime")?;
     let output = Command::new(host)
         .arg("install")
         .arg(target)
         .args(requirements)
         .output()
-        .context("Could not start hermes-python-host")?;
+        .context("Could not start mercury-python-host")?;
     if !output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -370,8 +370,8 @@ fn install_checkout(
     fs::create_dir_all(&data)?;
     let staged = if package.servers.contains_key("python") {
         ensure!(
-            python_host().is_some() || python_hermes().is_some(),
-            "This build has no Python runtime for Hermes plugins"
+            python_host().is_some() || upstream_python().is_some(),
+            "This build has no Python runtime for upstream plugins"
         );
         let staged = python_packages::stage(&data)?;
         if !package.python_dependencies.is_empty() {
@@ -977,27 +977,27 @@ enum Server { Http { url: String, headers: Vec<(String, String)> }, Stdio { comm
 
 const BRIDGE: &str = include_str!("../assets/python_plugin_bridge.py");
 
-/// hermes-python-host, next to the running executable (Hermes.app/Contents/MacOS, the Linux
+/// mercury-python-host, next to the running executable (Mercury.app/Contents/MacOS, the Linux
 /// bin directory, the Windows install folder); for tests, the profile directory above the
 /// test binary (target/debug/deps/, or target/debug/build/<crate>/<hash>/out/). An explicit
-/// `HERMES_PYTHON_HOST` wins, so a test copy can point at the workspace's built host.
+/// `MERCURY_PYTHON_HOST` wins, so a test copy can point at the workspace's built host.
 pub fn python_host() -> Option<PathBuf> {
-    if let Some(configured) = std::env::var_os("HERMES_PYTHON_HOST") {
+    if let Some(configured) = crate::environment::var_os("MERCURY_PYTHON_HOST") {
         let configured = PathBuf::from(configured);
         if configured.is_file() {
             return Some(configured);
         }
     }
     let exe = std::env::current_exe().ok()?;
-    let name = format!("hermes-python-host{}", std::env::consts::EXE_SUFFIX);
+    let name = format!("mercury-python-host{}", std::env::consts::EXE_SUFFIX);
     let depth = if cfg!(debug_assertions) { 5 } else { 1 };
     exe.ancestors().skip(1).take(depth).map(|dir| dir.join(&name)).find(|p| p.is_file())
 }
 
-/// The installed Hermes Python agent: (interpreter, hermes-agent checkout). The `hermes`
+/// The installed upstream Python agent: (interpreter, hermes-agent checkout). The `hermes`
 /// launcher on PATH names both (`exec <python> -I -c '... sys.path.insert(0, <root>)'`),
 /// possibly behind one `exec <launcher> "$@"` hop.
-pub fn python_hermes() -> Option<(PathBuf, PathBuf)> {
+pub fn upstream_python() -> Option<(PathBuf, PathBuf)> {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
     let mut candidates: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).map(|d| d.join("hermes")).collect()).unwrap_or_default();
     if let Some(home) = &home { candidates.push(home.join(".local/bin/hermes")); }
@@ -1076,10 +1076,8 @@ fn desktop_package(root: &Path, yaml: &str) -> Result<Package> {
     let label = Some(yaml_field(yaml, "label")).filter(|label| !label.trim().is_empty()).unwrap_or_else(|| name.clone());
     if !parts.has_page() {
         let needs: Vec<&str> = parts.unsupported.iter().map(String::as_str).collect();
-        bail!(
-            "{label} is a Hermes Desktop plugin that adds {} to the app, which Mercury cannot show yet. Nothing was installed",
-            if needs.is_empty() { "nothing Mercury can show as a page".to_owned() } else { needs.join(", ") }
-        );
+        ensure!(!needs.is_empty(), "{label} has no desktop page for Mercury to display. Nothing was installed");
+        bail!("{label} requires unsupported desktop areas ({}). Nothing was installed", needs.join(", "));
     }
     Ok(Package {
         name,
@@ -1306,17 +1304,23 @@ fn bridge_env(plugin_root: &Path, data: &Path, config_env: &[(String, String)], 
 /// The installed-agent compatibility path serves legacy tools.
 async fn connect_python_bridge(plugin_root: &Path, data: &Path, packages: &Path, config_env: &[(String, String)], profile: (&Path, &str), prefix: &str, admission: PluginAdmission) -> Result<Mcp> {
     let env = bridge_env(plugin_root, data, config_env, profile);
-    let (python, agent) = python_hermes().context("The installed Hermes agent is unavailable")?;
+    let (python, agent) = upstream_python().context("The installed upstream agent is unavailable")?;
     let bridge = data.join("python_plugin_bridge.py");
     if fs::read_to_string(&bridge).ok().as_deref() != Some(BRIDGE) { fs::create_dir_all(data)?; fs::write(&bridge, BRIDGE)?; }
     let args = vec!["-I".to_owned(), "-B".to_owned(), bridge.to_string_lossy().into_owned(), agent.to_string_lossy().into_owned(), plugin_root.to_string_lossy().into_owned(), packages.to_string_lossy().into_owned()];
     Mcp::connect_installed_stdio(Stdio { command: python.to_string_lossy().into_owned(), args, env, cwd: plugin_root.to_path_buf() }, prefix, admission).await
-        .context("Installed Hermes agent tool bridge failed")
+        .context("Installed upstream agent tool bridge failed")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_package_the_host_cannot_receive_fails_the_install() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(install_python_dependencies(dir.path(), &["invalid\0package".into()]).is_err());
+    }
 
     #[test]
     fn the_legacy_bridge_runs_in_the_profile_that_opened_it() {
@@ -1726,7 +1730,7 @@ def register(ctx):
         assert!(!text.contains("fixture-value") && text.contains("loud"), "{text}");
         assert_eq!(Value::Object(config(root.path(), "kit")), values);
         // A secret that cannot be opened is not lost when another setting is saved.
-        let damaged = text.replace("hermes-sealed:1:", "hermes-sealed:1:AAAA");
+        let damaged = text.replace("mercury-sealed:1:", "mercury-sealed:1:AAAA");
         fs::write(config_path(root.path(), "kit"), &damaged).unwrap();
         assert!(!config(root.path(), "kit").contains_key("api_key"));
         set_config(root.path(), "kit", serde_json::json!({"volume":"quiet"}).as_object().unwrap(), None).unwrap();
@@ -1766,10 +1770,10 @@ def register(ctx):
         })]).unwrap();
     }
 
-    /// Runs in the app's own embedded Python (hermes-python-host, built by `cargo test --workspace`).
+    /// Runs in the app's own embedded Python (mercury-python-host, built by `cargo test --workspace`).
     #[tokio::test]
     async fn a_python_plugin_runs_in_the_built_in_python_with_its_hooks() {
-        assert!(python_host().is_some(), "build hermes-python-host first (cargo test --workspace builds it)");
+        assert!(python_host().is_some(), "build mercury-python-host first (cargo test --workspace builds it)");
         let root = tempfile::tempdir().unwrap();
         shout_plugin(root.path(), SHOUT);
         let data = root.path().join("plugin-data/shout");
@@ -1804,7 +1808,7 @@ def register(ctx):
     /// the client instead of exiting, so the reason reaches `plugins.list` as the plugin's issue.
     #[tokio::test]
     async fn a_python_plugin_that_needs_an_unavailable_interface_reports_why() {
-        assert!(python_host().is_some(), "build hermes-python-host first (cargo test --workspace builds it)");
+        assert!(python_host().is_some(), "build mercury-python-host first (cargo test --workspace builds it)");
         let root = tempfile::tempdir().unwrap();
         shout_plugin(root.path(), "from agent.browser import Browse\n\ndef register(ctx):\n    pass\n");
         let runtime = PluginRuntime::new(root.path().to_path_buf(), None);
@@ -1906,25 +1910,25 @@ def register(ctx):
     /// Network (PyPI): `cargo test -- --ignored python_dependencies_install`
     #[test] #[ignore = "installs a package from PyPI"]
     fn python_dependencies_install_into_the_plugin_data_folder() {
-        let host = python_host().expect("build hermes-python-host first");
+        let host = python_host().expect("build mercury-python-host first");
         let data = tempfile::tempdir().unwrap();
         let out = Command::new(host).arg("install").arg(data.path().join(python_packages::LEGACY)).arg("six==1.17.0").output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         assert!(data.path().join(python_packages::LEGACY).join("six.py").is_file());
     }
 
-    /// A plugin that imports Hermes internals falls back to the installed Hermes Python agent.
+    /// A plugin that imports upstream internals falls back to the installed upstream Python agent.
     /// Needs that agent on this machine: `cargo test -- --ignored python_plugin`
-    #[tokio::test] #[ignore = "needs the Hermes Python agent installed on this machine"]
-    async fn a_python_plugin_that_imports_hermes_runs_through_the_installed_hermes() {
-        assert!(python_hermes().is_some(), "no Hermes Python agent found");
+    #[tokio::test] #[ignore = "needs the upstream Python agent installed on this machine"]
+    async fn a_plugin_importing_upstream_internals_runs_through_the_installed_python_agent() {
+        assert!(upstream_python().is_some(), "no upstream Python agent found");
         let root = tempfile::tempdir().unwrap();
         let pkg = root.path().join("plugins/shout");
         fs::create_dir_all(&pkg).unwrap();
         fs::write(pkg.join("plugin.yaml"), "name: shout\nversion: 1.0.0\ndescription: Shouts\n").unwrap();
         fs::write(pkg.join("__init__.py"), r#"
 import json
-from hermes_constants import get_hermes_home  # Hermes internals: not in the built-in Python
+from hermes_constants import get_hermes_home  # upstream internals: not in the built-in Python
 
 def _shout(args, **_):
     return json.dumps({"text": str(args.get("text", "")).upper() + "!"})

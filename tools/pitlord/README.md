@@ -13,6 +13,23 @@ python -B scripts/test_standards.py
 
 The check reads Cargo metadata without building or downloading dependencies. It checks production and build edges across declared targets and features. Tests may depend on fixtures at other boundaries. A crate split passes when the production dependency paths respect the same roles. A report includes the shortest forbidden path, including any intervening crate.
 
+## Mercury naming
+
+With the pinned Pitlord executable on PATH, run these checks from the repo root.
+
+~~~sh
+python -B scripts/test_standards.py Naming
+python -B scripts/check_semantic_architecture.py --naming-only
+~~~
+
+The [naming rules](naming.json) check tracked file and directory names and non-Markdown text. Stage new and renamed paths before running locally. The wrapper builds a temporary tree from the working copies of Git-tracked files, keeping build outputs outside Pitlord's scan. It masks only [registered literals](naming-exceptions.json). Each entry needs an exact repo-relative path, case-sensitive literal, positive count, reason and removal condition. Longer literals match first. Include enough context to distinguish a required compatibility value from a new product name. Counts must match exactly, including after deleting an alias.
+
+~~~json
+{"path":"fixtures/stock.txt","literal":"HERMES_HOME","count":1,"reason":"Stock CLI configuration","remove_when":"Stock CLI retires this key"}
+~~~
+
+The [rename rollout](../../docs/mercury-rename-plan.md) started with a naming-only baseline. Both gates now run without a baseline. New paths, case variations and changed occurrences require review even when a file already contains an exception.
+
 ## Rust source boundaries
 
 [Policy](policy.json) composes the shared adoption rules with [Mercury's source rules](semantic.json). File ownership follows the source roots. The gateway assembly includes the CLI, bundled registration and its integration tests. The gateway core contains the profile owner and shared messaging behavior. Stock adapters, the Reliquary adapter and shared Telegram transport have distinct responsibilities. The CLIProxyAPI provider and its launchers have separate ownership areas. The launcher crate assembles gateway and desktop binaries with the provider. Stock messaging adapters stay independent of both. New shared support files under `crates/` are covered when they are outside the named roles.

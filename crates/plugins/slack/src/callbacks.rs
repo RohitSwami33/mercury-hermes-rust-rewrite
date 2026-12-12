@@ -1,5 +1,5 @@
 use crate::{Connection, api::Failure, intake};
-use hermes_gateway_core::messaging::{
+use mercury_gateway_core::messaging::{
     GatewayError, InboundEvent, Ingress, InvocationOutcome, RequesterInvocation, Room, Sender,
     format_cpa_report,
     runtime::{blocking, db, now},
@@ -134,7 +134,7 @@ async fn store(ingress: &Ingress, callback: Callback) -> Result<(), GatewayError
     let scope = ingress.clone();
     blocking(move || {
         let json = serde_json::to_string(&callback).map_err(|_| GatewayError::Invalid)?;
-        let opaque = db(hermes_engine::secret::seal(scope.root(), &json))?;
+        let opaque = db(mercury_engine::secret::seal(scope.root(), &json))?;
         scope.checked(true, |_| db(scope.storage().write(|tx| {
             tx.execute(
                 "INSERT OR IGNORE INTO messaging_slack_callbacks VALUES(?1,?2,?3,?4,?5,'pending')",
@@ -180,7 +180,7 @@ pub(crate) async fn resume(connection: &Connection, ingress: &Ingress, cancel: &
         return;
     };
     for (event, sealed) in rows {
-        let parsed = hermes_engine::secret::unseal(&sealed)
+        let parsed = mercury_engine::secret::unseal(&sealed)
             .and_then(|plain| Ok(serde_json::from_str::<Callback>(&plain)?));
         let outcome = match parsed {
             Ok(callback) if callback.source.target().0 == event => {

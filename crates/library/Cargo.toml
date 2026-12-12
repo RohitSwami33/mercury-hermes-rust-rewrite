@@ -1,12 +1,12 @@
 [package]
-name = "hermes-library"
+name = "mercury-library"
 version.workspace = true
 edition.workspace = true
 publish = false
 
 [dependencies]
 anyhow.workspace = true
-hermes-engine = { path = "../engine" }
+mercury-engine = { path = "../engine" }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 flate2 = "1"
 fs2 = "0.4"
