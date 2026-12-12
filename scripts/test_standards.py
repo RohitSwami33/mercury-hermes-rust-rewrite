@@ -15,46 +15,6 @@ from check_crate_boundaries import check, read_metadata
 from check_semantic_architecture import ROOT, check_naming
 
 
-class MutationDiff(unittest.TestCase):
-    def test_inline_native_code_is_routed_once_to_its_own_runner(self):
-        import re
-        shards = runpy.run_path(str(ROOT / "scripts/mercury-mutation-diff.py"))["shards"]
-        source = 'fn common() {}\n' + ''.join(
-            f'#[cfg(target_os = "{os}")]\nmod keychain {{\n    fn read() {{}}\n}}\n'
-            for os in ("linux", "macos", "windows"))
-        path = "crates/desktop/src/vault.rs"
-        mutations = [dict(file=path, name=f"{path}:{n}:4: replace", span={"start": {"line": n}})
-                     for n in (1, 4, 8, 12)]
-        with patch.object(Path, "read_text", return_value=source):
-            jobs = shards(mutations)
-        for mutant, group in zip(mutations, ("shared", "linux", "macos", "windows")):
-            self.assertEqual([j["group"] for j in jobs
-                              if bool(re.match(j["pattern"], mutant["name"])) == (j["filter"] == "--re")], [group])
-
-    def test_only_pure_rust_identifier_renames_are_omitted(self):
-        rules = runpy.run_path(str(ROOT / "scripts/mercury-mutation-diff.py"))
-        old = rules["OLD"]
-        identifier = old.lower() + b"_engine::"
-        header = b"diff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\n"
-        pure = b"@@ -1 +1 @@\n-use " + identifier + b"Config;\n+use mercury_engine::Config;\n"
-        mixed = b"@@ -8 +8 @@\n-" + identifier + b"load(1)\n+mercury_engine::load(2)\n"
-        literal = b'@@ -11 +11 @@\n-"' + old + b'"\n+"Mercury"\n'
-        add = b"@@ -13,0 +14 @@\n+run();\n"
-        filtered = rules["filtered"]
-        self.assertEqual(b"".join(filtered(header + pure)), b"")
-        self.assertTrue(rules["mechanical"](b"    // Show " + old, b"    // Show Mercury"))
-        self.assertFalse(rules["mechanical"](b'const LABEL: &str = "' + old + b'";', b'const LABEL: &str = "Mercury";'))
-        edited = b'@@ -7,0 +8,1 @@\n+mercury_engine::load(2)\n@@ -10,0 +11,1 @@\n+"Mercury"\n'
-        self.assertEqual(b"".join(filtered(header + pure + mixed + literal + add)), header + edited + add)
-        deletion = b"@@ -3,2 +3 @@\n-check();\n-run();\n+run(2);\n"
-        self.assertEqual(b"".join(filtered(header + deletion)), header + deletion)
-        branch = b"@@ -1 +1,2 @@\n-if ok { run(); }\n+prepare();\n+run();\n"
-        self.assertEqual(b"".join(filtered(header + branch)), header + branch)
-        self.assertFalse(rules["mechanical"](b"<h1>" + old + b"</h1>", b"<h1>Mercury</h1>"))
-        growing = b"@@ -8,2 +8,3 @@\n-" + identifier + b"load()\n-run()\n+mercury_engine::load()\n+run()?;\n+Ok(())\n"
-        self.assertEqual(b"".join(filtered(header + growing)), header + b"@@ -8,0 +9,2 @@\n+run()?;\n+Ok(())\n")
-
-
 class GlibBackport(unittest.TestCase):
     def test_only_the_pinned_source_gets_the_exception(self):
         audit = runpy.run_path(str(ROOT / "scripts/audit-glib-backport.py"))

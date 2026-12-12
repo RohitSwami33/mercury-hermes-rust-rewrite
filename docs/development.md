@@ -57,7 +57,11 @@ The Build workflow passes the repository variable `MERCURY_GOOGLE_DESKTOP_CLIENT
 
 ## Cut a named release
 
-Bump `version` in `Cargo.toml` and `CFBundleShortVersionString` in `packaging/macos/Info.plist`, write `releases/v<version>.md` (its first line, `# <name>`, becomes the release title and the rest its notes), and merge. Then tag the merge commit `v<version>` and push the tag: the [Build workflow](../.github/workflows/build.yml) builds every package and publishes the release. A tag without a notes file gets GitHub's generated notes. The updater orders `v<version>` before that version's `-main.<run>` builds, so tag right after the bump merges.
+Update the workspace version in `Cargo.toml`, the workspace packages in `Cargo.lock` and `CFBundleShortVersionString` in `packaging/macos/Info.plist`. Verify the lockfile with `cargo metadata --locked --format-version 1`. Keep the Linux upgrade fixture on the previous version.
+
+Put the release title on the first line of `releases/v<version>.md` as `# <name>` and the release notes below it. A tag without a notes file gets GitHub's generated notes. The [Build workflow](../.github/workflows/build.yml) uses the full Rust diff against the merge commit's first parent. A version-only PR with no Rust changes produces an empty mutation matrix. The platform builds and other required checks still run.
+
+After the version PR merges, tag its merge commit `v<version>` and push the tag to build and publish the packages. The updater orders `v<version>` before that version's `-main.<run>` builds, so tag right after the bump merges.
 
 ## Refresh the desktop guide captures
 

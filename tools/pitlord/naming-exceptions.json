@@ -366,7 +366,6 @@
   {"path": "packaging/windows/mercury.iss", "literal": "hermes-python-host.exe", "count": 1, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
   {"path": "scripts/audit-glib-backport.py", "literal": "https://github.com/Lokee86/hermes-rust-rewrite.git", "count": 1, "reason": "Reviewed external glib 0.18.5 Git backport", "remove_when": "Identical neutral source is verified or GTK no longer requires this backport"},
   {"path": "scripts/compare_composer_classifiers.py", "literal": "hermes-agent", "count": 1, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
-  {"path": "scripts/mercury-mutation-diff.py", "literal": "OLD = b\"Hermes\"", "count": 1, "reason": "PR 396 Rust identifier comparison", "remove_when": "PR 396 merges"},
   {"path": "scripts/package-linux.sh", "literal": "\" Hermes", "count": 1, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
   {"path": "scripts/package-linux.sh", "literal": "/Hermes\"", "count": 1, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
   {"path": "scripts/package-linux.sh", "literal": "Hermes-linux-$(uname -m).tar.gz", "count": 1, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},

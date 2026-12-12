@@ -5425,7 +5425,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-cliproxyapi-launcher"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "mercury-cliproxyapi-plugin",
@@ -5439,7 +5439,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-cliproxyapi-plugin"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -5468,7 +5468,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-desktop"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -5531,7 +5531,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-discord-plugin"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -5561,7 +5561,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-engine"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -5606,7 +5606,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-gateway"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -5635,7 +5635,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-gateway-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -5681,7 +5681,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-library"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5702,7 +5702,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-native-speech"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -5715,7 +5715,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-python-host"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "libc",
  "pyo3",
@@ -5726,7 +5726,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-reliquary-plugin"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -5745,7 +5745,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-slack-plugin"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -5768,7 +5768,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-teams-plugin"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "reliquary-governance",
@@ -5777,7 +5777,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-telegram"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "fs2",
  "futures-util",
@@ -5795,7 +5795,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-telegram-plugin"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -5817,7 +5817,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-warlock-tools"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "process-wrap",
@@ -5830,7 +5830,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-whatsapp-plugin"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "axum",
