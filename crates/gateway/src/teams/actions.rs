@@ -243,7 +243,16 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         // `skills.manage` shares the curator/review treatment: its local
         // halves read the catalog, but no member capability covers them.
         "skills.manage" => on(UnscopedProfile, &[]),
-        "mcp.servers.list" | "mcp.servers.status" | "mcp.servers.test" => on(Profile, &["discover_mcp_servers"]),
+        "mcp.catalog" | "mcp.servers.list" | "mcp.servers.status" | "mcp.servers.test" => {
+            on(Profile, &["discover_mcp_servers"])
+        }
+        // MCP write verbs mutate the profile server store and sealed
+        // credentials and are PRIVATE-listed for the private profile
+        // client; no member capability names them, like the
+        // `plugins.manage` mutations above.
+        "mcp.servers.add" | "mcp.servers.remove" | "mcp.servers.set_api_key" => {
+            on(UnscopedProfile, &[])
+        }
         "memory.providers" => on(Profile, &["discover_memory_providers"]),
         "reload.env" => on(Profile, &["reload_env"]),
         "reload.mcp" => on(Profile, &["reload_mcp"]),
@@ -403,6 +412,15 @@ mod tests {
             classify("skills.manage", &json!({"action":"list"})).unwrap().target,
             Target::UnscopedProfile
         );
+        assert_eq!(
+            classify("mcp.catalog", &json!({})).unwrap().actions,
+            &["discover_mcp_servers"]
+        );
+        for write in ["mcp.servers.add", "mcp.servers.remove", "mcp.servers.set_api_key"] {
+            let operation = classify(write, &json!({})).unwrap();
+            assert_eq!(operation.target, Target::UnscopedProfile, "{write}");
+            assert!(operation.actions.is_empty(), "{write}");
+        }
         assert_eq!(
             classify("cron.recover", &json!({"job_id":"j","request_id":"r"})).unwrap().actions,
             &["view_routines"]

@@ -242,7 +242,7 @@ pub(crate) mod test_serial {
     /// reads it too. Take this lock before any env guard so the guard
     /// restores the variable before the lock releases. Sync tests use
     /// `blocking_lock`; async tests use `lock().await`.
-    pub(crate) static HERMES_HOME_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    pub(crate) static MERCURY_HOME_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 }
 
 #[cfg(test)]

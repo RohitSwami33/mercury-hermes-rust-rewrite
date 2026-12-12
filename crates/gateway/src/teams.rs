@@ -1107,7 +1107,7 @@ mod tests {
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 200);
+        assert_eq!(methods.len(), 207);
         assert!(!member_profile_read("profiles.configure"));
         assert!(member_profile_read("spawn_tree.list"));
         assert!(member_profile_read("spawn_tree.load"));
@@ -1173,6 +1173,27 @@ mod tests {
             assert!(!member_session_effect(method, &json!({})), "{method}");
             assert!(crate::permissions::operation(method).is_none(), "{method}");
         }
+        // MCP write verbs likewise stay native-only: they mutate the
+        // profile server store and sealed credentials, are PRIVATE-listed
+        // for the private profile client, and no member capability names
+        // them, so members get neither discovery nor access.
+        for method in ["mcp.servers.add", "mcp.servers.remove", "mcp.servers.set_api_key"] {
+            assert_eq!(
+                actions::classify(method, &json!({})).map(|operation| operation.target),
+                Ok(Target::UnscopedProfile),
+                "{method}"
+            );
+            assert!(!member_profile_read(method), "{method}");
+            assert!(!member_session_effect(method, &json!({})), "{method}");
+        }
+        // `mcp.catalog` rides the same discovery capability as the other
+        // MCP reads; like them it is not a member profile read, so members
+        // get neither discovery nor access to any MCP door.
+        assert_eq!(
+            actions::classify("mcp.catalog", &json!({})).unwrap(),
+            actions::Operation { target: Target::Profile, actions: &["discover_mcp_servers"] }
+        );
+        assert!(!member_profile_read("mcp.catalog"));
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn teams_revocation_fences_a_stalled_result_before_transcript_publication() {

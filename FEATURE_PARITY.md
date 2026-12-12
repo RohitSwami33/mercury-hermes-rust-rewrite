@@ -60,9 +60,9 @@ Where Iced differs from the browser the port adjusts rather than drops:
 
 ## Gateway contract inventory
 
-The pinned stock Hermes v0.23.5 OpenRPC describes **265** regular methods and **54** native methods, with **25** shared names and **294** unique names. Mercury advertises **217** static methods, including **109** names from the stock contract and **26** further native-only names (135 of the 294 unique pinned names; the other 82 are Mercury-only). A shared name establishes dispatch coverage. Stock request schemas, result shapes, and side effects require separate verification. [Pinned OpenRPC contract](https://github.com/NousResearch/hermes-agent/blob/a428f5344f777ccafe389c79d5b09384abef1437/apps/shared/src/gateway-contract.openrpc.json) · [Advertised gateway methods](crates/gateway/src/lib.rs) · [Parity report](API_PARITY_REPORT.md#advertised-methods)
+The pinned stock Hermes v0.23.5 OpenRPC describes **265** regular methods and **54** native methods, with **25** shared names and **294** unique names. Mercury advertises **224** static methods, including **116** names from the stock contract and **26** further native-only names (142 of the 294 unique pinned names; the other 82 are Mercury-only). A shared name establishes dispatch coverage. Stock request schemas, result shapes, and side effects require separate verification. [Pinned OpenRPC contract](https://github.com/NousResearch/hermes-agent/blob/a428f5344f777ccafe389c79d5b09384abef1437/apps/shared/src/gateway-contract.openrpc.json) · [Advertised gateway methods](crates/gateway/src/lib.rs) · [Parity report](API_PARITY_REPORT.md#advertised-methods)
 
-Mercury's MCP servers are not a `config.yaml mcp_servers` map: the profile connector is one sealed-token HTTP endpoint in `mcp-endpoint.json` (surfaced as `mcp`), and plugin servers come from installed plugin manifests, so `mcp.servers.add` and `mcp.servers.remove` have no safe multi-server store to edit yet and stay outstanding. `mcp.servers.status` reports configured state only because Mercury connects per turn and holds no persistent connection; `mcp.servers.test` cold-probes the profile connector with a real handshake.
+Mercury's MCP servers are not a `config.yaml mcp_servers` map: the profile connector is a named-server store in `mcp-servers.json` (one sealed-token HTTP endpoint per named server, with the legacy `mcp-endpoint.json` migrated in as the default `mcp` server), and plugin servers come from installed plugin manifests, so `mcp.servers.add` and `mcp.servers.remove` edit that store and `mcp.servers.set_api_key` rotates a server's sealed key. `mcp.servers.status` reports configured state only because Mercury connects per turn and holds no persistent connection; `mcp.servers.test` cold-probes the profile connector with a real handshake.
 
 | Published namespace | Advertised names in Mercury | Outstanding published names |
 | --- | --- | --- |
@@ -98,7 +98,7 @@ Mercury's MCP servers are not a `config.yaml mcp_servers` map: the profile conne
 | learning | — | `learning.delete`, `learning.detail`, `learning.edit`, `learning.frames` |
 | llm | `llm.oneshot` | — |
 | machine | — | `machine.facts` |
-| mcp | `mcp.servers.list`, `mcp.servers.status`, `mcp.servers.test` | `mcp.catalog`, `mcp.servers.add`, `mcp.servers.oauth.callback`, `mcp.servers.oauth.cancel`, `mcp.servers.oauth.poll`, `mcp.servers.oauth.start`, `mcp.servers.remove`, `mcp.servers.set_api_key` |
+| mcp | `mcp.catalog`, `mcp.servers.add`, `mcp.servers.list`, `mcp.servers.remove`, `mcp.servers.set_api_key`, `mcp.servers.status`, `mcp.servers.test` | `mcp.servers.oauth.callback`, `mcp.servers.oauth.cancel`, `mcp.servers.oauth.poll`, `mcp.servers.oauth.start` |
 | message | — | `message.react` |
 | model | `model.options` | `model.disconnect`, `model.save_key` |
 | onboarding | — | `onboarding.set_run`, `onboarding.skip`, `onboarding.start`, `onboarding.state` |
