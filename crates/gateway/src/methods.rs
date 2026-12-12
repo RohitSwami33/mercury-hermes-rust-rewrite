@@ -118,6 +118,8 @@ pub(super) const METHODS: &[&str] = &[
     "subagent.interrupt",
     "subagent.list",
     "subagent.roster",
+    "subagent.steer",
+    "subagent.tail",
     "system.battery",
     "tools.configure",
     "tools.list",

@@ -30,6 +30,10 @@ struct Ledger {
 struct State {
     records: BTreeMap<String, Progress>,
     cancellations: BTreeMap<String, CancellationToken>,
+    /// Live steer channels keyed by exact task ID, registered by the
+    /// child runner for the span of the child's turn and removed when
+    /// it settles. A row without an entry is not accepting a steer.
+    steer_senders: BTreeMap<String, async_channel::Sender<crate::TurnCorrection>>,
     running: BTreeSet<String>,
     closed: bool,
     /// The spawn-pause flag and its wakeup, held behind an `Arc` so a
@@ -194,6 +198,57 @@ impl DelegationControls {
         }
     }
 
+    /// Register the steer channel for one child's live turn. The child
+    /// runner calls this before the turn starts and
+    /// `unregister_steer_sender` when it settles.
+    pub fn register_steer_sender(
+        &self,
+        id: &str,
+        sender: async_channel::Sender<crate::TurnCorrection>,
+    ) {
+        self.0
+            .state
+            .lock()
+            .unwrap()
+            .steer_senders
+            .insert(id.to_owned(), sender);
+    }
+
+    pub fn unregister_steer_sender(&self, id: &str) {
+        self.0.state.lock().unwrap().steer_senders.remove(id);
+    }
+
+    /// Whether this ledger's row for `id` is running with a live steer
+    /// channel registered.
+    pub fn accepting_steer(&self, id: &str) -> bool {
+        let state = self.0.state.lock().unwrap();
+        state.steer_senders.contains_key(id)
+            && state
+                .records
+                .get(id)
+                .is_some_and(|row| row.status == "running")
+    }
+
+    /// Deliver one steering message to the running child named by exact
+    /// task ID in this ledger. Returns false — delivering nothing —
+    /// when the ID is unknown here (including a delegation ID, which
+    /// names several children), the child is not running, no channel
+    /// is registered, or the channel is full or closed.
+    pub fn steer(&self, id: &str, text: String) -> bool {
+        let state = self.0.state.lock().unwrap();
+        if !state
+            .records
+            .get(id)
+            .is_some_and(|row| row.status == "running")
+        {
+            return false;
+        }
+        let Some(sender) = state.steer_senders.get(id) else {
+            return false;
+        };
+        sender.try_send(crate::TurnCorrection::Steer(text)).is_ok()
+    }
+
     pub fn interrupt_all(&self) {
         self.0.state.lock().unwrap().closed = true;
         if let Err(error) = self.cancel(None) {
@@ -312,6 +367,7 @@ impl DelegationControls {
         progress.current_tool = None;
         progress.updated_at = super::now();
         state.cancellations.remove(&progress.id);
+        state.steer_senders.remove(&progress.id);
         state.running.remove(&progress.id);
         let id = progress.id.clone();
         state.records.insert(id.clone(), progress.clone());
@@ -398,6 +454,47 @@ fn shutting_down_cancels_queued_work_and_prevents_new_work() {
         ..Default::default()
     };
     assert!(controls.enqueue(&[late], &parent).is_err());
+}
+
+#[tokio::test]
+async fn steering_reaches_only_a_running_child_in_this_ledger() {
+    let directory = tempfile::tempdir().unwrap();
+    let controls = DelegationControls::open(directory.path()).unwrap();
+    let task = |id: &str| Progress {
+        id: id.into(),
+        role: "default".into(),
+        status: "queued".into(),
+        ..Default::default()
+    };
+    let (mut running, queued) = (task("running"), task("queued"));
+    let tokens = controls
+        .enqueue(&[running.clone(), queued.clone()], &CancellationToken::new())
+        .unwrap();
+    assert!(tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        controls.start(&mut running, 2, &tokens[0])
+    )
+    .await
+    .unwrap()
+    .unwrap());
+    let (tx, rx) = async_channel::bounded(4);
+    controls.register_steer_sender("running", tx.clone());
+    controls.register_steer_sender("queued", tx);
+    assert!(controls.accepting_steer("running"));
+    assert!(!controls.accepting_steer("queued"));
+    assert!(controls.steer("running", "focus on tests".into()));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(crate::TurnCorrection::Steer(ref text)) if text == "focus on tests"
+    ));
+    // Queued, unknown, and non-task ids deliver nothing anywhere.
+    assert!(!controls.steer("queued", "too early".into()));
+    assert!(!controls.steer("missing", "nobody".into()));
+    assert!(rx.try_recv().is_err());
+    running.status = "completed".into();
+    controls.finish(running).unwrap();
+    assert!(!controls.accepting_steer("running"));
+    assert!(!controls.steer("running", "too late".into()));
 }
 
 #[tokio::test]

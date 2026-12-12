@@ -17,7 +17,7 @@ fn optional_text(value: &str) -> Value {
 }
 
 /// The published `SubagentSnapshot` projection of one live ledger row.
-fn subagent_snapshot(row: &Progress) -> Value {
+fn subagent_snapshot(row: &Progress, accepting_steer: bool) -> Value {
     json!({
         "subagent_id": row.id,
         "parent_id": Value::Null,
@@ -29,7 +29,7 @@ fn subagent_snapshot(row: &Progress) -> Value {
         "status": snapshot_status(&row.status),
         "tool_count": row.tool_count,
         "last_tool": row.current_tool,
-        "accepting_steer": false,
+        "accepting_steer": accepting_steer,
         "child_session_id": Value::Null,
     })
 }
@@ -94,7 +94,11 @@ impl Shared {
             }
         }
         let rows = session.delegations.list(None);
-        let subagents: Vec<_> = rows.iter().filter(|row| is_live(&row.status)).map(subagent_snapshot).collect();
+        let subagents: Vec<_> = rows
+            .iter()
+            .filter(|row| is_live(&row.status))
+            .map(|row| subagent_snapshot(row, session.delegations.accepting_steer(&row.id)))
+            .collect();
         let mut delegations: Vec<&Progress> = rows
             .iter()
             .filter(|row| matches!(row.status.as_str(), "failed" | "interrupted"))
@@ -128,6 +132,130 @@ impl Shared {
             .cancel(Some(&subagent_id))
             .map_err(RpcError::internal)?;
         Ok(json!({"found": cancelled > 0, "subagent_id": subagent_id}))
+    }
+
+    /// `subagent.steer`: deliver one steering message to a running child
+    /// owned by the caller's attached session, through the child's live
+    /// correction channel. Fails closed: an unknown or foreign subagent
+    /// id is `not_found`, and a child that is not accepting a steer is
+    /// refused. Nothing is ever broadcast to other children.
+    pub(super) async fn subagent_steer(&self, params: &Value, peer: &Peer) -> RpcResult {
+        let _profile = optional_string(params, "profile")?;
+        let subagent_id = required_string(params, "subagent_id")?.trim();
+        if subagent_id.is_empty() {
+            return Err(RpcError::invalid("subagent_id required"));
+        }
+        let subagent_id = subagent_id.to_owned();
+        let text = required_string(params, "text")?;
+        if text.trim().is_empty() || text.len() > MAX_PROMPT_BYTES {
+            return Err(RpcError::invalid(
+                "Enter a steering message within the prompt limit",
+            ));
+        }
+        let text = text.to_owned();
+        let session = self.attached(params, peer).await?;
+        if peer.member.is_some() || peer.grant().is_some() {
+            let summary = lock(&session.summary).clone();
+            if !self.caller_may_see(peer, &summary.id, &summary) {
+                return Err(teams::denied());
+            }
+        }
+        let known = session
+            .delegations
+            .list(Some(&subagent_id))
+            .iter()
+            .any(|row| row.id == subagent_id);
+        if !known {
+            return Err(RpcError::new(
+                4004,
+                "not_found",
+                "No such subagent in this session",
+            ));
+        }
+        if !session.delegations.steer(&subagent_id, text) {
+            return Err(RpcError::new(
+                4001,
+                "steer_unavailable",
+                "The subagent is not accepting a steer",
+            ));
+        }
+        Ok(json!({"steered": true, "subagent_id": subagent_id}))
+    }
+
+    /// `subagent.tail`: the most recent bounded page of one owned child's
+    /// stored transcript, paged backward with `before_cursor`. Fenced
+    /// like `subagent.steer`: a child outside the caller's attached
+    /// session ledger is `not_found`, never another session's rows. A
+    /// child whose transcript is not stored yet tails as empty lines.
+    pub(super) async fn subagent_tail(&self, params: &Value, peer: &Peer) -> RpcResult {
+        let _profile = optional_string(params, "profile")?;
+        let subagent_id = required_string(params, "subagent_id")?.trim();
+        if subagent_id.is_empty() {
+            return Err(RpcError::invalid("subagent_id required"));
+        }
+        let subagent_id = subagent_id.to_owned();
+        let limit = match params.get("limit") {
+            None | Some(Value::Null) => 50usize,
+            Some(value) => {
+                let limit = value
+                    .as_u64()
+                    .ok_or_else(|| RpcError::invalid("limit must be an integer"))?;
+                usize::try_from(limit)
+                    .ok()
+                    .filter(|limit| (1..=200).contains(limit))
+                    .ok_or_else(|| RpcError::invalid("limit must be between 1 and 200"))?
+            }
+        };
+        let before_cursor = optional_string(params, "before_cursor")?;
+        let session = self.attached(params, peer).await?;
+        let session_id = lock(&session.summary).id.clone();
+        if peer.member.is_some() || peer.grant().is_some() {
+            let summary = lock(&session.summary).clone();
+            if !self.caller_may_see(peer, &summary.id, &summary) {
+                return Err(teams::denied());
+            }
+        }
+        let row = session
+            .delegations
+            .list(Some(&subagent_id))
+            .into_iter()
+            .find(|row| row.id == subagent_id)
+            .ok_or_else(|| RpcError::new(4004, "not_found", "No such subagent in this session"))?;
+        let messages = if row.session_dir.as_os_str().is_empty() {
+            Vec::new()
+        } else {
+            read_record(&row.session_dir)
+                .map(|record| transcript(&row.id, &record.history, record.authority.as_ref()))
+                .unwrap_or_default()
+        };
+        let scope = crate::transcript_page::Scope {
+            profile: &self.profile_name,
+            session: &row.id,
+            view: crate::transcript_page::View::Display,
+        };
+        let window = crate::transcript_page::window(
+            &messages,
+            scope,
+            crate::transcript_page::Request {
+                latest: true,
+                limit,
+                offset: 0,
+                before_cursor: before_cursor.as_deref(),
+            },
+        )
+        .map_err(RpcError::invalid)?;
+        let lines: Vec<Value> = messages[window.start..window.end].to_vec();
+        Ok(json!({
+            "subagent_id": row.id,
+            "session_id": session_id,
+            "status": row.status,
+            "preview": row.preview,
+            "summary": row.summary,
+            "lines": lines,
+            "count": window.end - window.start,
+            "has_more": window.has_more,
+            "next_cursor": window.next_cursor,
+        }))
     }
 
     /// `subagent.roster`: per-conversation counts of live delegated children

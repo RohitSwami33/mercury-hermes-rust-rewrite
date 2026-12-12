@@ -157,6 +157,8 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "shell.exec" => on(Workspace, &["run_shell"]),
         "process.list" => on(Session, &["list_processes"]),
         "subagent.list" => on(Session, &["view_session"]),
+        "subagent.tail" => on(Session, &["view_session"]),
+        "subagent.steer" => on(Session, &["steer_turn"]),
         "subagent.interrupt" => on(Session, &["interrupt_turn"]),
         "subagent.roster" => on(Profile, &["view_profile"]),
         "delegation.list" | "delegation.cancel" | "delegation.status" | "delegation.pause" => {

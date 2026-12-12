@@ -1270,6 +1270,8 @@ impl Shared {
             "subagent.list" => self.subagent_list(params, peer).await,
             "subagent.roster" => self.subagent_roster(params, peer).await,
             "subagent.interrupt" => self.subagent_interrupt(params, peer).await,
+            "subagent.steer" => self.subagent_steer(params, peer).await,
+            "subagent.tail" => self.subagent_tail(params, peer).await,
             "image.attach" => self.native_image_attach(params, peer).await,
             "image.attach_bytes" => self.native_image_attach_bytes(params, peer).await,
             "image.detach" => self.native_image_detach(params, peer).await,

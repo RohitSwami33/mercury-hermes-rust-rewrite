@@ -246,7 +246,7 @@ async fn session_control_drives_the_goal_lifecycle_and_it_survives_a_restart() {
 
     // Kept validation: blank text and a zero index never reach the state.
     let blank = call("session.control", json!({"session_id":sid,"action":"subgoal.add","args":{"text":"  "}})).await.unwrap_err();
-    assert_eq!(blank.code, 4004);
+    assert_eq!(blank.code, -32602);
     let zero = call("session.control", json!({"session_id":sid,"action":"subgoal.remove","args":{"index":0}})).await.unwrap_err();
     assert_eq!(zero.code, 4004);
     let bounds = call("session.control", json!({"session_id":sid,"action":"subgoal.remove","args":{"index":99}})).await.unwrap_err();
@@ -1110,7 +1110,7 @@ async fn every_advertised_method_answers_in_its_published_shape() {
         "skill.protect", "skill.review.get", "skill.review.approve", "skill.review.reject",
         "spawn_tree.load", "spawn_tree.save",
         "delegation.pause", "delegation.status",
-        "subagent.interrupt", "subagent.list", "subagent.roster",
+        "subagent.interrupt", "subagent.list", "subagent.roster", "subagent.steer", "subagent.tail",
         "inbox.read", "skill.rollback",
     ];
     for method in METHODS.iter().filter(|name| !name.starts_with("session.") && !name.starts_with("rollback.") && !unanswered.contains(name)
@@ -1128,6 +1128,105 @@ async fn every_advertised_method_answers_in_its_published_shape() {
     assert!(shared.dispatch("skill.learning.graph", &json!({}), &other).await.is_err());
     assert!(shared.dispatch("skill.curator.status", &json!({}), &other).await.is_err());
     assert_eq!(METHODS.len(), METHODS.iter().collect::<std::collections::BTreeSet<_>>().len());
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn subagent_steer_and_tail_fence_to_the_owning_session() {
+    use mercury_engine::subagents::Progress;
+    use std::collections::BTreeMap;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path().join("data"), config)).await.unwrap();
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+
+    // Two parents, each closed then seeded with one completed child whose
+    // own stored transcript holds two turns (four transcript rows).
+    let turn = |prompt: &str, reply: &str| mercury_engine::Turn {
+        message_times: vec![],
+        prompt: prompt.into(),
+        context: String::new(),
+        attachments: vec![],
+        model: "fixture".into(),
+        entries: vec![mercury_engine::Entry::Assistant { continuation: None, text: reply.into(), calls: vec![] }],
+        status: mercury_engine::Status::Complete,
+    };
+    let mut parents = Vec::new();
+    for (title, child_id) in [("Owner", "child-owned"), ("Foreign", "child-foreign")] {
+        let sid = call("session.create", json!({"title": title})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+        call("session.close", json!({"session_id": sid})).await.unwrap();
+        let child_dir = dir.path().join("subagents").join(child_id);
+        let history = json!({"version":1,"turns":[turn("goal one","working one"), turn("goal two","working two")]});
+        mercury_engine::restore_conversation(&child_dir, history).unwrap();
+        let ledger: BTreeMap<String, Progress> = BTreeMap::from([(
+            child_id.into(),
+            Progress {
+                id: child_id.into(),
+                delegation_id: "batch".into(),
+                goal: "Goal".into(),
+                status: "completed".into(),
+                summary: Some("Done".into()),
+                session_dir: child_dir,
+                started_at: 1700000000,
+                updated_at: 1700000060,
+                ..Default::default()
+            },
+        )]);
+        let session_dir = shared.library.session_dir(&sid).unwrap();
+        fs::write(session_dir.join("delegations.json"), serde_json::to_vec(&ledger).unwrap()).unwrap();
+        parents.push(sid);
+    }
+    let (owner, foreign) = (parents[0].clone(), parents[1].clone());
+    call("session.resume", json!({"session_id": owner})).await.unwrap();
+    call("session.resume", json!({"session_id": foreign})).await.unwrap();
+
+    // Tail returns the bounded latest page of the owned child's transcript
+    // and pages backward through the transcript cursor.
+    let tail = call("subagent.tail", json!({"session_id": owner, "subagent_id": "child-owned", "limit": 2})).await.unwrap();
+    assert_eq!(tail["subagent_id"], "child-owned");
+    assert_eq!(tail["status"], "completed");
+    assert_eq!(tail["count"], 2);
+    assert_eq!(tail["lines"][0]["content"], "goal two");
+    assert_eq!(tail["lines"][1]["content"], "working two");
+    assert_eq!(tail["has_more"], true);
+    let cursor = tail["next_cursor"].as_str().unwrap().to_owned();
+    let earlier = call("subagent.tail", json!({"session_id": owner, "subagent_id": "child-owned", "limit": 2, "before_cursor": cursor})).await.unwrap();
+    assert_eq!(earlier["count"], 2);
+    assert_eq!(earlier["lines"][1]["content"], "working one");
+    assert_eq!(earlier["has_more"], false);
+    let whole = call("subagent.tail", json!({"session_id": owner, "subagent_id": "child-owned"})).await.unwrap();
+    assert_eq!(whole["count"], 4);
+
+    // Limits are bounded on both ends.
+    for limit in [0, 201] {
+        let refused = call("subagent.tail", json!({"session_id": owner, "subagent_id": "child-owned", "limit": limit})).await.unwrap_err();
+        assert_eq!(refused.code, -32602, "limit {limit}: {}", refused.message);
+    }
+
+    // Foreign and unknown ids fail closed on both verbs, in both
+    // directions; a settled child refuses a steer instead of accepting
+    // a message nobody will read.
+    for (method, params) in [
+        ("subagent.tail", json!({"session_id": owner, "subagent_id": "child-foreign"})),
+        ("subagent.tail", json!({"session_id": foreign, "subagent_id": "child-owned"})),
+        ("subagent.tail", json!({"session_id": owner, "subagent_id": "no-such-child"})),
+        ("subagent.steer", json!({"session_id": owner, "subagent_id": "child-foreign", "text": "redirect"})),
+        ("subagent.steer", json!({"session_id": foreign, "subagent_id": "child-owned", "text": "redirect"})),
+        ("subagent.steer", json!({"session_id": owner, "subagent_id": "no-such-child", "text": "redirect"})),
+    ] {
+        let refused = call(method, params.clone()).await.unwrap_err();
+        assert_eq!(refused.code, 4004, "{method} {params}: {}", refused.message);
+        assert_eq!(refused.data["reason"], "not_found", "{method} {params}");
+    }
+    let settled = call("subagent.steer", json!({"session_id": owner, "subagent_id": "child-owned", "text": "redirect"})).await.unwrap_err();
+    assert_eq!(settled.code, 4001);
+    assert_eq!(settled.data["reason"], "steer_unavailable");
+    let blank = call("subagent.steer", json!({"session_id": owner, "subagent_id": "child-owned", "text": "  "})).await.unwrap_err();
+    assert_eq!(blank.code, -32602);
+
     gateway.shutdown().await.unwrap();
 }
 

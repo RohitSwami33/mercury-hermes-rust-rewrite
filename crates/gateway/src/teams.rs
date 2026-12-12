@@ -1191,6 +1191,8 @@ fn member_session_effect(method: &str, params: &Value) -> bool {
         | "prompt.resume_parked"
         | "session.interrupt"
         | "subagent.list"
+        | "subagent.tail"
+        | "subagent.steer"
         | "subagent.interrupt"
         | "approval.pending"
         | "approval.received"
@@ -1372,7 +1374,7 @@ mod tests {
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 218);
+        assert_eq!(methods.len(), 220);
         assert!(!member_profile_read("profiles.configure"));
         assert!(member_profile_read("spawn_tree.list"));
         assert!(member_profile_read("spawn_tree.load"));

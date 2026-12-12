@@ -194,7 +194,14 @@ async fn run_child(
         }
     });
     let expires_at = crate::hosted_effects::expires_at_ms();
-    let controls = child_turn_controls(parent.unattended, progress.background, expires_at, wire);
+    let mut controls = child_turn_controls(parent.unattended, progress.background, expires_at, wire);
+    // The parent session may steer this child mid-turn: register the
+    // correction channel on the parent ledger for the turn's span so
+    // `subagent.steer` delivers into the same correction path a parent
+    // session steer uses.
+    let (steer_tx, steer_rx) = async_channel::bounded(16);
+    parent.controls.register_steer_sender(&progress.id, steer_tx);
+    controls.corrections = Some(steer_rx);
     let result = {
         let turn = child.execute(config, options, prompt, vec![], tx, cancel.clone(), expires_at.is_none(), controls);
         tokio::pin!(turn);
@@ -207,6 +214,7 @@ async fn run_child(
         }
     };
     let _ = forward.await;
+    parent.controls.unregister_steer_sender(&progress.id);
     let turn = child.history().turns.last().cloned();
     progress.tool_count = turn.as_ref().map_or(0, |t| t.entries.iter().filter(|e| matches!(e, Entry::Tool { .. })).count());
     progress.current_tool = None; progress.updated_at = now();
