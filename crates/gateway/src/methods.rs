@@ -39,6 +39,7 @@ pub(super) const METHODS: &[&str] = &[
     "inbox.list",
     "inbox.read",
     "insights.get",
+    "kanban.run",
     "llm.oneshot",
     "mcp.servers.list",
     "mcp.servers.status",
