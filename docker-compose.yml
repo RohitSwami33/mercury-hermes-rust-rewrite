@@ -36,8 +36,9 @@ services:
       HERMES_RUST_GATEWAY_PORT: "8000"
       HERMES_RUST_DATA_DIR: "/data"
       # First SIGTERM/SIGINT drains in-flight work up to this many seconds
-      # (0-60); a second signal exits immediately. stop_grace_period below
-      # stays comfortably above it so Docker does not SIGKILL mid-drain.
+      # (0-60); a second signal abandons the drain. stop_grace_period below
+      # (75s) stays above the whole validated range plus teardown so Docker
+      # does not SIGKILL mid-drain.
       HERMES_RUST_DRAIN_TIMEOUT_SECS: "25"
     volumes:
       - gateway-data:/data
@@ -46,13 +47,13 @@ services:
     # ports:
     #   - "127.0.0.1:8000:8000"
     restart: unless-stopped
-    stop_grace_period: 40s
+    stop_grace_period: 75s
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${HERMES_RUST_GATEWAY_PORT:-8000}/health >/dev/null || exit 1"]
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:$${HERMES_RUST_GATEWAY_PORT:-8000}/health >/dev/null || exit 1"]
       interval: 30s
       timeout: 5s
       start_period: 30s

@@ -460,7 +460,16 @@ struct Saved {
 
 impl Store {
     pub fn default_dir() -> Result<PathBuf> {
-        if let Some(path) = std::env::var_os("HERMES_RUST_DATA_DIR") { return Ok(path.into()); }
+        if let Some(path) = std::env::var_os("HERMES_RUST_DATA_DIR") {
+            // Empty or whitespace-only counts as unset, matching the CLI's
+            // env handling: an empty path fails startup obscurely, and a
+            // whitespace-only path would silently create a directory
+            // literally named with spaces in the working directory.
+            let bytes = path.as_encoded_bytes();
+            if !bytes.is_empty() && !bytes.iter().all(|byte| byte.is_ascii_whitespace()) {
+                return Ok(path.into());
+            }
+        }
         Self::application_dir()
     }
 

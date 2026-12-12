@@ -13,20 +13,24 @@ pub struct TlsConfig {
     pub key: PathBuf,
 }
 
-/// On Unix the private key must be owner-only before it is loaded, mirroring
-/// the `gateway.token` check in the owner CLI. Non-Unix platforms have no
-/// mode bits to check.
+/// On Unix the private key must be private before it is loaded: refused
+/// when group-writable or accessible to everyone else. Group-read is
+/// allowed so orchestrator secret mounts (Kubernetes secrets are 0440)
+/// work; a world-readable key (0644, Docker swarm secrets at 0444) is
+/// refused. Non-Unix platforms have no mode bits to check.
 fn check_key_permissions(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let metadata = std::fs::metadata(path)
+            .with_context(|| format!("Could not read TLS key {}", path.display()))?;
         ensure!(
-            std::fs::metadata(path)
-                .with_context(|| format!("Could not read TLS key {}", path.display()))?
-                .permissions()
-                .mode()
-                & 0o077
-                == 0,
+            metadata.is_file(),
+            "TLS key path must be a regular file: {}",
+            path.display()
+        );
+        ensure!(
+            metadata.permissions().mode() & 0o027 == 0,
             "TLS key file permissions must be private (chmod 600 {})",
             path.display()
         );
@@ -79,5 +83,12 @@ mod tests {
 
         std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
         config(&tls).await.unwrap();
+
+        // Group-read secret mounts (Kubernetes 0440) are accepted;
+        // group-write still refuses.
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o440)).unwrap();
+        config(&tls).await.unwrap();
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(config(&tls).await.is_err());
     }
 }

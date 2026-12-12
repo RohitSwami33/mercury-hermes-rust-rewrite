@@ -121,7 +121,7 @@ pub async fn serve(
             }
             "--help" | "-h" => {
                 println!(
-                    "Hermes Rust gateway\n\nUsage: hermes-gateway [--host 127.0.0.1] [--port 8000] [--data-dir PATH] [--token-file PATH] [--allow-remote --tls-cert PATH --tls-key PATH] [--hosted-rooms]\n       hermes-gateway client --url URL [--token TOKEN] [--token-file PATH] [--tls-ca PATH | --accept-cert] [--method NAME] [--params JSON]\n\nProvider: HERMES_RUST_BASE_URL, HERMES_RUST_MODEL, HERMES_RUST_API_KEY\nSet HERMES_RUST_PROVIDER_KIND=cliproxyapi for a CLIProxyAPI endpoint. Optional settings use HERMES_RUST_CLIPROXYAPI_SETTINGS JSON.\nBind env: HERMES_RUST_GATEWAY_HOST (default 127.0.0.1), HERMES_RUST_GATEWAY_PORT (default 8000), HERMES_RUST_DATA_DIR. Explicit --host/--port/--data-dir flags win over env; an invalid env value refuses startup.\nAuthentication: HERMES_RUST_GATEWAY_TOKEN or a private generated token file\nRemote mode: --allow-remote requires a non-loopback --host, --tls-cert, --tls-key, and HERMES_DASHBOARD_SESSION_TOKEN or dashboard basic auth\nClient token: HERMES_DASHBOARD_SESSION_TOKEN or HERMES_GATEWAY_TOKEN\nHosted rooms require --hosted-rooms.\nSupports a documented subset of Hermes' legacy and hermes-gateway-v1 WebSocket protocols.\nUse rpc.discover for the supported method list.\nUse hermes-gateway gateway skills --help for managed skill reviews.\nUse hermes-gateway gateway telegram --help for headless Telegram.\nUse gateway password --help for published sign-in.\nUse gateway status for private readiness and gateway drain to settle work before restart. The first Ctrl-C or SIGTERM drains in-flight work for up to HERMES_RUST_DRAIN_TIMEOUT_SECS seconds (default 25); a second signal exits immediately."
+                    "Hermes Rust gateway\n\nUsage: hermes-gateway [--host 127.0.0.1] [--port 8000] [--data-dir PATH] [--token-file PATH] [--allow-remote --tls-cert PATH --tls-key PATH] [--hosted-rooms]\n       hermes-gateway client --url URL [--token TOKEN] [--token-file PATH] [--tls-ca PATH | --accept-cert] [--method NAME] [--params JSON]\n\nProvider: HERMES_RUST_BASE_URL, HERMES_RUST_MODEL, HERMES_RUST_API_KEY\nSet HERMES_RUST_PROVIDER_KIND=cliproxyapi for a CLIProxyAPI endpoint. Optional settings use HERMES_RUST_CLIPROXYAPI_SETTINGS JSON.\nBind env: HERMES_RUST_GATEWAY_HOST (default 127.0.0.1), HERMES_RUST_GATEWAY_PORT (default 8000), HERMES_RUST_DATA_DIR. Explicit --host/--port/--data-dir flags win over env; an invalid env value refuses startup.\nAuthentication: HERMES_RUST_GATEWAY_TOKEN or a private generated token file\nRemote mode: --allow-remote requires a non-loopback --host, --tls-cert, --tls-key, and HERMES_DASHBOARD_SESSION_TOKEN or dashboard basic auth\nClient token: HERMES_DASHBOARD_SESSION_TOKEN or HERMES_GATEWAY_TOKEN\nHosted rooms require --hosted-rooms.\nSupports a documented subset of Hermes' legacy and hermes-gateway-v1 WebSocket protocols.\nUse rpc.discover for the supported method list.\nUse hermes-gateway gateway skills --help for managed skill reviews.\nUse hermes-gateway gateway telegram --help for headless Telegram.\nUse gateway password --help for published sign-in.\nUse gateway status for private readiness and gateway drain to settle work before restart. The first Ctrl-C or SIGTERM drains in-flight work for up to HERMES_RUST_DRAIN_TIMEOUT_SECS seconds (default 25); a second signal abandons the drain and exits at once (teardown bounded to two seconds)."
                 );
                 println!(
                     "\nUse hermes-gateway [gateway] chat --help for terminal chat.\nUse hermes-gateway [gateway] admin --help for owner administration."
@@ -131,9 +131,9 @@ pub async fn serve(
             _ => bail!("Unknown option: {arg}. Use --help"),
         }
     }
-    let host = resolve_host(host, env_value("HERMES_RUST_GATEWAY_HOST"))?;
-    let port = resolve_port(port, env_value("HERMES_RUST_GATEWAY_PORT"))?;
-    let drain_timeout = parse_drain_timeout(env_value("HERMES_RUST_DRAIN_TIMEOUT_SECS"))?;
+    let host = resolve_host(host, env_value("HERMES_RUST_GATEWAY_HOST")?)?;
+    let port = resolve_port(port, env_value("HERMES_RUST_GATEWAY_PORT")?)?;
+    let drain_timeout = parse_drain_timeout(env_value("HERMES_RUST_DRAIN_TIMEOUT_SECS")?)?;
     ensure!(
         host.is_loopback() || allow_remote,
         "Only loopback gateway listeners are supported unless --allow-remote is present"
@@ -147,7 +147,7 @@ pub async fn serve(
         host.is_loopback() || tls.is_some(),
         "Remote mode requires --tls-cert and --tls-key"
     );
-    let root = match resolve_data_dir(root, env_value("HERMES_RUST_DATA_DIR")) {
+    let root = match resolve_data_dir(root, env_value("HERMES_RUST_DATA_DIR")?) {
         Some(root) => root,
         None => Session::default_dir()?,
     };
@@ -196,13 +196,26 @@ pub async fn serve(
     let drain_shared = shared.clone();
     let service = serve_control(control, &root, shared, ctrl.clone());
     let cause = tokio::select! {
-        result = service => result,
-        _ = ctrl.cancelled() => Ok(()),
-        _ = shutdown.cancelled() => Ok(()),
+        result = service => result.map(|()| false),
+        _ = ctrl.cancelled() => Ok(false),
+        _ = shutdown.cancelled() => Ok(false),
         result = drain_on_signal(drain_shared.clone(), drain_timeout) => result,
     };
-    gateway.shutdown().await?;
-    cause
+    // A second signal means "stop now": bound the teardown so a stuck
+    // connection or service cannot hold the process open without limit.
+    // Profile locks are flock-based and release when the process exits.
+    let impatient = matches!(cause, Ok(true));
+    let shutdown_result = if impatient {
+        match tokio::time::timeout(Duration::from_secs(2), gateway.shutdown()).await {
+            Ok(result) => result,
+            Err(_) => Ok(()),
+        }
+    } else {
+        gateway.shutdown().await
+    };
+    // The initiating cause wins: a shutdown failure must not mask why the
+    // serve loop actually ended.
+    cause.and(shutdown_result).map(|_| ())
 }
 
 async fn control(command: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
@@ -266,8 +279,8 @@ async fn serve_host(
             _ => bail!("Unknown host option {arg}. Use --help"),
         }
     }
-    let host = resolve_host(host, env_value("HERMES_RUST_GATEWAY_HOST"))?;
-    let port = resolve_port(port, env_value("HERMES_RUST_GATEWAY_PORT"))?;
+    let host = resolve_host(host, env_value("HERMES_RUST_GATEWAY_HOST")?)?;
+    let port = resolve_port(port, env_value("HERMES_RUST_GATEWAY_PORT")?)?;
     ensure!(!homes.is_empty(), "Supply at least one --profile home");
     let gateway = GatewayHost::bind((host, port).into()).await?;
     let mut plugins = GatewayConfig::new(&homes[0], Config::from_env());
@@ -314,35 +327,56 @@ const DEFAULT_GATEWAY_HOST: &str = "127.0.0.1";
 const DEFAULT_GATEWAY_PORT: u16 = 8000;
 const DEFAULT_DRAIN_TIMEOUT_SECS: u64 = 25;
 
-/// Read an env var, treating unset, empty, and whitespace-only values as unset.
-fn env_value(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .filter(|value| !value.trim().is_empty())
+/// Read an env var, treating unset, empty, and whitespace-only values as
+/// unset. A non-UTF8 value is a startup error naming the variable, never a
+/// silent unset.
+fn env_value(name: &str) -> Result<Option<String>> {
+    match std::env::var(name) {
+        Ok(value) if !value.trim().is_empty() => Ok(Some(value)),
+        Ok(_) => Ok(None),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("{name} is not valid UTF-8")
+        }
+    }
 }
 
 fn resolve_host(cli: Option<IpAddr>, env: Option<String>) -> Result<IpAddr> {
+    // An invalid env value refuses startup even when a flag overrides it:
+    // silently ignoring a misconfigured variable hides operator mistakes.
+    let env_host = env
+        .map(|value| {
+            value.trim().parse().map_err(|_| {
+                anyhow::anyhow!(
+                    "Invalid HERMES_RUST_GATEWAY_HOST '{value}': expected an IP address"
+                )
+            })
+        })
+        .transpose()?;
     if let Some(host) = cli {
         return Ok(host);
     }
-    match env {
-        Some(value) => value.trim().parse().map_err(|_| {
-            anyhow::anyhow!("Invalid HERMES_RUST_GATEWAY_HOST '{value}': expected an IP address")
-        }),
+    match env_host {
+        Some(host) => Ok(host),
         None => Ok(DEFAULT_GATEWAY_HOST.parse()?),
     }
 }
 
 fn resolve_port(cli: Option<u16>, env: Option<String>) -> Result<u16> {
+    let env_port = env
+        .map(|value| {
+            value.trim().parse().map_err(|_| {
+                anyhow::anyhow!(
+                    "Invalid HERMES_RUST_GATEWAY_PORT '{value}': expected a port number 0-65535"
+                )
+            })
+        })
+        .transpose()?;
     if let Some(port) = cli {
         return Ok(port);
     }
-    match env {
-        Some(value) => value.trim().parse().map_err(|_| {
-            anyhow::anyhow!(
-                "Invalid HERMES_RUST_GATEWAY_PORT '{value}': expected a port number 0-65535"
-            )
-        }),
+    match env_port {
+        Some(port) => Ok(port),
         None => Ok(DEFAULT_GATEWAY_PORT),
     }
 }
@@ -367,8 +401,14 @@ fn parse_drain_timeout(env: Option<String>) -> Result<Duration> {
     Ok(grace)
 }
 
-/// Drain in-flight work on the first signal; a second signal stops immediately.
-async fn drain_on_signal(shared: std::sync::Arc<crate::Shared>, grace: Duration) -> Result<()> {
+/// Drain in-flight work on the first signal. A second signal during the
+/// grace window returns `true` ("impatient"): the operator asked to stop
+/// now, so the caller bounds the remaining teardown instead of waiting
+/// on it indefinitely.
+async fn drain_on_signal(
+    shared: std::sync::Arc<crate::Shared>,
+    grace: Duration,
+) -> Result<bool> {
     shutdown_signal().await?;
     // start_drain fences new work and cancels `shutdown` once admitted work
     // settles or the grace deadline passes. A repeat call (or one racing an
@@ -376,8 +416,8 @@ async fn drain_on_signal(shared: std::sync::Arc<crate::Shared>, grace: Duration)
     // waiting on `shutdown` below is correct either way.
     let _ = shared.start_drain(grace);
     tokio::select! {
-        _ = shared.shutdown.cancelled() => Ok(()),
-        result = shutdown_signal() => result,
+        _ = shared.shutdown.cancelled() => Ok(false),
+        result = shutdown_signal() => result.map(|()| true),
     }
 }
 
@@ -464,6 +504,14 @@ mod tests {
                 "{value}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn invalid_env_refuses_even_with_cli_flag() {
+        assert!(resolve_port(Some(1234), some_env("abc")).is_err());
+        assert!(
+            resolve_host(Some("127.0.0.1".parse().unwrap()), some_env("localhost")).is_err()
+        );
     }
 
     #[test]

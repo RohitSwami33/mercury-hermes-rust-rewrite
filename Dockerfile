@@ -38,7 +38,9 @@ VOLUME ["/data"]
 EXPOSE 8000
 # /health is the gateway's existing readiness route. It answers 200 only when
 # the profile is ready (503 while draining/degraded), so this probe doubles
-# as a readiness check, not just a liveness check.
+# as a readiness check, not just a liveness check. The probe is plain HTTP
+# to loopback: override or disable it in TLS deployments
+# (--allow-remote --tls-*), where the listener cannot answer it.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
     CMD curl -fsS "http://127.0.0.1:${HERMES_RUST_GATEWAY_PORT:-8000}/health" >/dev/null || exit 1
 ENTRYPOINT ["hermes-gateway"]

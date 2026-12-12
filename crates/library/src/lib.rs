@@ -221,6 +221,19 @@ impl Library {
         Ok(resolved)
     }
 
+    /// Keep the library root owner-only on Unix. Best-effort on purpose: a
+    /// pre-existing shared root owned by another user (or on a read-only
+    /// mount) must keep opening instead of failing here.
+    fn tighten_root_permissions(root: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(root, fs::Permissions::from_mode(0o700));
+        }
+        #[cfg(not(unix))]
+        let _ = root;
+    }
+
     /// `held` is the registry lock when the caller already holds it: an export opens the profile it is
     /// archiving, and the open-time recovery reuses that lock instead of waiting for one it owns.
     pub(crate) fn open_holding(root: impl AsRef<Path>, held: Option<&std::fs::File>) -> Result<Self> {
@@ -229,19 +242,13 @@ impl Library {
             && hermes_engine::profile_home::is_named_home(&root)
             && let Ok(Some(library)) = Self::open_ready_named(&root)
         {
+            Self::tighten_root_permissions(&root);
             return Ok(library);
         }
         let opened = profiles::lock_named_open(&root, held)?;
         fs::create_dir_all(&root).context("Could not create the native library directory")?;
         let root = fs::canonicalize(&root).context("Could not resolve the native library directory")?;
-        // Keep the library root owner-only on Unix. Best-effort on purpose: a
-        // pre-existing shared root owned by another user (or on a read-only
-        // mount) must keep opening instead of failing here.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
-        }
+        Self::tighten_root_permissions(&root);
         Self::refuse_incomplete_deletion(&root)?;
         let identity = profiles::named_home_identity(&root)?;
         let library = Self { root, identity };

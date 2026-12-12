@@ -9,14 +9,14 @@ It implements a **scoped subset**, checked against the supplied Hermes upstream 
 From the workspace root:
 
 ```sh
-cargo run -p hermes-gateway -- gateway run --port 8765
+cargo run -p hermes-gateway -- gateway run --port 8000
 cargo run -p hermes-gateway -- gateway run --host 0.0.0.0 --allow-remote \
   --tls-cert ./gateway.pem --tls-key ./gateway-key.pem
 ```
 
-`--data-dir PATH` selects the catalog; otherwise it uses `Session::default_dir()` (including `HERMES_RUST_DATA_DIR`). `--host` accepts a loopback IP, or a non-loopback address when `--allow-remote` and `--tls-cert`/`--tls-key` are present. Remote mode requires TLS, `HERMES_DASHBOARD_SESSION_TOKEN` or dashboard basic auth, and keeps the local owner token separate. Port `0` chooses a free port. The single startup JSON line contains the HTTP or HTTPS origin, the WS or WSS URL and the token file path. The first Ctrl-C or SIGTERM drains in-flight work for up to `HERMES_RUST_DRAIN_TIMEOUT_SECS` seconds (default 25, range 0–60), then saves terminal state, closes clients and stops the listener; a second signal exits immediately. The shared `gateway host` listener instead stops immediately on signal. The certificate must cover every hostname or IP clients use; include the loopback address if the local control plane connects over TLS.
+`--data-dir PATH` selects the catalog; otherwise it uses `Session::default_dir()` (including `HERMES_RUST_DATA_DIR`). `--host` accepts a loopback IP, or a non-loopback address when `--allow-remote` and `--tls-cert`/`--tls-key` are present. Remote mode requires TLS, `HERMES_DASHBOARD_SESSION_TOKEN` or dashboard basic auth, and keeps the local owner token separate. Port `0` chooses a free port. The single startup JSON line contains the HTTP or HTTPS origin, the WS or WSS URL and the token file path. The first Ctrl-C or SIGTERM drains in-flight work for up to `HERMES_RUST_DRAIN_TIMEOUT_SECS` seconds (default 25, range 0–60), then saves terminal state, closes clients and stops the listener; a second signal abandons the drain and exits at once (teardown bounded to two seconds). The shared `gateway host` listener instead stops immediately on signal. The certificate must cover every hostname or IP clients use; include the loopback address if the local control plane connects over TLS.
 
-An occupied listen address fails the startup with the attempted address and the OS socket error. When a profile store's private control socket proves that one of its own Mercury owners holds the address, the error names that profile and its readiness state, for example `profile 'first' (state: ready, listening at http://127.0.0.1:8765)`, so a service can tell an existing owner from an unrelated process. The search covers up to 32 candidate homes in sorted path order—the selected home, the profile store root and named profiles in that store (including the store's named profiles when the selected home is the default profile)—with a 700 ms per-endpoint probe timeout; owners past that limit fall back to the plain occupied-address message. When the overlapping listener belongs to a shared `gateway host`, the error names the host instead and says that stopping or draining one of its profiles keeps that listener. An unrelated or unverifiable listener stays a plain occupied-address message, and a bind failure that is not an address conflict names the address without claiming a collision.
+An occupied listen address fails the startup with the attempted address and the OS socket error. When a profile store's private control socket proves that one of its own Mercury owners holds the address, the error names that profile and its readiness state, for example `profile 'first' (state: ready, listening at http://127.0.0.1:8000)`, so a service can tell an existing owner from an unrelated process. The search covers up to 32 candidate homes in sorted path order—the selected home, the profile store root and named profiles in that store (including the store's named profiles when the selected home is the default profile)—with a 700 ms per-endpoint probe timeout; owners past that limit fall back to the plain occupied-address message. When the overlapping listener belongs to a shared `gateway host`, the error names the host instead and says that stopping or draining one of its profiles keeps that listener. An unrelated or unverifiable listener stays a plain occupied-address message, and a bind failure that is not an address conflict names the address without claiming a collision.
 
 For a standalone gateway, a preferred saved profile endpoint takes precedence over `HERMES_RUST_BASE_URL`, `HERMES_RUST_MODEL` and `HERMES_RUST_API_KEY`. An explicitly provisioned gateway owner starts with the provider supplied by its launcher. A native model choice can select a saved endpoint and group. The default Nous endpoint can use the profile's valid Portal login. A custom endpoint receives only its explicitly configured key. RPC snapshots keep credentials private.
 
@@ -43,11 +43,11 @@ Bind configuration comes from the environment, with explicit flags winning:
 | Data dir | `--data-dir` | `HERMES_RUST_DATA_DIR` | platform data dir via `Session::default_dir()`; the image sets `/data` |
 | Drain timeout | — | `HERMES_RUST_DRAIN_TIMEOUT_SECS` | `25` seconds, range 0–60 |
 
-Precedence is flag, then env, then default. Empty or whitespace-only env values count as unset; any other invalid value (non-numeric or out-of-range port, non-IP host, drain timeout outside 0–60) refuses startup with an error naming the variable. Port `0` chooses a free port. The image `EXPOSE 8000` is documentation matching the default port; changing `HERMES_RUST_GATEWAY_PORT` does not change it.
+Precedence is flag, then env, then default. Empty or whitespace-only env values count as unset; any other invalid value (non-numeric or out-of-range port, non-IP host, drain timeout outside 0–60) refuses startup with an error naming the variable, even when a flag overrides it. Port `0` chooses a free port on bare metal; do not use it in Docker, where the healthcheck probes the env port and port 0 is never healthy. The image `EXPOSE 8000` is documentation matching the default port; changing `HERMES_RUST_GATEWAY_PORT` does not change it.
 
-Shutdown: the first SIGTERM/SIGINT drains in-flight work for up to `HERMES_RUST_DRAIN_TIMEOUT_SECS`, then stops the listener; a second signal exits immediately. Compose sets `stop_grace_period: 40s` so Docker does not SIGKILL the container mid-drain at the default 25-second timeout. The shared `gateway host` listener does not drain on signal and stops immediately.
+Shutdown: the first SIGTERM/SIGINT drains in-flight work for up to `HERMES_RUST_DRAIN_TIMEOUT_SECS`, then stops the listener; a second signal abandons the drain and exits at once (teardown bounded to two seconds). Compose sets `stop_grace_period: 75s` so Docker does not SIGKILL the container mid-drain even at the maximum 60-second drain timeout. Plain `docker run` defaults to a 10-second SIGTERM grace; pass `--stop-timeout 75` for matching behavior. The shared `gateway host` listener does not drain on signal and stops immediately.
 
-Health: `GET /health` returns HTTP 200 when the profile is ready and 503 while draining or degraded. The image `HEALTHCHECK` curls it from inside the container, where the loopback peer needs no token.
+Health: `GET /health` returns HTTP 200 when the profile is ready and 503 while draining or degraded. The image `HEALTHCHECK` curls it from inside the container, where the loopback peer needs no token. In a TLS deployment (`--allow-remote` with `--tls-cert`/`--tls-key`) override or disable the healthcheck: the probe is plain HTTP and the container would otherwise report unhealthy forever.
 
 Safety notes:
 
@@ -55,11 +55,12 @@ Safety notes:
 - **Remote access needs TLS termination.** Plain HTTP is loopback-only by design: a non-loopback bind requires `--allow-remote` with `--tls-cert`/`--tls-key` plus dashboard auth (`HERMES_DASHBOARD_SESSION_TOKEN` or dashboard basic auth). To serve remotely, mount cert/key files read-only, set `HERMES_RUST_GATEWAY_HOST=0.0.0.0`, and override the command, for example `command: ["--allow-remote", "--tls-cert", "/tls/gateway.pem", "--tls-key", "/tls/gateway-key.pem"]` with a matching volume mount. Only then publish a port.
 - **The data volume is a secret.** Provider, messaging and account credentials live in the profile directory. Inside a container there is no OS credential store to seal them, so treat the named volume and any backup of it as a secret: restrict host access, encrypt backups, and keep the volume on trusted storage.
 - **Token handling.** By default the gateway generates `gateway.token` (mode `0600`; an existing file must already be `0600`) in the data dir on first start. Supplying `HERMES_RUST_GATEWAY_TOKEN` via a local env file avoids the file but must never be baked into the image, committed to compose, or shared. An empty token env value refuses startup, so leave it unset for the file flow.
+- **TLS keys.** The key file must be private: group-writable or world-accessible modes (0644, Docker swarm secrets at 0444) refuse startup, while group-read mounts (Kubernetes 0440) are accepted. For Docker, bind-mount the key with host mode 0600 (or 0440) instead of using swarm secrets.
 
 ### Shared profile listener
 
 ```sh
-hermes-gateway gateway host --port 8765 --profile /existing/first-home --profile /existing/second-home
+hermes-gateway gateway host --port 8000 --profile /existing/first-home --profile /existing/second-home
 ```
 
 The host publishes a loopback listener and one startup result for each requested profile. Each ready profile has its own mounted API base, private control socket, profile lock, provider configuration and ticket store. The CLI uses the process provider defaults. Embedders can supply a separate `GatewayConfig` to each `GatewayHost::start_profile` call and stop one authority with `GatewayHost::stop_profile`. A startup error is reported for its own profile, and other profiles keep serving.
@@ -686,7 +687,7 @@ use serde_json::json;
 
 let client = GatewayClient::default();
 let mut messages = client.subscribe();
-client.connect_native("http://127.0.0.1:8765", &saved_gateway_token).await?;
+client.connect_native("http://127.0.0.1:8000", &saved_gateway_token).await?;
 let session = client.request("session.create", json!({"title":"Example"})).await?;
 let sid = session["session_id"].as_str().unwrap();
 client.request("prompt.submit", json!({"session_id":sid,"text":"Hello"})).await?;
