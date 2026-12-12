@@ -158,6 +158,7 @@ async fn run_child(
         child.enable_child_processes(terminals.clone());
     }
     child.delegation_grant = Some(work.grant);
+    child.delegation.set_paused(parent.controls.is_paused());
     progress.status = "running".into(); progress.updated_at = now();
     if let Some(events) = events { let _ = events.send(Event::Subagent(progress.clone())).await; }
     let prompt = child_prompt(&work.goal, &work.context);

@@ -93,7 +93,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex as StdMutex, OnceLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -552,6 +552,7 @@ impl Gateway {
             instance_id: new_id(),
             shutdown,
             admission_paused: CancellationToken::new(),
+            delegation_paused: AtomicBool::new(false),
             drain_deadline: OnceLock::new(),
             admitted_operations: tokio_util::task::TaskTracker::new(),
             readiness: readiness::Readiness::new(),
@@ -769,6 +770,9 @@ struct Shared {
     instance_id: String,
     shutdown: CancellationToken,
     admission_paused: CancellationToken,
+    /// Profile-wide delegation spawn pause (`delegation.pause`). Seeded into
+    /// each live session's ledger at open and pushed to live ledgers on change.
+    delegation_paused: AtomicBool,
     drain_deadline: OnceLock<tokio::time::Instant>,
     admitted_operations: tokio_util::task::TaskTracker,
     readiness: readiness::Readiness,
@@ -1463,6 +1467,7 @@ impl Shared {
         }
         let processes = engine.enable_local_processes(id).map_err(RpcError::internal)?;
         let delegations = engine.delegation_controls();
+        delegations.set_paused(self.delegation_paused.load(Ordering::SeqCst));
         if operator_conversation(&summary, &settings) {
             engine.allow_terminal_checkpoints(id);
         }
@@ -1747,7 +1752,10 @@ impl Shared {
         if matches!(method, "peer.submit" | "peer.result") {
             return false;
         }
-        if matches!(method, "delegation.list" | "delegation.cancel") {
+        if matches!(
+            method,
+            "delegation.list" | "delegation.cancel" | "delegation.status" | "delegation.pause"
+        ) {
             return can_read_delegations(peer);
         }
         if matches!(method, "session.route" | "session.handoff" | "room.handoff") {

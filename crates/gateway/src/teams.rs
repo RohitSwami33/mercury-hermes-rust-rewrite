@@ -1031,6 +1031,7 @@ fn member_profile_read(method: &str) -> bool {
             | "profiles.get_asset"
             | "spawn_tree.list"
             | "spawn_tree.load"
+            | "subagent.roster"
             | "model.options"
             | "setup.status"
             | "setup.runtime_check"
@@ -1077,6 +1078,8 @@ fn member_session_effect(method: &str, params: &Value) -> bool {
         | "prompt.resolve_unknown"
         | "prompt.resume_parked"
         | "session.interrupt"
+        | "subagent.list"
+        | "subagent.interrupt"
         | "approval.pending"
         | "approval.received"
         | "process.list"
@@ -1107,7 +1110,7 @@ mod tests {
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 198);
+        assert_eq!(methods.len(), 203);
         assert!(!member_profile_read("profiles.configure"));
         assert!(member_profile_read("spawn_tree.list"));
         assert!(member_profile_read("spawn_tree.load"));
@@ -1126,7 +1129,7 @@ mod tests {
             assert!(actions::classify(method, &params).is_ok(), "{method}");
         }
         for method in [
-            "delegation.list", "delegation.cancel",
+            "delegation.list", "delegation.cancel", "delegation.status", "delegation.pause",
             "onboarding.state", "inbox.list", "inbox.read",
             "skill.protect", "skill.rollback", "skill.review.approve", "skill.review.get", "skill.review.list",
             "skill.review.reject",

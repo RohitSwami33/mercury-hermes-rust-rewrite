@@ -29,6 +29,7 @@ struct State {
     cancellations: BTreeMap<String, CancellationToken>,
     running: BTreeSet<String>,
     closed: bool,
+    paused: bool,
 }
 
 impl DelegationControls {
@@ -91,6 +92,20 @@ impl DelegationControls {
         !self.0.state.lock().unwrap().cancellations.is_empty()
     }
 
+    /// Whether new spawns are paused. Running children are unaffected.
+    pub fn is_paused(&self) -> bool {
+        self.0.state.lock().unwrap().paused
+    }
+
+    /// Pause or unpause new spawns, returning the new state. Children that
+    /// already started keep running; queued children fail to start while
+    /// paused instead of running.
+    pub fn set_paused(&self, paused: bool) -> bool {
+        self.0.state.lock().unwrap().paused = paused;
+        self.0.changed.notify_waiters();
+        paused
+    }
+
     pub fn cancel(&self, id: Option<&str>) -> Result<usize> {
         let mut state = self.0.state.lock().unwrap();
         let mut updated = state.records.clone();
@@ -149,6 +164,10 @@ impl DelegationControls {
     ) -> Result<Vec<CancellationToken>> {
         let mut state = self.0.state.lock().unwrap();
         ensure!(!state.closed, "The conversation owner is stopping");
+        ensure!(
+            !state.paused,
+            "Delegation spawning is paused; clear the pause before spawning new children"
+        );
         let mut updated = state.records.clone();
         for row in batch {
             ensure!(
@@ -181,7 +200,7 @@ impl DelegationControls {
             changed.as_mut().enable();
             {
                 let mut state = self.0.state.lock().unwrap();
-                if cancel.is_cancelled() {
+                if cancel.is_cancelled() || state.paused {
                     return Ok(false);
                 }
                 let running = state
@@ -362,6 +381,63 @@ fn when_the_ledger_cannot_save_a_result_its_live_status_reports_failure() {
     let failed = controls.list(Some("a"));
     assert_eq!(failed[0].status, "failed");
     assert_eq!(failed[0].summary, Some(format!("{error:#}")));
+}
+
+#[tokio::test]
+async fn paused_spawning_is_refused_while_a_running_child_is_unaffected() {
+    let directory = tempfile::tempdir().unwrap();
+    let controls = DelegationControls::open(directory.path()).unwrap();
+    let task = |id: &str| Progress {
+        id: id.into(),
+        role: "default".into(),
+        status: "queued".into(),
+        ..Default::default()
+    };
+    let (mut running, mut queued) = (task("running"), task("queued"));
+    let tokens = controls
+        .enqueue(&[running.clone(), queued.clone()], &CancellationToken::new())
+        .unwrap();
+    assert!(tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        controls.start(&mut running, 2, &tokens[0])
+    )
+    .await
+    .unwrap()
+    .unwrap());
+    assert!(controls.set_paused(true));
+    assert!(controls.is_paused());
+
+    // New spawns are refused while paused, and a queued child does not start.
+    let refused = controls
+        .enqueue(&[task("late")], &CancellationToken::new())
+        .unwrap_err();
+    assert!(format!("{refused:#}").contains("paused"), "{refused:#}");
+    assert!(!tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        controls.start(&mut queued, 2, &tokens[1])
+    )
+    .await
+    .unwrap()
+    .unwrap());
+
+    // The already-running child is unaffected and settles normally.
+    running.status = "completed".into();
+    running.summary = Some("Kept running".into());
+    let settled = controls.finish(running).unwrap();
+    assert_eq!(settled.status, "completed");
+    assert_eq!(controls.list(Some("queued"))[0].status, "queued");
+
+    // Unpausing admits the queued child again.
+    assert!(!controls.set_paused(false));
+    assert!(!controls.is_paused());
+    assert!(tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        controls.start(&mut queued, 2, &tokens[1])
+    )
+    .await
+    .unwrap()
+    .unwrap());
+    assert_eq!(controls.list(Some("queued"))[0].status, "running");
 }
 
 #[test]

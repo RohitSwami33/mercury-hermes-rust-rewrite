@@ -1151,6 +1151,11 @@ impl Shared {
             "cron.cancel" => self.native_cron_cancel(params).await,
             "cron.recover" => self.native_cron_recover(params).await,
             "kanban.run" => self.native_kanban_run(params, peer).await,
+            "delegation.status" => self.delegation_status(params, peer).await,
+            "delegation.pause" => self.delegation_pause(params, peer).await,
+            "subagent.list" => self.subagent_list(params, peer).await,
+            "subagent.roster" => self.subagent_roster(params, peer).await,
+            "subagent.interrupt" => self.subagent_interrupt(params, peer).await,
             "rollback.list" | "rollback.diff" | "rollback.restore" | "rollback.session_diff" => {
                 self.workspace_recovery(method, params, peer).await
             }

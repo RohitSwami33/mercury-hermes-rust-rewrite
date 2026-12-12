@@ -930,6 +930,38 @@ async fn every_advertised_method_answers_in_its_published_shape() {
         child.wait().unwrap();
     }
 
+    // Delegation doors need a resumed session; seed its ledger while closed
+    // so the reopen recovers one interrupted and one completed child.
+    {
+        use mercury_engine::subagents::Progress;
+        use std::collections::BTreeMap;
+        let owner = call("session.create", json!({"title":"Delegation shape"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+        call("session.close", json!({"session_id":owner})).await.unwrap();
+        let ledger: BTreeMap<String, Progress> = BTreeMap::from([
+            ("child-held".into(), Progress { id: "child-held".into(), delegation_id: "batch".into(), goal: "Hold".into(), status: "running".into(), started_at: 1700000000, updated_at: 1700000000, ..Default::default() }),
+            ("child-done".into(), Progress { id: "child-done".into(), delegation_id: "batch".into(), goal: "Finish".into(), status: "completed".into(), summary: Some("Done".into()), task_index: 1, started_at: 1700000000, updated_at: 1700000060, ..Default::default() }),
+        ]);
+        let dir = shared.library.session_dir(&owner).unwrap();
+        fs::write(dir.join("delegations.json"), serde_json::to_vec(&ledger).unwrap()).unwrap();
+        call("session.resume", json!({"session_id":owner})).await.unwrap();
+        let listed = call("subagent.list", json!({"session_id":owner})).await.unwrap();
+        assert_eq!(listed["subagents"], json!([]));
+        assert_eq!(listed["delegations"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["delegations"][0]["delegation_id"], "batch");
+        assert_eq!(listed["delegations"][0]["status"], "interrupted");
+        let missed = call("subagent.interrupt", json!({"session_id":owner,"subagent_id":"child-held"})).await.unwrap();
+        assert_eq!(missed, json!({"found":false,"subagent_id":"child-held"}));
+        assert_eq!(call("subagent.roster", json!({})).await.unwrap()["sessions"], json!([]));
+        let status = call("delegation.status", json!({})).await.unwrap();
+        assert_eq!(status["active"], json!([]));
+        assert_eq!(status["paused"], false);
+        assert_eq!(status["max_spawn_depth"], 1);
+        assert_eq!(status["max_concurrent_children"], 3);
+        assert_eq!(call("delegation.pause", json!({"paused":true})).await.unwrap(), json!({"paused":true}));
+        assert_eq!(call("delegation.status", json!({})).await.unwrap()["paused"], true);
+        assert_eq!(call("delegation.pause", json!({"paused":false})).await.unwrap(), json!({"paused":false}));
+    }
+
     let unanswered = [
         "llm.oneshot", "command.resolve", "skill.curator.consolidate",
         "free_tier.challenge_result", "display.start", "display.lease.acquire",
@@ -943,6 +975,8 @@ async fn every_advertised_method_answers_in_its_published_shape() {
         "skill.curator.configure", "skill.curator.pin", "skill.curator.restore",
         "skill.protect", "skill.review.get", "skill.review.approve", "skill.review.reject",
         "spawn_tree.load", "spawn_tree.save",
+        "delegation.pause", "delegation.status",
+        "subagent.interrupt", "subagent.list", "subagent.roster",
         "inbox.read", "skill.rollback",
     ];
     for method in METHODS.iter().filter(|name| !name.starts_with("session.") && !name.starts_with("rollback.") && !unanswered.contains(name)
