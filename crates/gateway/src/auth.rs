@@ -584,7 +584,8 @@ impl Auth {
         })
     }
 
-    /// Count one deployment-token guess against the shared window. Returns
+    /// Count one token guess (remote deployment token or local owner token)
+    /// against the shared window. Returns
     /// true when the window is already exhausted; a throttled guess is not
     /// recorded, so throttled requests cannot extend their own throttle.
     /// Check and record happen under one lock so a concurrent burst cannot
@@ -650,11 +651,13 @@ impl Auth {
         let credentials = credential_count(headers);
         if credentials > 1 {
             // A second dummy credential must not make guesses free: remote
-            // deployment-token guesses count against the same window.
-            if audience == Audience::Remote
-                && self.deployment_token.is_some()
-                && self.token_attempt()
-            {
+            // deployment-token guesses and local owner-token guesses count
+            // against the same window.
+            let countable = match audience {
+                Audience::Remote => self.deployment_token.is_some(),
+                Audience::Local => credentials >= 1,
+            };
+            if countable && self.token_attempt() {
                 return Err(error(
                     StatusCode::TOO_MANY_REQUESTS,
                     "Too many authentication attempts. Try again shortly.",
@@ -665,6 +668,7 @@ impl Auth {
         if audience == Audience::Local && credentials == 1
             && header_token(headers).is_some_and(|token| same_secret(token, local_token))
         {
+            self.clear_token_attempts();
             return Ok(Access {
                 audience,
                 revoked: None,
@@ -717,6 +721,19 @@ impl Auth {
         {
             self.require_session(&session.identity)?;
             return Ok(session.access());
+        }
+        // A failed local guess counts only at this final failure point,
+        // after the owner-token check and the native-session lookup have
+        // both missed, so an expired loopback native token counts once.
+        if audience == Audience::Local
+            && credentials == 1
+            && header_token(headers).is_some()
+            && self.token_attempt()
+        {
+            return Err(error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many authentication attempts. Try again shortly.",
+            ));
         }
         Err(unauthorized())
     }

@@ -172,6 +172,107 @@ fn multi_credential_guesses_count_against_the_token_throttle() {
 }
 
 #[test]
+fn local_owner_token_guesses_are_throttled_and_success_clears_them() {
+    let auth = auth(false, Some(DEPLOYMENT_TOKEN));
+    // A request that presents no credential is not a guess and never counts.
+    for _ in 0..LOGIN_ATTEMPT_LIMIT {
+        assert_eq!(
+            status(auth.authorize(
+                LOCAL_TOKEN,
+                loopback(),
+                &headers("127.0.0.1:6969", None),
+                loopback()
+            )),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert!(lock(&auth.sign_ins).token_attempts.is_empty());
+    let wrong = headers("127.0.0.1:6969", Some("guessed-token-0123456789abcdef"));
+    for _ in 0..LOGIN_ATTEMPT_LIMIT {
+        assert_eq!(
+            status(auth.authorize(LOCAL_TOKEN, loopback(), &wrong, loopback())),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(
+        status(auth.authorize(LOCAL_TOKEN, loopback(), &wrong, loopback())),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // A correct local token still authenticates and clears the counter, so a
+    // burst of guesses cannot lock the legitimate operator out.
+    let access = auth
+        .authorize(
+            LOCAL_TOKEN,
+            loopback(),
+            &headers("127.0.0.1:6969", Some(LOCAL_TOKEN)),
+            loopback(),
+        )
+        .expect("local owner token authenticates after failed guesses");
+    assert_eq!(access.audience, Audience::Local);
+    assert_eq!(
+        status(auth.authorize(LOCAL_TOKEN, loopback(), &wrong, loopback())),
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[test]
+fn local_multi_credential_guesses_count_against_the_token_throttle() {
+    let auth = auth(false, Some(DEPLOYMENT_TOKEN));
+    let mut headers = headers("127.0.0.1:6969", Some("guessed-token-0123456789abcdef"));
+    headers.insert(
+        "x-hermes-session-token",
+        "dummy-second-credential".parse().unwrap(),
+    );
+    for _ in 0..LOGIN_ATTEMPT_LIMIT {
+        assert_eq!(
+            status(auth.authorize(LOCAL_TOKEN, loopback(), &headers, loopback())),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(
+        status(auth.authorize(LOCAL_TOKEN, loopback(), &headers, loopback())),
+        StatusCode::TOO_MANY_REQUESTS,
+        "a dummy second credential must not make local token guesses free"
+    );
+}
+
+#[test]
+fn expired_local_native_token_counts_once_against_the_token_throttle() {
+    let auth = auth(false, Some(DEPLOYMENT_TOKEN));
+    let session = "native-session-token-0123456789";
+    lock(&auth.sign_ins).native.insert(
+        session.into(),
+        LoginSession {
+            identity: Identity {
+                provider: "basic",
+                user: "fixture".into(),
+                label: "fixture".into(),
+                expires_at: unix_seconds(),
+                verified: None,
+                member: None,
+            },
+            audience: Audience::Local,
+            expires: Instant::now() - Duration::from_secs(1),
+            revoked: CancellationToken::new(),
+        },
+    );
+    assert_eq!(
+        status(auth.authorize(
+            LOCAL_TOKEN,
+            loopback(),
+            &headers("127.0.0.1:6969", Some(session)),
+            loopback()
+        )),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        lock(&auth.sign_ins).token_attempts.len(),
+        1,
+        "an expired loopback native token counts once at the final local failure"
+    );
+}
+
+#[test]
 fn token_throttle_expires_with_the_window_without_sleeping() {
     let auth = auth(true, Some(DEPLOYMENT_TOKEN));
     let wrong = headers("192.168.1.10:6969", Some("guessed-token-0123456789abcdef"));
