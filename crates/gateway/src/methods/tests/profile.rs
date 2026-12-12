@@ -35,10 +35,12 @@ async fn profile_project_and_usage_responses_match_the_stored_state() {
     assert_eq!((usage["prompt"].clone(),usage.get("cache_hit_pct")),(json!(0),None),"nothing reported yet");
     // Each line is one provider request; the totals cover every request in the chat.
     let line=|input:u64,read:u64,write:u64|json!({"at_ms":1,"turn":0,"model":"m","route":"r","input":input,"output":5,"cache_read":read,"cache_write":write}).to_string();
-    fs::write(s.directory.join("usage.jsonl"),format!("{}\n{}\n",line(100,0,20),line(10,70,0))).unwrap();
+    let marked=json!({"at_ms":1,"turn":0,"model":"m","route":"r","cache_ttl":"1h","input":0,"output":0,"cache_read":0,"cache_write":0}).to_string();
+    fs::write(s.directory.join("usage.jsonl"),format!("{marked}\n{}\n{}\n",line(100,0,20),line(10,70,0))).unwrap();
     let usage=call("session.usage",json!({"session_id":s.id})).await.unwrap();
     assert_eq!((usage["input"].clone(),usage["output"].clone(),usage["cache_read"].clone(),usage["cache_write"].clone()),(json!(110),json!(10),json!(70),json!(20)));
     assert_eq!((usage["prompt"].clone(),usage["total"].clone(),usage["cache_hit_pct"].clone()),(json!(200),json!(210),json!(35)));
+    assert_eq!(usage["cache_ttl"],"1h","an unmarked request after it keeps the tier");
     assert_eq!(usage["calls"],3);
     gateway.shutdown().await.unwrap();
 }

@@ -1021,19 +1021,19 @@ fn requests_mark_the_stable_prefix_for_caching() {
         json!({"role":"user","content":"five"}),
     ];
     let mut body = anthropic_body("claude-fixture", conversation.clone(), &tools).unwrap();
-    cache_anthropic_prefix(&mut body);
+    cache_anthropic_prefix(&mut body, crate::prompt_cache::Tier::FiveMinutes);
     assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
     assert_eq!(body["tools"][0]["cache_control"]["type"], "ephemeral");
     let marked: Vec<_> = body["messages"].as_array().unwrap().iter().map(|m| m["content"][0].get("cache_control").is_some()).collect();
     assert_eq!(marked, [false, false, true, false, true]);
 
     let mut routed = json!({"model":"anthropic/claude-fixture","messages":conversation});
-    cache_openrouter_prefix(&"https://openrouter.ai/api/v1/chat/completions".parse().unwrap(), &mut routed);
-    assert_eq!(routed["messages"][0]["content"][0]["cache_control"]["type"], "ephemeral");
+    cache_openrouter_prefix(&"https://openrouter.ai/api/v1/chat/completions".parse().unwrap(), &mut routed, crate::prompt_cache::Tier::OneHour);
+    assert_eq!(routed["messages"][0]["content"][0]["cache_control"], json!({"type":"ephemeral","ttl":"1h"}));
     assert_eq!(routed["messages"][5]["content"][0]["text"], "five");
     let plain = json!({"model":"anthropic/claude-fixture","messages":conversation});
     let mut other = plain.clone();
-    cache_openrouter_prefix(&"https://example.com/v1/chat/completions".parse().unwrap(), &mut other);
+    cache_openrouter_prefix(&"https://example.com/v1/chat/completions".parse().unwrap(), &mut other, crate::prompt_cache::Tier::OneHour);
     assert_eq!(other, plain);
 }
 

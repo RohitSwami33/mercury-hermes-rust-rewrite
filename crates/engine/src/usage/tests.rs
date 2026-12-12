@@ -7,6 +7,7 @@ fn record(turn: usize, input: u64, cache_read: u64) -> Record {
         turn,
         model: "fixture-model".into(),
         route: "fixture".into(),
+        cache_ttl: None,
         usage: Usage {
             input,
             output: 5,

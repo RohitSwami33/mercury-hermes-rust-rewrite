@@ -582,8 +582,8 @@ fn answer_unfinished(messages: &mut Vec<Value>, unanswered: &mut Vec<&str>) {
 
 /// Anthropic reuses a prompt prefix it was asked to cache: the tools and system prompt, then the
 /// conversation up to each of the last two user messages (the previous round's end and this one's).
-fn cache_anthropic_prefix(body: &mut Value) {
-    let mark = json!({"type":"ephemeral"});
+fn cache_anthropic_prefix(body: &mut Value, tier: crate::prompt_cache::Tier) {
+    let mark = tier.mark();
     if let Some(text) = body["system"].as_str().filter(|text| !text.is_empty()) {
         body["system"] = json!([{"type":"text","text":text,"cache_control":mark}]);
     }
@@ -598,17 +598,22 @@ fn cache_anthropic_prefix(body: &mut Value) {
     }
 }
 
+/// Whether OpenRouter takes cache marks for this model: its Anthropic models do.
+fn openrouter_marks(endpoint: &Url, model: &str) -> bool {
+    model.contains("claude") && endpoint.host_str() == Some("openrouter.ai")
+}
+
 /// The same models behind OpenRouter take the marks on OpenAI-style text parts.
-fn cache_openrouter_prefix(endpoint: &Url, body: &mut Value) {
-    let marked = body["model"].as_str().is_some_and(|model| model.contains("claude"));
-    if !marked || endpoint.host_str() != Some("openrouter.ai") {
+fn cache_openrouter_prefix(endpoint: &Url, body: &mut Value, tier: crate::prompt_cache::Tier) {
+    if !openrouter_marks(endpoint, body["model"].as_str().unwrap_or_default()) {
         return;
     }
+    let mark = tier.mark();
     let messages = body["messages"].as_array_mut().map(Vec::as_mut_slice).unwrap_or_default();
     let last_user = messages.iter().rposition(|message| message["role"] == "user");
     for (index, message) in messages.iter_mut().enumerate() {
         if (index == 0 || Some(index) == last_user) && let Some(text) = message["content"].as_str().filter(|text| !text.is_empty()) {
-            message["content"] = json!([{"type":"text","text":text,"cache_control":{"type":"ephemeral"}}]);
+            message["content"] = json!([{"type":"text","text":text,"cache_control":mark.clone()}]);
         }
     }
 }
@@ -2054,11 +2059,21 @@ impl Provider {
             ),
         };
         match self.protocol {
-            Protocol::Anthropic => cache_anthropic_prefix(&mut body),
-            Protocol::OpenAi => cache_openrouter_prefix(&self.endpoint, &mut body),
+            Protocol::Anthropic => cache_anthropic_prefix(&mut body, self.options.cache_tier),
+            Protocol::OpenAi => cache_openrouter_prefix(&self.endpoint, &mut body, self.options.cache_tier),
             Protocol::Responses => {}
         }
         Ok(body)
+    }
+
+    /// The lifetime this provider's requests ask the cache for, when they carry cache marks.
+    pub(crate) fn cache_marks(&self) -> Option<crate::prompt_cache::Tier> {
+        let marked = match self.protocol {
+            Protocol::Anthropic => true,
+            Protocol::OpenAi => openrouter_marks(&self.endpoint, self.config.model.trim()),
+            Protocol::Responses => false,
+        };
+        marked.then_some(self.options.cache_tier)
     }
 
     /// Whether this error is Command Code's `400 unsupported_model` (or `invalid_request_error`

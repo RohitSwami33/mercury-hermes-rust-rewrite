@@ -102,6 +102,9 @@ pub struct Record {
     pub turn: usize,
     pub model: String,
     pub route: String,
+    /// The lifetime the request's cache marks asked for. None when it carried no marks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_ttl: Option<crate::prompt_cache::Tier>,
     #[serde(flatten)]
     pub usage: Usage,
 }
@@ -111,7 +114,7 @@ pub(crate) fn record(
     directory: &Path,
     identity: Option<&crate::inference::ModelIdentity>,
     turn: usize,
-    usage: Usage,
+    (usage, cache_ttl): (Usage, Option<crate::prompt_cache::Tier>),
     events: &async_channel::Sender<crate::Event>,
 ) -> Result<()> {
     let identity = identity.context("A reply arrived before its route was chosen")?;
@@ -124,6 +127,7 @@ pub(crate) fn record(
         turn,
         model: identity.model.clone(),
         route,
+        cache_ttl,
         usage,
     };
     if append(directory, &record).is_err() {

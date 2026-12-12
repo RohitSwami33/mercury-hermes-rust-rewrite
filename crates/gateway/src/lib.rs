@@ -42,6 +42,7 @@ mod teams;
 mod roster_sessions;
 mod shell_exec;
 mod workspace_recovery;
+mod transcript_page;
 mod upload;
 mod webhooks;
 mod terminal;
@@ -4030,7 +4031,13 @@ impl Shared {
             Event::Subagent(progress) => self.emit(session, "subagent.progress", serde_json::to_value(&progress).unwrap_or_default()),
             Event::MemoryRecall(status) => self.emit(session, "memory.recall", serde_json::to_value(status).unwrap_or_default()),
             // Stock Hermes sends `session.usage` with a `usage` object; this one describes the latest request.
-            Event::Usage(record) => self.emit(session, "session.usage", json!({"usage": usage_fields(&record.model, &record.usage), "latest": true})),
+            Event::Usage(record) => {
+                let mut usage = usage_fields(&record.model, &record.usage);
+                if let Some(tier) = record.cache_ttl {
+                    usage["cache_ttl"] = json!(tier);
+                }
+                self.emit(session, "session.usage", json!({"usage": usage, "latest": true}))
+            }
             Event::Warning(message) => self.emit(session, "message.warning", json!({"message":message})),
             Event::Clarification { question, choices, answer } => {
                 if stream.unattended {

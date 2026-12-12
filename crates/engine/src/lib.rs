@@ -77,6 +77,7 @@ pub mod references;
 pub mod starmap;
 pub mod subagents;
 pub mod usage;
+pub mod prompt_cache;
 pub mod petgen;
 
 pub use history::{Entry, History, Status, ToolCall, Turn, read_conversation, read_history, read_original_conversation, conversation_json, conversation_may_have_turns, conversation_turns, create_conversation, delete_conversation, has_conversation, restore_conversation, saved_conversation};
@@ -618,6 +619,13 @@ impl Session {
             let routing = self.settings.provider_routing.clone().unwrap_or_default();
             let mut options = options;
             options.openrouter_provider = routing.openrouter_provider_json(&original.model);
+            let machine_paced = self.scheduled || self.child;
+            // Only adaptive chats need history. A missing or damaged ledger starts at five minutes.
+            let earlier = match (self.settings.prompt_cache_ttl.as_str(), machine_paced) {
+                ("auto", false) => usage::read(&self.directory).unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            options.cache_tier = prompt_cache::Tier::choose(&self.settings.prompt_cache_ttl, machine_paced, &earlier, chrono::Utc::now().timestamp_millis());
             let skipped = self.history.summary.as_ref().map_or(0, |s| s.through).min(self.history.turns.len());
             let history_has_images = self.history.turns[skipped..].iter().any(|turn| {
                 turn.attachments.iter().any(|a| a.media_type.starts_with("image/"))
@@ -1278,7 +1286,7 @@ impl Session {
                     reply => break reply?,
                 }
             };
-            if let Some(usage) = output.usage { usage::record(&self.directory, self.effective_route.as_ref(), index, usage, events)?; }
+            if let Some(usage) = output.usage { usage::record(&self.directory, self.effective_route.as_ref(), index, (usage, provider.cache_marks()), events)?; }
             if output.rejected_reasoning && let Some(route) = continuation_route.as_deref() {
                 for entry in self.history.turns.iter_mut().flat_map(|turn| &mut turn.entries) {
                     if let Entry::Assistant { continuation, .. } = entry
