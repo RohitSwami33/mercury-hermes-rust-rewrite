@@ -55,6 +55,108 @@ fn too_large(size: usize) -> RpcError {
     ))
 }
 
+const MAX_RENDER_BYTES: u64 = 32 * 1024 * 1024;
+
+fn render_dimension(params: &Value, name: &str) -> std::result::Result<u32, RpcError> {
+    let value = params[name]
+        .as_u64()
+        .ok_or_else(|| RpcError::invalid(format!("{name} must be a positive integer")))?;
+    if value == 0 || value > 2048 {
+        return Err(RpcError::invalid(format!(
+            "{name} must contain 1-2048 cells"
+        )));
+    }
+    Ok(value as u32)
+}
+
+fn render_off() -> Value {
+    json!({"mode":"off","cols":Value::Null,"rows":Value::Null,"color":Value::Null,
+        "transmit":Value::Null,"placeholder":Value::Null,"cells":Value::Null})
+}
+
+/// Pure layout of one bounded image file: unicode half-block cells
+/// (`[top rgba, bottom rgba]` per cell), or a kitty graphics transmission
+/// with bare placeholder rows when the caller advertises kitty graphics.
+/// Anything unreadable answers `off`.
+fn render_image_layout(path: PathBuf, cols: u32, rows: u32, graphics: bool, terminal: &str) -> Value {
+    let Ok(bytes) = std::fs::read(&path) else {
+        return render_off();
+    };
+    if bytes.len() as u64 > MAX_RENDER_BYTES {
+        return render_off();
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16384);
+    limits.max_image_height = Some(16384);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    let decoded = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()
+        .and_then(|mut reader| {
+            reader.limits(limits);
+            reader.decode().ok()
+        });
+    let Some(decoded) = decoded else {
+        return render_off();
+    };
+    if terminal == "kitty" && graphics {
+        let resized = decoded.resize_exact(
+            cols.saturating_mul(8).max(1),
+            rows.saturating_mul(8).max(1),
+            image::imageops::FilterType::Triangle,
+        );
+        let mut png = Vec::new();
+        if resized
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .is_err()
+        {
+            return render_off();
+        }
+        let encoded = STANDARD.encode(&png);
+        let mut transmit = String::new();
+        let mut chunks = encoded.as_bytes().chunks(4096).peekable();
+        while let Some(chunk) = chunks.next() {
+            let more = chunks.peek().is_some();
+            let text = std::str::from_utf8(chunk).unwrap_or_default();
+            if transmit.is_empty() {
+                transmit.push_str(&format!(
+                    "\u{1b}_Ga=T,f=100,c={cols},r={rows},i=1,m={m};{text}\u{1b}\\",
+                    m = if more { 1 } else { 0 }
+                ));
+            } else {
+                transmit.push_str(&format!(
+                    "\u{1b}_Gm={m};{text}\u{1b}\\",
+                    m = if more { 1 } else { 0 }
+                ));
+            }
+        }
+        let placeholder: Vec<String> = (0..rows)
+            .map(|_| "\u{10ffff}".repeat(cols as usize))
+            .collect();
+        return json!({"mode":"kitty","cols":cols,"rows":rows,"color":Value::Null,
+            "transmit":transmit,"placeholder":placeholder,"cells":Value::Null});
+    }
+    let resized = decoded
+        .resize_exact(cols, rows.saturating_mul(2), image::imageops::FilterType::Triangle)
+        .to_rgba8();
+    let cells: Vec<Vec<Vec<u32>>> = (0..rows)
+        .map(|row| {
+            (0..cols)
+                .map(|col| {
+                    let top = resized.get_pixel(col, row * 2).0;
+                    let bottom = resized.get_pixel(col, row * 2 + 1).0;
+                    vec![
+                        top[0] as u32, top[1] as u32, top[2] as u32, top[3] as u32,
+                        bottom[0] as u32, bottom[1] as u32, bottom[2] as u32, bottom[3] as u32,
+                    ]
+                })
+                .collect()
+        })
+        .collect();
+    json!({"mode":"unicode","cols":cols,"rows":rows,"color":Value::Null,
+        "transmit":Value::Null,"placeholder":Value::Null,"cells":cells})
+}
+
 // The substrate snapshot cap is the one honest limit for every entry
 // point; `Attachment::capture_bytes` enforces it again at staging.
 enum PayloadError {
@@ -650,6 +752,51 @@ impl Shared {
             }
             Ok((key, view.authority.staged.len(), attachment))
         })
+    }
+
+    /// Lay out one host-local image for an inline terminal preview. The
+    /// path names a file on the gateway host, so only the private local
+    /// client may call it, like `image.attach`; members, scoped grants and
+    /// remote peers refuse again here. A file that is missing, oversized or
+    /// not a readable image answers mode `off`, never a fabricated preview.
+    pub(super) async fn native_image_render(&self, params: &Value, peer: &Peer) -> RpcResult {
+        image_params(
+            params,
+            &["path", "cols", "rows", "graphics", "terminal"],
+            &["path", "cols", "rows"],
+        )?;
+        if peer.grant().is_some() || peer.member.is_some() || !peer.local_native {
+            return Err(RpcError::new(
+                4403,
+                "permission_denied",
+                "This needs the private profile client",
+            ));
+        }
+        let raw = required_text(params, "path", "path required")?;
+        let cols = render_dimension(params, "cols")?;
+        let rows = render_dimension(params, "rows")?;
+        if cols as u64 * rows as u64 > 262_144 {
+            return Err(RpcError::invalid("cols and rows exceed the render limit"));
+        }
+        let graphics = match params.get("graphics") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(value)) => *value,
+            Some(_) => return Err(RpcError::invalid("graphics must be a boolean")),
+        };
+        let terminal = match params.get("terminal") {
+            None | Some(Value::Null) => "unicode",
+            Some(Value::String(value)) if matches!(value.as_str(), "kitty" | "unicode") => {
+                value.as_str()
+            }
+            Some(_) => {
+                return Err(RpcError::invalid(
+                    "terminal must be kitty or unicode",
+                ))
+            }
+        }
+        .to_owned();
+        let path = PathBuf::from(raw);
+        blocking(move || Ok(render_image_layout(path, cols, rows, graphics, &terminal))).await
     }
 
     /// Upstream `image.attach_bytes`: queue an image uploaded as base64

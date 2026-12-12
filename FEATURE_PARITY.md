@@ -60,7 +60,7 @@ Where Iced differs from the browser the port adjusts rather than drops:
 
 ## Gateway contract inventory
 
-The pinned stock Hermes v0.23.5 OpenRPC describes **265** regular methods and **54** native methods, with **25** shared names and **294** unique names. Mercury advertises **260** static methods, including **153** names from the stock contract and **26** further native-only names (179 of the 294 unique pinned names; the other 81 are Mercury-only). A shared name establishes dispatch coverage. Stock request schemas, result shapes, and side effects require separate verification. [Pinned OpenRPC contract](https://github.com/NousResearch/hermes-agent/blob/a428f5344f777ccafe389c79d5b09384abef1437/apps/shared/src/gateway-contract.openrpc.json) · [Advertised gateway methods](crates/gateway/src/lib.rs) · [Parity report](API_PARITY_REPORT.md#advertised-methods)
+The pinned stock Hermes v0.23.5 OpenRPC describes **265** regular methods and **54** native methods, with **25** shared names and **294** unique names. Mercury advertises **261** static methods, including **154** names from the stock contract and **26** further native-only names (180 of the 294 unique pinned names; the other 81 are Mercury-only). A shared name establishes dispatch coverage. Stock request schemas, result shapes, and side effects require separate verification. [Pinned OpenRPC contract](https://github.com/NousResearch/hermes-agent/blob/a428f5344f777ccafe389c79d5b09384abef1437/apps/shared/src/gateway-contract.openrpc.json) · [Advertised gateway methods](crates/gateway/src/lib.rs) · [Parity report](API_PARITY_REPORT.md#advertised-methods)
 
 Mercury's MCP servers are not a `config.yaml mcp_servers` map: the profile connector is one sealed-token HTTP endpoint in `mcp-endpoint.json` (surfaced as `mcp`), and plugin servers come from installed plugin manifests, so `mcp.servers.add` and `mcp.servers.remove` have no safe multi-server store to edit yet and stay outstanding. `mcp.servers.status` reports configured state only because Mercury connects per turn and holds no persistent connection; `mcp.servers.test` cold-probes the profile connector with a real handshake.
 
@@ -71,7 +71,7 @@ Mercury's MCP servers are not a `config.yaml mcp_servers` map: the profile conne
 | billing | — | `billing.auto_reload`, `billing.charge`, `billing.charge_status`, `billing.keep_going_on_credits`, `billing.state`, `billing.step_up` |
 | bot_delivery | `bot_delivery.list` | — |
 | bot_relay | `bot_relay.cancel`, `bot_relay.deliver`, `bot_relay.outbox.drain`, `bot_relay.reply`, `bot_relay.roster.sync`, `bot_relay.settle` | — |
-| browser | — | `browser.manage` |
+| browser | `browser.manage` | — |
 | clarify | — | `clarify.lock` |
 | cli | — | `cli.exec` |
 | client | `client.capabilities` | `client.activity` |
@@ -81,7 +81,7 @@ Mercury's MCP servers are not a `config.yaml mcp_servers` map: the profile conne
 | complete | `complete.path`, `complete.slash` | — |
 | config | `config.get`, `config.set`, `config.show` | — |
 | connection | — | `connection.respond` |
-| connectors | `connectors.catalog`, `connectors.list`, `connectors.policy.get`, `connectors.tools` | `connectors.accounts`, `connectors.accounts.remove`, `connectors.accounts.rename`, `connectors.connect`, `connectors.operation.status`, `connectors.operation.wake`, `connectors.policy.set` |
+| connectors | `connectors.catalog`, `connectors.list`, `connectors.policy.get`, `connectors.policy.set`, `connectors.tools` | `connectors.accounts`, `connectors.accounts.remove`, `connectors.accounts.rename`, `connectors.connect`, `connectors.operation.status`, `connectors.operation.wake` |
 | cron | `cron.manage` | — |
 | delegation | `delegation.pause`, `delegation.status` | — |
 | diagnostics | — | `diagnostics.share_nous` |
@@ -89,10 +89,10 @@ Mercury's MCP servers are not a `config.yaml mcp_servers` map: the profile conne
 | file | `file.attach` | — |
 | free_tier | `free_tier.ack_notice`, `free_tier.challenge_result`, `free_tier.claim_nudge`, `free_tier.provision`, `free_tier.status` | — |
 | gateway | `gateway.capabilities` | — |
-| groups | `groups.create`, `groups.list` | `groups.approve`, `groups.attachment.download`, `groups.attachment.upload`, `groups.capabilities`, `groups.context`, `groups.continue`, `groups.demote`, `groups.disband`, `groups.discard`, `groups.log`, `groups.peer.invite`, `groups.peer.register`, `groups.peer.revoke`, `groups.promote`, `groups.rename`, `groups.replica_state`, `groups.replicate`, `groups.retry`, `groups.send`, `groups.state`, `groups.stop` |
+| groups | `groups.capabilities`, `groups.create`, `groups.list` | `groups.approve`, `groups.attachment.download`, `groups.attachment.upload`, `groups.context`, `groups.continue`, `groups.demote`, `groups.disband`, `groups.discard`, `groups.log`, `groups.peer.invite`, `groups.peer.register`, `groups.peer.revoke`, `groups.promote`, `groups.rename`, `groups.replica_state`, `groups.replicate`, `groups.retry`, `groups.send`, `groups.state`, `groups.stop` |
 | handoff | — | `handoff.fail`, `handoff.request`, `handoff.state` |
-| i18n | `i18n.languages` | `i18n.catalog` |
-| image | `image.attach`, `image.attach_bytes`, `image.detach` | `image.generate`, `image.render` |
+| i18n | `i18n.catalog`, `i18n.languages` | — |
+| image | `image.attach`, `image.attach_bytes`, `image.detach`, `image.render` | `image.generate` |
 | input | `input.detect_drop` | — |
 | insights | `insights.get` | — |
 | learning | `learning.delete`, `learning.detail`, `learning.edit`, `learning.frames` | — |
@@ -151,7 +151,7 @@ Mercury's MCP servers are not a `config.yaml mcp_servers` map: the profile conne
 | Create a group | `mercury.create_group` in General and view access to each selected bot | Present in `groups.create` |
 | Edit group name and membership | `mercury.edit_group` in the group and view access to each selected bot | Present in `groups.update` |
 | Delete a group | `mercury.delete_group` in the group. The host archives the existing transcript | Present in `groups.delete` |
-| Stock group peer invitations, replication, retries, and room controls | Future ports need independently verified peer and destination scopes | Later parity |
+| Stock hosted-room peer links, replication, room log/context/controls, and retries | No room event log, authority, or task substrate exists beyond the local group registry and its chat session | Later parity; `groups.capabilities` reports this honestly |
 | Desktop clipboard, composition, and presentation | Client-local effects | Client-local |
 | Agent delegation and worker authority | Agent-authority operations | Outside Teams parity |
 

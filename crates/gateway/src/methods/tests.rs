@@ -3,6 +3,7 @@ use super::*;
 mod browser;
 mod btw;
 mod connectors;
+mod groups;
 mod learning;
 mod mcp;
 mod model;
@@ -1107,7 +1108,7 @@ async fn every_advertised_method_answers_in_its_published_shape() {
     ];
     let exercised_with_arguments = [
         "cron.cancel", "cron.recover", "cron.status", "cron.submit", "kanban.run",
-        "image.attach", "image.attach_bytes", "image.detach",
+        "image.attach", "image.attach_bytes", "image.detach", "image.render", "i18n.catalog",
         "worker.register", "worker.adopt", "worker.persist",
         "onboarding.set_run", "onboarding.skip",
         "bot_relay.cancel", "bot_relay.deliver", "bot_relay.reply", "bot_relay.settle",

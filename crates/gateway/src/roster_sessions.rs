@@ -16,6 +16,17 @@ pub(super) const METHODS: &[&str] = &[
     "groups.create",
     "groups.update",
     "groups.delete",
+    "groups.capabilities",
+];
+
+const ROOM_METHODS: &[&str] = &[
+    "groups.create",
+    "groups.list",
+    "groups.get",
+    "groups.open",
+    "groups.update",
+    "groups.delete",
+    "groups.capabilities",
 ];
 
 fn missing() -> RpcError {
@@ -217,6 +228,17 @@ impl Shared {
                     .map_err(RpcError::internal)
             })?;
             return Ok(json!({"group":group_row(&group, &bots, group_scope(&group.id))}));
+        }
+
+        if method == "groups.capabilities" {
+            return Ok(json!({
+                "protocol_version":0,"driver":false,"persistent_process":false,
+                "authority_gateway_id":self.profile_id,
+                "room_link":{"enabled":false,"profile":Value::Null,"catalog":Value::Null,
+                    "endpoint":Value::Null,"reason":"Local groups only; peer room links are not implemented"},
+                "features":[],"methods":ROOM_METHODS,
+                "max_log_limit":0,"seatable_profiles":Value::Null,
+            }));
         }
 
         let id = required_string(params, "group_id")?;

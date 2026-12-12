@@ -275,3 +275,131 @@ async fn image_attach_bytes_submit_consumes_and_detach_drops_and_path_needs_loca
 
     gateway.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn image_render_lays_out_unicode_and_kitty_or_answers_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        base_url: "http://127.0.0.1:1/v1".into(),
+        model: "fixture".into(),
+        api_key: String::new(),
+        ..Default::default()
+    };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config))
+        .await
+        .unwrap();
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let remote = peer(false);
+    let mut pixels = image::RgbaImage::new(1, 2);
+    pixels.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
+    pixels.put_pixel(0, 1, image::Rgba([0, 255, 0, 255]));
+    let image_path = dir.path().join("pair.png");
+    image::DynamicImage::ImageRgba8(pixels)
+        .save(&image_path)
+        .unwrap();
+
+    let unicode = shared
+        .dispatch(
+            "image.render",
+            &json!({"path": image_path, "cols": 1, "rows": 1}),
+            &local,
+        )
+        .await
+        .unwrap();
+    assert_eq!(unicode["mode"], "unicode");
+    assert_eq!(unicode["cols"], 1);
+    assert_eq!(unicode["rows"], 1);
+    assert_eq!(unicode["cells"], json!([[[255, 0, 0, 255, 0, 255, 0, 255]]]));
+    assert_eq!(unicode["transmit"], Value::Null);
+    assert_eq!(unicode["placeholder"], Value::Null);
+
+    let wide = shared
+        .dispatch(
+            "image.render",
+            &json!({"path": image_path, "cols": 2, "rows": 2}),
+            &local,
+        )
+        .await
+        .unwrap();
+    assert_eq!(wide["cells"].as_array().unwrap().len(), 2);
+    assert_eq!(wide["cells"][0].as_array().unwrap().len(), 2);
+    assert_eq!(wide["cells"][0][0].as_array().unwrap().len(), 8);
+
+    let kitty = shared
+        .dispatch(
+            "image.render",
+            &json!({"path": image_path, "cols": 1, "rows": 1, "graphics": true, "terminal": "kitty"}),
+            &local,
+        )
+        .await
+        .unwrap();
+    assert_eq!(kitty["mode"], "kitty");
+    let transmit = kitty["transmit"].as_str().unwrap();
+    assert!(
+        transmit.starts_with("\u{1b}_Ga=T,f=100,c=1,r=1,i=1,m=0;"),
+        "{transmit}"
+    );
+    assert!(transmit.ends_with("\u{1b}\\"));
+    assert_eq!(kitty["placeholder"].as_array().unwrap().len(), 1);
+    assert_eq!(kitty["placeholder"][0].as_str().unwrap().chars().count(), 1);
+    assert_eq!(kitty["cells"], Value::Null);
+
+    // A kitty terminal without advertised graphics still gets unicode cells.
+    let plain = shared
+        .dispatch(
+            "image.render",
+            &json!({"path": image_path, "cols": 1, "rows": 1, "terminal": "kitty"}),
+            &local,
+        )
+        .await
+        .unwrap();
+    assert_eq!(plain["mode"], "unicode");
+
+    for path in [
+        dir.path().join("missing.png"),
+        {
+            let fake = dir.path().join("fake.png");
+            fs::write(&fake, b"plain text").unwrap();
+            fake
+        },
+    ] {
+        let off = shared
+            .dispatch("image.render", &json!({"path": path, "cols": 1, "rows": 1}), &local)
+            .await
+            .unwrap();
+        assert_eq!(off["mode"], "off", "{off}");
+        assert_eq!(off["cols"], Value::Null);
+        assert_eq!(off["cells"], Value::Null);
+    }
+
+    let remote_error = shared
+        .dispatch(
+            "image.render",
+            &json!({"path": image_path, "cols": 1, "rows": 1}),
+            &remote,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(remote_error.code, 4403, "{remote_error:?}");
+    let zero = shared
+        .dispatch(
+            "image.render",
+            &json!({"path": image_path, "cols": 0, "rows": 1}),
+            &local,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(zero.code, -32602, "{zero:?}");
+    let extra = shared
+        .dispatch(
+            "image.render",
+            &json!({"path": image_path, "cols": 1, "rows": 1, "surprise": true}),
+            &local,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(extra.code, -32602, "{extra:?}");
+
+    gateway.shutdown().await.unwrap();
+}

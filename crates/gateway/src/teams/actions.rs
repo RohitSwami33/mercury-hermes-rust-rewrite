@@ -46,7 +46,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
     use Target::*;
 
     let operation = match method {
-        "ping" | "gateway.ping" | "i18n.languages" => on(Public, &[]),
+        "ping" | "gateway.ping" | "i18n.languages" | "i18n.catalog" => on(Public, &[]),
         "rpc.discover" | "runtime.describe" | "gateway.capabilities" | "client.capabilities" => {
             on(Admission, &[])
         }
@@ -161,6 +161,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "groups.create" => on(Profile, &["create_group"]),
         "groups.update" => on(Group, &["edit_group"]),
         "groups.delete" => on(Group, &["delete_group"]),
+        "groups.capabilities" => on(Admission, &[]),
         "catalog.bot.delete" => on(Bot, &["delete_bot"]),
         "approval.pending" | "approval.received" => on(Session, &["view_approvals"]),
         "approval.respond" => on(Session, &["respond_to_approval"]),
@@ -259,7 +260,8 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         // (the handler refuses non-local-native peers again); the bytes and
         // detach variants above stage through the session like file.attach.
         | "kanban.run"
-        | "image.attach" => on(UnscopedProfile, &[]),
+        | "image.attach"
+        | "image.render" => on(UnscopedProfile, &[]),
         // Worker verbs settle durable writes on a producer claim over host
         // processes; no member resource boundary exists for them.
         | "worker.adopt"
@@ -505,6 +507,30 @@ mod tests {
         .unwrap();
         assert_eq!(steer_queued.target, Target::Session);
         assert_eq!(steer_queued.actions, &["steer_turn"]);
+        let capabilities = classify("groups.capabilities", &json!({})).unwrap();
+        assert_eq!(capabilities.target, Target::Admission);
+        assert!(capabilities.actions.is_empty());
+        for method in [
+            "groups.send",
+            "groups.state",
+            "groups.context",
+            "groups.log",
+            "groups.stop",
+            "groups.continue",
+            "groups.retry",
+            "groups.rename",
+            "groups.disband",
+            "groups.approve",
+            "groups.promote",
+            "groups.demote",
+            "groups.discard",
+        ] {
+            assert_eq!(
+                classify(method, &json!({"room_id":"g"})),
+                Err(ClassificationError::UnknownMethod),
+                "{method}"
+            );
+        }
         let btw = classify("prompt.btw", &json!({"session_id":"s", "text":"aside"})).unwrap();
         assert_eq!(btw.target, Target::Session);
         assert_eq!(btw.actions, &["use_session"]);

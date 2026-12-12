@@ -345,7 +345,7 @@ impl Shared {
         // `cron.status` and the observatory form of `cron.recover` only read admitted
         // work, so they stay open to any canonical peer; the boot scan settles runs.
         let changes = (method == "cron.manage" && params["action"].as_str().is_some_and(|action| action != "list"))
-            || matches!(method, "cron.submit" | "cron.cancel" | "kanban.run" | "image.attach")
+            || matches!(method, "cron.submit" | "cron.cancel" | "kanban.run" | "image.attach" | "image.render")
             || (method == "cron.recover"
                 && params.get("job_id").is_none_or(|value| value.is_null())
                 && params.get("request_id").is_none_or(|value| value.is_null()));
@@ -1242,6 +1242,7 @@ impl Shared {
             "image.attach" => self.native_image_attach(params, peer).await,
             "image.attach_bytes" => self.native_image_attach_bytes(params, peer).await,
             "image.detach" => self.native_image_detach(params, peer).await,
+            "image.render" => self.native_image_render(params, peer).await,
             "rollback.list" | "rollback.diff" | "rollback.restore" | "rollback.session_diff" => {
                 self.workspace_recovery(method, params, peer).await
             }
@@ -1397,6 +1398,18 @@ impl Shared {
                 }
             }
             "i18n.languages" => Ok(json!({"languages":LANGUAGES.iter().map(|(id, name)| json!({"id":id,"endonym":name,"rtl":false,"source":"bundled","surfaces":["desktop"]})).collect::<Vec<_>>()})),
+            // Mercury supplies no pack or user-overlay catalog layer, so the
+            // merged layer is empty; an unknown id resolves to en with an
+            // empty layer, exactly as the contract describes.
+            "i18n.catalog" => {
+                required_string(params, "lang")?;
+                let surface = match params.get("surface") {
+                    None | Some(Value::Null) => "core",
+                    Some(value) => value.as_str().filter(|s| matches!(*s, "core" | "tui" | "desktop"))
+                        .ok_or_else(|| RpcError::invalid("surface must be core, tui, or desktop"))?,
+                };
+                Ok(json!({"lang":"en","surface":surface,"messages":{}}))
+            }
             "system.battery" => Ok(blocking(|| Ok(battery())).await?.unwrap_or_else(|| json!({"available":false}))),
             // Bot-relay doors: see the bot_relay helpers above for the subset
             // contract. None is PRIVATE-listed, so a canonical non-local peer

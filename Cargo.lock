@@ -5647,6 +5647,7 @@ dependencies = [
  "directories",
  "fs2",
  "futures-util",
+ "image",
  "libc",
  "mercury-engine",
  "mercury-gateway-core",
