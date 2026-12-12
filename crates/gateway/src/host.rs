@@ -12,7 +12,7 @@ use std::{
     collections::HashMap,
     fs,
     net::SocketAddr,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -50,6 +50,9 @@ struct Route {
 }
 
 struct Entry {
+    /// Canonical profile home, kept so shutdown abandonment can name
+    /// the profile instead of only its position in a list.
+    home: PathBuf,
     mount: String,
     token: String,
     stop: CancellationToken,
@@ -64,13 +67,19 @@ struct Registry {
 }
 
 impl Registry {
-    fn close(&mut self) -> Vec<CancellationToken> {
+    /// Cancel every profile and return each profile's home path with
+    /// its done signal, sorted by home so indices are stable. The
+    /// caller names unfinished profiles by home (plus index) instead
+    /// of discarding the identity here.
+    fn close(&mut self) -> Vec<(PathBuf, CancellationToken)> {
         self.closed = true;
-        self.profiles
-            .values()
+        let mut profiles: Vec<&Entry> = self.profiles.values().collect();
+        profiles.sort_by(|left, right| left.home.cmp(&right.home));
+        profiles
+            .into_iter()
             .map(|profile| {
                 profile.stop.cancel();
-                profile.done.clone()
+                (profile.home.clone(), profile.done.clone())
             })
             .collect()
     }
@@ -196,6 +205,7 @@ impl GatewayHost {
             registry.profiles.insert(
                 key.clone(),
                 Entry {
+                    home: config.library_root.clone(),
                     mount: mount.clone(),
                     token: config.token.clone(),
                     stop: stop.clone(),
@@ -268,9 +278,9 @@ impl GatewayHost {
         let items: Vec<(String, super::shutdown_bound::ShutdownFuture)> = draining
             .into_iter()
             .enumerate()
-            .map(|(index, done)| {
+            .map(|(index, (home, done))| {
                 (
-                    format!("hosted_profile[{index}]"),
+                    format!("{}[{index}]", home.display()),
                     Box::pin(async move {
                         done.cancelled().await;
                     }) as super::shutdown_bound::ShutdownFuture,

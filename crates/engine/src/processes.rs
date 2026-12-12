@@ -2,7 +2,7 @@
 //! grants a session this registry. Dropping it stops pipe jobs and detaches PTY readers.
 use crate::{checkpoint, settings::ProfileSettings, tools};
 use anyhow::{Context, Result, bail, ensure};
-use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
+use process_wrap::tokio::{ChildWrapper, CommandWrap, CommandWrapper, KillOnDrop};
 mod controls;
 pub use controls::ProcessControls;
 mod pty;
@@ -13,9 +13,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
-    io::Read,
+    future::Future,
+    io::{self, Read},
     path::{Path, PathBuf},
-    process::Stdio,
+    pin::Pin,
+    process::{ExitStatus, Stdio},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -971,8 +973,121 @@ fn log_page(data: &Value, a: &Manage, limits: OutputLimits) -> Value {
 // exit and keep the outer job for stopping descendants and cleanup.
 pub(crate) fn process_leader(child: &mut dyn ChildWrapper) -> &mut dyn ChildWrapper {
     #[cfg(windows)]
-    let child = child.inner_mut();
+    {
+        // Peel layers (our drop guard, then the JobObject) until the
+        // native child, whose `inner_mut` returns itself. The wrapper
+        // chain is acyclic and ends in the native child.
+        let inner = child.inner_mut();
+        if std::ptr::addr_eq(
+            inner as *const dyn ChildWrapper,
+            child as *const dyn ChildWrapper,
+        ) {
+            inner
+        } else {
+            process_leader(inner)
+        }
+    }
+    #[cfg(not(windows))]
     child
+}
+
+/// Child wrapper that kills the whole process group when dropped.
+///
+/// `KillOnDrop` alone only arms tokio's leader kill, and the upstream
+/// `ProcessGroupChild` has no drop kill, so grandchildren in the
+/// leader's process group survived whenever the owning future was
+/// dropped without an explicit `start_kill`. This guard is registered
+/// last in `wrap_process_group`, making it the outermost child
+/// wrapper; its drop calls `start_kill` on the inner wrapper, which
+/// is `killpg(SIGKILL)` on Unix (`ProcessGroupChild`) and job
+/// termination on Windows (`JobObjectChild`, mirroring its existing
+/// kill-on-job-close behavior). Errors are expected — the group may
+/// already have exited and been reaped — and are ignored.
+#[derive(Debug)]
+struct GroupKillChild {
+    inner: Option<Box<dyn ChildWrapper>>,
+}
+
+impl GroupKillChild {
+    fn inner(&self) -> &dyn ChildWrapper {
+        self.inner
+            .as_deref()
+            .expect("group child is present until into_inner")
+    }
+
+    fn inner_mut(&mut self) -> &mut dyn ChildWrapper {
+        self.inner
+            .as_deref_mut()
+            .expect("group child is present until into_inner")
+    }
+}
+
+impl Drop for GroupKillChild {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.as_deref_mut() {
+            let _ = inner.start_kill();
+        }
+    }
+}
+
+impl ChildWrapper for GroupKillChild {
+    fn inner(&self) -> &dyn ChildWrapper {
+        GroupKillChild::inner(self)
+    }
+
+    fn inner_mut(&mut self) -> &mut dyn ChildWrapper {
+        GroupKillChild::inner_mut(self)
+    }
+
+    fn into_inner(mut self: Box<Self>) -> Box<dyn ChildWrapper> {
+        // Taking the child disarms the drop kill, matching the
+        // unwrapping contract of the inner wrappers (the caller now
+        // owns the child and its cleanup).
+        self.inner.take().expect("group child is present")
+    }
+
+    #[cfg(windows)]
+    fn process_handle(&self) -> Option<std::os::windows::io::BorrowedHandle<'_>> {
+        GroupKillChild::inner(self).process_handle()
+    }
+
+    fn id(&self) -> Option<u32> {
+        GroupKillChild::inner(self).id()
+    }
+
+    fn start_kill(&mut self) -> io::Result<()> {
+        GroupKillChild::inner_mut(self).start_kill()
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        GroupKillChild::inner_mut(self).try_wait()
+    }
+
+    fn wait(&mut self) -> Pin<Box<dyn Future<Output = io::Result<ExitStatus>> + Send + '_>> {
+        GroupKillChild::inner_mut(self).wait()
+    }
+
+    #[cfg(unix)]
+    fn signal(&self, sig: i32) -> io::Result<()> {
+        GroupKillChild::inner(self).signal(sig)
+    }
+}
+
+/// Command wrapper installing [`GroupKillChild`] as the outermost
+/// child wrapper (wrappers stack in registration order).
+#[derive(Debug)]
+struct GroupKillOnDrop;
+
+impl CommandWrapper for GroupKillOnDrop {
+    fn wrap_child(
+        &mut self,
+        child: Box<dyn ChildWrapper>,
+        _core: &CommandWrap,
+    ) -> io::Result<Box<dyn ChildWrapper>> {
+        Ok(Box::new(GroupKillChild {
+            inner: Some(child),
+        }))
+    }
 }
 
 pub(crate) fn wrap_process_group(command: &mut CommandWrap) {
@@ -985,6 +1100,9 @@ pub(crate) fn wrap_process_group(command: &mut CommandWrap) {
             windows::Win32::System::Threading::CREATE_NO_WINDOW.0,
         ))
         .wrap(process_wrap::tokio::JobObject);
+    // Last, so the drop guard is outermost and its `start_kill`
+    // reaches the process-group/job wrapper.
+    command.wrap(GroupKillOnDrop);
 }
 
 #[cfg(windows)]
@@ -1098,12 +1216,61 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_the_child_kills_the_whole_process_group() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        // The leader backgrounds a grandchild, prints its pid, then
+        // parks. Dropping the child handle (the owning-future-abort
+        // path) must kill the grandchild too, not just the leader.
+        let mut command = CommandWrap::with_new("/bin/bash", |cmd| {
+            cmd.args([
+                "-c",
+                "sleep 60 & echo GRANDCHILD:$!; exec sleep 60",
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .stdin(std::process::Stdio::null());
+        });
+        wrap_process_group(&mut command);
+        let mut child = command.spawn().expect("spawn leader");
+        let stdout = child.stdout().take().expect("leader stdout");
+        let mut lines = BufReader::new(stdout).lines();
+        let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .expect("grandchild pid line within bound")
+            .expect("read grandchild pid line")
+            .expect("grandchild pid line present");
+        let grandchild: i32 = line
+            .strip_prefix("GRANDCHILD:")
+            .expect("pid line prefix")
+            .trim()
+            .parse()
+            .expect("grandchild pid");
+        let alive = |pid: i32| unsafe { libc::kill(pid, 0) == 0 };
+        assert!(alive(grandchild), "grandchild running before drop");
+        drop(child);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while alive(grandchild) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let survived = alive(grandchild);
+        if survived {
+            // Test cleanup only; the assertion below reports the leak.
+            unsafe {
+                libc::kill(grandchild, libc::SIGKILL);
+            }
+        }
+        assert!(!survived, "grandchild survived the child drop");
+    }
+
     #[test]
     fn commands_register_process_group_cleanup() {
         let mut command = CommandWrap::with_new("unused", |_| {});
         wrap_process_group(&mut command);
 
         assert!(command.has_wrap::<KillOnDrop>());
+        assert!(command.has_wrap::<GroupKillOnDrop>());
         #[cfg(unix)]
         assert!(command.has_wrap::<process_wrap::tokio::ProcessGroup>());
         #[cfg(windows)]

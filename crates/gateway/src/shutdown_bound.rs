@@ -8,7 +8,7 @@
 //! service cannot mask a successful exit; but a profile that was never
 //! released, or a hosted profile abandoned by the host wait, is
 //! reported to the caller as a failure instead of false success.
-//! `serve` keeps its shorter outer bound as a backstop.
+//! `serve` keeps its outer bound as a backstop above these phases.
 
 use anyhow::{Context, Result};
 use std::{future::Future, pin::Pin, time::Duration};
@@ -124,51 +124,76 @@ async fn await_profile_released_within(
 /// Returns the names of items that did not finish (each is logged and
 /// aborted); a panicked item is logged distinctly and counts as
 /// finished, matching the single-phase helpers.
+///
+/// Items live in a `JoinSet` owned by this future: if the caller drops
+/// or aborts this future (for example an outer teardown deadline
+/// firing), the set is dropped with it and aborts every item, so no
+/// item outlives its parent as a detached task.
 pub(super) async fn await_shutdown_group(
     phase: &str,
     bound: Duration,
     items: Vec<(String, ShutdownFuture)>,
 ) -> Vec<String> {
     use futures_util::future::FutureExt;
-    let mut tasks: Vec<(String, JoinHandle<()>)> = items
-        .into_iter()
-        .map(|(name, future)| (name, tokio::spawn(future)))
-        .collect();
-    match tokio::time::timeout(
-        bound,
-        futures_util::future::join_all(tasks.iter_mut().map(|(_, task)| task)),
-    )
-    .await
-    {
-        Ok(results) => {
-            for ((name, _), result) in tasks.iter().zip(results) {
-                if let Err(error) = result {
-                    eprintln!("gateway shutdown phase {phase} item {name} task failed: {error}");
-                }
-            }
-            Vec::new()
-        }
-        Err(_) => {
-            let mut unfinished = Vec::new();
-            for (name, task) in &mut tasks {
-                if task.is_finished() {
-                    // Finished as the bound expired: surface a panic
-                    // instead of misreporting the item as stuck.
-                    if let Some(Err(error)) = (&mut *task).now_or_never() {
-                        eprintln!("gateway shutdown phase {phase} item {name} task failed: {error}");
-                    }
-                } else {
-                    task.abort();
-                    eprintln!(
-                        "gateway shutdown phase {phase} item {name} did not finish within \
-                         {bound:?}; aborting it and continuing without it"
-                    );
-                    unfinished.push(name.clone());
-                }
-            }
-            unfinished
-        }
+    use std::panic::AssertUnwindSafe;
+    use tokio::task::JoinSet;
+    // Item outcomes carry the item name (panics are caught inside the
+    // item, so a finished item always reports which one it was).
+    type Outcome = (String, Result<(), Box<dyn std::any::Any + Send>>);
+    let mut pending: Vec<String> = items.iter().map(|(name, _)| name.clone()).collect();
+    let mut tasks: JoinSet<Outcome> = JoinSet::new();
+    for (name, future) in items {
+        tasks.spawn(async move {
+            let caught = AssertUnwindSafe(future).catch_unwind().await;
+            (name, caught)
+        });
     }
+    let mut log_outcome = |phase: &str, (name, result): Outcome| {
+        if let Err(payload) = result {
+            let detail = if let Some(message) = payload.downcast_ref::<String>() {
+                format!("panic: {message}")
+            } else if let Some(message) = payload.downcast_ref::<&str>() {
+                format!("panic: {message}")
+            } else {
+                "panic".to_owned()
+            };
+            eprintln!("gateway shutdown phase {phase} item {name} task failed: {detail}");
+        }
+        pending.retain(|waiting| waiting != &name);
+    };
+    let collect = async {
+        while let Some(outcome) = tasks.join_next().await {
+            match outcome {
+                Ok(outcome) => log_outcome(phase, outcome),
+                Err(error) => {
+                    eprintln!("gateway shutdown phase {phase} task failed: {error}");
+                }
+            }
+        }
+    };
+    if tokio::time::timeout(bound, collect).await.is_err() {
+        // Items that finished as the bound expired are collected and
+        // logged instead of being misreported as stuck (the
+        // `is_finished` preservation of the previous implementation).
+        loop {
+            match Box::pin(tasks.join_next()).now_or_never() {
+                Some(Some(Ok(outcome))) => log_outcome(phase, outcome),
+                Some(Some(Err(error))) => {
+                    eprintln!("gateway shutdown phase {phase} task failed: {error}");
+                }
+                _ => break,
+            }
+        }
+        for name in &pending {
+            eprintln!(
+                "gateway shutdown phase {phase} item {name} did not finish within \
+                 {bound:?}; aborting it and continuing without it"
+            );
+        }
+        tasks.abort_all();
+        return pending;
+    }
+    Vec::new()
 }
 
 #[cfg(test)]
@@ -295,5 +320,45 @@ mod tests {
         let unfinished =
             await_shutdown_group("test-group", Duration::from_secs(5), items).await;
         assert!(unfinished.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dropping_the_group_future_aborts_its_items() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        struct FlagOnDrop(Arc<AtomicBool>);
+        impl Drop for FlagOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let item_flag = dropped.clone();
+        let items: Vec<(String, ShutdownFuture)> = vec![(
+            "victim".into(),
+            Box::pin(async move {
+                let _flag = FlagOnDrop(item_flag);
+                std::future::pending::<()>().await;
+            }) as ShutdownFuture,
+        )];
+        let group = tokio::spawn(await_shutdown_group(
+            "test-group",
+            Duration::from_secs(60),
+            items,
+        ));
+        // Let the item start and park on its pending await.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!dropped.load(Ordering::SeqCst));
+        group.abort();
+        let _ = group.await;
+        // Aborting the parent future drops the JoinSet, which aborts
+        // the item; its future is dropped at its await point.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !dropped.load(Ordering::SeqCst) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(dropped.load(Ordering::SeqCst), "item survived parent abort");
     }
 }

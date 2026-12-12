@@ -209,14 +209,18 @@ pub async fn serve(
     // stuck service or connection, and a supervisor (Docker, systemd)
     // must still see the process exit after the drain. Profile locks are
     // flock-based and release on exit. A timeout is logged, not hidden.
-    // A second signal ("impatient") gets the tighter bound.
+    // The normal bound sits above the inner worst case (four 5s phases:
+    // scheduler, listener, services, profile release = 20s), so an
+    // honest inner failure surfaces as this process's error instead of
+    // being swallowed by an outer abort. Only the explicit impatient
+    // paths (a second signal) may abandon teardown with success.
     let impatient = matches!(cause, Ok(true));
     let bound = if impatient {
-        Duration::from_secs(2)
+        IMPATIENT_TEARDOWN_TIMEOUT
     } else {
-        Duration::from_secs(10)
+        SERVE_TEARDOWN_TIMEOUT
     };
-    // Total teardown is capped at `bound` from now (the 10s deadline
+    // Total teardown is capped at `bound` from now (the 25s deadline
     // from the first signal on the non-impatient path, where teardown
     // starts with the signal). The second-signal future is registered
     // and polled before the teardown await below; a second signal
@@ -227,14 +231,14 @@ pub async fn serve(
     let mut teardown = tokio::spawn(gateway.shutdown());
     let shutdown_result = tokio::select! {
         result = tokio::time::timeout(bound, &mut teardown) => {
-            teardown_outcome(result, bound, &mut teardown, "Gateway shutdown task stopped unexpectedly")
+            teardown_outcome(result, bound, &mut teardown, "Gateway shutdown task stopped unexpectedly", impatient)
         }
         signal = &mut second => {
             let _ = signal;
-            let tighter = Duration::from_secs(2)
+            let tighter = IMPATIENT_TEARDOWN_TIMEOUT
                 .min(deadline.saturating_duration_since(std::time::Instant::now()));
             let result = tokio::time::timeout(tighter, &mut teardown).await;
-            teardown_outcome(result, tighter, &mut teardown, "Gateway shutdown task stopped unexpectedly")
+            teardown_outcome(result, tighter, &mut teardown, "Gateway shutdown task stopped unexpectedly", true)
         }
     };
     // The initiating cause wins: a shutdown failure must not mask why the
@@ -354,31 +358,45 @@ async fn serve_host(
     }
     let signal = shutdown_signal().await;
     // The hosted listener stops immediately on signal (no drain), but the
-    // teardown is still bounded like `serve`: ten seconds normally, and a
-    // second signal abandons it after two seconds. The signal cause wins
-    // over a teardown failure, mirroring `serve`.
+    // teardown is still bounded like `serve`: thirty-five seconds
+    // normally, and a second signal abandons it after two seconds. The
+    // signal cause wins over a teardown failure, mirroring `serve`.
     signal.and(shutdown_host(gateway).await)
 }
 
+/// Normal outer teardown bound for `serve`. Above the single-profile
+/// inner worst case (scheduler 5s + listener 5s + services 5s +
+/// profile release 5s = 20s) so the cap only fires when teardown is
+/// genuinely stuck beyond every inner bound.
+const SERVE_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(25);
+/// Normal outer teardown bound for the hosted listener. Above the
+/// hosted inner worst case (25s collective profile bound + 5s
+/// listener phase = 30s), for the same reason as `serve`.
+const HOST_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(35);
+/// Teardown bound after an explicit second signal: the operator asked
+/// to stop now, so abandoning the teardown may still report success.
+const IMPATIENT_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Bound hosted teardown the way `serve` bounds its own. Total
-/// teardown is capped at ten seconds from the first signal (this
-/// function's entry): the second-signal future is registered and
-/// polled before the teardown await, a second signal during teardown
-/// tightens the wait to min(now + 2s, deadline), and a timeout is
-/// logged rather than hidden.
+/// teardown is capped at thirty-five seconds from the first signal
+/// (this function's entry): the second-signal future is registered
+/// and polled before the teardown await, a second signal during
+/// teardown tightens the wait to min(now + 2s, deadline) and may
+/// abandon the teardown with success, and any other timeout is an
+/// error so a stuck host exits nonzero instead of falsely succeeding.
 async fn shutdown_host(gateway: GatewayHost) -> Result<()> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + HOST_TEARDOWN_TIMEOUT;
     let mut second = register_second_signal().await;
     let mut teardown = tokio::spawn(gateway.shutdown());
     tokio::select! {
-        result = tokio::time::timeout(Duration::from_secs(10), &mut teardown) => {
-            return host_teardown_outcome(result, Duration::from_secs(10), &mut teardown);
+        result = tokio::time::timeout(HOST_TEARDOWN_TIMEOUT, &mut teardown) => {
+            return host_teardown_outcome(result, HOST_TEARDOWN_TIMEOUT, &mut teardown, false);
         }
         signal = &mut second => {
             let _ = signal;
         }
     }
-    let tighter = Duration::from_secs(2)
+    let tighter = IMPATIENT_TEARDOWN_TIMEOUT
         .min(deadline.saturating_duration_since(std::time::Instant::now()));
     await_host_teardown(&mut teardown, tighter).await
 }
@@ -388,7 +406,7 @@ async fn await_host_teardown(
     bound: Duration,
 ) -> Result<()> {
     let result = tokio::time::timeout(bound, &mut *teardown).await;
-    host_teardown_outcome(result, bound, teardown)
+    host_teardown_outcome(result, bound, teardown, true)
 }
 
 fn host_teardown_outcome(
@@ -398,17 +416,23 @@ fn host_teardown_outcome(
     >,
     bound: Duration,
     teardown: &mut tokio::task::JoinHandle<Result<()>>,
+    impatient: bool,
 ) -> Result<()> {
     teardown_outcome(
         result,
         bound,
         teardown,
         "Gateway host shutdown task stopped unexpectedly",
+        impatient,
     )
 }
 
 /// Map a bounded teardown await to its result. A task that finished
 /// as the deadline expired keeps its real result instead of a timeout.
+/// A genuine timeout aborts the task and is an error, so the process
+/// exits nonzero rather than reporting success for unfinished
+/// teardown — except on the impatient second-signal path
+/// (`impatient`), where the operator explicitly forced abandonment.
 fn teardown_outcome(
     result: std::result::Result<
         std::result::Result<Result<()>, tokio::task::JoinError>,
@@ -417,6 +441,7 @@ fn teardown_outcome(
     bound: Duration,
     teardown: &mut tokio::task::JoinHandle<Result<()>>,
     context: &str,
+    impatient: bool,
 ) -> Result<()> {
     match result {
         Ok(joined) => joined.context(context.to_owned()).and_then(|result| result),
@@ -427,7 +452,13 @@ fn teardown_outcome(
             }
             teardown.abort();
             eprintln!("gateway shutdown did not finish within {bound:?}; exiting anyway");
-            Ok(())
+            if impatient {
+                Ok(())
+            } else {
+                Err(anyhow::anyhow!(
+                    "gateway shutdown did not finish within {bound:?}"
+                ))
+            }
         }
     }
 }
@@ -709,5 +740,43 @@ mod tests {
                 "{value}: {error}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn teardown_outcome_propagates_the_inner_error() {
+        let mut task = tokio::spawn(async { anyhow::bail!("inner boom") });
+        let joined = (&mut task).await;
+        let error = teardown_outcome(
+            Ok(joined),
+            Duration::from_secs(5),
+            &mut task,
+            "test teardown",
+            false,
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("inner boom"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn teardown_timeout_is_an_error_unless_impatient() {
+        let bound = Duration::from_millis(10);
+        let mut stuck = tokio::spawn(std::future::pending::<Result<()>>());
+        let timed_out = tokio::time::timeout(bound, &mut stuck).await;
+        let error = teardown_outcome(
+            timed_out,
+            bound,
+            &mut stuck,
+            "test teardown",
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("did not finish within"),
+            "{error}"
+        );
+
+        let mut stuck = tokio::spawn(std::future::pending::<Result<()>>());
+        let timed_out = tokio::time::timeout(bound, &mut stuck).await;
+        teardown_outcome(timed_out, bound, &mut stuck, "test teardown", true).unwrap();
     }
 }

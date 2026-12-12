@@ -386,9 +386,12 @@ impl RunningGateway {
             None => Ok(()),
         };
         // On timeout the services task is aborted (see `stop_turns`):
-        // futures drop at their await points, so turn-spawned child
-        // processes are killed on drop, but effects a turn already
-        // performed outside the process are not undone.
+        // futures drop at their await points, so processes a turn
+        // itself spawned (shell capture, cron scripts) are killed on
+        // drop. Plugin workers and MCP stdio servers are runtime-owned:
+        // they survive a turn abort and die at plugins close or
+        // process exit. Effects a turn already performed outside the
+        // process are not undone.
         let services_result = match self.services_task.take() {
             Some(mut task) => {
                 match await_shutdown_task(
@@ -1356,11 +1359,15 @@ impl Shared {
                         }
                     }
                     // An aborted turn is dropped at its current await point.
-                    // Child processes it spawned are killed on drop (shell
-                    // capture, cron scripts, plugin/MCP workers all own their
-                    // children that way), but external effects already
-                    // performed are not rolled back, and a receipt not yet
-                    // saved as terminal recovers as `unknown` on next start.
+                    // Processes the turn itself spawned (shell capture,
+                    // cron scripts) are killed on drop, including their
+                    // process-group grandchildren. Plugin workers and MCP
+                    // stdio servers are runtime-owned: they survive the
+                    // abort and die at plugins close or process exit.
+                    // External effects already performed are not rolled
+                    // back. On next start a turn that was still `queued`
+                    // replays, while a turn that had `started` recovers
+                    // with receipt status `unknown`.
                     eprintln!(
                         "gateway shutdown phase turns did not finish within {SHUTDOWN_PHASE_TIMEOUT:?}; aborting unfinished turn tasks"
                     );
