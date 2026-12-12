@@ -744,6 +744,9 @@ async fn exercise_admitted_member(disable_teams: bool) {
         .library
         .create_session(Some(&project.id), Some("Private chat"))
         .unwrap();
+    mercury_engine::restore_conversation(&private.directory, json!({
+        "version":1, "turns":[{"prompt":"private", "model":"fixture", "entries":[], "status":{"state":"complete"}}]
+    })).unwrap();
 
     let signed = proof(&client, &gateway, false, "other-subject").await;
     let pending = complete(&client, &gateway, &signed).send().await.unwrap();
@@ -789,14 +792,16 @@ async fn exercise_admitted_member(disable_teams: bool) {
         .unwrap();
     assert_eq!(run.status(), StatusCode::FORBIDDEN);
     assert_eq!(run.json::<Value>().await.unwrap()["error"]["data"]["reason"], "permission_denied");
-    assert_eq!(
-        member_request(&format!("/api/sessions/{}/messages", private.id))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::NOT_FOUND
-    );
+    for suffix in ["messages", "messages/1"] {
+        assert_eq!(
+            member_request(&format!("/api/sessions/{}/{suffix}", private.id))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
     let terminal = client
         .post(format!(
             "{base}/api/webapp/socket-ticket?socket=host-terminal"

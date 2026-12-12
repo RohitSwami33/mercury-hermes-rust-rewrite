@@ -675,6 +675,7 @@ fn profile_router(shared: Arc<Shared>) -> Router {
             .route("/api/profiles/sessions/sidebar", get(rest::sidebar))
             .route("/api/sessions", get(rest::sessions))
             .route("/api/sessions/{session_id}/messages", get(rest::history))
+            .route("/api/sessions/{session_id}/messages/{message_id}", get(rest::history))
             .merge(http_runs::routes())
             .route("/api/ws", get(upgrade))
             .route("/api/webapp/socket-ticket", post(terminal::ticket))
