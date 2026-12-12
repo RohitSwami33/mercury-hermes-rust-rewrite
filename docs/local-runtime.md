@@ -37,6 +37,22 @@ In the calling profile's `agent-settings.json`, add the server's exact configure
 
 Mercury connects and discovers tools before sending the batch. It checks permission and approval for each call, then runs consecutive approved calls to the same negotiated Streamable HTTP session together. Each result belongs to its original call and appears in the model's call order. The default, legacy SSE, stdio, and sessions using sampling or elicitation execute serially.
 
+## Choose which of a server's tools the agent can use
+
+Under the same `mcp_server_settings` entry for the profile's MCP server, `tools` limits the tools the agent sees and can call. Use the server's own tool names, either exact or as `*` and `?` patterns. `include` keeps only the matching tools, and an empty list keeps none. `exclude` drops the matching tools. When both are set, `include` decides.
+
+```json
+{
+  "mcp_server_settings": {
+    "https://tools.example.com/mcp": {
+      "tools": { "exclude": ["delete_*"] }
+    }
+  }
+}
+```
+
+A filtered tool is left out of the next turn's tool list, and a call to it fails as an unknown tool. Changing the filter during a turn invalidates the old connection for subsequent tool calls.
+
 ## Diagnose a gateway startup failure
 
 Open **Settings → Gateways** and select the **Local** connection. If **Start** fails, check whether the profile directory and owner lock are accessible. The launcher waits up to 15 seconds for the control endpoint. Check for an existing owner of the same profile before retrying.

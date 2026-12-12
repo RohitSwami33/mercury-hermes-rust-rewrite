@@ -1064,7 +1064,7 @@ fn walk(context: &Context, start: &Path) -> Result<Walk> {
     Ok(result)
 }
 
-fn glob_matches(pattern: &str, text: &str) -> bool {
+pub(crate) fn glob_matches(pattern: &str, text: &str) -> bool {
     let pattern: Vec<_> = pattern.chars().collect();
     let text: Vec<_> = text.chars().collect();
     let (mut p, mut t, mut star, mut retry) = (0, 0, None, 0);
