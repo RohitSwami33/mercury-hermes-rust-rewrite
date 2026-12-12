@@ -37,6 +37,7 @@ pub use tls::TlsConfig;
 
 mod auth;
 mod http_runs;
+mod openai;
 mod rest;
 mod run_projection;
 mod teams;
@@ -675,6 +676,7 @@ fn profile_router(shared: Arc<Shared>) -> Router {
             .route("/api/sessions", get(rest::sessions))
             .route("/api/sessions/{session_id}/messages", get(rest::history))
             .merge(http_runs::routes())
+            .merge(openai::routes())
             .route("/api/ws", get(upgrade))
             .route("/api/webapp/socket-ticket", post(terminal::ticket))
             .route("/api/host-terminal", get(terminal::upgrade))
