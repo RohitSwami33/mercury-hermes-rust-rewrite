@@ -73,6 +73,7 @@ pub(super) const METHODS: &[&str] = &[
     "projects.set_primary",
     "projects.tree",
     "projects.update",
+    "prompt.btw",
     "reload.env",
     "reload.mcp",
     "rollback.diff",
