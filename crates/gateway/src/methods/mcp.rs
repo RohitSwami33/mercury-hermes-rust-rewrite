@@ -1,0 +1,210 @@
+//! `mcp.catalog` and the `mcp.servers.*` write verbs over the engine's
+//! named-server store. HTTP servers only: a stdio server executes a
+//! client-supplied command, which needs a trust design RPC does not have,
+//! so stdio is refused explicitly rather than silently dropped.
+//!
+//! Error codes mirror upstream (`tui_gateway/methods_tools.py`): 4063 for a
+//! rejected config, 4064 for an unknown server, 4090 for a duplicate name.
+//! Credentials are sealed by the engine store exactly like the single
+//! connector endpoint; summaries never carry token or header values.
+use super::*;
+use mercury_engine::{mcp_store, settings::McpToolFilter};
+use std::collections::BTreeMap;
+
+const STDIO_DEFERRED: &str = "stdio MCP servers are deferred: executing a command supplied over RPC needs a trust design; pass config.url for an HTTP server";
+
+fn invalid_config(message: impl Into<String>) -> RpcError {
+    RpcError::new(4063, "invalid_params", message)
+}
+
+fn not_found(name: &str) -> RpcError {
+    RpcError::new(4064, "not_found", format!("server '{name}' not found"))
+}
+
+/// The summary row for one configured server. The legacy default server keeps
+/// its shipped row shape byte-for-byte; named servers use the full contract
+/// summary (still without any secret value).
+pub(super) fn summary_row(server: &mcp_store::Server) -> Value {
+    if server.name == mcp_store::DEFAULT_NAME {
+        return json!({"name":mcp_store::DEFAULT_NAME,"transport":"http","url":server.url,
+            "args":[],"env":[],"auth":server.auth(),"enabled":server.enabled,"source":"profile"});
+    }
+    json!({"name":server.name,"transport":"http","url":server.url,"command":Value::Null,
+        "args":[],"env":[],"auth":server.auth(),"oauth_tokens_present":Value::Null,
+        "enabled":server.enabled,"tools":Value::Null,"source":"config","plugin":Value::Null})
+}
+
+/// The cached status row for one configured server; never connects.
+pub(super) fn status_row(server: &mcp_store::Server, profile_disabled: bool) -> Value {
+    let disabled = profile_disabled || !server.enabled;
+    let source = if server.name == mcp_store::DEFAULT_NAME { "profile" } else { "config" };
+    json!({"name":server.name,"transport":"http","tools":0,"connected":false,
+        "disabled":disabled,"status":if disabled {"disabled"} else {"configured"},
+        "source":source,"plugin":Value::Null,"needs_auth":false})
+}
+
+/// Always empty: Mercury ships no curated MCP catalog, the honest answer
+/// upstream kept for older clients after removing theirs.
+pub(super) fn catalog() -> Value {
+    json!({"servers":[]})
+}
+
+pub(super) async fn add(root: PathBuf, params: &Value) -> RpcResult {
+    let name = mcp_store::validate_name(required_string(params, "name")?)
+        .map_err(|error| invalid_config(error.to_string()))?;
+    let preset = optional_string(params, "preset")?.unwrap_or_default().trim().to_owned();
+    let config = params.get("config").cloned().unwrap_or(Value::Null);
+    if !config.is_null() && !config.is_object() {
+        return Err(invalid_config("config must be an object"));
+    }
+    let command = config["command"].as_str().unwrap_or_default().trim();
+    let transport = config["transport"]
+        .as_str()
+        .or_else(|| config["type"].as_str())
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if !command.is_empty() || transport == "stdio" {
+        return Err(invalid_config(STDIO_DEFERRED));
+    }
+    let url_raw = config["url"].as_str().unwrap_or_default().trim().to_owned();
+    if url_raw.is_empty() {
+        // The catalog is empty, so a preset alone can never resolve.
+        if !preset.is_empty() {
+            return Err(invalid_config(format!(
+                "Unknown MCP preset: {preset}; pass config.url (stdio presets are deferred)"
+            )));
+        }
+        return Err(invalid_config("config must specify an http 'url' (stdio servers are deferred)"));
+    }
+    let canonical = mercury_engine::connector::validated(&url_raw)
+        .map_err(|error| invalid_config(error.to_string()))?
+        .to_string();
+
+    let mut headers = BTreeMap::new();
+    if let Some(fields) = config["headers"].as_object() {
+        for (header, value) in fields {
+            let Some(value) = value.as_str() else {
+                return Err(invalid_config("config.headers values must be strings"));
+            };
+            headers.insert(header.clone(), value.to_owned());
+        }
+    } else if !config["headers"].is_null() {
+        return Err(invalid_config("config.headers must be an object"));
+    }
+    mcp_store::validate_headers(&headers).map_err(|error| invalid_config(error.to_string()))?;
+
+    // A bearer credential travels sealed in the store, never as a plain
+    // header value; a `${VAR}` template stays a template for connect time.
+    let mut bearer = optional_string(params, "bearer_token")?.map(str::to_owned);
+    if bearer.is_none()
+        && let Some(header) = headers
+            .keys()
+            .find(|header| header.eq_ignore_ascii_case("authorization"))
+            .cloned()
+    {
+        let value = headers[&header].clone();
+        let presented = value
+            .strip_prefix("Bearer ")
+            .or_else(|| value.strip_prefix("bearer "));
+        if let Some(rest) = presented.filter(|rest| !rest.contains("${")) {
+            bearer = Some(rest.trim().to_owned());
+            headers.remove(&header);
+        }
+    }
+    let bearer = bearer
+        .map(|value| mcp_store::normalize_credential(&value).map_err(|e| invalid_config(e.to_string())))
+        .transpose()?;
+
+    let tools = match params.get("config").and_then(|config| config.get("tools")).filter(|tools| !tools.is_null()) {
+        Some(tools) => Some(
+            serde_json::from_value::<McpToolFilter>(tools.clone())
+                .map_err(|error| invalid_config(format!("config.tools: {error}")))?,
+        ),
+        None => None,
+    };
+
+    let existing = blocking({
+        let root = root.clone();
+        move || mercury_engine::connector::servers(&root)
+    })
+    .await?;
+    if existing.iter().any(|server| server.name == name) {
+        return Err(RpcError::new(4090, "already_exists", format!("server '{name}' already exists")));
+    }
+
+    let enabled = config["enabled"].as_bool().unwrap_or(true);
+    let entry = blocking({
+        let root = root.clone();
+        let name = name.clone();
+        let canonical = canonical.clone();
+        move || mercury_engine::connector::add_server(&root, &name, &canonical, headers, bearer.as_deref(), enabled)
+    })
+    .await
+    .map_err(|error| {
+        if error.message.contains("already exists") {
+            RpcError::new(4090, "already_exists", error.message)
+        } else {
+            error
+        }
+    })?;
+
+    if let Some(tools) = tools {
+        blocking(move || {
+            let mut settings = ProfileSettings::load(&root)?;
+            settings
+                .mcp_server_settings
+                .entry(canonical)
+                .or_default()
+                .tools = tools;
+            let changes = json!({"mcp_server_settings":settings.mcp_server_settings});
+            ProfileSettings::update(&root, changes.as_object().unwrap())?;
+            Ok(())
+        })
+        .await?;
+    }
+    Ok(json!({"ok":true,"name":name,"server":summary_row(&entry)}))
+}
+
+pub(super) async fn remove(root: PathBuf, params: &Value) -> RpcResult {
+    let name = required_string(params, "name")?.trim().to_owned();
+    if name.is_empty() {
+        return Err(RpcError::invalid("name is required"));
+    }
+    let known = blocking({
+        let root = root.clone();
+        let name = name.clone();
+        move || mercury_engine::connector::servers(&root).map(|servers| servers.iter().any(|server| server.name == name))
+    })
+    .await?;
+    if !known {
+        return Err(not_found(&name));
+    }
+    blocking(move || mercury_engine::connector::remove_server(&root, &name).map(|_| ())).await?;
+    Ok(json!({"ok":true,"removed":true}))
+}
+
+pub(super) async fn set_api_key(root: PathBuf, params: &Value) -> RpcResult {
+    let name = required_string(params, "name")?.trim().to_owned();
+    if name.is_empty() {
+        return Err(RpcError::invalid("name is required"));
+    }
+    let value = mcp_store::normalize_credential(required_string(params, "value")?)
+        .map_err(|error| RpcError::invalid(error.to_string()))?;
+    let env_var = match optional_string(params, "env_var")?.filter(|value| !value.trim().is_empty()) {
+        Some(value) => mcp_store::validate_env_var(value).map_err(|error| RpcError::invalid(error.to_string()))?,
+        None => mcp_store::env_var_for(&name),
+    };
+    let known = blocking({
+        let root = root.clone();
+        let name = name.clone();
+        move || mercury_engine::connector::servers(&root).map(|servers| servers.iter().any(|server| server.name == name))
+    })
+    .await?;
+    if !known {
+        return Err(not_found(&name));
+    }
+    let key_name = name.clone();
+    let entry = blocking(move || mercury_engine::connector::set_server_api_key(&root, &key_name, &value)).await?;
+    Ok(json!({"ok":true,"name":name,"env_var":env_var,"server":summary_row(&entry)}))
+}

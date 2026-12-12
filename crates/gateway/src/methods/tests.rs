@@ -938,7 +938,7 @@ async fn every_advertised_method_answers_in_its_published_shape() {
         "cron.cancel", "cron.recover", "cron.status", "cron.submit", "kanban.run",
         "worker.register", "worker.adopt", "worker.persist",
         "bot_relay.cancel", "bot_relay.deliver", "bot_relay.reply", "bot_relay.settle",
-        "config.get", "config.set", "tools.configure", "mcp.servers.test",
+        "config.get", "config.set", "tools.configure", "mcp.servers.test", "mcp.servers.add", "mcp.servers.remove", "mcp.servers.set_api_key",
         "profiles.configure", "profiles.create", "profiles.get_asset", "profiles.set_asset", "projects.archive", "projects.create", "projects.delete", "projects.project_sessions", "projects.update", "projects.get",
         "skill.curator.configure", "skill.curator.pin", "skill.curator.restore",
         "skill.protect", "skill.review.get", "skill.review.approve", "skill.review.reject",

@@ -42,7 +42,11 @@ pub(super) const METHODS: &[&str] = &[
     "insights.get",
     "kanban.run",
     "llm.oneshot",
+    "mcp.catalog",
+    "mcp.servers.add",
     "mcp.servers.list",
+    "mcp.servers.remove",
+    "mcp.servers.set_api_key",
     "mcp.servers.status",
     "mcp.servers.test",
     "model.options",
@@ -125,7 +129,7 @@ const PRIVATE: &[&str] = &[
     "free_tier.provision", "free_tier.ack_notice", "free_tier.challenge_result",
     "display.install", "display.lease.acquire", "display.lease.release", "display.start", "display.stop", "display.thumbnail",
     "skill.protect", "skill.review.approve", "skill.review.get", "skill.review.list", "skill.review.reject", "skill.rollback",
-    "mcp.servers.test",
+    "mcp.servers.test", "mcp.servers.add", "mcp.servers.remove", "mcp.servers.set_api_key",
     "worker.adopt", "worker.persist", "worker.register",
 ];
 
@@ -1329,6 +1333,7 @@ fn unlink_profile_assets(dir: &Path, asset: &str) -> Result<usize> {
 mod billing;
 mod dispatch;
 mod kanban;
+mod mcp;
 mod plugins_hub;
 
 /// One `cron.manage` list row, shared with the native cron methods.

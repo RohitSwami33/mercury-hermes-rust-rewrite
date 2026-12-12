@@ -34,6 +34,7 @@ mod plugin_inference;
 mod plugin_worker;
 mod plugin_hooks;
 pub mod connector;
+pub mod mcp_store;
 pub mod skill_catalog;
 pub mod managed_skills;
 mod managed_skill_tool;
@@ -833,8 +834,13 @@ impl Session {
         let mut python_results = Vec::new();
         let mut mcp = Vec::new();
         if allow_tools && self.settings.connect_profile_mcp() {
-            match connector::connect(&self.profile_root).await {
-                Ok(server) => mcp.extend(server),
+            match connector::connect_all(&self.profile_root).await {
+                Ok((connected, failed)) => {
+                    mcp.extend(connected);
+                    if failed {
+                        let _ = events.try_send(Event::Warning("The profile MCP server is unavailable for this turn.".into()));
+                    }
+                }
                 Err(error) => {
                     eprintln!("profile MCP server unavailable: {error:#}");
                     let _ = events.try_send(Event::Warning("The profile MCP server is unavailable for this turn.".into()));
