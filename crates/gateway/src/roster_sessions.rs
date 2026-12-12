@@ -744,7 +744,7 @@ mod tests {
                 message["role"] == "assistant" && message["text"] == "scoped group response"
             })
             .count();
-        assert_eq!(replies, 2, "{transcript}");
+        assert_eq!(replies, 2);
         let updated = shared
             .dispatch(
                 "groups.update",

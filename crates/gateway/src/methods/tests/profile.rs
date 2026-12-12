@@ -1006,7 +1006,7 @@ async fn message_agent_dm_lands_in_bot_delivery_list_and_protocol_is_advertised(
     shared.dispatch("profiles.create", &json!({"name":"other"}), &local).await.unwrap();
 
     let listed = shared.dispatch("profiles.list", &json!({}), &local).await.unwrap();
-    assert_eq!(listed["bot_mode_protocol"], true, "{listed}");
+    assert_eq!(listed["bot_mode_protocol"], true);
 
     // A DM sent through the engine's shared store (the message_agent tool
     // path) is visible to the existing gateway sender listing.
@@ -1017,7 +1017,7 @@ async fn message_agent_dm_lands_in_bot_delivery_list_and_protocol_is_advertised(
     assert_eq!(ack["status"], "queued", "{ack}");
     let deliveries_list = shared.dispatch("bot_delivery.list", &json!({"profile":"work"}), &local).await.unwrap();
     let rows = deliveries_list["deliveries"].as_array().unwrap();
-    assert_eq!(rows.len(), 1, "{deliveries_list}");
+    assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["delivery_id"], ack["delivery_id"]);
     assert_eq!(rows[0]["target"], "other");
     assert_eq!(rows[0]["state"], "queued");

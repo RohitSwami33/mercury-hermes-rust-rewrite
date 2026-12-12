@@ -471,8 +471,8 @@ async fn native_cron_recover_settles_stuck_runs_and_skips_uncertain_admissions()
     hermes_engine::restore_conversation(&path, record.clone()).unwrap();
 
     let recovered = gateway.shared.dispatch("cron.recover", &json!({}), &local).await.unwrap();
-    assert_eq!(recovered["recovered"], 2, "{recovered}");
-    assert_eq!(recovered["skipped_uncertain"], 1, "{recovered}");
+    assert_eq!(recovered["recovered"], 2);
+    assert_eq!(recovered["skipped_uncertain"], 1);
     let settled: Vec<&str> = recovered["settled_run_ids"].as_array().unwrap().iter().map(|id| id.as_str().unwrap()).collect();
     assert!(settled.contains(&deleted.run.id.as_str()) && settled.contains(&unbound.run.id.as_str()));
     let deleted_run = store.runs(&deleted_job.id).unwrap().into_iter().next().unwrap();
@@ -1072,301 +1072,42 @@ async fn an_unreadable_conversation_is_left_out_of_the_session_list() {
     .unwrap();
     gateway.shutdown().await.unwrap();
 }
+
 #[tokio::test]
-async fn probe19_control_live_evidence() {
-    fn wall() -> f64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs_f64()
-    }
-    fn show(tag: &str, wall_before: f64, v: &serde_json::Value) {
-        eprintln!(
-            "PROBE19 {tag} wall_before={wall_before:.3} wall_after={:.3} value={v}",
-            wall()
-        );
-    }
-    fn show_err(tag: &str, e: &RpcError) {
-        eprintln!(
-            "PROBE19 {tag} ERROR code={} message={} data={}",
-            e.code, e.message, e.data
-        );
-    }
+async fn session_control_requires_attachment_and_keeps_a_paused_loop_across_restart() {
     let dir = tempfile::tempdir().unwrap();
-    let config = Config {
-        base_url: "http://127.0.0.1:1/v1".into(),
-        model: "fixture".into(),
-        api_key: String::new(),
-        ..Default::default()
-    };
-    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config.clone())).await.unwrap();
     let local = peer(true);
-    macro_rules! call {
-        ($m:expr, $p:expr) => {
-            (gateway.shared.dispatch($m, &$p, &local))
-        };
-    }
-    macro_rules! callp {
-        ($peer:expr, $m:expr, $p:expr) => {
-            (gateway.shared.dispatch($m, &$p, $peer))
-        };
-    }
-    let sid = call!("session.create", json!({"title":"Probe19"}))
-        .await
-        .unwrap()["session_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    call!("session.resume", json!({"session_id":sid})).await.unwrap();
-    eprintln!("PROBE19 SID={sid}");
+    let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &local).await;
+    let sid = call("session.create", json!({"title":"Control"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+    let session = json!({"session_id":sid});
+    call("session.resume", session.clone()).await.unwrap();
+    call("slash.exec", json!({"session_id":sid,"command":"/loop every 1h fixture loop --later --forever"})).await.unwrap();
+    let active = call("session.control.read", session.clone()).await.unwrap();
+    let updated = active["control"]["updated_at"].as_f64().unwrap();
+    assert!(updated > 0.0 && updated < active["control"]["loop"]["next_due_at"].as_f64().unwrap());
 
-    // Claim 1: fresh defaults via actual read method; also literal objective names.
-    let w = wall();
-    match call!("session.control.read", json!({"session_id":sid})).await {
-        Ok(v) => show("1_FRESH_READ", w, &v),
-        Err(e) => show_err("1_FRESH_READ", &e),
+    let pause = json!({"session_id":sid,"action":"loop.pause"});
+    for other in [peer(true), Peer { canonical: false, ..peer(false) }] {
+        assert!(gateway.shared.dispatch("session.control.read", &session, &other).await.is_err());
+        assert!(gateway.shared.dispatch("session.control", &pause, &other).await.is_err());
     }
-    match call!("session.control.get", json!({"session_id":sid})).await {
-        Ok(v) => show("1_LITERAL_control.get", w, &v),
-        Err(e) => show_err("1_LITERAL_control.get", &e),
+    for action in [json!(true), json!(-1), json!("x".repeat(10000))] {
+        assert!(call("session.control", json!({"session_id":sid,"action":action})).await.is_err());
     }
-    match call!(
-        "session.control.update",
-        json!({"session_id":sid,"budget_tokens":5000,"updated_by":"alice-probe"})
-    )
-    .await
-    {
-        Ok(v) => show("1_LITERAL_control.update_budget", w, &v),
-        Err(e) => show_err("1_LITERAL_control.update_budget", &e),
-    }
-    match call!("session.info", json!({"session_id":sid})).await {
-        Ok(v) => show("1_INFO", w, &v),
-        Err(e) => show_err("1_INFO", &e),
-    }
-    match call!("session.list", json!({"scope":"stored"})).await {
-        Ok(v) => show("1_LIST_STORED", w, &v),
-        Err(e) => show_err("1_LIST_STORED", &e),
-    }
-
-    // Start a loop (the local state session.control actually drives).
-    let started = call!(
-        "slash.exec",
-        json!({"session_id":sid,"command":"/loop every 1h fixture loop --later --forever"})
-    )
-    .await
-    .unwrap();
-    show("2_LOOP_STARTED", wall(), &started);
-    let w = wall();
-    let active = call!("session.control.read", json!({"session_id":sid}))
-        .await
-        .unwrap();
-    show("2_ACTIVE_READ", w, &active);
-    eprintln!(
-        "PROBE19 4KEY_ACTIVE updated_at={} next_due_at={} equal={} wall_now={:.3} updated_minus_wall={:?}",
-        active["control"]["updated_at"],
-        active["control"]["loop"]["next_due_at"],
-        active["control"]["updated_at"] == active["control"]["loop"]["next_due_at"],
-        wall(),
-        active["control"]["updated_at"].as_f64().map(|u| u - w)
-    );
-
-    // Claim 2+3: pause (the update action) with extra objective-style fields.
-    let w = wall();
-    match call!(
-        "session.control",
-        json!({"session_id":sid,"action":"loop.pause","updated_by":"alice-probe","budget_tokens":true,"bogus_unknown":123})
-    )
-    .await
-    {
-        Ok(v) => show("3_PAUSE_WITH_EXTRAS", w, &v),
-        Err(e) => show_err("3_PAUSE_WITH_EXTRAS", &e),
-    }
-    let w = wall();
-    let paused_read = call!("session.control.read", json!({"session_id":sid}))
-        .await
-        .unwrap();
-    show("3_PAUSED_READBACK", w, &paused_read);
-    eprintln!(
-        "PROBE19 4KEY_PAUSED updated_at={} next_due_at={} equal={} wall_now={:.3} updated_minus_wall={:?} active_loop={} paused_loop={}",
-        paused_read["control"]["updated_at"],
-        paused_read["control"]["loop"]["next_due_at"],
-        paused_read["control"]["updated_at"] == paused_read["control"]["loop"]["next_due_at"],
-        wall(),
-        paused_read["control"]["updated_at"].as_f64().map(|u| u - w),
-        active["control"]["loop"],
-        paused_read["control"]["loop"]
-    );
-
-    // Claim 5: second update after delay + an unrelated session mutation (title).
-    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-    let w = wall();
-    match call!("session.control", json!({"session_id":sid,"action":"loop.resume"})).await {
-        Ok(v) => show("5_RESUME_AFTER_1.1s", w, &v),
-        Err(e) => show_err("5_RESUME_AFTER_1.1s", &e),
-    }
-    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-    let w = wall();
-    match call!("session.title", json!({"session_id":sid,"title":"Probe19 renamed"})).await {
-        Ok(v) => show("5_TITLE_MUTATION", w, &v),
-        Err(e) => show_err("5_TITLE_MUTATION", &e),
-    }
-    let w = wall();
-    let after_title = call!("session.control.read", json!({"session_id":sid}))
-        .await
-        .unwrap();
-    show("5_READ_AFTER_TITLE", w, &after_title);
-    match call!("session.list", json!({"scope":"stored"})).await {
-        Ok(v) => show("5_LIST_AFTER_TITLE", w, &v),
-        Err(e) => show_err("5_LIST_AFTER_TITLE", &e),
-    }
-    let w = wall();
-    match call!("session.control", json!({"session_id":sid,"action":"loop.pause"})).await {
-        Ok(v) => show("5_PAUSE2", w, &v),
-        Err(e) => show_err("5_PAUSE2", &e),
-    }
-
-    // Claim 6: invalid types / unknown / huge / negative (adapted to actual params).
-    let bad: Vec<(&str, Value)> = vec![
-        ("6_action_bool_true", json!({"session_id":sid,"action":true})),
-        ("6_action_bool_budget_style", json!({"session_id":sid,"action":"loop.pause","budget_tokens":false})),
-        ("6_action_number", json!({"session_id":sid,"action":123})),
-        ("6_action_null", json!({"session_id":sid,"action":null})),
-        ("6_action_empty", json!({"session_id":sid,"action":""})),
-        ("6_action_spaces", json!({"session_id":sid,"action":"   "})),
-        ("6_args_string", json!({"session_id":sid,"action":"loop.pause","args":"nope"})),
-        ("6_args_array", json!({"session_id":sid,"action":"loop.pause","args":[1,2]})),
-        ("6_subgoal_remove_neg", json!({"session_id":sid,"action":"subgoal.remove","args":{"index":-5}})),
-        ("6_subgoal_remove_zero", json!({"session_id":sid,"action":"subgoal.remove","args":{"index":0}})),
-        ("6_subgoal_remove_bool", json!({"session_id":sid,"action":"subgoal.remove","args":{"index":true}})),
-        ("6_subgoal_remove_huge_u64", json!({"session_id":sid,"action":"subgoal.remove","args":{"index":u64::MAX}})),
-        ("6_subgoal_remove_float", json!({"session_id":sid,"action":"subgoal.remove","args":{"index":1.5}})),
-        ("6_unknown_action", json!({"session_id":sid,"action":"loop.explode"})),
-        ("6_budget_negative_unknown_field", json!({"session_id":sid,"action":"loop.pause","budget_tokens":-999})),
-        ("6_budget_huge_unknown_field", json!({"session_id":sid,"action":"loop.pause","budget_tokens":u64::MAX})),
-    ];
-    for (tag, params) in &bad {
-        match call!("session.control", params.clone()).await {
-            Ok(v) => show(tag, wall(), &v),
-            Err(e) => show_err(tag, &e),
-        }
-    }
-    let huge_action = "x".repeat(10000);
-    match call!(
-        "session.control",
-        json!({"session_id":sid,"action":huge_action})
-    )
-    .await
-    {
-        Ok(v) => show("6_action_huge_string", wall(), &v),
-        Err(e) => show_err("6_action_huge_string", &e),
-    }
-    // Invalid session_id types on read.
-    for (tag, params) in [
-        ("6_read_sid_bool", json!({"session_id":true})),
-        ("6_read_sid_number", json!({"session_id":123})),
-        ("6_read_sid_empty", json!({"session_id":""})),
-        ("6_read_sid_missing", json!({})),
-    ] {
-        match call!("session.control.read", params).await {
-            Ok(v) => show(tag, wall(), &v),
-            Err(e) => show_err(tag, &e),
-        }
-    }
-
-    // Claim 7: wrong-user / unattached / non-canonical callers.
-    let other = peer(true);
-    match callp!(&other, "session.control.read", json!({"session_id":sid})).await {
-        Ok(v) => show("7_OTHER_PEER_READ", wall(), &v),
-        Err(e) => show_err("7_OTHER_PEER_READ", &e),
-    }
-    match callp!(
-        &other,
-        "session.control",
-        json!({"session_id":sid,"action":"loop.resume"})
-    )
-    .await
-    {
-        Ok(v) => show("7_OTHER_PEER_PAUSE_RESUME", wall(), &v),
-        Err(e) => show_err("7_OTHER_PEER_PAUSE_RESUME", &e),
-    }
-    let noncanon = Peer {
-        id: new_id(),
-        events: Arc::default(),
-        stop: CancellationToken::new(),
-        canonical: false,
-        local_native: false,
-        provider_admin: false,
-        verified_identity: None,
-        member: None,
-        principal: None,
-        allow_unattached: false,
-    };
-    match callp!(&noncanon, "session.control.read", json!({"session_id":sid})).await {
-        Ok(v) => show("7_NONCANON_READ", wall(), &v),
-        Err(e) => show_err("7_NONCANON_READ", &e),
-    }
-    match callp!(
-        &noncanon,
-        "session.control",
-        json!({"session_id":sid,"action":"loop.resume"})
-    )
-    .await
-    {
-        Ok(v) => show("7_NONCANON_RESUME", wall(), &v),
-        Err(e) => show_err("7_NONCANON_RESUME", &e),
-    }
-
-    // Claim 8: persistence across gateway restart + resume from disk.
-    let pre = call!("session.control.read", json!({"session_id":sid}))
-        .await
-        .unwrap();
-    show("8_PRE_SHUTDOWN_READ", wall(), &pre);
-    let sid2 = sid.clone();
+    assert_eq!(call("session.control.read", session.clone()).await.unwrap()["control"]["loop"]["status"], "active");
+    let paused = call("session.control", pause).await.unwrap();
+    call("session.title", json!({"session_id":sid,"title":"Renamed"})).await.unwrap();
+    let renamed = call("session.control.read", session.clone()).await.unwrap();
+    assert_eq!(renamed["control"]["updated_at"], paused["control"]["updated_at"]);
     gateway.shutdown().await.unwrap();
-    let config2 = Config {
-        base_url: "http://127.0.0.1:1/v1".into(),
-        model: "fixture".into(),
-        api_key: String::new(),
-        ..Default::default()
-    };
-    let gateway2 = Gateway::start(GatewayConfig::new(dir.path(), config2)).await.unwrap();
-    let local2 = peer(true);
-    let resumed = gateway2
-        .shared
-        .dispatch("session.resume", &json!({"session_id":sid2}), &local2)
-        .await;
-    match resumed {
-        Ok(v) => show("8_RESTART_RESUME", wall(), &v),
-        Err(e) => show_err("8_RESTART_RESUME", &e),
-    }
-    let w = wall();
-    match gateway2
-        .shared
-        .dispatch("session.control.read", &json!({"session_id":sid2}), &local2)
-        .await
-    {
-        Ok(v) => show("8_AFTER_RESTART_READ", w, &v),
-        Err(e) => show_err("8_AFTER_RESTART_READ", &e),
-    }
-    match gateway2
-        .shared
-        .dispatch(
-            "slash.exec",
-            &json!({"session_id":sid2,"command":"/loop status"}),
-            &local2,
-        )
-        .await
-    {
-        Ok(v) => show("8_AFTER_RESTART_SLASH_STATUS", wall(), &v),
-        Err(e) => show_err("8_AFTER_RESTART_SLASH_STATUS", &e),
-    }
-    match gateway2
-        .shared
-        .dispatch("session.list", &json!({"scope":"stored"}), &local2)
-        .await
-    {
-        Ok(v) => show("8_AFTER_RESTART_LIST", wall(), &v),
-        Err(e) => show_err("8_AFTER_RESTART_LIST", &e),
-    }
-    gateway2.shutdown().await.unwrap();
+
+    let reopened = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    let local = peer(true);
+    reopened.shared.dispatch("session.resume", &session, &local).await.unwrap();
+    let restored = reopened.shared.dispatch("session.control.read", &session, &local).await.unwrap();
+    assert_eq!(restored["control"]["loop"]["status"], "paused");
+    assert_eq!(restored["control"]["revision"], paused["control"]["revision"]);
+    reopened.shutdown().await.unwrap();
 }
