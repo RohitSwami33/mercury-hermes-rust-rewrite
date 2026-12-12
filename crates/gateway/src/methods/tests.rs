@@ -112,12 +112,53 @@ async fn concurrent_delegation_pauses_leave_flag_and_ledgers_agreed() {
     let sid = call("session.create", json!({"title":"Pauses"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
     call("session.resume", json!({"session_id":sid})).await.unwrap();
 
+    let live = gateway.shared.session(&sid).await.unwrap();
+    let flag = || gateway.shared.delegation_paused.load(std::sync::atomic::Ordering::SeqCst);
+
+    // The flag store must happen inside the held sessions lock, as one
+    // unit with the ledger pushes. Hold that lock here: a dispatched
+    // pause cannot store until we release it, so the flag must not move
+    // while the lock is held. A store-before-lock order flips the flag
+    // during this window even though the pushes still wait, which is
+    // how the two halves would diverge.
+    for paused in [true, false] {
+        assert_eq!(flag(), !paused);
+        assert_eq!(live.delegations.is_paused(), !paused);
+        let sessions = gateway.shared.sessions.lock().await;
+        let shared = gateway.shared.clone();
+        let dispatch = tokio::spawn(async move {
+            let params = json!({"paused": paused});
+            let peer = peer(true);
+            shared.dispatch("delegation.pause", &params, &peer).await
+        });
+        // Give the spawned dispatch bounded chances to run up to the
+        // lock while we hold it, checking the flag each time.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        for _ in 0..100 {
+            assert_eq!(
+                flag(),
+                !paused,
+                "pause flag moved while the sessions lock was held"
+            );
+            assert!(
+                !dispatch.is_finished(),
+                "pause dispatch finished while the sessions lock was held"
+            );
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        drop(sessions);
+        dispatch.await.unwrap().unwrap();
+        assert_eq!(flag(), paused);
+        assert_eq!(live.delegations.is_paused(), paused);
+    }
+
     // Two operators pause and unpause at once. Whichever call takes the
     // session lock last wins both halves, so after each round the
-    // profile flag and every live ledger must agree; a store-then-lock
-    // interleave could leave the flag from one call and the ledgers
-    // from the other.
-    for _ in 0..8 {
+    // profile flag and every live ledger must agree.
+    for _ in 0..4 {
         let race = |paused: bool| {
             let shared = gateway.shared.clone();
             let peer = peer(true);
