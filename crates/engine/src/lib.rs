@@ -74,6 +74,7 @@ pub mod portal;
 pub mod bot_desktop;
 pub mod bot_relay;
 pub mod free_tier;
+pub mod onboarding;
 pub mod accounts;
 pub mod references;
 pub mod starmap;

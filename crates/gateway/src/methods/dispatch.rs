@@ -1155,7 +1155,88 @@ impl Shared {
                 let attempt = params.get("attempt").and_then(Value::as_u64).unwrap_or(0).min(u64::from(u32::MAX)) as u32;
                 Ok(json!({"accepted": free_tier::record_challenge_outcome(url, attempt, outcome)}))
             }
-            "onboarding.state" => Ok(json!({"run":false,"eligible":false})),
+            "free_tier.claim_nudge" => {
+                let kind = optional_string(params, "kind")?.unwrap_or(free_tier::TRIAL_OFFER).to_owned();
+                if !matches!(kind.as_str(), free_tier::TRIAL_OFFER | free_tier::CONNECTOR_OFFER) {
+                    return Err(RpcError::invalid("kind must be 'trial' or 'connector'"));
+                }
+                let claimed = blocking(move || FreeTier::local()?.claim_offer(&kind)).await?;
+                Ok(json!({"claimed":claimed}))
+            }
+            // First-run onboarding (the onboarding gateway methods): the flag,
+            // guide progress and the run in progress live in this profile's
+            // persisted state, so every handler here answers the same record.
+            "onboarding.state" => {
+                let assume_fresh = params["assume_fresh"].as_bool().unwrap_or(false);
+                let eligible = self.onboarding_eligible();
+                let root = library.root().to_owned();
+                let state = blocking(move || Onboarding::load(&root)).await?;
+                Ok(state.view(eligible, assume_fresh))
+            }
+            "onboarding.set_run" => {
+                let run = params.get("run").and_then(Value::as_bool)
+                    .ok_or_else(|| RpcError::invalid("onboarding.set_run requires a boolean 'run'"))?;
+                let step = optional_string(params, "step")?.map(str::to_owned);
+                if step.as_deref().is_some_and(|step| !mercury_engine::onboarding::STEPS.contains(&step)) {
+                    return Err(RpcError::invalid("Unknown setup step"));
+                }
+                let mark_offered = params["mark_profile_offered"].as_bool().unwrap_or(false);
+                let sessionless = params["sessionless"].as_bool().unwrap_or(false);
+                let restart = params["restart"].as_bool().unwrap_or(false);
+                let eligible = self.onboarding_eligible();
+                let root = library.root().to_owned();
+                let state = blocking(move || Onboarding::set_run(&root, run, step.as_deref(), mark_offered, sessionless, restart)).await?;
+                Ok(state.view(eligible, false))
+            }
+            "onboarding.start" => {
+                // Two windows pressing start at once get one chat and one run.
+                static START_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+                    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+                let _start_guard = START_LOCK.lock().await;
+                let rerun = params["rerun"].as_bool().unwrap_or(false);
+                let fresh_launch = params["fresh_launch"].as_bool().unwrap_or(false);
+                let root = library.root().to_owned();
+                let open = blocking({ let root = root.clone(); move || Onboarding::load(&root) }).await?;
+                if open.session_id.is_some() && !rerun && !fresh_launch {
+                    let sid = open.session_id.clone().unwrap_or_default();
+                    // Reopen the chat so the client attaches to a live session.
+                    self.resume(&json!({"session_id":sid}), peer).await?;
+                    return Ok(json!({"session_id":sid,"stored_session_id":sid,"resumed":true,"run_id":open.run_id}));
+                }
+                // A new run claims the welcome trial before its chat exists,
+                // so a refused claim leaves no guest and no chat. A rerun
+                // never claims: it runs on the configured model.
+                if !rerun && self.provider().validate().is_err() {
+                    let install = self.free_tier_install();
+                    let tier = FreeTier::local().map_err(RpcError::internal)?;
+                    if !tier.active() {
+                        if tier.blocker(install).is_some() {
+                            return Err(RpcError::new(5080, "no_model_for_onboarding", "The welcome trial is not available here, and no provider is set up."));
+                        }
+                        match tier.claim(install, false).await {
+                            Ok(_) if tier.active() => {}
+                            Ok(_) => return Err(RpcError::new(5080, "no_model_for_onboarding", "The welcome trial is not available here, and no provider is set up.")),
+                            Err(error) => match error.downcast::<free_tier::Failure>() {
+                                Ok(failure) => return Err(RpcError::new(5079, "welcome_trial_not_claimed", failure.error)),
+                                Err(error) => return Err(RpcError::internal(error)),
+                            },
+                        }
+                    }
+                }
+                let created = self.create(&json!({"title":"Welcome","source":"desktop"}), peer).await?;
+                let sid = created["session_id"].as_str()
+                    .ok_or_else(|| RpcError::internal("The onboarding chat has no session id"))?.to_owned();
+                let run_id = new_id();
+                let (state, created_run) = blocking({ let root = root.clone(); let sid = sid.clone(); move || Onboarding::begin_run(&root, &sid, &run_id, rerun || fresh_launch) }).await?;
+                Ok(json!({"session_id":sid,"stored_session_id":sid,"resumed":!created_run,"run_id":state.run_id}))
+            }
+            "onboarding.skip" => {
+                let id = optional_string(params, "session_id")?.or(optional_string(params, "session_key")?)
+                    .ok_or_else(|| RpcError::invalid("session_id is required"))?.to_owned();
+                let root = library.root().to_owned();
+                let skipped = blocking(move || Onboarding::skip(&root, Some(&id))).await?;
+                Ok(json!({"skipped":skipped}))
+            }
             "setup.status" => {
                 let ready = self.provider().validate().is_ok();
                 let credentials = blocking(move || Ok(mercury_engine::secret::policy(library.root()))).await?;

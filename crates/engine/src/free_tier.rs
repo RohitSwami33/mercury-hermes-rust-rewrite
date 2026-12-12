@@ -40,6 +40,19 @@ const MINT_COOLDOWN: Duration = Duration::from_secs(60);
 const CHALLENGE_WAIT: Duration = Duration::from_secs(120);
 const CHALLENGE_COPY: &str = "Nous needs to run a quick check before starting your free session.";
 
+/// The welcome trial's sign-in offer: its clock starts at the first finished
+/// task and each later offer needs another finished task plus a growing wait.
+pub const TRIAL_OFFER: &str = "trial";
+/// The connector sign-in offer, for a guest that connected an app on its own
+/// model key. Mercury's guest carries no connected-app signal, so this offer
+/// is never eligible here; the kind stays claimable in shape only.
+pub const CONNECTOR_OFFER: &str = "connector";
+const TRIAL_OFFER_FILE: &str = "sign-in-offer.json";
+const CONNECTOR_OFFER_FILE: &str = "connector-offer.json";
+/// Seconds from a finished task until its sign-in offer comes due.
+pub const OFFER_DELAY_S: f64 = 180.0;
+const REOFFER_AFTER_S: [f64; 3] = [60.0 * 60.0, 4.0 * 60.0 * 60.0, 24.0 * 60.0 * 60.0];
+
 // Failure codes, as the Python agent names them: surfaces key their copy on the code.
 pub const GATE_CLOSED: &str = "anon_gate_closed";
 pub const GATE_PAUSED: &str = "anon_gate_paused";
@@ -141,6 +154,19 @@ struct Guest {
 }
 impl Guest {
     fn usable(&self) -> bool { !self.access_token.is_empty() && self.expires_at > Utc::now().timestamp() + 60 }
+}
+
+/// One sign-in offer's clock: when tasks finished and when offers were claimed.
+#[derive(Serialize, Deserialize, Default, Clone, PartialEq)]
+struct OfferRecord {
+    #[serde(default)]
+    first_task_at: f64,
+    #[serde(default)]
+    last_task_at: f64,
+    #[serde(default)]
+    offers: u64,
+    #[serde(default)]
+    last_offered_at: f64,
 }
 
 /// What the caller knows about this install, read before the free tier answers.
@@ -280,6 +306,109 @@ impl FreeTier {
             return if payload.is_object() { Ok(payload) } else { Err(Refused::Status { status: StatusCode::BAD_GATEWAY, payload: Value::Null, retry_after: None }) };
         }
         Err(Refused::Status { status, payload, retry_after })
+    }
+
+    /// A task finished: the first one starts the trial offer's clock, later
+    /// ones re-arm it for the next offer.
+    pub fn record_task_done(&self, kind: &str) -> Result<()> {
+        self.offer_update(kind, |record| {
+            let now = offer_now();
+            if record.first_task_at <= 0.0 {
+                record.first_task_at = now;
+            }
+            record.last_task_at = now;
+        })
+    }
+
+    /// Seconds until `kind`'s sign-in offer comes due, or None when nothing
+    /// is pending or the offer cannot show here.
+    pub fn offer_due_in(&self, kind: &str) -> Result<Option<u64>> {
+        let record = self.offer_read(kind)?;
+        Ok(self.offer_due_at(&record, kind).map(|due| {
+            (due - offer_now()).ceil().max(0.0) as u64
+        }))
+    }
+
+    /// Claim the due sign-in offer of `kind`, before showing it, so exactly
+    /// one caller claims each time an offer comes due. False when none is due;
+    /// an unclaimed read writes nothing.
+    pub fn claim_offer(&self, kind: &str) -> Result<bool> {
+        let now = offer_now();
+        let record = self.offer_read(kind)?;
+        let due = self.offer_due_at(&record, kind);
+        if !due.is_some_and(|due| due <= now) {
+            return Ok(false);
+        }
+        let mut claimed = false;
+        self.offer_update(kind, |record| {
+            if self.offer_due_at(record, kind).is_some_and(|due| due <= now) {
+                record.offers += 1;
+                record.last_offered_at = now;
+                claimed = true;
+            }
+        })?;
+        Ok(claimed)
+    }
+
+    fn offer_path(&self, kind: &str) -> Result<PathBuf> {
+        let file = match kind {
+            TRIAL_OFFER => TRIAL_OFFER_FILE,
+            CONNECTOR_OFFER => CONNECTOR_OFFER_FILE,
+            _ => anyhow::bail!("Unknown sign-in offer kind {kind}"),
+        };
+        Ok(self.dir.join(file))
+    }
+
+    fn offer_read(&self, kind: &str) -> Result<OfferRecord> {
+        let path = self.offer_path(kind)?;
+        let record = std::fs::read_to_string(&path).ok()
+            .and_then(|text| serde_json::from_str::<OfferRecord>(&text).ok())
+            .filter(|record: &OfferRecord| record.first_task_at > 0.0)
+            .unwrap_or_default();
+        Ok(record)
+    }
+
+    fn offer_update(&self, kind: &str, edit: impl FnOnce(&mut OfferRecord)) -> Result<()> {
+        let path = self.offer_path(kind)?;
+        std::fs::create_dir_all(&self.dir)?;
+        let lock = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
+            .open(path.with_extension("lock"))?;
+        fs2::FileExt::lock_exclusive(&lock)?;
+        let mut record = self.offer_read(kind)?;
+        let before = record.clone();
+        edit(&mut record);
+        if record != before {
+            let mut out = NamedTempFile::new_in(&self.dir)?;
+            out.write_all(serde_json::to_string(&record)?.as_bytes())?;
+            out.as_file().sync_all()?;
+            out.persist(&path).context("Could not save the sign-in offer record")?;
+        }
+        Ok(())
+    }
+
+    /// When the offer is due: the first comes one delay after the first
+    /// finished task; each later one needs a task finished since the last
+    /// offer and comes off the later of its delay and the growing reoffer wait.
+    fn offer_due_at(&self, record: &OfferRecord, kind: &str) -> Option<f64> {
+        if record.first_task_at <= 0.0 || !self.offer_eligible(kind) {
+            return None;
+        }
+        if record.offers == 0 {
+            return Some(record.first_task_at + OFFER_DELAY_S);
+        }
+        let last_task = record.last_task_at.max(record.first_task_at);
+        if last_task <= record.last_offered_at {
+            return None;
+        }
+        let wait = REOFFER_AFTER_S[(record.offers as usize).saturating_sub(1).min(REOFFER_AFTER_S.len() - 1)];
+        Some((last_task + OFFER_DELAY_S).max(record.last_offered_at + wait))
+    }
+
+    fn offer_eligible(&self, kind: &str) -> bool {
+        // The trial offer shows while the welcome trial carries inference.
+        // The connector offer needs a guest that connected an app on its own
+        // key, a signal Mercury's guest does not carry, so it never shows.
+        kind == TRIAL_OFFER && self.active()
     }
 
     /// Mark the availability notice shown on this identity, so it dies with the identity.
@@ -459,6 +588,12 @@ pub fn record_challenge_outcome(url: &str, attempt: u32, outcome: &str) -> bool 
         }
         _ => false,
     }
+}
+
+/// The offer clock in seconds with millisecond precision, so a task that
+/// finishes in the same second as an offer still counts as finished after it.
+fn offer_now() -> f64 {
+    Utc::now().timestamp_millis() as f64 / 1000.0
 }
 
 fn last_failure() -> Option<Failure> { LAST_FAILURE.lock().unwrap().as_ref().map(|(failure, _)| failure.clone()) }

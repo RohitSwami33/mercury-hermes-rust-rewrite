@@ -1,7 +1,7 @@
 //! Profile-level methods of the published gateway contract, over the native library.
 //! Most reads need a native session. Changes need the private local client.
 use super::*;
-use mercury_engine::{bot_desktop, cron, free_tier::{self, FreeTier}, plugins, settings::ProfileSettings, skill_catalog, tools};
+use mercury_engine::{bot_desktop, cron, free_tier::{self, FreeTier}, onboarding::Onboarding, plugins, settings::ProfileSettings, skill_catalog, tools};
 
 pub(super) const METHODS: &[&str] = &[
     "agents.list",
@@ -35,6 +35,7 @@ pub(super) const METHODS: &[&str] = &[
     "display.thumbnail",
     "free_tier.ack_notice",
     "free_tier.challenge_result",
+    "free_tier.claim_nudge",
     "free_tier.provision",
     "free_tier.status",
     "i18n.languages",
@@ -52,6 +53,9 @@ pub(super) const METHODS: &[&str] = &[
     "mcp.servers.status",
     "mcp.servers.test",
     "model.options",
+    "onboarding.set_run",
+    "onboarding.skip",
+    "onboarding.start",
     "onboarding.state",
     "paste.collapse",
     "plugins.list",
@@ -143,7 +147,8 @@ const PRIVATE: &[&str] = &[
     "session.archive", "session.branch_stored", "session.context.refresh", "session.delete", "session.prune", "session.save", "session.set_hidden", "session.workspace.move", "llm.oneshot", "complete.path", "rollback.diff", "config.set", "tools.configure",
     "skill.curator.configure", "skill.curator.consolidate", "skill.curator.pause", "skill.curator.pin", "skill.curator.restore",
     "skill.curator.resume", "skill.curator.status", "skill.learning.graph",
-    "free_tier.provision", "free_tier.ack_notice", "free_tier.challenge_result",
+    "free_tier.provision", "free_tier.ack_notice", "free_tier.challenge_result", "free_tier.claim_nudge",
+    "onboarding.set_run", "onboarding.skip", "onboarding.start",
     "display.install", "display.lease.acquire", "display.lease.release", "display.start", "display.stop", "display.thumbnail",
     "skill.protect", "skill.review.approve", "skill.review.get", "skill.review.list", "skill.review.reject", "skill.rollback",
     "mcp.servers.test",
@@ -790,6 +795,16 @@ impl Shared {
             return Err(RpcError::new(4403, "permission_denied", "This authority serves only its own profile"));
         }
         Ok((requested, hosted))
+    }
+
+    /// Whether a first chat can run here: a provider is configured, or the
+    /// welcome trial carries inference or can still be claimed on this machine.
+    fn onboarding_eligible(&self) -> bool {
+        if self.provider().validate().is_ok() {
+            return true;
+        }
+        let install = self.free_tier_install();
+        FreeTier::local().is_ok_and(|tier| tier.active() || tier.blocker(install).is_none())
     }
 
     /// What the free tier needs to know about this profile: a Nous sign-in, or another provider.

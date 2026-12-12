@@ -3,6 +3,7 @@ use super::*;
 mod btw;
 mod mcp;
 mod images;
+mod onboarding;
 mod profile;
 mod stored_sessions;
 
@@ -1102,6 +1103,7 @@ async fn every_advertised_method_answers_in_its_published_shape() {
         "cron.cancel", "cron.recover", "cron.status", "cron.submit", "kanban.run",
         "image.attach", "image.attach_bytes", "image.detach",
         "worker.register", "worker.adopt", "worker.persist",
+        "onboarding.set_run", "onboarding.skip",
         "bot_relay.cancel", "bot_relay.deliver", "bot_relay.reply", "bot_relay.settle",
         "config.get", "config.set", "tools.configure", "mcp.servers.test",
         "profiles.configure", "profiles.create", "profiles.get_asset", "profiles.set_asset", "projects.archive", "projects.create", "projects.delete", "projects.project_sessions", "projects.update", "projects.get",
