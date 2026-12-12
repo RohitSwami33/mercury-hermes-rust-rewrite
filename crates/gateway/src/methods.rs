@@ -45,6 +45,10 @@ pub(super) const METHODS: &[&str] = &[
     "mcp.catalog",
     "mcp.servers.add",
     "mcp.servers.list",
+    "mcp.servers.oauth.callback",
+    "mcp.servers.oauth.cancel",
+    "mcp.servers.oauth.poll",
+    "mcp.servers.oauth.start",
     "mcp.servers.remove",
     "mcp.servers.set_api_key",
     "mcp.servers.status",
@@ -130,6 +134,7 @@ const PRIVATE: &[&str] = &[
     "display.install", "display.lease.acquire", "display.lease.release", "display.start", "display.stop", "display.thumbnail",
     "skill.protect", "skill.review.approve", "skill.review.get", "skill.review.list", "skill.review.reject", "skill.rollback",
     "mcp.servers.test", "mcp.servers.add", "mcp.servers.remove", "mcp.servers.set_api_key",
+    "mcp.servers.oauth.start", "mcp.servers.oauth.poll", "mcp.servers.oauth.callback", "mcp.servers.oauth.cancel",
     "worker.adopt", "worker.persist", "worker.register",
 ];
 

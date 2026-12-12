@@ -891,6 +891,16 @@ impl Shared {
                 let root = library.root().to_owned();
                 mcp::set_api_key(root, params).await
             }
+            "mcp.servers.oauth.start" => {
+                let root = library.root().to_owned();
+                mcp::oauth_start(self.mcp_oauth_flows.clone(), root, params).await
+            }
+            "mcp.servers.oauth.poll" => mcp::oauth_poll(self.mcp_oauth_flows.clone(), params).await,
+            "mcp.servers.oauth.callback" => {
+                let root = library.root().to_owned();
+                mcp::oauth_callback(self.mcp_oauth_flows.clone(), root, params).await
+            }
+            "mcp.servers.oauth.cancel" => mcp::oauth_cancel(self.mcp_oauth_flows.clone(), params).await,
             "mcp.servers.list" => {
                 let mut servers = Vec::new();
                 let root = library.root().to_owned();

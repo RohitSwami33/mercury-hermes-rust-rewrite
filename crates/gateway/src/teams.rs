@@ -1107,7 +1107,7 @@ mod tests {
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 207);
+        assert_eq!(methods.len(), 211);
         assert!(!member_profile_read("profiles.configure"));
         assert!(member_profile_read("spawn_tree.list"));
         assert!(member_profile_read("spawn_tree.load"));
@@ -1177,7 +1177,7 @@ mod tests {
         // profile server store and sealed credentials, are PRIVATE-listed
         // for the private profile client, and no member capability names
         // them, so members get neither discovery nor access.
-        for method in ["mcp.servers.add", "mcp.servers.remove", "mcp.servers.set_api_key"] {
+        for method in ["mcp.servers.add", "mcp.servers.remove", "mcp.servers.set_api_key", "mcp.servers.oauth.start", "mcp.servers.oauth.poll", "mcp.servers.oauth.callback", "mcp.servers.oauth.cancel"] {
             assert_eq!(
                 actions::classify(method, &json!({})).map(|operation| operation.target),
                 Ok(Target::UnscopedProfile),

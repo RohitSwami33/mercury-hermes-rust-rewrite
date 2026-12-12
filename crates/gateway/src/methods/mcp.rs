@@ -7,8 +7,17 @@
 //! rejected config, 4064 for an unknown server, 4090 for a duplicate name.
 //! Credentials are sealed by the engine store exactly like the single
 //! connector endpoint; summaries never carry token or header values.
+//!
+//! The `mcp.servers.oauth.*` verbs drive the engine's bounded in-memory
+//! flow registry for a named store server. The gateway binds no callback
+//! listener: `oauth.start` requires the client's own loopback
+//! `client_redirect_uri` (the deployment assumption stock desktop clients
+//! already follow), and `oauth.callback` is the code-exchange endpoint the
+//! client calls with the redirect it captured. A successful callback
+//! persists the access token as the server's single sealed store
+//! credential; pending flows do not survive a restart.
 use super::*;
-use mercury_engine::{mcp_store, settings::McpToolFilter};
+use mercury_engine::{mcp_oauth, mcp_store, settings::McpToolFilter};
 use std::collections::BTreeMap;
 
 const STDIO_DEFERRED: &str = "stdio MCP servers are deferred: executing a command supplied over RPC needs a trust design; pass config.url for an HTTP server";
@@ -271,4 +280,87 @@ pub(super) async fn set_api_key(root: PathBuf, params: &Value) -> RpcResult {
             }
         })?;
     Ok(json!({"ok":true,"name":name,"env_var":env_var,"server":summary_row(&entry)}))
+}
+
+fn oauth_name(params: &Value) -> Result<String, RpcError> {
+    let name = required_string(params, "name")?.trim().to_owned();
+    if name.is_empty() {
+        return Err(RpcError::invalid("name is required"));
+    }
+    Ok(name)
+}
+
+fn oauth_session(params: &Value) -> Result<String, RpcError> {
+    let session_id = required_string(params, "session_id")?.trim().to_owned();
+    if session_id.is_empty() {
+        return Err(RpcError::invalid("session_id is required"));
+    }
+    Ok(session_id)
+}
+
+/// `mcp.servers.oauth.start`: begin a PKCE flow for a named store server and
+/// return `{ok, session_id, auth_url, flow, expires_at}`. The client opens
+/// `auth_url`, hosts the loopback `client_redirect_uri`, and relays the
+/// captured redirect through `mcp.servers.oauth.callback`.
+pub(super) async fn oauth_start(flows: std::sync::Arc<mcp_oauth::Flows>, root: PathBuf, params: &Value) -> RpcResult {
+    let name = oauth_name(params)?;
+    let redirect = optional_string(params, "client_redirect_uri")?.map(str::to_owned);
+    match flows.start(&root, &name, redirect.as_deref()).await {
+        Ok(started) => Ok(json!({"ok":true,"session_id":started.session_id,"auth_url":started.auth_url,
+            "flow":"pkce","expires_at":started.expires_at})),
+        Err(mcp_oauth::FlowError::ServerNotFound(_)) => Err(not_found(&name)),
+        Err(error @ (mcp_oauth::FlowError::InProgress(_) | mcp_oauth::FlowError::TooMany)) => {
+            Err(RpcError::new(4090, "already_exists", error.to_string()))
+        }
+        Err(mcp_oauth::FlowError::InvalidRedirect(message)) => Err(invalid_config(message)),
+        Err(error) => Err(RpcError::unsupported(error.to_string())),
+    }
+}
+
+/// `mcp.servers.oauth.poll`: report one flow's status in the stock wire
+/// literals (`pending` / `approved` / `error`). Mercury does not probe for
+/// tools here, so `tools` is always null; `mcp.servers.test` probes.
+pub(super) async fn oauth_poll(flows: std::sync::Arc<mcp_oauth::Flows>, params: &Value) -> RpcResult {
+    let name = oauth_name(params)?;
+    let session_id = oauth_session(params)?;
+    let snapshot = flows.poll(&session_id, &name);
+    Ok(json!({"ok":true,"status":snapshot.status,"session_id":session_id,
+        "name":name,"error_message":snapshot.error_message,"auth_url":snapshot.auth_url,
+        "expires_at":snapshot.expires_at,"tools":Value::Null}))
+}
+
+/// `mcp.servers.oauth.callback`: relay a client-captured redirect (code,
+/// state, optional provider error and issuer) into its flow. Refusals keep
+/// the stock result shape — RPC success carrying `{ok:false, error_message}`
+/// — and never echo a token or secret.
+pub(super) async fn oauth_callback(
+    flows: std::sync::Arc<mcp_oauth::Flows>,
+    root: PathBuf,
+    params: &Value,
+) -> RpcResult {
+    let name = oauth_name(params)?;
+    let session_id = oauth_session(params)?;
+    let relayed = |key: &str| -> Result<Option<String>, RpcError> {
+        Ok(optional_string(params, key)?.filter(|value| !value.is_empty()).map(str::to_owned))
+    };
+    let code = relayed("code")?;
+    let state = relayed("state")?;
+    let provider_error = relayed("error")?;
+    let iss = relayed("iss")?;
+    match flows
+        .callback(&root, &session_id, &name, code.as_deref(), state.as_deref(), provider_error.as_deref(), iss.as_deref())
+        .await
+    {
+        Ok(()) => Ok(json!({"ok":true,"session_id":session_id})),
+        Err(error) => Ok(json!({"ok":false,"error_message":error.to_string()})),
+    }
+}
+
+/// `mcp.servers.oauth.cancel`: abandon one flow. Idempotent for finished
+/// flows and never unpersists an authorized token.
+pub(super) async fn oauth_cancel(flows: std::sync::Arc<mcp_oauth::Flows>, params: &Value) -> RpcResult {
+    let name = oauth_name(params)?;
+    let session_id = oauth_session(params)?;
+    let outcome = flows.cancel(&session_id, &name);
+    Ok(json!({"ok":outcome.ok,"status":outcome.status,"error_message":outcome.error_message}))
 }

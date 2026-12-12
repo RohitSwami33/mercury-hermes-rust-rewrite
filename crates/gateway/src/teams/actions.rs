@@ -250,7 +250,9 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         // credentials and are PRIVATE-listed for the private profile
         // client; no member capability names them, like the
         // `plugins.manage` mutations above.
-        "mcp.servers.add" | "mcp.servers.remove" | "mcp.servers.set_api_key" => {
+        "mcp.servers.add" | "mcp.servers.remove" | "mcp.servers.set_api_key"
+        | "mcp.servers.oauth.start" | "mcp.servers.oauth.poll" | "mcp.servers.oauth.callback"
+        | "mcp.servers.oauth.cancel" => {
             on(UnscopedProfile, &[])
         }
         "memory.providers" => on(Profile, &["discover_memory_providers"]),
@@ -416,7 +418,7 @@ mod tests {
             classify("mcp.catalog", &json!({})).unwrap().actions,
             &["discover_mcp_servers"]
         );
-        for write in ["mcp.servers.add", "mcp.servers.remove", "mcp.servers.set_api_key"] {
+        for write in ["mcp.servers.add", "mcp.servers.remove", "mcp.servers.set_api_key", "mcp.servers.oauth.start", "mcp.servers.oauth.poll", "mcp.servers.oauth.callback", "mcp.servers.oauth.cancel"] {
             let operation = classify(write, &json!({})).unwrap();
             assert_eq!(operation.target, Target::UnscopedProfile, "{write}");
             assert!(operation.actions.is_empty(), "{write}");
