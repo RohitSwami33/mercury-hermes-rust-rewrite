@@ -1858,7 +1858,7 @@ async fn plugins_hub_install_rejects_non_boolean_enable() {
     gateway.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn plugins_hub_member_mutations_denied() {
     use reliquary_governance::{Assignment, MemberId, MembershipSource, Permission, PolicyChange, PolicyMutation, RequestId, RoleDefinition, RoleId};
 
