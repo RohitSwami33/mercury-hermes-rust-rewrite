@@ -67,13 +67,13 @@ Where Iced differs from the browser the port adjusts rather than drops:
 The [pinned Hermes v0.23.5 OpenRPC contract](https://github.com/NousResearch/hermes-agent/blob/a428f5344f777ccafe389c79d5b09384abef1437/apps/shared/src/gateway-contract.openrpc.json) is compared with the default gateway including Reliquary, before role and scope filtering. The table groups regular names by namespace. The canonical-only lists follow it so every stock name appears once. [Comparison method and runtime filters](API_PARITY_REPORT.md#advertised-methods)
 
 <!-- gateway-inventory:begin -->
-The stock contract lists **265** regular and **54** canonical methods. **25** appear in both lists, giving **294** unique names. Mercury declares **210** static methods in the default build. **128** match names in the pinned contract and **82** fall outside its two lists.
+The stock contract lists **265** regular and **54** canonical methods. **25** appear in both lists, giving **294** unique names. Mercury declares **211** static methods in the default build. **129** match names in the pinned contract and **82** fall outside its two lists.
 
 | Regular namespace | In Mercury's static tables | Absent |
 | --- | --- | --- |
 | agents | `agents.list` | — |
 | approval | `approval.pending`, `approval.received`, `approval.respond` | — |
-| billing | — | `billing.auto_reload`, `billing.charge`, `billing.charge_status`, `billing.keep_going_on_credits`, `billing.state`, `billing.step_up` |
+| billing | `billing.state` | `billing.auto_reload`, `billing.charge`, `billing.charge_status`, `billing.keep_going_on_credits`, `billing.step_up` |
 | bot_delivery | `bot_delivery.list` | — |
 | bot_relay | `bot_relay.deliver`, `bot_relay.outbox.drain`, `bot_relay.reply`, `bot_relay.roster.sync` | — |
 | browser | — | `browser.manage` |

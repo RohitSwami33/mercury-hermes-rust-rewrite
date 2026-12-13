@@ -930,6 +930,8 @@ impl Shared {
             // Installing needs root on the host, which the person grants there: the command to run.
             "display.install" => Ok(json!({"installed":bot_desktop::missing_binaries().is_empty() && bot_desktop::supported_host(),
                 "supported":bot_desktop::supported_host(),"command":bot_desktop::install_command()})),
+            // Read-only Portal billing view (fail-open; see methods/billing.rs).
+            "billing.state" => self.billing_state(params).await,
             // Nous free tier (tui_gateway/methods_free_tier.py): status is a pure local read.
             "free_tier.status" => {
                 let install = self.free_tier_install();

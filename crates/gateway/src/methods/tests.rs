@@ -1,5 +1,6 @@
 use super::*;
 
+mod billing;
 mod profile;
 
 fn peer(local_native: bool) -> Peer {
@@ -746,6 +747,18 @@ async fn every_advertised_method_answers_in_its_published_shape() {
     assert!(shared.dispatch("projects.list", &json!({}), &other).await.is_ok());
     assert!(shared.dispatch("skill.learning.graph", &json!({}), &other).await.is_err());
     assert!(shared.dispatch("skill.curator.status", &json!({}), &other).await.is_err());
+    // billing.state answers {} fail-open (logged-out empty view in this
+    // fixture home). Like the free-tier doors it is UnscopedProfile:
+    // team members get neither discovery nor access.
+    let billing_shape = call("billing.state", json!({})).await.unwrap();
+    assert_eq!(billing_shape["ok"], billing_shape["error"].is_null());
+    assert_eq!(billing_shape["logged_in"], false);
+    assert_eq!(billing_shape["usage"]["available"], false);
+    assert!(billing_shape["plan_usage"].is_null());
+    assert_eq!(
+        crate::teams::actions::classify("billing.state", &json!({})).unwrap().target,
+        crate::teams::actions::Target::UnscopedProfile
+    );
     assert_eq!(METHODS.len(), METHODS.iter().collect::<std::collections::BTreeSet<_>>().len());
     gateway.shutdown().await.unwrap();
 }

@@ -14,6 +14,7 @@ pub const INFERENCE: &str = "https://inference-api.nousresearch.com/v1";
 pub const WELCOME: &str = "https://welcome-api.nousresearch.com/v1";
 pub const AUTO_MODEL: &str = "auto";
 const PORTAL: &str = "https://portal.nousresearch.com";
+const PORTAL_HOST: &str = "portal.nousresearch.com";
 const CLIENT_ID: &str = "hermes-cli";
 const SCOPE: &str = "inference:invoke";
 
@@ -54,10 +55,12 @@ fn read_own(path: &Path) -> Result<Option<Tokens>> {
         Err(e) => Err(e.into())
     }
 }
-fn cli_session() -> Option<Tokens> {
+fn cli_session() -> Option<Tokens> { cli_session_at(store_path().ok()?.parent()?.to_owned()) }
+
+fn cli_session_at(dir: PathBuf) -> Option<Tokens> {
     // A desktop disconnect never signs another installation out or silently
     // borrows that installation's account again.
-    if store_path().ok()?.with_file_name("portal-disconnected").exists() { return None; }
+    if dir.join("portal-disconnected").exists() { return None; }
     let home = std::env::var_os("HERMES_HOME").map(PathBuf::from).or_else(|| directories::BaseDirs::new().map(|dirs| dirs.home_dir().join(".hermes")))?;
     let store: Value = serde_json::from_reader(File::open(home.join("auth.json")).ok()?).ok()?;
     let state = store.pointer("/providers/nous")?;
@@ -75,6 +78,17 @@ pub fn is_available() -> bool {
         Ok(None) => cli_session().is_some(),
         Err(_) => false,
     }
+}
+
+/// Credential presence for Portal inference without touching the
+/// network: a usable or refreshable sign-in (or a borrowed CLI
+/// session), or the free-tier welcome credential `credential_tokens`
+/// falls back to when no sign-in exists. This is the probe-time half
+/// of the same resolver a generation attempt uses, so an availability
+/// probe and the attempt that follows it cannot disagree about the
+/// free tier.
+pub fn credential_available() -> bool {
+    is_available() || crate::free_tier::FreeTier::local().is_ok_and(|tier| tier.active())
 }
 
 /// The inference endpoint of a usable cached Portal session, without refreshing credentials.
@@ -387,6 +401,276 @@ mod tests {
     }
 }
 
+fn url_is_loopback(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else { return false };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// A configured Portal base override is usable only over https, or http on
+/// a loopback host (local dev stubs), and never carries userinfo that could
+/// disguise the real destination host.
+fn valid_portal_base(raw: &str) -> Option<String> {
+    let raw = raw.trim().trim_end_matches('/');
+    if raw.is_empty() {
+        return None;
+    }
+    let url = reqwest::Url::parse(raw).ok()?;
+    if !url.username().is_empty() || url.password().is_some() || url.host_str().is_none() {
+        return None;
+    }
+    if url.scheme() == "https" || (url.scheme() == "http" && url_is_loopback(&url)) {
+        Some(raw.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Portal base for billing reads: the operator's `MERCURY_PORTAL_BASE_URL`
+/// override (staging/dev, mirroring upstream's env escape hatch) or the
+/// production Portal origin the desktop billing screen has always used.
+/// An http off-loopback or userinfo-bearing override is ignored (prod).
+pub fn portal_base_url() -> String {
+    let raw = std::env::var("MERCURY_PORTAL_BASE_URL").unwrap_or_default();
+    valid_portal_base(&raw).unwrap_or_else(|| PORTAL.into())
+}
+
+/// Whether `base` is exactly the production Portal origin (the sign-in pin
+/// in `begin_login`), so a refresh minted by `renew_token` — which always
+/// posts to `PORTAL` — belongs to this base.
+fn is_portal_origin(base: &str) -> bool {
+    reqwest::Url::parse(base.trim().trim_end_matches('/'))
+        .is_ok_and(|url| url.origin().ascii_serialization() == PORTAL)
+}
+
+fn is_loopback_base(base: &str) -> bool {
+    reqwest::Url::parse(base.trim().trim_end_matches('/'))
+        .is_ok_and(|url| url_is_loopback(&url))
+}
+
+/// Whether a production Portal access token may be sent to `base` at all:
+/// only the production Portal origin itself, or a loopback base (the local
+/// dev/stub exemption — the same loopback allowance `valid_portal_base`
+/// grants http). A foreign/staging base must never receive a prod-minted
+/// token, usable or CLI-borrowed, so billing to one fails closed instead.
+fn prod_token_send_allowed(base: &str) -> bool {
+    is_portal_origin(base) || is_loopback_base(base)
+}
+
+/// Whether the billing read may run the refresh-token exchange for `base`.
+/// Stricter than `prod_token_send_allowed`: `renew_token` always posts to
+/// the production `PORTAL`, so only a production-origin base may refresh.
+/// On a loopback stub an expired token is `Failed` locally and must never
+/// trigger a real prod refresh (which a stub-side test could not detect,
+/// since both paths end in `Failed` with no billing request sent).
+fn refresh_allowed(base: &str) -> bool {
+    is_portal_origin(base)
+}
+
+/// Outcome of one structured Portal billing read. Fail-open by construction:
+/// only a genuine absence of an account (or HTTP 401) is `LoggedOut`; a
+/// corrupt/unreadable or expired own session, a failed refresh, HTTP 403,
+/// and other transport/HTTP/shape failures are `Failed` — callers map both
+/// to a valid empty view instead of erroring. `Ready` carries the raw Portal
+/// payload object plus the absolutized deep link (`portalUrl` from the
+/// server when it pins to `base`/`PORTAL`, else the caller's fallback).
+pub enum PortalStateFetch {
+    Ready { payload: Value, portal_url: Option<String> },
+    LoggedOut,
+    Failed(String),
+}
+
+/// The Nous free tier (a claimed guest with no Portal account) for `dir`:
+/// answered locally, never from a Portal round-trip.
+pub fn has_free_tier_account_at(dir: &Path) -> bool {
+    crate::free_tier::FreeTier::at(dir, PORTAL).is_ok_and(|tier| tier.active())
+}
+
+pub fn has_free_tier_account() -> bool {
+    Session::default_dir().is_ok_and(|dir| has_free_tier_account_at(&dir))
+}
+
+const FOREIGN_PORTAL_BASE: &str = "Could not use the Portal session with this Portal address";
+
+#[derive(Debug, PartialEq)]
+enum AccountToken {
+    Token(String),
+    LoggedOut,
+    Failed(String),
+}
+
+/// Map the locked re-read in `credential_tokens` to a billing token. Only
+/// called when an own session existed at the first read: a non-owned result
+/// means that session vanished under the lock (a concurrent disconnect), so
+/// the borrowed CLI/guest token must not be sent as this account's — that
+/// is `LoggedOut`, not a usable token. A refresh/transport failure is
+/// `Failed`.
+fn renewed_account_token(result: Result<(Tokens, bool)>) -> AccountToken {
+    match result {
+        Ok((token, true)) => AccountToken::Token(token.access_token),
+        Ok((_, false)) => AccountToken::LoggedOut,
+        Err(_) => AccountToken::Failed("Could not refresh the Portal session".into()),
+    }
+}
+
+/// A billing-capable Portal access token for `dir`'s own session, or the
+/// Python CLI's still-valid token when this installation has none. Unlike
+/// inference credentials this never falls through to the free-tier guest:
+/// a guest token has no billing account to read. Only a genuine absence of
+/// an own (and CLI) session is `LoggedOut`; a present-but-unreadable or
+/// expired own session, and a failed refresh, are `Failed`, so a broken
+/// sign-in is not silently conflated with being signed out. Every token
+/// returned here is prod-minted (own or CLI-borrowed), so it is gated by
+/// destination: unless `prod_token_send_allowed(base)` (prod origin or
+/// loopback), a present token is `Failed` and is never sent; a genuine
+/// absence stays `LoggedOut`, since there is no token to leak. Refresh is
+/// skipped when `base` is not the production Portal origin: `renew_token`
+/// always posts the (long-lived) refresh token to `PORTAL` and mints a prod
+/// token, neither of which belongs to a foreign/staging base — billing is a
+/// fail-open read, so an expired token there is `Failed` instead. The
+/// default configuration (`base == PORTAL`) refreshes exactly as before.
+/// Failure messages are fixed literals, never credential-bearing error text.
+async fn account_access_token(dir: &Path, base: &str) -> AccountToken {
+    let path = dir.join("portal-oauth.json");
+    match read_own(&path) {
+        Ok(Some(previous)) => {
+            if previous.usable() {
+                if !prod_token_send_allowed(base) {
+                    return AccountToken::Failed(FOREIGN_PORTAL_BASE.into());
+                }
+                return AccountToken::Token(previous.access_token);
+            }
+            if previous.refresh_token.as_deref().is_some_and(|token| !token.is_empty()) {
+                if !refresh_allowed(base) {
+                    return AccountToken::Failed("The Portal session has expired. Sign in again".into());
+                }
+                return renewed_account_token(credential_tokens(&path).await);
+            }
+            AccountToken::Failed("The Portal session has expired. Sign in again".into())
+        }
+        Ok(None) => match cli_session_at(dir.to_owned()) {
+            Some(token) if prod_token_send_allowed(base) => AccountToken::Token(token.access_token),
+            Some(_) => AccountToken::Failed(FOREIGN_PORTAL_BASE.into()),
+            None => AccountToken::LoggedOut,
+        },
+        Err(_) => AccountToken::Failed("Could not read the Portal session".into()),
+    }
+}
+
+/// Pin a server-supplied portal deep link like `begin_login` pins the
+/// verification origin: https only (http only from a loopback base to a
+/// loopback host), no userinfo, the host must be the configured base's
+/// host or the production Portal host, and the candidate's effective port
+/// must equal the base's effective port (production Portal candidates must
+/// additionally use the default https port). Anything else is rejected.
+fn validated_portal_url(base: &str, candidate: &reqwest::Url) -> Option<String> {
+    if !candidate.username().is_empty() || candidate.password().is_some() {
+        return None;
+    }
+    let base_url = reqwest::Url::parse(base.trim().trim_end_matches('/')).ok();
+    let scheme_ok = candidate.scheme() == "https"
+        || (candidate.scheme() == "http"
+            && base_url.as_ref().is_some_and(url_is_loopback)
+            && url_is_loopback(candidate));
+    if !scheme_ok {
+        return None;
+    }
+    let host = candidate.host_str()?;
+    let is_portal_host = host.eq_ignore_ascii_case(PORTAL_HOST);
+    let is_base_host = base_url
+        .as_ref()
+        .and_then(reqwest::Url::host_str)
+        .is_some_and(|base_host| base_host.eq_ignore_ascii_case(host));
+    if !is_portal_host && !is_base_host {
+        return None;
+    }
+    // Compare effective ports (explicit or scheme default): the candidate
+    // must land on the base's port — for a loopback base that means the
+    // stub's own port, not just any loopback port — and a production Portal
+    // host must additionally use the default https port, never an alternate
+    // such as :8443.
+    let candidate_port = candidate.port_or_known_default();
+    let base_port = base_url.as_ref().and_then(reqwest::Url::port_or_known_default);
+    let port_ok = candidate_port.is_some()
+        && candidate_port == base_port
+        && (!is_portal_host || (candidate.scheme() == "https" && candidate_port == Some(443)));
+    port_ok.then(|| candidate.to_string())
+}
+
+fn absolutize_portal_url(base: &str, raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() { return None; }
+    if let Ok(url) = reqwest::Url::parse(raw) {
+        return validated_portal_url(base, &url);
+    }
+    let joined = reqwest::Url::parse(&format!("{}/", base.trim_end_matches('/')))
+        .ok()?.join(raw).ok()?;
+    validated_portal_url(base, &joined)
+}
+
+async fn portal_state(dir: &Path, base: &str, segment: &str, label: &str, fallback: &str) -> PortalStateFetch {
+    let base = base.trim_end_matches('/');
+    let token = match account_access_token(dir, base).await {
+        AccountToken::Token(token) => token,
+        AccountToken::LoggedOut => return PortalStateFetch::LoggedOut,
+        AccountToken::Failed(message) => return PortalStateFetch::Failed(message),
+    };
+    // Defense in depth at the fetch site: no prod-minted token is sent to a
+    // foreign base, whatever `account_access_token` returned.
+    if !prod_token_send_allowed(base) {
+        return PortalStateFetch::Failed(FOREIGN_PORTAL_BASE.into());
+    }
+    let response = match client() {
+        Ok(client) => client.get(format!("{base}/api/billing/{segment}"))
+            .bearer_auth(&token).header("Accept", "application/json").send().await,
+        Err(_) => return PortalStateFetch::Failed("Could not reach Nous Portal".into()),
+    };
+    let mut response = match response {
+        Ok(response) => response,
+        Err(_) => return PortalStateFetch::Failed("Could not reach Nous Portal".into()),
+    };
+    if response.status().as_u16() == 401 { return PortalStateFetch::LoggedOut; }
+    if !response.status().is_success() {
+        return PortalStateFetch::Failed(format!("{label} is unavailable (HTTP {}).", response.status()));
+    }
+    let mut bytes = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if bytes.len() + chunk.len() > 256 * 1024 {
+                    return PortalStateFetch::Failed(format!("{label} response exceeded the size limit."));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => return PortalStateFetch::Failed("Could not reach Nous Portal".into()),
+        }
+    }
+    let payload: Value = match serde_json::from_slice(&bytes) {
+        Ok(value @ Value::Object(_)) => value,
+        _ => return PortalStateFetch::Failed(format!("Invalid {} response", label.to_lowercase())),
+    };
+    let portal_url = payload["portalUrl"].as_str()
+        .and_then(|raw| absolutize_portal_url(base, raw))
+        .or_else(|| Some(fallback.replace("{base}", base)));
+    PortalStateFetch::Ready { payload, portal_url }
+}
+
+/// Structured `GET {portal}/api/billing/state` for profile directory `dir`.
+pub async fn billing_state_at(dir: &Path, base: &str) -> PortalStateFetch {
+    portal_state(dir, base, "state", "Billing", "{base}/billing?topup=open").await
+}
+
+pub async fn billing_state() -> PortalStateFetch {
+    match Session::default_dir() {
+        Ok(dir) => billing_state_at(&dir, &portal_base_url()).await,
+        Err(_) => PortalStateFetch::Failed("could not load billing state".into()),
+    }
+}
+
 /// The stock desktop resolves billing on the Portal origin, independently of
 /// the chosen inference provider. Only summarized display fields leave here.
 pub async fn billing_overview() -> Result<Vec<(String,String)>> {
@@ -418,6 +702,200 @@ pub async fn billing_overview() -> Result<Vec<(String,String)>> {
         rows.push(("Payment method".into(),format!("{brand} •••• {last}")));
     }
     Ok(rows)
+}
+
+#[cfg(test)]
+mod billing_tests {
+    use super::*;
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Raw loopback HTTP stub: answers every request with the same
+    /// status/body and captures a sanitized request summary (request line
+    /// plus whether an Authorization header arrived — never its value).
+    async fn stub_portal(status: u16, body: &'static str) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { break };
+                let captured = captured.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let read = socket.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..read]).into_owned();
+                    let line = request.lines().next().unwrap_or_default().to_owned();
+                    let has_auth = request.to_lowercase().contains("authorization: bearer ");
+                    captured.lock().unwrap().push(format!("{line} auth={has_auth}"));
+                    let response = format!(
+                        "HTTP/1.1 {status} Stub\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    fn write_session(dir: &Path) {
+        let token = json!({
+            "access_token": "fixture-access",
+            "refresh_token": "fixture-refresh",
+            "inference_base_url": INFERENCE,
+            "expires_at": Utc::now().timestamp() + 3600,
+            "scope": SCOPE,
+        });
+        // Plain JSON passes `secret::unseal` through, as in the fixture test above.
+        std::fs::write(dir.join("portal-oauth.json"), token.to_string()).unwrap();
+    }
+
+    fn write_expired_session(dir: &Path, refresh_token: Option<&str>) {
+        let mut token = json!({
+            "access_token": "fixture-expired",
+            "inference_base_url": INFERENCE,
+            "expires_at": Utc::now().timestamp() - 3600,
+            "scope": SCOPE,
+        });
+        if let Some(refresh) = refresh_token {
+            token["refresh_token"] = json!(refresh);
+        }
+        std::fs::write(dir.join("portal-oauth.json"), token.to_string()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn billing_read_returns_structured_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        write_session(dir.path());
+        let (base, seen) = stub_portal(200, r#"{"org":{"id":"o1","slug":"acme","name":"Acme","role":"OWNER"},"balanceUsd":"12.50","portalUrl":"/billing?topup=open"}"#).await;
+        match billing_state_at(dir.path(), &base).await {
+            PortalStateFetch::Ready { payload, portal_url } => {
+                assert_eq!(payload["org"]["name"], "Acme");
+                assert_eq!(payload["balanceUsd"], "12.50");
+                assert_eq!(portal_url.as_deref(), Some(format!("{base}/billing?topup=open").as_str()));
+            }
+            _ => panic!("expected Ready billing payload"),
+        }
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("GET /api/billing/state "), "{}", requests[0]);
+        assert!(requests[0].contains("auth=true"), "{}", requests[0]);
+        assert!(!requests[0].contains("fixture-access"), "token leaked into stub log");
+    }
+
+    #[tokio::test]
+    async fn billing_reads_fail_open_logged_out_and_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        // Disconnected marker: the Python CLI session must not be borrowed, so
+        // logged-out is deterministic even on a machine with a CLI sign-in.
+        std::fs::write(dir.path().join("portal-disconnected"), b"disconnected").unwrap();
+        assert!(matches!(billing_state_at(dir.path(), "http://127.0.0.1:1").await, PortalStateFetch::LoggedOut));
+
+        write_session(dir.path());
+        let (base, _) = stub_portal(401, r#"{"error":"invalid_token"}"#).await;
+        assert!(matches!(billing_state_at(dir.path(), &base).await, PortalStateFetch::LoggedOut));
+
+        let (base, _) = stub_portal(500, r#"{"error":"boom"}"#).await;
+        match billing_state_at(dir.path(), &base).await {
+            PortalStateFetch::Failed(message) => {
+                assert!(message.contains("HTTP 500"), "unexpected failure message");
+                assert!(!message.contains("fixture-access"), "token leaked into failure message");
+            }
+            _ => panic!("expected Failed on HTTP 500"),
+        }
+        let (base, _) = stub_portal(200, "not json").await;
+        assert!(matches!(
+            billing_state_at(dir.path(), &base).await,
+            PortalStateFetch::Failed(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn expired_session_failures_are_static_and_local() {
+        let dir = tempfile::tempdir().unwrap();
+        // No refresh token: expired locally, fixed message, no token text.
+        write_expired_session(dir.path(), None);
+        match billing_state_at(dir.path(), "http://127.0.0.1:1").await {
+            PortalStateFetch::Failed(message) => {
+                assert_eq!(message, "The Portal session has expired. Sign in again");
+                assert!(!message.contains("fixture-expired"));
+            }
+            _ => panic!("expected Failed for expired session without refresh"),
+        }
+        // Refresh token present but a loopback base: refresh is prod-only, so
+        // the read still fails locally with the same static message instead
+        // of posting the refresh token to the production Portal.
+        write_expired_session(dir.path(), Some("fixture-refresh"));
+        match billing_state_at(dir.path(), "http://127.0.0.1:1").await {
+            PortalStateFetch::Failed(message) => {
+                assert_eq!(message, "The Portal session has expired. Sign in again");
+                assert!(!message.contains("fixture-expired"));
+                assert!(!message.contains("fixture-refresh"));
+            }
+            _ => panic!("expected Failed for expired session on loopback base"),
+        }
+    }
+
+    #[tokio::test]
+    async fn foreign_base_refuses_prod_token_without_sending() {
+        let dir = tempfile::tempdir().unwrap();
+        write_session(dir.path());
+        match billing_state_at(dir.path(), "https://staging.example.com").await {
+            PortalStateFetch::Failed(message) => assert_eq!(message, FOREIGN_PORTAL_BASE),
+            _ => panic!("expected Failed for foreign Portal base"),
+        }
+    }
+
+    #[test]
+    fn portal_url_is_pinned_to_base_or_portal_host() {
+        let prod = "https://portal.nousresearch.com";
+        assert_eq!(absolutize_portal_url(prod, "https://portal.nousresearch.com/billing?topup=open").as_deref(),
+            Some("https://portal.nousresearch.com/billing?topup=open"));
+        assert_eq!(absolutize_portal_url(prod, "/billing?topup=open").as_deref(),
+            Some("https://portal.nousresearch.com/billing?topup=open"));
+        // Foreign host, protocol-relative escape, downgrade, and userinfo
+        // disguises are all rejected (caller then uses its own fallback).
+        assert_eq!(absolutize_portal_url(prod, "https://evil.example/billing"), None);
+        assert_eq!(absolutize_portal_url(prod, "//evil.example/billing"), None);
+        assert_eq!(absolutize_portal_url(prod, "http://portal.nousresearch.com/billing"), None);
+        assert_eq!(absolutize_portal_url(prod, "https://user@portal.nousresearch.com/billing"), None);
+        assert_eq!(absolutize_portal_url(prod, "https://portal.nousresearch.com@evil.example/billing"), None);
+        assert_eq!(absolutize_portal_url(prod, "javascript:alert(1)"), None);
+        assert_eq!(absolutize_portal_url(prod, ""), None);
+        // A staging base accepts its own host and the prod Portal host.
+        let staging = "https://staging.example.com";
+        assert_eq!(absolutize_portal_url(staging, "https://staging.example.com/billing").as_deref(),
+            Some("https://staging.example.com/billing"));
+        assert_eq!(absolutize_portal_url(staging, "https://portal.nousresearch.com/billing").as_deref(),
+            Some("https://portal.nousresearch.com/billing"));
+        assert_eq!(absolutize_portal_url(staging, "/billing").as_deref(),
+            Some("https://staging.example.com/billing"));
+        // http is allowed only from a loopback base to a loopback host.
+        let loopback = "http://127.0.0.1:1234";
+        assert_eq!(absolutize_portal_url(loopback, "http://127.0.0.1:1234/billing").as_deref(),
+            Some("http://127.0.0.1:1234/billing"));
+        assert_eq!(absolutize_portal_url(loopback, "http://evil.example/billing"), None);
+        assert_eq!(absolutize_portal_url(prod, "http://127.0.0.1:1234/billing"), None);
+        assert_eq!(absolutize_portal_url(loopback, "ftp://127.0.0.1:1234/billing"), None);
+        // Ports are pinned too: the candidate's effective port must equal the
+        // base's, and the prod Portal host requires the default https port.
+        assert_eq!(absolutize_portal_url(prod, "https://portal.nousresearch.com:8443/billing"), None);
+        assert_eq!(absolutize_portal_url(prod, "https://portal.nousresearch.com:443/billing").as_deref(),
+            Some("https://portal.nousresearch.com/billing"));
+        assert_eq!(absolutize_portal_url(staging, "https://staging.example.com:8443/billing"), None);
+    }
+
+    #[test]
+    fn portal_base_override_requires_https_or_loopback() {
+        assert_eq!(valid_portal_base("https://staging.example.com/").as_deref(), Some("https://staging.example.com"));
+        assert_eq!(valid_portal_base("http://127.0.0.1:8080").as_deref(), Some("http://127.0.0.1:8080"));
+        assert_eq!(valid_portal_base("http://staging.example.com"), None);
+        assert_eq!(valid_portal_base("https://user@staging.example.com"), None);
+        assert_eq!(valid_portal_base(""), None);
+        assert_eq!(valid_portal_base("  "), None);
+    }
 }
 
 /// A hosted Hermes Cloud agent (the trimmed DTO of the portal's GET /api/agents).
