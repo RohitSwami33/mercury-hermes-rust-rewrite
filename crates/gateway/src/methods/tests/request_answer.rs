@@ -256,6 +256,10 @@ async fn request_answer_settles_tool_approval_by_choice() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+// The view guard below is held across awaits on purpose: it blocks the
+// spawned handler inside its per-session scan so the test controls
+// exactly when the stale-Arc race settles.
+#[allow(clippy::await_holding_lock)]
 async fn request_answer_expires_a_stale_session_arc_without_settling() {
     let (_dir, gateway) = started_gateway().await;
     let shared = &gateway.shared;
