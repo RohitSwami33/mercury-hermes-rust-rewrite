@@ -64,6 +64,13 @@ impl Shared {
                     "The selected provider changed during review",
                 ));
             }
+            // A saved profile default takes precedence over provider.set for
+            // scheduled work. Check it under the same lock as activation.
+            if shared.profile_model().config != provider {
+                return Err(RpcError::invalid(
+                    "The scheduler uses a different profile default. Match the reviewed endpoint and model before activating this routine",
+                ));
+            }
             if let Some(route) = deliver.strip_prefix("channel:")
                 && !shared
                     .messaging

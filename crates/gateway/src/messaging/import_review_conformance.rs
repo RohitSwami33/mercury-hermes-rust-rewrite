@@ -116,6 +116,59 @@ async fn import_review_verifies_one_route_then_reopens_with_the_same_next_slot()
             "{field}"
         );
     }
+    // Save a separate profile default and reselect the direct provider.
+    // The scheduler must not claim an occurrence on a different endpoint.
+    let home = gateway.shared.library.root();
+    let proxy = mercury_engine::Config {
+        kind: mercury_engine::ProviderKind::CliProxyApi,
+        base_url: "http://127.0.0.1:8317/v1".into(),
+        model: "profile-model".into(),
+        api_key: "proxy-fixture".into(),
+        cliproxyapi: Some(Default::default()),
+        ..Default::default()
+    };
+    let store = mercury_engine::credentials::EndpointStore::open(&home.join("providers")).unwrap();
+    store.save(Some("proxy"), "CLIProxyAPI", &proxy).unwrap();
+    let saved = store.config("proxy").unwrap();
+    let binding =
+        crate::provider_catalog::ModelEndpoint::new(Some("proxy".into()), &saved).unwrap();
+    gateway
+        .shared
+        .save_profile_model(crate::provider_catalog::Selection {
+            endpoint: Some(binding),
+            config: saved,
+            group: None,
+        })
+        .unwrap();
+    dispatch(
+        &gateway,
+        "provider.set",
+        &json!({"base_url":endpoint,"model":"fixture","api_key":"fixture-only"}),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        gateway.shared.profile_model().config.base_url,
+        proxy.base_url
+    );
+    assert_ne!(gateway.shared.provider().base_url, proxy.base_url);
+    assert!(
+        dispatch(&gateway, "cron.manage", &request, true)
+            .await
+            .is_err()
+    );
+    let paused = gateway
+        .shared
+        .scheduler
+        .jobs()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.id == job.id)
+        .unwrap();
+    assert!(paused.import_review_pending() && !paused.enabled && paused.next_run_at.is_none());
+    assert_eq!(paused.definition_revision, job.definition_revision);
+    std::fs::remove_file(home.join("default-cpa-model.json")).unwrap();
     let activated = dispatch(&gateway, "cron.manage", &request, true)
         .await
         .unwrap();

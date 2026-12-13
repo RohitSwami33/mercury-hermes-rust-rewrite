@@ -166,6 +166,10 @@ conversation, compression continuation, project, attachment, persona, memory
 file, skill, routine, settings file, messaging integration and credential, each with a disposition and
 its intended destination in the Mercury profile.
 
+The preview indexes folder rows by project ID. Within each project the primary
+path comes first, followed by distinct paths in database order. Every source
+folder row counts toward the 20,000-row limit, including orphaned references.
+
 - **Preserve** covers projects with all folders present, persona, notes,
   eligible skill folders and supported attachments. Skills require review.
 - **Transform** joins compression continuations, keeps available project
