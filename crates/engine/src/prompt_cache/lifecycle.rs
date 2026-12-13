@@ -196,6 +196,42 @@ impl Clock {
 }
 
 impl Session {
+    pub(crate) fn configure_cache_tier(
+        &self,
+        provider: &mut Provider,
+        route: &crate::inference::ModelIdentity,
+    ) {
+        // Only an adaptive personal chat needs a ledger read.
+        let setting = self.settings.prompt_cache_ttl.as_str();
+        let machine_paced = self.scheduled || self.child;
+        let timing = match (setting, machine_paced) {
+            ("auto", false) => usage::summary(&self.directory)
+                .unwrap_or_default()
+                .timing_for(&route.model, &route.provider),
+            _ => usage::Summary::default(),
+        };
+        let tier = Tier::from_summary(
+            setting,
+            machine_paced,
+            &timing,
+            chrono::Utc::now().timestamp_millis(),
+        );
+        provider
+            .set_cache_tier(tier.supported(provider.config(), &self.settings.prompt_cache_prices));
+    }
+
+    pub(crate) fn can_retain_prompt(
+        &self,
+        controls: &crate::TurnControls,
+        final_reply: bool,
+    ) -> bool {
+        self.input == crate::SessionInput::Native
+            && !self.child
+            && !self.scheduled
+            && !controls.defer_history()
+            && final_reply
+    }
+
     fn cache_provider(&self, config: Config, mut options: GenerationOptions) -> Result<Provider> {
         ensure!(
             config.kind == ProviderKind::Auto && options.provider_group.is_none(),

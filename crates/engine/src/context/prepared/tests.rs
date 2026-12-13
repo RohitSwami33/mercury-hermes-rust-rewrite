@@ -35,6 +35,10 @@ impl Drop for Fixture {
 
 impl Fixture {
     async fn new(reply: &str, metered: bool) -> Self {
+        Self::with_output(reply, metered, 3, false).await
+    }
+
+    async fn with_output(reply: &str, metered: bool, tokens: u64, tool: bool) -> Self {
         let log = Arc::new(Mutex::new(Vec::<Value>::new()));
         let seen = Arc::clone(&log);
         let reply = reply.to_owned();
@@ -43,7 +47,13 @@ impl Fixture {
             log.push(body);
             let text = if log.len() == 1 { &reply } else { "Inline fallback" };
             let mut delta = json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":"stop"}]});
-            if metered { delta["usage"] = json!({"prompt_tokens":1200,"completion_tokens":3}); }
+            if metered { delta["usage"] = json!({"prompt_tokens":1200,"completion_tokens":tokens}); }
+            if tool {
+                delta["choices"][0]["delta"]["tool_calls"] = json!([{
+                    "index":0,"id":"request","type":"function","function":{"name":"read_file","arguments":"{}"}
+                }]);
+                delta["choices"][0]["finish_reason"]=json!("tool_calls");
+            }
             async move { ([("content-type","text/event-stream")],format!("data: {delta}\n\ndata: [DONE]\n\n")) }
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -163,6 +173,7 @@ async fn concurrent_preparation_survives_reopen_and_saves_both_foreground_reques
         (1, 1206)
     );
     assert_eq!((usage.total.input, usage.total.output), (1200, 3));
+    assert_eq!(usage::read(&f.session).unwrap()[0].turn, 2);
     let (store, mut history) = Store::open(&f.session).unwrap();
     assert!(history.active_summary().is_none());
     history.turns.push(turn("Later"));
@@ -384,4 +395,185 @@ async fn empty_unmetered_oversized_growing_and_stale_replies_cannot_replace_inli
     );
     assert_eq!(usage::summary(&f.session).unwrap().prepared_summaries, 1);
     assert!(storage::read(&f.session).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn summary_limits_include_framing_and_accept_the_exact_budget() {
+    let f = Fixture::new("Brief", true).await;
+    let mut plan = f.job().plan;
+    plan.price.input = 2.5;
+    plan.price.output = 3.0;
+    plan.price.cache_read = 0.25;
+    plan.price.write_5m = 4.0;
+    let usage = Usage {
+        input: 10,
+        output: 4,
+        cache_read: 5,
+        cache_write: 3,
+    };
+    // Round once for the whole request (25 + 12 + 1.25 + 12).
+    assert_eq!(cost(&plan.price, usage), 51);
+    plan.price.prepare_summary_budget_micros = 51;
+    assert!(plan.permits_result(usage, 4, 51));
+    assert!(!plan.permits_result(usage, 3, 51));
+    assert!(!plan.permits_result(usage, 4, 52));
+    // 100 prompt bytes plus 512 framing tokens at 4, plus 10 outputs at 3.
+    plan.price.prepare_summary_budget_micros = 2478;
+    assert!(plan.permits_request(100, 2990, 10));
+    assert!(!plan.permits_request(100, 2991, 10));
+    assert!(!plan.permits_request(100, 2990, 0));
+    plan.price.prepare_summary_budget_micros -= 1;
+    assert!(!plan.permits_request(100, 2990, 10));
+    plan.price.prepare_summary_budget_micros = 10_000_000;
+    assert!(plan.permits_request(512 * 1024, 100, 10));
+    assert!(!plan.permits_request(512 * 1024 + 1, 100, 10));
+    assert!(smaller("done", 2));
+    assert!(!smaller("done", 1));
+    assert!(!smaller("     ", 10));
+    assert!(smaller(&"a".repeat(8192), 2049));
+    assert!(!smaller(&"a".repeat(8193), 2050));
+}
+
+#[tokio::test]
+async fn only_a_committed_personal_turn_can_hand_off_one_plan_on_its_own_route() {
+    let f = Fixture::new("Brief", true).await;
+    assert!(Plan::eligible_turn(false, false, false));
+    for (unattended, cancelled, bot) in [
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        assert!(!Plan::eligible_turn(unattended, cancelled, bot));
+    }
+    let other = Provider::new(Config {
+        api_key: "different".into(),
+        ..f.provider.config().clone()
+    })
+    .unwrap();
+    assert!(!Plan::matches_route(&f.provider, &other));
+    let fallback = Provider::new(f.provider.config().clone())
+        .unwrap()
+        .protect_fallback(vec![]);
+    assert!(!Plan::matches_route(&f.provider, &fallback));
+    let mut session = Session::open_for_profile(&f.session, None, f.root.path()).unwrap();
+    let take = |s: &mut Session| {
+        s.summary_plan = Some(Box::new(f.job().plan));
+        s.take_summary_preparation()
+    };
+    assert!(take(&mut session).is_some());
+    assert!(session.take_summary_preparation().is_none());
+    session.history.turns[2].status = Status::Running;
+    assert!(take(&mut session).is_none());
+    session.history.turns.pop();
+    assert!(take(&mut session).is_none());
+    session.history.turns.push(turn("Now"));
+    session.profile_root = f.root.path().join("another-profile");
+    assert!(take(&mut session).is_none());
+    session.profile_root = f.root.path().to_path_buf();
+    session.directory = f.root.path().join("subagents/a");
+    assert!(take(&mut session).is_none());
+    assert_eq!(f.count(), 0);
+}
+
+#[tokio::test]
+async fn streamed_summary_replies_enforce_the_byte_limit_before_storage() {
+    for length in [8192, 8193] {
+        let text = "x".repeat(length);
+        let f = Fixture::new(&text, true).await;
+        let (reply, output) = f
+            .provider
+            .prepare_summary(&[json!({"role":"user","content":"summarize"})], 1024)
+            .await
+            .unwrap();
+        assert!(output.usage.is_some());
+        if length == 8192 {
+            assert_eq!(reply, text);
+        } else {
+            assert!(reply.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn candidate_bounds_exclude_the_unseen_tail_and_count_the_running_turn() {
+    let f = Fixture::new("Port", true).await;
+    assert!(f.run().await);
+    let candidate = storage::read(&f.session).unwrap().unwrap();
+    assert!(candidate.valid_range(3, 1, 0));
+    assert!(!candidate.valid_range(2, 1, 0));
+    assert!(!candidate.valid_range(3, 0, 0));
+    assert!(!candidate.valid_range(3, 1, 1));
+    let invalid = Candidate {
+        seen: 1,
+        through: 1,
+        text: String::new(),
+        proof: [0; 32],
+    };
+    assert!(!invalid.valid_range(3, 1, 0));
+    let mut history = f.history();
+    history.turns.push(Turn {
+        status: Status::Running,
+        ..turn("Current")
+    });
+    let budget = history.turns[candidate.through..]
+        .iter()
+        .map(turn_tokens)
+        .sum::<usize>()
+        + 1;
+    for (limit, expected) in [(budget - 1, false), (budget, true)] {
+        let mut snapshot = history.clone();
+        let saved = storage::read(&f.session).unwrap().unwrap();
+        assert_eq!(
+            saved
+                .apply(
+                    &mut snapshot,
+                    3,
+                    &f.provider,
+                    limit,
+                    f.settings().redact_secrets,
+                    &f.session
+                )
+                .unwrap(),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn authorization_and_pricing_are_rechecked_before_sending_and_before_publishing() {
+    use std::cell::Cell;
+    for revoke_at in [2, 3] {
+        for change_price in [false, true] {
+            let f = Fixture::new("Brief", true).await;
+            let checks = Cell::new(0);
+            let accepted = f
+                .job()
+                .run(CancellationToken::new(), |_| {
+                    checks.set(checks.get() + 1);
+                    if checks.get() == revoke_at {
+                        if !change_price {
+                            return false;
+                        }
+                        f.configure(0);
+                    }
+                    true
+                })
+                .await
+                .unwrap();
+            assert!(!accepted);
+            assert_eq!(f.count(), usize::from(revoke_at == 3));
+            assert!(storage::read(&f.session).unwrap().is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn replies_at_the_output_cap_are_usable_but_overruns_and_tool_calls_are_only_metered() {
+    for (tokens, tool, expected) in [(1024, false, true), (1025, false, false), (3, true, false)] {
+        let f = Fixture::with_output("Port", true, tokens, tool).await;
+        assert_eq!(f.run().await, expected);
+        assert_eq!(f.count(), 1);
+        assert_eq!(usage::read(&f.session).unwrap()[0].usage.output, tokens);
+        assert_eq!(storage::read(&f.session).unwrap().is_some(), expected);
+    }
 }

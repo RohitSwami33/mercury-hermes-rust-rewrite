@@ -47,6 +47,33 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
+    pub(crate) fn eligible_turn(unattended: bool, cancelled: bool, bot_chat: bool) -> bool {
+        !unattended && !cancelled && !bot_chat
+    }
+
+    fn matches_route(original: &Provider, fresh: &Provider) -> bool {
+        fresh.can_prepare_summary() && fresh.route_identity() == original.route_identity()
+    }
+
+    fn permits_request(&self, bytes: usize, tokens: usize, limit: u64) -> bool {
+        if limit == 0 || !fits_input(bytes) || tokens.saturating_add(limit as usize) > self.budget {
+            return false;
+        }
+        // Include framing, the highest prompt rate and the full output cap.
+        let highest = self
+            .price
+            .input
+            .max(self.price.cache_read)
+            .max(self.price.write_5m);
+        let upper =
+            (highest * (bytes + 512) as f64 + self.price.output * limit as f64).ceil() as u64;
+        upper <= self.price.prepare_summary_budget_micros
+    }
+
+    fn permits_result(&self, usage: Usage, limit: u64, micros: u64) -> bool {
+        usage.output <= limit && micros <= self.price.prepare_summary_budget_micros
+    }
+
     pub(crate) fn capture(
         provider: &Provider,
         settings: &ProfileSettings,
@@ -67,7 +94,7 @@ impl Plan {
         let fresh =
             Provider::new_with_options(provider.config().clone(), provider.options().clone())
                 .ok()?;
-        if !fresh.can_prepare_summary() || fresh.route_identity() != provider.route_identity() {
+        if !Self::matches_route(provider, &fresh) {
             return None;
         }
         Some(Self {
@@ -140,7 +167,7 @@ impl SummaryPreparation {
         for turn in &history.turns[already..through] {
             piece.push_str(&describe(turn, &self.session)?);
             piece.push('\n');
-            if piece.len() > MAX_INPUT_BYTES {
+            if !fits_input(piece.len()) {
                 return Ok(None);
             }
         }
@@ -153,22 +180,7 @@ impl SummaryPreparation {
             .max_output_tokens
             .unwrap_or(1024)
             .min(1024) as u64;
-        if limit == 0
-            || bytes > MAX_INPUT_BYTES
-            || estimate(&messages, &[]).saturating_add(limit as usize) > plan.budget
-        {
-            return Ok(None);
-        }
-        // A conservative preflight counts each UTF-8 byte as a token and
-        // includes framing, the largest prompt price and the full output cap.
-        let highest = plan
-            .price
-            .input
-            .max(plan.price.cache_read)
-            .max(plan.price.write_5m);
-        let upper =
-            (highest * (bytes + 512) as f64 + plan.price.output * limit as f64).ceil() as u64;
-        if upper > plan.price.prepare_summary_budget_micros {
+        if !plan.permits_request(bytes, estimate(&messages, &[]), limit) {
             return Ok(None);
         }
         let covered = covered_tokens(&history, already, through);
@@ -250,8 +262,7 @@ impl SummaryPreparation {
             || !authorized(provider.config())
             || !job.current()
             || !output.calls.is_empty()
-            || usage.output > request.limit
-            || micros > plan.price.prepare_summary_budget_micros
+            || !plan.permits_result(usage, request.limit, micros)
             || !smaller(&text, request.covered)
         {
             return Ok(false);
@@ -283,6 +294,10 @@ fn covered_tokens(history: &History, already: usize, through: usize) -> usize {
             .sum::<usize>()
 }
 
+fn fits_input(bytes: usize) -> bool {
+    bytes <= MAX_INPUT_BYTES
+}
+
 fn smaller(text: &str, covered: usize) -> bool {
     !text.trim().is_empty() && text.len() <= MAX_OUTPUT_BYTES && text.len().div_ceil(4) < covered
 }
@@ -309,6 +324,13 @@ impl Write for Signer {
 }
 
 impl Candidate {
+    fn valid_range(&self, turns: usize, running: usize, already: usize) -> bool {
+        self.seen <= turns
+            && self.through < self.seen
+            && self.through <= running
+            && self.through > already
+    }
+
     fn sign(
         &self,
         history: &History,
@@ -345,10 +367,7 @@ impl Candidate {
         session: &Path,
     ) -> Result<bool> {
         let already = history.active_summary().map_or(0, |s| s.through);
-        if self.seen > history.turns.len()
-            || self.through >= self.seen
-            || self.through > running
-            || self.through <= already
+        if !self.valid_range(history.turns.len(), running, already)
             || !smaller(&self.text, covered_tokens(history, already, self.through))
         {
             return Ok(false);
