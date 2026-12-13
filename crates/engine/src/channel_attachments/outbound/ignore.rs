@@ -133,3 +133,30 @@ fn pattern(rule: &str) -> Result<String> {
     re.push_str(if directory { "/$" } else { "/?$" });
     Ok(re)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blank_comments_and_empty_rules_do_not_consume_matchers() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = Dir::open_ambient_dir(root.path(), cap_std::ambient_authority()).unwrap();
+        std::fs::write(root.path().join(".gitignore"), "\n# comment\n!\n/\n").unwrap();
+        let mut rules = Rules::default();
+        rules.extend(&dir, 0).unwrap();
+        assert_eq!(rules.patterns, 2);
+        assert!(rules.levels.is_empty());
+    }
+
+    #[test]
+    fn a_trailing_double_star_descends_but_a_single_star_and_escaped_star_do_not() {
+        let matches = |rule| regex::Regex::new(&pattern(rule).unwrap()).unwrap();
+        assert!(matches("logs/**").is_match("logs/a/b.txt"));
+        assert!(!matches("logs/*").is_match("logs/a/b.txt"));
+        assert!(matches(r"\#draft.txt").is_match("#draft.txt"));
+        assert!(matches(r"a\*.txt").is_match("a*.txt"));
+        assert!(!matches(r"a\*.txt").is_match("abc.txt"));
+        assert!(pattern("unfinished\\").is_err());
+    }
+}

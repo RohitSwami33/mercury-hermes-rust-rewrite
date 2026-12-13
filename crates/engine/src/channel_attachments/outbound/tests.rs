@@ -23,6 +23,7 @@ fn text_and_media_require_a_supported_type_and_matching_bytes() {
         ("voice.ogg", b"OggS..."),
         ("voice.wav", b"RIFFxxxxWAVEtest"),
         ("music.mp3", b"ID3..."),
+        ("frame.mp3", b"\xff\xfb\x90\x64"),
         ("clip.mp4", b"\0\0\0\x18ftypisom"),
     ] {
         let path = root.path().join(name);
@@ -49,6 +50,12 @@ fn text_and_media_require_a_supported_type_and_matching_bytes() {
         ("apple.key", b"hello"),
         ("image.jpg", b"GIF89a"),
         ("bad.webP", b"RIFF"),
+        ("bad.wav", b"RIFFxxxxWEBP"),
+        ("partial.wav", b"xxxx0000WAVE"),
+        ("layer.mp3", b"\xff\xe0"),
+        ("sync.mp3", b"\xff\x06"),
+        ("short.mp3", b"\xff"),
+        ("prefix.mp3", b"\x00\xfb"),
         ("credentials.json", b"{}"),
         ("log.csv", b"password=fixture-placeholder"),
         ("config.json", br#"{"access_token":"sample-value"}"#),
@@ -61,6 +68,15 @@ fn text_and_media_require_a_supported_type_and_matching_bytes() {
 
 #[test]
 fn workspace_boundary_protected_names_and_aliases_are_checked_before_staging() {
+    for name in [
+        " leading.txt",
+        "tab\tname.txt",
+        "line\nbreak.txt",
+        "file.txt ",
+        "trailing.",
+    ] {
+        assert!(!allowed_name(name), "{name:?}");
+    }
     let home = tempdir().unwrap();
     let root = home.path().join("workspace");
     fs::create_dir(&root).unwrap();
@@ -160,6 +176,20 @@ fn workspace_and_nested_ignore_rules_apply_in_order() {
 }
 
 #[test]
+fn ignore_files_share_one_budget_across_directories() {
+    let root = tempdir().unwrap();
+    let sub = root.path().join("sub");
+    fs::create_dir(&sub).unwrap();
+    fs::write(sub.join("report.txt"), b"report").unwrap();
+    let half = "#".repeat(128 * 1024);
+    fs::write(root.path().join(".gitignore"), &half).unwrap();
+    fs::write(sub.join(".gitignore"), &half).unwrap();
+    assert!(capture(root.path(), "sub/report.txt").is_some());
+    fs::write(sub.join(".gitignore"), format!("{half}\n")).unwrap();
+    assert!(capture(root.path(), "sub/report.txt").is_none());
+}
+
+#[test]
 fn source_size_and_late_policy_changes_fail_closed() {
     let root = tempdir().unwrap();
     let root = root.path();
@@ -191,6 +221,14 @@ fn checked_bytes_are_rejected_if_the_file_or_ancestor_changes() {
     fs::create_dir(&dir).unwrap();
     let file = dir.join("report.txt");
     fs::write(&file, b"before").unwrap();
+    let directory = Dir::open_ambient_dir(&dir, ambient_authority()).unwrap();
+    let mut source = Source::open(&directory, "report.txt").unwrap();
+    assert!(source.unchanged().unwrap());
+    fs::write(&file, b"modified").unwrap();
+    assert!(!source.unchanged().unwrap());
+    assert!(source.read(6).is_err());
+    use std::io::Seek;
+    assert_eq!(source.file.stream_position().unwrap(), 7);
     assert!(
         snapshot(root, "art/report.txt", || fs::write(&file, b"new content")
             .unwrap())

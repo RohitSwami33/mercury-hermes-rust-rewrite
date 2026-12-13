@@ -246,7 +246,7 @@ impl Source {
         let mut options = OpenOptions::new();
         options.read(true);
         #[cfg(unix)]
-        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+        options.custom_flags(std::ops::BitOr::bitor(libc::O_NONBLOCK, libc::O_NOFOLLOW));
         #[cfg(windows)]
         {
             use cap_std::fs::MetadataExt;
@@ -271,7 +271,9 @@ impl Source {
     fn read(&mut self, limit: u64) -> Result<Vec<u8>> {
         ensure!(self.stamp.len <= limit);
         let mut bytes = Vec::with_capacity(self.stamp.len as usize);
-        (&mut self.file).take(limit + 1).read_to_end(&mut bytes)?;
+        (&mut self.file)
+            .take(limit.saturating_add(1))
+            .read_to_end(&mut bytes)?;
         ensure!(bytes.len() as u64 == self.stamp.len && self.unchanged()?);
         Ok(bytes)
     }
