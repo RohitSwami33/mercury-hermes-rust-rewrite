@@ -73,6 +73,25 @@ struct Stamp {
     identity: (u64, u64),
     #[cfg(unix)]
     changed: (i64, i64),
+    #[cfg(windows)]
+    tail: [u8; 32],
+}
+
+// A same-size rewrite of the newest row can share the previous write
+// timestamp on Windows. Check a bounded suffix on the locked handle.
+// Preserve its position, including when reading the suffix fails.
+#[cfg(any(windows, test))]
+fn tail_signature(mut file: &File, length: u64) -> std::io::Result<[u8; 32]> {
+    use ring::digest::{SHA256, digest};
+    let mut block = [0u8; 4096];
+    let start = length.saturating_sub(block.len() as u64);
+    let saved = file.stream_position()?;
+    file.seek(SeekFrom::Start(start))?;
+    let tail = &mut block[..(length - start) as usize];
+    let read = file.read_exact(tail);
+    file.seek(SeekFrom::Start(saved))?;
+    read?;
+    Ok(digest(&SHA256, tail).as_ref().try_into().expect("SHA-256"))
 }
 
 impl Stamp {
@@ -100,6 +119,8 @@ impl Stamp {
             identity,
             #[cfg(unix)]
             changed: (metadata.ctime(), metadata.ctime_nsec()),
+            #[cfg(windows)]
+            tail: tail_signature(_file, metadata.len()).ok()?,
         })
     }
 }
@@ -182,8 +203,8 @@ pub(crate) fn append(directory: &Path, record: &Record) -> Result<()> {
     };
     if committed != metadata.len() {
         file.set_len(committed)?;
-        file.seek(SeekFrom::Start(committed))?;
     }
+    file.seek(SeekFrom::Start(committed))?;
     file.write_all(&line)?;
     if let Some(mut summary) = previous {
         summary.include(record);
@@ -261,6 +282,8 @@ mod tests {
             identity: (3, 8),
             #[cfg(unix)]
             changed: (1, 2),
+            #[cfg(windows)]
+            tail: [7; 32],
         };
         for i in 0..CAPACITY {
             insert(
@@ -281,6 +304,31 @@ mod tests {
         assert_eq!(recent.len(), CAPACITY);
         assert_eq!(recent.front().unwrap().0, Path::new("2"));
         assert_eq!(recent[CAPACITY - 2].0, Path::new("0"));
+    }
+
+    #[test]
+    fn a_same_length_recent_edit_changes_the_signature_without_moving_the_writer() {
+        let mut file = tempfile::tempfile().unwrap();
+        for len in [0usize, 1, 4095, 4096, 4097, 20_000] {
+            file.rewind().unwrap();
+            file.set_len(0).unwrap();
+            let data = vec![b'a'; len];
+            file.write_all(&data).unwrap();
+            let before = tail_signature(&file, len as u64).unwrap();
+            let expected =
+                ring::digest::digest(&ring::digest::SHA256, &data[len.saturating_sub(4096)..]);
+            assert_eq!(before.as_slice(), expected.as_ref());
+            assert_eq!(file.stream_position().unwrap(), len as u64);
+            if len != 0 {
+                file.seek(SeekFrom::End(-1)).unwrap();
+                file.write_all(b"b").unwrap();
+                file.rewind().unwrap();
+                assert_ne!(tail_signature(&file, len as u64).unwrap(), before);
+                assert_eq!(file.stream_position().unwrap(), 0);
+            }
+            assert!(tail_signature(&file, len as u64 + 1).is_err());
+            assert_eq!(file.stream_position().unwrap(), 0);
+        }
     }
 
     #[test]

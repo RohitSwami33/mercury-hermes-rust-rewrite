@@ -301,3 +301,22 @@ fn concurrent_profiles_keep_independent_usage_without_lost_appends() {
         total(&read(a.path()).unwrap())
     );
 }
+
+
+#[test]
+fn rewriting_the_last_timestamp_in_place_invalidates_idle_time_at_the_same_file_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut row = record(1, 73, 0);
+    row.at_ms = 1_777_777_777_777;
+    append(dir.path(), &row).unwrap();
+    assert_eq!(summary(dir.path()).unwrap().last_at_ms, Some(row.at_ms));
+    let path = dir.path().join(LEDGER);
+    let previous = fs::metadata(&path).unwrap();
+    row.at_ms -= 600_000;
+    let mut file = fs::File::create(&path).unwrap();
+    writeln!(&mut file, "{}", serde_json::to_string(&row).unwrap()).unwrap();
+    assert_eq!(file.metadata().unwrap().len(), previous.len());
+    file.set_modified(previous.modified().unwrap()).unwrap();
+    drop(file);
+    assert_eq!(summary(dir.path()).unwrap().last_at_ms, Some(row.at_ms));
+}
