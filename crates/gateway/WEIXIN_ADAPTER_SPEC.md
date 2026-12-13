@@ -1,10 +1,16 @@
-# Weixin stock plugin implementation spec
+# Weixin protocol reference
 
-Register personal WeChat as a bundled `weixin` adapter using Tencent's iLink Bot API. Start after both WeCom modes and the shared contract pass. A headless profile can privately enroll a bot, serve authorized DMs, exchange encrypted CDN media and reopen the saved poll position and conversation context. Group delivery is capability-gated because iLink commonly withholds ordinary group events. [Shared gateway contract](ADAPTER_CONTRACT.md#shared-requirements-for-stock-plugins) · [WeCom spec](WECOM_ADAPTER_SPEC.md) · [Hermes Weixin guide](https://github.com/NousResearch/hermes-agent/blob/v0.23.4/website/docs/user-guide/messaging/weixin.md) · [Tencent iLink protocol](https://github.com/Tencent/openclaw-weixin/blob/main/docs/protocol.md) · [Next adapter, QQ Bot](QQBOT_ADAPTER_SPEC.md)
+**Installed package migration.** [#321](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/321) supersedes this bundled adapter proposal. For an installed Weixin catalog package, preserve settings and binding intent under the [migration rules](ADAPTER_CONTRACT.md#package-migration-and-labs). Before advertising support, verify peer conversations and media through the native owner.
+
+## Superseded transport design
+
+The design and acceptance tests below are historical. They do not describe a registered Mercury transport or block the [adapter sequence](../../BACKEND_PARITY_PLAN.md#messaging-implementation-order).
+
+The original proposal would register personal WeChat as a bundled `weixin` adapter using Tencent's iLink Bot API. A headless profile can privately enroll a bot, serve authorized DMs, exchange encrypted CDN media and reopen the saved poll position and conversation context. Group delivery is capability-gated because iLink commonly withholds ordinary group events. [Shared gateway contract](ADAPTER_CONTRACT.md#shared-requirements-for-stock-plugins) · [Hermes Weixin guide](https://github.com/NousResearch/hermes-agent/blob/v0.23.4/website/docs/user-guide/messaging/weixin.md) · [Tencent iLink protocol](https://github.com/Tencent/openclaw-weixin/blob/main/docs/protocol.md)
 
 ## Registration and polling
 
-Put the Rust factory and wire client in `mercury_gateway::messaging::weixin`. The adapter owns iLink enrollment, long poll, CDN protocol and rendering. The profile owner stores verified identity, private secrets, leases, cursors, grants and effects. Use Tencent's current owner-private QR flow and the provider's authorization or verification steps where required. Stage setup state under an expiring owner lease. Accept credentials after verifying the confirmed bot and matching endpoint. Scope token-bearing hosts, including provider-declared regional redirects. An expired account requires reauthorization. Rotation that proves the same account preserves receipts. A different account requires a new binding. [Mercury adapter seam](src/messaging/types.rs) · [Hermes QR flow](https://github.com/NousResearch/hermes-agent/blob/v0.23.4/plugins/platforms/weixin/adapter.py#L587)
+The proposal placed the Rust factory and wire client in a gateway module. The adapter owns iLink enrollment, long poll, CDN protocol and rendering. The profile owner stores verified identity, private secrets, leases, cursors, grants and effects. Use Tencent's current owner-private QR flow and the provider's authorization or verification steps where required. Stage setup state under an expiring owner lease. Accept credentials after verifying the confirmed bot and matching endpoint. Scope token-bearing hosts, including provider-declared regional redirects. An expired account requires reauthorization. Rotation that proves the same account preserves receipts. A different account requires a new binding. [Mercury adapter seam](src/messaging/types.rs) · [Hermes QR flow](https://github.com/NousResearch/hermes-agent/blob/v0.23.4/plugins/platforms/weixin/adapter.py#L587)
 
 Lease one active `getupdates` consumer per account. Commit the dispositions or recoverable handoffs of a returned batch before advancing opaque `get_updates_buf`. Keep the previous position on partial failure and merge repeated copies by authenticated message identity. Separate normal poll timeout, transient errors, rate limits, expired credentials and invalid cursor. Honor bounded server timing hints. On restart reopen account and cursor together. A necessary reset reports any loss of continuity. [Hermes poll loop](https://github.com/NousResearch/hermes-agent/blob/v0.23.4/plugins/platforms/weixin/adapter.py#L812)
 
@@ -20,11 +26,11 @@ Resolve authorized images, files, video and voice. Keep the asset's source and q
 
 Prepare one stable `client_id` per immutable send part. Classify transport and iLink application status separately from user-visible delivery. An expired context prevents contextual reply. Qualify any provider-permitted later context refresh or tokenless proactive send for that exact verified peer. Require proactive policy for the latter and proven prior non-acceptance before switching a pending effect. Treat `client_id` as correlation until a supported replay guarantee establishes automatic retransmission. An ambiguous send waits for exact evidence or owner resolution. A verified eligible home peer can receive scheduled and manual results using the same outbox after restart. Report the blocked route when the account or provider no longer permits delivery. [Tencent send protocol](https://github.com/Tencent/openclaw-weixin/blob/main/docs/protocol.md) · [Hermes send classification](https://github.com/NousResearch/hermes-agent/blob/v0.23.4/plugins/platforms/weixin/adapter.py#L985)
 
-## Implementation and acceptance
+## Historical acceptance tests
 
 | Step | Prerequisite | Evidence |
 | --- | --- | --- |
-| Private setup and polling | Both WeCom gates and shared conformance | Verified QR enrollment, account leases, durable cursor and batch replay. |
+| Private setup and polling | Shared contract (historical) | Verified QR enrollment, account leases, durable cursor and batch replay. |
 | Sessions, media and outbox | Durable intake | DM and group capability rules, native controls, context freshness and encrypted media round trip. |
 | Live acceptance | Transport and shared conformance | Real WeChat bot DM, media and qualified outbound delivery after reconnect and restart. |
 

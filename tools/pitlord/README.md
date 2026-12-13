@@ -24,6 +24,8 @@ python -B scripts/check_semantic_architecture.py --naming-only
 
 The [naming rules](naming.json) check tracked file and directory names and non-Markdown text. Stage new and renamed paths before running locally. The wrapper builds a temporary tree from the working copies of Git-tracked files, keeping build outputs outside Pitlord's scan. It masks only [registered literals](naming-exceptions.json). Each entry needs an exact repo-relative path, case-sensitive literal, positive count, reason and removal condition. Longer literals match first. Include enough context to distinguish a required compatibility value from a new product name. Counts must match exactly, including after deleting an alias. When a file split moves a registered literal, re-register it under the new path in the same change. Billing, connector, and plugin tests register their stock env names and provenance fields the same way. Gateway plugin-hub tests register the stock manifest extension key the same way.
 
+When moving [plugin catalog tests](../../crates/engine/src/plugins/updates/catalog_tests.rs), check the source and destination counts for upstream IDs and repository names. Keep exact identifiers from the [catalog](../../docs/plugin-catalog.md) and run the naming check on the staged paths before merging.
+
 ~~~json
 {"path":"fixtures/stock.txt","literal":"HERMES_HOME","count":1,"reason":"Stock CLI configuration","remove_when":"Stock CLI retires this key"}
 ~~~
