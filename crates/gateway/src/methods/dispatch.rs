@@ -1069,6 +1069,7 @@ impl Shared {
                     Ok(json!({"text":text,"route":route}))
                 }
             }
+            "prompt.btw" => self.prompt_btw(params, peer).await,
             "cron.manage" => self.manage_cron(params).await,
             "inbox.list" => self.inbox_list(params).await,
             "inbox.read" => self.inbox_read(params).await,

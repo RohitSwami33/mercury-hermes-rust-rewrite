@@ -60,6 +60,7 @@ mod status_report;
 pub use status_report::capture_report_environment;
 mod socket_events;
 mod turn_control;
+mod client_hello;
 use authority::{Authority, Receipt};
 pub use host::GatewayHost;
 mod telegram_host;
@@ -122,6 +123,7 @@ pub const METHODS: &[&str] = &[
     "runtime.describe",
     "gateway.capabilities",
     "client.capabilities",
+    "client.hello",
     "session.create",
     "session.route",
     "session.handoff",
@@ -1850,6 +1852,7 @@ impl Shared {
             "client.capabilities" => Ok(
                 json!({"server_requests":[],"declines_not_shown":false,"canonical_clarify_batch":false}),
             ),
+            "client.hello" => self.client_hello(params, peer).await,
             "cron.chat" => {
                 if !peer.canonical { return Err(RpcError::unsupported("A native session is required")); }
                 let id = required_string(params, "job_id")?;

@@ -59,6 +59,7 @@ pub(super) const METHODS: &[&str] = &[
     "projects.project_sessions",
     "projects.set_active",
     "projects.update",
+    "prompt.btw",
     "reload.env",
     "reload.mcp",
     "rollback.diff",
@@ -1313,6 +1314,7 @@ fn unlink_profile_assets(dir: &Path, asset: &str) -> Result<usize> {
     Ok(removed)
 }
 
+mod btw;
 mod dispatch;
 
 /// One `cron.manage` list row, shared with the native cron methods.

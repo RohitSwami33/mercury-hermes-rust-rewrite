@@ -1,5 +1,7 @@
 use super::*;
 
+mod btw;
+mod client_hello;
 mod profile;
 
 fn peer(local_native: bool) -> Peer {
@@ -719,7 +721,7 @@ async fn every_advertised_method_answers_in_its_published_shape() {
     assert_eq!(call("bot_relay.settle", json!({"id":settle_id})).await.unwrap()["reason"], "runtime_coordination_required");
 
     let unanswered = [
-        "llm.oneshot", "command.resolve", "skill.curator.consolidate",
+        "llm.oneshot", "prompt.btw", "command.resolve", "skill.curator.consolidate",
         "free_tier.challenge_result", "display.start", "display.lease.acquire",
     ];
     let exercised_with_arguments = [
