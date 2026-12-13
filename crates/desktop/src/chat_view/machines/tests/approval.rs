@@ -186,3 +186,170 @@ async fn neither_a_late_read_nor_a_write_can_cross_session_or_connection_changes
     conn.close();
     next.close();
 }
+
+#[tokio::test]
+async fn the_status_bar_and_composer_require_a_connected_owner_to_report_the_policy() {
+    use crate::interaction_tests::{click_label, element_texts};
+
+    if !in_isolated_profile() {
+        return;
+    }
+    let (mut app, row) = local();
+    let mut remote = Fixture::new().await;
+    let conn = saved(&mut app, &remote.addr, "Office");
+    conn.connect().await.unwrap();
+    select(&mut app, &conn, &row.id, info(&row.id, "manual", true));
+    let check = |app: &Mercury, expected: &str| {
+        let composer = app.portal_composer(iced::widget::Space::new().into(), false, false);
+        assert!(
+            element_texts(composer)
+                .iter()
+                .any(|label| label == expected)
+        );
+        assert!(
+            element_texts(app.statusbar())
+                .iter()
+                .any(|label| label == expected)
+        );
+    };
+    check(&app, "Manual");
+    let click = click_label(app.statusbar(), "Manual");
+    assert!(matches!(
+        click.as_slice(),
+        [Message::Statusbar(statusbar::Action::Approval)]
+    ));
+    let refresh = tokio::spawn(outputs(apply(&mut app, click)));
+    remote
+        .next("session.info")
+        .await
+        .1
+        .send(info(&row.id, "off", true))
+        .unwrap();
+    finish(&mut app, refresh).await;
+    check(&app, "Off");
+    app.chat.ready = false;
+    check(&app, "Unknown");
+    assert!(outputs(app.refresh_approval(false)).await.is_empty());
+    app.chat.ready = true;
+    conn.close();
+    check(&app, "Unknown");
+    assert!(outputs(app.refresh_approval(false)).await.is_empty());
+    assert!(remote.incoming.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn editing_requires_a_complete_owner_identity_and_an_idle_turn() {
+    if !in_isolated_profile() {
+        return;
+    }
+    let (mut app, row) = local();
+    let mut remote = Fixture::new().await;
+    let conn = saved(&mut app, &remote.addr, "Office");
+    conn.connect().await.unwrap();
+    for missing in ["profile_id", "replay_epoch", "approval_mode_editable"] {
+        let mut value = info(&row.id, "manual", true);
+        value[missing] = json!("");
+        select(&mut app, &conn, &row.id, value);
+        assert_eq!(app.approval_mode(), "manual");
+        assert!(app.approval_unavailable().is_some(), "{missing}");
+    }
+    select(&mut app, &conn, &row.id, info(&row.id, "manual", true));
+    assert!(app.approval_unavailable().is_none());
+    assert!(outputs(app.change_approval("invalid")).await.is_empty());
+    for (running, submitting, stopping) in [
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        app.running = running;
+        app.chat.submitting = submitting;
+        app.stopping = stopping;
+        assert!(app.approval_unavailable().is_some());
+        assert!(outputs(app.change_approval("smart")).await.is_empty());
+    }
+    assert!(remote.incoming.try_recv().is_err());
+    conn.close();
+}
+
+#[tokio::test]
+async fn snapshots_and_reads_must_agree_on_the_session_profile_and_replay_epoch() {
+    if !in_isolated_profile() {
+        return;
+    }
+    let (mut app, row) = local();
+    let mut remote = Fixture::new().await;
+    let conn = saved(&mut app, &remote.addr, "Office");
+    conn.connect().await.unwrap();
+    let sid = row.id.as_str();
+    let original = info(sid, "manual", true);
+    select(&mut app, &conn, sid, original.clone());
+    for (outer, inner) in [(sid, "other"), ("other", sid)] {
+        app.chat.approval.snapshot(
+            Some(sid),
+            &json!({
+                "stored_session_id":outer, "info":info(inner, "off", true)
+            }),
+        );
+        assert_eq!(app.approval_mode(), "unknown");
+    }
+    for field in ["profile_id", "replay_epoch", "stored_session_id"] {
+        select(&mut app, &conn, sid, original.clone());
+        let loading = tokio::spawn(outputs(app.refresh_approval(false)));
+        let mut value = info(sid, "off", true);
+        value[field] = json!("other");
+        remote.next("session.info").await.1.send(value).unwrap();
+        finish(&mut app, loading).await;
+        assert_eq!(app.approval_mode(), "unknown", "{field}");
+    }
+    conn.close();
+}
+
+#[tokio::test]
+async fn a_new_snapshot_supersedes_a_read_but_an_outstanding_write_needs_confirmation() {
+    if !in_isolated_profile() {
+        return;
+    }
+    let (mut app, row) = local();
+    let mut remote = Fixture::new().await;
+    let conn = saved(&mut app, &remote.addr, "Office");
+    conn.connect().await.unwrap();
+    let sid = row.id.as_str();
+    select(&mut app, &conn, sid, info(sid, "manual", true));
+    let next = json!({"stored_session_id":sid, "info":info(sid, "smart", true)});
+    let read = tokio::spawn(outputs(app.refresh_approval(false)));
+    remote
+        .next("session.info")
+        .await
+        .1
+        .send(info(sid, "off", true))
+        .unwrap();
+    let queued = read.await.unwrap();
+    app.chat.approval.snapshot(Some(sid), &next);
+    let _ = apply(&mut app, queued);
+    assert_eq!(app.approval_mode(), "smart");
+    assert!(app.approval_unavailable().is_none());
+
+    for invalid in [
+        json!({"key":"other","value":"off"}),
+        json!({"key":"approval_mode","value":"manual"}),
+    ] {
+        let change = tokio::spawn(outputs(app.change_approval("off")));
+        let reply = remote.next("config.set").await.1;
+        app.chat.approval.snapshot(Some(sid), &next);
+        assert!(app.approval_unavailable().unwrap().contains("Waiting"));
+        reply.send(invalid).unwrap();
+        let task = apply(&mut app, change.await.unwrap());
+        assert!(app.banner.as_ref().unwrap().error);
+        let reread = tokio::spawn(outputs(task));
+        remote
+            .next("session.info")
+            .await
+            .1
+            .send(info(sid, "manual", true))
+            .unwrap();
+        finish(&mut app, reread).await;
+        assert_eq!(app.approval_mode(), "manual");
+        assert!(app.banner.as_ref().unwrap().error);
+    }
+    conn.close();
+}
