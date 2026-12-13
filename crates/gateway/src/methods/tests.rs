@@ -1,5 +1,6 @@
 use super::*;
 
+mod connectors;
 mod profile;
 
 fn peer(local_native: bool) -> Peer {
@@ -718,6 +719,14 @@ async fn every_advertised_method_answers_in_its_published_shape() {
     call("bot_relay.deliver", json!({"id":settle_id,"profile":"work","message":"shape settle","from_profile":"work"})).await.unwrap();
     assert_eq!(call("bot_relay.settle", json!({"id":settle_id})).await.unwrap()["reason"], "runtime_coordination_required");
 
+    // connectors.tools needs its slug; with the endpoint configured but
+    // MCP tools disabled it answers the empty stale list without probing.
+    mercury_engine::connector::save(shared.library.root(), "http://127.0.0.1:1234/mcp", "", false).unwrap();
+    mercury_engine::settings::ProfileSettings::update(shared.library.root(), json!({"mcp_tools":false}).as_object().unwrap()).unwrap();
+    let mcp_tools_reply = call("connectors.tools", json!({"slug":"mcp"})).await.unwrap();
+    assert_eq!(mcp_tools_reply["tools"], json!([]));
+    assert_eq!(mcp_tools_reply["stale"], true);
+
     let unanswered = [
         "llm.oneshot", "command.resolve", "skill.curator.consolidate",
         "free_tier.challenge_result", "display.start", "display.lease.acquire",
@@ -725,12 +734,12 @@ async fn every_advertised_method_answers_in_its_published_shape() {
     let exercised_with_arguments = [
         "cron.cancel", "cron.recover", "cron.status", "cron.submit",
         "bot_relay.cancel", "bot_relay.deliver", "bot_relay.reply", "bot_relay.settle",
-        "config.get", "config.set", "tools.configure",
+        "config.get", "config.set", "tools.configure", "connectors.policy.set",
         "profiles.configure", "profiles.create", "profiles.get_asset", "profiles.set_asset", "projects.archive", "projects.create", "projects.delete", "projects.project_sessions", "projects.update", "projects.get",
         "skill.curator.configure", "skill.curator.pin", "skill.curator.restore",
         "skill.protect", "skill.review.get", "skill.review.approve", "skill.review.reject",
         "spawn_tree.load", "spawn_tree.save",
-        "inbox.read", "skill.rollback",
+        "inbox.read", "skill.rollback", "connectors.tools",
     ];
     for method in METHODS.iter().filter(|name| !name.starts_with("session.") && !name.starts_with("rollback.") && !unanswered.contains(name)
         && !exercised_with_arguments.contains(name))

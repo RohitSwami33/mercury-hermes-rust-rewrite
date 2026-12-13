@@ -77,6 +77,12 @@ pub async fn discover(root:&Path)->Result<Vec<String>>{
     let names=server.specs().iter().filter_map(|s|s["function"]["name"].as_str().map(str::to_owned)).collect();
     server.close().await;Ok(names)
 }
+/// Connect once, list the server's tools and disconnect: the `mcp.servers.test` probe.
+pub async fn probe(root:&Path)->Result<Vec<serde_json::Value>>{
+    let mut server=connect(root).await?.context("Configure an MCP server first")?;
+    let tools=server.tool_summaries();
+    server.close().await;Ok(tools)
+}
 
 #[cfg(test)]
 mod tests {
@@ -163,5 +169,27 @@ mod tests {
             save(dir.path(), "https://mcp.example/mcp", "", false).unwrap();
         }
         assert!(!save(dir.path(), "https://other.example/mcp", "", false).unwrap().has_token);
+    }
+
+    #[tokio::test]
+    async fn probe_lists_the_servers_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = three_tools().await;
+        save(dir.path(), &url, "", false).unwrap();
+        let tools = probe(dir.path()).await.unwrap();
+        assert_eq!(tools.len(), 3);
+        let names: Vec<&str> = tools.iter().filter_map(|tool| tool["name"].as_str()).collect();
+        for expected in ["read_file", "write_file", "delete_file"] {
+            assert!(names.contains(&expected), "{names:?}");
+        }
+        assert!(tools.iter().all(|tool| tool["description"] == "External MCP tool"));
+        let schema_chars = serde_json::to_string(&serde_json::json!({"type": "object"})).unwrap().len() as u64;
+        assert!(tools.iter().all(|tool| tool["schema_chars"].as_u64() == Some(schema_chars)));
+    }
+
+    #[tokio::test]
+    async fn probe_without_a_configured_server_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(probe(dir.path()).await.is_err());
     }
 }

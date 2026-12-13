@@ -890,6 +890,11 @@ impl Shared {
                 }
                 Ok(json!({"servers":servers}))
             }
+            "connectors.catalog" => self.connectors_catalog(params, peer).await,
+            "connectors.list" => self.connectors_list(params, peer).await,
+            "connectors.tools" => self.connectors_tools(params, peer).await,
+            "connectors.policy.get" => self.connectors_policy_get(params, peer).await,
+            "connectors.policy.set" => self.connectors_policy_set(params, peer).await,
             "model.options" => self.model_catalog_options(params, peer).await,
             // Bot Desktop (tui_gateway/methods_display.py): this profile's own screen.
             "display.status" => {

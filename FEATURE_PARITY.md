@@ -67,7 +67,7 @@ Where Iced differs from the browser the port adjusts rather than drops:
 The [pinned Hermes v0.23.5 OpenRPC contract](https://github.com/NousResearch/hermes-agent/blob/a428f5344f777ccafe389c79d5b09384abef1437/apps/shared/src/gateway-contract.openrpc.json) is compared with the default gateway including Reliquary, before role and scope filtering. The table groups regular names by namespace. The canonical-only lists follow it so every stock name appears once. [Comparison method and runtime filters](API_PARITY_REPORT.md#advertised-methods)
 
 <!-- gateway-inventory:begin -->
-The stock contract lists **265** regular and **54** canonical methods. **25** appear in both lists, giving **294** unique names. Mercury declares **210** static methods in the default build. **128** match names in the pinned contract and **82** fall outside its two lists.
+The stock contract lists **265** regular and **54** canonical methods. **25** appear in both lists, giving **294** unique names. Mercury declares **215** static methods in the default build. **133** match names in the pinned contract and **82** fall outside its two lists.
 
 | Regular namespace | In Mercury's static tables | Absent |
 | --- | --- | --- |
@@ -86,7 +86,7 @@ The stock contract lists **265** regular and **54** canonical methods. **25** ap
 | complete | `complete.path`, `complete.slash` | — |
 | config | `config.get`, `config.set`, `config.show` | — |
 | connection | — | `connection.respond` |
-| connectors | — | `connectors.accounts`, `connectors.accounts.remove`, `connectors.accounts.rename`, `connectors.catalog`, `connectors.connect`, `connectors.list`, `connectors.operation.status`, `connectors.operation.wake`, `connectors.policy.get`, `connectors.policy.set`, `connectors.tools` |
+| connectors | `connectors.catalog`, `connectors.list`, `connectors.policy.get`, `connectors.policy.set`, `connectors.tools` | `connectors.accounts`, `connectors.accounts.remove`, `connectors.accounts.rename`, `connectors.connect`, `connectors.operation.status`, `connectors.operation.wake` |
 | cron | `cron.manage` | — |
 | delegation | — | `delegation.pause`, `delegation.status` |
 | diagnostics | — | `diagnostics.share_nous` |
