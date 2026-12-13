@@ -47,7 +47,7 @@ row, so a reply writes its own rows rather than the whole chat, and a chat's tra
 state are saved in one transaction. The database uses WAL, full syncing, and overwrites what is
 deleted. It is readable only by the user's account.
 
-In **Settings → Backup**, choose **Measure** under **Local chat storage**. The desktop runs [`Library::storage_usage`](src/storage.rs) on a background thread. File counts and logical sizes include the database and journals, chat attachments, usage ledgers, other session files, locally stored gateway views and directly staged uploads. Database totals also cover routines. Hard links count once per name. Workspaces, other profiles and files on remote machines are outside the scan.
+In **Settings → Backup**, choose **Measure** under **Local chat storage**. The desktop runs [`Library::storage_usage`](src/storage.rs) on a background thread. File counts and logical sizes include the database and journals, chat attachments, usage ledgers, other session files (including governed-memory receipts), locally stored gateway views, profile uploads and session-scoped uploads. Database totals also cover routines. Hard links count once per name. Workspaces, other profiles and files on remote machines are outside the scan.
 
 The report is read-only. It counts regular `web-` files strictly older than seven days as a subset of staged uploads, using the gateway's cleanup rule. The gateway checks those files on the next web upload. The scanner marks a total as partial if it skips links or inaccessible entries, or if a tree exceeds 24 directory levels or the shared 100,000-entry budget.
 

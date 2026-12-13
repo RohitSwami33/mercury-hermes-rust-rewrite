@@ -103,6 +103,8 @@ enum Area {
     Attachments,
     Gateway,
     Uploads,
+    SessionUploads,
+    GovernedContext,
 }
 
 fn scan(root: &Dir, now: SystemTime, budget: usize) -> ProfileStorage {
@@ -217,8 +219,13 @@ impl Scan {
                 let child = match area {
                     Area::Sessions => Area::Chat,
                     Area::Chat if name == "attachments" => Area::Attachments,
+                    Area::Chat if name == "uploads" => Area::SessionUploads,
+                    Area::Chat if name == "governed-memory-context" => Area::GovernedContext,
                     Area::Chat | Area::Uploads => continue,
-                    Area::Attachments | Area::Gateway => area,
+                    Area::Attachments
+                    | Area::Gateway
+                    | Area::SessionUploads
+                    | Area::GovernedContext => area,
                 };
                 self.descend(&dir, &name, child, depth + 1);
             } else {
@@ -233,7 +240,8 @@ impl Scan {
         match area {
             Area::Sessions => {}
             Area::Chat if name == "usage.jsonl" => report.ledgers.include(bytes),
-            Area::Chat => report.session_files.include(bytes),
+            Area::Chat | Area::GovernedContext => report.session_files.include(bytes),
+            Area::SessionUploads => report.uploads.include(bytes),
             Area::Attachments => report.attachments.include(bytes),
             Area::Gateway => report.gateway_views.include(bytes),
             Area::Uploads => {

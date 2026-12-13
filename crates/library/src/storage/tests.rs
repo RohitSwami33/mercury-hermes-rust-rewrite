@@ -294,6 +294,57 @@ fn missing_entries_are_optional_but_failed_inspections_and_wrong_kinds_are_parti
 }
 
 #[test]
+fn session_uploads_and_governed_receipts_count_without_web_expiry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    put(root, "sessions/a/uploads/teams-review", 13);
+    put(
+        root,
+        "sessions/a/governed-memory-context/results/receipt",
+        17,
+    );
+    put(root, "sessions/a/workspace/ignored", 900);
+    put(root, "sessions/a/unknown/ignored", 900);
+    let measure = || scan(&directory(root), SystemTime::now(), ENTRY_LIMIT);
+    let report = measure();
+    assert_eq!(
+        report.uploads,
+        StorageTally {
+            files: 1,
+            bytes: 13
+        }
+    );
+    assert_eq!(
+        report.session_files,
+        StorageTally {
+            files: 1,
+            bytes: 17
+        }
+    );
+    assert_eq!(report.total().bytes, 30);
+    assert!(!report.partial);
+
+    let web = "sessions/a/uploads/web-old";
+    put(root, web, 7);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(root.join(web))
+        .unwrap()
+        .set_modified(SystemTime::UNIX_EPOCH)
+        .unwrap();
+    let report = measure();
+    assert_eq!(report.uploads.bytes, 20);
+    assert_eq!(report.expired_uploads.files, 0);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("../workspace", root.join("sessions/a/uploads/linked")).unwrap();
+        let report = measure();
+        assert!(report.partial);
+        assert_eq!(report.total().bytes, 37);
+    }
+}
+
+#[test]
 fn reparse_points_are_recognized_even_with_other_attribute_bits() {
     for attributes in [0, 0x10, 0x80, 0x1010] {
         assert!(!reparse_point(attributes));
