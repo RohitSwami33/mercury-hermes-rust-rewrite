@@ -1,6 +1,8 @@
 use super::*;
 
 mod profile;
+mod request_answer;
+mod resume_queue;
 
 fn peer(local_native: bool) -> Peer {
     Peer { id: new_id(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native, provider_admin: local_native, verified_identity: None, member: None, principal: None, allow_unattached: false }
@@ -718,6 +720,12 @@ async fn every_advertised_method_answers_in_its_published_shape() {
     call("bot_relay.deliver", json!({"id":settle_id,"profile":"work","message":"shape settle","from_profile":"work"})).await.unwrap();
     assert_eq!(call("bot_relay.settle", json!({"id":settle_id})).await.unwrap()["reason"], "runtime_coordination_required");
 
+    // request.answer with an unknown id answers expired as a result.
+    assert_eq!(
+        call("request.answer", json!({"id":"req-missing-shape","result":{"answer":"x"}})).await.unwrap(),
+        json!({"status":"expired"})
+    );
+
     let unanswered = [
         "llm.oneshot", "command.resolve", "skill.curator.consolidate",
         "free_tier.challenge_result", "display.start", "display.lease.acquire",
@@ -731,6 +739,7 @@ async fn every_advertised_method_answers_in_its_published_shape() {
         "skill.protect", "skill.review.get", "skill.review.approve", "skill.review.reject",
         "spawn_tree.load", "spawn_tree.save",
         "inbox.read", "skill.rollback",
+        "request.answer",
     ];
     for method in METHODS.iter().filter(|name| !name.starts_with("session.") && !name.starts_with("rollback.") && !unanswered.contains(name)
         && !exercised_with_arguments.contains(name))

@@ -84,7 +84,11 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "clarify.respond" => on(Session, &["clarify_turn"]),
         "session.control" => on(Session, &["control_session"]),
         "prompt.resolve_unknown" => on(Session, &["resolve_unknown_turn"]),
-        "prompt.resume_parked" => on(Session, &["resume_parked_turn"]),
+        // Cross-session by bare request id, with no session to scope it to:
+        // owner-only, like the other unscoped profile effects. A member who
+        // missed a prompt frame answers through the session-scoped verbs.
+        "request.answer" => on(UnscopedProfile, &[]),
+        "prompt.resume_parked" | "prompt.resume_queue" => on(Session, &["resume_parked_turn"]),
         "session.title" => on(Session, &["rename_session"]),
         "session.cwd.set" => on(Session, &["set_session_cwd"]),
         "session.mutate" => match params["operation"].as_str() {
