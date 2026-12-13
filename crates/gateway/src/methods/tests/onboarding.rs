@@ -366,7 +366,7 @@ async fn a_completed_trial_turn_records_a_finished_task() {
     let record: Value = serde_json::from_str(&fs::read_to_string(data_dir.join("sign_in_offer.json")).unwrap()).unwrap();
     assert!(record["first_task_at"].as_f64().unwrap() > 0.0, "{record}");
     let status = gateway.shared.dispatch("free_tier.status", &json!({}), &local).await.unwrap();
-    assert!(status["nudge_due_in"].as_u64().is_some_and(|due| due <= 180), "{status}");
+    assert!(status["nudge_due_in"].as_u64().is_some_and(|due| due <= 180), "nudge_due_in within 180s");
     gateway.shutdown().await.unwrap();
     server.abort();
 }

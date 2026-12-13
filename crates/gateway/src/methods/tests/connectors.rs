@@ -182,7 +182,7 @@ async fn telegram_row_reports_saved_state_without_the_token() {
     let listed = shared.dispatch("connectors.list", &json!({}), &local).await.unwrap();
     assert!(
         !listed.to_string().contains(token_text),
-        "the bot token must never echo: {listed}"
+        "the bot token must never echo"
     );
     let rows = listed["connectors"].as_array().unwrap();
     let row = rows.iter().find(|row| row["connector"] == "telegram").expect("telegram row");
