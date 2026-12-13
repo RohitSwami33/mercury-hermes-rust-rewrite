@@ -51,6 +51,8 @@ fn text_and_media_require_a_supported_type_and_matching_bytes() {
         ("image.jpg", b"GIF89a"),
         ("bad.webP", b"RIFF"),
         ("bad.wav", b"RIFFxxxxWEBP"),
+        ("wrong-box.mp4", b"\0\0\0\x18moovisom"),
+        ("wrong-size.mov", b"XX\0\x18ftypisom"),
         ("partial.wav", b"xxxx0000WAVE"),
         ("layer.mp3", b"\xff\xe0"),
         ("sync.mp3", b"\xff\x06"),
@@ -249,4 +251,32 @@ fn checked_bytes_are_rejected_if_the_file_or_ancestor_changes() {
         })
         .is_err()
     );
+}
+
+#[test]
+#[cfg(unix)]
+fn ignore_lookup_errors_are_not_treated_as_missing_policy_files() {
+    // A file descriptor in place of a directory yields ENOTDIR even when
+    // running as root, unlike tests based on read permissions.
+    let file = tempfile::tempfile().unwrap();
+    let dir = Dir::from_std_file(file);
+    let error = ignore::Rules::default().extend(&dir, 0).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::NotADirectory
+    );
+}
+
+#[test]
+fn large_ignore_lists_still_distinguish_public_and_private_reports() {
+    let root = tempdir().unwrap();
+    let rules: String = (0..640)
+        .map(|i| format!("/reports/{i:04}/private-*.txt\n"))
+        .collect();
+    fs::write(root.path().join(".gitignore"), rules).unwrap();
+    let dir = Dir::open_ambient_dir(root.path(), ambient_authority()).unwrap();
+    let mut rules = ignore::Rules::default();
+    rules.extend(&dir, 0).unwrap();
+    assert!(rules.ignored(&["reports", "0639", "private-march.txt"], false));
+    assert!(!rules.ignored(&["reports", "0639", "public-march.txt"], false));
 }
