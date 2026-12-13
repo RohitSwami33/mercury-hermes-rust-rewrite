@@ -1204,7 +1204,7 @@ async fn every_advertised_method_answers_in_its_published_shape() {
         "command.dispatch", "connectors.tools", "request.answer", "message.react",
         "learning.delete", "learning.edit", "learning.detail",
         "handoff.request", "handoff.state", "handoff.fail",
-        "pet.select", "terminal.resize", "plugins.catalog.lookup",
+        "pet.select", "terminal.resize", "plugins.catalog.lookup", "pdf.attach",
     ];
     for method in METHODS.iter().filter(|name| !name.starts_with("session.") && !name.starts_with("rollback.") && !unanswered.contains(name)
         && !exercised_with_arguments.contains(name))
