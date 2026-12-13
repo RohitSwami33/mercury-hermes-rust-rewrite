@@ -1,2963 +1,425 @@
 [
-  {
-    "path": ".github/ISSUE_TEMPLATE/bug_report.yml",
-    "literal": "Hermes Cloud",
-    "count": 1,
-    "reason": "Stock cloud service name",
-    "remove_when": "Service is renamed"
-  },
-  {
-    "path": ".github/ISSUE_TEMPLATE/bug_report.yml",
-    "literal": "mercury-hermes-rust-rewrite",
-    "count": 1,
-    "reason": "Current GitHub repository slug",
-    "remove_when": "Owner completes the repository rename"
-  },
-  {
-    "path": ".github/ISSUE_TEMPLATE/config.yml",
-    "literal": "mercury-hermes-rust-rewrite",
-    "count": 2,
-    "reason": "Current GitHub repository slug",
-    "remove_when": "Owner completes the repository rename"
-  },
-  {
-    "path": ".github/workflows/build.yml",
-    "literal": "/bin/hermes",
-    "count": 2,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": ".github/workflows/build.yml",
-    "literal": "Hermes-linux-amd64.deb",
-    "count": 1,
-    "reason": "Shipped updater and installer compatibility",
-    "remove_when": "Legacy upgrade window closes"
-  },
-  {
-    "path": ".github/workflows/build.yml",
-    "literal": "hermes-agent",
-    "count": 1,
-    "reason": "Stock catalog, provider identifier or source provenance",
-    "remove_when": "Referenced service or upstream pin changes"
-  },
-  {
-    "path": ".github/workflows/build.yml",
-    "literal": "hermes-rust",
-    "count": 1,
-    "reason": "Shipped updater and installer compatibility",
-    "remove_when": "Legacy upgrade window closes"
-  },
-  {
-    "path": ".github/workflows/build.yml",
-    "literal": "{Mercury,Hermes}",
-    "count": 1,
-    "reason": "Shipped updater and installer compatibility",
-    "remove_when": "Legacy upgrade window closes"
-  },
-  {
-    "path": ".github/workflows/daily-prerelease.yml",
-    "literal": "Mercury Hermes; do",
-    "count": 1,
-    "reason": "Shipped updater and installer compatibility",
-    "remove_when": "Legacy upgrade window closes"
-  },
-  {
-    "path": ".github/workflows/upstream-sync.yml",
-    "literal": "hermes-agent",
-    "count": 2,
-    "reason": "Stock catalog, provider identifier or source provenance",
-    "remove_when": "Referenced service or upstream pin changes"
-  },
-  {
-    "path": "Cargo.lock",
-    "literal": "git+https://github.com/Lokee86/hermes-rust-rewrite.git?rev=036f8720136dac1200992639b648b968623e6583#036f8720136dac1200992639b648b968623e6583",
-    "count": 1,
-    "reason": "Reviewed external glib 0.18.5 Git backport",
-    "remove_when": "Identical neutral source is verified or GTK no longer requires this backport"
-  },
-  {
-    "path": "Cargo.toml",
-    "literal": "https://github.com/Lokee86/hermes-rust-rewrite.git",
-    "count": 1,
-    "reason": "Reviewed external glib 0.18.5 Git backport",
-    "remove_when": "Identical neutral source is verified or GTK no longer requires this backport"
-  },
-  {
-    "path": "LICENSE-UPSTREAM-AGENT",
-    "literal": "Hermes Agent",
-    "count": 1,
-    "reason": "Required upstream copyright",
-    "remove_when": "Attribution no longer required"
-  },
-  {
-    "path": "RELIQUARY-NOTICE",
-    "literal": "mercury-hermes-rust-rewrite",
-    "count": 1,
-    "reason": "Current GitHub repository slug",
-    "remove_when": "Owner completes the repository rename"
-  },
-  {
-    "path": "benchmarks/results/electron-gateway-macos.json",
-    "literal": "hermes_cli",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/desktop/assets/messaging-platforms.json",
-    "literal": "HERMES_SIMPLEX_TEXT_BATCH_DELAY",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/desktop/assets/plugin-page/host.js",
-    "literal": "@hermes/plugin-sdk",
-    "count": 3,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/desktop/build.rs",
-    "literal": "HERMES_BUILD",
-    "count": 1,
-    "reason": "Read-only configuration alias or child environment filter",
-    "remove_when": "Legacy configuration window closes"
-  },
-  {
-    "path": "crates/desktop/build.rs",
-    "literal": "HERMES_DESKTOP_SOURCE_REVISION",
-    "count": 1,
-    "reason": "Read-only configuration alias or child environment filter",
-    "remove_when": "Legacy configuration window closes"
-  },
-  {
-    "path": "crates/desktop/build.rs",
-    "literal": "HERMES_DESKTOP_VERSION",
-    "count": 1,
-    "reason": "Read-only configuration alias or child environment filter",
-    "remove_when": "Legacy configuration window closes"
-  },
-  {
-    "path": "crates/desktop/src/backup.rs",
-    "literal": "Hermes Cloud",
-    "count": 1,
-    "reason": "Stock cloud service name",
-    "remove_when": "Service is renamed"
-  },
-  {
-    "path": "crates/desktop/src/capabilities.rs",
-    "literal": "com.nousresearch.hermes",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/desktop/src/capabilities.rs",
-    "literal": "hermes-agent",
-    "count": 2,
-    "reason": "Stock catalog, provider identifier or source provenance",
-    "remove_when": "Referenced service or upstream pin changes"
-  },
-  {
-    "path": "crates/desktop/src/chat_view/transcript_resend_tests.rs",
-    "literal": "hermes-gateway-v1",
-    "count": 2,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/desktop/src/connections/mod.rs",
-    "literal": "Hermes Cloud",
-    "count": 11,
-    "reason": "Stock cloud service name",
-    "remove_when": "Service is renamed"
-  },
-  {
-    "path": "crates/desktop/src/connections/mod.rs",
-    "literal": "hermes_path",
-    "count": 3,
-    "reason": "Stored profile, owner or keychain identifier",
-    "remove_when": "No supported installation needs the previous format"
-  },
-  {
-    "path": "crates/desktop/src/connections/mod.rs",
-    "literal": "hermes_version",
-    "count": 1,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/desktop/src/gateway_oauth.rs",
-    "literal": "Hermes Cloud",
-    "count": 2,
-    "reason": "Stock cloud service name",
-    "remove_when": "Service is renamed"
-  },
-  {
-    "path": "crates/desktop/src/gateway_oauth.rs",
-    "literal": "hermes_cli",
-    "count": 1,
-    "reason": "Upstream Python source reference",
-    "remove_when": "Referenced upstream module moves or is retired"
-  },
-  {
-    "path": "crates/desktop/src/gateway_registry.rs",
-    "literal": "Hermes Cloud",
-    "count": 4,
-    "reason": "Stock cloud service name",
-    "remove_when": "Service is renamed"
-  },
-  {
-    "path": "crates/desktop/src/gateway_registry.rs",
-    "literal": "hermes_path",
-    "count": 1,
-    "reason": "Stored profile, owner or keychain identifier",
-    "remove_when": "No supported installation needs the previous format"
-  },
-  {
-    "path": "crates/desktop/src/imports.rs",
-    "literal": ".hermes",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/desktop/src/interaction_tests.rs",
-    "literal": "HERMES_HOME",
-    "count": 2,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/desktop/src/lib.rs",
-    "literal": "HERMES_HOME",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/desktop/src/platforms.rs",
-    "literal": "hermes_cli",
-    "count": 1,
-    "reason": "Upstream Python source reference",
-    "remove_when": "Referenced upstream module moves or is retired"
-  },
-  {
-    "path": "crates/desktop/src/plugin_pages.rs",
-    "literal": "@hermes/plugin-sdk",
-    "count": 3,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/desktop/src/remote.rs",
-    "literal": "hermes-gateway-v1",
-    "count": 1,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/desktop/src/remote/tests.rs",
-    "literal": "HERMES_HOME",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/desktop/src/remote/tests.rs",
-    "literal": "hermes-gateway-v1",
-    "count": 11,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/desktop/src/screens.rs",
-    "literal": "HERMES_HOME",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/desktop/src/screens.rs",
-    "literal": "hermes-agent",
-    "count": 1,
-    "reason": "Stock catalog, provider identifier or source provenance",
-    "remove_when": "Referenced service or upstream pin changes"
-  },
-  {
-    "path": "crates/desktop/src/ssh_tunnel.rs",
-    "literal": "\"hermes\"",
-    "count": 2,
-    "reason": "Reserved profile ID in the stock SSH CLI and its rejection test",
-    "remove_when": "Upstream profile validation drops the reserved ID"
-  },
-  {
-    "path": "crates/desktop/src/ssh_tunnel.rs",
-    "literal": ".hermes",
-    "count": 3,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/desktop/src/ssh_tunnel.rs",
-    "literal": "/bin/hermes",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/desktop/src/ssh_tunnel.rs",
-    "literal": "HERMES_(?:BACKEND|DASHBOARD)_READY",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/desktop/src/ssh_tunnel.rs",
-    "literal": "HERMES_*_READY",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/desktop/src/ssh_tunnel.rs",
-    "literal": "HERMES_BACKEND_READY",
-    "count": 2,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/desktop/src/ssh_tunnel.rs",
-    "literal": "HERMES_DASHBOARD_READY",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/desktop/src/ssh_tunnel.rs",
-    "literal": "HERMES_DESKTOP",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/desktop/src/ssh_tunnel.rs",
-    "literal": "XHERMES_BACKEND_READY",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/desktop/src/ssh_tunnel.rs",
-    "literal": "\\nHERMES_BACKEND_READY",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/desktop/src/ssh_tunnel.rs",
-    "literal": "command -v hermes",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/desktop/src/ssh_tunnel.rs",
-    "literal": "hermes serve",
-    "count": 2,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/desktop/src/ssh_tunnel.rs",
-    "literal": "hermes_cli",
-    "count": 1,
-    "reason": "Upstream Python source reference",
-    "remove_when": "Referenced upstream module moves or is retired"
-  },
-  {
-    "path": "crates/desktop/src/ssh_tunnel.rs",
-    "literal": "hermes_path",
-    "count": 1,
-    "reason": "Stored profile, owner or keychain identifier",
-    "remove_when": "No supported installation needs the previous format"
-  },
-  {
-    "path": "crates/desktop/src/starmap.rs",
-    "literal": "hermes-starmap:",
-    "count": 2,
-    "reason": "Stored profile, owner or keychain identifier",
-    "remove_when": "No supported installation needs the previous format"
-  },
-  {
-    "path": "crates/desktop/src/teams.rs",
-    "literal": "hermes-gateway-v1",
-    "count": 1,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/desktop/src/terminal/wire.rs",
-    "literal": "X-Hermes-Session-Token",
-    "count": 1,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/desktop/src/terminal/wire.rs",
-    "literal": "\\0HERMES_TERMINAL_META:",
-    "count": 1,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/desktop/src/ui.rs",
-    "literal": "Hermes Cloud",
-    "count": 1,
-    "reason": "Stock cloud service name",
-    "remove_when": "Service is renamed"
-  },
-  {
-    "path": "crates/desktop/src/ui_performance.rs",
-    "literal": "HERMES_HOME",
-    "count": 2,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/desktop/src/updates.rs",
-    "literal": "Hermes-macOS.dmg",
-    "count": 1,
-    "reason": "Shipped updater and installer compatibility",
-    "remove_when": "Legacy upgrade window closes"
-  },
-  {
-    "path": "crates/desktop/src/updates.rs",
-    "literal": "Hermes-{suffix}",
-    "count": 1,
-    "reason": "Shipped updater and installer compatibility",
-    "remove_when": "Legacy upgrade window closes"
-  },
-  {
-    "path": "crates/desktop/src/updates.rs",
-    "literal": "mercury-hermes-rust-rewrite",
-    "count": 1,
-    "reason": "Current GitHub repository slug",
-    "remove_when": "Owner completes the repository rename"
-  },
-  {
-    "path": "crates/desktop/src/usage_frames.rs",
-    "literal": "hermes.desktop.long_frames.sum",
-    "count": 2,
-    "reason": "Published metrics and capture schemas",
-    "remove_when": "Consumers migrate to a replacement schema"
-  },
-  {
-    "path": "crates/desktop/src/usage_frames.rs",
-    "literal": "hermes.shared_metrics.v3",
-    "count": 1,
-    "reason": "Published metrics and capture schemas",
-    "remove_when": "Consumers migrate to a replacement schema"
-  },
-  {
-    "path": "crates/desktop/src/usage_frames.rs",
-    "literal": "hermes.shared_metrics.v4",
-    "count": 4,
-    "reason": "Published metrics and capture schemas",
-    "remove_when": "Consumers migrate to a replacement schema"
-  },
-  {
-    "path": "crates/desktop/src/usage_frames.rs",
-    "literal": "hermes_cli",
-    "count": 1,
-    "reason": "Upstream Python source reference",
-    "remove_when": "Referenced upstream module moves or is retired"
-  },
-  {
-    "path": "crates/desktop/src/usage_stats.rs",
-    "literal": "hermes-agent-shared-metrics/1",
-    "count": 1,
-    "reason": "Published metrics and capture schemas",
-    "remove_when": "Consumers migrate to a replacement schema"
-  },
-  {
-    "path": "crates/desktop/src/usage_stats.rs",
-    "literal": "hermes-agent.nousresearch.com",
-    "count": 1,
-    "reason": "Stock catalog, provider identifier or source provenance",
-    "remove_when": "Referenced service or upstream pin changes"
-  },
-  {
-    "path": "crates/desktop/src/usage_stats.rs",
-    "literal": "hermes.client.active",
-    "count": 3,
-    "reason": "Published metrics and capture schemas",
-    "remove_when": "Consumers migrate to a replacement schema"
-  },
-  {
-    "path": "crates/desktop/src/usage_stats.rs",
-    "literal": "hermes.shared_metrics.v3",
-    "count": 3,
-    "reason": "Published metrics and capture schemas",
-    "remove_when": "Consumers migrate to a replacement schema"
-  },
-  {
-    "path": "crates/desktop/src/usage_stats.rs",
-    "literal": "hermes_cli",
-    "count": 1,
-    "reason": "Upstream Python source reference",
-    "remove_when": "Referenced upstream module moves or is retired"
-  },
-  {
-    "path": "crates/desktop/src/usage_stats.rs",
-    "literal": "hermes_version",
-    "count": 2,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/desktop/src/vault.rs",
-    "literal": "org.nousresearch.hermes-rust.development.credential-vault.v1",
-    "count": 1,
-    "reason": "Stored profile, owner or keychain identifier",
-    "remove_when": "No supported installation needs the previous format"
-  },
-  {
-    "path": "crates/desktop/src/voice.rs",
-    "literal": "Hey Hermes",
-    "count": 2,
-    "reason": "Stored profile, owner or keychain identifier",
-    "remove_when": "No supported installation needs the previous format"
-  },
-  {
-    "path": "crates/desktop/tests/gateway_control.rs",
-    "literal": "HERMES_HOME",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/engine/assets/bot-desktop/launcher.sh",
-    "literal": ".hermes-browser-launcher",
-    "count": 1,
-    "reason": "Stored profile, owner or keychain identifier",
-    "remove_when": "No supported installation needs the previous format"
-  },
-  {
-    "path": "crates/engine/assets/bot-desktop/launcher.sh",
-    "literal": "HERMES_HOME",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/engine/assets/bot-desktop/launcher.sh",
-    "literal": "hermes.desktop",
-    "count": 1,
-    "reason": "Stored profile, owner or keychain identifier",
-    "remove_when": "No supported installation needs the previous format"
-  },
-  {
-    "path": "crates/engine/assets/plugin-sdk-contract.json",
-    "literal": "hermes.plugin.sdk",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/engine/assets/python_plugin_bridge.py",
-    "literal": ".hermes-python-abi",
-    "count": 1,
-    "reason": "Stored profile, owner or keychain identifier",
-    "remove_when": "No supported installation needs the previous format"
-  },
-  {
-    "path": "crates/engine/assets/python_plugin_bridge.py",
-    "literal": "hermes-agent",
-    "count": 1,
-    "reason": "Stock catalog, provider identifier or source provenance",
-    "remove_when": "Referenced service or upstream pin changes"
-  },
-  {
-    "path": "crates/engine/assets/python_plugin_bridge.py",
-    "literal": "hermes_bootstrap",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/engine/assets/python_plugin_bridge.py",
-    "literal": "hermes_cli",
-    "count": 3,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/engine/src/accounts.rs",
-    "literal": ".hermes",
-    "count": 2,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/engine/src/accounts.rs",
-    "literal": "HERMES_HOME",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/engine/src/accounts.rs",
-    "literal": "hermes auth add",
-    "count": 4,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/engine/src/accounts.rs",
-    "literal": "hermes-agent.nousresearch.com",
-    "count": 1,
-    "reason": "Stock catalog, provider identifier or source provenance",
-    "remove_when": "Referenced service or upstream pin changes"
-  },
-  {
-    "path": "crates/engine/src/accounts.rs",
-    "literal": "hermes_cli",
-    "count": 2,
-    "reason": "Upstream Python source reference",
-    "remove_when": "Referenced upstream module moves or is retired"
-  },
-  {
-    "path": "crates/engine/src/bot_relay.rs",
-    "literal": "HERMES",
-    "count": 2,
-    "reason": "Stock relay handle for the default profile",
-    "remove_when": "Stock Bot Chat retires this alias"
-  },
-  {
-    "path": "crates/engine/src/bot_relay.rs",
-    "literal": "hermes",
-    "count": 11,
-    "reason": "Stock relay handle for the default profile",
-    "remove_when": "Stock Bot Chat retires this alias"
-  },
-  {
-    "path": "crates/engine/src/cron/script.rs",
-    "literal": "HERMES_HOME",
-    "count": 2,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/engine/src/environment.rs",
-    "literal": "HERMES_ANON_API_SECRET",
-    "count": 2,
-    "reason": "Read-only configuration alias or child environment filter",
-    "remove_when": "Legacy configuration window closes"
-  },
-  {
-    "path": "crates/engine/src/environment.rs",
-    "literal": "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD",
-    "count": 2,
-    "reason": "Read-only configuration alias or child environment filter",
-    "remove_when": "Legacy configuration window closes"
-  },
-  {
-    "path": "crates/engine/src/environment.rs",
-    "literal": "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH",
-    "count": 2,
-    "reason": "Read-only configuration alias or child environment filter",
-    "remove_when": "Legacy configuration window closes"
-  },
-  {
-    "path": "crates/engine/src/environment.rs",
-    "literal": "HERMES_DASHBOARD_BASIC_AUTH_TTL_SECONDS",
-    "count": 2,
-    "reason": "Read-only configuration alias or child environment filter",
-    "remove_when": "Legacy configuration window closes"
-  },
-  {
-    "path": "crates/engine/src/environment.rs",
-    "literal": "HERMES_DASHBOARD_BASIC_AUTH_USERNAME",
-    "count": 2,
-    "reason": "Read-only configuration alias or child environment filter",
-    "remove_when": "Legacy configuration window closes"
-  },
-  {
-    "path": "crates/engine/src/environment.rs",
-    "literal": "HERMES_DASHBOARD_PUBLIC_URL",
-    "count": 2,
-    "reason": "Read-only configuration alias or child environment filter",
-    "remove_when": "Legacy configuration window closes"
-  },
-  {
-    "path": "crates/engine/src/environment.rs",
-    "literal": "HERMES_DASHBOARD_SESSION_TOKEN",
-    "count": 2,
-    "reason": "Read-only configuration alias or child environment filter",
-    "remove_when": "Legacy configuration window closes"
-  },
-  {
-    "path": "crates/engine/src/environment.rs",
-    "literal": "HERMES_GATEWAY_TOKEN",
-    "count": 2,
-    "reason": "Read-only configuration alias or child environment filter",
-    "remove_when": "Legacy configuration window closes"
-  },
-  {
-    "path": "crates/engine/src/environment.rs",
-    "literal": "HERMES_GATEWAY_URL",
-    "count": 2,
-    "reason": "Read-only configuration alias or child environment filter",
-    "remove_when": "Legacy configuration window closes"
-  },
-  {
-    "path": "crates/engine/src/environment.rs",
-    "literal": "HERMES_HERDR_CORE",
-    "count": 2,
-    "reason": "Read-only configuration alias or child environment filter",
-    "remove_when": "Legacy configuration window closes"
-  },
-  {
-    "path": "crates/engine/src/environment.rs",
-    "literal": "HERMES_PREVIEW_FULL_CONNECTORS",
-    "count": 2,
-    "reason": "Read-only configuration alias or child environment filter",
-    "remove_when": "Legacy configuration window closes"
-  },
-  {
-    "path": "crates/engine/src/environment.rs",
-    "literal": "HERMES_PYTHON_HOST",
-    "count": 2,
-    "reason": "Read-only configuration alias or child environment filter",
-    "remove_when": "Legacy configuration window closes"
-  },
-  {
-    "path": "crates/engine/src/environment.rs",
-    "literal": "HERMES_RUST_API_KEY",
-    "count": 2,
-    "reason": "Read-only configuration alias or child environment filter",
-    "remove_when": "Legacy configuration window closes"
-  },
-  {
-    "path": "crates/engine/src/environment.rs",
-    "literal": "HERMES_RUST_BACKDROP",
-    "count": 2,
-    "reason": "Read-only configuration alias or child environment filter",
-    "remove_when": "Legacy configuration window closes"
-  },
-  {
-    "path": "crates/engine/src/environment.rs",
-    "literal": "HERMES_RUST_BASE_URL",
-    "count": 2,
-    "reason": "Read-only configuration alias or child environment filter",
-    "remove_when": "Legacy configuration window closes"
-  },
-  {
-    "path": "crates/engine/src/environment.rs",
-    "literal": "HERMES_RUST_CLIPROXYAPI_SETTINGS",
-    "count": 2,
-    "reason": "Read-only configuration alias or child environment filter",
-    "remove_when": "Legacy configuration window closes"
-  },
-  {
-    "path": "crates/engine/src/environment.rs",
-    "literal": "HERMES_RUST_COMMANDCODE_ZDR",
-    "count": 2,
-    "reason": "Read-only configuration alias or child environment filter",
-    "remove_when": "Legacy configuration window closes"
-  },
-  {
-    "path": "crates/engine/src/environment.rs",
-    "literal": "HERMES_RUST_DATA_DIR",
-    "count": 2,
-    "reason": "Read-only configuration alias or child environment filter",
-    "remove_when": "Legacy configuration window closes"
-  },
-  {
-    "path": "crates/engine/src/environment.rs",
-    "literal": "HERMES_RUST_GATEWAY_TOKEN",
-    "count": 2,
-    "reason": "Read-only configuration alias or child environment filter",
-    "remove_when": "Legacy configuration window closes"
-  },
-  {
-    "path": "crates/engine/src/environment.rs",
-    "literal": "HERMES_RUST_MCP_TOKEN",
-    "count": 2,
-    "reason": "Read-only configuration alias or child environment filter",
-    "remove_when": "Legacy configuration window closes"
-  },
-  {
-    "path": "crates/engine/src/environment.rs",
-    "literal": "HERMES_RUST_MCP_URL",
-    "count": 2,
-    "reason": "Read-only configuration alias or child environment filter",
-    "remove_when": "Legacy configuration window closes"
-  },
-  {
-    "path": "crates/engine/src/environment.rs",
-    "literal": "HERMES_RUST_MODEL",
-    "count": 2,
-    "reason": "Read-only configuration alias or child environment filter",
-    "remove_when": "Legacy configuration window closes"
-  },
-  {
-    "path": "crates/engine/src/environment.rs",
-    "literal": "HERMES_RUST_PROVIDER_KIND",
-    "count": 2,
-    "reason": "Read-only configuration alias or child environment filter",
-    "remove_when": "Legacy configuration window closes"
-  },
-  {
-    "path": "crates/engine/src/environment.rs",
-    "literal": "HERMES_RUST_WEBVIEW_TRACE",
-    "count": 2,
-    "reason": "Read-only configuration alias or child environment filter",
-    "remove_when": "Legacy configuration window closes"
-  },
-  {
-    "path": "crates/engine/src/environment.rs",
-    "literal": "HERMES_WAYLAND_IME",
-    "count": 2,
-    "reason": "Read-only configuration alias or child environment filter",
-    "remove_when": "Legacy configuration window closes"
-  },
-  {
-    "path": "crates/engine/src/free_tier.rs",
-    "literal": "hermes-agent",
-    "count": 2,
-    "reason": "Provider client identity",
-    "remove_when": "Provider accepts a new client identity"
-  },
-  {
-    "path": "crates/engine/src/free_tier.rs",
-    "literal": "hermes_cli",
-    "count": 1,
-    "reason": "Upstream Python source reference",
-    "remove_when": "Referenced upstream module moves or is retired"
-  },
-  {
-    "path": "crates/engine/src/inference/tests.rs",
-    "literal": "HERMES_HOME",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/engine/src/mcp.rs",
-    "literal": "/experimental/hermes/hooks",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/engine/src/mcp.rs",
-    "literal": "hermes/hook",
-    "count": 5,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/engine/src/mcp/utilities.rs",
-    "literal": "hermes/hook",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/engine/src/memory.rs",
-    "literal": "hermes-agent",
-    "count": 1,
-    "reason": "Stock catalog, provider identifier or source provenance",
-    "remove_when": "Referenced service or upstream pin changes"
-  },
-  {
-    "path": "crates/engine/src/memory/scan_cases.json",
-    "literal": ".hermes",
-    "count": 4,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/engine/src/memory/tests.rs",
-    "literal": "\"hermes\"",
-    "count": 1,
-    "reason": "Protect legacy secrets and stock agent operations",
-    "remove_when": "Legacy configuration and stock paths are unsupported"
-  },
-  {
-    "path": "crates/engine/src/memory/threat_patterns.json",
-    "literal": "(?:mercury|hermes)",
-    "count": 2,
-    "reason": "Protect legacy secrets and stock agent operations",
-    "remove_when": "Legacy configuration and stock paths are unsupported"
-  },
-  {
-    "path": "crates/engine/src/memory/threat_patterns.json",
-    "literal": "MERCURY|HERMES|AGENT",
-    "count": 1,
-    "reason": "Protect legacy secrets and stock agent operations",
-    "remove_when": "Legacy configuration and stock paths are unsupported"
-  },
-  {
-    "path": "crates/engine/src/memory/threat_patterns.json",
-    "literal": "hermes-agent",
-    "count": 1,
-    "reason": "Stock catalog, provider identifier or source provenance",
-    "remove_when": "Referenced service or upstream pin changes"
-  },
-  {
-    "path": "crates/engine/src/memory_capture.rs",
-    "literal": "hermes.capture.v1",
-    "count": 1,
-    "reason": "Published metrics and capture schemas",
-    "remove_when": "Consumers migrate to a replacement schema"
-  },
-  {
-    "path": "crates/engine/src/memory_capture.rs",
-    "literal": "hermes.capture.v2",
-    "count": 1,
-    "reason": "Published metrics and capture schemas",
-    "remove_when": "Consumers migrate to a replacement schema"
-  },
-  {
-    "path": "crates/engine/src/migration_files.rs",
-    "literal": ".hermes",
-    "count": 2,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/engine/src/migration_files.rs",
-    "literal": "HERMES_HOME",
-    "count": 2,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/engine/src/native_root.rs",
-    "literal": "Hermes Rust Desktop",
-    "count": 1,
-    "reason": "Stored profile, owner or keychain identifier",
-    "remove_when": "No supported installation needs the previous format"
-  },
-  {
-    "path": "crates/engine/src/native_root.rs",
-    "literal": "HermesRust",
-    "count": 1,
-    "reason": "Stored profile, owner or keychain identifier",
-    "remove_when": "No supported installation needs the previous format"
-  },
-  {
-    "path": "crates/engine/src/plugin_worker.rs",
-    "literal": "hermes/hook",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/engine/src/plugin_worker.rs",
-    "literal": "hermes/memory.call",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/engine/src/plugin_worker.rs",
-    "literal": "hermes/service",
-    "count": 2,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/engine/src/plugin_worker.rs",
-    "literal": "hermes/unload",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/engine/src/plugins.rs",
-    "literal": ".hermes",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/engine/src/plugins.rs",
-    "literal": "/bin/hermes",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/engine/src/plugins.rs",
-    "literal": "HERMES_HOME",
-    "count": 3,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/engine/src/plugins.rs",
-    "literal": "HERMES_PROFILE_NAME",
-    "count": 3,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/engine/src/plugins.rs",
-    "literal": "Hermes_Otel",
-    "count": 1,
-    "reason": "Stock catalog, provider identifier or source provenance",
-    "remove_when": "Referenced service or upstream pin changes"
-  },
-  {
-    "path": "crates/engine/src/plugins.rs",
-    "literal": "`hermes`",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/engine/src/plugins.rs",
-    "literal": "com.nousresearch.hermes",
-    "count": 3,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/engine/src/plugins.rs",
-    "literal": "get_hermes_home",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/engine/src/plugins.rs",
-    "literal": "hermes-agent",
-    "count": 2,
-    "reason": "Stock catalog, provider identifier or source provenance",
-    "remove_when": "Referenced service or upstream pin changes"
-  },
-  {
-    "path": "crates/engine/src/plugins.rs",
-    "literal": "hermes-otel",
-    "count": 1,
-    "reason": "Stock catalog, provider identifier or source provenance",
-    "remove_when": "Referenced service or upstream pin changes"
-  },
-  {
-    "path": "crates/engine/src/plugins.rs",
-    "literal": "hermes.plugin.sdk",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/engine/src/plugins.rs",
-    "literal": "hermes_cli",
-    "count": 2,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/engine/src/plugins.rs",
-    "literal": "hermes_constants",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/engine/src/plugins.rs",
-    "literal": "hermes_otel",
-    "count": 3,
-    "reason": "Stock catalog, provider identifier or source provenance",
-    "remove_when": "Referenced service or upstream pin changes"
-  },
-  {
-    "path": "crates/engine/src/plugins.rs",
-    "literal": "join(\"hermes\")",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/engine/src/plugins/contract.rs",
-    "literal": "capabilities.experimental.hermes.contract",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/engine/src/plugins/contract.rs",
-    "literal": "hermes.plugin.sdk",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/engine/src/plugins/contributions.rs",
-    "literal": "hermes/context.reference",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/engine/src/plugins/contributions.rs",
-    "literal": "hermes/prompt.section",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/engine/src/plugins/provenance_tests.rs",
-    "literal": "hermes-otel",
-    "count": 3,
-    "reason": "Stock catalog, provider identifier or source provenance",
-    "remove_when": "Referenced service or upstream pin changes"
-  },
-  {
-    "path": "crates/engine/src/plugins/provenance_tests.rs",
-    "literal": "hermes/command",
-    "count": 3,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/engine/src/plugins/provenance_tests.rs",
-    "literal": "hermes_otel",
-    "count": 3,
-    "reason": "Stock catalog, provider identifier or source provenance",
-    "remove_when": "Referenced service or upstream pin changes"
-  },
-  {
-    "path": "crates/engine/src/plugins/runtime.rs",
-    "literal": "HERMES_HOME",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/engine/src/plugins/runtime.rs",
-    "literal": "HERMES_PLUGIN_SERVICES",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/engine/src/plugins/runtime.rs",
-    "literal": "HERMES_PROFILE_NAME",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/engine/src/plugins/runtime.rs",
-    "literal": "hermes/describe",
-    "count": 2,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/engine/src/plugins/settings_tests.rs",
-    "literal": "com.nousresearch.hermes",
-    "count": 2,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/engine/src/plugins/updates.rs",
-    "literal": "hermes-agent.nousresearch.com",
-    "count": 2,
-    "reason": "Stock catalog, provider identifier or source provenance",
-    "remove_when": "Referenced service or upstream pin changes"
-  },
-  {
-    "path": "crates/engine/src/plugins/updates.rs",
-    "literal": "hermes-memory-wiki",
-    "count": 6,
-    "reason": "Stock catalog, provider identifier or source provenance",
-    "remove_when": "Referenced service or upstream pin changes"
-  },
-  {
-    "path": "crates/engine/src/plugins/updates.rs",
-    "literal": "hermes-official-plugins",
-    "count": 2,
-    "reason": "Stock catalog, provider identifier or source provenance",
-    "remove_when": "Referenced service or upstream pin changes"
-  },
-  {
-    "path": "crates/engine/src/plugins/updates.rs",
-    "literal": "hermes-otel",
-    "count": 5,
-    "reason": "Stock catalog, provider identifier or source provenance",
-    "remove_when": "Referenced service or upstream pin changes"
-  },
-  {
-    "path": "crates/engine/src/plugins/updates.rs",
-    "literal": "hermes_otel",
-    "count": 6,
-    "reason": "Stock catalog, provider identifier or source provenance",
-    "remove_when": "Referenced service or upstream pin changes"
-  },
-  {
-    "path": "crates/engine/src/portal.rs",
-    "literal": ".hermes",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/engine/src/portal.rs",
-    "literal": "HERMES_HOME",
-    "count": 2,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/engine/src/portal.rs",
-    "literal": "Hermes Cloud",
-    "count": 5,
-    "reason": "Stock cloud service name",
-    "remove_when": "Service is renamed"
-  },
-  {
-    "path": "crates/engine/src/portal.rs",
-    "literal": "contains(\"hermes\")",
-    "count": 1,
-    "reason": "Stock catalog, provider identifier or source provenance",
-    "remove_when": "Referenced service or upstream pin changes"
-  },
-  {
-    "path": "crates/engine/src/portal.rs",
-    "literal": "hermes-cli",
-    "count": 1,
-    "reason": "Stock catalog, provider identifier or source provenance",
-    "remove_when": "Referenced service or upstream pin changes"
-  },
-  {
-    "path": "crates/engine/src/privacy.rs",
-    "literal": "hermes-session=",
-    "count": 4,
-    "reason": "Protect legacy secrets and stock agent operations",
-    "remove_when": "Legacy configuration and stock paths are unsupported"
-  },
-  {
-    "path": "crates/engine/src/privacy/capture_specialized.rs",
-    "literal": "(?:mercury|hermes)-session=",
-    "count": 1,
-    "reason": "Protect legacy secrets and stock agent operations",
-    "remove_when": "Legacy configuration and stock paths are unsupported"
-  },
-  {
-    "path": "crates/engine/src/project_instructions.rs",
-    "literal": ".hermes.md",
-    "count": 1,
-    "reason": "Stored profile, owner or keychain identifier",
-    "remove_when": "No supported installation needs the previous format"
-  },
-  {
-    "path": "crates/engine/src/project_instructions.rs",
-    "literal": "HERMES.md",
-    "count": 1,
-    "reason": "Stored profile, owner or keychain identifier",
-    "remove_when": "No supported installation needs the previous format"
-  },
-  {
-    "path": "crates/engine/src/project_instructions/tests.rs",
-    "literal": "HERMES.md",
-    "count": 2,
-    "reason": "Stored profile, owner or keychain identifier",
-    "remove_when": "No supported installation needs the previous format"
-  },
-  {
-    "path": "crates/engine/src/provider.rs",
-    "literal": "HermesAgent/",
-    "count": 1,
-    "reason": "Provider client identity",
-    "remove_when": "Provider accepts a new client identity"
-  },
-  {
-    "path": "crates/engine/src/provider.rs",
-    "literal": "hermes-agent",
-    "count": 1,
-    "reason": "Provider client identity",
-    "remove_when": "Provider accepts a new client identity"
-  },
-  {
-    "path": "crates/engine/src/provider/tests.rs",
-    "literal": "\"hermes\"",
-    "count": 2,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/engine/src/provider/tests.rs",
-    "literal": "hermes-agent",
-    "count": 2,
-    "reason": "Provider client identity",
-    "remove_when": "Provider accepts a new client identity"
-  },
-  {
-    "path": "crates/engine/src/provider/tests.rs",
-    "literal": "hermes/hook",
-    "count": 2,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/engine/src/python_memory.rs",
-    "literal": "hermes/memory.call",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/engine/src/python_memory.rs",
-    "literal": "hermes_home",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/engine/src/references.rs",
-    "literal": ".hermes",
-    "count": 2,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/engine/src/secret.rs",
-    "literal": "Hermes Rust Desktop",
-    "count": 1,
-    "reason": "Stored profile, owner or keychain identifier",
-    "remove_when": "No supported installation needs the previous format"
-  },
-  {
-    "path": "crates/engine/src/secret.rs",
-    "literal": "hermes-sealed:1:",
-    "count": 1,
-    "reason": "Stored profile, owner or keychain identifier",
-    "remove_when": "No supported installation needs the previous format"
-  },
-  {
-    "path": "crates/engine/src/shell/environment.rs",
-    "literal": ".hermes",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/engine/src/shell/environment.rs",
-    "literal": "HERMES_",
-    "count": 1,
-    "reason": "Protect legacy secrets and stock agent operations",
-    "remove_when": "Legacy configuration and stock paths are unsupported"
-  },
-  {
-    "path": "crates/engine/src/shell/environment.rs",
-    "literal": "HERMES_HOME",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/engine/src/shell/environment.rs",
-    "literal": "HERMES_RUST_GATEWAY_TOKEN",
-    "count": 1,
-    "reason": "Protect legacy secrets and stock agent operations",
-    "remove_when": "Legacy configuration and stock paths are unsupported"
-  },
-  {
-    "path": "crates/engine/src/shell/environment.rs",
-    "literal": "_HERMES_",
-    "count": 1,
-    "reason": "Protect legacy secrets and stock agent operations",
-    "remove_when": "Legacy configuration and stock paths are unsupported"
-  },
-  {
-    "path": "crates/engine/src/shell/policy/path.rs",
-    "literal": ".hermes",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/engine/src/shell/policy/stock_rules.json",
-    "literal": "\"hermes\"",
-    "count": 2,
-    "reason": "Protect legacy secrets and stock agent operations",
-    "remove_when": "Legacy configuration and stock paths are unsupported"
-  },
-  {
-    "path": "crates/engine/src/shell/policy/stock_rules.json",
-    "literal": "(?:ai\\\\.)?hermes",
-    "count": 1,
-    "reason": "Protect legacy secrets and stock agent operations",
-    "remove_when": "Legacy configuration and stock paths are unsupported"
-  },
-  {
-    "path": "crates/engine/src/shell/policy/stock_rules.json",
-    "literal": "(?:hermes|ai\\\\.hermes)",
-    "count": 1,
-    "reason": "Protect legacy secrets and stock agent operations",
-    "remove_when": "Legacy configuration and stock paths are unsupported"
-  },
-  {
-    "path": "crates/engine/src/shell/policy/stock_rules.json",
-    "literal": "(hermes|gateway|cli\\\\.py)",
-    "count": 1,
-    "reason": "Protect legacy secrets and stock agent operations",
-    "remove_when": "Legacy configuration and stock paths are unsupported"
-  },
-  {
-    "path": "crates/engine/src/shell/policy/stock_rules.json",
-    "literal": ".hermes",
-    "count": 86,
-    "reason": "Protect legacy secrets and stock agent operations",
-    "remove_when": "Legacy configuration and stock paths are unsupported"
-  },
-  {
-    "path": "crates/engine/src/shell/policy/stock_rules.json",
-    "literal": "\\\\bhermes",
-    "count": 2,
-    "reason": "Protect legacy secrets and stock agent operations",
-    "remove_when": "Legacy configuration and stock paths are unsupported"
-  },
-  {
-    "path": "crates/engine/src/shell/policy/stock_rules.json",
-    "literal": "]hermes[",
-    "count": 1,
-    "reason": "Protect legacy secrets and stock agent operations",
-    "remove_when": "Legacy configuration and stock paths are unsupported"
-  },
-  {
-    "path": "crates/engine/src/shell/policy/stock_rules.json",
-    "literal": "hermes_cli",
-    "count": 1,
-    "reason": "Protect legacy secrets and stock agent operations",
-    "remove_when": "Legacy configuration and stock paths are unsupported"
-  },
-  {
-    "path": "crates/engine/src/shell/policy/stock_rules.json",
-    "literal": "hermes_home",
-    "count": 86,
-    "reason": "Protect legacy secrets and stock agent operations",
-    "remove_when": "Legacy configuration and stock paths are unsupported"
-  },
-  {
-    "path": "crates/engine/src/skill_catalog.rs",
-    "literal": "hermes-agent",
-    "count": 7,
-    "reason": "Stock catalog, provider identifier or source provenance",
-    "remove_when": "Referenced service or upstream pin changes"
-  },
-  {
-    "path": "crates/engine/tests/turn.rs",
-    "literal": "hermes",
-    "count": 1,
-    "reason": "Stock relay handle for the default profile",
-    "remove_when": "Stock Bot Chat retires this alias"
-  },
-  {
-    "path": "crates/engine/tests/warlock.rs",
-    "literal": "\"hermes\"",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/gateway/src/auth.rs",
-    "literal": "__Secure-hermes_session_at_",
-    "count": 1,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/gateway/src/auth/remote_tests.rs",
-    "literal": "__Secure-hermes_session_at_test",
-    "count": 1,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/gateway/src/auth/remote_tests.rs",
-    "literal": "x-hermes-session-token",
-    "count": 2,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/gateway/src/auth.rs",
-    "literal": "app://hermes",
-    "count": 1,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/gateway/src/auth.rs",
-    "literal": "x-hermes-session-token",
-    "count": 1,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/gateway/src/client.rs",
-    "literal": "hermes-gateway-ticket.",
-    "count": 1,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/gateway/src/client.rs",
-    "literal": "hermes-gateway-v1",
-    "count": 1,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/gateway/src/host.rs",
-    "literal": "/__hermes/profile/",
-    "count": 1,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/gateway/src/lib.rs",
-    "literal": "hermes-gateway-ticket.",
-    "count": 1,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/gateway/src/lib.rs",
-    "literal": "hermes-gateway-v1",
-    "count": 2,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/gateway/src/lib.rs",
-    "literal": "hermes_session_{safe}",
-    "count": 1,
-    "reason": "Keep the documented session.export filename for stock clients",
-    "remove_when": "The export protocol changes its filename contract"
-  },
-  {
-    "path": "crates/gateway/src/lib.rs",
-    "literal": "x-hermes-session-token",
-    "count": 2,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/gateway/src/messaging/conformance.rs",
-    "literal": "x-hermes-delivery-id",
-    "count": 1,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/gateway/src/methods.rs",
-    "literal": "hermes",
-    "count": 7,
-    "reason": "Stock relay handle for the default profile",
-    "remove_when": "Stock Bot Chat retires this alias"
-  },
-  {
-    "path": "crates/gateway/src/methods/dispatch.rs",
-    "literal": "hermes",
-    "count": 4,
-    "reason": "Stock relay handle for the default profile",
-    "remove_when": "Stock Bot Chat retires this alias"
-  },
-  {
-    "path": "crates/gateway/src/methods/tests/profile.rs",
-    "literal": "hermes",
-    "count": 6,
-    "reason": "Stock relay handle for the default profile",
-    "remove_when": "Stock Bot Chat retires this alias"
-  },
-  {
-    "path": "crates/gateway/src/openai.rs",
-    "literal": "X-Hermes-Session-Id",
-    "count": 1,
-    "reason": "Published session-continuation header for OpenAI-compatible clients",
-    "remove_when": "Stock clients retire the X-Hermes-Session-Id header"
-  },
-  {
-    "path": "crates/gateway/src/openai.rs",
-    "literal": "hermes",
-    "count": 1,
-    "reason": "OpenAI-compatible error envelope key mirroring the stock API shape",
-    "remove_when": "Stock OpenAI-compatible clients retire the hermes error key"
-  },
-  {
-    "path": "crates/gateway/src/openai.rs",
-    "literal": "x-hermes-session-id",
-    "count": 3,
-    "reason": "Published session-continuation header for OpenAI-compatible clients",
-    "remove_when": "Stock clients retire the X-Hermes-Session-Id header"
-  },
-  {
-    "path": "crates/gateway/src/owner/cli.rs",
-    "literal": "hermes-gateway-v1",
-    "count": 2,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/gateway/src/owner/holder.rs",
-    "literal": "/__hermes/profile/",
-    "count": 1,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/gateway/src/owner/holder.rs",
-    "literal": "hermes-python",
-    "count": 1,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/gateway/src/owner/mod.rs",
-    "literal": "hermes-rust",
-    "count": 1,
-    "reason": "Stored profile, owner or keychain identifier",
-    "remove_when": "No supported installation needs the previous format"
-  },
-  {
-    "path": "crates/gateway/src/owner/mod.rs",
-    "literal": "hermes_home",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/gateway/src/owner/windows.rs",
-    "literal": "\\pipe\\hermes-gateway-{hash}",
-    "count": 1,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/gateway/src/python_memory.rs",
-    "literal": "hermes/history",
-    "count": 3,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/gateway/src/python_memory.rs",
-    "literal": "hermes/hook",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/gateway/src/python_memory.rs",
-    "literal": "hermes/memory.call",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/gateway/src/python_memory.rs",
-    "literal": "hermes/memory.close",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/gateway/src/python_memory.rs",
-    "literal": "hermes/memory.open",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/gateway/src/python_memory.rs",
-    "literal": "hermes_home",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/gateway/src/python_memory_tests.rs",
-    "literal": "hermes_home",
-    "count": 2,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/gateway/src/rest.rs",
-    "literal": "\"hermes\"",
-    "count": 2,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/gateway/src/rest.rs",
-    "literal": "exclude_sources=hermes",
-    "count": 1,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/gateway/src/rest.rs",
-    "literal": "source=hermes",
-    "count": 1,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/gateway/src/rest.rs",
-    "literal": "sources=cli,hermes",
-    "count": 1,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/gateway/src/slash_commands.rs",
-    "literal": "hermes/command",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/gateway/src/socket_tests.rs",
-    "literal": "hermes.plugin.sdk",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/gateway/src/status_report/mod.rs",
-    "literal": "Hermes Rust Desktop",
-    "count": 1,
-    "reason": "Stored profile, owner or keychain identifier",
-    "remove_when": "No supported installation needs the previous format"
-  },
-  {
-    "path": "crates/gateway/src/status_report/mod.rs",
-    "literal": "HermesRust",
-    "count": 1,
-    "reason": "Stored profile, owner or keychain identifier",
-    "remove_when": "No supported installation needs the previous format"
-  },
-  {
-    "path": "crates/gateway/src/status_report/mod.rs",
-    "literal": "hermesrustdesktop/status-report-leases",
-    "count": 1,
-    "reason": "Stored profile, owner or keychain identifier",
-    "remove_when": "No supported installation needs the previous format"
-  },
-  {
-    "path": "crates/gateway/src/terminal.rs",
-    "literal": "\\0HERMES_TERMINAL_META:",
-    "count": 1,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/gateway/src/webhooks.rs",
-    "literal": "x-hermes-delivery-id",
-    "count": 2,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/gateway/src/webhooks.rs",
-    "literal": "x-hermes-event",
-    "count": 1,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/gateway/tests/cli_chat.rs",
-    "literal": "HERMES_HOME",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/gateway/tests/cli_chat.rs",
-    "literal": "hermes-gateway-v1",
-    "count": 1,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/gateway/tests/fixtures/upstream-replay.json",
-    "literal": "hermes-agent",
-    "count": 1,
-    "reason": "Stock catalog, provider identifier or source provenance",
-    "remove_when": "Referenced service or upstream pin changes"
-  },
-  {
-    "path": "crates/gateway/tests/host_terminal.rs",
-    "literal": "\\0HERMES_TERMINAL_META:",
-    "count": 1,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/gateway/tests/openai_compat.rs",
-    "literal": "x-hermes-session-id",
-    "count": 5,
-    "reason": "Published session-continuation header for OpenAI-compatible clients",
-    "remove_when": "Stock clients retire the X-Hermes-Session-Id header"
-  },
-  {
-    "path": "crates/gateway/tests/profile_host.rs",
-    "literal": "hermes-gateway-ticket.",
-    "count": 1,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/gateway/tests/profile_host.rs",
-    "literal": "hermes-gateway-v1",
-    "count": 1,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/gateway/tests/status_report_launch.rs",
-    "literal": "HERMES_HOME",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/gateway/tests/stock_clients.rs",
-    "literal": "hermes-gateway-ticket.",
-    "count": 1,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/gateway/tests/stock_clients.rs",
-    "literal": "hermes-gateway-v1",
-    "count": 3,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/gateway/tests/stock_clients.rs",
-    "literal": "x-hermes-session-token",
-    "count": 2,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/gateway/tests/websocket.rs",
-    "literal": "hermes-gateway-ticket.",
-    "count": 1,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/gateway/tests/websocket.rs",
-    "literal": "hermes-gateway-v1",
-    "count": 2,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/library/src/bots.rs",
-    "literal": ".hermes-bot-owner.json",
-    "count": 1,
-    "reason": "Stored profile, owner or keychain identifier",
-    "remove_when": "No supported installation needs the previous format"
-  },
-  {
-    "path": "crates/library/src/import.rs",
-    "literal": "hermes-source.json",
-    "count": 1,
-    "reason": "Stored profile, owner or keychain identifier",
-    "remove_when": "No supported installation needs the previous format"
-  },
-  {
-    "path": "crates/library/src/import/preview.rs",
-    "literal": "hermes-agent",
-    "count": 1,
-    "reason": "Stock catalog, provider identifier or source provenance",
-    "remove_when": "Referenced service or upstream pin changes"
-  },
-  {
-    "path": "crates/library/src/import/stage.rs",
-    "literal": "hermes-profile-import",
-    "count": 1,
-    "reason": "Stored profile, owner or keychain identifier",
-    "remove_when": "No supported installation needs the previous format"
-  },
-  {
-    "path": "crates/library/src/import/stage/tests.rs",
-    "literal": "hermes-agent",
-    "count": 5,
-    "reason": "Stock catalog, provider identifier or source provenance",
-    "remove_when": "Referenced service or upstream pin changes"
-  },
-  {
-    "path": "crates/library/src/lib.rs",
-    "literal": "\"hermes\"",
-    "count": 1,
-    "reason": "Stored profile, owner or keychain identifier",
-    "remove_when": "No supported installation needs the previous format"
-  },
-  {
-    "path": "crates/library/src/native_backup.rs",
-    "literal": "Hermes Cloud",
-    "count": 1,
-    "reason": "Stock cloud service name",
-    "remove_when": "Service is renamed"
-  },
-  {
-    "path": "crates/library/src/native_backup.rs",
-    "literal": "backup.hermes-native.json",
-    "count": 1,
-    "reason": "Stored profile, owner or keychain identifier",
-    "remove_when": "No supported installation needs the previous format"
-  },
-  {
-    "path": "crates/library/src/native_backup.rs",
-    "literal": "hermes.native.profile-backup",
-    "count": 2,
-    "reason": "Stored profile, owner or keychain identifier",
-    "remove_when": "No supported installation needs the previous format"
-  },
-  {
-    "path": "crates/library/src/profiles.rs",
-    "literal": "office.hermes-profile.tar.gz",
-    "count": 1,
-    "reason": "Stored profile, owner or keychain identifier",
-    "remove_when": "No supported installation needs the previous format"
-  },
-  {
-    "path": "crates/library/src/tests.rs",
-    "literal": "\"hermes\"",
-    "count": 1,
-    "reason": "Stored profile, owner or keychain identifier",
-    "remove_when": "No supported installation needs the previous format"
-  },
-  {
-    "path": "crates/library/src/tests.rs",
-    "literal": ".hermes",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/library/src/webhooks.rs",
-    "literal": "X-Hermes-Signature",
-    "count": 1,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/library/src/webhooks.rs",
-    "literal": "X-Hermes-Timestamp",
-    "count": 1,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/library/src/webhooks.rs",
-    "literal": "x-hermes-signature",
-    "count": 2,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/library/src/webhooks.rs",
-    "literal": "x-hermes-timestamp",
-    "count": 3,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/plugins/discord/src/client.rs",
-    "literal": "mercury-hermes-rust-rewrite",
-    "count": 1,
-    "reason": "Current GitHub repository slug",
-    "remove_when": "Owner completes the repository rename"
-  },
-  {
-    "path": "crates/plugins/discord/src/fixtures.rs",
-    "literal": "x-hermes-delivery-id",
-    "count": 1,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/plugins/reliquary/src/lib.rs",
-    "literal": "HermesCopiedMessage",
-    "count": 1,
-    "reason": "Pinned Reliquary import API or existing memory record",
-    "remove_when": "Reliquary replaces this interface or record format"
-  },
-  {
-    "path": "crates/plugins/reliquary/src/lib.rs",
-    "literal": "HermesCopiedRole",
-    "count": 1,
-    "reason": "Pinned Reliquary import API or existing memory record",
-    "remove_when": "Reliquary replaces this interface or record format"
-  },
-  {
-    "path": "crates/plugins/reliquary/src/memory.rs",
-    "literal": "HermesCopiedAuthor",
-    "count": 1,
-    "reason": "Pinned Reliquary import API or existing memory record",
-    "remove_when": "Reliquary replaces this interface or record format"
-  },
-  {
-    "path": "crates/plugins/reliquary/src/memory.rs",
-    "literal": "HermesCopiedEcho",
-    "count": 1,
-    "reason": "Pinned Reliquary import API or existing memory record",
-    "remove_when": "Reliquary replaces this interface or record format"
-  },
-  {
-    "path": "crates/plugins/reliquary/src/memory.rs",
-    "literal": "HermesCopiedEchoKind",
-    "count": 1,
-    "reason": "Pinned Reliquary import API or existing memory record",
-    "remove_when": "Reliquary replaces this interface or record format"
-  },
-  {
-    "path": "crates/plugins/reliquary/src/memory.rs",
-    "literal": "HermesCopiedSnapshot",
-    "count": 1,
-    "reason": "Pinned Reliquary import API or existing memory record",
-    "remove_when": "Reliquary replaces this interface or record format"
-  },
-  {
-    "path": "crates/plugins/reliquary/src/memory.rs",
-    "literal": "HermesCopiedToolOutcome",
-    "count": 1,
-    "reason": "Pinned Reliquary import API or existing memory record",
-    "remove_when": "Reliquary replaces this interface or record format"
-  },
-  {
-    "path": "crates/plugins/reliquary/src/memory.rs",
-    "literal": "HermesCopyScope",
-    "count": 1,
-    "reason": "Pinned Reliquary import API or existing memory record",
-    "remove_when": "Reliquary replaces this interface or record format"
-  },
-  {
-    "path": "crates/plugins/reliquary/src/memory.rs",
-    "literal": "HermesCopySourceChange",
-    "count": 1,
-    "reason": "Pinned Reliquary import API or existing memory record",
-    "remove_when": "Reliquary replaces this interface or record format"
-  },
-  {
-    "path": "crates/plugins/reliquary/src/memory.rs",
-    "literal": "apply_hermes_copy_source_change",
-    "count": 2,
-    "reason": "Pinned Reliquary import API or existing memory record",
-    "remove_when": "Reliquary replaces this interface or record format"
-  },
-  {
-    "path": "crates/plugins/reliquary/src/memory.rs",
-    "literal": "bind_hermes_live_source",
-    "count": 1,
-    "reason": "Pinned Reliquary import API or existing memory record",
-    "remove_when": "Reliquary replaces this interface or record format"
-  },
-  {
-    "path": "crates/plugins/reliquary/src/memory.rs",
-    "literal": "from_hermes_copy",
-    "count": 1,
-    "reason": "Pinned Reliquary import API or existing memory record",
-    "remove_when": "Reliquary replaces this interface or record format"
-  },
-  {
-    "path": "crates/plugins/reliquary/src/memory.rs",
-    "literal": "from_hermes_copy_extension",
-    "count": 1,
-    "reason": "Pinned Reliquary import API or existing memory record",
-    "remove_when": "Reliquary replaces this interface or record format"
-  },
-  {
-    "path": "crates/plugins/reliquary/src/memory.rs",
-    "literal": "from_hermes_copy_extension_with_echo",
-    "count": 1,
-    "reason": "Pinned Reliquary import API or existing memory record",
-    "remove_when": "Reliquary replaces this interface or record format"
-  },
-  {
-    "path": "crates/plugins/reliquary/src/memory.rs",
-    "literal": "from_hermes_copy_with_echo",
-    "count": 1,
-    "reason": "Pinned Reliquary import API or existing memory record",
-    "remove_when": "Reliquary replaces this interface or record format"
-  },
-  {
-    "path": "crates/plugins/reliquary/src/memory.rs",
-    "literal": "hermes-copy:",
-    "count": 1,
-    "reason": "Pinned Reliquary import API or existing memory record",
-    "remove_when": "Reliquary replaces this interface or record format"
-  },
-  {
-    "path": "crates/plugins/reliquary/src/memory.rs",
-    "literal": "move_hermes_copy",
-    "count": 2,
-    "reason": "Pinned Reliquary import API or existing memory record",
-    "remove_when": "Reliquary replaces this interface or record format"
-  },
-  {
-    "path": "crates/plugins/reliquary/src/memory.rs",
-    "literal": "read_hermes_archive_range",
-    "count": 1,
-    "reason": "Pinned Reliquary import API or existing memory record",
-    "remove_when": "Reliquary replaces this interface or record format"
-  },
-  {
-    "path": "crates/plugins/reliquary/src/memory.rs",
-    "literal": "read_hermes_copy_source",
-    "count": 3,
-    "reason": "Pinned Reliquary import API or existing memory record",
-    "remove_when": "Reliquary replaces this interface or record format"
-  },
-  {
-    "path": "crates/plugins/reliquary/src/memory/tests/removal.rs",
-    "literal": "read_hermes_copy_source",
-    "count": 1,
-    "reason": "Pinned Reliquary import API or existing memory record",
-    "remove_when": "Reliquary replaces this interface or record format"
-  },
-  {
-    "path": "crates/plugins/reliquary/src/memory/tests/replay.rs",
-    "literal": "read_hermes_copy_active_message_uids",
-    "count": 1,
-    "reason": "Pinned Reliquary import API or existing memory record",
-    "remove_when": "Reliquary replaces this interface or record format"
-  },
-  {
-    "path": "crates/plugins/reliquary/src/memory/tests/transfer.rs",
-    "literal": "read_hermes_copy_source",
-    "count": 3,
-    "reason": "Pinned Reliquary import API or existing memory record",
-    "remove_when": "Reliquary replaces this interface or record format"
-  },
-  {
-    "path": "crates/plugins/reliquary/src/query.rs",
-    "literal": "HermesCopiedSourceTurn",
-    "count": 1,
-    "reason": "Pinned Reliquary import API or existing memory record",
-    "remove_when": "Reliquary replaces this interface or record format"
-  },
-  {
-    "path": "crates/plugins/reliquary/src/query.rs",
-    "literal": "HermesCopyScope",
-    "count": 1,
-    "reason": "Pinned Reliquary import API or existing memory record",
-    "remove_when": "Reliquary replaces this interface or record format"
-  },
-  {
-    "path": "crates/plugins/reliquary/src/query.rs",
-    "literal": "hermes-copy:",
-    "count": 1,
-    "reason": "Pinned Reliquary import API or existing memory record",
-    "remove_when": "Reliquary replaces this interface or record format"
-  },
-  {
-    "path": "crates/plugins/reliquary/src/query.rs",
-    "literal": "hermes-source-copied-snapshot-v1",
-    "count": 1,
-    "reason": "Pinned Reliquary import API or existing memory record",
-    "remove_when": "Reliquary replaces this interface or record format"
-  },
-  {
-    "path": "crates/plugins/slack/tests/conformance/main.rs",
-    "literal": "x-hermes-delivery-id",
-    "count": 1,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "crates/plugins/whatsapp/src/linked/ipc.rs",
-    "literal": "HERMES_BUN",
-    "count": 1,
-    "reason": "Read-only configuration alias or child environment filter",
-    "remove_when": "Legacy configuration window closes"
-  },
-  {
-    "path": "crates/python-host/src/compat.py",
-    "literal": "HERMES_HOME",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/python-host/src/compat.py",
-    "literal": "HERMES_PROFILE_NAME",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/python-host/src/compat.py",
-    "literal": "get_default_hermes_root",
-    "count": 3,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/src/compat.py",
-    "literal": "get_hermes_home",
-    "count": 12,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/src/compat.py",
-    "literal": "get_hermes_home_override",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/src/compat.py",
-    "literal": "get_routing_process_hermes_home",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/src/compat.py",
-    "literal": "hermes_cli",
-    "count": 2,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/src/compat.py",
-    "literal": "hermes_constants",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/src/compat.py",
-    "literal": "hermes_home_override",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/src/compat.py",
-    "literal": "hermes_session_cwd",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/src/compat.py",
-    "literal": "hermes_state",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/src/compat.py",
-    "literal": "reset_hermes_home_override",
-    "count": 3,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/src/compat.py",
-    "literal": "set_hermes_home_override",
-    "count": 3,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/src/host.py",
-    "literal": "\"hermes\"",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/src/host.py",
-    "literal": "HERMES_HOME",
-    "count": 2,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/python-host/src/host.py",
-    "literal": "HERMES_PLUGIN_FOLDER",
-    "count": 2,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/src/host.py",
-    "literal": "HERMES_PLUGIN_MODULE",
-    "count": 2,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/src/host.py",
-    "literal": "hermes.plugin.sdk",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/src/host.py",
-    "literal": "hermes/command",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/src/host.py",
-    "literal": "hermes/context.reference",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/src/host.py",
-    "literal": "hermes/describe",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/src/host.py",
-    "literal": "hermes/history",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/src/host.py",
-    "literal": "hermes/hook",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/src/host.py",
-    "literal": "hermes/memory.call",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/src/host.py",
-    "literal": "hermes/memory.close",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/src/host.py",
-    "literal": "hermes/memory.open",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/src/host.py",
-    "literal": "hermes/prompt.section",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/src/host.py",
-    "literal": "hermes/unload",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/src/host.py",
-    "literal": "hermes_cli",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/src/host.py",
-    "literal": "hermes_constants",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/src/host.py",
-    "literal": "hermes_home",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/python-host/src/host.py",
-    "literal": "hermes_plugins",
-    "count": 9,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/src/host.py",
-    "literal": "hermes_state",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/src/main.rs",
-    "literal": "HERMES_HOME",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/python-host/src/main.rs",
-    "literal": "HERMES_PLUGIN_SERVICES",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/src/main.rs",
-    "literal": "hermes/unload",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/src/wire.rs",
-    "literal": "hermes/service",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/tests/plugin.rs",
-    "literal": "\"hermes\"",
-    "count": 3,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/tests/plugin.rs",
-    "literal": "HERMES_HOME",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "crates/python-host/tests/plugin.rs",
-    "literal": "HERMES_PLUGIN_SERVICES",
-    "count": 3,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/tests/plugin.rs",
-    "literal": "hermes.plugin.sdk",
-    "count": 3,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/tests/plugin.rs",
-    "literal": "hermes/command",
-    "count": 7,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/tests/plugin.rs",
-    "literal": "hermes/context.reference",
-    "count": 2,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/tests/plugin.rs",
-    "literal": "hermes/describe",
-    "count": 6,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/tests/plugin.rs",
-    "literal": "hermes/hook",
-    "count": 4,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/tests/plugin.rs",
-    "literal": "hermes/memory.call",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/tests/plugin.rs",
-    "literal": "hermes/memory.close",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/tests/plugin.rs",
-    "literal": "hermes/memory.open",
-    "count": 3,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/tests/plugin.rs",
-    "literal": "hermes/prompt.section",
-    "count": 2,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/tests/plugin.rs",
-    "literal": "hermes/service",
-    "count": 2,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/tests/plugin.rs",
-    "literal": "hermes/unload",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "crates/python-host/tests/plugin.rs",
-    "literal": "hermes_cli",
-    "count": 3,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "deny.toml",
-    "literal": "https://github.com/Lokee86/hermes-rust-rewrite.git",
-    "count": 1,
-    "reason": "Reviewed external glib 0.18.5 Git backport",
-    "remove_when": "Identical neutral source is verified or GTK no longer requires this backport"
-  },
-  {
-    "path": "packaging/windows/mercury.iss",
-    "literal": "Hermes (Rust).lnk",
-    "count": 2,
-    "reason": "Shipped updater and installer compatibility",
-    "remove_when": "Legacy upgrade window closes"
-  },
-  {
-    "path": "packaging/windows/mercury.iss",
-    "literal": "Hermes.exe",
-    "count": 1,
-    "reason": "Shipped updater and installer compatibility",
-    "remove_when": "Legacy upgrade window closes"
-  },
-  {
-    "path": "packaging/windows/mercury.iss",
-    "literal": "Hermes.ico",
-    "count": 1,
-    "reason": "Shipped updater and installer compatibility",
-    "remove_when": "Legacy upgrade window closes"
-  },
-  {
-    "path": "packaging/windows/mercury.iss",
-    "literal": "hermes-python-host.exe",
-    "count": 1,
-    "reason": "Shipped updater and installer compatibility",
-    "remove_when": "Legacy upgrade window closes"
-  },
-  {
-    "path": "scripts/audit-glib-backport.py",
-    "literal": "https://github.com/Lokee86/hermes-rust-rewrite.git",
-    "count": 1,
-    "reason": "Reviewed external glib 0.18.5 Git backport",
-    "remove_when": "Identical neutral source is verified or GTK no longer requires this backport"
-  },
-  {
-    "path": "scripts/compare_composer_classifiers.py",
-    "literal": "hermes-agent",
-    "count": 1,
-    "reason": "Stock catalog, provider identifier or source provenance",
-    "remove_when": "Referenced service or upstream pin changes"
-  },
-  {
-    "path": "scripts/package-linux.sh",
-    "literal": "\" Hermes",
-    "count": 1,
-    "reason": "Shipped updater and installer compatibility",
-    "remove_when": "Legacy upgrade window closes"
-  },
-  {
-    "path": "scripts/package-linux.sh",
-    "literal": "/Hermes\"",
-    "count": 1,
-    "reason": "Shipped updater and installer compatibility",
-    "remove_when": "Legacy upgrade window closes"
-  },
-  {
-    "path": "scripts/package-linux.sh",
-    "literal": "Hermes-linux-$(uname -m).tar.gz",
-    "count": 1,
-    "reason": "Shipped updater and installer compatibility",
-    "remove_when": "Legacy upgrade window closes"
-  },
-  {
-    "path": "scripts/package-linux.sh",
-    "literal": "Hermes-linux-$arch.deb",
-    "count": 1,
-    "reason": "Shipped updater and installer compatibility",
-    "remove_when": "Legacy upgrade window closes"
-  },
-  {
-    "path": "scripts/package-linux.sh",
-    "literal": "Hermes/bin/hermes",
-    "count": 1,
-    "reason": "Shipped updater and installer compatibility",
-    "remove_when": "Legacy upgrade window closes"
-  },
-  {
-    "path": "scripts/package-linux.sh",
-    "literal": "hermes-rust",
-    "count": 3,
-    "reason": "Shipped updater and installer compatibility",
-    "remove_when": "Legacy upgrade window closes"
-  },
-  {
-    "path": "scripts/package-macos.sh",
-    "literal": "Hermes-macOS.dmg",
-    "count": 1,
-    "reason": "Shipped updater and installer compatibility",
-    "remove_when": "Legacy upgrade window closes"
-  },
-  {
-    "path": "scripts/package-macos.sh",
-    "literal": "Hermes-macOS.zip",
-    "count": 1,
-    "reason": "Shipped updater and installer compatibility",
-    "remove_when": "Legacy upgrade window closes"
-  },
-  {
-    "path": "scripts/package-macos.sh",
-    "literal": "Hermes.app",
-    "count": 2,
-    "reason": "Shipped updater and installer compatibility",
-    "remove_when": "Legacy upgrade window closes"
-  },
-  {
-    "path": "scripts/package-macos.sh",
-    "literal": "hermes-desktop",
-    "count": 1,
-    "reason": "Shipped updater and installer compatibility",
-    "remove_when": "Legacy upgrade window closes"
-  },
-  {
-    "path": "scripts/package-windows.ps1",
-    "literal": "\"Hermes\"",
-    "count": 1,
-    "reason": "Shipped updater and installer compatibility",
-    "remove_when": "Legacy upgrade window closes"
-  },
-  {
-    "path": "scripts/package-windows.ps1",
-    "literal": "Hermes-windows-$env:PROCESSOR_ARCHITECTURE.zip",
-    "count": 1,
-    "reason": "Shipped updater and installer compatibility",
-    "remove_when": "Legacy upgrade window closes"
-  },
-  {
-    "path": "scripts/package-windows.ps1",
-    "literal": "Hermes-windows-AMD64-setup.exe",
-    "count": 1,
-    "reason": "Shipped updater and installer compatibility",
-    "remove_when": "Legacy upgrade window closes"
-  },
-  {
-    "path": "scripts/package-windows.ps1",
-    "literal": "Hermes.exe",
-    "count": 1,
-    "reason": "Shipped updater and installer compatibility",
-    "remove_when": "Legacy upgrade window closes"
-  },
-  {
-    "path": "scripts/package-windows.ps1",
-    "literal": "Hermes.zip",
-    "count": 1,
-    "reason": "Shipped updater and installer compatibility",
-    "remove_when": "Legacy upgrade window closes"
-  },
-  {
-    "path": "scripts/smoke-linux.sh",
-    "literal": "Hermes-linux-$(uname -m).tar.gz",
-    "count": 1,
-    "reason": "Shipped updater and installer compatibility",
-    "remove_when": "Legacy upgrade window closes"
-  },
-  {
-    "path": "scripts/smoke-linux.sh",
-    "literal": "Hermes/bin/hermes",
-    "count": 1,
-    "reason": "Shipped updater and installer compatibility",
-    "remove_when": "Legacy upgrade window closes"
-  },
-  {
-    "path": "scripts/smoke-macos.sh",
-    "literal": "Hermes-macOS.dmg",
-    "count": 1,
-    "reason": "Shipped updater and installer compatibility",
-    "remove_when": "Legacy upgrade window closes"
-  },
-  {
-    "path": "scripts/smoke-macos.sh",
-    "literal": "Hermes-macOS.zip",
-    "count": 1,
-    "reason": "Shipped updater and installer compatibility",
-    "remove_when": "Legacy upgrade window closes"
-  },
-  {
-    "path": "scripts/smoke-macos.sh",
-    "literal": "Hermes.app",
-    "count": 2,
-    "reason": "Shipped updater and installer compatibility",
-    "remove_when": "Legacy upgrade window closes"
-  },
-  {
-    "path": "scripts/smoke-macos.sh",
-    "literal": "hermes-desktop",
-    "count": 1,
-    "reason": "Shipped updater and installer compatibility",
-    "remove_when": "Legacy upgrade window closes"
-  },
-  {
-    "path": "scripts/smoke-windows.ps1",
-    "literal": "Hermes-windows-AMD64-setup.exe",
-    "count": 1,
-    "reason": "Shipped updater and installer compatibility",
-    "remove_when": "Legacy upgrade window closes"
-  },
-  {
-    "path": "scripts/smoke-windows.ps1",
-    "literal": "Hermes-windows-AMD64.zip",
-    "count": 1,
-    "reason": "Shipped updater and installer compatibility",
-    "remove_when": "Legacy upgrade window closes"
-  },
-  {
-    "path": "scripts/smoke-windows.ps1",
-    "literal": "Hermes.exe",
-    "count": 1,
-    "reason": "Shipped updater and installer compatibility",
-    "remove_when": "Legacy upgrade window closes"
-  },
-  {
-    "path": "scripts/smoke-windows.ps1",
-    "literal": "Hermes/Hermes.exe",
-    "count": 2,
-    "reason": "Shipped updater and installer compatibility",
-    "remove_when": "Legacy upgrade window closes"
-  },
-  {
-    "path": "scripts/stage-whatsapp-bridge.py",
-    "literal": "HERMES_BUN",
-    "count": 1,
-    "reason": "Read-only configuration alias or child environment filter",
-    "remove_when": "Legacy configuration window closes"
-  },
-  {
-    "path": "scripts/upstream-brief.sh",
-    "literal": "hermes-agent",
-    "count": 1,
-    "reason": "Stock catalog, provider identifier or source provenance",
-    "remove_when": "Referenced service or upstream pin changes"
-  },
-  {
-    "path": "scripts/upstream-brief.sh",
-    "literal": "hermes_cli",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "scripts/upstream-brief.sh",
-    "literal": "hermes_state",
-    "count": 1,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "scripts/verify-windows-linked.py",
-    "literal": "HERMES_HERDR_CORE",
-    "count": 1,
-    "reason": "Read-only configuration alias or child environment filter",
-    "remove_when": "Legacy configuration window closes"
-  },
-  {
-    "path": "scripts/verify-windows-linked.py",
-    "literal": "\\0HERMES_TERMINAL_META:",
-    "count": 1,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "scripts/verify_stock_browser_terminal.cjs",
-    "literal": "@hermes",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "scripts/verify_stock_browser_terminal.cjs",
-    "literal": "HERMES_HOME",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "scripts/verify_stock_browser_terminal.cjs",
-    "literal": "X-Hermes-Session-Token",
-    "count": 1,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "scripts/verify_stock_browser_terminal.cjs",
-    "literal": "hermes-agent",
-    "count": 1,
-    "reason": "Stock catalog, provider identifier or source provenance",
-    "remove_when": "Referenced service or upstream pin changes"
-  },
-  {
-    "path": "scripts/verify_stock_browser_terminal.cjs",
-    "literal": "hermes.webapp.terminal.v1",
-    "count": 1,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "scripts/verify_stock_browser_terminal.cjs",
-    "literal": "hermesDesktop",
-    "count": 1,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "scripts/verify_stock_composer_shell.py",
-    "literal": "HERMES_HOME",
-    "count": 6,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "scripts/verify_stock_composer_shell.py",
-    "literal": "hermes-agent",
-    "count": 1,
-    "reason": "Stock catalog, provider identifier or source provenance",
-    "remove_when": "Referenced service or upstream pin changes"
-  },
-  {
-    "path": "scripts/verify_stock_composer_shell.py",
-    "literal": "hermes_cli",
-    "count": 4,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "scripts/verify_stock_gateway_client.py",
-    "literal": "HERMES_HOME",
-    "count": 3,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "scripts/verify_stock_gateway_client.py",
-    "literal": "hermes-agent",
-    "count": 1,
-    "reason": "Stock catalog, provider identifier or source provenance",
-    "remove_when": "Referenced service or upstream pin changes"
-  },
-  {
-    "path": "scripts/verify_stock_gateway_client.py",
-    "literal": "hermes_cli",
-    "count": 3,
-    "reason": "Stock MCP namespace and plugin SDK",
-    "remove_when": "Stock Python plugins adopt a new protocol"
-  },
-  {
-    "path": "scripts/verify_stock_ink_composer.mjs",
-    "literal": "@hermes/ink",
-    "count": 2,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "scripts/verify_stock_ink_composer.mjs",
-    "literal": "HERMES_HOME",
-    "count": 3,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "scripts/verify_stock_ink_composer.mjs",
-    "literal": "HERMES_PYTHON",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "scripts/verify_stock_ink_composer.mjs",
-    "literal": "HERMES_PYTHON_SRC_ROOT",
-    "count": 2,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "scripts/verify_stock_ink_composer.mjs",
-    "literal": "HERMES_TUI_GATEWAY_URL",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "scripts/verify_stock_ink_composer.mjs",
-    "literal": "HERMES_TUI_SIDECAR_URL",
-    "count": 1,
-    "reason": "Stock tools, home discovery and interoperability fixtures",
-    "remove_when": "Stock clients retire this interface"
-  },
-  {
-    "path": "scripts/verify_stock_node_gateway.mjs",
-    "literal": "hermes-gateway-ticket.",
-    "count": 1,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  },
-  {
-    "path": "scripts/verify_stock_node_gateway.mjs",
-    "literal": "hermes-gateway-v1",
-    "count": 1,
-    "reason": "Published gateway and webhook protocol",
-    "remove_when": "Supported clients retire this wire value"
-  }
+  {"path": ".github/ISSUE_TEMPLATE/bug_report.yml", "literal": "Hermes Cloud", "count": 1, "reason": "Stock cloud service name", "remove_when": "Service is renamed"},
+  {"path": ".github/ISSUE_TEMPLATE/bug_report.yml", "literal": "mercury-hermes-rust-rewrite", "count": 1, "reason": "Current GitHub repository slug", "remove_when": "Owner completes the repository rename"},
+  {"path": ".github/ISSUE_TEMPLATE/config.yml", "literal": "mercury-hermes-rust-rewrite", "count": 2, "reason": "Current GitHub repository slug", "remove_when": "Owner completes the repository rename"},
+  {"path": ".github/workflows/build.yml", "literal": "/bin/hermes", "count": 2, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": ".github/workflows/build.yml", "literal": "Hermes-linux-amd64.deb", "count": 1, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
+  {"path": ".github/workflows/build.yml", "literal": "hermes-agent", "count": 1, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
+  {"path": ".github/workflows/build.yml", "literal": "hermes-rust", "count": 1, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
+  {"path": ".github/workflows/build.yml", "literal": "{Mercury,Hermes}", "count": 1, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
+  {"path": ".github/workflows/daily-prerelease.yml", "literal": "Mercury Hermes; do", "count": 1, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
+  {"path": ".github/workflows/upstream-sync.yml", "literal": "hermes-agent", "count": 2, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
+  {"path": "Cargo.lock", "literal": "git+https://github.com/Lokee86/hermes-rust-rewrite.git?rev=036f8720136dac1200992639b648b968623e6583#036f8720136dac1200992639b648b968623e6583", "count": 1, "reason": "Reviewed external glib 0.18.5 Git backport", "remove_when": "Identical neutral source is verified or GTK no longer requires this backport"},
+  {"path": "Cargo.toml", "literal": "https://github.com/Lokee86/hermes-rust-rewrite.git", "count": 1, "reason": "Reviewed external glib 0.18.5 Git backport", "remove_when": "Identical neutral source is verified or GTK no longer requires this backport"},
+  {"path": "LICENSE-UPSTREAM-AGENT", "literal": "Hermes Agent", "count": 1, "reason": "Required upstream copyright", "remove_when": "Attribution no longer required"},
+  {"path": "RELIQUARY-NOTICE", "literal": "mercury-hermes-rust-rewrite", "count": 1, "reason": "Current GitHub repository slug", "remove_when": "Owner completes the repository rename"},
+  {"path": "benchmarks/results/electron-gateway-macos.json", "literal": "hermes_cli", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/desktop/assets/messaging-platforms.json", "literal": "HERMES_SIMPLEX_TEXT_BATCH_DELAY", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/desktop/assets/plugin-page/host.js", "literal": "@hermes/plugin-sdk", "count": 3, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/desktop/build.rs", "literal": "HERMES_BUILD", "count": 1, "reason": "Read-only configuration alias or child environment filter", "remove_when": "Legacy configuration window closes"},
+  {"path": "crates/desktop/build.rs", "literal": "HERMES_DESKTOP_SOURCE_REVISION", "count": 1, "reason": "Read-only configuration alias or child environment filter", "remove_when": "Legacy configuration window closes"},
+  {"path": "crates/desktop/build.rs", "literal": "HERMES_DESKTOP_VERSION", "count": 1, "reason": "Read-only configuration alias or child environment filter", "remove_when": "Legacy configuration window closes"},
+  {"path": "crates/desktop/src/backup.rs", "literal": "Hermes Cloud", "count": 1, "reason": "Stock cloud service name", "remove_when": "Service is renamed"},
+  {"path": "crates/desktop/src/capabilities.rs", "literal": "com.nousresearch.hermes", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/desktop/src/capabilities.rs", "literal": "hermes-agent", "count": 2, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
+  {"path": "crates/desktop/src/chat_view/transcript_resend_tests.rs", "literal": "hermes-gateway-v1", "count": 2, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/desktop/src/connections/mod.rs", "literal": "Hermes Cloud", "count": 11, "reason": "Stock cloud service name", "remove_when": "Service is renamed"},
+  {"path": "crates/desktop/src/connections/mod.rs", "literal": "hermes_path", "count": 3, "reason": "Stored profile, owner or keychain identifier", "remove_when": "No supported installation needs the previous format"},
+  {"path": "crates/desktop/src/connections/mod.rs", "literal": "hermes_version", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/desktop/src/gateway_oauth.rs", "literal": "Hermes Cloud", "count": 2, "reason": "Stock cloud service name", "remove_when": "Service is renamed"},
+  {"path": "crates/desktop/src/gateway_oauth.rs", "literal": "hermes_cli", "count": 1, "reason": "Upstream Python source reference", "remove_when": "Referenced upstream module moves or is retired"},
+  {"path": "crates/desktop/src/gateway_registry.rs", "literal": "Hermes Cloud", "count": 4, "reason": "Stock cloud service name", "remove_when": "Service is renamed"},
+  {"path": "crates/desktop/src/gateway_registry.rs", "literal": "hermes_path", "count": 1, "reason": "Stored profile, owner or keychain identifier", "remove_when": "No supported installation needs the previous format"},
+  {"path": "crates/desktop/src/imports.rs", "literal": ".hermes", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/desktop/src/interaction_tests.rs", "literal": "HERMES_HOME", "count": 2, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/desktop/src/lib.rs", "literal": "HERMES_HOME", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/desktop/src/platforms.rs", "literal": "hermes_cli", "count": 1, "reason": "Upstream Python source reference", "remove_when": "Referenced upstream module moves or is retired"},
+  {"path": "crates/desktop/src/plugin_pages.rs", "literal": "@hermes/plugin-sdk", "count": 3, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/desktop/src/remote.rs", "literal": "hermes-gateway-v1", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/desktop/src/remote/tests.rs", "literal": "HERMES_HOME", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/desktop/src/remote/tests.rs", "literal": "hermes-gateway-v1", "count": 11, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/desktop/src/screens.rs", "literal": "HERMES_HOME", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/desktop/src/screens.rs", "literal": "hermes-agent", "count": 1, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
+  {"path": "crates/desktop/src/ssh_tunnel.rs", "literal": "\"hermes\"", "count": 2, "reason": "Reserved profile ID in the stock SSH CLI and its rejection test", "remove_when": "Upstream profile validation drops the reserved ID"},
+  {"path": "crates/desktop/src/ssh_tunnel.rs", "literal": ".hermes", "count": 3, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/desktop/src/ssh_tunnel.rs", "literal": "/bin/hermes", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/desktop/src/ssh_tunnel.rs", "literal": "HERMES_(?:BACKEND|DASHBOARD)_READY", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/desktop/src/ssh_tunnel.rs", "literal": "HERMES_*_READY", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/desktop/src/ssh_tunnel.rs", "literal": "HERMES_BACKEND_READY", "count": 2, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/desktop/src/ssh_tunnel.rs", "literal": "HERMES_DASHBOARD_READY", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/desktop/src/ssh_tunnel.rs", "literal": "HERMES_DESKTOP", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/desktop/src/ssh_tunnel.rs", "literal": "XHERMES_BACKEND_READY", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/desktop/src/ssh_tunnel.rs", "literal": "\\nHERMES_BACKEND_READY", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/desktop/src/ssh_tunnel.rs", "literal": "command -v hermes", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/desktop/src/ssh_tunnel.rs", "literal": "hermes serve", "count": 2, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/desktop/src/ssh_tunnel.rs", "literal": "hermes_cli", "count": 1, "reason": "Upstream Python source reference", "remove_when": "Referenced upstream module moves or is retired"},
+  {"path": "crates/desktop/src/ssh_tunnel.rs", "literal": "hermes_path", "count": 1, "reason": "Stored profile, owner or keychain identifier", "remove_when": "No supported installation needs the previous format"},
+  {"path": "crates/desktop/src/starmap.rs", "literal": "hermes-starmap:", "count": 2, "reason": "Stored profile, owner or keychain identifier", "remove_when": "No supported installation needs the previous format"},
+  {"path": "crates/desktop/src/teams.rs", "literal": "hermes-gateway-v1", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/desktop/src/terminal/wire.rs", "literal": "X-Hermes-Session-Token", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/desktop/src/terminal/wire.rs", "literal": "\\0HERMES_TERMINAL_META:", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/desktop/src/ui.rs", "literal": "Hermes Cloud", "count": 1, "reason": "Stock cloud service name", "remove_when": "Service is renamed"},
+  {"path": "crates/desktop/src/ui_performance.rs", "literal": "HERMES_HOME", "count": 2, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/desktop/src/updates.rs", "literal": "Hermes-macOS.dmg", "count": 1, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
+  {"path": "crates/desktop/src/updates.rs", "literal": "Hermes-{suffix}", "count": 1, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
+  {"path": "crates/desktop/src/updates.rs", "literal": "mercury-hermes-rust-rewrite", "count": 1, "reason": "Current GitHub repository slug", "remove_when": "Owner completes the repository rename"},
+  {"path": "crates/desktop/src/usage_frames.rs", "literal": "hermes.desktop.long_frames.sum", "count": 2, "reason": "Published metrics and capture schemas", "remove_when": "Consumers migrate to a replacement schema"},
+  {"path": "crates/desktop/src/usage_frames.rs", "literal": "hermes.shared_metrics.v3", "count": 1, "reason": "Published metrics and capture schemas", "remove_when": "Consumers migrate to a replacement schema"},
+  {"path": "crates/desktop/src/usage_frames.rs", "literal": "hermes.shared_metrics.v4", "count": 4, "reason": "Published metrics and capture schemas", "remove_when": "Consumers migrate to a replacement schema"},
+  {"path": "crates/desktop/src/usage_frames.rs", "literal": "hermes_cli", "count": 1, "reason": "Upstream Python source reference", "remove_when": "Referenced upstream module moves or is retired"},
+  {"path": "crates/desktop/src/usage_stats.rs", "literal": "hermes-agent-shared-metrics/1", "count": 1, "reason": "Published metrics and capture schemas", "remove_when": "Consumers migrate to a replacement schema"},
+  {"path": "crates/desktop/src/usage_stats.rs", "literal": "hermes-agent.nousresearch.com", "count": 1, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
+  {"path": "crates/desktop/src/usage_stats.rs", "literal": "hermes.client.active", "count": 3, "reason": "Published metrics and capture schemas", "remove_when": "Consumers migrate to a replacement schema"},
+  {"path": "crates/desktop/src/usage_stats.rs", "literal": "hermes.shared_metrics.v3", "count": 3, "reason": "Published metrics and capture schemas", "remove_when": "Consumers migrate to a replacement schema"},
+  {"path": "crates/desktop/src/usage_stats.rs", "literal": "hermes_cli", "count": 1, "reason": "Upstream Python source reference", "remove_when": "Referenced upstream module moves or is retired"},
+  {"path": "crates/desktop/src/usage_stats.rs", "literal": "hermes_version", "count": 2, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/desktop/src/vault.rs", "literal": "org.nousresearch.hermes-rust.development.credential-vault.v1", "count": 1, "reason": "Stored profile, owner or keychain identifier", "remove_when": "No supported installation needs the previous format"},
+  {"path": "crates/desktop/src/voice.rs", "literal": "Hey Hermes", "count": 2, "reason": "Stored profile, owner or keychain identifier", "remove_when": "No supported installation needs the previous format"},
+  {"path": "crates/desktop/tests/gateway_control.rs", "literal": "HERMES_HOME", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/engine/assets/bot-desktop/launcher.sh", "literal": ".hermes-browser-launcher", "count": 1, "reason": "Stored profile, owner or keychain identifier", "remove_when": "No supported installation needs the previous format"},
+  {"path": "crates/engine/assets/bot-desktop/launcher.sh", "literal": "HERMES_HOME", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/engine/assets/bot-desktop/launcher.sh", "literal": "hermes.desktop", "count": 1, "reason": "Stored profile, owner or keychain identifier", "remove_when": "No supported installation needs the previous format"},
+  {"path": "crates/engine/assets/plugin-sdk-contract.json", "literal": "hermes.plugin.sdk", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/engine/assets/python_plugin_bridge.py", "literal": ".hermes-python-abi", "count": 1, "reason": "Stored profile, owner or keychain identifier", "remove_when": "No supported installation needs the previous format"},
+  {"path": "crates/engine/assets/python_plugin_bridge.py", "literal": "hermes-agent", "count": 1, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
+  {"path": "crates/engine/assets/python_plugin_bridge.py", "literal": "hermes_bootstrap", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/engine/assets/python_plugin_bridge.py", "literal": "hermes_cli", "count": 3, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/engine/src/accounts.rs", "literal": ".hermes", "count": 2, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/engine/src/accounts.rs", "literal": "HERMES_HOME", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/engine/src/accounts.rs", "literal": "hermes auth add", "count": 4, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/engine/src/accounts.rs", "literal": "hermes-agent.nousresearch.com", "count": 1, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
+  {"path": "crates/engine/src/accounts.rs", "literal": "hermes_cli", "count": 2, "reason": "Upstream Python source reference", "remove_when": "Referenced upstream module moves or is retired"},
+  {"path": "crates/engine/src/bot_relay.rs", "literal": "HERMES", "count": 2, "reason": "Stock relay handle for the default profile", "remove_when": "Stock Bot Chat retires this alias"},
+  {"path": "crates/engine/src/bot_relay.rs", "literal": "hermes", "count": 11, "reason": "Stock relay handle for the default profile", "remove_when": "Stock Bot Chat retires this alias"},
+  {"path": "crates/engine/src/cron/script.rs", "literal": "HERMES_HOME", "count": 2, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/engine/src/environment.rs", "literal": "HERMES_ANON_API_SECRET", "count": 2, "reason": "Read-only configuration alias or child environment filter", "remove_when": "Legacy configuration window closes"},
+  {"path": "crates/engine/src/environment.rs", "literal": "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD", "count": 2, "reason": "Read-only configuration alias or child environment filter", "remove_when": "Legacy configuration window closes"},
+  {"path": "crates/engine/src/environment.rs", "literal": "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH", "count": 2, "reason": "Read-only configuration alias or child environment filter", "remove_when": "Legacy configuration window closes"},
+  {"path": "crates/engine/src/environment.rs", "literal": "HERMES_DASHBOARD_BASIC_AUTH_TTL_SECONDS", "count": 2, "reason": "Read-only configuration alias or child environment filter", "remove_when": "Legacy configuration window closes"},
+  {"path": "crates/engine/src/environment.rs", "literal": "HERMES_DASHBOARD_BASIC_AUTH_USERNAME", "count": 2, "reason": "Read-only configuration alias or child environment filter", "remove_when": "Legacy configuration window closes"},
+  {"path": "crates/engine/src/environment.rs", "literal": "HERMES_DASHBOARD_PUBLIC_URL", "count": 2, "reason": "Read-only configuration alias or child environment filter", "remove_when": "Legacy configuration window closes"},
+  {"path": "crates/engine/src/environment.rs", "literal": "HERMES_DASHBOARD_SESSION_TOKEN", "count": 2, "reason": "Read-only configuration alias or child environment filter", "remove_when": "Legacy configuration window closes"},
+  {"path": "crates/engine/src/environment.rs", "literal": "HERMES_GATEWAY_TOKEN", "count": 2, "reason": "Read-only configuration alias or child environment filter", "remove_when": "Legacy configuration window closes"},
+  {"path": "crates/engine/src/environment.rs", "literal": "HERMES_GATEWAY_URL", "count": 2, "reason": "Read-only configuration alias or child environment filter", "remove_when": "Legacy configuration window closes"},
+  {"path": "crates/engine/src/environment.rs", "literal": "HERMES_HERDR_CORE", "count": 2, "reason": "Read-only configuration alias or child environment filter", "remove_when": "Legacy configuration window closes"},
+  {"path": "crates/engine/src/environment.rs", "literal": "HERMES_PREVIEW_FULL_CONNECTORS", "count": 2, "reason": "Read-only configuration alias or child environment filter", "remove_when": "Legacy configuration window closes"},
+  {"path": "crates/engine/src/environment.rs", "literal": "HERMES_PYTHON_HOST", "count": 2, "reason": "Read-only configuration alias or child environment filter", "remove_when": "Legacy configuration window closes"},
+  {"path": "crates/engine/src/environment.rs", "literal": "HERMES_RUST_API_KEY", "count": 2, "reason": "Read-only configuration alias or child environment filter", "remove_when": "Legacy configuration window closes"},
+  {"path": "crates/engine/src/environment.rs", "literal": "HERMES_RUST_BACKDROP", "count": 2, "reason": "Read-only configuration alias or child environment filter", "remove_when": "Legacy configuration window closes"},
+  {"path": "crates/engine/src/environment.rs", "literal": "HERMES_RUST_BASE_URL", "count": 2, "reason": "Read-only configuration alias or child environment filter", "remove_when": "Legacy configuration window closes"},
+  {"path": "crates/engine/src/environment.rs", "literal": "HERMES_RUST_CLIPROXYAPI_SETTINGS", "count": 2, "reason": "Read-only configuration alias or child environment filter", "remove_when": "Legacy configuration window closes"},
+  {"path": "crates/engine/src/environment.rs", "literal": "HERMES_RUST_COMMANDCODE_ZDR", "count": 2, "reason": "Read-only configuration alias or child environment filter", "remove_when": "Legacy configuration window closes"},
+  {"path": "crates/engine/src/environment.rs", "literal": "HERMES_RUST_DATA_DIR", "count": 2, "reason": "Read-only configuration alias or child environment filter", "remove_when": "Legacy configuration window closes"},
+  {"path": "crates/engine/src/environment.rs", "literal": "HERMES_RUST_GATEWAY_TOKEN", "count": 2, "reason": "Read-only configuration alias or child environment filter", "remove_when": "Legacy configuration window closes"},
+  {"path": "crates/engine/src/environment.rs", "literal": "HERMES_RUST_MCP_TOKEN", "count": 2, "reason": "Read-only configuration alias or child environment filter", "remove_when": "Legacy configuration window closes"},
+  {"path": "crates/engine/src/environment.rs", "literal": "HERMES_RUST_MCP_URL", "count": 2, "reason": "Read-only configuration alias or child environment filter", "remove_when": "Legacy configuration window closes"},
+  {"path": "crates/engine/src/environment.rs", "literal": "HERMES_RUST_MODEL", "count": 2, "reason": "Read-only configuration alias or child environment filter", "remove_when": "Legacy configuration window closes"},
+  {"path": "crates/engine/src/environment.rs", "literal": "HERMES_RUST_PROVIDER_KIND", "count": 2, "reason": "Read-only configuration alias or child environment filter", "remove_when": "Legacy configuration window closes"},
+  {"path": "crates/engine/src/environment.rs", "literal": "HERMES_RUST_WEBVIEW_TRACE", "count": 2, "reason": "Read-only configuration alias or child environment filter", "remove_when": "Legacy configuration window closes"},
+  {"path": "crates/engine/src/environment.rs", "literal": "HERMES_WAYLAND_IME", "count": 2, "reason": "Read-only configuration alias or child environment filter", "remove_when": "Legacy configuration window closes"},
+  {"path": "crates/engine/src/free_tier.rs", "literal": "hermes-agent", "count": 2, "reason": "Provider client identity", "remove_when": "Provider accepts a new client identity"},
+  {"path": "crates/engine/src/free_tier.rs", "literal": "hermes_cli", "count": 1, "reason": "Upstream Python source reference", "remove_when": "Referenced upstream module moves or is retired"},
+  {"path": "crates/engine/src/inference/tests.rs", "literal": "HERMES_HOME", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/engine/src/mcp.rs", "literal": "/experimental/hermes/hooks", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/engine/src/mcp.rs", "literal": "hermes/hook", "count": 5, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/engine/src/mcp/utilities.rs", "literal": "hermes/hook", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/engine/src/memory.rs", "literal": "hermes-agent", "count": 1, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
+  {"path": "crates/engine/src/memory/scan_cases.json", "literal": ".hermes", "count": 4, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/engine/src/memory/tests.rs", "literal": "\"hermes\"", "count": 1, "reason": "Protect legacy secrets and stock agent operations", "remove_when": "Legacy configuration and stock paths are unsupported"},
+  {"path": "crates/engine/src/memory/threat_patterns.json", "literal": "(?:mercury|hermes)", "count": 2, "reason": "Protect legacy secrets and stock agent operations", "remove_when": "Legacy configuration and stock paths are unsupported"},
+  {"path": "crates/engine/src/memory/threat_patterns.json", "literal": "MERCURY|HERMES|AGENT", "count": 1, "reason": "Protect legacy secrets and stock agent operations", "remove_when": "Legacy configuration and stock paths are unsupported"},
+  {"path": "crates/engine/src/memory/threat_patterns.json", "literal": "hermes-agent", "count": 1, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
+  {"path": "crates/engine/src/memory_capture.rs", "literal": "hermes.capture.v1", "count": 1, "reason": "Published metrics and capture schemas", "remove_when": "Consumers migrate to a replacement schema"},
+  {"path": "crates/engine/src/memory_capture.rs", "literal": "hermes.capture.v2", "count": 1, "reason": "Published metrics and capture schemas", "remove_when": "Consumers migrate to a replacement schema"},
+  {"path": "crates/engine/src/migration_files.rs", "literal": ".hermes", "count": 2, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/engine/src/migration_files.rs", "literal": "HERMES_HOME", "count": 2, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/engine/src/native_root.rs", "literal": "Hermes Rust Desktop", "count": 1, "reason": "Stored profile, owner or keychain identifier", "remove_when": "No supported installation needs the previous format"},
+  {"path": "crates/engine/src/native_root.rs", "literal": "HermesRust", "count": 1, "reason": "Stored profile, owner or keychain identifier", "remove_when": "No supported installation needs the previous format"},
+  {"path": "crates/engine/src/plugin_worker.rs", "literal": "hermes/hook", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/engine/src/plugin_worker.rs", "literal": "hermes/memory.call", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/engine/src/plugin_worker.rs", "literal": "hermes/service", "count": 2, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/engine/src/plugin_worker.rs", "literal": "hermes/unload", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/engine/src/plugins.rs", "literal": ".hermes", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/engine/src/plugins.rs", "literal": "/bin/hermes", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/engine/src/plugins.rs", "literal": "HERMES_HOME", "count": 3, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/engine/src/plugins.rs", "literal": "HERMES_PROFILE_NAME", "count": 3, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/engine/src/plugins.rs", "literal": "Hermes_Otel", "count": 1, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
+  {"path": "crates/engine/src/plugins.rs", "literal": "`hermes`", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/engine/src/plugins.rs", "literal": "com.nousresearch.hermes", "count": 3, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/engine/src/plugins.rs", "literal": "get_hermes_home", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/engine/src/plugins.rs", "literal": "hermes-agent", "count": 2, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
+  {"path": "crates/engine/src/plugins.rs", "literal": "hermes-otel", "count": 1, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
+  {"path": "crates/engine/src/plugins.rs", "literal": "hermes.plugin.sdk", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/engine/src/plugins.rs", "literal": "hermes_cli", "count": 2, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/engine/src/plugins.rs", "literal": "hermes_constants", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/engine/src/plugins.rs", "literal": "hermes_otel", "count": 3, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
+  {"path": "crates/engine/src/plugins.rs", "literal": "join(\"hermes\")", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/engine/src/plugins/contract.rs", "literal": "capabilities.experimental.hermes.contract", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/engine/src/plugins/contract.rs", "literal": "hermes.plugin.sdk", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/engine/src/plugins/contributions.rs", "literal": "hermes/context.reference", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/engine/src/plugins/contributions.rs", "literal": "hermes/prompt.section", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/engine/src/plugins/provenance_tests.rs", "literal": "hermes-otel", "count": 3, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
+  {"path": "crates/engine/src/plugins/provenance_tests.rs", "literal": "hermes/command", "count": 3, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/engine/src/plugins/provenance_tests.rs", "literal": "hermes_otel", "count": 3, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
+  {"path": "crates/engine/src/plugins/runtime.rs", "literal": "HERMES_HOME", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/engine/src/plugins/runtime.rs", "literal": "HERMES_PLUGIN_SERVICES", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/engine/src/plugins/runtime.rs", "literal": "HERMES_PROFILE_NAME", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/engine/src/plugins/runtime.rs", "literal": "hermes/describe", "count": 2, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/engine/src/plugins/settings_tests.rs", "literal": "com.nousresearch.hermes", "count": 2, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/engine/src/plugins/updates.rs", "literal": "hermes-agent.nousresearch.com", "count": 2, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
+  {"path": "crates/engine/src/plugins/updates.rs", "literal": "hermes-memory-wiki", "count": 6, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
+  {"path": "crates/engine/src/plugins/updates.rs", "literal": "hermes-official-plugins", "count": 2, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
+  {"path": "crates/engine/src/plugins/updates.rs", "literal": "hermes-otel", "count": 5, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
+  {"path": "crates/engine/src/plugins/updates.rs", "literal": "hermes_otel", "count": 6, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
+  {"path": "crates/engine/src/portal.rs", "literal": ".hermes", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/engine/src/portal.rs", "literal": "HERMES_HOME", "count": 2, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/engine/src/portal.rs", "literal": "Hermes Cloud", "count": 5, "reason": "Stock cloud service name", "remove_when": "Service is renamed"},
+  {"path": "crates/engine/src/portal.rs", "literal": "contains(\"hermes\")", "count": 1, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
+  {"path": "crates/engine/src/portal.rs", "literal": "hermes-cli", "count": 1, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
+  {"path": "crates/engine/src/privacy.rs", "literal": "hermes-session=", "count": 4, "reason": "Protect legacy secrets and stock agent operations", "remove_when": "Legacy configuration and stock paths are unsupported"},
+  {"path": "crates/engine/src/privacy/capture_specialized.rs", "literal": "(?:mercury|hermes)-session=", "count": 1, "reason": "Protect legacy secrets and stock agent operations", "remove_when": "Legacy configuration and stock paths are unsupported"},
+  {"path": "crates/engine/src/project_instructions.rs", "literal": ".hermes.md", "count": 1, "reason": "Stored profile, owner or keychain identifier", "remove_when": "No supported installation needs the previous format"},
+  {"path": "crates/engine/src/project_instructions.rs", "literal": "HERMES.md", "count": 1, "reason": "Stored profile, owner or keychain identifier", "remove_when": "No supported installation needs the previous format"},
+  {"path": "crates/engine/src/project_instructions/tests.rs", "literal": "HERMES.md", "count": 2, "reason": "Stored profile, owner or keychain identifier", "remove_when": "No supported installation needs the previous format"},
+  {"path": "crates/engine/src/provider.rs", "literal": "HermesAgent/", "count": 1, "reason": "Provider client identity", "remove_when": "Provider accepts a new client identity"},
+  {"path": "crates/engine/src/provider.rs", "literal": "hermes-agent", "count": 1, "reason": "Provider client identity", "remove_when": "Provider accepts a new client identity"},
+  {"path": "crates/engine/src/provider/tests.rs", "literal": "\"hermes\"", "count": 2, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/engine/src/provider/tests.rs", "literal": "hermes-agent", "count": 2, "reason": "Provider client identity", "remove_when": "Provider accepts a new client identity"},
+  {"path": "crates/engine/src/provider/tests.rs", "literal": "hermes/hook", "count": 2, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/engine/src/python_memory.rs", "literal": "hermes/memory.call", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/engine/src/python_memory.rs", "literal": "hermes_home", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/engine/src/references.rs", "literal": ".hermes", "count": 2, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/engine/src/secret.rs", "literal": "Hermes Rust Desktop", "count": 1, "reason": "Stored profile, owner or keychain identifier", "remove_when": "No supported installation needs the previous format"},
+  {"path": "crates/engine/src/secret.rs", "literal": "hermes-sealed:1:", "count": 1, "reason": "Stored profile, owner or keychain identifier", "remove_when": "No supported installation needs the previous format"},
+  {"path": "crates/engine/src/shell/environment.rs", "literal": ".hermes", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/engine/src/shell/environment.rs", "literal": "HERMES_", "count": 1, "reason": "Protect legacy secrets and stock agent operations", "remove_when": "Legacy configuration and stock paths are unsupported"},
+  {"path": "crates/engine/src/shell/environment.rs", "literal": "HERMES_HOME", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/engine/src/shell/environment.rs", "literal": "HERMES_RUST_GATEWAY_TOKEN", "count": 1, "reason": "Protect legacy secrets and stock agent operations", "remove_when": "Legacy configuration and stock paths are unsupported"},
+  {"path": "crates/engine/src/shell/environment.rs", "literal": "_HERMES_", "count": 1, "reason": "Protect legacy secrets and stock agent operations", "remove_when": "Legacy configuration and stock paths are unsupported"},
+  {"path": "crates/engine/src/shell/policy/path.rs", "literal": ".hermes", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/engine/src/shell/policy/stock_rules.json", "literal": "\"hermes\"", "count": 2, "reason": "Protect legacy secrets and stock agent operations", "remove_when": "Legacy configuration and stock paths are unsupported"},
+  {"path": "crates/engine/src/shell/policy/stock_rules.json", "literal": "(?:ai\\\\.)?hermes", "count": 1, "reason": "Protect legacy secrets and stock agent operations", "remove_when": "Legacy configuration and stock paths are unsupported"},
+  {"path": "crates/engine/src/shell/policy/stock_rules.json", "literal": "(?:hermes|ai\\\\.hermes)", "count": 1, "reason": "Protect legacy secrets and stock agent operations", "remove_when": "Legacy configuration and stock paths are unsupported"},
+  {"path": "crates/engine/src/shell/policy/stock_rules.json", "literal": "(hermes|gateway|cli\\\\.py)", "count": 1, "reason": "Protect legacy secrets and stock agent operations", "remove_when": "Legacy configuration and stock paths are unsupported"},
+  {"path": "crates/engine/src/shell/policy/stock_rules.json", "literal": ".hermes", "count": 86, "reason": "Protect legacy secrets and stock agent operations", "remove_when": "Legacy configuration and stock paths are unsupported"},
+  {"path": "crates/engine/src/shell/policy/stock_rules.json", "literal": "\\\\bhermes", "count": 2, "reason": "Protect legacy secrets and stock agent operations", "remove_when": "Legacy configuration and stock paths are unsupported"},
+  {"path": "crates/engine/src/shell/policy/stock_rules.json", "literal": "]hermes[", "count": 1, "reason": "Protect legacy secrets and stock agent operations", "remove_when": "Legacy configuration and stock paths are unsupported"},
+  {"path": "crates/engine/src/shell/policy/stock_rules.json", "literal": "hermes_cli", "count": 1, "reason": "Protect legacy secrets and stock agent operations", "remove_when": "Legacy configuration and stock paths are unsupported"},
+  {"path": "crates/engine/src/shell/policy/stock_rules.json", "literal": "hermes_home", "count": 86, "reason": "Protect legacy secrets and stock agent operations", "remove_when": "Legacy configuration and stock paths are unsupported"},
+  {"path": "crates/engine/src/skill_catalog.rs", "literal": "hermes-agent", "count": 7, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
+  {"path": "crates/engine/tests/turn.rs", "literal": "hermes", "count": 1, "reason": "Stock relay handle for the default profile", "remove_when": "Stock Bot Chat retires this alias"},
+  {"path": "crates/engine/tests/warlock.rs", "literal": "\"hermes\"", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/gateway/src/auth.rs", "literal": "__Secure-hermes_session_at_", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/gateway/src/auth/remote_tests.rs", "literal": "__Secure-hermes_session_at_test", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/gateway/src/auth/remote_tests.rs", "literal": "x-hermes-session-token", "count": 2, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/gateway/src/auth.rs", "literal": "app://hermes", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/gateway/src/auth.rs", "literal": "x-hermes-session-token", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/gateway/src/client.rs", "literal": "hermes-gateway-ticket.", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/gateway/src/client.rs", "literal": "hermes-gateway-v1", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/gateway/src/host.rs", "literal": "/__hermes/profile/", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/gateway/src/lib.rs", "literal": "hermes-gateway-ticket.", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/gateway/src/lib.rs", "literal": "hermes-gateway-v1", "count": 2, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/gateway/src/lib.rs", "literal": "hermes_session_{safe}", "count": 1, "reason": "Keep the documented session.export filename for stock clients", "remove_when": "The export protocol changes its filename contract"},
+  {"path": "crates/gateway/src/lib.rs", "literal": "x-hermes-session-token", "count": 2, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/gateway/src/messaging/conformance.rs", "literal": "x-hermes-delivery-id", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/gateway/src/methods.rs", "literal": "hermes", "count": 7, "reason": "Stock relay handle for the default profile", "remove_when": "Stock Bot Chat retires this alias"},
+  {"path": "crates/gateway/src/methods/dispatch.rs", "literal": "hermes", "count": 4, "reason": "Stock relay handle for the default profile", "remove_when": "Stock Bot Chat retires this alias"},
+  {"path": "crates/gateway/src/methods/tests/profile.rs", "literal": "hermes", "count": 6, "reason": "Stock relay handle for the default profile", "remove_when": "Stock Bot Chat retires this alias"},
+  {"path": "crates/gateway/src/openai.rs", "literal": "X-Hermes-Session-Id", "count": 1, "reason": "Published session-continuation header for OpenAI-compatible clients", "remove_when": "Stock clients retire the X-Hermes-Session-Id header"},
+  {"path": "crates/gateway/src/openai.rs", "literal": "hermes", "count": 1, "reason": "OpenAI-compatible error envelope key mirroring the stock API shape", "remove_when": "Stock OpenAI-compatible clients retire the hermes error key"},
+  {"path": "crates/gateway/src/openai.rs", "literal": "x-hermes-session-id", "count": 3, "reason": "Published session-continuation header for OpenAI-compatible clients", "remove_when": "Stock clients retire the X-Hermes-Session-Id header"},
+  {"path": "crates/gateway/src/owner/cli.rs", "literal": "hermes-gateway-v1", "count": 2, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/gateway/src/owner/holder.rs", "literal": "/__hermes/profile/", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/gateway/src/owner/holder.rs", "literal": "hermes-python", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/gateway/src/owner/mod.rs", "literal": "hermes-rust", "count": 1, "reason": "Stored profile, owner or keychain identifier", "remove_when": "No supported installation needs the previous format"},
+  {"path": "crates/gateway/src/owner/mod.rs", "literal": "hermes_home", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/gateway/src/owner/windows.rs", "literal": "\\pipe\\hermes-gateway-{hash}", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/gateway/src/python_memory.rs", "literal": "hermes/history", "count": 3, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/gateway/src/python_memory.rs", "literal": "hermes/hook", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/gateway/src/python_memory.rs", "literal": "hermes/memory.call", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/gateway/src/python_memory.rs", "literal": "hermes/memory.close", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/gateway/src/python_memory.rs", "literal": "hermes/memory.open", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/gateway/src/python_memory.rs", "literal": "hermes_home", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/gateway/src/python_memory_tests.rs", "literal": "hermes_home", "count": 2, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/gateway/src/rest.rs", "literal": "\"hermes\"", "count": 2, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/gateway/src/rest.rs", "literal": "exclude_sources=hermes", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/gateway/src/rest.rs", "literal": "source=hermes", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/gateway/src/rest.rs", "literal": "sources=cli,hermes", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/gateway/src/slash_commands.rs", "literal": "hermes/command", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/gateway/src/socket_tests.rs", "literal": "hermes.plugin.sdk", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/gateway/src/status_report/mod.rs", "literal": "Hermes Rust Desktop", "count": 1, "reason": "Stored profile, owner or keychain identifier", "remove_when": "No supported installation needs the previous format"},
+  {"path": "crates/gateway/src/status_report/mod.rs", "literal": "HermesRust", "count": 1, "reason": "Stored profile, owner or keychain identifier", "remove_when": "No supported installation needs the previous format"},
+  {"path": "crates/gateway/src/status_report/mod.rs", "literal": "hermesrustdesktop/status-report-leases", "count": 1, "reason": "Stored profile, owner or keychain identifier", "remove_when": "No supported installation needs the previous format"},
+  {"path": "crates/gateway/src/terminal.rs", "literal": "\\0HERMES_TERMINAL_META:", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/gateway/src/webhooks.rs", "literal": "x-hermes-delivery-id", "count": 2, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/gateway/src/webhooks.rs", "literal": "x-hermes-event", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/gateway/tests/cli_chat.rs", "literal": "HERMES_HOME", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/gateway/tests/cli_chat.rs", "literal": "hermes-gateway-v1", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/gateway/tests/fixtures/upstream-replay.json", "literal": "hermes-agent", "count": 1, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
+  {"path": "crates/gateway/tests/host_terminal.rs", "literal": "\\0HERMES_TERMINAL_META:", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/gateway/tests/openai_compat.rs", "literal": "x-hermes-session-id", "count": 5, "reason": "Published session-continuation header for OpenAI-compatible clients", "remove_when": "Stock clients retire the X-Hermes-Session-Id header"},
+  {"path": "crates/gateway/tests/profile_host.rs", "literal": "hermes-gateway-ticket.", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/gateway/tests/profile_host.rs", "literal": "hermes-gateway-v1", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/gateway/tests/status_report_launch.rs", "literal": "HERMES_HOME", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/gateway/tests/stock_clients.rs", "literal": "hermes-gateway-ticket.", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/gateway/tests/stock_clients.rs", "literal": "hermes-gateway-v1", "count": 3, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/gateway/tests/stock_clients.rs", "literal": "x-hermes-session-token", "count": 2, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/gateway/tests/websocket.rs", "literal": "hermes-gateway-ticket.", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/gateway/tests/websocket.rs", "literal": "hermes-gateway-v1", "count": 2, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/library/src/bots.rs", "literal": ".hermes-bot-owner.json", "count": 1, "reason": "Stored profile, owner or keychain identifier", "remove_when": "No supported installation needs the previous format"},
+  {"path": "crates/library/src/import.rs", "literal": "hermes-source.json", "count": 1, "reason": "Stored profile, owner or keychain identifier", "remove_when": "No supported installation needs the previous format"},
+  {"path": "crates/library/src/import/preview.rs", "literal": "hermes-agent", "count": 1, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
+  {"path": "crates/library/src/import/stage.rs", "literal": "hermes-profile-import", "count": 1, "reason": "Stored profile, owner or keychain identifier", "remove_when": "No supported installation needs the previous format"},
+  {"path": "crates/library/src/import/stage/tests.rs", "literal": "hermes-agent", "count": 5, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
+  {"path": "crates/library/src/lib.rs", "literal": "\"hermes\"", "count": 1, "reason": "Stored profile, owner or keychain identifier", "remove_when": "No supported installation needs the previous format"},
+  {"path": "crates/library/src/native_backup.rs", "literal": "Hermes Cloud", "count": 1, "reason": "Stock cloud service name", "remove_when": "Service is renamed"},
+  {"path": "crates/library/src/native_backup.rs", "literal": "backup.hermes-native.json", "count": 1, "reason": "Stored profile, owner or keychain identifier", "remove_when": "No supported installation needs the previous format"},
+  {"path": "crates/library/src/native_backup.rs", "literal": "hermes.native.profile-backup", "count": 2, "reason": "Stored profile, owner or keychain identifier", "remove_when": "No supported installation needs the previous format"},
+  {"path": "crates/library/src/profiles.rs", "literal": "office.hermes-profile.tar.gz", "count": 1, "reason": "Stored profile, owner or keychain identifier", "remove_when": "No supported installation needs the previous format"},
+  {"path": "crates/library/src/tests.rs", "literal": "\"hermes\"", "count": 1, "reason": "Stored profile, owner or keychain identifier", "remove_when": "No supported installation needs the previous format"},
+  {"path": "crates/library/src/tests.rs", "literal": ".hermes", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/library/src/webhooks.rs", "literal": "X-Hermes-Signature", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/library/src/webhooks.rs", "literal": "X-Hermes-Timestamp", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/library/src/webhooks.rs", "literal": "x-hermes-signature", "count": 2, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/library/src/webhooks.rs", "literal": "x-hermes-timestamp", "count": 3, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/plugins/discord/src/client.rs", "literal": "mercury-hermes-rust-rewrite", "count": 1, "reason": "Current GitHub repository slug", "remove_when": "Owner completes the repository rename"},
+  {"path": "crates/plugins/discord/src/fixtures.rs", "literal": "x-hermes-delivery-id", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/plugins/reliquary/src/lib.rs", "literal": "HermesCopiedMessage", "count": 1, "reason": "Pinned Reliquary import API or existing memory record", "remove_when": "Reliquary replaces this interface or record format"},
+  {"path": "crates/plugins/reliquary/src/lib.rs", "literal": "HermesCopiedRole", "count": 1, "reason": "Pinned Reliquary import API or existing memory record", "remove_when": "Reliquary replaces this interface or record format"},
+  {"path": "crates/plugins/reliquary/src/memory.rs", "literal": "HermesCopiedAuthor", "count": 1, "reason": "Pinned Reliquary import API or existing memory record", "remove_when": "Reliquary replaces this interface or record format"},
+  {"path": "crates/plugins/reliquary/src/memory.rs", "literal": "HermesCopiedEcho", "count": 1, "reason": "Pinned Reliquary import API or existing memory record", "remove_when": "Reliquary replaces this interface or record format"},
+  {"path": "crates/plugins/reliquary/src/memory.rs", "literal": "HermesCopiedEchoKind", "count": 1, "reason": "Pinned Reliquary import API or existing memory record", "remove_when": "Reliquary replaces this interface or record format"},
+  {"path": "crates/plugins/reliquary/src/memory.rs", "literal": "HermesCopiedSnapshot", "count": 1, "reason": "Pinned Reliquary import API or existing memory record", "remove_when": "Reliquary replaces this interface or record format"},
+  {"path": "crates/plugins/reliquary/src/memory.rs", "literal": "HermesCopiedToolOutcome", "count": 1, "reason": "Pinned Reliquary import API or existing memory record", "remove_when": "Reliquary replaces this interface or record format"},
+  {"path": "crates/plugins/reliquary/src/memory.rs", "literal": "HermesCopyScope", "count": 1, "reason": "Pinned Reliquary import API or existing memory record", "remove_when": "Reliquary replaces this interface or record format"},
+  {"path": "crates/plugins/reliquary/src/memory.rs", "literal": "HermesCopySourceChange", "count": 1, "reason": "Pinned Reliquary import API or existing memory record", "remove_when": "Reliquary replaces this interface or record format"},
+  {"path": "crates/plugins/reliquary/src/memory.rs", "literal": "apply_hermes_copy_source_change", "count": 2, "reason": "Pinned Reliquary import API or existing memory record", "remove_when": "Reliquary replaces this interface or record format"},
+  {"path": "crates/plugins/reliquary/src/memory.rs", "literal": "bind_hermes_live_source", "count": 1, "reason": "Pinned Reliquary import API or existing memory record", "remove_when": "Reliquary replaces this interface or record format"},
+  {"path": "crates/plugins/reliquary/src/memory.rs", "literal": "from_hermes_copy", "count": 1, "reason": "Pinned Reliquary import API or existing memory record", "remove_when": "Reliquary replaces this interface or record format"},
+  {"path": "crates/plugins/reliquary/src/memory.rs", "literal": "from_hermes_copy_extension", "count": 1, "reason": "Pinned Reliquary import API or existing memory record", "remove_when": "Reliquary replaces this interface or record format"},
+  {"path": "crates/plugins/reliquary/src/memory.rs", "literal": "from_hermes_copy_extension_with_echo", "count": 1, "reason": "Pinned Reliquary import API or existing memory record", "remove_when": "Reliquary replaces this interface or record format"},
+  {"path": "crates/plugins/reliquary/src/memory.rs", "literal": "from_hermes_copy_with_echo", "count": 1, "reason": "Pinned Reliquary import API or existing memory record", "remove_when": "Reliquary replaces this interface or record format"},
+  {"path": "crates/plugins/reliquary/src/memory.rs", "literal": "hermes-copy:", "count": 1, "reason": "Pinned Reliquary import API or existing memory record", "remove_when": "Reliquary replaces this interface or record format"},
+  {"path": "crates/plugins/reliquary/src/memory.rs", "literal": "move_hermes_copy", "count": 2, "reason": "Pinned Reliquary import API or existing memory record", "remove_when": "Reliquary replaces this interface or record format"},
+  {"path": "crates/plugins/reliquary/src/memory.rs", "literal": "read_hermes_archive_range", "count": 1, "reason": "Pinned Reliquary import API or existing memory record", "remove_when": "Reliquary replaces this interface or record format"},
+  {"path": "crates/plugins/reliquary/src/memory.rs", "literal": "read_hermes_copy_source", "count": 3, "reason": "Pinned Reliquary import API or existing memory record", "remove_when": "Reliquary replaces this interface or record format"},
+  {"path": "crates/plugins/reliquary/src/memory/tests/removal.rs", "literal": "read_hermes_copy_source", "count": 1, "reason": "Pinned Reliquary import API or existing memory record", "remove_when": "Reliquary replaces this interface or record format"},
+  {"path": "crates/plugins/reliquary/src/memory/tests/replay.rs", "literal": "read_hermes_copy_active_message_uids", "count": 1, "reason": "Pinned Reliquary import API or existing memory record", "remove_when": "Reliquary replaces this interface or record format"},
+  {"path": "crates/plugins/reliquary/src/memory/tests/transfer.rs", "literal": "read_hermes_copy_source", "count": 3, "reason": "Pinned Reliquary import API or existing memory record", "remove_when": "Reliquary replaces this interface or record format"},
+  {"path": "crates/plugins/reliquary/src/query.rs", "literal": "HermesCopiedSourceTurn", "count": 1, "reason": "Pinned Reliquary import API or existing memory record", "remove_when": "Reliquary replaces this interface or record format"},
+  {"path": "crates/plugins/reliquary/src/query.rs", "literal": "HermesCopyScope", "count": 1, "reason": "Pinned Reliquary import API or existing memory record", "remove_when": "Reliquary replaces this interface or record format"},
+  {"path": "crates/plugins/reliquary/src/query.rs", "literal": "hermes-copy:", "count": 1, "reason": "Pinned Reliquary import API or existing memory record", "remove_when": "Reliquary replaces this interface or record format"},
+  {"path": "crates/plugins/reliquary/src/query.rs", "literal": "hermes-source-copied-snapshot-v1", "count": 1, "reason": "Pinned Reliquary import API or existing memory record", "remove_when": "Reliquary replaces this interface or record format"},
+  {"path": "crates/plugins/slack/tests/conformance/main.rs", "literal": "x-hermes-delivery-id", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/plugins/whatsapp/src/linked/ipc.rs", "literal": "HERMES_BUN", "count": 1, "reason": "Read-only configuration alias or child environment filter", "remove_when": "Legacy configuration window closes"},
+  {"path": "crates/python-host/src/compat.py", "literal": "HERMES_HOME", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/python-host/src/compat.py", "literal": "HERMES_PROFILE_NAME", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/python-host/src/compat.py", "literal": "get_default_hermes_root", "count": 3, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/src/compat.py", "literal": "get_hermes_home", "count": 12, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/src/compat.py", "literal": "get_hermes_home_override", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/src/compat.py", "literal": "get_routing_process_hermes_home", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/src/compat.py", "literal": "hermes_cli", "count": 2, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/src/compat.py", "literal": "hermes_constants", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/src/compat.py", "literal": "hermes_home_override", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/src/compat.py", "literal": "hermes_session_cwd", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/src/compat.py", "literal": "hermes_state", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/src/compat.py", "literal": "reset_hermes_home_override", "count": 3, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/src/compat.py", "literal": "set_hermes_home_override", "count": 3, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/src/host.py", "literal": "\"hermes\"", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/src/host.py", "literal": "HERMES_HOME", "count": 2, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/python-host/src/host.py", "literal": "HERMES_PLUGIN_FOLDER", "count": 2, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/src/host.py", "literal": "HERMES_PLUGIN_MODULE", "count": 2, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/src/host.py", "literal": "hermes.plugin.sdk", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/src/host.py", "literal": "hermes/command", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/src/host.py", "literal": "hermes/context.reference", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/src/host.py", "literal": "hermes/describe", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/src/host.py", "literal": "hermes/history", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/src/host.py", "literal": "hermes/hook", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/src/host.py", "literal": "hermes/memory.call", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/src/host.py", "literal": "hermes/memory.close", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/src/host.py", "literal": "hermes/memory.open", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/src/host.py", "literal": "hermes/prompt.section", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/src/host.py", "literal": "hermes/unload", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/src/host.py", "literal": "hermes_cli", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/src/host.py", "literal": "hermes_constants", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/src/host.py", "literal": "hermes_home", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/python-host/src/host.py", "literal": "hermes_plugins", "count": 9, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/src/host.py", "literal": "hermes_state", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/src/main.rs", "literal": "HERMES_HOME", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/python-host/src/main.rs", "literal": "HERMES_PLUGIN_SERVICES", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/src/main.rs", "literal": "hermes/unload", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/src/wire.rs", "literal": "hermes/service", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/tests/plugin.rs", "literal": "\"hermes\"", "count": 3, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/tests/plugin.rs", "literal": "HERMES_HOME", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "crates/python-host/tests/plugin.rs", "literal": "HERMES_PLUGIN_SERVICES", "count": 3, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/tests/plugin.rs", "literal": "hermes.plugin.sdk", "count": 3, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/tests/plugin.rs", "literal": "hermes/command", "count": 7, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/tests/plugin.rs", "literal": "hermes/context.reference", "count": 2, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/tests/plugin.rs", "literal": "hermes/describe", "count": 6, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/tests/plugin.rs", "literal": "hermes/hook", "count": 4, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/tests/plugin.rs", "literal": "hermes/memory.call", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/tests/plugin.rs", "literal": "hermes/memory.close", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/tests/plugin.rs", "literal": "hermes/memory.open", "count": 3, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/tests/plugin.rs", "literal": "hermes/prompt.section", "count": 2, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/tests/plugin.rs", "literal": "hermes/service", "count": 2, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/tests/plugin.rs", "literal": "hermes/unload", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/python-host/tests/plugin.rs", "literal": "hermes_cli", "count": 3, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "deny.toml", "literal": "https://github.com/Lokee86/hermes-rust-rewrite.git", "count": 1, "reason": "Reviewed external glib 0.18.5 Git backport", "remove_when": "Identical neutral source is verified or GTK no longer requires this backport"},
+  {"path": "packaging/windows/mercury.iss", "literal": "Hermes (Rust).lnk", "count": 2, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
+  {"path": "packaging/windows/mercury.iss", "literal": "Hermes.exe", "count": 1, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
+  {"path": "packaging/windows/mercury.iss", "literal": "Hermes.ico", "count": 1, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
+  {"path": "packaging/windows/mercury.iss", "literal": "hermes-python-host.exe", "count": 1, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
+  {"path": "scripts/audit-glib-backport.py", "literal": "https://github.com/Lokee86/hermes-rust-rewrite.git", "count": 1, "reason": "Reviewed external glib 0.18.5 Git backport", "remove_when": "Identical neutral source is verified or GTK no longer requires this backport"},
+  {"path": "scripts/compare_composer_classifiers.py", "literal": "hermes-agent", "count": 1, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
+  {"path": "scripts/package-linux.sh", "literal": "\" Hermes", "count": 1, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
+  {"path": "scripts/package-linux.sh", "literal": "/Hermes\"", "count": 1, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
+  {"path": "scripts/package-linux.sh", "literal": "Hermes-linux-$(uname -m).tar.gz", "count": 1, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
+  {"path": "scripts/package-linux.sh", "literal": "Hermes-linux-$arch.deb", "count": 1, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
+  {"path": "scripts/package-linux.sh", "literal": "Hermes/bin/hermes", "count": 1, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
+  {"path": "scripts/package-linux.sh", "literal": "hermes-rust", "count": 3, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
+  {"path": "scripts/package-macos.sh", "literal": "Hermes-macOS.dmg", "count": 1, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
+  {"path": "scripts/package-macos.sh", "literal": "Hermes-macOS.zip", "count": 1, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
+  {"path": "scripts/package-macos.sh", "literal": "Hermes.app", "count": 2, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
+  {"path": "scripts/package-macos.sh", "literal": "hermes-desktop", "count": 1, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
+  {"path": "scripts/package-windows.ps1", "literal": "\"Hermes\"", "count": 1, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
+  {"path": "scripts/package-windows.ps1", "literal": "Hermes-windows-$env:PROCESSOR_ARCHITECTURE.zip", "count": 1, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
+  {"path": "scripts/package-windows.ps1", "literal": "Hermes-windows-AMD64-setup.exe", "count": 1, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
+  {"path": "scripts/package-windows.ps1", "literal": "Hermes.exe", "count": 1, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
+  {"path": "scripts/package-windows.ps1", "literal": "Hermes.zip", "count": 1, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
+  {"path": "scripts/smoke-linux.sh", "literal": "Hermes-linux-$(uname -m).tar.gz", "count": 1, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
+  {"path": "scripts/smoke-linux.sh", "literal": "Hermes/bin/hermes", "count": 1, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
+  {"path": "scripts/smoke-macos.sh", "literal": "Hermes-macOS.dmg", "count": 1, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
+  {"path": "scripts/smoke-macos.sh", "literal": "Hermes-macOS.zip", "count": 1, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
+  {"path": "scripts/smoke-macos.sh", "literal": "Hermes.app", "count": 2, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
+  {"path": "scripts/smoke-macos.sh", "literal": "hermes-desktop", "count": 1, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
+  {"path": "scripts/smoke-windows.ps1", "literal": "Hermes-windows-AMD64-setup.exe", "count": 1, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
+  {"path": "scripts/smoke-windows.ps1", "literal": "Hermes-windows-AMD64.zip", "count": 1, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
+  {"path": "scripts/smoke-windows.ps1", "literal": "Hermes.exe", "count": 1, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
+  {"path": "scripts/smoke-windows.ps1", "literal": "Hermes/Hermes.exe", "count": 2, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
+  {"path": "scripts/stage-whatsapp-bridge.py", "literal": "HERMES_BUN", "count": 1, "reason": "Read-only configuration alias or child environment filter", "remove_when": "Legacy configuration window closes"},
+  {"path": "scripts/upstream-brief.sh", "literal": "hermes-agent", "count": 1, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
+  {"path": "scripts/upstream-brief.sh", "literal": "hermes_cli", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "scripts/upstream-brief.sh", "literal": "hermes_state", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "scripts/verify-windows-linked.py", "literal": "HERMES_HERDR_CORE", "count": 1, "reason": "Read-only configuration alias or child environment filter", "remove_when": "Legacy configuration window closes"},
+  {"path": "scripts/verify-windows-linked.py", "literal": "\\0HERMES_TERMINAL_META:", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "scripts/verify_stock_browser_terminal.cjs", "literal": "@hermes", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "scripts/verify_stock_browser_terminal.cjs", "literal": "HERMES_HOME", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "scripts/verify_stock_browser_terminal.cjs", "literal": "X-Hermes-Session-Token", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "scripts/verify_stock_browser_terminal.cjs", "literal": "hermes-agent", "count": 1, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
+  {"path": "scripts/verify_stock_browser_terminal.cjs", "literal": "hermes.webapp.terminal.v1", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "scripts/verify_stock_browser_terminal.cjs", "literal": "hermesDesktop", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "scripts/verify_stock_composer_shell.py", "literal": "HERMES_HOME", "count": 6, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "scripts/verify_stock_composer_shell.py", "literal": "hermes-agent", "count": 1, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
+  {"path": "scripts/verify_stock_composer_shell.py", "literal": "hermes_cli", "count": 4, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "scripts/verify_stock_gateway_client.py", "literal": "HERMES_HOME", "count": 3, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "scripts/verify_stock_gateway_client.py", "literal": "hermes-agent", "count": 1, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
+  {"path": "scripts/verify_stock_gateway_client.py", "literal": "hermes_cli", "count": 3, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "scripts/verify_stock_ink_composer.mjs", "literal": "@hermes/ink", "count": 2, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "scripts/verify_stock_ink_composer.mjs", "literal": "HERMES_HOME", "count": 3, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "scripts/verify_stock_ink_composer.mjs", "literal": "HERMES_PYTHON", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "scripts/verify_stock_ink_composer.mjs", "literal": "HERMES_PYTHON_SRC_ROOT", "count": 2, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "scripts/verify_stock_ink_composer.mjs", "literal": "HERMES_TUI_GATEWAY_URL", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "scripts/verify_stock_ink_composer.mjs", "literal": "HERMES_TUI_SIDECAR_URL", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
+  {"path": "scripts/verify_stock_node_gateway.mjs", "literal": "hermes-gateway-ticket.", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "scripts/verify_stock_node_gateway.mjs", "literal": "hermes-gateway-v1", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"}
 ]
