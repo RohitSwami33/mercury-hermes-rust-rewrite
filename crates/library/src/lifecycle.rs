@@ -23,6 +23,9 @@ pub struct SessionQuery {
     pub search: String,
     /// Leave out native chats with no messages, as the original sidebar does.
     pub hide_empty: bool,
+    /// Admit chats hidden by `session.set_hidden`. The default list leaves them
+    /// out; their owners can still open them by id.
+    pub include_hidden: bool,
 }
 
 /// A search hit enriched with its current catalog metadata.
@@ -183,6 +186,7 @@ impl Library {
             if query.project_id.as_deref().is_some_and(|id| session.project_id.as_deref() != Some(id)) { return false; }
             if matches!(query.archive, ArchiveFilter::Active) && session.archived { return false; }
             if matches!(query.archive, ArchiveFilter::Archived) && !session.archived { return false; }
+            if !query.include_hidden && session.hidden { return false; }
             if query.pinned.is_some_and(|pinned| session.pinned != pinned) { return false; }
             if session.bot.is_some() { return false; }
             if query.hide_empty && session.last_active.is_none() && matches!(session.source, SessionSource::Native) { return false; }
@@ -199,6 +203,141 @@ impl Library {
                 .then_with(|| if a.pinned && b.pinned { pin_order.get(a.id.as_str()).copied().unwrap_or(usize::MAX).cmp(&pin_order.get(b.id.as_str()).copied().unwrap_or(usize::MAX)) } else { std::cmp::Ordering::Equal })
                 .then_with(|| b.recency().cmp(a.recency())).then_with(|| b.created_at.cmp(&a.created_at)).then_with(|| a.id.cmp(&b.id)));
             Ok(sessions)
+        })
+    }
+
+    /// The branch lineage of `id` (target first, then ancestors, then
+    /// descendants) as catalog ids. A deleted ancestor stops the upward walk
+    /// instead of failing the whole lookup: the missing record is skipped
+    /// and nothing above it is included.
+    fn lineage_ids(catalog: &Catalog, id: &str) -> Result<Vec<String>> {
+        let mut lineage: Vec<String> = vec![id.to_owned()];
+        let mut seen: std::collections::HashSet<String> = lineage.iter().cloned().collect();
+        // Ancestors: walk the parent chain up, tolerating a missing record.
+        let mut cursor = find_session(catalog, id)?.parent_id.clone();
+        while let Some(parent) = cursor {
+            if !seen.insert(parent.clone()) { break; }
+            let Some(record) = catalog.sessions.iter().find(|record| record.id == parent) else { break; };
+            lineage.push(parent);
+            cursor = record.parent_id.clone();
+        }
+        // Descendants: breadth-first over children.
+        let mut frontier = vec![id.to_owned()];
+        while let Some(current) = frontier.pop() {
+            for record in &catalog.sessions {
+                if record.parent_id.as_deref() == Some(current.as_str()) && seen.insert(record.id.clone()) {
+                    lineage.push(record.id.clone());
+                    frontier.push(record.id.clone());
+                }
+            }
+        }
+        Ok(lineage)
+    }
+
+    /// The branch lineage of `id` as summaries, without changing anything.
+    pub fn lineage_sessions(&self, id: &str) -> Result<Vec<SessionSummary>> {
+        self.with_catalog(false, |catalog| {
+            Ok(Self::lineage_ids(catalog, id)?.into_iter()
+                .filter_map(|member| catalog.sessions.iter().find(|record| record.id == member))
+                .map(|record| self.summary(record))
+                .collect())
+        })
+    }
+
+    /// Set/clear ``hidden`` across the branch lineage (ancestors and descendants
+    /// through ``parent_id``), answering every flipped session's summary,
+    /// target first.
+    pub fn set_hidden_lineage(&self, id: &str, hidden: bool) -> Result<Vec<SessionSummary>> {
+        self.with_catalog(true, |catalog| {
+            let lineage = Self::lineage_ids(catalog, id)?;
+            for member in &lineage {
+                find_session_mut(catalog, member)?.hidden = hidden;
+            }
+            Ok(lineage.iter()
+                .filter_map(|member| catalog.sessions.iter().find(|record| &record.id == member))
+                .map(|record| self.summary(record))
+                .collect())
+        })
+    }
+
+    /// Set/clear ``hidden`` across the branch lineage, answering the target's summary.
+    pub fn set_hidden(&self, id: &str, hidden: bool) -> Result<SessionSummary> {
+        Ok(self.set_hidden_lineage(id, hidden)?.into_iter().next().expect("the target is in its own lineage"))
+    }
+
+    /// Resolve a stored id, or an exact title, to a session id. An exact id
+    /// wins; among title matches a non-archived chat wins, so a hidden chat
+    /// stays resolvable by its owner without resurfacing in default lists.
+    pub fn resolve_session_id(&self, target: &str) -> Result<Option<String>> {
+        self.with_catalog(false, |catalog| {
+            if catalog.sessions.iter().any(|record| record.id == target) {
+                return Ok(Some(target.to_owned()));
+            }
+            let mut titled = catalog.sessions.iter().filter(|record| record.title == target);
+            let pick = titled.clone().find(|record| !record.archived).or_else(|| titled.next());
+            Ok(pick.map(|record| record.id.clone()))
+        })
+    }
+
+    /// Re-home a stored session at `cwd`: the chat joins the project for that
+    /// folder, creating the project when the catalog has none for it yet.
+    pub fn move_session_workspace(&self, id: &str, cwd: &Path) -> Result<SessionSummary> {
+        self.move_session_workspace_inner(id, cwd, None)
+    }
+
+    /// Like [`Self::move_session_workspace`], but the destination folder must
+    /// still belong to `expected_project_id` when the catalog write happens.
+    /// Member authorization resolves that project before an await; checking
+    /// again under the catalog lock closes the window where the project was
+    /// deleted and recreated (new id) in between and would otherwise inherit
+    /// the old scope's authorization.
+    pub fn move_session_workspace_checked(
+        &self,
+        id: &str,
+        cwd: &Path,
+        expected_project_id: &str,
+    ) -> Result<SessionSummary> {
+        self.move_session_workspace_inner(id, cwd, Some(Some(expected_project_id.to_owned())))
+    }
+
+    fn move_session_workspace_inner(
+        &self,
+        id: &str,
+        cwd: &Path,
+        expected_project_id: Option<Option<String>>,
+    ) -> Result<SessionSummary> {
+        let cwd = fs::canonicalize(cwd).context("The workspace must be an existing folder")?;
+        ensure!(cwd.is_dir(), "The workspace must be an existing folder");
+        self.with_catalog(true, |catalog| {
+            find_session(catalog, id)?;
+            let existing = catalog
+                .projects
+                .iter()
+                .find(|project| project.path == cwd)
+                .map(|project| project.id.clone());
+            if let Some(expected) = &expected_project_id {
+                ensure!(
+                    existing.as_deref() == expected.as_deref(),
+                    "The destination project changed; retry the move"
+                );
+            }
+            let project_id = match existing {
+                Some(project_id) => project_id,
+                None => {
+                    let name = cwd.file_name().unwrap_or(cwd.as_os_str()).to_string_lossy().into_owned();
+                    let project = Project {
+                        id: new_id("project"),
+                        name,
+                        path: cwd.clone(),
+                        archived: false,
+                    };
+                    catalog.projects.push(project.clone());
+                    project.id
+                }
+            };
+            let record = find_session_mut(catalog, id)?;
+            record.project_id = Some(project_id);
+            Ok(self.summary(record))
         })
     }
 
@@ -227,7 +366,7 @@ impl Library {
     /// Rebuild the derived index for every currently visible catalog session.
     pub fn rebuild_history_search(&self) -> Result<usize> {
         self.with_catalog(false, |catalog| {
-            let filter = SessionQuery { archive: ArchiveFilter::All, ..Default::default() };
+            let filter = SessionQuery { archive: ArchiveFilter::All, include_hidden: true, ..Default::default() };
             let ids = self.matching_sessions(catalog, &filter)?.into_iter().map(|session| session.id.clone()).collect::<Vec<_>>();
             mercury_engine::history_search::rebuild(self.root(), &ids)
         })
@@ -510,5 +649,142 @@ mod tests {
         reopened.set_archived(&b.id, true).unwrap();
         reopened.select_project(None).unwrap();
         assert_eq!(reopened.active_session().unwrap().unwrap().id, a.id);
+    }
+
+    #[test]
+    fn hidden_chats_leave_the_default_list_but_resolve_and_persist() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = Library::open(temp.path()).unwrap();
+        let hidden = library.create_session(None, Some("Secret chat")).unwrap();
+        let visible = library.create_session(None, Some("Open chat")).unwrap();
+        // A branch child shares the lineage: hiding the parent hides it too.
+        let mut history = History::default();
+        history.turns.push(Turn { message_times: vec![], context: String::new(),
+            attachments: vec![],
+            prompt: "Synthetic parent prompt".into(),
+            model: "fixture".into(),
+            entries: vec![],
+            status: Status::Complete,
+        });
+        crate::tests::save_history(&hidden.directory, &history);
+        let child = library.branch_session(&hidden.id, 1, None).unwrap();
+        assert!(library.set_hidden(&hidden.id, true).unwrap().hidden);
+        assert!(library.session(&child.id).unwrap().hidden, "the lineage follows the parent");
+        let ids = |query: &SessionQuery| library.list_sessions(query).unwrap().into_iter().map(|s| s.id).collect::<Vec<_>>();
+        assert_eq!(ids(&SessionQuery::default()), [visible.id.clone()]);
+        let all = SessionQuery { include_hidden: true, ..Default::default() };
+        assert!(ids(&all).contains(&hidden.id) && ids(&all).contains(&child.id));
+        // The hidden chat is still resumable by id and by exact title.
+        assert_eq!(library.resolve_session_id(&hidden.id).unwrap(), Some(hidden.id.clone()));
+        assert_eq!(library.resolve_session_id("Secret chat").unwrap(), Some(hidden.id.clone()));
+        assert_eq!(library.resolve_session_id("no such chat").unwrap(), None);
+        let reopened = Library::open(temp.path()).unwrap();
+        assert!(reopened.session(&hidden.id).unwrap().hidden, "hidden survives reopening");
+        assert_eq!(reopened.sessions(None).unwrap().len(), 1);
+        reopened.set_hidden(&child.id, false).unwrap();
+        assert!(!reopened.session(&hidden.id).unwrap().hidden, "unhiding one lineage member unhides its ancestors");
+        assert_eq!(reopened.sessions(None).unwrap().len(), 3);
+        assert!(library.set_hidden("unknown", true).is_err());
+    }
+
+    #[test]
+    fn moving_a_stored_chat_homes_it_at_the_new_workspace() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = Library::open(temp.path()).unwrap();
+        let folder = temp.path().join("elsewhere");
+        fs::create_dir(&folder).unwrap();
+        let chat = library.create_session(None, Some("Movable")).unwrap();
+        let moved = library.move_session_workspace(&chat.id, &folder).unwrap();
+        let project_id = moved.project_id.clone().expect("the move assigns a project");
+        assert_eq!(library.workspace_for_session(&chat.id).unwrap(), Some(fs::canonicalize(&folder).unwrap()));
+        // A second move to the same folder reuses the project instead of duplicating it.
+        let other = library.create_session(None, Some("Also movable")).unwrap();
+        assert_eq!(library.move_session_workspace(&other.id, &folder).unwrap().project_id.as_deref(), Some(project_id.as_str()));
+        assert_eq!(library.projects().unwrap().len(), 1);
+        let reopened = Library::open(temp.path()).unwrap();
+        assert_eq!(reopened.workspace_for_session(&chat.id).unwrap(), Some(fs::canonicalize(&folder).unwrap()));
+        assert!(library.move_session_workspace("unknown", &folder).is_err());
+        assert!(library.move_session_workspace(&chat.id, &temp.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn hidden_flip_tolerates_a_deleted_ancestor() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = Library::open(temp.path()).unwrap();
+        let mut history = History::default();
+        history.turns.push(Turn { message_times: vec![], context: String::new(),
+            attachments: vec![],
+            prompt: "Synthetic prompt".into(),
+            model: "fixture".into(),
+            entries: vec![],
+            status: Status::Complete,
+        });
+        let grandparent = library.create_session(None, Some("Grandparent")).unwrap();
+        crate::tests::save_history(&grandparent.directory, &history);
+        let parent = library.branch_session(&grandparent.id, 1, None).unwrap();
+        let child = library.branch_session(&parent.id, 1, None).unwrap();
+        // Deleting the middle record must not break hiding the child: the
+        // upward walk stops at the gap instead of failing the whole flip.
+        library.with_catalog(true, |catalog| {
+            catalog.sessions.retain(|record| record.id != parent.id);
+            Ok(())
+        }).unwrap();
+        let flipped = library.set_hidden_lineage(&child.id, true).unwrap();
+        assert_eq!(flipped[0].id, child.id);
+        assert!(flipped.iter().all(|summary| summary.hidden), "{flipped:?}");
+        assert!(library.session(&child.id).unwrap().hidden);
+        assert!(!library.session(&grandparent.id).unwrap().hidden, "the walk stops at the missing record");
+        assert_eq!(library.lineage_sessions(&child.id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_branch_inherits_hidden_and_archived_from_its_parent() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = Library::open(temp.path()).unwrap();
+        let mut history = History::default();
+        history.turns.push(Turn { message_times: vec![], context: String::new(),
+            attachments: vec![],
+            prompt: "Synthetic prompt".into(),
+            model: "fixture".into(),
+            entries: vec![],
+            status: Status::Complete,
+        });
+        let parent = library.create_session(None, Some("Put away")).unwrap();
+        crate::tests::save_history(&parent.directory, &history);
+        library.set_hidden(&parent.id, true).unwrap();
+        library.set_archived(&parent.id, true).unwrap();
+        let child = library.branch_session_keyed(&parent.id, None, None, None).unwrap();
+        assert!(child.hidden, "branching must not resurface a hidden chat");
+        assert!(child.archived, "branching must not resurface an archived chat");
+        assert!(library.session(&child.id).unwrap().hidden);
+        let desktop_child = library.branch_session(&parent.id, 1, None).unwrap();
+        assert!(desktop_child.hidden && desktop_child.archived);
+    }
+
+    #[test]
+    fn branching_is_bounded_per_parent() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = Library::open(temp.path()).unwrap();
+        let mut history = History::default();
+        history.turns.push(Turn { message_times: vec![], context: String::new(),
+            attachments: vec![],
+            prompt: "Synthetic prompt".into(),
+            model: "fixture".into(),
+            entries: vec![],
+            status: Status::Complete,
+        });
+        let parent = library.create_session(None, Some("Popular parent")).unwrap();
+        crate::tests::save_history(&parent.directory, &history);
+        let keyed = library.branch_session_keyed(&parent.id, None, None, Some("retry-me")).unwrap();
+        for _ in 0..31 {
+            library.branch_session_keyed(&parent.id, None, None, None).unwrap();
+        }
+        assert_eq!(library.branches(&parent.id).unwrap().len(), 32);
+        let refused = library.branch_session_keyed(&parent.id, None, None, None).unwrap_err();
+        assert!(format!("{refused:#}").contains("maximum number of branches"), "{refused:#}");
+        assert_eq!(library.branches(&parent.id).unwrap().len(), 32, "a refused branch copies nothing");
+        // An idempotent retry of an existing branch still answers its child.
+        let retry = library.branch_session_keyed(&parent.id, None, None, Some("retry-me")).unwrap();
+        assert_eq!(retry.id, keyed.id);
     }
 }

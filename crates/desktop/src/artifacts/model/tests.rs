@@ -13,6 +13,7 @@ fn session(id: &str, root: &Path) -> SessionSummary {
         updated_at: "2026-06-17T12:00:00Z".into(), last_active: None, bot: None,
         source: SessionSource::Native,
         archived: false,
+        hidden: false,
         pinned: false,
         parent_id: None,
         member_readable: None,

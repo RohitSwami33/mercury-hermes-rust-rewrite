@@ -175,6 +175,23 @@ impl Shared {
         self.session_scope_for_policy(profile,summary,false)
     }
 
+    pub(super) fn member_move_destination_scope(
+        &self,
+        profile: ProfileId,
+        params: &Value,
+    ) -> Result<ScopeId, RpcError> {
+        // Same normalization the move handler applies, so the authorized
+        // destination is the folder the chat actually lands in.
+        let cwd = normalize_cwd(required_string(params, "cwd")?).map_err(|_| denied())?;
+        self.library
+            .projects()
+            .map_err(RpcError::internal)?
+            .into_iter()
+            .find(|project| project.path == cwd)
+            .map(|project| resource_scope(profile, ScopeKind::Project, &project.id))
+            .ok_or_else(denied)
+    }
+
     pub(super) fn session_scope_for_policy(
         &self, profile: ProfileId, summary: &SessionSummary, moving:bool,
     ) -> Result<ScopeId, RpcError> {
@@ -569,23 +586,76 @@ impl Shared {
                 if !member_session_effect(method, params) {
                     return Err(denied());
                 }
+                // One session per request: `session_id` and `session_key`
+                // naming different chats is refused, never resolved by
+                // precedence, so the checked chat is the acted-on chat.
                 let id = optional_string(params, "session_id")?
                     .or(optional_string(params, "session_key")?)
                     .ok_or_else(denied)?;
-                let summary = self.library.session(id).map_err(|_| denied())?;
+                let resolved = self
+                    .library
+                    .resolve_session_id(id)
+                    .map_err(|_| denied())?
+                    .ok_or_else(denied)?;
+                let summary = self.library.session(&resolved).map_err(|_| denied())?;
+                if method == "session.set_hidden" {
+                    // Hiding flips the whole lineage, which may span scopes:
+                    // every flipped chat must be inside the member's reach.
+                    for member in self.library.lineage_sessions(&resolved).map_err(|_| denied())? {
+                        let member_scope = self.member_session_scope(profile, &member)?;
+                        self.member_scope_access(actor, member_scope, operation.actions)?;
+                    }
+                }
                 self.member_session_scope(profile, &summary)?
             }
             Target::SessionCreate => {
-                if !params["cwd"].is_null()
-                    || !params["model"].is_null()
-                    || !params["generation_options"].is_null()
-                    || !params["reasoning_effort"].is_null()
-                {
-                    return Err(denied());
-                }
-                match optional_string(params, "project_id")? {
-                    Some(id) => self.registered_scope(profile, ScopeKind::Project, id)?.0,
-                    None => general_scope(profile),
+                if method == "session.branch_stored" {
+                    if !params["model"].is_null()
+                        || !params["generation_options"].is_null()
+                        || !params["reasoning_effort"].is_null()
+                    {
+                        return Err(denied());
+                    }
+                    // The child inherits the parent's project, so creation
+                    // is authorized on the parent's own scope (view included),
+                    // checked here against the catalog before any live
+                    // session is opened for the parent.
+                    let parent = optional_string(params, "parent_session_id")?
+                        .filter(|value| !value.is_empty())
+                        .ok_or_else(denied)?;
+                    let resolved = self
+                        .library
+                        .resolve_session_id(parent)
+                        .map_err(|_| denied())?
+                        .ok_or_else(denied)?;
+                    let summary = self.library.session(&resolved).map_err(|_| denied())?;
+                    if !params["cwd"].is_null() {
+                        // The handler re-homes the child with an internal
+                        // workspace move that bypasses dispatch authz, so
+                        // the move's own permission is required here too:
+                        // `set_session_cwd` on the destination scope and on
+                        // the parent (child source) scope, exactly as a
+                        // direct move requires both. A folder with no
+                        // project yet has no scope a member can hold.
+                        let destination = self.member_move_destination_scope(profile, params)?;
+                        self.member_scope_access(actor, destination, operation.actions)?;
+                        self.member_scope_access(actor, destination, &["set_session_cwd"])?;
+                        let scope = self.member_session_scope(profile, &summary)?;
+                        self.member_scope_access(actor, scope, &["set_session_cwd"])?;
+                    }
+                    self.member_session_scope(profile, &summary)?
+                } else {
+                    if !params["cwd"].is_null()
+                        || !params["model"].is_null()
+                        || !params["generation_options"].is_null()
+                        || !params["reasoning_effort"].is_null()
+                    {
+                        return Err(denied());
+                    }
+                    match optional_string(params, "project_id")? {
+                        Some(id) => self.registered_scope(profile, ScopeKind::Project, id)?.0,
+                        None => general_scope(profile),
+                    }
                 }
             }
             Target::ProjectPath => {
@@ -1082,6 +1152,8 @@ fn member_session_effect(method: &str, params: &Value) -> bool {
         | "process.list"
         | "file.attach"
         | "session.archive"
+        | "session.set_hidden"
+        | "session.save"
         | "catalog.session.set"
         | "catalog.session.move"
         | "catalog.session.delete"
@@ -1107,7 +1179,7 @@ mod tests {
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 192);
+        assert_eq!(methods.len(), 195);
         assert!(!member_profile_read("profiles.configure"));
         assert!(member_profile_read("spawn_tree.list"));
         assert!(member_profile_read("spawn_tree.load"));

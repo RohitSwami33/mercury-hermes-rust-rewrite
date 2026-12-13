@@ -197,6 +197,33 @@ fn a_branch_is_refused_past_the_end_through_a_running_turn_or_from_a_missing_cha
     );
 }
 
+#[test]
+fn desktop_branching_stops_at_the_same_per_parent_bound_as_keyed_branching() {
+    let temporary = tempfile::tempdir().unwrap();
+    let library = Library::open(temporary.path()).unwrap();
+    let parent = library.create_session(None, Some("Popular")).unwrap();
+    let mut history = History::default();
+    history.turns.push(turn("only turn", Status::Complete, vec![]));
+    save_history(&parent.directory, &history);
+
+    for _ in 0..32 {
+        library.branch_session(&parent.id, 1, None).unwrap();
+    }
+    assert!(
+        library
+            .branch_session(&parent.id, 1, None)
+            .unwrap_err()
+            .to_string()
+            .contains("maximum number of branches"),
+        "the desktop door refuses the 33rd copy"
+    );
+    assert!(
+        library.branch_session_keyed(&parent.id, None, None, None).is_err(),
+        "keyed copies count toward the same bound"
+    );
+    assert_eq!(library.branches(&parent.id).unwrap().len(), 32);
+}
+
 #[cfg(unix)]
 #[test]
 fn unreadable_attachments_stop_the_branch() {

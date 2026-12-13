@@ -752,6 +752,7 @@ struct ListFilter {
     query: Option<String>,
     workspace: Option<PathBuf>,
     archive: mercury_library::ArchiveFilter,
+    include_hidden: bool,
     live_only: bool,
     canonical: bool,
     compact: bool,
@@ -1658,7 +1659,7 @@ impl Shared {
             .and_then(|profile| profile.error.as_deref()) == Some(provider_catalog::PROVIDER_CHANGED);
         json!({ "desktop_protocol":PROTOCOL,"version":concat!(env!("CARGO_PKG_VERSION"),"-rust"),
             "model":config.model,"provider":provider,"provider_kind":config.kind,"profile_id":self.profile_id,"profile_name":self.profile_name,
-            "title":summary.title,"source":settings.source,"stored_session_id":summary.id,
+            "title":summary.title,"source":settings.source,"stored_session_id":summary.id,"hidden":summary.hidden,"archived":summary.archived,
             "project_id":summary.project_id,"generation_options":settings.generation_options,"cwd":settings.cwd.as_ref().map(|p|p.to_string_lossy().to_string()).unwrap_or_default(),
             "running":view.running,"pending":view.authority.pending(&self.profile_id, &summary.id, self.authority_epoch),"execution_generation":view.generation,"revision":view.revision,
             "turn_started_at":view.started,"started_at":epoch_time(&summary.created_at),
@@ -2850,6 +2851,7 @@ impl Shared {
             query,
             workspace,
             archive,
+            include_hidden: params["include_hidden"].as_bool().unwrap_or(false),
             live_only: active || (peer.canonical && scope == "live"),
             canonical: peer.canonical,
             compact: active && !peer.canonical,
@@ -2881,6 +2883,7 @@ impl Shared {
             .library
             .list_sessions(&mercury_library::SessionQuery {
                 archive: filter.archive,
+                include_hidden: filter.include_hidden,
                 ..Default::default()
             })
             .map_err(RpcError::internal)?
@@ -2955,7 +2958,7 @@ impl Shared {
                     "message_count":message_count,"model":model,"preview":preview,"session_key":summary.id,
                     "source":settings.source,"started_at":epoch_time(&summary.created_at),"status":if running {"running"} else {"idle"},"title":summary.title}));
             } else {
-                let mut row = json!({"id":summary.id,"title":summary.title,"preview":preview,"started_at":epoch_time(&summary.created_at),"message_count":message_count,"source":settings.source,"archived":summary.archived,"pinned":summary.pinned});
+                let mut row = json!({"id":summary.id,"title":summary.title,"preview":preview,"started_at":epoch_time(&summary.created_at),"message_count":message_count,"source":settings.source,"archived":summary.archived,"hidden":summary.hidden,"pinned":summary.pinned});
                 if filter.canonical {
                     row["session_id"] = json!(summary.id);
                     row["project_id"] = json!(summary.project_id);
@@ -4233,6 +4236,34 @@ struct TurnStream {
     sealed: std::collections::HashSet<usize>,
     tools: std::collections::HashSet<String>,
     results: std::collections::HashSet<String>,
+}
+
+/// The one cwd normalization shared by member authorization and the
+/// handlers it gates: trim, `~` expansion, absolute-path and
+/// existing-directory checks, then canonicalize, so the destination the
+/// authorizer resolves is the folder the handler moves to.
+fn normalize_cwd(raw: &str) -> std::result::Result<PathBuf, RpcError> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err(RpcError::invalid("cwd required"));
+    }
+    let expanded = if raw == "~" {
+        std::env::var_os("HOME").map(PathBuf::from)
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(rest))
+    } else {
+        Some(PathBuf::from(raw))
+    };
+    let candidate = expanded.ok_or_else(|| RpcError::invalid("cwd home directory is not available"))?;
+    if !candidate.is_absolute() {
+        return Err(RpcError::invalid("cwd must be an absolute path"));
+    }
+    let target = fs::canonicalize(&candidate)
+        .map_err(|_| RpcError::invalid(format!("working directory does not exist: {raw}")))?;
+    if !target.is_dir() {
+        return Err(RpcError::invalid("cwd must be an existing directory"));
+    }
+    Ok(target)
 }
 
 fn required_string<'a>(params: &'a Value, name: &str) -> std::result::Result<&'a str, RpcError> {

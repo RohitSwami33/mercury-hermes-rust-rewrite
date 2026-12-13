@@ -943,7 +943,7 @@ impl Mercury {
             return;
         }
         if let Some(library) = &self.library {
-            match library.list_sessions(&SessionQuery { project_id: self.project.as_ref().map(|p| p.id.clone()), archive: self.archive_filter, pinned: None, search: self.search.clone(), hide_empty: true }) {
+            match library.list_sessions(&SessionQuery { project_id: self.project.as_ref().map(|p| p.id.clone()), archive: self.archive_filter, pinned: None, search: self.search.clone(), hide_empty: true, include_hidden: false }) {
                 Ok(sessions) => self.sessions = sessions,
                 Err(error) => self.error(format!("Could not list chats: {error:#}")),
             }
