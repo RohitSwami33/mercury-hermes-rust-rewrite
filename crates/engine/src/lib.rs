@@ -1022,7 +1022,12 @@ impl Session {
             let size = context::conversation_size(&self.history, advertised).saturating_add(system.len().div_ceil(4));
             let budget = context::budget(&provider, size).await;
             hosted_effects::check()?;
-            if size > budget && context::compress(&mut self.history, index, &provider, budget, self.settings.redact_secrets, &self.directory).await? {
+            let subscription = self.settings.subscription_compaction && input == SessionInput::Native
+                && !self.child && !self.scheduled && !controls.unattended && !controls.volatile_history
+                && self.bot_chat.is_none();
+            provider.configure_compaction(subscription, budget);
+            let checkpoint = provider.can_replay_checkpoint(&self.history);
+            if size > budget && !checkpoint && context::compress(&mut self.history, index, &provider, budget, self.settings.redact_secrets, &self.directory).await? {
                 self.publish(events, controls.defer_history())?;
             }
             let mut messages = provider::conversation_messages(&self.history, &self.directory, continuation_route.as_deref())?;
@@ -1044,7 +1049,9 @@ impl Session {
             if self.settings.redact_secrets {privacy::redact_messages(&mut messages);}
             let mut native_tools = native.as_ref().map(|query| query.tools()).unwrap_or_default();
             let size = context::estimate(&messages, advertised);
-            context::shorten_tool_results(&mut messages, advertised, context::budget(&provider, size).await);
+            if !checkpoint {
+                context::shorten_tool_results(&mut messages, advertised, context::budget(&provider, size).await);
+            }
             let mut retried = false;
             let output = loop {
                 let credentials = provider.failed_credentials();
@@ -1052,6 +1059,9 @@ impl Session {
                     "The active provider credential conflicts with a saved tool definition");
                 let mut request = messages.clone();
                 let current = settings::ProfileSettings::load(&self.profile_root)?;
+                if !current.subscription_compaction || retried {
+                    provider.configure_compaction(false, budget);
+                }
                 if let Some(host) = &snapshot.host_system {
                     let approved = if let Some(ego) = &ego {
                         native_ego::approved_identity(ego, &self.profile_root, provider.config()).await
@@ -1142,7 +1152,9 @@ impl Session {
                 } else {
                     if current.redact_secrets {privacy::redact_messages(&mut request);}
                     let size = context::estimate(&request, advertised);
-                    context::shorten_tool_results(&mut request, advertised, context::budget(&provider, size).await);
+                    if !checkpoint || retried || !current.subscription_compaction {
+                        context::shorten_tool_results(&mut request, advertised, context::budget(&provider, size).await);
+                    }
                     None
                 };
                 let request_size = context::estimate(&request, advertised);
@@ -1262,6 +1274,9 @@ impl Session {
                         history::ProviderContinuation::clear_reasoning(continuation);
                     }
                 }
+            }
+            if output.rejected_compaction {
+                provider.reject_compaction(&mut self.history, continuation_route.as_deref());
             }
             continuation_route = output.replay_route.clone();
             if let Some(Entry::Assistant { continuation, .. }) = self.history.turns[index].entries.last_mut() {

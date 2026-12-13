@@ -336,6 +336,12 @@ Mercury can refresh a rejected managed sign-in once. Brief transient failures ca
 
 A failure after assistant output preserves the partial reply and settles the turn with an error. Structured continuations retain local tool results when a pending provider request is retried. Embedding work stays within its selected embedding route and dimensions. Automated fixtures cover Chat Completions, Responses, Anthropic Messages, local, CLIProxyAPI, and OpenRouter/Portal routing separation without live paid accounts; live-account verification is recorded separately in release evidence.
 
+### Subscription checkpoints
+
+Set `subscription_compaction` to `true` in the profile to allow server-side compaction on the signed-in ChatGPT subscription Responses route. It defaults to `false`. Mercury checks the catalog endpoint, managed grant and active route before sending a bounded threshold. A custom endpoint, proxy, fallback account or manually entered key cannot opt in by model name.
+
+Mercury keeps the readable transcript and tool outputs. A later request can resume from the newest sealed checkpoint on that route, carrying forward the remaining messages and paired tool results. Changing credentials, switching routes, rewinding or opting out prevents replay. A rejected option or checkpoint before streaming can be retried once with the readable input on the same credential. Normal local compression remains available when no usable checkpoint exists.
+
 ## Native slash commands
 
 Use `commands.catalog` to discover commands, aliases and argument hints for the current connection. `command.complete` accepts a `prefix` such as `"/cron "`. `command.resolve` accepts an exact `name` and returns its canonical name and metadata. All three accept an optional `session_id` to filter commands by the socket’s current attachment and session source.

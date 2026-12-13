@@ -12,7 +12,7 @@ pub(crate) fn clear_replay(messages: &mut [Value]) {
         if let Some(fields) = message.as_object_mut() {
             fields.remove("reasoning_content");
             if let Some(order) = fields.get_mut(REASONING_ORDER).and_then(Value::as_array_mut) {
-                order.retain(|part| part["kind"] != "reasoning");
+                order.retain(|part| part["kind"] != "reasoning" && part["kind"] != "checkpoint");
             }
         }
     }
@@ -44,14 +44,25 @@ pub(crate) enum Part {
     },
     Call { id: String },
     Reasoning { item: Value },
+    Checkpoint { item: Value },
 }
 
 pub(super) fn capture(scope: &str, output: Vec<Value>) -> Option<ProviderContinuation> {
     let mut parts = Vec::new();
     let mut bytes = 0;
     let mut has_phase = false;
+    let mut checkpoint = None;
     for item in output {
         match item["type"].as_str() {
+            Some("compaction") => {
+                if let Some(item) = super::checkpoints::validated(&item) {
+                    if let Some(index) = checkpoint {
+                        parts.remove(index);
+                    }
+                    checkpoint = Some(parts.len());
+                    parts.push(Part::Checkpoint { item });
+                }
+            }
             Some("reasoning") => {
                 if let Some(size) = reasoning_bytes(&item)
                     && size <= MAX_REPLY_BYTES - bytes
@@ -77,7 +88,7 @@ pub(super) fn capture(scope: &str, output: Vec<Value>) -> Option<ProviderContinu
             _ => {}
         }
     }
-    (bytes > 0 || has_phase).then(|| ProviderContinuation {
+    (bytes > 0 || has_phase || checkpoint.is_some()).then(|| ProviderContinuation {
         route: scope.to_owned(),
         reasoning_content: String::new(),
         parts,
@@ -85,7 +96,7 @@ pub(super) fn capture(scope: &str, output: Vec<Value>) -> Option<ProviderContinu
 }
 
 pub(super) fn attach(message: &mut Value, parts: &[Part], include_reasoning: bool) {
-    let parts: Vec<_> = parts.iter().filter(|part| include_reasoning || !matches!(part, Part::Reasoning { .. })).collect();
+    let parts: Vec<_> = parts.iter().filter(|part| include_reasoning || !matches!(part, Part::Reasoning { .. } | Part::Checkpoint { .. })).collect();
     if !parts.is_empty() {
         // Split before request redaction so each message's text can change length
         // without invalidating the saved phase boundaries.
@@ -176,6 +187,7 @@ pub(super) fn append_assistant(input: &mut Vec<Value>, message: &Value) {
     for part in order {
         match part["kind"].as_str() {
             Some("text" | "message") => input.extend(text.next()),
+            Some("checkpoint") => input.extend(super::checkpoints::validated(&part["item"])),
             Some("call") => {
                 if let Some(index) = calls.iter().position(|call| call["call_id"] == part["id"]) {
                     input.push(calls.remove(index));

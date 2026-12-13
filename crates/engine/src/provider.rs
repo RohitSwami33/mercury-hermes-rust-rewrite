@@ -31,6 +31,7 @@ const MAX_STREAM_BYTES: usize = 16 * 1_048_576;
 const TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(100);
 const MAX_RETRY_WAIT: Duration = Duration::from_millis(300);
 
+mod checkpoints;
 mod inference;
 pub(crate) use responses_reasoning::clear_replay;
 mod responses_reasoning;
@@ -1610,6 +1611,7 @@ enum ModelResponse {
 pub(crate) struct Provider {
     client: Client,
     config: Config,
+    compaction: checkpoints::Policy,
     protocol: Protocol,
     endpoint: Url,
     options: crate::models::GenerationOptions,
@@ -1728,6 +1730,7 @@ impl Provider {
         Ok(Self {
             client,
             config,
+            compaction: Default::default(),
             protocol,
             endpoint,
             options,
@@ -2464,6 +2467,8 @@ impl Provider {
             ))?,
             None => RequestCredential::borrowed(self.key()),
         };
+        let mut compact = checkpoints::Attempt::prepare(self, body, replay);
+        let mut rejected_compaction = false;
         let mut transient_retry = false;
         let mut rejected_reasoning = false;
         let (accept, timeout) = match format {
@@ -2488,7 +2493,12 @@ impl Provider {
             if replay != Some(scope.as_str()) {
                 self.discard_wire_continuation(body);
             }
-            let mut request = self.post(endpoint, body, accept, &credential.key);
+            if compact.as_ref().is_some_and(|attempt| !attempt.matches(&scope, &credential)) {
+                compact = None;
+                self.discard_wire_continuation(body);
+            }
+            let wire = compact.as_ref().map_or(&*body, |attempt| &attempt.wire);
+            let mut request = self.post(endpoint, wire, accept, &credential.key);
             if let Some(timeout) = timeout { request = request.timeout(timeout); }
             let attempt: Result<ModelResponse> = async {
                 let response = Self::send_request(request, !credential.key.trim().is_empty(), self.config.kind).await?;
@@ -2497,6 +2507,10 @@ impl Provider {
                     RequestFormat::Stream { keep_items, .. } => {
                         let mut output = self.read_stream_with_items(response, &mut emit, keep_items, &scope).await?;
                         output.rejected_reasoning = rejected_reasoning;
+                        output.rejected_compaction = rejected_compaction;
+                        if compact.is_none() {
+                            output.response_items.retain(|item| item["type"] != "compaction");
+                        }
                         Ok(ModelResponse::Stream(output))
                     }
                 }
@@ -2509,6 +2523,13 @@ impl Provider {
                 Ok(failure) => failure,
                 Err(error) => ProviderFailure::new(FailureKind::Permanent, format!("{error:#}")),
             };
+            if compact.as_ref().is_some_and(|attempt| attempt.rejected(&failure)) {
+                // One retry with the readable input on this credential. A
+                // protocol retry cannot dispatch a tool.
+                compact = None;
+                rejected_compaction = true;
+                continue;
+            }
             failure.cooldown_route = Some(cooldown_route);
             if !failure.committed {
                 match credential.recover_rejected(&failure).await {
@@ -2528,6 +2549,7 @@ impl Provider {
                     && failure.status == Some(reqwest::StatusCode::BAD_REQUEST)
                     && responses_reasoning::discard_rejected_items(&anyhow!("{}", failure.message), body)
                 {
+                    compact = None;
                     self.discard_wire_continuation(body);
                     rejected_reasoning = true;
                     continue;
@@ -2544,7 +2566,7 @@ impl Provider {
         if self.protocol == Protocol::Responses {
             if let Some(fields) = body.as_object_mut() { fields.remove("previous_response_id"); }
             if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
-                input.retain(|item| item["type"] != "reasoning");
+                input.retain(|item| item["type"] != "reasoning" && item["type"] != "compaction");
                 for item in input {
                     if let Some(fields) = item.as_object_mut() { fields.remove("id"); }
                 }
@@ -2652,6 +2674,7 @@ impl Provider {
                 Protocol::Responses => responses.finish(),
             }?;
             Ok(ProviderOutput {
+                rejected_compaction: false,
                 usage, calls, reasoning_summary, response_items, continuation,
                 rejected_reasoning: false, replay_route: None,
             })
@@ -2794,6 +2817,7 @@ pub(crate) struct ProviderOutput {
     pub calls: Vec<ToolCall>,
     pub reasoning_summary: String,
     response_items: Vec<Value>,
+    pub rejected_compaction: bool,
     pub rejected_reasoning: bool,
     pub replay_route: Option<String>,
 }

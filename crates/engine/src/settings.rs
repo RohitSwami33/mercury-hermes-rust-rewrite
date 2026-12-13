@@ -106,6 +106,8 @@ pub struct ProfileSettings {
     pub memory_shared_project_rels: BTreeMap<String, PathBuf>,
     /// Route native Reliquary recall through the Context Agent by default.
     pub memory_context_enabled: bool,
+    /// Allow the signed-in subscription route to compact Responses input.
+    pub subscription_compaction: bool,
     pub checkpoints_enabled: bool,
     pub checkpoint_max_snapshots: usize,
     pub redact_secrets: bool,
@@ -222,6 +224,7 @@ impl Default for McpCallbackSettings {
 impl Default for ProfileSettings {
     fn default()->Self {Self {fallback_providers: None, delegation_fallback_providers: None, provider_routing: None, memory_provider: MemoryProvider::Auto, memory_provider_revision: 0, external_memory_connector: false, memory_embedding: None, memory_phy_perception_enabled: false, memory_ego_enabled: false, memory_persistent_agent: false, memory_shared_phylactery: None, memory_shared_project_rels: BTreeMap::new(), memory_context_enabled: true, checkpoints_enabled:false,checkpoint_max_snapshots:20,redact_secrets:true,clock_tools:true,terminal_tools:true,file_tools:true,skill_tools:true,memory_tool:true,mcp_tools:true, personality:"default".into(), timezone:String::new(), default_directory:None,
         mcp_server_settings: BTreeMap::new(),
+        subscription_compaction: false,
         warlock: None,
         memory_enabled:true,user_profile_enabled:true,memory_char_limit:crate::memory::DEFAULT_MEMORY_CHAR_LIMIT,
         user_char_limit:crate::memory::DEFAULT_USER_CHAR_LIMIT, approval_timeout:300, approval_mode:"smart".into(), max_turns:DEFAULT_MAX_TURNS, settings_version:SETTINGS_VERSION,
