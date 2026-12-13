@@ -69,6 +69,15 @@ pub(crate) fn specs(checkpoints_enabled: bool) -> [Value; 2] {
     ]
 }
 
+pub(crate) fn is_recognized_terminal_spec(spec: &Value) -> bool {
+    let [disabled, _] = specs(false);
+    let [enabled, _] = specs(true);
+    let mut legacy = enabled.clone();
+    legacy["function"]["parameters"]["properties"]["checkpoint_paths"]["description"] =
+        json!("With workspace checkpoints enabled, select workspace-relative UTF-8 files for a foreground command's rollback.");
+    *spec == disabled || *spec == enabled || *spec == legacy
+}
+
 #[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Launch {
@@ -1518,5 +1527,14 @@ mod tests {
                 .is_some_and(|desc| desc.contains("Omit")),
             "description should instruct models to omit checkpoint_paths when not modifying workspace files"
         );
+        assert!(is_recognized_terminal_spec(&disabled[0]));
+        assert!(is_recognized_terminal_spec(&enabled[0]));
+        let mut legacy = enabled[0].clone();
+        legacy["function"]["parameters"]["properties"]["checkpoint_paths"]["description"] =
+            json!("With workspace checkpoints enabled, select workspace-relative UTF-8 files for a foreground command's rollback.");
+        assert!(is_recognized_terminal_spec(&legacy));
+        let mut unrecognized = enabled[0].clone();
+        unrecognized["function"]["description"] = json!("tampered");
+        assert!(!is_recognized_terminal_spec(&unrecognized));
     }
 }
