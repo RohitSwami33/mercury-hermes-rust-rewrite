@@ -159,3 +159,60 @@ fn recognition_errors_and_quiet_endings_can_rearm_but_lose_to_a_manual_stop() {
         assert!(app.voice.wake_is_blocked(false, due));
     });
 }
+
+#[test]
+fn the_watchdog_only_stops_the_current_listener_and_conversation_stop_is_final() {
+    isolated_ui_test(|| {
+        let mut app = listening();
+        app.voice.recording = true;
+        let _ = app.voice_update(Action::CheckInputStream(41));
+        assert!(app.voice.wake_listening && app.voice.wake_failure.is_none());
+        let _ = app.voice_update(Action::CheckInputStream(42));
+        assert!(!app.voice.wake_listening && app.voice.wake_failure.is_some());
+
+        let mut idle = listening();
+        idle.voice.recording = false;
+        let _ = idle.voice_update(Action::CheckInputStream(42));
+        assert!(idle.voice.wake_failure.is_none());
+
+        let mut app = listening();
+        app.voice.conversation = true;
+        let _ = app.voice_update(Action::Conversation(false));
+        assert!(!app.voice.conversation && !app.voice.wake_listening);
+        assert!(!app.voice.has_active_input());
+    });
+}
+
+#[test]
+fn input_loss_disables_a_saved_wake_preference_even_during_manual_recording() {
+    isolated_ui_test(|| {
+        let mut app = listening();
+        app.voice.wake_listening = false;
+        app.voice.recording = true;
+        app.input_failed("Unplugged".into());
+        assert!(!app.voice.preferences.wake_word);
+        assert!(
+            app.voice
+                .wake_failure
+                .as_deref()
+                .unwrap()
+                .contains("Unplugged")
+        );
+        assert!(!State::open().preferences.wake_word);
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn watch_ticks_preserve_the_epoch_and_recognition_requires_on_device_support() {
+    use iced::futures::StreamExt;
+    assert!(wake::check_recognizer(true, true).is_ok());
+    assert!(wake::check_recognizer(true, false).is_err());
+    assert!(wake::check_recognizer(false, true).is_err());
+    let mut tick = iced_runtime::task::into_stream(wake::check_stream(42)).unwrap();
+    assert!(matches!(
+        tick.next().await,
+        Some(iced_runtime::Action::Output(Message::Voice(
+            Action::CheckInputStream(42)
+        )))
+    ));
+}

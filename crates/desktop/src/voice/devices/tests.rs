@@ -100,7 +100,6 @@ fn removal_or_a_duplicate_name_never_opens_another_device() {
 }
 
 #[test]
-#[cfg(target_os = "macos")]
 fn a_lost_input_interrupts_manual_recording_only_for_the_current_stream() {
     isolated_ui_test(|| {
         let (mut app, _) = Mercury::new();
@@ -177,5 +176,72 @@ fn changing_input_retires_wake_callbacks_and_late_results_cannot_select_a_device
         let _ = app.voice_update(change(Change::Found(current, Ok(Inventory::default()))));
         assert!(!app.voice.devices.scanning);
         assert!(app.voice.devices.inventory.is_some());
+    });
+}
+
+#[test]
+fn selections_distinguish_default_routes_from_named_devices_and_scan_errors() {
+    assert_eq!(Choice::Default.to_string(), "System default");
+    assert_eq!(named("Mic").to_string(), "Device · Mic");
+    assert!(Choice::Default.require_system_output().is_ok());
+    assert!(named("Mic").require_system_output().is_err());
+    let err = cpal::DevicesError::BackendSpecific {
+        err: cpal::BackendSpecificError {
+            description: "offline".into(),
+        },
+    };
+    assert!(endpoints(Err::<std::iter::Empty<cpal::Device>, _>(err)).is_err());
+    assert!(endpoints(Ok(std::iter::empty())).unwrap().is_empty());
+}
+
+#[test]
+fn routes_accept_the_exact_size_limit_and_reject_invalid_paths_and_links() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("devices.json");
+    let mut json = serde_json::to_vec(&Routes::default()).unwrap();
+    json.resize(8192, b' ');
+    std::fs::write(&file, &json).unwrap();
+    assert!(!Devices::load(Some(file.clone())).invalid);
+    #[cfg(unix)]
+    {
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(Devices::load(Some(link)).invalid);
+    }
+    json.push(b' ');
+    std::fs::write(&file, &json).unwrap();
+    assert!(Devices::load(Some(file)).invalid);
+    assert!(Devices::load(Some(root.path().join("bad\0path"))).invalid);
+}
+
+#[test]
+fn only_manual_dictation_preserves_words_and_only_active_inputs_are_displayed() {
+    isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        let epoch = app.voice.epoch;
+        let opened = || Action::Signal(epoch, Signal::InputOpened("Mic".into(), 48000));
+        let _ = app.voice_update(opened());
+        assert!(app.voice.devices.active_input.is_none());
+        app.voice.recording = true;
+        assert!(!app.voice.preserve_dictation());
+        app.voice.transcript = "keep".into();
+        assert!(app.voice.preserve_dictation());
+        app.voice.wake_listening = true;
+        assert!(!app.voice.preserve_dictation());
+        for (recording, wake) in [(true, false), (false, true)] {
+            app.voice.recording = recording;
+            app.voice.wake_listening = wake;
+            app.voice.devices.active_input = None;
+            let _ = app.voice_update(opened());
+            let labels = crate::interaction_tests::element_texts(view(&app));
+            assert!(labels.iter().any(|text| text.contains("Listening · Mic")));
+        }
+        app.voice.wake_listening = false;
+        assert!(!app.voice.preserve_dictation());
+        assert!(
+            !crate::interaction_tests::element_texts(view(&app))
+                .iter()
+                .any(|text| text.contains("Listening · Mic"))
+        );
     });
 }

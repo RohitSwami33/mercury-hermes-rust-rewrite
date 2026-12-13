@@ -113,8 +113,29 @@ impl Queue {
     }
 }
 
-pub(in crate::voice) struct Route {
-    _stream: cpal::Stream,
+#[derive(Debug, PartialEq, Eq)]
+enum Encoding {
+    Float,
+    Short,
+    Unsigned,
+    Int,
+}
+
+fn output_format(channels: usize, format: cpal::SampleFormat) -> Result<Encoding, String> {
+    if channels == 0 {
+        return Err(FAILED.into());
+    }
+    match format {
+        cpal::SampleFormat::F32 => Ok(Encoding::Float),
+        cpal::SampleFormat::I16 => Ok(Encoding::Short),
+        cpal::SampleFormat::U16 => Ok(Encoding::Unsigned),
+        cpal::SampleFormat::I32 => Ok(Encoding::Int),
+        _ => Err("This speaker's audio format is unsupported.".into()),
+    }
+}
+
+pub(in crate::voice) struct Route<S = cpal::Stream> {
+    _stream: S,
     status: Arc<Status>,
 }
 
@@ -127,9 +148,7 @@ impl Route {
         let config = device.default_output_config().map_err(|_| FAILED)?;
         let target = config.sample_rate().0;
         let channels = usize::from(config.channels());
-        if channels == 0 {
-            return Err(FAILED.into());
-        }
+        let format = output_format(channels, config.sample_format())?;
         let status = Arc::new(Status::default());
         let (sender, blocks) = async_channel::bounded(8);
         let mut queue = Queue {
@@ -151,12 +170,11 @@ impl Route {
                 )
             };
         }
-        let stream = match config.sample_format() {
-            cpal::SampleFormat::F32 => stream!(f32),
-            cpal::SampleFormat::I16 => stream!(i16),
-            cpal::SampleFormat::U16 => stream!(u16),
-            cpal::SampleFormat::I32 => stream!(i32),
-            _ => return Err("This speaker's audio format is unsupported.".into()),
+        let stream = match format {
+            Encoding::Float => stream!(f32),
+            Encoding::Short => stream!(i16),
+            Encoding::Unsigned => stream!(u16),
+            Encoding::Int => stream!(i32),
         }
         .map_err(|_| FAILED)?;
         stream.play().map_err(|_| FAILED)?;
@@ -177,7 +195,9 @@ impl Route {
             status,
         })
     }
+}
 
+impl<S> Route<S> {
     pub(in crate::voice) fn busy(&self) -> Result<bool, String> {
         if self.status.failed.load(Ordering::Acquire) {
             return Err(FAILED.into());
@@ -227,6 +247,61 @@ mod tests {
         stereo[22] = 2;
         assert!(decode(stereo.as_slice(), 44100, |_| Ok(())).is_err());
         assert!(decode(fixture(&[12]).as_slice(), 44100, |_| Err(())).is_err());
+    }
+
+    #[test]
+    fn invalid_headers_or_rates_never_send_pcm_and_blocks_have_a_fixed_limit() {
+        for offset in [0, 8, 16, 32, 36] {
+            let mut wav = fixture(&[1, 2]);
+            wav[offset] ^= 1;
+            assert!(decode(wav.as_slice(), 22050, |_| panic!()).is_err());
+        }
+        for (rate, target) in [
+            (7999u32, 22050),
+            (192001, 22050),
+            (22050, 7999),
+            (22050, 384001),
+        ] {
+            let mut wav = fixture(&[1, 2]);
+            wav[24..28].copy_from_slice(&rate.to_le_bytes());
+            assert!(decode(wav.as_slice(), target, |_| panic!()).is_err());
+        }
+        assert!(decode(fixture(&[]).as_slice(), 22050, |_| panic!()).is_err());
+        let mut sizes = Vec::new();
+        decode(
+            fixture(&vec![1; BLOCK * 2 + 1]).as_slice(),
+            22050,
+            |chunk| {
+                sizes.push(chunk.len());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(sizes, [BLOCK, BLOCK, 1]);
+    }
+
+    #[test]
+    fn stream_formats_and_device_errors_are_checked_before_reporting_completion() {
+        use cpal::SampleFormat::*;
+        for (input, expected) in [
+            (F32, Encoding::Float),
+            (I16, Encoding::Short),
+            (U16, Encoding::Unsigned),
+            (I32, Encoding::Int),
+        ] {
+            assert_eq!(output_format(2, input).unwrap(), expected);
+        }
+        assert!(output_format(0, F32).is_err());
+        assert!(output_format(1, F64).is_err());
+        let route = Route {
+            _stream: (),
+            status: Arc::default(),
+        };
+        assert!(route.busy().unwrap());
+        route.status.drained.store(true, Ordering::Release);
+        assert!(!route.busy().unwrap());
+        route.status.failed.store(true, Ordering::Release);
+        assert!(route.busy().is_err());
     }
 
     #[test]

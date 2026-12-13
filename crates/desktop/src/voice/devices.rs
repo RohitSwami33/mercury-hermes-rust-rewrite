@@ -10,6 +10,8 @@ use std::path::PathBuf;
 
 #[cfg(target_os = "macos")]
 pub(super) mod apple;
+#[cfg(any(target_os = "macos", test))]
+pub(super) mod routing;
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) mod speaker;
@@ -42,6 +44,16 @@ pub(super) fn valid_name(name: &str) -> bool {
 }
 
 impl Choice {
+    #[cfg(any(not(target_os = "linux"), test))]
+    pub(super) fn require_system_output(&self) -> Result<(), String> {
+        match self {
+            Self::Default => Ok(()),
+            Self::Named(_) => {
+                Err("Speech uses the system-managed speaker on this platform.".into())
+            }
+        }
+    }
+
     fn valid(&self) -> bool {
         match self {
             Self::Default => true,
@@ -212,6 +224,8 @@ pub(super) fn endpoints(
         .collect()
 }
 
+// This adapter enumerates the operating system's live audio devices.
+#[cfg_attr(test, mutants::skip)]
 fn scan() -> Result<Inventory, String> {
     #[cfg(target_os = "macos")]
     let inputs = apple::inputs()?.into_iter().map(|(name, _)| name).collect();
@@ -228,6 +242,12 @@ fn scan() -> Result<Inventory, String> {
     #[cfg(not(target_os = "linux"))]
     let outputs = Vec::new();
     Ok(Inventory { inputs, outputs })
+}
+
+impl State {
+    fn preserve_dictation(&self) -> bool {
+        self.recording && !self.wake_listening && !self.transcript.is_empty()
+    }
 }
 
 impl Mercury {
@@ -274,10 +294,7 @@ impl Mercury {
                 let changed_output = reset || before.output != devices.routes.output;
                 self.voice.error = None;
                 if changed_input {
-                    if self.voice.recording
-                        && !self.voice.wake_listening
-                        && !self.voice.transcript.is_empty()
-                    {
+                    if self.voice.preserve_dictation() {
                         self.finish_dictation();
                     }
                     self.voice.cancel_input();

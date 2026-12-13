@@ -30,9 +30,7 @@ impl Sink for Output {
     ) -> Result<(), String> {
         #[cfg(not(target_os = "linux"))]
         {
-            if !matches!(output, devices::Choice::Default) {
-                return Err("Speech uses the system-managed speaker on this platform.".into());
-            }
+            output.require_system_output()?;
             self.speak(body, preferences)
         }
         #[cfg(target_os = "linux")]
@@ -79,6 +77,17 @@ impl Owner {
 }
 
 impl State {
+    pub(crate) fn defer_automatic_reply(&self) -> bool {
+        self.finishing
+            && self.preferences.auto_read
+            && !self.conversation
+            && self.speech_unavailable().is_none()
+    }
+
+    fn resume_after_speech(&self, running: bool) -> bool {
+        self.conversation && !running && !self.has_active_input() && !self.finishing
+    }
+
     pub(super) fn interrupt_speech(&mut self) {
         self.pending_speech = None;
         self.stop_output();
@@ -217,11 +226,7 @@ impl Mercury {
         }
         self.voice.speaking = None;
         self.voice.speech_owner = None;
-        if self.voice.conversation
-            && !self.running
-            && !self.voice.has_active_input()
-            && !self.voice.finishing
-        {
+        if self.voice.resume_after_speech(self.running) {
             return self.voice_update(Action::Record);
         }
         Task::none()

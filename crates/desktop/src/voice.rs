@@ -56,7 +56,7 @@ pub(super) enum Action {
     WakePhrase(String),
     /// Start (or restart) listening for the wake word when idle.
     WakeArm,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", test))]
     CheckInputStream(u64),
 }
 impl std::fmt::Debug for Action {
@@ -379,6 +379,14 @@ impl Mercury {
     }
 
     fn voice_update_rest(&mut self, action: Action) -> Task<Message> {
+        #[cfg(target_os = "macos")]
+        if let Action::Signal(epoch, Signal::Transcript(_, _)) = &action {
+            let selected = self.voice.input.as_ref().map(mac::Recording::on_selected_device);
+            if devices::routing::lost_input(*epoch, self.voice.epoch, self.voice.recording, selected) {
+                self.input_failed("The selected microphone disconnected.".into());
+                return Task::none();
+            }
+        }
         match action {
             Action::Wake(on) => return self.set_wake(on),
             Action::CancelRecord | Action::StopRecord if self.voice.wake_listening => return self.set_wake(false),
@@ -409,17 +417,13 @@ impl Mercury {
                     return record;
                 }
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", test))]
             Action::CheckInputStream(epoch) if self.voice.recording && epoch == self.voice.epoch => {
+                #[cfg(target_os = "macos")]
                 if self.voice.input.as_ref().is_some_and(mac::Recording::active) {
                     return wake::check_stream(epoch);
                 }
                 self.input_failed("The microphone disconnected.".into());
-            }
-            #[cfg(target_os = "macos")]
-            Action::Signal(epoch, Signal::Transcript(_, _)) if epoch == self.voice.epoch
-                && self.voice.recording && self.voice.input.as_ref().is_some_and(|input| !input.on_selected_device()) => {
-                self.input_failed("The selected microphone disconnected.".into());
             }
             Action::Signal(epoch, Signal::Transcript(text, final_result)) if epoch == self.voice.epoch && self.voice.wake_listening => {
                 #[cfg(not(target_os = "macos"))]
@@ -464,7 +468,7 @@ impl Mercury {
             }
             Action::Signal(epoch, Signal::Failure(error)) if epoch == self.voice.epoch && self.voice.wake_listening => {
                 #[cfg(target_os = "macos")]
-                if self.voice.input.as_ref().is_some_and(|input| !input.active()) {
+                if let Some(false) = self.voice.input.as_ref().map(mac::Recording::active) {
                     self.input_failed(error);
                     return Task::none();
                 }
@@ -870,6 +874,8 @@ mod mac {
         tapped: bool,
     }
     impl Recording {
+        // AVAudioEngine startup needs a real microphone and OS permission.
+        #[cfg_attr(test, mutants::skip)]
         pub fn start(language: &str, device: &Choice, epoch: u64, sender: Sender) -> Result<Self, Signal> {
             unsafe {
                 let recognizer = if language.trim().is_empty() {
@@ -882,12 +888,7 @@ mod mac {
                     SFSpeechRecognizer::initWithLocale(SFSpeechRecognizer::alloc(), &locale)
                 }
                 .ok_or_else(|| Signal::Failure("Speech recognition is unavailable for that language".into()))?;
-                if !recognizer.supportsOnDeviceRecognition() {
-                    return Err(Signal::Failure("No on-device dictation model is available for this language. Enable or download its dictation language in macOS System Settings, then try again. Audio was not sent to a server.".into()));
-                }
-                if !recognizer.isAvailable() {
-                    return Err(Signal::Failure("On-device speech recognition is temporarily unavailable.".into()));
-                }
+                super::wake::check_recognizer(recognizer.supportsOnDeviceRecognition(), recognizer.isAvailable())?;
                 let request = SFSpeechAudioBufferRecognitionRequest::new();
                 request.setRequiresOnDeviceRecognition(true);
                 request.setShouldReportPartialResults(true);
@@ -895,7 +896,7 @@ mod mac {
                 let input = engine.inputNode();
                 let (device, name) = apple::route(&input, device).map_err(Signal::InputFailure)?;
                 let format = input.outputFormatForBus(0);
-                if format.channelCount() == 0 || format.sampleRate() <= 0.0 {
+                if !super::devices::routing::usable_format(format.channelCount(), format.sampleRate()) {
                     return Err(Signal::InputFailure("No usable microphone input is available.".into()));
                 }
                 let opened = sender.clone();
@@ -951,11 +952,15 @@ mod mac {
                 Ok(recording)
             }
         }
+        // Querying the native engine requires a running macOS recording.
+        #[cfg_attr(test, mutants::skip)]
         pub fn active(&self) -> bool {
             (unsafe { self.engine.isRunning() }) && self.on_selected_device()
         }
+        // Read the live input unit only for an explicitly selected microphone.
+        #[cfg_attr(test, mutants::skip)]
         pub fn on_selected_device(&self) -> bool {
-            self.device.is_none_or(|id| apple::current(&self.input) == Some(id))
+            super::devices::routing::selected(self.device, || apple::current(&self.input))
         }
         pub fn finish(&mut self) {
             unsafe {
