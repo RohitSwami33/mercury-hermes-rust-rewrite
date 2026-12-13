@@ -36,6 +36,8 @@ pub(super) const METHODS: &[&str] = &[
     "free_tier.provision",
     "free_tier.status",
     "i18n.languages",
+    "image.generate",
+    "image.render",
     "inbox.list",
     "inbox.read",
     "insights.get",
@@ -1314,6 +1316,7 @@ fn unlink_profile_assets(dir: &Path, asset: &str) -> Result<usize> {
 }
 
 mod dispatch;
+mod images_generate;
 
 /// One `cron.manage` list row, shared with the native cron methods.
 fn cron_job_row(job: &cron::Job) -> Value {

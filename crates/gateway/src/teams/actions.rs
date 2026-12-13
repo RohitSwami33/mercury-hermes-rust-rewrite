@@ -206,6 +206,10 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         | "bot_relay.reply"
         | "bot_relay.roster.sync"
         | "bot_relay.settle" => on(UnscopedProfile, &[]),
+        // image.generate spends the account's image credits through the
+        // active provider: private-local only, like image.render (which
+        // names a file on the gateway host). Members get neither.
+        "image.generate" | "image.render" => on(UnscopedProfile, &[]),
         "insights.get" | "usage.bars" => on(Profile, &["view_gateway_diagnostics"]),
         "setup.status" => on(Profile, &["view_setup"]),
         "verification.status" => on(Profile, &["view_setup"]),
@@ -396,6 +400,13 @@ mod tests {
         let session_diff = classify("rollback.session_diff", &json!({"session_id":"s"})).unwrap();
         assert_eq!(session_diff.target, Target::Session);
         assert_eq!(session_diff.actions, &["view_session"]);
+        // image.generate / image.render are private-local only (credits /
+        // host path): UnscopedProfile, no member actions.
+        for method in ["image.generate", "image.render"] {
+            let classified = classify(method, &json!({})).unwrap();
+            assert_eq!(classified.target, Target::UnscopedProfile, "{method}");
+            assert!(classified.actions.is_empty(), "{method}");
+        }
         assert_eq!(
             classify("unknown.operation", &json!({})),
             Err(ClassificationError::UnknownMethod)

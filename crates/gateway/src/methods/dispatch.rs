@@ -343,7 +343,7 @@ impl Shared {
         // `cron.status` and the observatory form of `cron.recover` only read admitted
         // work, so they stay open to any canonical peer; the boot scan settles runs.
         let changes = (method == "cron.manage" && params["action"].as_str().is_some_and(|action| action != "list"))
-            || matches!(method, "cron.submit" | "cron.cancel")
+            || matches!(method, "cron.submit" | "cron.cancel" | "image.generate" | "image.render")
             || (method == "cron.recover"
                 && params.get("job_id").is_none_or(|value| value.is_null())
                 && params.get("request_id").is_none_or(|value| value.is_null()));
@@ -1069,6 +1069,8 @@ impl Shared {
                     Ok(json!({"text":text,"route":route}))
                 }
             }
+            "image.generate" => self.native_image_generate(params, peer).await,
+            "image.render" => self.native_image_render(params, peer).await,
             "cron.manage" => self.manage_cron(params).await,
             "inbox.list" => self.inbox_list(params).await,
             "inbox.read" => self.inbox_read(params).await,

@@ -1,5 +1,6 @@
 use super::*;
 
+mod images_generate;
 mod profile;
 
 fn peer(local_native: bool) -> Peer {
@@ -730,6 +731,7 @@ async fn every_advertised_method_answers_in_its_published_shape() {
         "skill.curator.configure", "skill.curator.pin", "skill.curator.restore",
         "skill.protect", "skill.review.get", "skill.review.approve", "skill.review.reject",
         "spawn_tree.load", "spawn_tree.save",
+        "image.render",
         "inbox.read", "skill.rollback",
     ];
     for method in METHODS.iter().filter(|name| !name.starts_with("session.") && !name.starts_with("rollback.") && !unanswered.contains(name)

@@ -77,6 +77,17 @@ pub fn is_available() -> bool {
     }
 }
 
+/// Credential presence for Portal inference without touching the
+/// network: a usable or refreshable sign-in (or a borrowed CLI
+/// session), or the free-tier welcome credential `credential_tokens`
+/// falls back to when no sign-in exists. This is the probe-time half
+/// of the same resolver a generation attempt uses, so an availability
+/// probe and the attempt that follows it cannot disagree about the
+/// free tier.
+pub fn credential_available() -> bool {
+    is_available() || crate::free_tier::FreeTier::local().is_ok_and(|tier| tier.active())
+}
+
 /// The inference endpoint of a usable cached Portal session, without refreshing credentials.
 pub fn current_inference_endpoint() -> Option<String> {
     let path = store_path().ok()?;

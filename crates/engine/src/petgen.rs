@@ -65,6 +65,30 @@ pub fn row_prompt(state: &str, count: u32, concept: &str, style: &str) -> String
 // ---------------------------------------------------------------- image model
 /// One image from an image-capable chat model, optionally grounded on `reference` (PNG bytes).
 pub async fn generate_image(config: &Config, model: &str, prompt: &str, reference: Option<&[u8]>) -> Result<Vec<u8>> {
+    Ok(generate_image_linked(config, model, prompt, reference).await?.1)
+}
+
+/// Fixed internal message for a generated image that exceeds the
+/// download cap. Callers that surface errors map this (and every other
+/// substrate failure) to their own fixed text; the cap itself is the
+/// only information this carries.
+pub const IMAGE_TOO_LARGE_MESSAGE: &str = "the generated image exceeds the size cap";
+
+/// Like [`generate_image`], but also keeps the remote link when the model
+/// answers with an `https://` image URL instead of inline bytes: the
+/// gateway's `image.generate` hands that URL back as `image` and falls
+/// back to it when the inline data URL would exceed the caller's cap.
+/// The download cap is the substrate attachment maximum, preserving the
+/// pet-generation callers' behaviour.
+pub async fn generate_image_linked(config: &Config, model: &str, prompt: &str, reference: Option<&[u8]>) -> Result<(Option<String>, Vec<u8>)> {
+    generate_image_linked_capped(config, model, prompt, reference, crate::MAX_ATTACHMENT_BYTES).await
+}
+
+/// [`generate_image_linked`] with an explicit hard download cap: a
+/// remote image is streamed in chunks and refused as soon as the cap
+/// would be exceeded, instead of buffering the whole body first. Inline
+/// data-URL bytes over the cap refuse the same way.
+pub async fn generate_image_linked_capped(config: &Config, model: &str, prompt: &str, reference: Option<&[u8]>, cap: u64) -> Result<(Option<String>, Vec<u8>)> {
     let mut content = vec![json!({"type":"text","text":prompt})];
     if let Some(png) = reference {
         content.push(json!({"type":"image_url","image_url":{"url":format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png))}}));
@@ -75,7 +99,11 @@ pub async fn generate_image(config: &Config, model: &str, prompt: &str, referenc
     if !config.api_key.trim().is_empty() { request = request.bearer_auth(config.api_key.trim()); }
     let response = request.send().await.context("Could not reach the image model")?;
     let status = response.status();
-    let body: Value = response.json().await.unwrap_or(Value::Null);
+    let body: Value = match read_capped_json(response, cap).await {
+        Ok(value) => value,
+        Err(error) if status.is_success() => return Err(error),
+        Err(_) => Value::Null,
+    };
     if !status.is_success() {
         let detail = body.pointer("/error/message").and_then(Value::as_str).map(str::to_owned).unwrap_or_else(|| body.to_string().chars().take(300).collect());
         bail!("The image model refused the request (HTTP {status}): {detail}");
@@ -84,9 +112,49 @@ pub async fn generate_image(config: &Config, model: &str, prompt: &str, referenc
     let url = message["images"].as_array().and_then(|i| i.first()).and_then(|i| i.pointer("/image_url/url").and_then(Value::as_str))
         .or_else(|| message["content"].as_array().and_then(|parts| parts.iter().find_map(|p| p.pointer("/image_url/url").and_then(Value::as_str))))
         .context("The image model returned no image (it may have declined the prompt)")?;
-    if let Some(data) = url.split_once("base64,").map(|(_, d)| d) { return Ok(base64::engine::general_purpose::STANDARD.decode(data.trim())?); }
+    if let Some(data) = url.split_once("base64,").map(|(_, d)| d) {
+        let bytes = base64::engine::general_purpose::STANDARD.decode(data.trim())?;
+        ensure!(bytes.len() as u64 <= cap, IMAGE_TOO_LARGE_MESSAGE);
+        return Ok((None, bytes));
+    }
     ensure!(url.starts_with("https://"), "The image model returned an unusable image link");
-    Ok(client.get(url).send().await?.error_for_status()?.bytes().await?.to_vec())
+    Ok((Some(url.to_owned()), download_image_capped(&client, url, cap).await?))
+}
+
+/// Read one provider JSON body under a hard cap instead of buffering
+/// it whole: an inline base64 image can legitimately reach about 4/3
+/// of the image cap plus envelope, so the body bound is twice the
+/// image cap plus 1 MiB of slack. Oversize refuses with
+/// [`IMAGE_TOO_LARGE_MESSAGE`]; unparseable bodies read as
+/// `Value::Null`, matching the previous whole-body parse fallback.
+async fn read_capped_json(mut response: reqwest::Response, cap: u64) -> Result<Value> {
+    let limit = cap.saturating_mul(2).saturating_add(1024 * 1024);
+    if response.content_length().is_some_and(|len| len > limit) {
+        bail!(IMAGE_TOO_LARGE_MESSAGE);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(bytes.len() as u64 + chunk.len() as u64 <= limit, IMAGE_TOO_LARGE_MESSAGE);
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+/// Stream one remote image with a hard cap: the announced length (when
+/// the server sends one) or the running chunk total crossing `cap`
+/// refuses with [`IMAGE_TOO_LARGE_MESSAGE`] before the excess is
+/// buffered.
+async fn download_image_capped(client: &reqwest::Client, url: &str, cap: u64) -> Result<Vec<u8>> {
+    let mut response = client.get(url).send().await?.error_for_status()?;
+    if response.content_length().is_some_and(|length| length > cap) {
+        bail!(IMAGE_TOO_LARGE_MESSAGE);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(bytes.len() as u64 + chunk.len() as u64 <= cap, IMAGE_TOO_LARGE_MESSAGE);
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 /// Resolve the user's Nous Portal sign-in into a chat endpoint for image models.
