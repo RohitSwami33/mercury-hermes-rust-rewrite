@@ -17,6 +17,8 @@ The check reads Cargo metadata without building or downloading dependencies. It 
 
 With the pinned Pitlord executable on PATH, run these checks from the repo root.
 
+When moving plugin catalog tests, count the upstream identifiers separately in `crates/engine/src/plugins/updates.rs` and `crates/engine/src/plugins/updates/catalog_tests.rs`. The latter includes withdrawn names and repository slugs used to test reconciliation. A count left on the old path fails the check even if the total number of occurrences stays the same.
+
 ~~~sh
 python -B scripts/test_standards.py Naming
 python -B scripts/check_semantic_architecture.py --naming-only

@@ -154,3 +154,77 @@ fn archive_hint_and_command_center_follow_the_live_gateway_selection() {
         app.chat.tasks.clear();
     });
 }
+
+#[test]
+fn empty_drafts_do_not_skip_the_welcome_screen_or_advertise_an_archive() {
+    isolated_ui_test(|| {
+        let library = Library::open_default().unwrap();
+        let draft = library.create_session(None, Some("Unsent")).unwrap();
+        assert!(draft.last_active.is_none());
+        let catalog = library.catalog_snapshot().unwrap();
+        assert!(catalog.has_sessions(&SessionQuery::default()).unwrap());
+        let (mut app, _) = Mercury::new();
+        assert_eq!(app.onboarding.kind, onboarding::Kind::Welcome);
+        assert!(app.sessions.is_empty());
+        library.set_archived(&draft.id, true).unwrap();
+        let catalog = library.catalog_snapshot().unwrap();
+        assert!(
+            catalog
+                .has_sessions(&SessionQuery {
+                    archive: ArchiveFilter::Archived,
+                    ..Default::default()
+                })
+                .unwrap()
+        );
+        assert!(!app.has_archived(&catalog));
+        app.refresh_sessions();
+        assert!(!app.has_archived_sessions);
+        let saved = saved(&library, None, "Visible");
+        library.set_archived(&saved.id, true).unwrap();
+        app.refresh_sessions();
+        assert!(app.has_archived_sessions);
+    });
+}
+
+#[test]
+fn refreshing_only_the_hint_tracks_archive_changes_and_clears_stale_results() {
+    isolated_ui_test(|| {
+        let library = Library::open_default().unwrap();
+        let (mut app, _) = Mercury::new();
+        app.has_archived_sessions = true;
+        app.refresh_archived_availability();
+        assert!(!app.has_archived_sessions);
+
+        let chat = saved(&library, None, "From another window");
+        library.set_archived(&chat.id, true).unwrap();
+        app.refresh_archived_availability();
+        assert!(app.has_archived_sessions);
+
+        app.archive_filter = ArchiveFilter::Archived;
+        app.refresh_archived_availability();
+        assert!(!app.has_archived_sessions);
+        app.archive_filter = ArchiveFilter::Active;
+        app.refresh_archived_availability();
+        assert!(app.has_archived_sessions);
+
+        library.set_archived(&chat.id, false).unwrap();
+        app.refresh_archived_availability();
+        assert!(!app.has_archived_sessions);
+        assert!(app.sessions.is_empty());
+    });
+}
+
+#[test]
+fn remote_startup_never_opens_a_same_id_local_window() {
+    isolated_ui_test(|| {
+        let library = Library::open_default().unwrap();
+        let chat = saved(&library, None, "Local only");
+        let (mut app, _) = Mercury::new();
+        app.connections.config.mode = connections::Mode::Remote;
+        app.appearance.preferences.reopen_last_chat = true;
+        app.tabs = tabs::State::default();
+        app.sessions.clear();
+        assert!(app.startup_catalog(Some(&chat.id)).is_none());
+        assert!(app.tabs.entries.is_empty() && app.sessions.is_empty());
+    });
+}

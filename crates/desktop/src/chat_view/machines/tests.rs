@@ -3,6 +3,7 @@ use crate::interaction_tests::in_isolated_profile;
 use iced::futures::StreamExt;
 
 mod approval;
+mod ownership;
 
 async fn outputs(task: Task<Message>) -> Vec<Message> {
     let mut result = vec![];
@@ -198,7 +199,7 @@ async fn both_default_profiles_survive_paging_a_failed_owner_and_a_same_id_reope
         })
         .collect();
     chats.extend([
-        json!({"id":local.id,"title":"Remote digest","profile":"default","last_active":1700000018}),
+        json!({"id":local.id,"title":"Remote digest","profile":"default","last_active":1700000018,"project_id":"remote-project"}),
         json!({"id":local.id,"title":"Duplicate"}),
         json!({"id":"hidden","title":"Archived","archived":true}),
         json!({"id":"wrong","profile":"elsewhere","title":"Other profile"}),
@@ -267,6 +268,8 @@ async fn both_default_profiles_survive_paging_a_failed_owner_and_a_same_id_reope
     let _ = app.machine_event(Event::Open(owner.clone(), local.id.clone()));
     assert!(Arc::ptr_eq(&app.chat.connection().unwrap(), &conn));
     assert_eq!(app.current.as_ref().unwrap().directory, remote_dir);
+    assert_eq!(app.chat.scope.as_deref(), Some("remote-project"));
+    assert!(app.chat.scopes_available);
     assert!(app.chat.is_remote() && !app.show_machine_chats());
     app.chat.tasks.clear();
     let reload = tokio::spawn(outputs(app.machine_event(Event::Toggle)));
@@ -302,6 +305,8 @@ async fn both_default_profiles_survive_paging_a_failed_owner_and_a_same_id_reope
     app.stopping = false;
     let _ = app.machine_event(Event::Open(here, local.id.clone()));
     assert!(!app.chat.is_remote());
+    assert!(app.connections.config.url.is_empty());
+    assert!(app.connections.config.tls_ca.is_empty());
     assert_eq!(app.current.as_ref().unwrap().directory, local.directory);
     assert!(
         outputs(app.machine_event(Event::Stop(old_owner, local.id, 7)))
