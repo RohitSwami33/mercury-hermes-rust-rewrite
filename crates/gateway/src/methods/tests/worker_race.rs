@@ -50,6 +50,7 @@ async fn worker_persist_blocked_on_the_registry_refuses_stale_generation_after_a
         .read(true)
         .write(true)
         .create(true)
+        .truncate(false)
         .open(&lock_path)
         .unwrap();
     registry_lock.lock_exclusive().unwrap();
