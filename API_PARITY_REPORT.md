@@ -28,9 +28,9 @@ Mercury declares **215** static methods in its gateway, profile, Teams, and rost
 
 | Stock set | Distinct names | In Mercury’s four tables | Absent from those tables |
 | --- | ---: | ---: | ---: |
-| `methods` | 265 | 107 | 158 |
+| `methods` | 265 | 108 | 157 |
 | `x-canonical-methods` | 54 | 41 | 13 |
-| Either list | 294 | 133 | 161 |
+| Either list | 294 | 134 | 160 |
 
 To reproduce the comparison, take the exact, case-sensitive `name` values from each OpenRPC array. At `e2fef0cd09`, combine the strings from the `METHODS` constants in [gateway](crates/gateway/src/lib.rs) (94), [profile](crates/gateway/src/methods.rs) (98), [Teams](crates/gateway/src/teams.rs) (6) and [roster](crates/gateway/src/roster_sessions.rs) (11). Intersect each stock set with that union. The final row uses the union of the two stock lists so that a method shared by both contributes once.
 
