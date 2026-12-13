@@ -757,12 +757,47 @@ impl Registry {
     /// check, then `effect` and the stored receipt. `execution.finish`
     /// terminates the execution and retires its read receipts (and any live
     /// delegated descendants').
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn persist(
         &self,
         epoch: Option<u64>,
         current_epoch: u64,
         session_generation: u64,
+        execution_id: &str,
+        session_id: &str,
+        generation: Option<u64>,
+        sequence: Option<u64>,
+        operation: &str,
+        payload: &Value,
+        effect: &mut dyn FnMut(&EffectContext, &str, &Value) -> Result<Value, RpcError>,
+    ) -> Result<Value, RpcError> {
+        self.persist_with_state(
+            epoch,
+            current_epoch,
+            &mut || Ok(session_generation),
+            execution_id,
+            session_id,
+            generation,
+            sequence,
+            operation,
+            payload,
+            effect,
+        )
+    }
+
+    /// `persist` with the live session generation read inside the registry
+    /// lock (via `session_state`), after any wait for that lock. A prompt
+    /// admitted while this call waited for the lock has already advanced
+    /// the generation the assignment fence compares against, so the write
+    /// refuses `stale_generation` instead of settling at the snapshot the
+    /// caller took before blocking.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn persist_with_state(
+        &self,
+        epoch: Option<u64>,
+        current_epoch: u64,
+        session_state: &mut dyn FnMut() -> Result<u64, RpcError>,
         execution_id: &str,
         session_id: &str,
         generation: Option<u64>,
@@ -789,6 +824,7 @@ impl Registry {
                 return Err(refusal("stale_epoch", "Authority epoch is stale"));
             }
             let epoch = epoch.unwrap_or_default();
+            let session_generation = session_state()?;
             let (owner_epoch, status, last_sequence, pid, birth) = {
                 let row = Self::assignment(
                     file,
@@ -1143,21 +1179,34 @@ impl Shared {
         let (sid_after, operation_after) = (sid.clone(), operation.clone());
         let registry_session = session.clone();
         let result = worker_blocking(move || {
-            // Generation, history snapshot, and epoch are read here, after
-            // the handler's awaits: the registry fences must compare live
-            // state, not a pre-await snapshot.
-            let (session_generation, turns) = {
-                let view = lock(&registry_session.view);
-                (view.generation, view.history.turns.clone())
-            };
             registry.verify_claim(&eid, &sid, claim_gen, &digest)?;
+            // The generation check and the effect serialize with admission:
+            // `session_state` runs inside the registry lock, takes the
+            // admissions lock before the view (admission's existing lock
+            // order), and the guards stay held in this scope across the
+            // assignment fence and the effect below. A prompt admitted
+            // while this call waited for the registry lock has already
+            // advanced the generation by the time the snapshot is read, so
+            // the fence refuses stale_generation with no receipt; a prompt
+            // arriving later waits on admissions until the effect settles.
+            let turns_slot = std::cell::RefCell::new(Vec::new());
+            let guards = std::cell::RefCell::new(None);
+            let mut session_state = || {
+                let admissions = lock(&shared.admissions);
+                let view = lock(&registry_session.view);
+                let generation = view.generation;
+                *turns_slot.borrow_mut() = view.history.turns.clone();
+                *guards.borrow_mut() = Some((admissions, view));
+                Ok(generation)
+            };
             let mut effect = |ctx: &EffectContext, op: &str, body: &Value| {
+                let turns = turns_slot.borrow();
                 worker_effect(&library, &sid, &turns, ctx, op, body)
             };
-            registry.persist(
+            let settled = registry.persist_with_state(
                 epoch_param,
                 shared.authority_epoch,
-                session_generation,
+                &mut session_state,
                 &eid,
                 &sid,
                 claim_gen,
@@ -1165,7 +1214,9 @@ impl Shared {
                 &operation,
                 &payload,
                 &mut effect,
-            )
+            );
+            drop(guards);
+            settled
         })
         .await?;
         if operation_after == "session.title"
