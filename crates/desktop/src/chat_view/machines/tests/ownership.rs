@@ -67,6 +67,7 @@ async fn the_visible_page_is_clamped_and_only_renders_its_own_chat_controls() {
     local_list(&mut app, rows);
     let visible = labels(&app);
     assert!(visible.contains(&"1 / 3".into()));
+    assert!(!visible.contains(&"Retry".into()));
     assert!(visible.contains(&"Chat 00".into()) && visible.contains(&"Chat 07".into()));
     assert!(!visible.contains(&"Chat 08".into()));
     assert!(!visible.contains(&"No matching chats".into()));
@@ -125,10 +126,14 @@ async fn interrupt_control_requires_the_ready_running_session_and_its_exact_dire
     wrong.directory.push("other");
     app.current = Some(wrong);
     assert!(!labels(&app).contains(&"Stop".into()));
+    let _ = app.machine_event(Event::Stop(owner.clone(), row.id.clone(), 42));
+    assert!(!app.stopping);
     let mut wrong = row.clone();
     wrong.id.push('x');
     app.current = Some(wrong);
     assert!(!labels(&app).contains(&"Stop".into()));
+    let _ = app.machine_event(Event::Stop(owner.clone(), row.id.clone(), 42));
+    assert!(!app.stopping);
     app.current = Some(row.clone());
     app.stopping = true;
     assert!(click_label(app.machine_chats(), "Stop").is_empty());
@@ -301,4 +306,28 @@ async fn local_machine_lists_and_reopens_exclude_roster_and_legacy_bot_chats() {
     row.roster_audience = None;
     row.bot = Some("fixture".into());
     assert!(!personal_chat(&row));
+}
+
+#[tokio::test]
+async fn a_host_scoped_socket_only_accepts_its_selected_profile() {
+    if !in_isolated_profile() {
+        return;
+    }
+    let (mut app, _) = local();
+    let root = app.library.as_ref().unwrap().root().to_owned();
+    let origin = "http://127.0.0.1:1";
+    crate::gateway_oauth::save_stock_fixture_login(&root, origin);
+    let route = remote::Route::remote(&root, origin, "")
+        .unwrap()
+        .for_stock_profile("studio")
+        .unwrap();
+    let conn = app.pooled_gateway(root.clone(), route);
+    app.chat.connection = Some(conn.clone());
+    app.chat.tasks.clear();
+    let owner = Owner::remote(&app, &root, &conn).unwrap();
+    assert!(conn.is_stock());
+    assert_eq!(owner.profile, "studio");
+    let listing = |name: &str| owner.remote_rows(&conn, json!({"profile_name":name,"sessions":[]}));
+    assert!(listing("studio").is_ok());
+    assert!(listing("default").is_err());
 }
