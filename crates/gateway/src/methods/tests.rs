@@ -1,5 +1,6 @@
 use super::*;
 
+mod billing;
 mod browser;
 mod btw;
 mod connectors;

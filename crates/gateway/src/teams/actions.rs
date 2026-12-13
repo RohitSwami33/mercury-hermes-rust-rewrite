@@ -219,6 +219,9 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         | "inbox.list"
         | "inbox.read"
         | "free_tier.status"
+        // Portal account balance reads belong to the account owner, like
+        // the free-tier doors: team members get neither discovery nor access.
+        | "billing.state"
         | "free_tier.provision"
         | "free_tier.ack_notice"
         | "free_tier.challenge_result"

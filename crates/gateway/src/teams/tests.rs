@@ -172,6 +172,14 @@
                 .target,
             Target::UnscopedProfile
         );
+        // Portal account balance reads belong to the account owner, like the
+        // free-tier doors: members get neither discovery nor access.
+        assert_eq!(
+            actions::classify("billing.state", &json!({}))
+                .unwrap()
+                .target,
+            Target::UnscopedProfile
+        );
         // `request.answer` settles prompts by bare id across sessions, so it
         // has no session scope to authorize: members stay refused.
         assert_eq!(

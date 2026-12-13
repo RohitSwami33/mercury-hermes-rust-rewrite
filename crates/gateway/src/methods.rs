@@ -5,6 +5,7 @@ use mercury_engine::{bot_desktop, cron, free_tier::{self, FreeTier}, onboarding:
 
 pub(super) const METHODS: &[&str] = &[
     "agents.list",
+    "billing.state",
     "bot_delivery.list",
     "bot_relay.cancel",
     "bot_relay.deliver",
@@ -1384,6 +1385,7 @@ fn unlink_profile_assets(dir: &Path, asset: &str) -> Result<usize> {
     Ok(removed)
 }
 
+mod billing;
 mod browser;
 mod btw;
 mod connectors;
