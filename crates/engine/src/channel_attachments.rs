@@ -1,4 +1,5 @@
-//! Read access to the opaque attachments of the active channel turn.
+//! Read access to an active channel turn and verified outbound snapshots.
+mod outbound;
 
 use crate::ToolCall;
 use anyhow::{Context, Result, ensure};

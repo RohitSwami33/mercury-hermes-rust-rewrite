@@ -394,6 +394,12 @@ The backend roadmap covers wider shared-host profile routing, history workflows,
 
 Check [native operations](#supported-operations) and the [parity inventory](../../FEATURE_PARITY.md#gateway-contract-inventory) before relying on a stock method or mutation.
 
+## Messaging reply files
+
+A tool-enabled channel can request up to eight workspace files per reply with one `MEDIA:` line per file. Each file must be nonempty and at most 4 MiB. The connection must support attachments. The gateway accepts common UTF-8 reports and tables, PDFs, images, audio and video with supported signatures. It refuses hidden or protected names, links, suspected credentials, unknown formats and files that change during staging.
+
+Workspace `.gitignore` and `.hermesignore` rules apply in that order at each directory. A more specific directory can override parent rules for reachable files. Unreadable or unsupported rules stop staging. The gateway preserves ordinary reply text and reports a refusal once without exposing the local path. A delivery retry reuses the approved snapshot for that connection.
+
 ## Scheduled output
 
 The gateway commits a successful script or agent result to run history before publishing it to the saved channel or profile Inbox. The scheduler can resume publication after restart from that record and reuse its outbox intent or Inbox item by run ID.
