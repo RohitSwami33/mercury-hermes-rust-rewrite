@@ -125,6 +125,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "session.set_hidden" => on(Session, &["archive_session"]),
         "session.workspace.move" => on(Session, &["set_session_cwd"]),
         "session.save" => on(Session, &["view_session"]),
+        "terminal.resize" => on(Session, &["view_session"]),
         "catalog.session.delete" | "session.delete" => on(Session, &["delete_session"]),
         "session.compress" => on(Session, &["compress_session"]),
         "session.rewind.preview" => on(UnscopedProfile, &[]),

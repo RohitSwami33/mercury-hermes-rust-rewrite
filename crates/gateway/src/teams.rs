@@ -1234,6 +1234,7 @@ fn member_session_effect(method: &str, params: &Value) -> bool {
         | "session.set_hidden"
         | "session.workspace.move"
         | "session.save"
+        | "terminal.resize"
         | "session.undo"
         | "catalog.session.set"
         | "catalog.session.move"

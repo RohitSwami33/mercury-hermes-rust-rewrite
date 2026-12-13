@@ -922,6 +922,10 @@ struct Settings {
     /// project workspace, matching upstream's pinned session cwd.
     #[serde(default)]
     cwd_explicit: bool,
+    /// The client column width last recorded by `terminal.resize`, for
+    /// server-side rendering. Absent until a client names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cols: Option<u16>,
     #[serde(default)]
     creation_key: Option<String>,
     #[serde(default)]
@@ -2699,7 +2703,7 @@ impl Shared {
             }
             let model = model.or_else(|| provider.endpoint.as_ref().map(|_| provider.config.model));
             let mut prepared = Settings {
-                source: source.into(), channel_route: None, model, model_endpoint: provider.endpoint, cwd, cwd_explicit: false, creation_key: key.clone(),
+                source: source.into(), channel_route: None, model, model_endpoint: provider.endpoint, cwd, cwd_explicit: false, cols: None, creation_key: key.clone(),
                 creation_fingerprint: Some(fingerprint.clone()), metadata_revision: 0,
                 execution_generation: 0, generation_options: options, memory_binding: None, governed_memory: None, shell_policy: None,
             };
