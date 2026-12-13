@@ -45,6 +45,7 @@ mod roster_sessions;
 mod shell_exec;
 mod workspace_recovery;
 mod transcript_page;
+mod tool_preview;
 mod upload;
 mod webhooks;
 mod terminal;
