@@ -612,7 +612,10 @@ jobs:
   # passed, so a job added here later is required without a settings change. List each new job.
   build-passed:
     name: ${{ github.event_name == 'pull_request' && github.event.label.name != 'run-ci' && 'Idle - ' || '' }}Build passed
-    if: always() && (github.event_name != 'pull_request' || github.event.label.name == 'run-ci')
+    # Still report failed jobs. A cancelled PR must release its concurrency slot.
+    if: >-
+      (github.event_name != 'pull_request' && always()) ||
+      (github.event.label.name == 'run-ci' && !cancelled())
     needs: [lint, build, build-macos, rust-only, bot-screen, mutants]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
