@@ -1,5 +1,6 @@
 use super::*;
 
+mod plugins_manage;
 mod profile;
 
 fn peer(local_native: bool) -> Peer {

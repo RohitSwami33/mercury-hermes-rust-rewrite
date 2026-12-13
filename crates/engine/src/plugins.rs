@@ -31,6 +31,7 @@ pub use provenance::{
 pub(crate) use provenance::PluginAdmission;
 use provenance::require_admitted;
 pub use runtime::{ContributionKind, PluginCommand, PluginContribution, PluginRuntime, PluginStatus, PythonMemory, PythonPlugin};
+pub use updates::merge_config;
 pub(crate) mod contributions;
 
 const PLUGIN_SCHEMA: &str = "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json";
@@ -209,7 +210,7 @@ fn save(root: &Path, list: &[Installed]) -> Result<()> {
 
 /// A plugin ID as the catalog publishes it. Upstream IDs such as `hermes_otel` use underscores, and
 /// an ID is kept exactly: `hermes_otel` and `hermes-otel` are different plugins.
-pub(crate) fn valid_name(name: &str) -> bool {
+pub fn valid_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 64 && !name.contains("--") && !name.contains("..")
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.' | b'_'))
         && name.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
@@ -786,17 +787,7 @@ fn write_sealed_config(
     cleared_secrets: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<()> {
     let next_sealed = sealed_config(root, name, schema, validated, cleared_secrets)?;
-    let before = saved_config(root, name);
-    if !same_effective_config(&before, &next_sealed, schema) {
-        crate::settings::ProfileSettings::invalidate_plugin_memory(root, name)?;
-    }
-    let path = config_path(root, name);
-    fs::create_dir_all(path.parent().context("No data directory")?)?;
-    let temp = tempfile::NamedTempFile::new_in(path.parent().context("No data directory")?)?;
-    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o600))?; }
-    serde_json::to_writer_pretty(temp.as_file(), &next_sealed)?;
-    temp.persist(path)?;
-    Ok(())
+    updates::write_sealed_map(root, name, schema, next_sealed)
 }
 
 /// `values` with the plugin's secrets encrypted. Blank secrets are never persisted; an unreadable
