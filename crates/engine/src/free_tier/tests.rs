@@ -262,3 +262,28 @@ fn waits_are_spoken_not_counted() {
     assert_eq!(friendly_wait(4000.0), "about an hour");
     assert_eq!(friendly_wait(f64::NAN), "a few seconds");
 }
+
+#[test]
+fn reoffer_waits_grow_exactly_with_the_offer_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let tier = FreeTier::at(dir.path(), "http://127.0.0.1:1").unwrap();
+    tier.save(&Guest {
+        token: "anon_fixture".into(),
+        welcome_claim: true,
+        ..Guest::default()
+    })
+    .unwrap();
+    let record = |offers: u64| OfferRecord {
+        first_task_at: 1000.0,
+        last_task_at: 2000.0,
+        offers,
+        last_offered_at: 1500.0,
+    };
+    // First offer: one delay after the first finished task.
+    assert_eq!(tier.offer_due_at(&record(0), TRIAL_OFFER), Some(1180.0));
+    // Reoffers: 1h, then 4h, then 24h (capped), after the last offer.
+    assert_eq!(tier.offer_due_at(&record(1), TRIAL_OFFER), Some(5100.0));
+    assert_eq!(tier.offer_due_at(&record(2), TRIAL_OFFER), Some(15900.0));
+    assert_eq!(tier.offer_due_at(&record(3), TRIAL_OFFER), Some(87900.0));
+    assert_eq!(tier.offer_due_at(&record(9), TRIAL_OFFER), Some(87900.0));
+}

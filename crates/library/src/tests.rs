@@ -1105,3 +1105,51 @@ fn background_session_request_key_lookup_roundtrips() {
         .session_for_request_key("kanban:[\"default\",\"t-1\",8]")
         .is_none());
 }
+
+fn catalog_with_primaries(primaries: usize) -> Catalog {
+    let folders: Vec<_> = (0..primaries)
+        .map(|i| json!({"path": format!("/ws{i}"), "is_primary": true}))
+        .collect();
+    serde_json::from_value(json!({
+        "version": 1,
+        "projects": [{"id": "p1", "name": "P", "path": "/ws0", "folders": folders}],
+        "sessions": [], "selected_project": null, "active_session": null,
+    }))
+    .unwrap()
+}
+
+#[test]
+fn catalog_validation_counts_primary_folders_exactly() {
+    assert!(validate_catalog(&catalog_with_primaries(0)).is_ok());
+    assert!(validate_catalog(&catalog_with_primaries(1)).is_ok());
+    assert!(validate_catalog(&catalog_with_primaries(2)).is_err());
+}
+
+#[test]
+fn default_project_materializes_the_configured_default_directory() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("profile");
+    fs::create_dir_all(&root).unwrap();
+    let workspace = temporary.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let settings = mercury_engine::settings::ProfileSettings {
+        default_directory: Some(workspace.clone()),
+        ..Default::default()
+    };
+    fs::write(
+        root.join("agent-settings.json"),
+        serde_json::to_string(&settings).unwrap(),
+    )
+    .unwrap();
+    let library = Library::open(&root).unwrap();
+    let project = library
+        .default_project()
+        .unwrap()
+        .expect("configured default directory materializes");
+    assert_eq!(project.path, fs::canonicalize(&workspace).unwrap());
+    let again = library
+        .default_project()
+        .unwrap()
+        .expect("still materialized");
+    assert_eq!(again.id, project.id);
+}

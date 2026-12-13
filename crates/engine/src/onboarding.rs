@@ -422,4 +422,22 @@ mod tests {
         assert_eq!(cleared.run_id, None);
         assert_eq!(cleared.run, Some(true), "the due flag is left for the next start");
     }
+
+    #[test]
+    fn quarantine_treats_a_missing_record_as_already_set_aside() {
+        let temp = tempfile::tempdir().unwrap();
+        // Another reader may have set the record aside first: not an error.
+        quarantine(&temp.path().join(FILE)).unwrap();
+        // A present record is moved aside with its bytes preserved.
+        let present = temp.path().join(FILE);
+        fs::write(&present, b"not json").unwrap();
+        quarantine(&present).unwrap();
+        assert!(!present.exists());
+        assert!(temp
+            .path()
+            .read_dir()
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().contains(".corrupt-")));
+    }
 }

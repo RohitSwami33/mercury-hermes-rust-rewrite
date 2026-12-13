@@ -120,9 +120,6 @@ impl Library {
         is_primary: bool,
     ) -> Result<Project> {
         let path = folder_path(path)?;
-        if is_primary {
-            ensure_primary_dir(&path)?;
-        }
         self.with_catalog(true, |catalog| {
             let project = catalog
                 .projects

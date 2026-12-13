@@ -387,3 +387,40 @@ fn creating_a_project_dedupes_by_any_attached_folder_but_add_folder_may_share() 
             .any(|folder| folder.path == fs::canonicalize(&second).unwrap())
     );
 }
+
+#[test]
+fn add_folder_primary_flag_is_exact_and_bad_primary_paths_are_refused() {
+    let temporary = tempfile::tempdir().unwrap();
+    let first = temporary.path().join("first");
+    let second = temporary.path().join("second");
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&second).unwrap();
+    let library = Library::open(temporary.path().join("profile")).unwrap();
+    let project = library.create_project(&first, Some("Site"), false).unwrap();
+
+    // An explicit primary moves the primary path even when one exists.
+    let updated = library.add_folder(&project.id, &second, None, true).unwrap();
+    assert_eq!(updated.primary_path(), fs::canonicalize(&second).unwrap());
+
+    // A file can never be made primary, and the refusal changes nothing.
+    let file = temporary.path().join("a-file");
+    fs::write(&file, b"x").unwrap();
+    assert!(library.add_folder(&project.id, &file, None, true).is_err());
+    assert_eq!(
+        library.projects().unwrap()[0].primary_path(),
+        fs::canonicalize(&second).unwrap()
+    );
+
+    // A non-primary attachment may be lexical (not yet on this machine).
+    let missing = temporary.path().join("elsewhere");
+    let added = library.add_folder(&project.id, &missing, None, false).unwrap();
+    let expected = fs::canonicalize(temporary.path()).unwrap().join("elsewhere");
+    assert!(
+        added
+            .folder_list()
+            .iter()
+            .any(|folder| !folder.is_primary && folder.path == expected),
+        "stored folders: {:?}",
+        added.folder_list()
+    );
+}
