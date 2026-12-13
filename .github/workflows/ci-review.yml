@@ -15,12 +15,12 @@ on:
 permissions: {}
 # Each event rebuilds the whole comment from the API, so only the newest one for a commit matters.
 concurrency:
-  group: ci-review-${{ github.event.workflow_run.display_title == 'Unrelated PR label' && github.run_id || github.event.workflow_run.head_sha }}
+  group: ci-review-${{ github.event.workflow_run.conclusion == 'skipped' && github.run_id || github.event.workflow_run.head_sha }}
   cancel-in-progress: true
 jobs:
   comment:
     name: Update the CI review comment
-    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.display_title != 'Unrelated PR label'
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion != 'skipped'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

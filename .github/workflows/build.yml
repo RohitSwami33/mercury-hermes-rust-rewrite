@@ -1,5 +1,4 @@
 name: Build
-run-name: ${{ github.event_name == 'pull_request' && (github.event.label.name == 'run-ci' && format('CI for PR {0}', github.event.number) || 'Unrelated PR label') || '' }}
 on:
   push:
     branches: [main]
