@@ -362,7 +362,11 @@ Wakeups use the conversation’s durable queue and unattended approval policy. A
 
 After each wakeup a judge reads the reply against the goal's criteria and records evidence, with the wakeup number, for each criterion the reply proves met. The goal completes only when every criterion has evidence. Each criteria edit advances the goal's `revision`. A judgment made against an older revision records nothing, and a wakeup of a replaced goal cannot settle its replacement. Adding a criterion to an achieved goal reopens it with a fresh budget.
 
-The judge can park the goal while the reply waits on a background operation. A parked goal shows its reason and wakes after one minute to one hour. A `blocked` judgment pauses the goal, and so do an interrupted wakeup or one with an unknown outcome; settle its receipt before resuming. The goal pauses after 20 wakeups, and `/goal resume` grants another 20. The criteria, evidence and parked state are saved with the conversation, so every attached client and a restarted gateway see the same goal.
+The judge can park a goal for one minute to one hour while it waits on a background operation. A blocked judgment, an interrupted wakeup or an unknown outcome pauses the goal. Settle any unknown receipt before resuming. The goal pauses after 20 wakeups. At that limit, an explicit `/goal resume` grants another 20.
+
+If the only missing input is an attachment named in the objective and the latest reply, the judge can return `needs_user` with `missing_attachment` set to that exact filename. The private owner checks after 2 minutes, then 5 minutes, then 10 minutes. Each check costs one remaining wakeup. The gateway looks only for a new completed operator turn with that file in this conversation and verifies the stored snapshot. It makes no model or tool call during the check. A successful check lets the next normal wakeup continue with the remaining budget. The file grants no permission and supplies no approval.
+
+`/goal status` shows the blocker, count and time to the next check. The session control goal includes `blocker`, `blocker_checks` and `next_blocker_check_at` in Unix seconds. A restart keeps the count and next deadline. Pausing explicitly, clearing or editing the goal retires outstanding checks. If all three checks miss, or the budget runs out, use `/goal resume` when ready.
 
 ## Persistence and limits
 
