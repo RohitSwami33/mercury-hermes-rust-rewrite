@@ -52,6 +52,7 @@ impl Shared {
                         Some(receipt),
                         None,
                         preceding_rows,
+                        0..1 + view.history.turns[index].entries.len(),
                     )
                     .collect(),
                 );

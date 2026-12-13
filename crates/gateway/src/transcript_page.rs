@@ -125,12 +125,13 @@ pub(super) fn entries<'a>(
     turn: &'a mercury_engine::Turn,
     receipt: Option<&'a Receipt>,
     restored_at: Option<i64>,
+    ordinals: Range<usize>,
 ) -> impl Iterator<Item = (usize, Option<&'a Entry>, Option<f64>)> + 'a {
     let sent = receipt
         .map(|r| r.admitted_ns)
         .filter(|ns| *ns > 0)
         .or(restored_at);
-    (0..=turn.entries.len()).map(move |ordinal| {
+    ordinals.map(move |ordinal| {
         let entry = ordinal.checked_sub(1).map(|index| &turn.entries[index]);
         let timestamp = turn
             .message_times
@@ -179,13 +180,20 @@ pub(super) fn project(
         let restored_at =
             authority.and_then(|authority| authority.restored_times.get(&turn_index).copied());
         let skip = rows.start.saturating_sub(offset);
-        let remaining = rows.len() - messages.len();
-        messages.extend(
-            turn_transcript(history, turn_index, &turn_id, receipt, restored_at, offset)
-                .skip(skip)
-                .take(remaining),
-        );
-        offset += 1 + history.turns[turn_index].entries.len();
+        // Skipping a mapped iterator still constructs its skipped JSON rows.
+        // Select ordinals before looking up timestamps or projecting values.
+        let count = 1 + history.turns[turn_index].entries.len();
+        let ordinals = skip..(rows.end - offset).min(count);
+        messages.extend(turn_transcript(
+            history,
+            turn_index,
+            &turn_id,
+            receipt,
+            restored_at,
+            offset,
+            ordinals,
+        ));
+        offset += count;
         if offset >= rows.end {
             break;
         }

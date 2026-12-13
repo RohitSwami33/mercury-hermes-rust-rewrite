@@ -25,7 +25,8 @@ impl Counts {
         for (index, turn) in history.turns.iter().enumerate() {
             let receipt = receipts.get(&index).copied();
             let restored = authority.restored_times.get(&index).copied();
-            for (_, entry, timestamp) in transcript_page::entries(turn, receipt, restored) {
+            let all = 0..1 + turn.entries.len();
+            for (_, entry, timestamp) in transcript_page::entries(turn, receipt, restored, all) {
                 let role = match entry {
                     None | Some(Entry::User { .. }) => "user",
                     Some(Entry::Assistant { calls, .. }) => {

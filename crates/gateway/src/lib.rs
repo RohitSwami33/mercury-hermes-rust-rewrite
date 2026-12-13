@@ -4308,11 +4308,11 @@ fn transcript(sid: &str, history: &History, authority: Option<&Authority>) -> Ve
 
 fn turn_transcript<'a>(
     history: &'a History, turn_index: usize, turn_id: &'a str, receipt: Option<&'a Receipt>,
-    restored_at: Option<i64>, row_offset: usize,
+    restored_at: Option<i64>, row_offset: usize, ordinals: std::ops::Range<usize>,
 ) -> impl Iterator<Item = Value> + 'a {
     let turn = &history.turns[turn_index];
     let compacted = u8::from(history.active_summary().is_some_and(|summary| turn_index < summary.through));
-    transcript_page::entries(turn, receipt, restored_at).map(move |(ordinal, entry, timestamp)| {
+    transcript_page::entries(turn, receipt, restored_at, ordinals).map(move |(ordinal, entry, timestamp)| {
         #[cfg(test)]
         transcript_page::PROJECTED.set(transcript_page::PROJECTED.get() + 1);
         let mut message = match entry {
