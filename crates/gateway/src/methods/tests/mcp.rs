@@ -657,3 +657,38 @@ fn rollback_identity_requires_the_just_added_url_and_token() {
     let current = vec![entry("doomed", "https://mcp.example/mcp", None)];
     assert!(matches(&current, "doomed", "https://mcp.example/mcp", None));
 }
+
+#[tokio::test]
+async fn write_verbs_refuse_misspelled_names_and_loose_types() {
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = start_gateway(dir.path()).await;
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+    let url = fixture_mcp_server().await;
+
+    // Method spelling is exact: a padded or recased name is not the verb,
+    // so it never reaches the write gate or the handler.
+    for misspelled in ["mcp.servers.add ", "MCP.SERVERS.ADD"] {
+        let refused = shared.dispatch(misspelled, &json!({"name":"files","config":{"url":url}}), &local).await.unwrap_err();
+        assert_eq!(refused.code, -32601, "{misspelled}");
+    }
+
+    // A non-boolean enabled flag is refused instead of defaulting on.
+    let enabled = call("mcp.servers.add", json!({"name":"files","config":{"url":url,"enabled":"no"}})).await.unwrap_err();
+    assert_eq!(enabled.code, 4063, "{enabled:?}");
+    assert!(mercury_engine::connector::servers(dir.path()).unwrap().iter().all(|server| server.name != "files"));
+
+    // The contract profile field is string-or-null on every write verb.
+    for (method, params) in [
+        ("mcp.servers.add", json!({"name":"files","profile":7,"config":{"url":url}})),
+        ("mcp.servers.remove", json!({"name":"files","profile":7})),
+        ("mcp.servers.set_api_key", json!({"name":"files","profile":7,"value":"x"})),
+        ("mcp.servers.oauth.callback", json!({"name":"files","profile":7,"session_id":"s","code":"c","state":"t"})),
+        ("mcp.servers.oauth.cancel", json!({"name":"files","profile":7,"session_id":"s"})),
+    ] {
+        let refused = call(method, params).await.unwrap_err();
+        assert_eq!(refused.code, -32602, "{method}: {refused:?}");
+        assert_eq!(refused.message, "profile must be a string", "{method}");
+    }
+}

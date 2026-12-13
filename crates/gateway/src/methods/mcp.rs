@@ -74,6 +74,7 @@ pub(super) fn catalog() -> Value {
 }
 
 pub(super) async fn add(root: PathBuf, params: &Value) -> RpcResult {
+    let _profile = optional_string(params, "profile")?;
     let name = mcp_store::validate_name(required_string(params, "name")?)
         .map_err(|error| invalid_config(error.to_string()))?;
     let preset = optional_string(params, "preset")?.unwrap_or_default().trim().to_owned();
@@ -170,7 +171,11 @@ pub(super) async fn add(root: PathBuf, params: &Value) -> RpcResult {
         return Err(RpcError::new(4090, "already_exists", format!("server '{name}' already exists")));
     }
 
-    let enabled = config["enabled"].as_bool().unwrap_or(true);
+    let enabled = match &config["enabled"] {
+        Value::Null => true,
+        Value::Bool(enabled) => *enabled,
+        _ => return Err(invalid_config("config.enabled must be a boolean")),
+    };
     let entry = blocking({
         let root = root.clone();
         let name = name.clone();
@@ -235,6 +240,7 @@ pub(super) async fn add(root: PathBuf, params: &Value) -> RpcResult {
 }
 
 pub(super) async fn remove(root: PathBuf, params: &Value) -> RpcResult {
+    let _profile = optional_string(params, "profile")?;
     let name = required_string(params, "name")?.trim().to_owned();
     if name.is_empty() {
         return Err(RpcError::invalid("name is required"));
@@ -256,6 +262,7 @@ pub(super) async fn remove(root: PathBuf, params: &Value) -> RpcResult {
 }
 
 pub(super) async fn set_api_key(root: PathBuf, params: &Value) -> RpcResult {
+    let _profile = optional_string(params, "profile")?;
     let name = required_string(params, "name")?.trim().to_owned();
     if name.is_empty() {
         return Err(RpcError::invalid("name is required"));
@@ -352,6 +359,7 @@ pub(super) async fn oauth_callback(
     root: PathBuf,
     params: &Value,
 ) -> RpcResult {
+    let _profile = optional_string(params, "profile")?;
     let name = oauth_name(params)?;
     let session_id = oauth_session(params)?;
     let relayed = |key: &str| -> Result<Option<String>, RpcError> {
@@ -378,6 +386,7 @@ pub(super) async fn oauth_callback(
 /// `mcp.servers.oauth.cancel`: abandon one flow. Idempotent for finished
 /// flows and never unpersists an authorized token.
 pub(super) async fn oauth_cancel(flows: std::sync::Arc<mcp_oauth::Flows>, params: &Value) -> RpcResult {
+    let _profile = optional_string(params, "profile")?;
     let name = oauth_name(params)?;
     let session_id = oauth_session(params)?;
     let outcome = flows.cancel(&session_id, &name);
