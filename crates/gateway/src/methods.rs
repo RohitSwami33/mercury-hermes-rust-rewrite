@@ -43,6 +43,9 @@ pub(super) const METHODS: &[&str] = &[
     "mcp.servers.list",
     "model.options",
     "onboarding.state",
+    "pet.cancel",
+    "pet.generate",
+    "pet.hatch",
     "plugins.list",
     "profiles.configure",
     "profiles.create",
@@ -114,6 +117,10 @@ const PRIVATE: &[&str] = &[
     "free_tier.provision", "free_tier.ack_notice", "free_tier.challenge_result",
     "display.install", "display.lease.acquire", "display.lease.release", "display.start", "display.stop", "display.thumbnail",
     "skill.protect", "skill.review.approve", "skill.review.get", "skill.review.list", "skill.review.reject", "skill.rollback",
+    // `pet.generate` / `pet.hatch` spend the account's image credits
+    // and `pet.hatch` installs under the profile home; `pet.cancel`
+    // fences that credit-spending work. All three are owner-only.
+    "pet.cancel", "pet.generate", "pet.hatch",
 ];
 
 /// Settings keys a member peer may read, mirroring the `config.show` member filter.
@@ -1314,6 +1321,7 @@ fn unlink_profile_assets(dir: &Path, asset: &str) -> Result<usize> {
 }
 
 mod dispatch;
+mod pet_generate;
 
 /// One `cron.manage` list row, shared with the native cron methods.
 fn cron_job_row(job: &cron::Job) -> Value {

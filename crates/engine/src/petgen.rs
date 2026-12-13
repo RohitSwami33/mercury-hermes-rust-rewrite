@@ -65,6 +65,30 @@ pub fn row_prompt(state: &str, count: u32, concept: &str, style: &str) -> String
 // ---------------------------------------------------------------- image model
 /// One image from an image-capable chat model, optionally grounded on `reference` (PNG bytes).
 pub async fn generate_image(config: &Config, model: &str, prompt: &str, reference: Option<&[u8]>) -> Result<Vec<u8>> {
+    Ok(generate_image_linked(config, model, prompt, reference).await?.1)
+}
+
+/// Fixed internal message for a generated image that exceeds the
+/// download cap. Callers that surface errors map this (and every other
+/// substrate failure) to their own fixed text; the cap itself is the
+/// only information this carries.
+pub const IMAGE_TOO_LARGE_MESSAGE: &str = "the generated image exceeds the size cap";
+
+/// Like [`generate_image`], but also keeps the remote link when the model
+/// answers with an `https://` image URL instead of inline bytes: the
+/// gateway's `image.generate` hands that URL back as `image` and falls
+/// back to it when the inline data URL would exceed the caller's cap.
+/// The download cap is the substrate attachment maximum, preserving the
+/// pet-generation callers' behaviour.
+pub async fn generate_image_linked(config: &Config, model: &str, prompt: &str, reference: Option<&[u8]>) -> Result<(Option<String>, Vec<u8>)> {
+    generate_image_linked_capped(config, model, prompt, reference, crate::MAX_ATTACHMENT_BYTES).await
+}
+
+/// [`generate_image_linked`] with an explicit hard download cap: a
+/// remote image is streamed in chunks and refused as soon as the cap
+/// would be exceeded, instead of buffering the whole body first. Inline
+/// data-URL bytes over the cap refuse the same way.
+pub async fn generate_image_linked_capped(config: &Config, model: &str, prompt: &str, reference: Option<&[u8]>, cap: u64) -> Result<(Option<String>, Vec<u8>)> {
     let mut content = vec![json!({"type":"text","text":prompt})];
     if let Some(png) = reference {
         content.push(json!({"type":"image_url","image_url":{"url":format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png))}}));
@@ -75,7 +99,11 @@ pub async fn generate_image(config: &Config, model: &str, prompt: &str, referenc
     if !config.api_key.trim().is_empty() { request = request.bearer_auth(config.api_key.trim()); }
     let response = request.send().await.context("Could not reach the image model")?;
     let status = response.status();
-    let body: Value = response.json().await.unwrap_or(Value::Null);
+    let body: Value = match read_capped_json(response, cap).await {
+        Ok(value) => value,
+        Err(error) if status.is_success() => return Err(error),
+        Err(_) => Value::Null,
+    };
     if !status.is_success() {
         let detail = body.pointer("/error/message").and_then(Value::as_str).map(str::to_owned).unwrap_or_else(|| body.to_string().chars().take(300).collect());
         bail!("The image model refused the request (HTTP {status}): {detail}");
@@ -84,9 +112,49 @@ pub async fn generate_image(config: &Config, model: &str, prompt: &str, referenc
     let url = message["images"].as_array().and_then(|i| i.first()).and_then(|i| i.pointer("/image_url/url").and_then(Value::as_str))
         .or_else(|| message["content"].as_array().and_then(|parts| parts.iter().find_map(|p| p.pointer("/image_url/url").and_then(Value::as_str))))
         .context("The image model returned no image (it may have declined the prompt)")?;
-    if let Some(data) = url.split_once("base64,").map(|(_, d)| d) { return Ok(base64::engine::general_purpose::STANDARD.decode(data.trim())?); }
+    if let Some(data) = url.split_once("base64,").map(|(_, d)| d) {
+        let bytes = base64::engine::general_purpose::STANDARD.decode(data.trim())?;
+        ensure!(bytes.len() as u64 <= cap, IMAGE_TOO_LARGE_MESSAGE);
+        return Ok((None, bytes));
+    }
     ensure!(url.starts_with("https://"), "The image model returned an unusable image link");
-    Ok(client.get(url).send().await?.error_for_status()?.bytes().await?.to_vec())
+    Ok((Some(url.to_owned()), download_image_capped(&client, url, cap).await?))
+}
+
+/// Read one provider JSON body under a hard cap instead of buffering
+/// it whole: an inline base64 image can legitimately reach about 4/3
+/// of the image cap plus envelope, so the body bound is twice the
+/// image cap plus 1 MiB of slack. Oversize refuses with
+/// [`IMAGE_TOO_LARGE_MESSAGE`]; unparseable bodies read as
+/// `Value::Null`, matching the previous whole-body parse fallback.
+async fn read_capped_json(mut response: reqwest::Response, cap: u64) -> Result<Value> {
+    let limit = cap.saturating_mul(2).saturating_add(1024 * 1024);
+    if response.content_length().is_some_and(|len| len > limit) {
+        bail!(IMAGE_TOO_LARGE_MESSAGE);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(bytes.len() as u64 + chunk.len() as u64 <= limit, IMAGE_TOO_LARGE_MESSAGE);
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+/// Stream one remote image with a hard cap: the announced length (when
+/// the server sends one) or the running chunk total crossing `cap`
+/// refuses with [`IMAGE_TOO_LARGE_MESSAGE`] before the excess is
+/// buffered.
+async fn download_image_capped(client: &reqwest::Client, url: &str, cap: u64) -> Result<Vec<u8>> {
+    let mut response = client.get(url).send().await?.error_for_status()?;
+    if response.content_length().is_some_and(|length| length > cap) {
+        bail!(IMAGE_TOO_LARGE_MESSAGE);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(bytes.len() as u64 + chunk.len() as u64 <= cap, IMAGE_TOO_LARGE_MESSAGE);
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 /// Resolve the user's Nous Portal sign-in into a chat endpoint for image models.
@@ -217,13 +285,37 @@ pub fn png(img: &RgbaImage) -> Vec<u8> {
     out.into_inner()
 }
 
+/// Fixed internal message when a caller cancels generation. Gateway
+/// handlers map it (and every other substrate failure) to their own
+/// fixed text; it carries no provider detail.
+pub const CANCELLED_MESSAGE: &str = "Pet generation was cancelled";
+
 /// Four candidate base looks (transparent PNGs), drawn in parallel.
 pub async fn drafts(config: &Config, model: &str, concept: &str, style: &str, n: usize) -> Result<Vec<Vec<u8>>> {
+    drafts_cancelable(config, model, concept, style, n, None, &tokio_util::sync::CancellationToken::new()).await
+}
+
+/// [`drafts`] with an optional reference image grounding every look and
+/// cooperative cancellation: cancelling `cancel` abandons the in-flight
+/// model calls and fails with [`CANCELLED_MESSAGE`] instead of returning
+/// partial drafts. With a reference and no concept text, the concept is
+/// the character in the reference image itself.
+pub async fn drafts_cancelable(config: &Config, model: &str, concept: &str, style: &str, n: usize, reference: Option<&[u8]>, cancel: &tokio_util::sync::CancellationToken) -> Result<Vec<Vec<u8>>> {
+    ensure!(!cancel.is_cancelled(), CANCELLED_MESSAGE);
+    let concept = if concept.trim().is_empty() && reference.is_some() { "the character in the attached reference image, recreated faithfully" } else { concept };
     let jobs = (0..n).map(|i| {
         let prompt = base_prompt(concept, style, VARIATIONS[i % VARIATIONS.len()]);
-        async move { let bytes = generate_image(config, model, &prompt, None).await?; let img = keyed(&bytes)?; let (l, t, r, b) = bbox(&img, 0, img.width()).context("empty draft")?; Ok::<_, anyhow::Error>(png(&imageops::crop_imm(&img, l, t, r - l, b - t).to_image())) }
+        async move {
+            let bytes = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => bail!(CANCELLED_MESSAGE),
+                bytes = generate_image(config, model, &prompt, reference) => bytes?,
+            };
+            let img = keyed(&bytes)?; let (l, t, r, b) = bbox(&img, 0, img.width()).context("empty draft")?; Ok::<_, anyhow::Error>(png(&imageops::crop_imm(&img, l, t, r - l, b - t).to_image()))
+        }
     });
     let results = futures_util::future::join_all(jobs).await;
+    ensure!(!cancel.is_cancelled(), CANCELLED_MESSAGE);
     let mut out = vec![];
     let mut last = None;
     for r in results { match r { Ok(p) => out.push(p), Err(e) => last = Some(e) } }
@@ -233,6 +325,14 @@ pub async fn drafts(config: &Config, model: &str, concept: &str, style: &str, n:
 
 /// Hatch the chosen base into a full sheet. `progress(done, total)` reports rows.
 pub async fn hatch(config: &Config, model: &str, base_png: &[u8], concept: &str, style: &str, progress: impl Fn(usize, usize) + Send + Sync) -> Result<RgbaImage> {
+    hatch_cancelable(config, model, base_png, concept, style, &tokio_util::sync::CancellationToken::new(), progress).await
+}
+
+/// [`hatch`] with cooperative cancellation: cancelling `cancel`
+/// abandons the in-flight row calls and fails with
+/// [`CANCELLED_MESSAGE`] instead of composing a partial sheet.
+pub async fn hatch_cancelable(config: &Config, model: &str, base_png: &[u8], concept: &str, style: &str, cancel: &tokio_util::sync::CancellationToken, progress: impl Fn(usize, usize) + Send + Sync) -> Result<RgbaImage> {
+    ensure!(!cancel.is_cancelled(), CANCELLED_MESSAGE);
     let base = image::load_from_memory(base_png)?.to_rgba8();
     // A flat magenta backdrop grounds the rows in the same chroma key.
     let mut grounded = RgbaImage::from_pixel(base.width() + 80, base.height() + 80, Rgba([255, 0, 255, 255]));
@@ -245,10 +345,21 @@ pub async fn hatch(config: &Config, model: &str, base_png: &[u8], concept: &str,
     let jobs = generated.iter().map(|&(state, row, count)| {
         let (reference, semaphore, done, progress) = (&reference, &semaphore, &done, &progress);
         async move {
-            let _permit = semaphore.acquire().await;
+            let _permit = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                permit = semaphore.acquire() => permit.ok(),
+            };
             let mut result = None;
             for _attempt in 0..2 {
-                let Ok(bytes) = generate_image(config, model, &row_prompt(state, count, concept, style), Some(reference)).await else { continue };
+                if cancel.is_cancelled() { break; }
+                let prompt = row_prompt(state, count, concept, style);
+                let bytes = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    bytes = generate_image(config, model, &prompt, Some(reference)) => bytes,
+                };
+                let Ok(bytes) = bytes else { continue };
                 if let Ok(frames) = keyed(&bytes).and_then(|strip| slice(&strip, count)) { result = Some((row, frames)); break; }
             }
             progress(done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1, total);
@@ -260,6 +371,7 @@ pub async fn hatch(config: &Config, model: &str, base_png: &[u8], concept: &str,
     for (state, result) in futures_util::future::join_all(jobs).await {
         if let Some((row, frames)) = result { filled.push(state); rows.push((row, frames)); }
     }
+    ensure!(!cancel.is_cancelled(), CANCELLED_MESSAGE);
     if let Some((_, right)) = rows.iter().find(|(r, _)| *r == 1).cloned() {
         rows.push((2, right.iter().map(imageops::flip_horizontal).collect()));
         filled.push("running-left");
@@ -285,6 +397,51 @@ mod tests {
         let config = Config { base_url: format!("http://{}", listener.local_addr().unwrap()), ..Default::default() };
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         assert_eq!(generate_image(&config, "model", "draw a pet", None).await.unwrap(), b"\x89PNG");
+    }
+
+    #[tokio::test]
+    async fn linked_generation_keeps_inline_bytes_without_a_url() {
+        use axum::{Json, Router, routing::post};
+        let app = Router::new().route("/chat/completions", post(|| async {
+            Json(json!({"choices":[{"message":{"content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw=="}}]}}]}))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = Config { base_url: format!("http://{}", listener.local_addr().unwrap()), ..Default::default() };
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        assert_eq!(generate_image_linked(&config, "model", "draw a pet", None).await.unwrap(), (None, b"\x89PNG".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn capped_download_streams_under_the_cap_and_refuses_over_it() {
+        use axum::{Router, routing::get};
+        let app = Router::new()
+            .route("/small", get(|| async { b"tiny-image".to_vec() }))
+            .route("/big", get(|| async { vec![7u8; 4096] }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        assert_eq!(download_image_capped(&client, &format!("{base}/small"), 64).await.unwrap(), b"tiny-image");
+        let refused = download_image_capped(&client, &format!("{base}/big"), 64).await.unwrap_err();
+        assert_eq!(refused.to_string(), IMAGE_TOO_LARGE_MESSAGE);
+    }
+
+    #[tokio::test]
+    async fn capped_generation_refuses_inline_bytes_over_the_cap() {
+        use axum::{Json, Router, routing::post};
+        use base64::Engine as _;
+        let inline = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(vec![9u8; 128]));
+        let app = Router::new().route("/chat/completions", post(move || {
+            let inline = inline.clone();
+            async move { Json(json!({"choices":[{"message":{"images":[{"image_url":{"url":inline}}]}}]})) }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = Config { base_url: format!("http://{}", listener.local_addr().unwrap()), ..Default::default() };
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let refused = generate_image_linked_capped(&config, "model", "draw a pet", None, 16).await.unwrap_err();
+        assert_eq!(refused.to_string(), IMAGE_TOO_LARGE_MESSAGE);
+        // The uncapped wrapper keeps the substrate-maximum behaviour.
+        assert_eq!(generate_image_linked(&config, "model", "draw a pet", None).await.unwrap().1.len(), 128);
     }
 
     #[test]
@@ -322,6 +479,57 @@ mod tests {
         assert_eq!(poses.len(), 5, "the wide run splits into three poses");
         assert!(poses.iter().all(|f| f.height() == 100), "only one band of poses is kept");
         assert!(base_prompt("a fox", "auto", "").contains("a fox") && row_prompt("waving", 4, "a fox", "pixel").contains("4 animation frames"));
+    }
+}
+
+#[cfg(test)]
+mod cancelable {
+    use super::*;
+    use axum::{Json, Router, routing::post};
+    use std::sync::{Arc, Mutex};
+
+    fn blob_png() -> Vec<u8> {
+        let mut img = RgbaImage::from_pixel(200, 200, Rgba([255, 0, 255, 255]));
+        for y in 50..150 { for x in 60..140 { img.put_pixel(x, y, Rgba([20, 40, 200, 255])); } }
+        png(&img)
+    }
+
+    #[tokio::test]
+    async fn precancelled_drafts_and_hatch_fail_without_network() {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        cancel.cancel();
+        // Unreachable endpoint: the cancelled error, not a connect error,
+        // proves the token short-circuits before any request.
+        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), ..Default::default() };
+        let err = drafts_cancelable(&config, "model", "a fox", "auto", 1, None, &cancel).await.unwrap_err();
+        assert_eq!(err.to_string(), CANCELLED_MESSAGE);
+        let err = hatch_cancelable(&config, "model", &blob_png(), "a fox", "auto", &cancel, |_, _| {}).await.unwrap_err();
+        assert_eq!(err.to_string(), CANCELLED_MESSAGE);
+    }
+
+    #[tokio::test]
+    async fn reference_grounded_drafts_send_the_reference_image() {
+        let seen: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(vec![]));
+        let seen2 = seen.clone();
+        let payload = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(blob_png()));
+        type SeenState = Arc<(Arc<Mutex<Vec<bool>>>, String)>;
+        let app = Router::new().route("/chat/completions", post(|axum::extract::State(state): axum::extract::State<SeenState>, Json(body): Json<Value>| async move {
+            let has_image = body.pointer("/messages/0/content").and_then(Value::as_array)
+                .is_some_and(|parts| parts.iter().any(|p| p["type"] == "image_url"));
+            state.0.lock().unwrap().push(has_image);
+            Json(json!({"choices":[{"message":{"images":[{"image_url":{"url":state.1}}]}}]}))
+        })).with_state(Arc::new((seen.clone(), payload)) as SeenState);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = Config { base_url: format!("http://{}", listener.local_addr().unwrap()), ..Default::default() };
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let out = drafts_cancelable(&config, "model", "", "auto", 2, Some(&blob_png()), &cancel).await.unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(*seen2.lock().unwrap(), vec![true, true], "reference sent with every draft");
+        // Without a reference no image part is sent (the desktop behaviour).
+        seen2.lock().unwrap().clear();
+        drafts_cancelable(&config, "model", "a fox", "auto", 1, None, &cancel).await.unwrap();
+        assert_eq!(*seen2.lock().unwrap(), vec![false]);
     }
 }
 

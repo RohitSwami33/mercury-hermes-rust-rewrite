@@ -568,6 +568,7 @@ impl Gateway {
             admitted_operations: tokio_util::task::TaskTracker::new(),
             readiness: readiness::Readiness::new(),
             sessions: Mutex::new(HashMap::new()),
+            pet_gen: Mutex::new(HashMap::new()),
             bot_lifecycle_locks: Mutex::new(HashMap::new()),
             tickets: auth::Tickets::default(),
             auth,
@@ -758,6 +759,30 @@ struct ListFilter {
     scoped_sessions: Option<std::collections::BTreeSet<String>>,
 }
 
+/// One in-flight or completed `pet.generate` awaiting `pet.hatch`:
+/// the draft PNGs plus the concept, style, and provider resolution they
+/// were drawn with, and the current operation's cancel handle
+/// (replaced when hatch starts, so `pet.cancel` always fences the work
+/// running now). Expired and surplus records are evicted under the caps
+/// in `methods::pet_generate`.
+struct PetGenRecord {
+    drafts: Vec<Vec<u8>>,
+    concept: String,
+    style: String,
+    provider: Option<String>,
+    config: Config,
+    model: String,
+    created_at: Instant,
+    cancel: CancellationToken,
+    hatch_cancel_token: Option<String>,
+    /// True while a generate or hatch operation owns this record: a
+    /// second hatch is refused, and purge/eviction skip the record.
+    in_flight: bool,
+    /// Identity of the hatch that claimed `in_flight` (0 when none);
+    /// only that hatch clears the mark and unfences on exit.
+    hatch_owner: u64,
+}
+
 struct Shared {
     authority_epoch: u64,
     hosted_rooms: bool,
@@ -785,6 +810,9 @@ struct Shared {
     admitted_operations: tokio_util::task::TaskTracker,
     readiness: readiness::Readiness,
     sessions: Mutex<HashMap<String, Arc<LiveSession>>>,
+    /// `pet.generate` tokens awaiting `pet.hatch` (capped + expiring,
+    /// see `PetGenRecord`).
+    pet_gen: Mutex<HashMap<String, PetGenRecord>>,
     bot_lifecycle_locks: Mutex<HashMap<String, Arc<RwLock<()>>>>,
     tickets: auth::Tickets,
     auth: auth::Auth,

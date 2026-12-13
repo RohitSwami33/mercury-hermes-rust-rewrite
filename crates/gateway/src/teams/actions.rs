@@ -206,6 +206,10 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         | "bot_relay.reply"
         | "bot_relay.roster.sync"
         | "bot_relay.settle" => on(UnscopedProfile, &[]),
+        // pet.generate/hatch spend image credits (hatch also installs
+        // under the profile home) and pet.cancel fences that work, so
+        // all three classify the same way and stay PRIVATE-gated.
+        "pet.cancel" | "pet.generate" | "pet.hatch" => on(UnscopedProfile, &[]),
         "insights.get" | "usage.bars" => on(Profile, &["view_gateway_diagnostics"]),
         "setup.status" => on(Profile, &["view_setup"]),
         "verification.status" => on(Profile, &["view_setup"]),
@@ -298,6 +302,17 @@ pub fn stock_adapter_operation(operation: &str) -> Result<Operation, Classificat
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn pet_generation_verbs_classify_unscoped() {
+        for method in ["pet.cancel", "pet.generate", "pet.hatch"] {
+            assert_eq!(
+                classify(method, &json!({})).unwrap(),
+                Operation { target: Target::UnscopedProfile, actions: &[] },
+                "{method}"
+            );
+        }
+    }
 
     #[test]
     fn mutations_require_every_supplied_effect() {
