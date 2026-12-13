@@ -145,6 +145,7 @@ pub(super) const METHODS: &[&str] = &[
     "skill.review.list",
     "skill.review.reject",
     "skill.rollback",
+    "skills.manage",
     "skills.reload",
     "spawn_tree.list",
     "spawn_tree.load",
@@ -1413,6 +1414,7 @@ mod onboarding;
 mod pets;
 mod plugins_manage;
 mod projects;
+mod skills_manage;
 mod small_verbs;
 
 #[cfg(test)]

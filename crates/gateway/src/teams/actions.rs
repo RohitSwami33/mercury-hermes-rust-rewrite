@@ -367,6 +367,22 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "reload.env" => on(Profile, &["reload_env"]),
         "reload.mcp" => on(Profile, &["reload_mcp"]),
         "skills.reload" => on(Profile, &["reload_skills"]),
+        // Reads mirror `plugins.manage` discovery and stay off
+        // `member_profile_read` like it, so members neither discover nor
+        // call them; the sole write (`install`) needs the private local
+        // client in dispatch (owner-only), so members are denied every
+        // action here. Classification matches the exact action string,
+        // like the dispatch gate and the handler.
+        "skills.manage" => match params.get("action") {
+            None | Some(Value::Null) => on(Profile, &["discover_skills"]),
+            Some(action) => match action.as_str() {
+                Some("list" | "search" | "browse" | "inspect") => {
+                    on(Profile, &["discover_skills"])
+                }
+                Some("install") => on(Profile, &["manage_skills"]),
+                _ => return Err(UnknownAction),
+            },
+        },
         "memory.provider.set" => on(Profile, &["set_memory_provider"]),
         "plugins.memory.sync" => on(Profile, &["sync_memory"]),
         "plugins.memory.archive_search" | "plugins.memory.source_read" => on(Session, &["view_session"]),
@@ -670,5 +686,24 @@ mod tests {
             classify("plugins.manage", &json!({"action":false})),
             Err(ClassificationError::UnknownAction)
         );
+    }
+
+    #[test]
+    fn skills_manage_reads_discover_and_install_manages() {
+        for params in [json!({}), json!({"action":null}), json!({"action":"list"}), json!({"action":"search"}), json!({"action":"browse"}), json!({"action":"inspect"})] {
+            let classified = classify("skills.manage", &params).unwrap();
+            assert_eq!(classified.target, Target::Profile, "{params}");
+            assert_eq!(classified.actions, &["discover_skills"], "{params}");
+        }
+        let classified = classify("skills.manage", &json!({"action":"install"})).unwrap();
+        assert_eq!(classified.target, Target::Profile);
+        assert_eq!(classified.actions, &["manage_skills"]);
+        for params in [json!({"action":"explode"}), json!({"action":false}), json!({"action":" install"}), json!({"action":""})] {
+            assert_eq!(
+                classify("skills.manage", &params),
+                Err(ClassificationError::UnknownAction),
+                "{params}"
+            );
+        }
     }
 }

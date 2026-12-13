@@ -357,6 +357,8 @@ impl Shared {
                     "toggle" | "install" | "install_desktop" | "remove_desktop" | "update" | "remove"
                         | "settings" | "update_all" | "auto_update"
                 ))
+            || (method == "skills.manage"
+                && params["action"].as_str().unwrap_or("list") == "install")
             || matches!(method, "cron.submit" | "cron.cancel" | "kanban.run" | "image.attach" | "image.generate" | "image.render")
             || (method == "cron.recover"
                 && params.get("job_id").is_none_or(|value| value.is_null())
@@ -948,6 +950,7 @@ impl Shared {
                     .flat_map(|(plugin, _)| plugin.servers.iter()).filter(|kind| *kind != "python").collect::<Vec<_>>()}))
             }
             "plugins.manage" => self.rpc_plugins_manage(params).await,
+            "skills.manage" => self.rpc_skills_manage(params).await,
             "mcp.servers.list" => {
                 let mut servers = Vec::new();
                 let root = library.root().to_owned();

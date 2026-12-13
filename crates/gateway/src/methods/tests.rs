@@ -14,6 +14,7 @@ mod onboarding;
 mod pets;
 mod plugins_manage;
 mod profile;
+mod skills_manage;
 mod request_answer;
 mod small_verbs;
 mod stored_sessions;
