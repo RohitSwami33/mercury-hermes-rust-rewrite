@@ -99,17 +99,22 @@ INSERT INTO search_messages(conversation, turn_index, message_index, role, body)
 pub(crate) fn install(db: &mut Connection) -> Result<()> {
     crate::db::ensure_extension(db, "search_messages", SCHEMA)
 }
-fn terms(text: &str) -> Vec<String> {
+fn terms(text: &str) -> Vec<&str> {
     // Keep combining sequences intact for the index's tokenizer.
     text.split(|c: char| !c.is_alphanumeric() && !is_combining_mark(c) && c != '_')
         .filter(|s| s.chars().any(|c| c.is_alphanumeric() || c == '_'))
-        .map(|s| format!("\"{}\"", s.replace('"', "\"\"")))
         .collect()
 }
 
+fn is_han(c: char) -> bool {
+    matches!(c, '〇' | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}'
+        | '\u{20000}'..='\u{2fa1f}' | '\u{30000}'..='\u{3347f}')
+}
+
+const SNIPPET_LIMIT: usize = 240;
+
 fn bounded_snippet(db: &Connection, rowid: i64, query: &str, snippet: String) -> rusqlite::Result<String> {
-    const LIMIT: usize = 240;
-    if snippet.chars().count() <= LIMIT {
+    if snippet.chars().count() <= SNIPPET_LIMIT {
         return Ok(snippet);
     }
 
@@ -128,24 +133,26 @@ fn bounded_snippet(db: &Connection, rowid: i64, query: &str, snippet: String) ->
     drop(snippet);
     let (before, rest) = marked.split_once(&marker).ok_or(rusqlite::Error::InvalidQuery)?;
     let (matched, rest) = rest.split_once(&marker).ok_or(rusqlite::Error::InvalidQuery)?;
-    let match_len = matched.chars().take(LIMIT).count();
-    if match_len > LIMIT - 2 {
-        return Ok(matched.chars().take(LIMIT).collect());
+    let characters = before.chars().chain(matched.chars()).chain(rest.split(&marker).flat_map(str::chars));
+    Ok(excerpt(characters, before.chars().count(), matched.chars().take(SNIPPET_LIMIT).count()))
+}
+
+fn excerpt(characters: impl Iterator<Item = char>, match_start: usize, match_len: usize) -> String {
+    if match_len > SNIPPET_LIMIT - 2 {
+        return characters.skip(match_start).take(match_len.min(SNIPPET_LIMIT)).collect();
     }
-    let match_start = before.chars().count();
-    let padding = (LIMIT - 2 - match_len) / 2;
+    let padding = (SNIPPET_LIMIT - 2 - match_len) / 2;
     let start = match_start.saturating_sub(padding);
-    let mut characters = before.chars().chain(matched.chars())
-        .chain(rest.split(&marker).flat_map(str::chars)).skip(start);
+    let mut characters = characters.skip(start);
     let mut snippet = String::new();
     if start > 0 {
         snippet.push('…');
     }
-    snippet.extend(characters.by_ref().take(LIMIT - 2));
+    snippet.extend(characters.by_ref().take(SNIPPET_LIMIT - 2));
     if characters.next().is_some() {
         snippet.push('…');
     }
-    Ok(snippet)
+    snippet
 }
 
 fn ids(session_ids: &[String]) -> Result<String> {
@@ -179,8 +186,33 @@ pub fn search(root: &Path, session_ids: &[String], query: &Query) -> Result<Page
     };
     let roles = query.roles.clone();
     let roles = serde_json::to_string(&roles.iter().map(|r| r.name()).collect::<Vec<_>>())?;
-    let text = terms(&query.text).join(" AND ");
-    let mut statement = db.prepare("SELECT m.conversation, m.turn_index, m.message_index, m.role, snippet(search_fts, 0, '', '', '…', 16), m.id FROM search_fts JOIN search_messages m ON m.id = search_fts.rowid JOIN json_each(?2) allowed ON allowed.value = m.conversation WHERE search_fts MATCH ?1 AND m.role IN (SELECT value FROM json_each(?3)) ORDER BY CAST(allowed.key AS INTEGER), m.turn_index DESC, m.message_index ASC LIMIT ?4 OFFSET ?5")?;
+    let mut words = terms(&query.text);
+    // FTS5 indexes unspaced runs such as 我住在北京 and 北京API as one token.
+    // For Han queries require every literal substring, centering the first Han term.
+    let han = words.iter().position(|word| word.chars().any(is_han));
+    let (text, columns, source, predicate) = if let Some(anchor) = han {
+        words.swap(0, anchor);
+        (
+            serde_json::to_string(&words)?.to_ascii_lowercase(),
+            "m.body, instr(lower(m.body), ?1 ->> 0) - 1",
+            "search_messages m",
+            "NOT EXISTS (SELECT 1 FROM json_each(?1) term WHERE instr(lower(m.body), term.value) = 0)",
+        )
+    } else {
+        (
+            words.iter().map(|word| format!("\"{word}\"")).collect::<Vec<_>>().join(" AND "),
+            "snippet(search_fts, 0, '', '', '…', 16), m.id",
+            "search_fts JOIN search_messages m ON m.id = search_fts.rowid",
+            "search_fts MATCH ?1",
+        )
+    };
+    let mut statement = db.prepare(&format!(
+        "SELECT m.conversation, m.turn_index, m.message_index, m.role, {columns}
+         FROM {source} JOIN json_each(?2) allowed ON allowed.value = m.conversation
+         WHERE {predicate} AND m.role IN (SELECT value FROM json_each(?3))
+         ORDER BY CAST(allowed.key AS INTEGER), m.turn_index DESC, m.message_index ASC
+         LIMIT ?4 OFFSET ?5"
+    ))?;
     let mut hits = statement
         .query_map(
             params![
@@ -207,7 +239,16 @@ pub fn search(root: &Path, session_ids: &[String], query: &Query) -> Result<Page
                         "assistant" => Role::Assistant,
                         _ => Role::Tool,
                     },
-                    snippet: bounded_snippet(&db, r.get(5)?, &text, r.get(4)?)?,
+                    snippet: if han.is_some() {
+                        let body: String = r.get(4)?;
+                        if body.chars().take(SNIPPET_LIMIT + 1).count() <= SNIPPET_LIMIT {
+                            body
+                        } else {
+                            excerpt(body.chars(), index(5)?, words[0].chars().count())
+                        }
+                    } else {
+                        bounded_snippet(&db, r.get(5)?, &text, r.get(4)?)?
+                    },
                 })
             },
         )?
@@ -293,6 +334,57 @@ mod tests {
             status: Status::Complete,
         }).collect();
         crate::create_conversation(&dir, &history).unwrap();
+    }
+
+    #[test]
+    fn han_substrings_and_mixed_terms_are_literal() {
+        let root = tempfile::tempdir().unwrap();
+        save_prompts(root.path(), [
+            "我住在北京，开发API_v2工具。",
+            "這是臺灣的繁體中文，開發APIxv2工具。",
+            "请查看北京API文档。",
+        ].map(str::to_owned).to_vec());
+        let ids = vec!["a".into()];
+        for (text, count) in [
+            ("京", 2), ("北京", 2), ("灣", 1), ("繁體", 1), ("臺灣，中文！", 1),
+            ("api 北京", 2), ("北京api", 1), ("API_v2，开发", 1), ("API_v2，開發", 0),
+            ("北京 OR 臺灣", 0), ("北京，繁體", 0),
+        ] {
+            let page = search(root.path(), &ids, &query(text)).unwrap();
+            assert_eq!(page.hits.len(), count, "{text}");
+        }
+        assert!(query("，。！？").validate().is_err());
+    }
+
+    #[test]
+    fn han_search_filters_before_paging_and_centers_unicode_excerpts() {
+        let root = tempfile::tempdir().unwrap();
+        let db = crate::db::open(root.path()).unwrap();
+        db.execute_batch(r#"
+            INSERT INTO conversations (id, format) VALUES ('sessions/a', 1), ('sessions/b', 1);
+            INSERT INTO turns VALUES ('sessions/b', 0, '{"prompt":"北京"}');
+            INSERT INTO turns VALUES ('sessions/a', 0, '{"prompt":"去北京"}');
+            INSERT INTO turns VALUES ('sessions/a', 2, '{"prompt":"其他","context":"北京","entries":[{"role":"assistant","text":"在北京"}]}');
+        "#).unwrap();
+        let prompt = format!("{}🙂\u{1f}北京\u{1e}𠮷{}", "前".repeat(300), "後".repeat(300));
+        db.execute(
+            "INSERT INTO turns VALUES ('sessions/a', 1, ?1)",
+            [serde_json::json!({"prompt": prompt}).to_string()],
+        ).unwrap();
+        drop(db);
+        let ids = vec!["a".into()];
+        let mut q = Query { roles: vec![Role::User], limit: 1, ..query("北京") };
+        let page = search(root.path(), &ids, &q).unwrap();
+        assert_eq!(page.hits.len(), 1);
+        let hit = &page.hits[0];
+        assert_eq!((hit.session_id.as_str(), hit.turn_index), ("a", 1));
+        assert_eq!(hit.snippet, format!("…{}🙂\u{1f}北京\u{1e}𠮷{}…", "前".repeat(116), "後".repeat(116)));
+        assert_eq!(page.next_offset, Some(1));
+        q.offset = 1;
+        let page = search(root.path(), &ids, &q).unwrap();
+        assert_eq!(page.hits[0].snippet, "去北京");
+        assert_eq!(page.next_offset, None);
+        assert!(search(root.path(), &[], &query("北京")).unwrap().hits.is_empty());
     }
 
     #[test]

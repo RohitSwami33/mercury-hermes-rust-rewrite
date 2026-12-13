@@ -2,6 +2,7 @@
 //! The skills catalog is the published snapshot (`docs/api/skills.json`, ~104k rows),
 //! decoded off the UI thread on first open. Installing, removing and switching a skill
 //! writes the profile's skill library, which the agent reads on its next tool call.
+use crate::i18n::tr;
 use super::{Mercury, Message, ui};
 use crate::appearance::text;
 use mercury_engine::{connector, skill_catalog::{self, Entry}, tools, settings::ProfileSettings};
@@ -19,7 +20,7 @@ pub(super) enum Page { #[default] Skills, Plugins, Connectors, Toolsets }
 pub(super) enum Sort { #[default] Featured, Name, Installed }
 impl std::fmt::Display for Sort {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self { Sort::Featured => "Featured", Sort::Name => "Alphabetical", Sort::Installed => "Installed first" })
+        f.write_str(match self { Sort::Featured => tr("Featured"), Sort::Name => tr("Alphabetical"), Sort::Installed => tr("Installed first") })
     }
 }
 
@@ -58,7 +59,7 @@ pub(super) enum Action {
 pub(super) struct Facet { pub value: Option<String>, label: String }
 impl std::fmt::Display for Facet { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.label) } }
 fn all(label: &str) -> Facet { Facet { value: None, label: label.into() } }
-fn facet(value: &str, count: usize) -> Facet { Facet { value: Some(value.into()), label: format!("{value} · {count}") } }
+fn facet(value: &str, count: usize) -> Facet { Facet { value: Some(value.into()), label: format!("{} · {count}", tr(value)) } }
 
 const PAGE: usize = 60;
 const SHELF: usize = 6;
@@ -123,7 +124,7 @@ pub(super) fn open(app: &mut Mercury) -> Task<Message> {
         state.warlock_manual = false;
     }
     if let Some(root) = &root {
-        match skill_catalog::status(root) { Ok(status) => state.status = status, Err(e) => state.error = Some(format!("Could not read installed skills: {e:#}")) }
+        match skill_catalog::status(root) { Ok(status) => state.status = status, Err(e) => state.error = Some(crate::tr_format!("Could not read installed skills: {e:#}", "无法读取已安装的技能。{e:#}", "無法讀取已安裝的技能。{e:#}")) }
         match connector::summary(root) {
             Ok(info) => { state.has_token = info.has_token; state.environment = info.environment; state.saved_url.clone_from(&info.url); state.url = info.url; }
             Err(e) => state.error = Some(e.to_string()),
@@ -188,7 +189,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
                 if let Some(conn)=status_conn {return Task::perform(async move{conn.request("commands.catalog",json!({})).await},|r|Message::Capability(Action::RuntimePlugins(r)));}
             }
         }
-        Action::RuntimePlugins(result)=>match result{Ok(value)=>{state.gateway_plugins=value["plugin_status"].as_array().cloned().unwrap_or_default();return super::slash::refresh(app);},Err(error)=>state.error=Some(format!("Could not refresh plugin status: {error}"))},
+        Action::RuntimePlugins(result)=>match result{Ok(value)=>{state.gateway_plugins=value["plugin_status"].as_array().cloned().unwrap_or_default();return super::slash::refresh(app);},Err(error)=>state.error=Some(crate::tr_format!("Could not refresh plugin status: {error}", "无法刷新插件状态。{error}", "無法重新整理外掛程式狀態。{error}"))},
         Action::Search(s) => { state.search = s; reset_paging(state); }
         Action::Loaded(result) => {
             state.loading = false;
@@ -203,9 +204,9 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
                     let official = sources.iter().filter(|(s, _)| skill_catalog::is_official(s)).map(|(_, n)| n).sum();
                     state.sources = std::iter::once(all("All sources")).chain(std::iter::once(facet("Official", official)))
                         .chain(sources.iter().map(|(s, n)| facet(s, *n))).collect();
-                    state.categories = std::iter::once(all("All categories")).chain(categories.iter().map(|(c, n)| facet(c, *n))).collect();
+                    state.categories = std::iter::once(all(tr("All categories"))).chain(categories.iter().map(|(c, n)| facet(c, *n))).collect();
                 }
-                Err(e) => state.error = Some(format!("Could not load the skills catalog: {e}")),
+                Err(e) => state.error = Some(crate::tr_format!("Could not load the skills catalog: {e}", "无法加载技能目录。{e}", "無法載入技能目錄。{e}")),
             }
         }
         Action::Source(f) => { state.source = f.value; reset_paging(state); }
@@ -235,9 +236,9 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             state.installing.remove(&id);
             let name = id.rsplit('/').next().unwrap_or(&id).to_owned();
             match result {
-                Ok(status) => { state.status = status; state.notice = Some(format!("Installed {name}. Mercury can use it in your next message."));
+                Ok(status) => { state.status = status; state.notice = Some(crate::tr_format!("Installed {name}. Mercury can use it in your next message.", "已安装 {name}。Mercury 可在下一条消息中使用它。", "已安裝 {name}。Mercury 可在下一則訊息中使用它。"));
                     if state.detail.as_deref() == Some(id.as_str()) { state.document = root.as_ref().and_then(|r| skill_catalog::document(r, &id).ok().flatten()); } }
-                Err(e) => state.error = Some(format!("Could not install {name}: {e}")),
+                Err(e) => state.error = Some(crate::tr_format!("Could not install {name}: {e}", "无法安装 {name}。{e}", "無法安裝 {name}。{e}")),
             }
         }
         Action::Enable(id, on) => {
@@ -288,7 +289,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
                     }
                     state.plugin_clear_secrets.clear();
                     state.error = None;
-                    state.notice = Some("Plugin settings saved. They apply from the next message.".into());
+                    state.notice = Some(tr("Plugin settings saved. They apply from the next message.").into());
                     return refresh_runtime_plugins(app);
                 }
                 Err(e) => { state.notice = None; state.error = Some(format!("{e:#}")); }
@@ -297,7 +298,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         Action::PluginSignIn(name) => {
             let Some(root) = root else { return Task::none() };
             if !state.plugin_busy.insert(name.clone()) { return Task::none(); }
-            state.notice = Some("Finish signing in in your browser…".into()); state.error = None;
+            state.notice = Some(tr("Finish signing in in your browser…").into()); state.error = None;
             let target = name.clone();
             return Task::perform(async move {
                 mercury_engine::plugins::sign_in(&root, &target, |url: &str| { let _ = super::open_url(url); }).await.map_err(|e| format!("{e:#}"))
@@ -305,7 +306,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         }
         Action::PluginSignedIn(name, result) => {
             state.plugin_busy.remove(&name);
-            match result { Ok(n) => { state.notice = Some(format!("Signed in to {n} server{}.", if n == 1 { "" } else { "s" })); state.error = None; } Err(e) => { state.notice = None; state.error = Some(e); } }
+            match result { Ok(n) => { state.notice = Some(crate::tr_format!("Signed in to {n} server{}.", "已登录 {n} 台服务器{}。", "已登入 {n} 臺伺服器{}。", crate::i18n::plural(n))); state.error = None; } Err(e) => { state.notice = None; state.error = Some(e); } }
         }
         Action::PluginReview(name) => {
             let Some(plugin) = state.plugin_catalog.iter().find(|p| p.name == name) else { return Task::none() };
@@ -346,13 +347,13 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
                 Recheck::Moved(plugin) => {
                     state.plugin_review = Some(PluginReview::new(plugin.clone()));
                     state.error = None;
-                    state.notice = Some(format!("The catalog changed {} while you were reviewing it. Review the current entry before installing.", display(plugin)));
+                    state.notice = Some(crate::tr_format!("The catalog changed {} while you were reviewing it. Review the current entry before installing.", "审阅期间，目录中的 {} 已更改。请在安装前查看最新内容。", "審閱期間，目錄中的 {} 已更改。請在安裝前查看最新內容。", display(plugin)));
                     return Task::none();
                 }
                 Recheck::Withdrawn => {
                     state.plugin_review = None;
                     state.notice = None;
-                    state.error = Some(format!("{name} is no longer offered by the plugin catalog, so nothing was installed."));
+                    state.error = Some(crate::tr_format!("{name} is no longer offered by the plugin catalog, so nothing was installed.", "插件目录已不再提供 {name}，未安装任何内容。", "外掛程式目錄已不再提供 {name}，未安裝任何內容。"));
                     return Task::none();
                 }
             };
@@ -360,13 +361,13 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             let prepared = prepared.clone();
             state.plugin_review = None;
             state.plugin_busy.insert(name.clone());
-            state.error = None; state.notice = Some(format!("Installing {}…", display(plugin)));
+            state.error = None; state.notice = Some(crate::tr_format!("Installing {}…", "正在安装 {}…", "正在安裝 {}…", display(plugin)));
             return Task::perform(async move {
                 tokio::task::spawn_blocking(move || prepared.install(&root).map(|p| {
-                    let parts = [(!p.servers.is_empty()).then(|| format!("{} MCP server{}", p.servers.len(), if p.servers.len() == 1 { "" } else { "s" })),
-                        (!p.skills.is_empty()).then(|| format!("{} skill{}", p.skills.len(), if p.skills.len() == 1 { "" } else { "s" }))];
+                    let parts = [(!p.servers.is_empty()).then(|| crate::tr_format!("{} MCP server{}", "{} 台 MCP 服务器{}", "{} 臺 MCP 伺服器{}", p.servers.len(), crate::i18n::plural(p.servers.len()))),
+                        (!p.skills.is_empty()).then(|| crate::tr_format!("{} skill{}", "{} 项技能{}", "{} 項技能{}", p.skills.len(), crate::i18n::plural(p.skills.len())))];
                     let parts: Vec<String> = parts.into_iter().flatten().collect();
-                    format!("Installed {} at {}{}", p.title, &p.sha[..8], if parts.is_empty() { String::new() } else { format!(" · {}", parts.join(" · ")) })
+                    crate::tr_format!("Installed {} at {}{}", "已将 {} 安装到 {}{}", "已將 {} 安裝到 {}{}", p.title, &p.sha[..8], if parts.is_empty() { String::new() } else { format!(" · {}", parts.join(" · ")) })
                 }).map_err(|e| format!("{e:#}"))).await.unwrap_or_else(|e| Err(e.to_string()))
             }, move |result| pressed(Action::PluginInstalled(name.clone(), result)));
         }
@@ -380,7 +381,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         Action::PluginsCheck => {
             let Some(root) = root else { return Task::none() };
             if state.plugin_checking { return Task::none(); }
-            state.plugin_checking = true; state.error = None; state.notice = Some("Checking for plugin updates…".into());
+            state.plugin_checking = true; state.error = None; state.notice = Some(tr("Checking for plugin updates…").into());
             return Task::perform(async move { mercury_engine::plugins::updates::run(&root).await.map_err(|e| format!("{e:#}")) },
                 |result| pressed(Action::PluginsChecked(result)));
         }
@@ -388,7 +389,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             state.plugin_checking = false;
             match result {
                 Ok(status) => {
-                    state.notice = Some(mercury_engine::plugins::updates::summary(&status.outcomes).unwrap_or_else(|| "Every installed plugin is up to date.".into()));
+                    state.notice = Some(mercury_engine::plugins::updates::summary(&status.outcomes).unwrap_or_else(|| tr("Every installed plugin is up to date.").into()));
                     let updated = status.outcomes.iter().any(|o| matches!(o, mercury_engine::plugins::updates::Outcome::Updated { .. }));
                     if let Some(root) = &root { load_plugins(state, root); }
                     if updated { return refresh_runtime_plugins(app); }
@@ -413,11 +414,11 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         Action::PluginRemove(name) => {
             let Some(root) = root else { return Task::none() };
             if !state.plugin_busy.insert(name.clone()) { return Task::none(); }
-            state.error = None; state.notice = Some("Removing the plugin…".into());
+            state.error = None; state.notice = Some(tr("Removing the plugin…").into());
             let removed = name.clone();
             // Windows may have to wait for the plugin to stop.
             return Task::perform(async move {
-                tokio::task::spawn_blocking(move || mercury_engine::plugins::uninstall(&root, &removed).map(|()| "Plugin removed.".to_owned()).map_err(|e| format!("{e:#}"))).await.unwrap_or_else(|e| Err(e.to_string()))
+                tokio::task::spawn_blocking(move || mercury_engine::plugins::uninstall(&root, &removed).map(|()| tr("Plugin removed.").to_owned()).map_err(|e| format!("{e:#}"))).await.unwrap_or_else(|e| Err(e.to_string()))
             }, move |result| pressed(Action::PluginInstalled(name.clone(), result)));
         }
         #[cfg(feature = "warlock")]
@@ -463,7 +464,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             let url = if clear { "" } else { &state.url };
             match connector::save(&root, url, &state.token, clear) {
                 Ok(info) => { state.saved_url.clone_from(&info.url); state.url = info.url; state.token.clear(); state.environment = info.environment; state.has_token = info.has_token; state.tools.clear(); state.error = None;
-                    state.notice = Some(if clear { "Disconnected the MCP server.".into() } else { "MCP server settings saved.".into() }); }
+                    state.notice = Some(if clear { tr("Disconnected the MCP server.").into() } else { tr("MCP server settings saved.").into() }); }
                 Err(e) => state.error = Some(e.to_string()),
             }
             state.revision = state.revision.wrapping_add(1); state.busy = false;
@@ -489,7 +490,7 @@ fn featured() -> Vec<&'static Entry> {
 }
 fn installed(state: &State, e: &Entry) -> bool { state.status.installed.contains(&e.id) }
 fn enabled(state: &State, e: &Entry) -> bool { installed(state, e) && !state.status.disabled.contains(&e.id) }
-fn source_label(source: &str) -> &str { match source { "built-in" => "Built-in", "optional" => "Official", other => other } }
+fn source_label(source: &str) -> &str { match source { "built-in" => tr("Built-in"), "optional" => tr("Official"), other => other } }
 
 /// Discover view = no search, no facet. Anything else is a flat filtered grid.
 fn narrowed(state: &State) -> bool {
@@ -521,7 +522,7 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     // The Tools page lists toolsets, so its badge counts the toolsets that are switched on.
     let saved = serde_json::to_value(&app.profile_settings.saved).unwrap_or_default();
     let tools_count = TOOLSETS.iter().filter(|(key, _, _)| saved[*key].as_bool().unwrap_or(false)).count();
-    let pages = [(Page::Skills, "Skills", Some(skills_count)), (Page::Plugins, "Plugins", None), (Page::Connectors, "Connectors", None), (Page::Toolsets, "Tools", Some(tools_count))];
+    let pages = [(Page::Skills, tr("Skills"), Some(skills_count)), (Page::Plugins, tr("Plugins"), None), (Page::Connectors, tr("Connectors"), None), (Page::Toolsets, tr("Tools"), Some(tools_count))];
     let mut tabs = row![].spacing(4).align_y(Alignment::Center);
     for (page, name, meta) in pages {
         let active = state.page == page;
@@ -536,7 +537,7 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     let tabs: Element<'_, Message> = if app.artwork.is_some() {
         super::portal_shell::page_tabs(pages.iter().map(|(page, name, meta)| (*name, meta.map(|n| n.to_string()), Some(pressed(Action::Show(*page))), state.page == *page)).collect(), app.dark)
     } else { tabs.into() };
-    let mut body = column![text("Capabilities").size(40).font(crate::appearance::DISPLAY_FONT).line_height(1.1), tabs].spacing(20);
+    let mut body = column![text(tr("Capabilities")).size(40).font(crate::appearance::DISPLAY_FONT).line_height(1.1), tabs].spacing(20);
     if let Some(err) = &state.error { body = body.push(banner(err, p.accent, p)); }
     if let Some(note) = &state.notice { body = body.push(banner(note, p.muted, p)); }
     body = body.push(match state.page {
@@ -566,11 +567,11 @@ fn skills(app: &Mercury) -> Element<'_, Message> {
     if let Some(id) = &state.detail { return detail(app, id); }
     if review::is_open(app) { return review::detail(app); }
     let all_on = !state.status.installed.is_empty() && state.status.disabled.is_empty();
-    let bulk = row![text("All").size(12).color(p.muted), toggler(all_on).size(15).on_toggle(|on| pressed(Action::EnableAll(on)))].spacing(6).align_y(Alignment::Center);
-    let mut col = column![search_bar("Search skills…", &state.search, p, bulk.into())].spacing(14);
+    let bulk = row![text(tr("All")).size(12).color(p.muted), toggler(all_on).size(15).on_toggle(|on| pressed(Action::EnableAll(on)))].spacing(6).align_y(Alignment::Center);
+    let mut col = column![search_bar(tr("Search skills…"), &state.search, p, bulk.into())].spacing(14);
     if let Some(shelf) = review::shelf(app) { col = col.push(shelf); }
     if !state.loaded {
-        return col.push(container(text(if state.loading { "Loading the skills catalog…" } else { "The skills catalog is unavailable." }).size(13).color(p.muted)).padding(30).center_x(Fill)).into();
+        return col.push(container(text(if state.loading { tr("Loading the skills catalog…") } else { tr("The skills catalog is unavailable.") }).size(13).color(p.muted)).padding(30).center_x(Fill)).into();
     }
     let sort_options = [Sort::Featured, Sort::Name, Sort::Installed];
     let selected_source = state.sources.iter().find(|f| f.value.as_deref() == state.source.as_deref() || (f.value.is_none() && state.source.is_none())).cloned();
@@ -578,7 +579,7 @@ fn skills(app: &Mercury) -> Element<'_, Message> {
     let filters = row![
         pick_list(state.sources.clone(), selected_source, |f| pressed(Action::Source(f))).text_size(12).padding([5, 9]),
         pick_list(state.categories.clone(), selected_category, |f| pressed(Action::Category(f))).text_size(12).padding([5, 9]),
-        row![toggler(state.installed_only).size(15).on_toggle(|on| pressed(Action::InstalledOnly(on))), text("Installed").size(12)].spacing(6).align_y(Alignment::Center),
+        row![toggler(state.installed_only).size(15).on_toggle(|on| pressed(Action::InstalledOnly(on))), text(tr("Installed")).size(12)].spacing(6).align_y(Alignment::Center),
         Space::new().width(Fill),
         pick_list(sort_options, Some(state.sort), |s| pressed(Action::SortBy(s))).text_size(12).padding([5, 9]),
     ].spacing(10).align_y(Alignment::Center);
@@ -586,21 +587,21 @@ fn skills(app: &Mercury) -> Element<'_, Message> {
     if narrowed(state) {
         let rows = filtered(state);
         if rows.is_empty() {
-            return col.push(column![text("No skills match").size(15), text("Try another search or clear the filters.").size(12).color(p.muted),
-                button(text("Clear filters").size(12)).on_press(pressed(Action::ClearFilters))].spacing(8).align_x(Alignment::Center).width(Fill).padding(30)).into();
+            return col.push(column![text(tr("No skills match")).size(15), text(tr("Try another search or clear the filters.")).size(12).color(p.muted),
+                button(text(tr("Clear filters")).size(12)).on_press(pressed(Action::ClearFilters))].spacing(8).align_x(Alignment::Center).width(Fill).padding(30)).into();
         }
-        col = col.push(text(format!("{} skills", fmt_count(rows.len()))).size(12).color(p.muted));
+        col = col.push(text(crate::tr_format!("{} skills", "{} 项技能", "{} 項技能", fmt_count(rows.len()))).size(12).color(p.muted));
         col = col.push(grid(app, rows.iter().take(state.limit).copied().collect()));
-        if rows.len() > state.limit { col = col.push(container(button(text("More").size(12)).on_press(pressed(Action::More)).style(ui::quiet_button)).center_x(Fill)); }
+        if rows.len() > state.limit { col = col.push(container(button(text(tr("More")).size(12)).on_press(pressed(Action::More)).style(ui::quiet_button)).center_x(Fill)); }
         return col.into();
     }
     // Discover: featured carousel, project skills, installed, then official shelves.
     let picks = featured();
     if !picks.is_empty() {
-        col = col.push(text("Discover Skills").size(17).font(ui::medium())).push(hero(app, picks[state.hero % picks.len()], picks.len()));
+        col = col.push(text(tr("Discover Skills")).size(17).font(ui::medium())).push(hero(app, picks[state.hero % picks.len()], picks.len()));
     }
     if !state.local.is_empty() {
-        let mut list = column![section("In this project", "Skills found in the open project folder.", None, p)].spacing(8);
+        let mut list = column![section(tr("In this project"), tr("Skills found in the open project folder."), None, p)].spacing(8);
         for skill in &state.local {
             list = list.push(container(column![text(skill["name"].as_str().unwrap_or_default().to_owned()).size(14).font(ui::medium()),
                 text(skill["description"].as_str().unwrap_or_default().to_owned()).size(12).color(p.muted)].spacing(3)).padding(12).width(Fill)
@@ -610,7 +611,7 @@ fn skills(app: &Mercury) -> Element<'_, Message> {
     }
     let installed_rows: Vec<&Entry> = skill_catalog::entries().iter().filter(|e| installed(state, e) && e.featured == 0).collect();
     if !installed_rows.is_empty() {
-        col = col.push(section("Installed", "Skills Mercury can use now. Switch one off to hide it from the agent.", Some(Action::InstalledOnly(true)), p))
+        col = col.push(section(tr("Installed"), tr("Skills Mercury can use now. Switch one off to hide it from the agent."), Some(Action::InstalledOnly(true)), p))
             .push(grid(app, installed_rows.into_iter().take(SHELF).collect()));
     }
     let mut shelves: Vec<(&str, Vec<&Entry>)> = Vec::new();
@@ -620,10 +621,10 @@ fn skills(app: &Mercury) -> Element<'_, Message> {
     shelves.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
     for (category, items) in shelves.into_iter().take(6) {
         let facet = Facet { value: Some(category.to_owned()), label: category.to_owned() };
-        col = col.push(section(category, &format!("Official skills for {}.", category.to_lowercase()), Some(Action::Category(facet)), p))
+        col = col.push(section(category, &crate::tr_format!("Official skills for {}.", "适用于 {} 的官方技能。", "適用於 {} 的官方技能。", category.to_lowercase()), Some(Action::Category(facet)), p))
             .push(grid(app, items.into_iter().take(SHELF).collect()));
     }
-    col = col.push(container(button(text(format!("Browse all {} skills", fmt_count(skill_catalog::entries().len()))).size(13)).padding([8, 14])
+    col = col.push(container(button(text(crate::tr_format!("Browse all {} skills", "浏览全部 {} 项技能", "瀏覽全部 {} 項技能", fmt_count(skill_catalog::entries().len()))).size(13)).padding([8, 14])
         .on_press(pressed(Action::SortBy(Sort::Name)))).center_x(Fill));
     col.into()
 }
@@ -637,7 +638,7 @@ fn fmt_count(n: usize) -> String {
 fn section<'a>(title: &str, blurb: &str, see_all: Option<Action>, p: ui::Palette) -> Element<'a, Message> {
     let mut head = row![column![text(title.to_owned()).size(16).font(ui::medium()), text(blurb.to_owned()).size(12).color(p.muted)].spacing(2), Space::new().width(Fill)].align_y(Alignment::End);
     if let Some(action) = see_all {
-        head = head.push(button(row![text("See all").size(12).color(p.accent), ui::icon("chevron-right", 11, p.accent)].spacing(3).align_y(Alignment::Center))
+        head = head.push(button(row![text(tr("See all")).size(12).color(p.accent), ui::icon("chevron-right", 11, p.accent)].spacing(3).align_y(Alignment::Center))
             .on_press(pressed(action)).style(ui::quiet_button));
     }
     container(head).padding(iced::Padding { top: 10.0, ..Default::default() }).into()
@@ -654,10 +655,10 @@ fn hero(app: &Mercury, entry: &'static Entry, count: usize) -> Element<'static, 
             .add_stop(0.0, Color { a: 0.78, ..Color::BLACK }).add_stop(0.65, Color::TRANSPARENT)))), ..Default::default() });
     let action: Element<'static, Message> = install_control(state, entry, true, p);
     let info = column![
-        text("FEATURED").size(10).font(ui::medium()).color(Color { a: 0.8, ..Color::WHITE }),
+        text(tr("FEATURED")).size(10).font(ui::medium()).color(Color { a: 0.8, ..Color::WHITE }),
         text(entry.name.clone()).size(26).font(ui::medium()).color(Color::WHITE),
         text(clip(&entry.description, 140)).size(13).color(Color { a: 0.9, ..Color::WHITE }),
-        row![action, button(text("Details").size(12).color(Color::WHITE)).padding([5, 12]).on_press(pressed(Action::Open(entry.id.clone())))
+        row![action, button(text(tr("Details")).size(12).color(Color::WHITE)).padding([5, 12]).on_press(pressed(Action::Open(entry.id.clone())))
             .style(|_, _| button::Style { background: Some(Color { a: 0.18, ..Color::WHITE }.into()), text_color: Color::WHITE, border: Border { radius: 6.0.into(), ..Default::default() }, ..Default::default() })].spacing(8),
     ].spacing(6).max_width(520);
     let arrow = |glyph: &'static str, step: isize| button(ui::icon(glyph, 14, Color::WHITE)).padding(6).on_press(pressed(Action::Hero(step)))
@@ -682,15 +683,15 @@ fn clip(value: &str, max: usize) -> String {
 fn install_control(state: &State, entry: &'static Entry, prominent: bool, p: ui::Palette) -> Element<'static, Message> {
     if installed(state, entry) {
         let on = enabled(state, entry); let id = entry.id.clone();
-        return row![text(if on { "On" } else { "Off" }).size(11).color(if prominent { Color::WHITE } else { p.muted }),
+        return row![text(if on { tr("On") } else { tr("Off") }).size(11).color(if prominent { Color::WHITE } else { p.muted }),
             toggler(on).size(15).on_toggle(move |v| pressed(Action::Enable(id.clone(), v)))].spacing(5).align_y(Alignment::Center).into();
     }
-    if state.installing.contains(&entry.id) { return text("Installing…").size(12).color(if prominent { Color::WHITE } else { p.muted }).into(); }
+    if state.installing.contains(&entry.id) { return text(tr("Installing…")).size(12).color(if prominent { Color::WHITE } else { p.muted }).into(); }
     if !skill_catalog::can_install(&entry.id) {
-        return button(row![text("Get").size(12), ui::icon("link-external", 11, p.accent)].spacing(4)).padding([4, 10])
+        return button(row![text(tr("Get")).size(12), ui::icon("link-external", 11, p.accent)].spacing(4)).padding([4, 10])
             .on_press_maybe((!entry.docs.is_empty()).then(|| Message::Link(entry.docs.clone()))).style(ui::quiet_button).into();
     }
-    button(row![ui::icon("add", 12, Color::WHITE), text("Install").size(12).color(Color::WHITE)].spacing(4).align_y(Alignment::Center)).padding([4, 10])
+    button(row![ui::icon("add", 12, Color::WHITE), text(tr("Install")).size(12).color(Color::WHITE)].spacing(4).align_y(Alignment::Center)).padding([4, 10])
         .on_press(pressed(Action::Install(entry.id.clone())))
         .style(move |_, status| button::Style { background: Some(Color { a: if status == button::Status::Hovered { 0.85 } else { 1.0 }, ..p.accent }.into()),
             text_color: Color::WHITE, border: Border { radius: 6.0.into(), ..Default::default() }, ..Default::default() }).into()
@@ -726,28 +727,28 @@ fn grid(app: &Mercury, entries: Vec<&'static Entry>) -> Element<'static, Message
 
 fn detail<'a>(app: &'a Mercury, id: &'a str) -> Element<'a, Message> {
     let state = &app.capabilities; let p = ui::palette(app.dark);
-    let back = button(row![ui::icon("chevron-left", 12, p.muted), text("Skills").size(12).color(p.muted)].spacing(4).align_y(Alignment::Center))
+    let back = button(row![ui::icon("chevron-left", 12, p.muted), text(tr("Skills")).size(12).color(p.muted)].spacing(4).align_y(Alignment::Center))
         .on_press(pressed(Action::CloseDetail)).style(ui::quiet_button);
     let Some(entry) = skill_catalog::entries().iter().find(|e| e.id == id) else {
-        return column![back, text("This skill is no longer in the catalog.").size(13)].spacing(12).into();
+        return column![back, text(tr("This skill is no longer in the catalog.")).size(13)].spacing(12).into();
     };
     let mut meta = column![].spacing(4);
-    for (label, value) in [("Source", source_label(&entry.source).to_owned()), ("Category", entry.category.clone()), ("Author", entry.author.clone()),
-        ("Version", entry.version.clone()), ("Platforms", entry.platforms.join(", "))] {
+    for (label, value) in [(tr("Source"), source_label(&entry.source).to_owned()), (tr("Category"), entry.category.clone()), (tr("Author"), entry.author.clone()),
+        (tr("Version"), entry.version.clone()), (tr("Platforms"), entry.platforms.join(", "))] {
         if !value.is_empty() { meta = meta.push(row![text(label).size(12).color(p.muted).width(90), text(value).size(12)]); }
     }
     let mut actions = row![install_control(state, entry, false, p)].spacing(8).align_y(Alignment::Center);
     if installed(state, entry) && entry.source != "built-in" {
-        actions = actions.push(button(text("Remove").size(12)).padding([4, 10]).on_press(pressed(Action::Remove(entry.id.clone()))).style(ui::quiet_button));
+        actions = actions.push(button(text(tr("Remove")).size(12)).padding([4, 10]).on_press(pressed(Action::Remove(entry.id.clone()))).style(ui::quiet_button));
     }
     if !entry.docs.is_empty() {
-        actions = actions.push(button(row![text("Documentation").size(12).color(p.accent), ui::icon("link-external", 11, p.accent)].spacing(4))
+        actions = actions.push(button(row![text(tr("Documentation")).size(12).color(p.accent), ui::icon("link-external", 11, p.accent)].spacing(4))
             .on_press(Message::Link(entry.docs.clone())).style(ui::quiet_button));
     }
     let doc: Element<'a, Message> = match &state.document {
         Some(doc) => container(text(doc.as_str()).size(12).font(iced::Font::MONOSPACE)).padding(14).width(Fill)
             .style(move |_| ui::panel(p.secondary, 8.0, Some(p.border))).into(),
-        None => text(if installed(state, entry) { "The skill document is not stored locally." } else { "Install this skill to read its full instructions here." }).size(12).color(p.muted).into(),
+        None => text(if installed(state, entry) { tr("The skill document is not stored locally.") } else { tr("Install this skill to read its full instructions here.") }).size(12).color(p.muted).into(),
     };
     let mut col = column![back];
     if let Some(art) = artwork(entry) { col = col.push(container(image(art).content_fit(ContentFit::Fill).width(Fill).height(220)).clip(true)
@@ -796,21 +797,21 @@ fn plugin_review<'a>(app: &'a Mercury, review: &'a PluginReview) -> Element<'a, 
     let source = if plugin.entry.subdir.is_empty() { plugin.entry.repo.clone() } else { format!("{} · {}", plugin.entry.repo, plugin.entry.subdir) };
     let mut body = column![
         text(display(plugin)).size(18).font(ui::medium()),
-        text(format!("Revision {}", plugin.entry.sha)).size(12).color(p.muted),
+        text(crate::tr_format!("Revision {}", "修订版 {}", "修訂版 {}", plugin.entry.sha)).size(12).color(p.muted),
         text(source).size(12).color(p.muted),
     ].spacing(8);
-    if !plugin.platforms.is_empty() { body = body.push(text(format!("Runs on {}", plugin.platforms.join(", "))).size(12).color(p.muted)); }
-    body = body.push(text(if plugin.description.trim().is_empty() { "The catalog gives no description for this plugin.".to_owned() } else { plugin.description.clone() }).size(13));
+    if !plugin.platforms.is_empty() { body = body.push(text(crate::tr_format!("Runs on {}", "运行平台：{}", "執行平臺：{}", plugin.platforms.join(", "))).size(12).color(p.muted)); }
+    body = body.push(text(if plugin.description.trim().is_empty() { tr("The catalog gives no description for this plugin.").to_owned() } else { plugin.description.clone() }).size(13));
     let check = match &review.check {
-        Compatibility::Unchecked => button(text("Check compatibility").size(12)).on_press(pressed(Action::PluginCheckCompatibility)),
-        Compatibility::Checking => button(text("Checking package…").size(12)),
+        Compatibility::Unchecked => button(text(tr("Check compatibility")).size(12)).on_press(pressed(Action::PluginCheckCompatibility)),
+        Compatibility::Checking => button(text(tr("Checking package…")).size(12)),
         Compatibility::Checked(Err(error)) => {
             body = body.push(text(error).size(12));
-            button(text("Check again").size(12)).on_press(pressed(Action::PluginCheckCompatibility))
+            button(text(tr("Check again")).size(12)).on_press(pressed(Action::PluginCheckCompatibility))
         }
         Compatibility::Checked(Ok(prepared)) => {
             if let Some(areas) = &prepared.unavailable_desktop_areas {
-                body = body.push(text(format!("Unavailable in Mercury: {areas}")).size(12));
+                body = body.push(text(crate::tr_format!("Unavailable in Mercury: {areas}", "Mercury 不支持：{areas}", "Mercury 不支援：{areas}")).size(12));
             }
             button(text(review_install_label(&app.capabilities, plugin)).size(12))
                 .on_press(pressed(Action::PluginConfirm(review.id)))
@@ -819,16 +820,16 @@ fn plugin_review<'a>(app: &'a Mercury, review: &'a PluginReview) -> Element<'a, 
     body = body.push(row![
         check.padding([5, 12]),
         Space::new().width(Fill),
-        button(text("Cancel").size(12)).padding([5, 10]).style(ui::quiet_button).on_press(pressed(Action::PluginReviewCancel)),
+        button(text(tr("Cancel")).size(12)).padding([5, 10]).style(ui::quiet_button).on_press(pressed(Action::PluginReviewCancel)),
     ].spacing(8).align_y(Alignment::Center));
     container(body).padding(14).width(Fill).style(move |_| ui::panel(p.card, 8.0, Some(p.border))).into()
 }
 
 fn review_install_label(state: &State, plugin: &Plugin) -> &'static str {
     if state.plugins_installed.iter().any(|installed| installed.name == plugin.name) {
-        "Update to this revision"
+        tr("Update to this revision")
     } else {
-        "Install this revision"
+        tr("Install this revision")
     }
 }
 
@@ -840,11 +841,11 @@ fn plugin_field_placeholder<'a>(
     clearing: bool,
 ) -> &'a str {
     if field.secret && clearing {
-        "will clear on save"
+        tr("will clear on save")
     } else if secret_state == Some(mercury_engine::plugins::SecretState::Unreadable) {
-        "saved (unreadable) · paste to replace"
+        tr("saved (unreadable) · paste to replace")
     } else if secret_state == Some(mercury_engine::plugins::SecretState::Saved) {
-        "saved · paste to replace"
+        tr("saved · paste to replace")
     } else if field.default.is_empty() {
         &field.kind
     } else {
@@ -860,24 +861,24 @@ fn plugin_detail<'a>(app: &'a Mercury, name: &'a str) -> Element<'a, Message> {
     let busy = state.plugin_busy.contains(name);
     let mut actions = row![].spacing(8).align_y(Alignment::Center);
     if let Some(entry) = catalog && mercury_engine::plugins::update_available(record, &entry.entry.sha) {
-        actions = actions.push(button(text(if busy { "Updating…" } else { "Update" }).size(12)).padding([5, 12]).on_press_maybe((!busy).then(|| pressed(Action::PluginReview(name.to_owned())))));
+        actions = actions.push(button(text(if busy { tr("Updating…") } else { tr("Update") }).size(12)).padding([5, 12]).on_press_maybe((!busy).then(|| pressed(Action::PluginReview(name.to_owned())))));
     }
     let http = mercury_engine::plugins::http_servers(&root, name).unwrap_or_default();
     if !http.is_empty() {
         let signed = mercury_engine::plugins::signed_in(&root, name);
-        actions = actions.push(button(text(if busy { "Signing in…" } else if signed { "Sign in again" } else { "Sign in" }).size(12)).padding([5, 12]).style(ui::quiet_button)
+        actions = actions.push(button(text(if busy { tr("Signing in…") } else if signed { tr("Sign in again") } else { tr("Sign in") }).size(12)).padding([5, 12]).style(ui::quiet_button)
             .on_press_maybe((!busy).then(|| pressed(Action::PluginSignIn(name.to_owned())))));
     }
-    actions = actions.push(Space::new().width(Fill)).push(button(text("Close").size(12)).padding([5, 10]).style(ui::quiet_button).on_press(pressed(Action::PluginClose)));
-    let facts = format!("{} · version {} · pinned {} · {} server{} · {} skill{}", if record.enabled { "On" } else { "Off" }, if record.version.is_empty() { "—" } else { &record.version },
-        &record.sha[..record.sha.len().min(8)], record.servers.len(), if record.servers.len() == 1 { "" } else { "s" }, record.skills.len(), if record.skills.len() == 1 { "" } else { "s" });
+    actions = actions.push(Space::new().width(Fill)).push(button(text(tr("Close")).size(12)).padding([5, 10]).style(ui::quiet_button).on_press(pressed(Action::PluginClose)));
+    let facts = crate::tr_format!("{} · version {} · pinned {} · {} server{} · {} skill{}", "{} · 版本 {} · 已固定 {} · {} 台服务器{} · {} 项技能{}", "{} · 版本 {} · 已固定 {} · {} 臺伺服器{} · {} 項技能{}", if record.enabled { tr("On") } else { tr("Off") }, if record.version.is_empty() { "—" } else { &record.version },
+        &record.sha[..record.sha.len().min(8)], record.servers.len(), crate::i18n::plural(record.servers.len()), record.skills.len(), crate::i18n::plural(record.skills.len()));
     let mut body = column![text(record.title.clone()).size(18).font(ui::medium()), text(facts).size(12).color(p.muted)].spacing(8);
     if !record.description.is_empty() { body = body.push(text(record.description.clone()).size(13).color(p.muted)); }
-    if !record.skills.is_empty() { body = body.push(text(format!("Skills: {}", record.skills.join(", "))).size(12).color(p.muted)); }
+    if !record.skills.is_empty() { body = body.push(text(crate::tr_format!("Skills: {}", "技能：{}", "技能：{}", record.skills.join(", "))).size(12).color(p.muted)); }
     let schema = mercury_engine::plugins::config_schema(&root, name);
     if !schema.is_empty() {
         let secret_states = mercury_engine::plugins::secret_states(&root, name);
-        body = body.push(text("Settings").size(13).font(ui::medium()));
+        body = body.push(text(tr("Settings")).size(13).font(ui::medium()));
         for field in schema {
             let value = state.plugin_form.get(&field.key).cloned().unwrap_or_default();
             let key = field.key.clone();
@@ -889,12 +890,12 @@ fn plugin_detail<'a>(app: &'a Mercury, name: &'a str) -> Element<'a, Message> {
             let mut control = row![input].spacing(8).align_y(Alignment::Center);
             if matches!(secret_state, Some(mercury_engine::plugins::SecretState::Saved | mercury_engine::plugins::SecretState::Unreadable)) {
                 let clear_key = field.key.clone();
-                control = control.push(button(text(if clearing { "Undo" } else { "Clear" }).size(11)).padding([5, 9]).style(ui::quiet_button)
+                control = control.push(button(text(if clearing { tr("Undo") } else { tr("Clear") }).size(11)).padding([5, 9]).style(ui::quiet_button)
                     .on_press(pressed(Action::PluginClearSecret(clear_key))));
             }
             body = body.push(row![column![text(field.key.clone()).size(13), text(field.description.clone()).size(11).color(p.muted)].spacing(2).width(Fill), control].spacing(16).align_y(Alignment::Center));
         }
-        body = body.push(row![Space::new().width(Fill), button(text("Save settings").size(12)).padding([5, 12]).on_press(pressed(Action::PluginSaveConfig))]);
+        body = body.push(row![Space::new().width(Fill), button(text(tr("Save settings")).size(12)).padding([5, 12]).on_press(pressed(Action::PluginSaveConfig))]);
     }
     body = body.push(actions);
     container(body).padding(16).width(Fill).style(move |_| ui::panel(p.card, 10.0, Some(Color { a: 0.4, ..p.accent }))).into()
@@ -904,19 +905,19 @@ fn plugin_detail<'a>(app: &'a Mercury, name: &'a str) -> Element<'a, Message> {
 fn update_line(app: &Mercury, p: ui::Palette) -> Element<'_, Message> {
     let state = &app.capabilities;
     let auto = app.profile_settings.saved.plugin_auto_update;
-    let checked = state.plugin_updates.checked_at.map_or_else(|| "not checked yet".to_owned(), |at| format!("checked {}", ago(chrono::Utc::now().timestamp() - at)));
-    let mut line = format!("{} · {checked}", if auto { "Plugins update at launch and daily to the catalog’s versions" } else { "Automatic plugin updates are off" });
-    if let Some(error) = &state.plugin_updates.catalog_error { line.push_str(&format!(" · newest catalog unavailable ({error})")); }
+    let checked = state.plugin_updates.checked_at.map_or_else(|| tr("not checked yet").to_owned(), |at| crate::tr_format!("checked {}", "检查时间：{}", "檢查時間：{}", ago(chrono::Utc::now().timestamp() - at)));
+    let mut line = format!("{} · {checked}", if auto { tr("Plugins update at launch and daily to the catalog’s versions") } else { tr("Automatic plugin updates are off") });
+    if let Some(error) = &state.plugin_updates.catalog_error { line.push_str(&crate::tr_format!(" · newest catalog unavailable ({error})", " · 最新目录不可用（{error}）", " · 最新目錄不可用（{error}）")); }
     row![
         text(line).size(12).color(p.muted).width(Fill),
-        button(text(if state.plugin_checking { "Checking…" } else { "Check now" }).size(12)).padding([4, 10]).style(ui::quiet_button)
+        button(text(if state.plugin_checking { tr("Checking…") } else { tr("Check now") }).size(12)).padding([4, 10]).style(ui::quiet_button)
             .on_press_maybe((!state.plugin_checking).then_some(pressed(Action::PluginsCheck))),
     ].spacing(10).align_y(Alignment::Center).into()
 }
 
 fn ago(seconds: i64) -> String {
-    let (n, unit) = match seconds.max(0) { s if s < 90 => return "just now".into(), s if s < 5400 => (s / 60, "minute"), s if s < 129_600 => (s / 3600, "hour"), s => (s / 86_400, "day") };
-    format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
+    let (n, unit) = match seconds.max(0) { s if s < 90 => return tr("just now").into(), s if s < 5400 => (s / 60, tr("minute")), s if s < 129_600 => (s / 3600, tr("hour")), s => (s / 86_400, tr("day")) };
+    crate::tr_format!("{n} {unit}{} ago", "{n} {unit}{}前", "{n} {unit}{}前", crate::i18n::plural(usize::try_from(n).unwrap_or(usize::MAX)))
 }
 
 fn plugins(app: &Mercury) -> Element<'_, Message> {
@@ -925,7 +926,7 @@ fn plugins(app: &Mercury) -> Element<'_, Message> {
     for plugin in &state.plugin_catalog { *counts.entry(&plugin.category).or_default() += 1; }
     let stock = mercury_gateway::stock_plugins::has_memory_plugin();
     if stock { *counts.entry("Memory").or_default() += 1; }
-    let options: Vec<Facet> = std::iter::once(all("All categories")).chain(counts.iter().map(|(c, n)| facet(c, *n))).collect();
+    let options: Vec<Facet> = std::iter::once(all(tr("All categories"))).chain(counts.iter().map(|(c, n)| facet(c, *n))).collect();
     let selected = options.iter().find(|f| f.value == state.plugin_category).cloned();
     let terms: Vec<String> = state.search.to_lowercase().split_whitespace().map(str::to_owned).collect();
     let installed = |name: &str| state.plugins_installed.iter().find(|i| i.name == name);
@@ -936,9 +937,9 @@ fn plugins(app: &Mercury) -> Element<'_, Message> {
         && state.plugin_category.as_deref().is_none_or(|category| category == "Memory")
         && terms.iter().all(|term| "reliquary stock memory plugin".contains(term));
     let mut col = column![
-        search_bar("Search plugins…", &state.search, p, pick_list(options, selected, |f| pressed(Action::PluginCategory(f))).text_size(12).padding([4, 8]).into()),
-        row![text(format!("{} plugins · {} installed · Agent Plugins packages run here; Python plugins run in the built-in Python.", fmt_count(rows.len() + usize::from(show_reliquary)), rows.iter().filter(|plugin| installed(&plugin.name).is_some()).count() + usize::from(show_reliquary))).size(12).color(p.muted).width(Fill),
-            toggler(state.plugins_installed_only).label("Installed only").text_size(12).size(16).on_toggle(|v| pressed(Action::PluginsInstalledOnly(v)))].align_y(Alignment::Center),
+        search_bar(tr("Search plugins…"), &state.search, p, pick_list(options, selected, |f| pressed(Action::PluginCategory(f))).text_size(12).padding([4, 8]).into()),
+        row![text(crate::tr_format!("{} plugins · {} installed · Agent Plugins packages run here; Python plugins run in the built-in Python.", "{} 个插件 · 已安装 {} 个 · Agent Plugins 软件包在此运行，Python 插件使用内置 Python。", "{} 個外掛程式 · 已安裝 {} 個 · Agent Plugins 套件在此執行，Python 外掛程式使用內建 Python。", fmt_count(rows.len() + usize::from(show_reliquary)), rows.iter().filter(|plugin| installed(&plugin.name).is_some()).count() + usize::from(show_reliquary))).size(12).color(p.muted).width(Fill),
+            toggler(state.plugins_installed_only).label(tr("Installed only")).text_size(12).size(16).on_toggle(|v| pressed(Action::PluginsInstalledOnly(v)))].align_y(Alignment::Center),
     ].spacing(14);
     col = col.push(update_line(app, p));
     if let Some(error) = &state.error { col = col.push(text(error.clone()).size(12).color(Color::from_rgb8(0xd1, 0x43, 0x43))); }
@@ -946,29 +947,29 @@ fn plugins(app: &Mercury) -> Element<'_, Message> {
     if show_reliquary {
         let details = column![
             text("Reliquary").size(14).font(ui::medium()),
-            text("Stock memory plugin for this profile’s General and project memories.").size(12).color(p.muted),
+            text(tr("Stock memory plugin for this profile’s General and project memories.")).size(12).color(p.muted),
         ].spacing(4).width(Fill);
         col = col.push(container(row![
             details,
-            button(text("Configure").size(12)).style(ui::quiet_button)
+            button(text(tr("Configure")).size(12)).style(ui::quiet_button)
                 .on_press(Message::SettingsView(super::settings::View::Memory)),
         ].spacing(12).align_y(Alignment::Center)).padding(14).style(move |_| ui::panel(p.card, 8.0, None)));
     }
     if !state.gateway_plugins.is_empty() {
-        let mut statuses=column![text("Plugin runtime status").size(13).font(ui::medium())].spacing(6);
+        let mut statuses=column![text(tr("Plugin runtime status")).size(13).font(ui::medium())].spacing(6);
         for plugin in &state.gateway_plugins {
-            let title=plugin["title"].as_str().or(plugin["id"].as_str()).unwrap_or("Plugin");
+            let title=plugin["title"].as_str().or(plugin["id"].as_str()).unwrap_or(tr("Plugin"));
             let issue=plugin["issue"].as_str();
             let unsupported=plugin["unsupported"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
             let conflicts=plugin["conflicts"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
-            let detail=issue.map(str::to_owned).or_else(||(!unsupported.is_empty()).then(||format!("Unsupported: {unsupported}"))).or_else(||(!conflicts.is_empty()).then(||format!("Command conflicts: {conflicts}"))).unwrap_or_else(||"Ready".into());
+            let detail=issue.map(str::to_owned).or_else(||(!unsupported.is_empty()).then(||crate::tr_format!("Unsupported: {unsupported}", "不支持：{unsupported}", "不支援：{unsupported}"))).or_else(||(!conflicts.is_empty()).then(||crate::tr_format!("Command conflicts: {conflicts}", "命令冲突：{conflicts}", "命令沖突：{conflicts}"))).unwrap_or_else(||tr("Ready").into());
             statuses=statuses.push(row![text(title.to_owned()).size(12).width(180),text(detail).size(12).color(if issue.is_some(){Color::from_rgb8(0xd1,0x43,0x43)}else{p.muted})].spacing(10));
             for contribution in plugin["contributions"].as_array().into_iter().flatten() {
                 let Some(key) = contribution["key"].as_str() else { continue };
                 let boundary = match contribution["activation"].as_str() {
-                    Some("now") => "Active now",
-                    Some("reload") => "Applies on plugin reload",
-                    Some("next_session") => "Applies to new chats",
+                    Some("now") => tr("Active now"),
+                    Some("reload") => tr("Applies on plugin reload"),
+                    Some("next_session") => tr("Applies to new chats"),
                     _ => continue,
                 };
                 let kind = contribution["kind"].as_str().unwrap_or("contribution").replace('_', " ");
@@ -981,10 +982,10 @@ fn plugins(app: &Mercury) -> Element<'_, Message> {
         col=col.push(container(statuses).padding(14).width(Fill).style(move |_|ui::panel(p.card,8.0,Some(p.border))));
     }
     if !state.plugin_pages.is_empty() {
-        let mut list = column![text("Plugin pages").size(13).font(ui::medium())].spacing(6);
+        let mut list = column![text(tr("Plugin pages")).size(13).font(ui::medium())].spacing(6);
         for page in &state.plugin_pages {
             list = list.push(row![text(page.id.clone()).size(12).width(Fill),
-                button(text("Open").size(12)).style(ui::quiet_button).on_press(Message::OpenPluginPage(page.clone()))].align_y(Alignment::Center));
+                button(text(tr("Open")).size(12)).style(ui::quiet_button).on_press(Message::OpenPluginPage(page.clone()))].align_y(Alignment::Center));
         }
         col = col.push(container(list).padding(14).width(Fill).style(move |_| ui::panel(p.card, 8.0, Some(p.border))));
     }
@@ -998,11 +999,11 @@ fn plugins(app: &Mercury) -> Element<'_, Message> {
             let control: Element<'_, Message> = match installed(&plugin.name) {
                 Some(record) => row![
                     toggler(record.enabled).size(14).on_toggle({ let n = plugin.name.clone(); move |v| pressed(Action::PluginEnable(n.clone(), v)) }),
-                    button(text("Remove").size(11)).padding([2, 6]).style(ui::quiet_button).on_press(pressed(Action::PluginRemove(plugin.name.clone()))),
+                    button(text(tr("Remove")).size(11)).padding([2, 6]).style(ui::quiet_button).on_press(pressed(Action::PluginRemove(plugin.name.clone()))),
                 ].spacing(4).align_y(Alignment::Center).into(),
-                None if busy => text("Installing…").size(11).color(p.muted).into(),
+                None if busy => text(tr("Installing…")).size(11).color(p.muted).into(),
                 None if plugin.entry.sha.is_empty() => Space::new().into(),
-                None => button(row![ui::icon("add", 11, p.foreground), text("Install").size(11)].spacing(3).align_y(Alignment::Center)).padding([2, 7])
+                None => button(row![ui::icon("add", 11, p.foreground), text(tr("Install")).size(11)].spacing(3).align_y(Alignment::Center)).padding([2, 7])
                     .style(ui::quiet_button).on_press(pressed(Action::PluginReview(plugin.name.clone()))).into(),
             };
             let body = column![
@@ -1021,7 +1022,7 @@ fn plugins(app: &Mercury) -> Element<'_, Message> {
         grid = grid.push(line);
     }
     col = col.push(grid);
-    if rows.len() > state.limit { col = col.push(container(button(text("More").size(12)).on_press(pressed(Action::More)).style(ui::quiet_button)).center_x(Fill)); }
+    if rows.len() > state.limit { col = col.push(container(button(text(tr("More")).size(12)).on_press(pressed(Action::More)).style(ui::quiet_button)).center_x(Fill)); }
     col.into()
 }
 
@@ -1032,33 +1033,33 @@ fn can_discover(state: &State) -> bool {
 fn connectors(app: &Mercury) -> Element<'_, Message> {
     let state = &app.capabilities; let p = ui::palette(app.dark);
     let configured = app.library.is_some() && !state.url.is_empty();
-    let token_hint = if state.has_token { "Saved token · enter a replacement" } else { "Bearer token (optional)" };
+    let token_hint = if state.has_token { tr("Saved token · enter a replacement") } else { tr("Bearer token (optional)") };
     let input = |placeholder: &str, value: &str| text_input(placeholder, value).size(13).padding([7, 10]);
     let mut card = column![
-        row![ui::icon("plug", 16, p.accent), column![text("MCP server").size(15).font(ui::medium()),
-            text("Connect a Streamable HTTP MCP server for this profile.").size(12).color(p.muted)].spacing(2)].spacing(10),
+        row![ui::icon("plug", 16, p.accent), column![text(tr("MCP server")).size(15).font(ui::medium()),
+            text(tr("Connect a Streamable HTTP MCP server for this profile.")).size(12).color(p.muted)].spacing(2)].spacing(10),
         input("https://example.com/mcp", &state.url).on_input(|s| pressed(Action::Url(s))),
         input(token_hint, &state.token).secure(true).on_input(|s| pressed(Action::Token(s))),
         row![toggler(app.profile_settings.saved.external_memory_connector).size(15)
             .on_toggle(|on| pressed(Action::Toolset("external_memory_connector", on))),
-            column![text("Use as external memory provider").size(13),
-                text("Offer this server’s tools only when External (MCP) is selected in Memory & Context.").size(12).color(p.muted)
+            column![text(tr("Use as external memory provider")).size(13),
+                text(tr("Offer this server’s tools only when External (MCP) is selected in Memory & Context.")).size(12).color(p.muted)
             ].spacing(2)].spacing(8).align_y(Alignment::Center),
-        row![button(text("Save").size(12)).padding([5, 12]).on_press(pressed(Action::Save(false))),
-            button(text("Discover tools").size(12)).padding([5, 12]).on_press_maybe((configured && can_discover(state)).then_some(pressed(Action::DiscoverTools))),
+        row![button(text(tr("Save")).size(12)).padding([5, 12]).on_press(pressed(Action::Save(false))),
+            button(text(tr("Discover tools")).size(12)).padding([5, 12]).on_press_maybe((configured && can_discover(state)).then_some(pressed(Action::DiscoverTools))),
             Space::new().width(Fill),
-            button(text("Disconnect").size(12)).padding([5, 12]).style(ui::quiet_button).on_press_maybe(configured.then_some(pressed(Action::Save(true))))].spacing(8),
+            button(text(tr("Disconnect")).size(12)).padding([5, 12]).style(ui::quiet_button).on_press_maybe(configured.then_some(pressed(Action::Save(true))))].spacing(8),
     ].spacing(12);
-    if state.environment && configured { card = card.push(text("Using the endpoint from MERCURY_MCP_URL.").size(12).color(p.muted)); }
-    if state.busy { card = card.push(text("Discovering tools…").size(12).color(p.muted)); }
+    if state.environment && configured { card = card.push(text(tr("Using the endpoint from MERCURY_MCP_URL.")).size(12).color(p.muted)); }
+    if state.busy { card = card.push(text(tr("Discovering tools…")).size(12).color(p.muted)); }
     if !state.tools.is_empty() {
-        let mut list = column![text(format!("{} tools", state.tools.len())).size(12).color(p.muted)].spacing(4);
+        let mut list = column![text(crate::tr_format!("{} tools", "{} 个工具", "{} 個工具", state.tools.len())).size(12).color(p.muted)].spacing(4);
         for name in &state.tools { list = list.push(row![ui::icon("tools", 12, p.muted), text(name.as_str()).size(13)].spacing(6)); }
         card = card.push(list);
     }
     let enabled = app.profile_settings.saved.mcp_tools;
     column![container(card).padding(18).width(Fill).style(move |_| ui::panel(p.card, 10.0, Some(p.border))),
-        row![toggler(enabled).size(15).on_toggle(|on| pressed(Action::Toolset("mcp_tools", on))), text("Offer MCP tools to Mercury").size(13)].spacing(8).align_y(Alignment::Center),
+        row![toggler(enabled).size(15).on_toggle(|on| pressed(Action::Toolset("mcp_tools", on))), text(tr("Offer MCP tools to Mercury")).size(13)].spacing(8).align_y(Alignment::Center),
     ].spacing(14).into()
 }
 
@@ -1073,7 +1074,7 @@ const TOOLSETS: [(&str, &str, &str); 5] = [
 fn toolsets(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark); let saved = &app.profile_settings.saved;
     let specs = tools::tool_specs();
-    let mut col = column![text("Switch a toolset off to stop Mercury from requesting its tools. Changes apply to the next message.").size(12).color(p.muted)].spacing(12);
+    let mut col = column![text(tr("Switch a toolset off to stop Mercury from requesting its tools. Changes apply to the next message.")).size(12).color(p.muted)].spacing(12);
     for (key, title, blurb) in TOOLSETS {
         let on = serde_json::to_value(saved).ok().and_then(|v| v[key].as_bool()).unwrap_or(false);
         let members: Vec<String> = specs.iter().filter_map(|s| s["function"]["name"].as_str()).filter(|name| {
@@ -1083,7 +1084,7 @@ fn toolsets(app: &Mercury) -> Element<'_, Message> {
         }).map(str::to_owned).collect();
         let tools_line = if members.is_empty() { String::new() } else { members.join(" · ") };
         col = col.push(container(row![
-            column![text(title).size(14).font(ui::medium()), text(blurb).size(12).color(p.muted), text(tools_line).size(11).color(p.muted).font(iced::Font::MONOSPACE)].spacing(3).width(Fill),
+            column![text(tr(title)).size(14).font(ui::medium()), text(tr(blurb)).size(12).color(p.muted), text(tools_line).size(11).color(p.muted).font(iced::Font::MONOSPACE)].spacing(3).width(Fill),
             toggler(on).size(16).on_toggle(move |v| pressed(Action::Toolset(key, v))),
         ].align_y(Alignment::Center)).padding(14).width(Fill).style(move |_| ui::panel(p.card, 10.0, Some(p.border))));
     }
@@ -1094,19 +1095,19 @@ fn toolsets(app: &Mercury) -> Element<'_, Message> {
         let mut warlock = column![
             row![
                 column![text("Warlock").size(14).font(ui::medium()),
-                    text("Repository indexing, graph queries, and architecture policy").size(12).color(p.muted)].width(Fill),
+                    text(tr("Repository indexing, graph queries, and architecture policy")).size(12).color(p.muted)].width(Fill),
                 toggler(enabled).size(16).on_toggle(|on| pressed(Action::WarlockEnable(on))),
             ].align_y(Alignment::Center),
             row![
                 toggler(saved.warlock.as_ref().is_some_and(|config| config.use_mcp))
                     .size(15).on_toggle(|on| pressed(Action::WarlockUseMcp(on))),
-                text("Use MCP for Warlock").size(13),
+                text(tr("Use MCP for Warlock")).size(13),
             ].spacing(8).align_y(Alignment::Center),
             row![
-                text_input("Absolute path to Warlock bundle", &state.warlock_bundle)
+                text_input(tr("Absolute path to Warlock bundle"), &state.warlock_bundle)
                     .on_input(|value| pressed(Action::WarlockBundle(value))).size(13).padding([7, 10]).width(Fill),
-                button(text("Save bundle").size(13)).on_press(pressed(Action::WarlockSaveBundle)),
-                button(text(if state.warlock_manual { "Hide manual" } else { "Manual" }).size(13))
+                button(text(tr("Save bundle")).size(13)).on_press(pressed(Action::WarlockSaveBundle)),
+                button(text(if state.warlock_manual { tr("Hide manual") } else { tr("Manual") }).size(13))
                     .on_press(pressed(Action::WarlockManual)),
             ].spacing(8).align_y(Alignment::Center),
         ].spacing(8);

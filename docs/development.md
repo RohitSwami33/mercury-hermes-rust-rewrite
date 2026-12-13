@@ -84,9 +84,15 @@ After the version PR merges, tag its merge commit `v<version>` and push the tag 
 
 ## Refresh the desktop guide captures
 
+For Chinese captures, start with a separate empty `MERCURY_DATA_DIR` for each script. Put `{"language":"zh-Hans"}` or `{"language":"zh-Hant"}` in its `appearance-preferences.json`, set `MERCURY_SHOTS` to an empty output directory and `HERMES_HOME` to a disposable upstream home. Run `cargo test --locked -p mercury-desktop --lib -- screens::capture_screens --exact --ignored`. Compare the welcome screen, model setup, command picker and compact settings layout in both sets.
+
+Keep the [Chinese catalog](../crates/desktop/assets/zh.json) sorted by exact English key. Each row contains English, Simplified Chinese and Traditional Chinese in that order. Use `tr` for application labels and `tr_format!` for formatted text. Keep data and command IDs separate from their display labels. Run `cargo test --locked -p mercury-desktop --lib i18n::` to check lookup, ordering, both translations and preference recovery.
+
 Run the desktop with a disposable profile and a test provider. Follow [the first-chat guide](first-chat.md) and capture the welcome screen, a chat reply, a pending tool approval, and **Settings → Keyboard Shortcuts**. Use a scratch workspace for the approval example. Replace the matching PNGs in [the documentation assets](../assets/docs) after checking that the captures show no credentials or personal data.
 
 ## Publish and verify a package
+
+Check the Windows installer with `/LANG=zhHans` and `/LANG=zhHant` in a clean test environment. Verify shortcut and launch choices and the uninstall dialog. Untranslated installer diagnostics use the English defaults. On macOS, verify the localized microphone and speech permission prompts under both system languages. On Linux, check the launcher description. These follow operating system settings independently of the in-app picker.
 
 The [build instructions](../README.md#build-from-source) list the package scripts and version-tag behavior. Run the focused test and the applicable startup smoke before relying on a binary distribution. The workflow records package and smoke artifacts for each runner. Use a clean temporary profile when reproducing first-launch issues.
 

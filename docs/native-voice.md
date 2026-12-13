@@ -14,9 +14,15 @@ Windows and Linux use Mercury's Rust recognizer for dictation and conversation i
 
 1. Open **Voice & Audio** and use the microphone button. Mercury downloads about 77 MiB of model files on first use and verifies them before loading. Subsequent recognition works offline.
 2. To listen while Mercury is idle on Windows or Linux, enter a phrase like **Hey Mercury**, save, and turn on **Listen for a wake phrase**. The microphone is not armed at startup unless wake listening was enabled. Existing wake preferences are preserved.
-3. Say the phrase on its own to start a voice conversation, or continue with your request in the same breath. If you already have a draft, the request is appended without sending it. On macOS, use the fixed **Hey Mercury** phrase via `/wake on` if the system recognizer is available.
+3. Say the phrase on its own to start a voice conversation, or continue with your request in the same breath. If you already have a draft, the request is appended without sending it. On macOS, enable `/wake on`, say the default phrase, then wait for recording to start before speaking your request.
 
-For dictation, leave Language blank for language detection, or set a code such as `fr`. For wake detection, blank uses English; set the language explicitly for a phrase in another language.
+Leave **Language** blank to follow the app language. In English, Whisper detects the dictation language and uses English for wake detection. macOS uses its system recognizer. Enter a locale such as `fr` to override these defaults.
+
+## Chinese speech · 中文语音 / 中文語音
+
+The Simplified and Traditional Chinese interfaces default to `zh-CN` and `zh-TW` respectively. Both use **你好水星** as the default wake phrase. Windows and Linux accept a continuous request such as **你好水星打开笔记** or **你好水星打開筆記**. Clear a custom wake phrase and save to restore the default.
+
+Whisper uses the same Chinese model token for both locales and may transcribe either script. For macOS, install the appropriate on-device dictation language. Read-aloud prefers an installed Mandarin voice for the selected region, then another Mandarin voice, then the system default. Choosing a specific voice overrides this selection.
 
 The recognizer works in memory. Only the model files are downloaded. Audio is not uploaded by the recognizer. Once you submit a transcribed command, its text is handled like any other message and may be sent to your configured model provider.
 

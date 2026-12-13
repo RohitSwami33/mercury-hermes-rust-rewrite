@@ -57,6 +57,8 @@ Drain fences new work for the selected profile while existing turns, approvals a
 
 ### Chat and administration from a terminal
 
+Gateway help follows the system language. To request Simplified or Traditional Chinese for one invocation, run `MERCURY_LANGUAGE=zh-Hans mercury gateway chat --help` or `MERCURY_LANGUAGE=zh-Hant mercury gateway chat --help` in a POSIX shell. Use `en` for English. The desktop language picker applies only to the desktop. Flags, protocol identifiers and machine-readable output retain the same spelling.
+
 `gateway chat` and `gateway admin` connect to a running owner; they never start one. Use `--data-dir PATH` to select a local home, or `--profile NAME` to select a profile from its registry. Even from a named profile, `--profile default` selects the registry's default profile and `--profile research` selects its `research` profile. Use `--url URL` instead of a local selector to connect to a deployment. With no selector, `MERCURY_GATEWAY_URL` selects the deployment if configured; otherwise the client uses the current local home. A deployment accepts `--token-file PATH` and, for a private CA, `--tls-ca PATH`.
 
 ```sh

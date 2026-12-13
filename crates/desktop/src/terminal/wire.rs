@@ -1,4 +1,5 @@
 //! A native viewer of Mercury's authenticated /api/host-terminal socket.
+use crate::i18n::tr;
 use super::{Action, Bookmark, Scope};
 use mercury_engine::Config;
 use iced::futures::{SinkExt, StreamExt, channel::mpsc::Sender};
@@ -50,7 +51,7 @@ fn launch_key(attach: Option<&str>, local: bool, bookmark: &std::path::Path) -> 
         .file_stem()
         .and_then(|value| value.to_str())
         .and_then(|value| uuid::Uuid::parse_str(value).ok())
-        .ok_or("Invalid terminal launch key")?;
+        .ok_or(tr("Invalid terminal launch key"))?;
     Ok(Some(key))
 }
 
@@ -103,7 +104,7 @@ pub(super) enum Command {
 }
 
 fn origin(value: &str) -> Result<url::Url, String> {
-    let base = url::Url::parse(value).map_err(|_| "Invalid terminal gateway address")?;
+    let base = url::Url::parse(value).map_err(|_| tr("Invalid terminal gateway address"))?;
     let loopback = matches!(base.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
     if !(base.scheme() == "https" || (base.scheme() == "http" && loopback))
         || base.host().is_none()
@@ -112,7 +113,7 @@ fn origin(value: &str) -> Result<url::Url, String> {
         || base.query().is_some()
         || base.fragment().is_some()
     {
-        return Err("Use HTTPS or a local loopback gateway for the terminal.".into());
+        return Err(tr("Use HTTPS or a local loopback gateway for the terminal.").into());
     }
     Ok(base)
 }
@@ -123,7 +124,7 @@ impl Access {
             Self::Local { root, provider } => {
                 let owner = mercury_gateway::owner::ensure_local(root, provider)
                     .await
-                    .map_err(|e| format!("Could not reach the profile gateway: {e}"))?;
+                    .map_err(|e| crate::tr_format!("Could not reach the profile gateway: {e}", "无法连接配置的网关：{e}", "無法連線設定檔的閘道：{e}"))?;
                 let (http, ticket) = owner.terminal_ticket().await.map_err(|e| e.to_string())?;
                 Ok((origin(&http)?, ticket))
             }
@@ -148,26 +149,26 @@ impl Access {
                 if let Some(pin) = tls_pin.as_deref() {
                     builder = builder.use_preconfigured_tls(
                         mercury_gateway::client::tls_client_config(None, Some(pin))
-                            .map_err(|_| "Could not configure terminal TLS")?,
+                            .map_err(|_| tr("Could not configure terminal TLS"))?,
                     );
                 } else if let Some(ca) = tls_ca {
-                    let pem = std::fs::read(ca).map_err(|e| format!("Could not read the CA certificate: {e}"))?;
+                    let pem = std::fs::read(ca).map_err(|e| crate::tr_format!("Could not read the CA certificate: {e}", "无法读取 CA 证书：{e}", "無法讀取 CA 憑證：{e}"))?;
                     for cert in reqwest::Certificate::from_pem_bundle(&pem)
-                        .map_err(|_| "Could not parse the CA certificate".to_owned())?
+                        .map_err(|_| tr("Could not parse the CA certificate").to_owned())?
                     {
                         builder = builder.add_root_certificate(cert);
                     }
                 }
                 let client = builder.build()
-                    .map_err(|_| "Could not initialize terminal authentication")?;
+                    .map_err(|_| tr("Could not initialize terminal authentication"))?;
                 let response = client
                     .post(endpoint)
                     .header("X-Hermes-Session-Token", token)
                     .send()
                     .await
-                    .map_err(|_| "Terminal ticket service unavailable")?;
+                    .map_err(|_| tr("Terminal ticket service unavailable"))?;
                 if !response.status().is_success() {
-                    return Err(format!("Terminal ticket refused ({})", response.status()));
+                    return Err(crate::tr_format!("Terminal ticket refused ({})", "终端票据被拒绝（{}）", "終端機票據被拒絕（{}）", response.status()));
                 }
                 #[derive(Deserialize)]
                 struct Ticket {
@@ -176,9 +177,9 @@ impl Access {
                 let reply = response
                     .json::<Ticket>()
                     .await
-                    .map_err(|_| "Invalid terminal ticket response")?;
+                    .map_err(|_| tr("Invalid terminal ticket response"))?;
                 if reply.ticket.is_empty() {
-                    return Err("The terminal ticket is empty".into());
+                    return Err(tr("The terminal ticket is empty").into());
                 }
                 Ok((base, reply.ticket))
             }
@@ -200,7 +201,7 @@ impl Request {
         let (mut url, ticket) = self.access.ticket().await?;
         let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
         url.set_scheme(scheme)
-            .map_err(|_| "Invalid terminal transport")?;
+            .map_err(|_| tr("Invalid terminal transport"))?;
         url.set_path(&format!(
             "{}/api/host-terminal",
             url.path().trim_end_matches('/')
@@ -229,45 +230,45 @@ impl Request {
             Access::Remote { tls_ca, tls_pin, .. } => (tls_ca.as_deref(), tls_pin.as_deref()),
         };
         let connector = mercury_gateway::client::tls_connector(tls_ca, tls_pin)
-            .map_err(|_| "Could not configure terminal TLS")?;
+            .map_err(|_| tr("Could not configure terminal TLS"))?;
         // Errors from the WebSocket library can contain the ticketed URL.
         let (mut socket, _) = tokio::time::timeout(
             WAIT,
             connect_async_tls_with_config(url.as_str(), None, false, connector),
         )
         .await
-        .map_err(|_| "Terminal connection timed out")?
-        .map_err(|_| "Terminal socket unavailable")?;
+        .map_err(|_| tr("Terminal connection timed out"))?
+        .map_err(|_| tr("Terminal socket unavailable"))?;
         let metadata = tokio::time::timeout(WAIT, async {
             while let Some(frame) = socket.next().await {
-                match frame.map_err(|_| "Terminal connection lost during attach")? {
+                match frame.map_err(|_| tr("Terminal connection lost during attach"))? {
                     Message::Text(text) => {
                         return serde_json::from_str::<Metadata>(
-                            text.strip_prefix(META).ok_or("Terminal metadata missing")?,
+                            text.strip_prefix(META).ok_or(tr("Terminal metadata missing"))?,
                         )
-                        .map_err(|_| "Invalid terminal metadata".to_owned());
+                        .map_err(|_| tr("Invalid terminal metadata").to_owned());
                     }
                     Message::Ping(_) | Message::Pong(_) => continue,
                     Message::Close(frame) => return Err(close_reason(frame.as_ref())),
-                    _ => return Err("Unexpected data before terminal metadata".into()),
+                    _ => return Err(tr("Unexpected data before terminal metadata").into()),
                 }
             }
-            Err("Terminal disconnected before attachment".into())
+            Err(tr("Terminal disconnected before attachment").into())
         })
         .await
-        .map_err(|_| "Timed out waiting for terminal metadata")??;
+        .map_err(|_| tr("Timed out waiting for terminal metadata"))??;
         Ok((socket, metadata))
     }
 
     pub async fn end(&self) -> Result<(), String> {
         if self.attach.is_none() && !matches!(self.access, Access::Local { .. }) {
-            return Err("Missing terminal ID".into());
+            return Err(tr("Missing terminal ID").into());
         }
         match self.open(true).await {
             Ok((mut socket, response)) => {
                 let _ = socket.close(None).await;
                 if !response.closed {
-                    return Err("Gateway did not confirm terminal close".into());
+                    return Err(tr("Gateway did not confirm terminal close").into());
                 }
             }
             Err(e) if e == EXPIRED => {}
@@ -276,8 +277,8 @@ impl Request {
         match std::fs::remove_file(&self.bookmark) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(format!(
-                "Terminal ended, but its bookmark could not be removed: {e}"
+            Err(e) => Err(crate::tr_format!(
+                "Terminal ended, but its bookmark could not be removed: {e}", "终端已结束，但无法移除书签：{e}", "終端機已結束，但無法移除書籤：{e}"
             )),
         }
     }
@@ -290,8 +291,10 @@ impl Request {
         mut ui: Sender<Action>,
     ) {
         let result = self.pump(tab, generation, input, &mut ui).await;
+        // end() compares the canonical EXPIRED reason before cleaning up the bookmark.
+        let reason = result.err().map(|error| if error == EXPIRED { tr(EXPIRED).to_owned() } else { error });
         let _ = ui
-            .send(Action::Disconnected(tab, generation, result.err()))
+            .send(Action::Disconnected(tab, generation, reason))
             .await;
     }
 
@@ -309,9 +312,9 @@ impl Request {
         let id = metadata
             .terminal_id
             .filter(|id| !id.is_empty() && id.len() <= 512)
-            .ok_or("Terminal ID missing from gateway reply")?;
+            .ok_or(tr("Terminal ID missing from gateway reply"))?;
         if self.attach.as_ref().is_some_and(|expected| *expected != id) {
-            return Err("Gateway returned a different terminal".into());
+            return Err(tr("Gateway returned a different terminal").into());
         }
         let created = self.attach.is_none();
         self.attach = Some(id.clone());
@@ -328,9 +331,9 @@ impl Request {
             if let Err(e) = saved {
                 let cleanup = self.end().await;
                 return Err(match cleanup {
-                    Ok(()) => format!("Could not save terminal for reattachment: {e}"),
+                    Ok(()) => crate::tr_format!("Could not save terminal for reattachment: {e}", "无法保存终端以供重新连接：{e}", "無法儲存終端機以供重新連線：{e}"),
                     Err(error) => {
-                        format!("Could not save terminal or confirm its closure: {e}; {error}")
+                        crate::tr_format!("Could not save terminal or confirm its closure: {e}; {error}", "无法保存终端或确认其已关闭：{e}；{error}", "無法儲存終端機或確認其已關閉：{e}；{error}")
                     }
                 });
             }
@@ -346,9 +349,9 @@ impl Request {
             tokio::select! {
                 command = input.recv() => match command {
                     Ok(Command::Input(bytes)) => socket.send(Message::Binary(bytes.into())).await
-                        .map_err(|_| "Could not send terminal input")?,
+                        .map_err(|_| tr("Could not send terminal input"))?,
                     Ok(Command::Resize { cols, rows }) => socket.send(Message::Text(
-                        format!("\x1b[RESIZE:{cols};{rows}]").into())).await.map_err(|_| "Could not resize terminal")?,
+                        format!("\x1b[RESIZE:{cols};{rows}]").into())).await.map_err(|_| tr("Could not resize terminal"))?,
                     Ok(Command::End) => {
                         self.end().await?;
                         let _ = ui.send(Action::Closed(tab, gen_id, Ok(()))).await;
@@ -361,9 +364,9 @@ impl Request {
                         if ui.send(Action::Output(tab, gen_id, data.to_vec().into())).await.is_err() { break; }
                     }
                     Some(Ok(Message::Close(frame))) => return Err(close_reason(frame.as_ref())),
-                    Some(Ok(Message::Ping(_))) => socket.flush().await.map_err(|_| "Terminal disconnected")?,
+                    Some(Ok(Message::Ping(_))) => socket.flush().await.map_err(|_| tr("Terminal disconnected"))?,
                     Some(Ok(_)) => {},
-                    Some(Err(_)) | None => return Err("Terminal connection lost".into()),
+                    Some(Err(_)) | None => return Err(tr("Terminal connection lost").into()),
                 }
             }
         }
@@ -375,9 +378,9 @@ impl Request {
 fn close_reason(frame: Option<&tokio_tungstenite::tungstenite::protocol::CloseFrame>) -> String {
     match frame.map(|f| u16::from(f.code)) {
         Some(4410) => EXPIRED.into(),
-        Some(4409) => "Terminal attached in another window".into(),
-        Some(4401 | 4403) => "Terminal access denied".into(),
-        _ => "Terminal detached".into(),
+        Some(4409) => tr("Terminal attached in another window").into(),
+        Some(4401 | 4403) => tr("Terminal access denied").into(),
+        _ => tr("Terminal detached").into(),
     }
 }
 

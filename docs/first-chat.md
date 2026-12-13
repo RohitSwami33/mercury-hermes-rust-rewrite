@@ -1,6 +1,14 @@
 # Run your first chat
 
-[Mercury documentation](INDEX.md)
+[Mercury documentation](INDEX.md) · [简体中文](first-chat.zh-CN.md) · [繁體中文](first-chat.zh-TW.md)
+
+## Choose your language
+
+Choose **简体中文**, **繁體中文** or **English** on the welcome screen or under **Settings → Appearance → Interface language**. Changes take effect immediately. The choice stays in the current library’s `appearance-preferences.json`. **System default** follows `MERCURY_LANGUAGE` at startup, then the operating system. Use `zh-Hans` for Simplified Chinese, `zh-Hant` for Traditional Chinese or `en` for English. A saved explicit choice takes priority. Without a script, Chinese locales in Taiwan, Hong Kong and Macao select Traditional Chinese. Other Chinese locales select Simplified Chinese. Other languages fall back to English.
+
+Use your usual input method. If Chinese characters appear as boxes, install a Chinese font such as Noto Sans CJK SC or TC and restart Mercury. To find commands, search the command palette in Chinese or English. Type `/压缩` or `/壓縮` in the composer to find `/compress`, then select the command. Command names, API fields, file paths and your saved conversations stay unchanged. Model replies depend on the model. You can request a specific script in your message.
+
+The interface language does not select a model region or change where your messages go. Check your provider’s endpoint and region before sending. Some service errors, extension content and operating system dialogs may appear in their original language.
 
 ## Connect a provider and send a message
 

@@ -2,6 +2,7 @@
 //! mini window, ⌘⇧Space (Ctrl+Shift+Space elsewhere) from any app. One input
 //! plus a session target, nothing else: Enter sends and hides, an empty Enter
 //! does nothing, Escape or clicking away dismisses without sending.
+use crate::i18n::tr;
 use super::{Mercury, Message, ui};
 use crate::appearance::text;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::{Code, HotKey, Modifiers}};
@@ -12,7 +13,7 @@ pub(super) const INPUT: &str = "quick-entry-input";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Target { NewChat, Current }
 impl std::fmt::Display for Target {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(match self { Self::NewChat => "New chat", Self::Current => "Current chat" }) }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(match self { Self::NewChat => tr("New chat"), Self::Current => tr("Current chat") }) }
 }
 
 #[derive(Debug, Clone)]
@@ -69,7 +70,7 @@ impl State {
         let key = HotKey::new(Some(modifier | Modifiers::SHIFT), Code::Space);
         match GlobalHotKeyManager::new().map_err(|e| e.to_string()).and_then(|m| m.register(key).map(|_| m).map_err(|e| e.to_string())) {
             Ok(manager) => { self.hotkey = Some(key.id()); self.manager = Some(manager); }
-            Err(e) => self.registration_error = Some(format!("The Quick Entry shortcut is unavailable: {e}")),
+            Err(e) => self.registration_error = Some(crate::tr_format!("The Quick Entry shortcut is unavailable: {e}", "快速输入快捷键不可用：{e}", "快速輸入的快速鍵不可用：{e}")),
         }
     }
     pub fn subscription(&self) -> Subscription<Message> {
@@ -126,11 +127,11 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
                 let route = app.chat.connection().map(|connection| connection.route.clone());
                 let session = app.current.as_ref().map(|current| current.id.clone());
                 if (retry.session.is_some() && retry.session != session) || retry.route != route {
-                    app.note("Open the chat this capture was sent to, then press Enter to retry it.");
+                    app.note(tr("Open the chat this capture was sent to, then press Enter to retry it."));
                     return Task::none();
                 }
                 if !app.chat.ready {
-                    app.note("Wait for this chat to connect, then press Enter to retry.");
+                    app.note(tr("Wait for this chat to connect, then press Enter to retry."));
                     return Task::none();
                 }
                 // Opening the chat again cleared its pending submission; the retry restores it.
@@ -141,11 +142,11 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             }
             if target == Target::NewChat {
                 if app.chat.roster_audience.is_some() {
-                    app.note("Return to General or a project to create a new chat.");
+                    app.note(tr("Return to General or a project to create a new chat."));
                     return Task::none();
                 }
                 if app.draft_files.pending > 0 {
-                    app.note("Wait for the attachment to finish before opening another tab.");
+                    app.note(tr("Wait for the attachment to finish before opening another tab."));
                     return Task::none();
                 }
             }
@@ -160,14 +161,16 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark);
     let state = &app.quick_entry;
     let target = state.target.unwrap_or(if app.current.is_some() { Target::Current } else { Target::NewChat });
-    let input = text_input("Ask Mercury anything…", &state.text).id(INPUT).on_input(|v| Message::QuickEntry(Action::Text(v)))
+    let input = text_input(tr("Ask Mercury anything…"), &state.text).id(INPUT).on_input(|v| Message::QuickEntry(Action::Text(v)))
         .on_submit(Message::QuickEntry(Action::Submit)).size(17).padding([10, 12]).width(Fill);
+    let dismiss = state.window.map_or(Action::Dismiss, Action::Unfocused);
+    let input = crate::wayland::quick_input(input, Message::QuickEntry(dismiss));
     let hint = if app.chat.held.applying {
-        "Applying chat settings — wait before sending"
+        tr("Applying chat settings — wait before sending")
     } else if app.running || app.chat.submitting {
-        "Mercury is replying — wait for it to finish"
+        tr("Mercury is replying — wait for it to finish")
     } else {
-        "Enter to send · Esc to dismiss"
+        tr("Enter to send · Esc to dismiss")
     };
     container(column![
         row![ui::icon("comment-discussion", 16, p.accent), input].spacing(10).align_y(Alignment::Center),

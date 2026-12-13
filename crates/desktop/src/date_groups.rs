@@ -2,6 +2,7 @@
 //! date dividers. The newest run of sessions has no divider; older rows are
 //! bucketed Earlier today → Yesterday → Earlier this week → Last week →
 //! Earlier this month → Month → Month Year, with a 4 AM day rollover.
+use crate::i18n::tr;
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone, Timelike};
 
 const MINUTE: i64 = 60_000;
@@ -22,15 +23,15 @@ fn nominal_day(ms: i64) -> NaiveDate {
 pub(super) fn bucket(ms: i64, now_ms: i64) -> (String, String) {
     let day = nominal_day(ms); let today = nominal_day(now_ms);
     let diff = (today - day).num_days();
-    if diff <= 0 { return ("today".into(), "Earlier today".into()); }
-    if diff == 1 { return ("yesterday".into(), "Yesterday".into()); }
+    if diff <= 0 { return ("today".into(), tr("Earlier today").into()); }
+    if diff == 1 { return ("yesterday".into(), tr("Yesterday").into()); }
     let week_start = today - Duration::days(today.weekday().num_days_from_monday() as i64);
-    if day >= week_start { return ("this-week".into(), "Earlier this week".into()); }
-    if day >= week_start - Duration::days(7) { return ("last-week".into(), "Last week".into()); }
-    if day.year() == today.year() && day.month() == today.month() { return ("this-month".into(), "Earlier this month".into()); }
-    let month = day.format("%B").to_string();
+    if day >= week_start { return ("this-week".into(), tr("Earlier this week").into()); }
+    if day >= week_start - Duration::days(7) { return ("last-week".into(), tr("Last week").into()); }
+    if day.year() == today.year() && day.month() == today.month() { return ("this-month".into(), tr("Earlier this month").into()); }
+    let month = day.format(tr("%B")).to_string();
     if day.year() == today.year() { (format!("m-{}-{}", day.year(), day.month()), month) }
-    else { (format!("my-{}-{}", day.year(), day.month()), format!("{month} {}", day.year())) }
+    else { (format!("my-{}-{}", day.year(), day.month()), day.format(tr("%B %Y")).to_string()) }
 }
 
 /// Everything at or above this time is the unlabelled head run.

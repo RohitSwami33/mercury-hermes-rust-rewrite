@@ -1,5 +1,6 @@
 //! Explicit, asynchronous copy of user-selected upstream conversations.
 //! Merely opening this panel never discovers or reads a database.
+use crate::i18n::tr;
 use crate::appearance::text;
 use mercury_library::{
     UpstreamHistory, UpstreamSession, ImportReport, Library, Project, SessionSummary,
@@ -83,12 +84,12 @@ impl ImportPanel {
                 self.result = None;
             }
             Message::Browse if self.working.is_none() => {
-                self.working = Some("Choosing a history file…");
+                self.working = Some(tr("Choosing a history file…"));
                 self.error = None;
                 return (
                     Task::perform(
                         async {
-                            tokio::task::spawn_blocking(|| crate::picker::choose("Choose a state.db history file", false))
+                            tokio::task::spawn_blocking(|| crate::picker::choose(tr("Choose a state.db history file"), false))
                                 .await
                                 .map_err(|error| error.to_string())
                                 .and_then(|result| result)
@@ -113,11 +114,11 @@ impl ImportPanel {
             Message::Load if self.working.is_none() => {
                 if self.path.trim().is_empty() {
                     self.error =
-                        Some("Choose a state.db file or enter its full path.".into());
+                        Some(tr("Choose a state.db file or enter its full path.").into());
                     return (Task::none(), None);
                 }
                 let path = expand_path(self.path.trim());
-                self.working = Some("Reading the selected history…");
+                self.working = Some(tr("Reading the selected history…"));
                 self.source = None;
                 self.result = None;
                 self.error = None;
@@ -126,7 +127,7 @@ impl ImportPanel {
                         async move {
                             tokio::task::spawn_blocking(move || load_source(&path))
                                 .await
-                                .map_err(|error| format!("Could not read history: {error}"))
+                                .map_err(|error| crate::tr_format!("Could not read history: {error}", "无法读取历史记录：{error}", "無法讀取歷史記錄：{error}"))
                                 .and_then(|result| result)
                         },
                         Message::Loaded,
@@ -149,32 +150,32 @@ impl ImportPanel {
             Message::Import(id) if self.working.is_none() => {
                 let Some(library) = library else {
                     self.error =
-                        Some("Your chat library is unavailable. Reopen the app and retry.".into());
+                        Some(tr("Your chat library is unavailable. Reopen the app and retry.").into());
                     return (Task::none(), None);
                 };
                 let Some(source) = &self.source else {
-                    self.error = Some("Open a history file first.".into());
+                    self.error = Some(tr("Open a history file first.").into());
                     return (Task::none(), None);
                 };
                 if !source.sessions.iter().any(|session| session.id == id) {
-                    self.error = Some("Choose a conversation from the loaded history.".into());
+                    self.error = Some(tr("Choose a conversation from the loaded history.").into());
                     return (Task::none(), None);
                 }
                 let history = Arc::clone(&source.history);
                 self.importing = Some(id.clone());
-                self.working = Some("Copying the selected conversation…");
+                self.working = Some(tr("Copying the selected conversation…"));
                 self.error = None;
                 self.result = None;
                 return (
                     Task::perform(
                         async move {
                             tokio::task::spawn_blocking(move || {
-                                let source = history.lock().map_err(|_| "History reader is unavailable. Read the selected file again.".to_owned())?;
+                                let source = history.lock().map_err(|_| tr("History reader is unavailable. Read the selected file again.").to_owned())?;
                                 library.import_upstream(&source, &id, project_id.as_deref())
-                                    .map_err(|error| format!("Could not import this conversation: {error:#}"))
+                                    .map_err(|error| crate::tr_format!("Could not import this conversation: {error:#}", "无法导入此对话：{error:#}", "無法匯入此對話：{error:#}"))
                             })
                             .await
-                            .map_err(|error| format!("Could not copy history: {error}"))
+                            .map_err(|error| crate::tr_format!("Could not copy history: {error}", "无法复制历史记录：{error}", "無法複製歷史記錄：{error}"))
                             .and_then(|result| result)
                         },
                         |result| Message::Imported(Box::new(result)),
@@ -215,34 +216,34 @@ impl ImportPanel {
     ) -> Element<'a, Message> {
         let busy = self.working.is_some();
         let destination = project
-            .map(|project| format!("Destination workspace: {}", project.name))
-            .unwrap_or_else(|| "Destination: chats without a workspace".into());
+            .map(|project| crate::tr_format!("Destination workspace: {}", "目标工作区：{}", "目標工作區：{}", project.name))
+            .unwrap_or_else(|| tr("Destination: chats without a workspace").into());
         let mut source_actions =
-            row![button("Read history").on_press_maybe((!busy).then_some(Message::Load)),]
+            row![button(tr("Read history")).on_press_maybe((!busy).then_some(Message::Load)),]
                 .spacing(10);
         {
             source_actions = source_actions
-                .push(button("Choose file…").on_press_maybe((!busy).then_some(Message::Browse)));
+                .push(button(tr("Choose file…")).on_press_maybe((!busy).then_some(Message::Browse)));
         }
         if self.source.is_some() {
             source_actions = source_actions.push(
-                button("Clear source")
+                button(tr("Clear source"))
                     .style(button::text)
                     .on_press_maybe((!busy).then_some(Message::Clear)),
             );
         }
         let source_card = column![
-            text("History file").size(13).font(semibold()),
-            text("Choose state.db from the profile you want to import. Your original history stays unchanged.").size(12).style(muted),
+            text(tr("History file")).size(13).font(semibold()),
+            text(tr("Choose state.db from the profile you want to import. Your original history stays unchanged.")).size(12).style(muted),
             text_input("/path/to/.hermes/state.db", &self.path)
                 .on_input(Message::PathChanged).on_submit(Message::Load).padding(9).size(13),
             source_actions,
             text(destination).size(12).style(muted),
-            text("Choose a project before importing to attach the copied session to it.").size(12).style(muted),
+            text(tr("Choose a project before importing to attach the copied session to it.")).size(12).style(muted),
         ].spacing(12);
         let mut content = column![
-            text("Import sessions").size(14).font(semibold()),
-            text("Copy selected sessions into this library.")
+            text(tr("Import sessions")).size(14).font(semibold()),
+            text(tr("Copy selected sessions into this library."))
                 .size(12)
                 .style(muted),
             container(source_card).width(Length::Fill),
@@ -266,9 +267,9 @@ impl ImportPanel {
         }
         if let Some(report) = &self.result {
             let heading = if report.already_imported {
-                "This conversation is already in your library"
+                tr("This conversation is already in your library")
             } else {
-                "Your conversation was copied"
+                tr("Your conversation was copied")
             };
             let mut result = column![
                 text(heading).size(14).font(semibold()),
@@ -277,8 +278,8 @@ impl ImportPanel {
             .spacing(10);
             if !report.already_imported {
                 result = result.push(
-                    text(format!(
-                        "{} conversation messages imported",
+                    text(crate::tr_format!(
+                        "{} conversation messages imported", "已导入 {} 条对话消息", "已匯入 {} 條對話訊息",
                         report.imported_messages
                     ))
                     .size(12)
@@ -289,17 +290,17 @@ impl ImportPanel {
                 result = result.push(text(format!("• {warning}")).size(12).style(muted));
             }
             result = result.push(
-                text(format!("Source archive: {}", report.archive_path.display()))
+                text(crate::tr_format!("Source archive: {}", "源归档：{}", "源封存：{}", report.archive_path.display()))
                     .size(11)
                     .style(muted),
             );
             result = result.push(
-                button("Open imported chat")
+                button(tr("Open imported chat"))
                     .on_press_maybe((!running && !busy).then_some(Message::OpenImported)),
             );
             if running {
                 result = result.push(
-                    text("Finish the active response before opening another session.")
+                    text(tr("Finish the active response before opening another session."))
                         .size(12)
                         .style(muted),
                 );
@@ -313,15 +314,15 @@ impl ImportPanel {
                 .filter(|session| matches_search(session, &self.query))
                 .collect();
             let mut list = column![
-                text("Sessions").size(14).font(semibold()),
-                text(format!(
-                    "{} matching conversations · {} total",
+                text(tr("Sessions")).size(14).font(semibold()),
+                text(crate::tr_format!(
+                    "{} matching conversations · {} total", "匹配 {} 条对话，共 {} 条", "符合 {} 條對話，共 {} 條",
                     matches.len(),
                     source.sessions.len()
                 ))
                 .size(12)
                 .style(muted),
-                text_input("Search sessions…", &self.query)
+                text_input(tr("Search sessions…"), &self.query)
                     .on_input(Message::Search)
                     .padding(9)
                     .size(13),
@@ -330,9 +331,9 @@ impl ImportPanel {
             if matches.is_empty() {
                 list = list.push(
                     text(if self.query.trim().is_empty() {
-                        "This history file contains no conversations."
+                        tr("This history file contains no conversations.")
                     } else {
-                        "No conversations match this search."
+                        tr("No conversations match this search.")
                     })
                     .size(12)
                     .style(muted),
@@ -340,20 +341,20 @@ impl ImportPanel {
             }
             for session in matches.iter().take(VISIBLE_SESSIONS) {
                 let title = if session.title.trim().is_empty() {
-                    "Untitled imported chat"
+                    tr("Untitled imported chat")
                 } else {
                     &session.title
                 };
                 let mut details = format!(
                     "{} · {}",
                     short_label(&session.source, 24),
-                    short_label(session.model.as_deref().unwrap_or("Unknown model"), 72)
+                    short_label(session.model.as_deref().unwrap_or(tr("Unknown model")), 72)
                 );
                 if session.archived {
-                    details.push_str(" · Archived");
+                    details.push_str(tr(" · Archived"));
                 }
                 if session.hidden {
-                    details.push_str(" · Hidden");
+                    details.push_str(tr(" · Hidden"));
                 }
                 let metadata = column![
                     text(short_label(title, 150)).size(13),
@@ -363,9 +364,9 @@ impl ImportPanel {
                 .spacing(5)
                 .width(Length::Fill);
                 let label = if self.importing.as_deref() == Some(session.id.as_str()) {
-                    "Copying…"
+                    tr("Copying…")
                 } else {
-                    "Import"
+                    tr("Import")
                 };
                 list = list.push(
                     container(
@@ -383,11 +384,11 @@ impl ImportPanel {
                 );
             }
             if matches.len() > VISIBLE_SESSIONS {
-                list = list.push(text(format!("Showing the first {VISIBLE_SESSIONS} matches. Refine your search to find another session.")).size(12).style(muted));
+                list = list.push(text(crate::tr_format!("Showing the first {VISIBLE_SESSIONS} matches. Refine your search to find another session.", "显示前 {VISIBLE_SESSIONS} 条匹配结果。请缩小搜索范围以查找其他会话。", "顯示前 {VISIBLE_SESSIONS} 條符合結果。請縮小搜尋範圍以尋找其他工作階段。")).size(12).style(muted));
             }
             if running {
                 list = list.push(
-                    text("Finish the active response before importing a session.")
+                    text(tr("Finish the active response before importing a session."))
                         .size(12)
                         .style(muted),
                 );
@@ -423,10 +424,10 @@ fn muted(theme: &Theme) -> iced::widget::text::Style {
 
 fn load_source(path: &Path) -> Result<LoadedSource, String> {
     let history = UpstreamHistory::open(path)
-        .map_err(|error| format!("Could not read this history file: {error:#}"))?;
+        .map_err(|error| crate::tr_format!("Could not read this history file: {error:#}", "无法读取此历史记录文件：{error:#}", "無法讀取此歷史記錄檔案：{error:#}"))?;
     let sessions = history
         .sessions()
-        .map_err(|error| format!("Could not list this history: {error:#}"))?;
+        .map_err(|error| crate::tr_format!("Could not list this history: {error:#}", "无法列出此历史记录：{error:#}", "無法列出此歷史記錄：{error:#}"))?;
     let path = history.database().to_owned();
     Ok(LoadedSource {
         history: Arc::new(Mutex::new(history)),

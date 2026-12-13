@@ -1,4 +1,5 @@
 //! Teams administration on the selected authenticated gateway.
+use crate::i18n::tr;
 use super::{Mercury, Message, remote, settings, ui};
 use crate::appearance::text;
 use iced::{Alignment, Element, Fill, Task, widget::{button, checkbox, column, container, pick_list, row, text_input}};
@@ -34,18 +35,18 @@ pub(super) struct State {
 
 fn connection(app: &mut Mercury) -> Result<(String, Arc<remote::Connection>), String> {
     let conn = app.chat_connection()?;
-    let root = app.library.as_ref().ok_or("Open a profile first")?.root().to_string_lossy();
+    let root = app.library.as_ref().ok_or(tr("Open a profile first"))?.root().to_string_lossy();
     let key = format!("{}:{}", root, conn.route.view_key().unwrap_or_else(|| "local".into()));
     Ok((key, conn))
 }
 fn scopes(status: &Value) -> Vec<Choice> {
-    status["administration_scopes"].as_object().into_iter().flat_map(|m| m.iter()).map(|(id, v)| Choice { id:id.clone(), label: format!("{} ({})", v["name"].as_str().unwrap_or("Scope"), v["kind"].as_str().unwrap_or("scope")) }).collect()
+    status["administration_scopes"].as_object().into_iter().flat_map(|m| m.iter()).map(|(id, v)| Choice { id:id.clone(), label: format!("{} ({})", v["name"].as_str().unwrap_or(tr("Scope")), v["kind"].as_str().unwrap_or("scope")) }).collect()
 }
 fn choices(map: &Value, label: impl Fn(&str, &Value) -> String) -> Vec<Choice> {
     map.as_object().into_iter().flat_map(|m|m.iter()).map(|(id,v)| Choice { id:id.clone(), label:label(id,v) }).collect()
 }
-fn roles(policy: &Value) -> Vec<Choice> { choices(&policy["roles"], |id,v| format!("{} · {}",v["name"].as_str().unwrap_or("Role"), short(id))) }
-fn members(policy: &Value) -> Vec<Choice> { choices(&policy["members"], |id,v| format!("{}{}", short(id), if v["revoked"] == true { " · revoked" } else { "" })) }
+fn roles(policy: &Value) -> Vec<Choice> { choices(&policy["roles"], |id,v| format!("{} · {}",v["name"].as_str().unwrap_or(tr("Role")), short(id))) }
+fn members(policy: &Value) -> Vec<Choice> { choices(&policy["members"], |id,v| format!("{}{}", short(id), if v["revoked"] == true { tr(" · revoked") } else { "" })) }
 fn registered_rels(policy: &Value) -> Vec<Choice> {
     policy["registered_rels"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|id|Choice{id:id.into(),label:id.into()}).collect()
 }
@@ -112,16 +113,16 @@ fn apply(app: &mut Mercury, change: Value, operation: &str) -> Task<Message> {
 
 fn apply_changes(app: &mut Mercury, changes: Vec<Value>, operation: &str) -> Task<Message> {
     if !active(&app.teams,operation) { return Task::none(); }
-    let Some(revision)=app.teams.status["revision"].as_u64() else { app.teams.error=Some("Reload the policy before saving.".into()); return Task::none() };
+    let Some(revision)=app.teams.status["revision"].as_u64() else { app.teams.error=Some(tr("Reload the policy before saving.").into()); return Task::none() };
     let (key,conn)=match connection(app) { Ok(v)=>v, Err(e)=>{app.teams.error=Some(e); return Task::none()} };
-    if key!=app.teams.key { app.teams.error=Some("The selected gateway changed. Reload Teams.".into()); return Task::none(); }
+    if key!=app.teams.key { app.teams.error=Some(tr("The selected gateway changed. Reload Teams.").into()); return Task::none(); }
     app.teams.operation=app.teams.operation.wrapping_add(1); let op=app.teams.operation;
     app.teams.saving=true; app.teams.error=None; app.teams.notice=None;
     call(conn,"teams.apply",json!({"request_id":uuid::Uuid::new_v4().to_string(),"expected_revision":revision,"changes":changes}),key,op,Action::Applied)
 }
 fn role_definition(state:&State)->Result<Value,String> {
-    let name=state.name.trim(); if name.is_empty() { return Err("Enter a role name.".into()); }
-    let tier=state.tier.parse::<u16>().map_err(|_|"Enter a role tier from 0 to 65535.".to_owned())?;
+    let name=state.name.trim(); if name.is_empty() { return Err(tr("Enter a role name.").into()); }
+    let tier=state.tier.parse::<u16>().map_err(|_|tr("Enter a role tier from 0 to 65535.").to_owned())?;
     let permissions=state.grants.iter().map(|v|serde_json::from_str::<Value>(v).map_err(|e|e.to_string())).collect::<Result<Vec<_>,_>>()?;
     Ok(json!({"name":name,"tier":tier,"permissions":permissions,"scopes":state.role_scopes}))
 }
@@ -135,8 +136,8 @@ fn load_role(state:&mut State, choice:&Choice) {
 fn finish_apply(state: &mut State, result: Reply) {
     state.saving=false; state.needs_reload=true;
     match result {
-        Ok(_)=>state.notice=Some("Saved. Reload Teams to review the new revision.".into()),
-        Err((error,reason))=>state.error=Some(if reason.as_deref()==Some("policy_revision_conflict") {"Policy revision conflict. Reload and review the current policy before saving again.".into()} else {error}),
+        Ok(_)=>state.notice=Some(tr("Saved. Reload Teams to review the new revision.").into()),
+        Err((error,reason))=>state.error=Some(if reason.as_deref()==Some("policy_revision_conflict") {tr("Policy revision conflict. Reload and review the current policy before saving again.").into()} else {error}),
     }
 }
 /// A policy event fences displayed data and in-flight reads. A save result still reports its conflict.
@@ -148,7 +149,7 @@ pub(super) fn invalidate(app:&mut Mercury, route:&remote::Route) {
     app.teams.status=Value::Null; app.teams.policy=Value::Null; app.teams.pending.clear(); app.teams.audit.clear(); app.teams.scope=None;
     app.teams.resources.clear(); app.teams.resource=None;
     app.teams.role=None; app.teams.member=None; app.teams.name.clear(); app.teams.tier.clear(); app.teams.grants.clear(); app.teams.role_scopes.clear(); app.teams.phy_owner.clear(); app.teams.rel=None; app.teams.rel_owner.clear(); app.teams.confirm_retire=false;
-    app.teams.notice=Some("Policy changed. Reload and review it before making changes.".into());
+    app.teams.notice=Some(tr("Policy changed. Reload and review it before making changes.").into());
 }
 pub(super) fn clear(app: &mut Mercury) {
     let generation = app.teams.generation.wrapping_add(1);
@@ -158,7 +159,7 @@ pub(super) fn clear(app: &mut Mercury) {
 pub(super) fn disconnected(app:&mut Mercury, route:&remote::Route) {
     let old_generation=app.teams.generation;
     invalidate(app,route);
-    if app.teams.generation!=old_generation {app.teams.notice=Some("Gateway disconnected. Reconnect and reload Teams.".into());}
+    if app.teams.generation!=old_generation {app.teams.notice=Some(tr("Gateway disconnected. Reconnect and reload Teams.").into());}
 }
 pub(super) fn update(app:&mut Mercury, action:Action)->Task<Message> {
     match action {
@@ -177,7 +178,7 @@ pub(super) fn update(app:&mut Mercury, action:Action)->Task<Message> {
         }
         Action::Policy(key,generation,result) if same(&app.teams,&key,generation) => match result {
             Ok(policy) if policy["revision"]==app.teams.status["revision"] => app.teams.policy=policy,
-            Ok(_)=>{app.teams.needs_reload=true; app.teams.error=Some("Policy revision changed while loading. Reload to review it.".into());}
+            Ok(_)=>{app.teams.needs_reload=true; app.teams.error=Some(tr("Policy revision changed while loading. Reload to review it.").into());}
             Err((error,_))=>app.teams.error=Some(error),
         },
         Action::Pending(key,generation,result) if same(&app.teams,&key,generation) => match result { Ok(v)=>app.teams.pending=v["accounts"].as_array().cloned().unwrap_or_default(), Err((e,_))=>app.teams.error=Some(e) },
@@ -187,7 +188,7 @@ pub(super) fn update(app:&mut Mercury, action:Action)->Task<Message> {
                 let field=match kind {"project"=>"projects","bot"=>"bots",_=>"groups"};
                 for row in value[field].as_array().into_iter().flatten() {
                     if let Some(id)=row["id"].as_str() {
-                        let name=row["display_name"].as_str().or_else(||row["name"].as_str()).unwrap_or("Resource");
+                        let name=row["display_name"].as_str().or_else(||row["name"].as_str()).unwrap_or(tr("Resource"));
                         app.teams.resources.push(Resource{id:id.into(),kind,label:format!("{kind}: {name}")});
                     }
                 }
@@ -379,122 +380,122 @@ mod tests {
 pub(super) fn view(app:&Mercury)->Element<'_,Message> {
     let s=&app.teams; let dark=app.dark; let p=ui::palette(dark);
     let action=|label:&'static str,enabled:bool,a:Action| button(text(label).size(12)).padding([6,10]).on_press_maybe(enabled.then_some(Message::Teams(a)));
-    let mut body=column![row![text("Teams").size(18).font(ui::medium()), iced::widget::Space::new().width(Fill), action("Reload",!s.loading&&!s.saving,Action::Refresh)].align_y(Alignment::Center)].spacing(12);
-    let gateway = if app.connections.config.mode==super::connections::Mode::Local { "Local gateway" } else { app.connections.config.url.as_str() };
-    body=body.push(text(format!("Selected gateway: {gateway}")).size(12).color(p.muted));
-    if s.loading { body=body.push(text("Loading Teams…").size(12).color(p.muted)); }
+    let mut body=column![row![text(tr("Teams")).size(18).font(ui::medium()), iced::widget::Space::new().width(Fill), action(tr("Reload"),!s.loading&&!s.saving,Action::Refresh)].align_y(Alignment::Center)].spacing(12);
+    let gateway = if app.connections.config.mode==super::connections::Mode::Local { tr("Local gateway") } else { app.connections.config.url.as_str() };
+    body=body.push(text(crate::tr_format!("Selected gateway: {gateway}", "所选网关：{gateway}", "所選閘道：{gateway}")).size(12).color(p.muted));
+    if s.loading { body=body.push(text(tr("Loading Teams…")).size(12).color(p.muted)); }
     if let Some(error)=&s.error { body=body.push(text(error).size(12).color(iced::Color::from_rgb8(220,80,80))); }
     if let Some(note)=&s.notice { body=body.push(text(note).size(12).color(p.muted)); }
     if s.status["initialized"]==false {
         let local=app.connections.config.mode==super::connections::Mode::Local;
-        body=body.push(text("Teams is not initialized for this gateway. The local owner can initialize it after enrolling an OAuth owner.").size(12))
-            .push(action("Initialize Teams",local&&!s.saving&&!s.needs_reload,Action::Initialize));
+        body=body.push(text(tr("Teams is not initialized for this gateway. The local owner can initialize it after enrolling an OAuth owner.")).size(12))
+            .push(action(tr("Initialize Teams"),local&&!s.saving&&!s.needs_reload,Action::Initialize));
     } else if s.status["initialized"]==true {
-        body=body.push(text(format!("Revision {} · Teams {}",s.status["revision"],if s.status["teams_enabled"]==true {"enabled"}else{"disabled"})).size(12).color(p.muted));
-        body=body.push(text(format!("Profile {} · Your member {}",short(s.status["profile"].as_str().unwrap_or("")),short(s.status["member"].as_str().unwrap_or("")))).size(12).color(p.muted));
-        if s.status["owner"]==true { let enabled=s.status["teams_enabled"]==true; body=body.push(action(if enabled {"Disable Teams"} else {"Enable Teams"},active(s,"owner"),Action::Enable(!enabled))); }
+        body=body.push(text(crate::tr_format!("Revision {} · Teams {}", "版本 {} · 团队{}", "版本 {} · 團隊{}",s.status["revision"],if s.status["teams_enabled"]==true {"enabled"}else{"disabled"})).size(12).color(p.muted));
+        body=body.push(text(crate::tr_format!("Profile {} · Your member {}", "配置 {} · 你的成员身份 {}", "設定檔 {} · 你的成員身分 {}",short(s.status["profile"].as_str().unwrap_or("")),short(s.status["member"].as_str().unwrap_or("")))).size(12).color(p.muted));
+        if s.status["owner"]==true { let enabled=s.status["teams_enabled"]==true; body=body.push(action(if enabled {tr("Disable Teams")} else {tr("Enable Teams")},active(s,"owner"),Action::Enable(!enabled))); }
         if s.status["owner"]==true {
-            body=body.push(row![pick_list(s.resources.clone(),s.resource.clone(),|resource|Message::Teams(Action::Resource(resource))).placeholder("Select existing project, bot or group").text_size(12).padding([6,10]).width(300),action("Register scope",active(s,"owner")&&s.resource.is_some(),Action::RegisterScope)].spacing(8));
+            body=body.push(row![pick_list(s.resources.clone(),s.resource.clone(),|resource|Message::Teams(Action::Resource(resource))).placeholder(tr("Select existing project, bot or group")).text_size(12).padding([6,10]).width(300),action(tr("Register scope"),active(s,"owner")&&s.resource.is_some(),Action::RegisterScope)].spacing(8));
         }
         let opts=scopes(&s.status);
-        body=body.push(row![text("Administration scope").size(12),pick_list(opts,s.scope.clone(),|scope|Message::Teams(Action::Scope(scope))).placeholder("No administration scopes").text_size(12).padding([6,10]).width(250)].spacing(10).align_y(Alignment::Center));
+        body=body.push(row![text(tr("Administration scope")).size(12),pick_list(opts,s.scope.clone(),|scope|Message::Teams(Action::Scope(scope))).placeholder(tr("No administration scopes")).text_size(12).padding([6,10]).width(250)].spacing(10).align_y(Alignment::Center));
         if allowed(s,"enroll_members") {
-            body=body.push(text("Verified enrollment requests").size(14).font(ui::medium()));
+            body=body.push(text(tr("Verified enrollment requests")).size(14).font(ui::medium()));
             if s.status["owner"]!=true {
-                body=body.push(row![text_input("Request code",&s.lookup).on_input(|v|Message::Teams(Action::Lookup(v))).size(12).padding([6,10]),action("Find request",active(s,"enroll_members"),Action::FindPending)].spacing(8));
+                body=body.push(row![text_input(tr("Request code"),&s.lookup).on_input(|v|Message::Teams(Action::Lookup(v))).size(12).padding([6,10]),action(tr("Find request"),active(s,"enroll_members"),Action::FindPending)].spacing(8));
             }
-            if s.pending.is_empty() {body=body.push(text("No requests loaded.").size(12).color(p.muted));}
+            if s.pending.is_empty() {body=body.push(text(tr("No requests loaded.")).size(12).color(p.muted));}
             for account in &s.pending {
                 let request=account["request"].as_str().unwrap_or_default();
                 let identity=&account["identity"];
                 let issuer=identity["issuer"].as_str().filter(|s|!s.is_empty()); let subject=identity["subject"].as_str().filter(|s|!s.is_empty());
-                body=body.push(row![text(format!("{} · {}",issuer.unwrap_or("Unknown issuer"),subject.unwrap_or("Unknown account"))).size(12).width(Fill), action("Enroll",active(s,"enroll_members")&&!request.is_empty()&&issuer.is_some()&&subject.is_some()&&s.scope.is_some(),Action::Enroll(request.into()))].spacing(8).align_y(Alignment::Center));
+                body=body.push(row![text(format!("{} · {}",issuer.unwrap_or(tr("Unknown issuer")),subject.unwrap_or(tr("Unknown account")))).size(12).width(Fill), action(tr("Enroll"),active(s,"enroll_members")&&!request.is_empty()&&issuer.is_some()&&subject.is_some()&&s.scope.is_some(),Action::Enroll(request.into()))].spacing(8).align_y(Alignment::Center));
             }
         }
         if allowed(s,"create_roles") || allowed(s,"edit_roles") || allowed(s,"assign_roles") {
-            body=body.push(text("Roles and assignments").size(14).font(ui::medium()));
-            let available=roles(&s.policy); body=body.push(row![pick_list(available,s.role.clone(),|r|Message::Teams(Action::Role(r))).placeholder("Select role").text_size(12).padding([6,10]).width(250),action("New role",active(s,"create_roles"),Action::NewRole)].spacing(8));
+            body=body.push(text(tr("Roles and assignments")).size(14).font(ui::medium()));
+            let available=roles(&s.policy); body=body.push(row![pick_list(available,s.role.clone(),|r|Message::Teams(Action::Role(r))).placeholder(tr("Select role")).text_size(12).padding([6,10]).width(250),action(tr("New role"),active(s,"create_roles"),Action::NewRole)].spacing(8));
             if allowed(s,"create_roles") || allowed(s,"edit_roles") {
-                body=body.push(row![text_input("Role name",&s.name).on_input(|v|Message::Teams(Action::RoleName(v))).size(12).padding([6,10]),text_input("Tier",&s.tier).on_input(|v|Message::Teams(Action::RoleTier(v))).size(12).padding([6,10]).width(90)].spacing(8));
-                body=body.push(text("Role scopes").size(12));
+                body=body.push(row![text_input(tr("Role name"),&s.name).on_input(|v|Message::Teams(Action::RoleName(v))).size(12).padding([6,10]),text_input(tr("Tier"),&s.tier).on_input(|v|Message::Teams(Action::RoleTier(v))).size(12).padding([6,10]).width(90)].spacing(8));
+                body=body.push(text(tr("Role scopes")).size(12));
                 for scope in scopes(&s.status) { let id=scope.id.clone(); let selected=s.role_scopes.contains(&id); body=body.push(checkbox(selected).label(scope.label).on_toggle(move |v|Message::Teams(Action::RoleScope(id.clone(),v))).text_size(12)); }
-                body=body.push(button(text(format!("{} permissions · {} selected",if s.show_permissions {"Hide"} else {"Edit"},s.grants.len())).size(12)).padding([5,10]).on_press(Message::Teams(Action::TogglePermissions)));
+                body=body.push(button(text(crate::tr_format!("{} permissions · {} selected", "{} 项权限 · 已选择 {} 项", "{} 項權限 · 已選取 {} 項",if s.show_permissions {tr("Hide")} else {tr("Edit")},s.grants.len())).size(12)).padding([5,10]).on_press(Message::Teams(Action::TogglePermissions)));
                 if s.show_permissions { for grant in s.status["actions"].as_array().into_iter().flatten() {
                     let key=grant.to_string(); let label=grant.as_str().map(str::to_owned).or_else(||grant["host"].as_str().map(str::to_owned)).unwrap_or_else(||key.clone());
                     let checked=s.grants.contains(&key); body=body.push(checkbox(checked).label(label).on_toggle(move |v|Message::Teams(Action::Permission(key.clone(),v))).text_size(12));
                 }
                 if s.status["reliquary_enabled"]==true {
-                    body=body.push(text("Reliquary permissions").size(12).font(ui::medium()));
+                    body=body.push(text(tr("Reliquary permissions")).size(12).font(ui::medium()));
                     for grant in s.status["rel_permissions"].as_array().into_iter().flatten().filter(|grant|grant.is_string()) {
                         if s.status["actions"].as_array().is_some_and(|actions|actions.contains(grant)) {continue;}
                         let key=grant.to_string(); let label=grant.as_str().unwrap_or_default().to_owned(); let checked=s.grants.contains(&key);
                         body=body.push(checkbox(checked).label(label).on_toggle(move |v|Message::Teams(Action::Permission(key.clone(),v))).text_size(12));
                     }
                 } else {
-                    body=body.push(text("Permissions not shown by this provider remain in existing roles.").size(11).color(p.muted));
+                    body=body.push(text(tr("Permissions not shown by this provider remain in existing roles.")).size(11).color(p.muted));
                 }}
-                body=body.push(row![action("Create role",active(s,"create_roles")&&s.role.is_none(),Action::CreateRole),action("Save role changes",active(s,"edit_roles")&&s.role.is_some(),Action::EditRole),action("Retire role…",active(s,"edit_roles")&&s.role.is_some()&&!s.confirm_retire,Action::AskRetire(true))].spacing(8));
+                body=body.push(row![action(tr("Create role"),active(s,"create_roles")&&s.role.is_none(),Action::CreateRole),action(tr("Save role changes"),active(s,"edit_roles")&&s.role.is_some(),Action::EditRole),action(tr("Retire role…"),active(s,"edit_roles")&&s.role.is_some()&&!s.confirm_retire,Action::AskRetire(true))].spacing(8));
                 if s.confirm_retire {
-                    body=body.push(text("Retiring this role removes its assignments. Continue?").size(12).color(p.muted))
-                        .push(row![action("Cancel",!s.saving,Action::AskRetire(false)),action("Retire role",active(s,"edit_roles")&&s.role.is_some(),Action::RetireRole)].spacing(8));
+                    body=body.push(text(tr("Retiring this role removes its assignments. Continue?")).size(12).color(p.muted))
+                        .push(row![action(tr("Cancel"),!s.saving,Action::AskRetire(false)),action(tr("Retire role"),active(s,"edit_roles")&&s.role.is_some(),Action::RetireRole)].spacing(8));
                 }
             }
             if allowed(s,"assign_roles") {
-                body=body.push(row![pick_list(members(&s.policy),s.member.clone(),|m|Message::Teams(Action::Member(m))).placeholder("Select member").text_size(12).padding([6,10]).width(250),action("Assign selected role",active(s,"assign_roles")&&s.member.is_some()&&s.role.is_some()&&s.scope.is_some(),Action::AssignRole)].spacing(8));
+                body=body.push(row![pick_list(members(&s.policy),s.member.clone(),|m|Message::Teams(Action::Member(m))).placeholder(tr("Select member")).text_size(12).padding([6,10]).width(250),action(tr("Assign selected role"),active(s,"assign_roles")&&s.member.is_some()&&s.role.is_some()&&s.scope.is_some(),Action::AssignRole)].spacing(8));
                 for assignment in s.policy["assignments"].as_array().into_iter().flatten() {
                     if assignment["scope"].as_str() != s.scope.as_ref().map(|scope|scope.id.as_str()) { continue; }
                     let member=assignment["member"].as_str().unwrap_or_default(); let role=assignment["role"].as_str().unwrap_or_default();
-                    let name=s.policy["roles"][role]["name"].as_str().unwrap_or("Role");
-                    body=body.push(row![text(format!("{} · {}",short(member),name)).size(12).width(Fill),action("Remove assignment",active(s,"assign_roles"),Action::Unassign(assignment.clone()))].spacing(8).align_y(Alignment::Center));
+                    let name=s.policy["roles"][role]["name"].as_str().unwrap_or(tr("Role"));
+                    body=body.push(row![text(format!("{} · {}",short(member),name)).size(12).width(Fill),action(tr("Remove assignment"),active(s,"assign_roles"),Action::Unassign(assignment.clone()))].spacing(8).align_y(Alignment::Center));
                 }
             }
         }
         if allowed(s,"remove_members") {
-            body=body.push(row![pick_list(members(&s.policy),s.member.clone(),|m|Message::Teams(Action::Member(m))).placeholder("Select member").text_size(12).padding([6,10]).width(250),action("Remove member",active(s,"remove_members")&&s.member.is_some(),Action::RevokeMember)].spacing(8));
+            body=body.push(row![pick_list(members(&s.policy),s.member.clone(),|m|Message::Teams(Action::Member(m))).placeholder(tr("Select member")).text_size(12).padding([6,10]).width(250),action(tr("Remove member"),active(s,"remove_members")&&s.member.is_some(),Action::RevokeMember)].spacing(8));
         }
         if s.status["reliquary_enabled"]==true {
             body=body.push(text("Reliquary").size(14).font(ui::medium()));
             if allowed(s,"bind_phy") {
                 let current=s.member.as_ref().and_then(|member|s.policy["members"][&member.id]["phy"].as_str());
-                body=body.push(row![pick_list(members(&s.policy),s.member.clone(),|m|Message::Teams(Action::Member(m))).placeholder("Select member").text_size(12).padding([6,10]).width(250),
-                    text(current.map(|id|format!("Linked PHY: {id}")).unwrap_or_else(||"No PHY linked".into())).size(12).color(p.muted)].spacing(8).align_y(Alignment::Center))
-                    .push(row![text_input("Existing PHY owner UUID",&s.phy_owner).on_input(|v|Message::Teams(Action::PhyOwner(v))).size(12).padding([6,10]),
-                        action("Link PHY",active(s,"bind_phy")&&s.member.is_some()&&!s.phy_owner.trim().is_empty(),Action::RegisterPhy),
-                        action("Withdraw PHY",active(s,"bind_phy")&&s.member.is_some()&&current.is_some(),Action::WithdrawPhy)].spacing(8));
+                body=body.push(row![pick_list(members(&s.policy),s.member.clone(),|m|Message::Teams(Action::Member(m))).placeholder(tr("Select member")).text_size(12).padding([6,10]).width(250),
+                    text(current.map(|id|crate::tr_format!("Linked PHY: {id}", "已关联 PHY：{id}", "已關聯 PHY：{id}")).unwrap_or_else(||tr("No PHY linked").into())).size(12).color(p.muted)].spacing(8).align_y(Alignment::Center))
+                    .push(row![text_input(tr("Existing PHY owner UUID"),&s.phy_owner).on_input(|v|Message::Teams(Action::PhyOwner(v))).size(12).padding([6,10]),
+                        action(tr("Link PHY"),active(s,"bind_phy")&&s.member.is_some()&&!s.phy_owner.trim().is_empty(),Action::RegisterPhy),
+                        action(tr("Withdraw PHY"),active(s,"bind_phy")&&s.member.is_some()&&current.is_some(),Action::WithdrawPhy)].spacing(8));
             }
             if allowed(s,"bind_scope") {
                 let selected=s.rel.as_ref().map(|rel|rel.id.as_str());
                 let bound=selected.is_some_and(|id|scope_rels(s).iter().any(|rel|rel.as_str()==Some(id)));
                 let current=scope_rels(s).iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
-                body=body.push(text(if current.is_empty(){String::from("No RELs bound to this scope.")}else{format!("Bound RELs: {current}")}).size(12).color(p.muted))
-                    .push(row![pick_list(registered_rels(&s.policy),s.rel.clone(),|rel|Message::Teams(Action::Rel(rel))).placeholder("Select registered REL").text_size(12).padding([6,10]).width(300),
-                        action("Bind REL",active(s,"bind_scope")&&s.scope.is_some()&&s.rel.is_some()&&!bound,Action::BindRel),
-                        action("Unbind REL",active(s,"bind_scope")&&s.scope.is_some()&&s.rel.is_some()&&bound,Action::UnbindRel)].spacing(8))
-                    .push(row![text_input("REL owner UUID",&s.rel_owner).on_input(|v|Message::Teams(Action::RelOwner(v))).size(12).padding([6,10]),
-                        action("Bind entered REL",active(s,"bind_scope")&&s.scope.is_some()&&uuid::Uuid::parse_str(s.rel_owner.trim()).is_ok(),Action::BindEnteredRel)].spacing(8));
+                body=body.push(text(if current.is_empty(){String::from(tr("No RELs bound to this scope."))}else{crate::tr_format!("Bound RELs: {current}", "已绑定的 REL：{current}", "已綁定的 REL：{current}")}).size(12).color(p.muted))
+                    .push(row![pick_list(registered_rels(&s.policy),s.rel.clone(),|rel|Message::Teams(Action::Rel(rel))).placeholder(tr("Select registered REL")).text_size(12).padding([6,10]).width(300),
+                        action(tr("Bind REL"),active(s,"bind_scope")&&s.scope.is_some()&&s.rel.is_some()&&!bound,Action::BindRel),
+                        action(tr("Unbind REL"),active(s,"bind_scope")&&s.scope.is_some()&&s.rel.is_some()&&bound,Action::UnbindRel)].spacing(8))
+                    .push(row![text_input(tr("REL owner UUID"),&s.rel_owner).on_input(|v|Message::Teams(Action::RelOwner(v))).size(12).padding([6,10]),
+                        action(tr("Bind entered REL"),active(s,"bind_scope")&&s.scope.is_some()&&uuid::Uuid::parse_str(s.rel_owner.trim()).is_ok(),Action::BindEnteredRel)].spacing(8));
             }
             if s.status["owner"] == true {
                 let scope_ready = active(s, "bind_scope") && s.scope.is_some();
                 body = body.push(row![
-                    action("New REL owner ID", scope_ready, Action::NewRelOwner),
+                    action(tr("New REL owner ID"), scope_ready, Action::NewRelOwner),
                     action(
-                        "Register and bind REL",
+                        tr("Register and bind REL"),
                         scope_ready && uuid::Uuid::parse_str(s.rel_owner.trim()).is_ok(),
                         Action::RegisterAndBindRel,
                     ),
                 ].spacing(8));
             }
             if s.status["owner"]==true && let Some(enabled)=s.policy["fine_grained_reads"].as_bool() {
-                body=body.push(action(if enabled {"Disable fine-grained REL reads"}else{"Enable fine-grained REL reads"},active(s,"owner"),Action::FineGrained(!enabled)));
+                body=body.push(action(if enabled {tr("Disable fine-grained REL reads")}else{tr("Enable fine-grained REL reads")},active(s,"owner"),Action::FineGrained(!enabled)));
             }
         }
         if allowed(s,"read_audit") {
-            body=body.push(text("Recent policy audit").size(14).font(ui::medium()));
+            body=body.push(text(tr("Recent policy audit")).size(14).font(ui::medium()));
             for receipt in &s.audit {
                 let changes = receipt["changes"].as_array().into_iter().flatten().filter_map(|change|change["kind"].as_str()).collect::<Vec<_>>().join(", ");
-                body=body.push(text(format!("Revision {} · actor {} · {}",receipt["revision"],short(receipt["actor"].as_str().unwrap_or("")),changes)).size(12).color(p.muted));
+                body=body.push(text(crate::tr_format!("Revision {} · actor {} · {}", "版本 {} · 操作者 {} · {}", "版本 {} · 操作者 {} · {}",receipt["revision"],short(receipt["actor"].as_str().unwrap_or("")),changes)).size(12).color(p.muted));
             }
         }
-    } else if !s.loading { body=body.push(text("Reload to connect to the selected gateway.").size(12).color(p.muted)); }
+    } else if !s.loading { body=body.push(text(tr("Reload to connect to the selected gateway.")).size(12).color(p.muted)); }
     settings::settings_content(container(body).width(Fill).into())
 }

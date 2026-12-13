@@ -14,6 +14,7 @@ fn read_aloud_waits_for_stopped_dictation_to_reach_its_draft() {
         app.voice.voices = vec![Voice {
             id: "v".into(),
             name: "Fixture".into(),
+            locale: String::new(),
         }];
         app.voice.recording = true;
         let epoch = app.voice.epoch;
@@ -61,6 +62,7 @@ fn changing_chat_or_cancelling_dictation_drops_the_deferred_read_aloud() {
         app.voice.voices = vec![Voice {
             id: "v".into(),
             name: "Fixture".into(),
+            locale: String::new(),
         }];
         for switch_chat in [true, false] {
             app.voice.recording = true;
@@ -107,6 +109,7 @@ fn a_gateway_scope_change_cannot_receive_a_deferred_dictation_transcript() {
         app.voice.voices = vec![Voice {
             id: "v".into(),
             name: "Fixture".into(),
+            locale: String::new(),
         }];
         app.voice.recording = true;
         let epoch = app.voice.epoch;
@@ -132,6 +135,7 @@ fn failed_dictation_keeps_its_error_and_drops_the_deferred_read_aloud() {
         app.voice.voices = vec![Voice {
             id: "v".into(),
             name: "Fixture".into(),
+            locale: String::new(),
         }];
         app.voice.recording = true;
         let epoch = app.voice.epoch;

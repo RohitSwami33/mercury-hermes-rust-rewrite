@@ -1,4 +1,5 @@
 //! The Iced terminal is a viewer. The authenticated profile gateway owns terminal access.
+use crate::i18n::tr;
 #[cfg(all(test, windows))]
 pub(crate) mod acceptance;
 #[cfg(test)]
@@ -62,7 +63,7 @@ struct Bookmark {
 impl Bookmark {
     fn save(&self, path: &Path) -> Result<(), String> {
         use std::io::Write;
-        let dir = path.parent().ok_or("Missing terminal bookmark directory")?;
+        let dir = path.parent().ok_or(tr("Missing terminal bookmark directory"))?;
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
         serde_json::to_writer(&mut file, self).map_err(|e| e.to_string())?;
@@ -216,7 +217,7 @@ impl TerminalPane {
             Ok(files) => files,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
             Err(e) => {
-                self.error = Some(format!("Could not restore terminal tabs: {e}"));
+                self.error = Some(crate::tr_format!("Could not restore terminal tabs: {e}", "无法恢复终端标签页：{e}", "無法還原終端機分頁：{e}"));
                 return;
             }
         };
@@ -251,7 +252,7 @@ impl TerminalPane {
                     closing: false,
                     parser: vt100::Parser::new(self.rows, self.cols, 1000),
                     editor: text_editor::Content::new(),
-                    notice: Some("Select to reattach".into()),
+                    notice: Some(tr("Select to reattach").into()),
                 },
             );
             self.current = Some(self.next);
@@ -274,18 +275,18 @@ impl TerminalPane {
             Some(Access::Local { .. })
         ) {
             self.error =
-                Some("Select the local gateway to sign in to a local provider CLI.".into());
+                Some(tr("Select the local gateway to sign in to a local provider CLI.").into());
             return Task::none();
         }
         self.new_shell(Some(format!("{command}\r").into_bytes()))
     }
     fn new_shell(&mut self, initial: Option<Vec<u8>>) -> Task<Action> {
         let Some(target) = &self.target else {
-            self.error = Some("Connect to a profile gateway to open a terminal.".into());
+            self.error = Some(tr("Connect to a profile gateway to open a terminal.").into());
             return Task::none();
         };
         if self.tabs.len() >= 16 {
-            self.error = Some("Close a terminal before opening another.".into());
+            self.error = Some(tr("Close a terminal before opening another.").into());
             return Task::none();
         }
         self.next += 1;
@@ -301,7 +302,7 @@ impl TerminalPane {
                 name: "Terminal".into(),
             };
             if let Err(e) = pending.save(&bookmark) {
-                self.error = Some(format!("Could not save terminal launch: {e}"));
+                self.error = Some(crate::tr_format!("Could not save terminal launch: {e}", "无法保存终端启动信息：{e}", "無法儲存終端機啟動資訊：{e}"));
                 return Task::none();
             }
         }
@@ -324,11 +325,11 @@ impl TerminalPane {
     }
     fn attach_existing(&mut self, terminal_id: String) -> Task<Action> {
         if !mercury_engine::herdr::valid_id(&terminal_id) {
-            self.error = Some("Invalid agent terminal ID.".into());
+            self.error = Some(tr("Invalid agent terminal ID.").into());
             return Task::none();
         }
         let Some(target) = &self.target else {
-            self.error = Some("Connect to a profile gateway to open an agent terminal.".into());
+            self.error = Some(tr("Connect to a profile gateway to open an agent terminal.").into());
             return Task::none();
         };
         if let Some((&id, _)) = self.tabs.iter().find(|(_, tab)| tab.terminal_id.as_deref() == Some(&terminal_id)) {
@@ -336,7 +337,7 @@ impl TerminalPane {
             return self.attach(id, None);
         }
         if self.tabs.len() >= 16 {
-            self.error = Some("Close a terminal before opening another.".into());
+            self.error = Some(tr("Close a terminal before opening another.").into());
             return Task::none();
         }
         self.next += 1;
@@ -344,7 +345,7 @@ impl TerminalPane {
         let bookmark = target.root.join("terminal-tabs").join(format!("{}.json", uuid::Uuid::new_v4()));
         let saved = Bookmark { scope: target.scope.clone(), terminal_id: Some(terminal_id.clone()), name: "Agent PTY".into() };
         if let Err(error) = saved.save(&bookmark) {
-            self.error = Some(format!("Could not save agent terminal bookmark: {error}"));
+            self.error = Some(crate::tr_format!("Could not save agent terminal bookmark: {error}", "无法保存智能体终端书签：{error}", "無法儲存代理程式終端機書籤：{error}"));
             return Task::none();
         }
         let tab = Tab {
@@ -356,7 +357,7 @@ impl TerminalPane {
             closing: false,
             parser: vt100::Parser::new(self.rows, self.cols, 1000),
             editor: text_editor::Content::new(),
-            notice: Some("Connecting…".into()),
+            notice: Some(tr("Connecting…").into()),
         };
         self.tabs.insert(id, tab);
         self.current = Some(id);
@@ -397,7 +398,7 @@ impl TerminalPane {
         }
         tab.commands = Some(commands);
         tab.parser = vt100::Parser::new(self.rows, self.cols, 1000);
-        tab.notice = Some("Connecting…".into());
+        tab.notice = Some(tr("Connecting…").into());
         Task::batch([
             Task::run(
                 iced::stream::channel(24, move |ui| request.stream(id, generation, input, ui)),
@@ -411,7 +412,7 @@ impl TerminalPane {
             if let Err(e) = std::fs::remove_file(&tab.bookmark)
                 && e.kind() != std::io::ErrorKind::NotFound
             {
-                self.error = Some(format!("Could not remove the terminal bookmark: {e}"));
+                self.error = Some(crate::tr_format!("Could not remove the terminal bookmark: {e}", "无法移除终端书签：{e}", "無法移除終端機書籤：{e}"));
             }
         }
         if self.current == Some(id) {
@@ -429,7 +430,7 @@ impl TerminalPane {
         if let Some(commands) = &tab.commands {
             match commands.try_send(Command::End) {
                 Ok(()) => tab.closing = true,
-                Err(_) => self.error = Some("Terminal is busy. Try closing it again.".into()),
+                Err(_) => self.error = Some(tr("Terminal is busy. Try closing it again.").into()),
             }
         } else if tab.terminal_id.is_some() || matches!(request.access, Access::Local { .. }) {
             tab.closing = true;
@@ -527,7 +528,7 @@ impl TerminalPane {
             }
             Action::Input(bytes) => {
                 if bytes.len() > 1_048_576 {
-                    self.error = Some("Terminal input exceeds 1 MiB".into());
+                    self.error = Some(tr("Terminal input exceeds 1 MiB").into());
                 } else if let Some(tab) = self.current_mut() {
                     if tab.parser.screen().scrollback() > 0 {
                         tab.parser.screen_mut().set_scrollback(0);
@@ -536,12 +537,12 @@ impl TerminalPane {
                     match &tab.commands {
                         Some(commands) if !tab.closing => {
                             if commands.try_send(Command::Input(bytes)).is_err() {
-                                self.error = Some("Terminal input busy or disconnected".into());
+                                self.error = Some(tr("Terminal input busy or disconnected").into());
                             }
                         }
                         _ => {
                             self.error =
-                                Some("Select the terminal tab to reattach before typing.".into())
+                                Some(tr("Select the terminal tab to reattach before typing.").into())
                         }
                     }
                 }
@@ -569,7 +570,7 @@ impl TerminalPane {
                     if tab.parser.screen().size() != (rows, cols) {
                         if let Some(commands) = &tab.commands {
                             if commands.try_send(Command::Resize { rows, cols }).is_err() {
-                                tab.notice = Some("Terminal resize could not be delivered".into());
+                                tab.notice = Some(tr("Terminal resize could not be delivered").into());
                             }
                         }
                         tab.parser.screen_mut().set_size(rows, cols);
@@ -591,7 +592,7 @@ impl TerminalPane {
         for (&id, t) in self.tabs.iter() {
             rail = rail
                 .push(
-                    button(text(&t.name).size(11))
+                    button(text(match t.name.as_str() { "Terminal" | "Agent PTY" => tr(&t.name), _ => &t.name }).size(11))
                         .on_press(Action::Select(id))
                         .style(button::text),
                 )
@@ -615,7 +616,7 @@ impl TerminalPane {
                 && !selection.trim().is_empty()
             {
                 body = body.push(
-                    button(text("Add to chat").size(11))
+                    button(text(tr("Add to chat")).size(11))
                         .on_press(Action::AddToChat(selection))
                         .style(button::text),
                 );
@@ -646,7 +647,7 @@ impl TerminalPane {
                     s
                 });
             body = body.push(
-                sensor(editor)
+                sensor(crate::wayland::terminal_input(editor))
                     .on_resize(Action::Resize)
                     .on_show(Action::Resize),
             );
@@ -654,7 +655,7 @@ impl TerminalPane {
                 body = body.push(text(end).size(11));
             }
         } else {
-            body = body.push(container(button("New terminal").on_press(Action::New)).center(Fill));
+            body = body.push(container(button(tr("New terminal")).on_press(Action::New)).center(Fill));
         }
         container(body).padding(4).width(Fill).height(Fill).into()
     }

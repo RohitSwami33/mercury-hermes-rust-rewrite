@@ -2,6 +2,7 @@
 //! profile — skills as stars clustered by category around the core, linked by
 //! their related skills, with freeform memories listed beside it. Hover to
 //! read a star, click to inspect it; share codes export or load a map.
+use crate::i18n::tr;
 use super::{Mercury, Message, ui};
 use crate::appearance::text;
 use mercury_engine::starmap::{Graph, Node};
@@ -26,7 +27,7 @@ impl State {
         let code = share.strip_prefix("mercury-starmap:").or_else(|| share.strip_prefix("hermes-starmap:")).unwrap_or(share);
         match base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(code).ok().and_then(|b| serde_json::from_slice::<Graph>(&b).ok()) {
             Some(graph) if graph.nodes.len() <= 20_000 => { self.replace_graph(graph); self.imported = true; self.selected = None; self.share.clear(); self.error = None; }
-            _ => self.error = Some("That is not a star map share code.".into()),
+            _ => self.error = Some(tr("That is not a star map share code.").into()),
         }
     }
 
@@ -145,8 +146,8 @@ impl canvas::Program<Message> for Map<'_> {
             let mut at = center + Vector::new((ring * 1.38) * angle.cos(), (ring * 1.38) * angle.sin());
             let label = format!("{} · {count}", name.to_uppercase());
             // Centered labels near the left or right edge would run off the canvas: keep the
-            // whole label inside it (uppercase 10px text is at most about 7px per character).
-            let half = label.chars().count() as f32 * 3.5 + 6.0;
+            // whole label inside it (uppercase 10px text uses about 7px per column).
+            let half = unicode_width::UnicodeWidthStr::width(label.as_str()) as f32 * 3.5 + 6.0;
             at.x = at.x.clamp(half.min(frame.width() / 2.0), (frame.width() - half).max(frame.width() / 2.0));
             frame.fill_text(canvas::Text { content: label, position: at, color: hue(name), size: 10.0.into(),
                 align_x: iced::advanced::text::Alignment::Center, align_y: iced::alignment::Vertical::Center, ..Default::default() });
@@ -173,21 +174,21 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     let state = &app.starmap; let p = ui::palette(app.dark);
     let act = Message::Starmap;
     let g = &state.graph;
-    let mut header = row![text(format!("{} skills · {} categories · {} related links · {} memories", g.nodes.len(), g.clusters.len(), g.edges.len(), g.memory.len())).size(12).color(p.muted).width(Fill)].spacing(8).align_y(Alignment::Center);
-    if state.imported { header = header.push(button(text("Back to my map").size(11)).style(ui::quiet_button).on_press(act(Action::Mine))); }
-    header = header.push(button(text("Copy share code").size(11)).style(ui::quiet_button).on_press(act(Action::CopyShare)))
-        .push(text_input("Paste a share code…", &state.share).on_input(move |v| act(Action::ShareInput(v))).on_submit(act(Action::LoadShare)).size(12).padding([4, 8]).width(200));
+    let mut header = row![text(crate::tr_format!("{} skills · {} categories · {} related links · {} memories", "{} 项技能 · {} 个类别 · {} 条关联 · {} 条记忆", "{} 項技能 · {} 個類別 · {} 個關聯 · {} 筆記憶", g.nodes.len(), g.clusters.len(), g.edges.len(), g.memory.len())).size(12).color(p.muted).width(Fill)].spacing(8).align_y(Alignment::Center);
+    if state.imported { header = header.push(button(text(tr("Back to my map")).size(11)).style(ui::quiet_button).on_press(act(Action::Mine))); }
+    header = header.push(button(text(tr("Copy share code")).size(11)).style(ui::quiet_button).on_press(act(Action::CopyShare)))
+        .push(text_input(tr("Paste a share code…"), &state.share).on_input(move |v| act(Action::ShareInput(v))).on_submit(act(Action::LoadShare)).size(12).padding([4, 8]).width(200));
     let map: Element<'_, Message> = if g.nodes.is_empty() {
-        container(column![ui::icon("sparkle", 22, p.muted), text("Nothing learned yet").size(14), text("Enable or install skills to fill in your map.").size(12).color(p.muted)].spacing(6).align_x(Alignment::Center)).center(Fill).into()
+        container(column![ui::icon("sparkle", 22, p.muted), text(tr("Nothing learned yet")).size(14), text(tr("Enable or install skills to fill in your map.")).size(12).color(p.muted)].spacing(6).align_x(Alignment::Center)).center(Fill).into()
     } else { canvas(state.map(app.dark)).width(Fill).height(Fill).into() };
     let mut side = column![].spacing(10).width(300);
     if let Some(node) = state.selected.as_ref().and_then(|id| g.nodes.iter().find(|n| &n.id == id)) {
         side = side.push(detail(node, g, app.dark));
     }
-    side = side.push(text("MEMORY").size(11).font(ui::medium()).color(p.muted));
-    if g.memory.is_empty() { side = side.push(text("No saved memories yet.").size(12).color(p.muted)); }
+    side = side.push(text(tr("MEMORY")).size(11).font(ui::medium()).color(p.muted));
+    if g.memory.is_empty() { side = side.push(text(tr("No saved memories yet.")).size(12).color(p.muted)); }
     for card in &g.memory {
-        side = side.push(container(column![text(if card.source == "profile" { "About you" } else { "Memory" }).size(10).color(p.muted), text(card.text.clone()).size(12)].spacing(3))
+        side = side.push(container(column![text(if card.source == "profile" { tr("About you") } else { tr("Memory") }).size(10).color(p.muted), text(card.text.clone()).size(12)].spacing(3))
             .padding(10).width(Fill).style(move |_| ui::panel(p.card, 6.0, Some(p.border))));
     }
     let mut body = column![header].spacing(10).padding([8, 24]);
@@ -201,12 +202,12 @@ fn detail<'a>(node: &'a Node, graph: &'a Graph, dark: bool) -> Element<'a, Messa
         .filter_map(|id| graph.nodes.iter().find(|n| &n.id == id).map(|n| n.label.as_str())).collect();
     let mut col = column![
         row![container(Space::new().width(8).height(8)).style(move |_| ui::panel(hue(&node.category), 4.0, None)), text(node.label.clone()).size(15).font(ui::medium())].spacing(8).align_y(Alignment::Center),
-        text(format!("Skill · {}", node.category)).size(11).color(p.muted),
+        text(crate::tr_format!("Skill · {}", "技能 · {}", "技能 · {}", node.category)).size(11).color(p.muted),
     ].spacing(6);
     if !node.description.is_empty() { col = col.push(text(node.description.clone()).size(12)); }
-    if !links.is_empty() { col = col.push(text(format!("Related: {}", links.join(", "))).size(11).color(p.muted)); }
-    col = col.push(row![button(text("Open in Capabilities").size(11)).style(ui::quiet_button).on_press(Message::Starmap(Action::OpenCapabilities)), Space::new().width(Fill),
-        button(text("Close").size(11)).style(ui::quiet_button).on_press(Message::Starmap(Action::Select(None)))]);
+    if !links.is_empty() { col = col.push(text(crate::tr_format!("Related: {}", "关联：{}", "關聯：{}", links.join(", "))).size(11).color(p.muted)); }
+    col = col.push(row![button(text(tr("Open in Capabilities")).size(11)).style(ui::quiet_button).on_press(Message::Starmap(Action::OpenCapabilities)), Space::new().width(Fill),
+        button(text(tr("Close")).size(11)).style(ui::quiet_button).on_press(Message::Starmap(Action::Select(None)))]);
     container(col).padding(12).width(Fill).style(move |_| ui::panel(p.card, 8.0, Some(Color { a: 0.4, ..p.accent }))).into()
 }
 

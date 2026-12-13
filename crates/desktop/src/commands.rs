@@ -6,6 +6,7 @@
 //! Only working native actions are offered. No plugin, gateway restart, paid
 //! operation, empty destination or unimplemented appearance picker is invented.
 
+use crate::i18n::tr;
 use crate::appearance::text;
 use crate::ui;
 use iced::{
@@ -447,7 +448,11 @@ impl Commands {
                         if needle.is_empty() {
                             100
                         } else {
-                            score(item.label, item.keywords, &needle)
+                            let original = score(item.label, item.keywords, &needle);
+                            let label = tr(item.label);
+                            if label == item.label { original } else {
+                                original.max(score(label, item.keywords, &needle))
+                            }
                         },
                     )
                 })
@@ -496,7 +501,7 @@ impl Commands {
         let p = ui::palette(dark);
         let input = row![
             ui::icon("search", 14, p.muted),
-            text_input("Search sessions, views, and actions", &self.query)
+            text_input(tr("Search sessions, views, and actions"), &self.query)
                 .id(INPUT_ID)
                 .on_input(Message::Query)
                 .on_submit(Message::Activate)
@@ -514,7 +519,7 @@ impl Commands {
         let items = self.visible();
         if items.is_empty() {
             list = list.push(
-                container(text("No matching results found.").size(12).color(p.muted))
+                container(text(tr("No matching results found.")).size(12).color(p.muted))
                     .padding([24, 12])
                     .width(Fill)
                     .center_x(Fill),
@@ -524,7 +529,7 @@ impl Commands {
             if previous != Some(item.group) {
                 list = list.push(
                     container(
-                        text(item.group.label().to_uppercase())
+                        text(tr(item.group.label()).to_uppercase())
                             .size(10)
                             .color(p.accent)
                             .font(Font {
@@ -545,7 +550,7 @@ impl Commands {
             let command = item.command;
             let mut contents = row![
                 ui::icon(item.icon, 14, if selected { p.foreground } else { p.muted }),
-                text(item.label).size(12)
+                text(tr(item.label)).size(12)
             ]
             .spacing(8)
             .align_y(Alignment::Center);
@@ -704,6 +709,23 @@ mod tests {
             0
         );
     }
+    #[test]
+    fn both_scripts_and_english_find_the_same_command() {
+        use crate::i18n::{Language, activate};
+        for (language, query) in [(Language::Simplified, "新建终端"), (Language::Traditional, "新增終端機")] {
+            activate(Some(language));
+            let mut palette = Commands::default();
+            let _ = palette.open();
+            for term in [query, "new terminal"] {
+                let _ = palette.update(Message::Query(term.to_owned()));
+                assert_eq!(palette.selected_command(), Some(Command::NewTerminal));
+            }
+            for item in ITEMS {
+                assert_ne!(tr(item.label), item.label, "missing translation for {}", item.label);
+            }
+        }
+    }
+
     #[test]
     fn search_highlights_best_match_and_stable_groups_break_ties() {
         let mut palette = Commands::default();

@@ -54,11 +54,15 @@ impl<'a> Run<'a> {
         let first = self.names.first().map_or("", |name| tool_label(name));
         let mut label = match self.names.len() {
             0 | 1 => first.to_owned(),
-            n => format!("{first} and {} more step{}", n - 1, if n == 2 { "" } else { "s" }),
+            n => match crate::i18n::language() {
+                crate::i18n::Language::English => format!("{first} and {} more step{}", n - 1, if n == 2 { "" } else { "s" }),
+                crate::i18n::Language::Simplified => format!("{first}，另有 {} 步", n - 1),
+                crate::i18n::Language::Traditional => format!("{first}，另有 {} 步驟", n - 1),
+            },
         };
-        if let Some(pending) = self.pending { label = format!("Waiting on {}…", tool_label(pending)); }
-        if self.failed > 0 { label.push_str(&format!(" · {} failed", self.failed)); }
-        if self.refused > 0 { label.push_str(&format!(" · {} not run", self.refused)); }
+        if let Some(pending) = self.pending { label = crate::tr_format!("Waiting on {}…", "正在等待 {}…", "正在等待 {}…", tool_label(pending)); }
+        if self.failed > 0 { label.push_str(&crate::tr_format!(" · {} failed", " · {} 项失败", " · {} 項失敗", self.failed)); }
+        if self.refused > 0 { label.push_str(&crate::tr_format!(" · {} not run", " · {} 项未运行", " · {} 項未執行", self.refused)); }
         label
     }
 

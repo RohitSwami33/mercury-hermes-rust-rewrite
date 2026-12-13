@@ -3,6 +3,7 @@
 //! Shown once per library; reopened from the command palette. Someone who already had chats when
 //! the library first met this splash gets "Mercury got a new look" (rename-splash.tsx) instead: each
 //! classic name beside its new one, what it is for and their own count of it.
+use crate::i18n::tr;
 use super::{Mercury, Message, ui};
 use crate::appearance::{DISPLAY_FONT, text};
 use iced::{Alignment, Color, Element, Fill, Padding, widget::{Space, button, column, container, opaque, row}};
@@ -84,19 +85,20 @@ fn rename_body(app: &Mercury) -> Element<'_, Message> {
     let mut rows = column![].spacing(0);
     for (index, (glyph, classic, current, line, screen)) in RENAMED_PLACES.into_iter().enumerate() {
         if index > 0 { rows = rows.push(container(Space::new().height(1).width(Fill)).style(move |_| ui::panel(p.ink(0.05), 0.0, None))); }
-        let mut label = row![text(classic).size(14).font(ui::medium()), ui::icon("arrow-right", 12, p.muted), text(current).size(14).font(ui::medium())].spacing(8).align_y(Alignment::Center);
+        let mut label = row![text(tr(classic)).size(14).font(ui::medium()), ui::icon("arrow-right", 12, p.muted), text(tr(current)).size(14).font(ui::medium())].spacing(8).align_y(Alignment::Center);
         if let Some(count) = renamed_count(app, index) { label = label.push(Space::new().width(Fill)).push(text(count.to_string()).size(12).color(p.ink(0.5))); }
-        rows = rows.push(button(row![ui::icon(glyph, 16, p.muted), column![label, text(line).size(13).color(p.muted)].spacing(2).width(Fill)].spacing(14).align_y(Alignment::Center))
+        rows = rows.push(button(row![ui::icon(glyph, 16, p.muted), column![label, text(tr(line)).size(13).color(p.muted)].spacing(2).width(Fill)].spacing(14).align_y(Alignment::Center))
             .width(Fill).padding([12, 16]).on_press(Message::Onboarding(Action::Go(screen)))
             .style(move |_, status| button::Style { background: matches!(status, button::Status::Hovered).then(|| p.ink(0.04).into()), text_color: p.foreground, ..Default::default() }));
     }
     column![
-        text("WELCOME BACK / WHAT MOVED").size(11).font(ui::medium()).color(p.ink(0.6)),
-        column![text("Mercury got a new look").size(40).font(DISPLAY_FONT).line_height(1.1),
-            text("New names, familiar concepts. Select a row to find its new home.").size(14).color(p.muted)].spacing(8),
+        row![text(tr("WELCOME BACK / WHAT MOVED")).size(11).font(ui::medium()).color(p.ink(0.6)),
+            Space::new().width(Fill), super::appearance::language_picker(app)].align_y(Alignment::Center),
+        column![text(tr("Mercury got a new look")).size(40).font(DISPLAY_FONT).line_height(1.1),
+            text(tr("New names, familiar concepts. Select a row to find its new home.")).size(14).color(p.muted)].spacing(8),
         container(rows).width(Fill).style(move |_| ui::panel(p.ink(0.04), 4.0, Some(p.ink(0.06)))),
-        text("Select a row or press Esc to close. Reopen from Notifications.").size(12).color(p.ink(0.5)),
-        row![Space::new().width(Fill), button(text("Let’s get to work").size(14).font(ui::medium())).padding([10, 18]).on_press(Message::Onboarding(Action::Close))],
+        text(tr("Select a row or press Esc to close. Reopen from Notifications.")).size(12).color(p.ink(0.5)),
+        row![Space::new().width(Fill), button(text(tr("Let’s get to work")).size(14).font(ui::medium())).padding([10, 18]).on_press(Message::Onboarding(Action::Close))],
     ].spacing(20).into()
 }
 
@@ -121,25 +123,26 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
             for (index, (glyph, name, line, example)) in PLACES.iter().enumerate() {
                 if index > 0 { places = places.push(container(Space::new().height(1).width(Fill)).style(move |_| ui::panel(p.ink(0.05), 0.0, None))); }
                 places = places.push(container(row![ui::icon(glyph, 16, p.muted),
-                    column![text(*name).size(14).font(ui::medium()), text(*line).size(13).color(p.muted), text(*example).size(12).color(p.ink(0.5))].spacing(2)]
+                    column![text(tr(*name)).size(14).font(ui::medium()), text(tr(*line)).size(13).color(p.muted), text(tr(*example)).size(12).color(p.ink(0.5))].spacing(2)]
                     .spacing(14).align_y(Alignment::Start)).padding([12, 16]));
             }
             column![
-                eyebrow("Mercury"),
-                column![title("Welcome to Mercury"), subtitle("Give it a task. It learns how you work and keeps going while you’re away.")].spacing(8),
+                row![eyebrow("Mercury"), Space::new().width(Fill), super::appearance::language_picker(app)]
+                    .align_y(Alignment::Center),
+                column![title(tr("Welcome to Mercury")), subtitle(tr("Give it a task. It learns how you work and keeps going while you’re away."))].spacing(8),
                 card(places.into()),
-                column![text("Select your style").size(15).font(ui::medium()), text("Theme and choose your Mercury artwork.").size(13).color(p.muted)].spacing(4),
-                row![Space::new().width(Fill), action("Make it yours", Message::Onboarding(Action::Next))],
+                column![text(tr("Select your style")).size(15).font(ui::medium()), text(tr("Theme and choose your Mercury artwork.")).size(13).color(p.muted)].spacing(4),
+                row![Space::new().width(Fill), action(tr("Make it yours"), Message::Onboarding(Action::Next))],
             ].spacing(20).into()
         }
         Step::Style => column![
-            row![eyebrow("Your Mercury"), Space::new().width(Fill),
-                button(row![ui::icon("arrow-left", 12, p.muted), text("Back").size(12).color(p.muted)].spacing(4).align_y(Alignment::Center))
+            row![eyebrow(tr("Your Mercury")), Space::new().width(Fill),
+                button(row![ui::icon("arrow-left", 12, p.muted), text(tr("Back")).size(12).color(p.muted)].spacing(4).align_y(Alignment::Center))
                     .padding([2, 4]).style(ui::quiet_button).on_press(Message::Onboarding(Action::Back))].align_y(Alignment::Center),
-            column![title("Make it yours"), subtitle("Give it a task. It learns how you work and keeps going while you’re away.")].spacing(8),
+            column![title(tr("Make it yours")), subtitle(tr("Give it a task. It learns how you work and keeps going while you’re away."))].spacing(8),
             super::appearance::make_it_yours(app),
-            column![text("Ready to get started?").size(15).font(ui::medium()), text("Find this again in the command palette.").size(13).color(p.muted)].spacing(4),
-            row![Space::new().width(Fill), action("Let’s get to work", Message::Onboarding(Action::Close))],
+            column![text(tr("Ready to get started?")).size(15).font(ui::medium()), text(tr("Find this again in the command palette.")).size(13).color(p.muted)].spacing(4),
+            row![Space::new().width(Fill), action(tr("Let’s get to work"), Message::Onboarding(Action::Close))],
         ].spacing(20).into(),
     } };
     let panel = container(super::settings::quiet_scroll(container(body).padding(Padding { top: 40.0, right: 40.0, bottom: 40.0, left: 40.0 }).max_width(640)))
@@ -214,6 +217,35 @@ mod tests {
                 (1..255).contains(&corner[0]),
                 "expected a translucent black backdrop over white, got {corner:?}"
             );
+        });
+    }
+
+    #[test]
+    fn language_switch_changes_live_splash_and_keeps_draft_and_command_ids() {
+        use crate::{appearance::{Action as Appearance, InterfaceLanguage}, i18n::Language};
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+                crate::appearance::UI_FONT, 16.into(), Some("tiny-skia"))).unwrap();
+            app.onboarding.kind = Kind::Welcome;
+            app.onboarding.open = true;
+            app.composer = iced::widget::text_editor::Content::with_text("Settings 简体 繁體");
+            for (language, button, search) in [
+                (Language::Simplified, "个性化设置", "/压缩"),
+                (Language::Traditional, "個人化設定", "/壓縮"),
+                (Language::English, "Make it yours", "/compact"),
+            ] {
+                let draft = app.composer.text();
+                app.voice.wake_listening = true;
+                app.voice.preferences.locale = if language == Language::Traditional { "zh-CN".into() } else { String::new() };
+                let _ = app.update(Message::Appearance(Appearance::Language(InterfaceLanguage(Some(language)))));
+                assert_eq!(app.voice.wake_listening, language == Language::Traditional);
+                assert_eq!(app.composer.text(), draft);
+                assert!(matches!(click(&app, &mut renderer, Some(button)).as_slice(),
+                    [Message::Onboarding(Action::Next)]));
+                app.composer = iced::widget::text_editor::Content::with_text(search);
+                assert!(crate::slash::items(&app).iter().any(|item| item.name == "/compress"));
+            }
         });
     }
 

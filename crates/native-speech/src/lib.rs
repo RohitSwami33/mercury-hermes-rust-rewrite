@@ -119,7 +119,7 @@ impl Recognizer {
                     .with_context(|| format!("Whisper does not support language {code}"))?,
             )
         };
-        let mut parts = Vec::new();
+        let mut transcript = String::new();
         for window in samples.chunks(WINDOW) {
             if cancelled() {
                 break;
@@ -187,11 +187,11 @@ impl Recognizer {
                 .tokenizer
                 .decode(generated, true)
                 .map_err(anyhow::Error::msg)?;
-            if !text.trim().is_empty() {
-                parts.push(text.trim().to_owned());
-            }
+            let text = text.trim();
+            transcript.push_str(speech_separator(&transcript, text));
+            transcript.push_str(text);
         }
-        Ok(parts.join(" "))
+        Ok(transcript)
     }
 }
 
@@ -380,17 +380,43 @@ fn mel_filters(bins: usize) -> Vec<f32> {
         .collect()
 }
 
+fn is_han(ch: char) -> bool {
+    matches!(ch, '〇' | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}'
+        | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{2fa1f}' | '\u{30000}'..='\u{3347f}')
+}
+
+/// Keep adjacent Chinese text together when stitching windows or adding dictation.
+pub fn speech_separator(left: &str, right: &str) -> &'static str {
+    let (Some(last), Some(first)) = (left.chars().next_back(), right.chars().next()) else {
+        return "";
+    };
+    let chinese = |ch| is_han(ch) || "、。！？，：；…“”‘’《》「」『』（）".contains(ch);
+    if last.is_whitespace() || first.is_whitespace() || (chinese(last) && chinese(first)) {
+        ""
+    } else {
+        " "
+    }
+}
+
 /// Match whole words at the start, ignoring punctuation/case. Return the remaining
 /// command as originally transcribed, without the punctuation following the wake phrase.
 pub fn wake_command<'a>(phrase: &str, transcript: &'a str) -> Option<&'a str> {
-    fn words(text: &str) -> impl Iterator<Item = (usize, &str)> {
-        text.split_inclusive(|ch: char| !ch.is_alphanumeric())
-            .scan(0, |offset, chunk| {
-                *offset += chunk.len();
-                let word = chunk.trim_end_matches(|ch: char| !ch.is_alphanumeric());
-                Some((*offset - (chunk.len() - word.len()), word))
-            })
-            .filter(|(_, word)| !word.is_empty())
+    fn words(mut text: &str) -> impl Iterator<Item = (usize, &str)> {
+        let len = text.len();
+        std::iter::from_fn(move || {
+            text = text.trim_start_matches(|ch: char| !ch.is_alphanumeric());
+            // Han characters need no delimiter before the next word or command.
+            let first = text.chars().next()?;
+            let end = if is_han(first) {
+                first.len_utf8()
+            } else {
+                text.find(|ch: char| !ch.is_alphanumeric() || is_han(ch))
+                    .unwrap_or(text.len())
+            };
+            let (word, rest) = text.split_at(end);
+            text = rest;
+            Some((len - rest.len(), word))
+        })
     }
     let mut actual = words(transcript);
     let mut end = None;
@@ -466,6 +492,26 @@ mod tests {
         })?;
         assert!(confidence.rejects(2));
         Ok(())
+    }
+
+    #[test]
+    fn joins_han_speech_across_windows_without_inserting_spaces() {
+        for (left, right) in [("", "你好"), ("您好", "水星"), ("台灣，", "天氣"), ("台北", "。"), ("hello ", "world")] {
+            assert_eq!(speech_separator(left, right), "");
+        }
+        assert_eq!(speech_separator("hello", "world"), " ");
+        assert_eq!(speech_separator("Mercury", "语音"), " ");
+    }
+
+    #[test]
+    fn wake_command_handles_contiguous_han_and_mixed_scripts() {
+        assert_eq!(wake_command("你好水星", "你好水星打开笔记"), Some("打开笔记"));
+        assert_eq!(wake_command("你好水星", "你好，水星！打開筆記。"), Some("打開筆記。"));
+        assert_eq!(wake_command("你好水星", "你 好 水 星。"), Some(""));
+        assert_eq!(wake_command("你好 Mercury", "你好Mercury查一下"), Some("查一下"));
+        assert_eq!(wake_command("你好水星", "请说你好水星"), None);
+        assert_eq!(wake_command("你好水星", "你好火星打开笔记"), None);
+        assert_eq!(wake_command("你好 Mercury", "你好Mercuryish"), None);
     }
 
     #[test]
@@ -551,6 +597,7 @@ mod tests {
         suppressed[eot] = false;
         assert_eq!(recognizer.suppressed, suppressed);
         assert_eq!(recognizer.sot, 50258);
+        assert!(recognizer.tokenizer.token_to_id("<|zh|>").is_some());
         assert_eq!(recognizer.max_target_positions, 448);
         let clips: &[(&[u8], &str, &str, Option<&str>)] = &[
             (

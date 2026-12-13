@@ -211,3 +211,23 @@ fn text_outside_the_bundled_fonts_falls_back_to_system_fonts() {
     // shaping for ASCII, shaping with font fallback for anything else.
     assert_eq!(iced::widget::text::Shaping::default(), iced::widget::text::Shaping::Auto);
 }
+
+#[test]
+fn installed_chinese_ui_fonts_shape_both_scripts_without_missing_glyphs() {
+    use crate::i18n::Language;
+    use iced::advanced::graphics::text::{cosmic_text::{Attrs, Buffer, Family, Metrics, Shaping}, font_system};
+
+    assert_eq!(chinese_font(Language::English), None);
+    for (language, sample) in [(Language::Simplified, "简体中文，设置。"), (Language::Traditional, "繁體中文，設定。")] {
+        // CI hosts without an installed regional font still use Iced's regular fallback.
+        let Some(font) = chinese_font(language) else { continue };
+        let iced::font::Family::Name(name) = font.family else { panic!("expected a named family") };
+        let mut system = font_system().write().unwrap();
+        let fonts = system.raw();
+        let mut buffer = Buffer::new(fonts, Metrics::new(14., 20.));
+        buffer.set_text(fonts, sample, &Attrs::new().family(Family::Name(name)), Shaping::Advanced, None);
+        buffer.shape_until_scroll(fonts, false);
+        let glyphs: Vec<_> = buffer.layout_runs().flat_map(|run| run.glyphs).collect();
+        assert!(!glyphs.is_empty() && glyphs.iter().all(|glyph| glyph.glyph_id != 0), "{name}: {sample}");
+    }
+}

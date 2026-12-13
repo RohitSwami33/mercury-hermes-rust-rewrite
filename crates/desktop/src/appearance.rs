@@ -2,6 +2,7 @@
 //! appearance-settings.tsx, chat-font.ts and chat-text-scale.ts. The palette
 //! asset is the stock shared theme table, exported without hand-edited colors.
 use super::{Mercury, Message, ui};
+use crate::i18n::{self, Language, tr};
 use iced::{
     Alignment, Border, Color, Element, Fill, Font, Task,
     widget::{
@@ -67,9 +68,9 @@ impl Mode {
 impl fmt::Display for Mode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::System => "System",
-            Self::Light => "Light",
-            Self::Dark => "Dark",
+            Self::System => tr("System"),
+            Self::Light => tr("Light"),
+            Self::Dark => tr("Dark"),
         })
     }
 }
@@ -136,9 +137,33 @@ impl Skin {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(super) struct InterfaceLanguage(pub Option<Language>);
+
+impl fmt::Display for InterfaceLanguage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self.0 {
+            None => tr("System default"),
+            Some(Language::English) => "English",
+            Some(Language::Simplified) => "简体中文",
+            Some(Language::Traditional) => "繁體中文",
+        })
+    }
+}
+
+pub(super) fn language_picker(app: &Mercury) -> Element<'_, Message> {
+    use Language::*;
+    let choices = [None, Some(English), Some(Simplified), Some(Traditional)].map(InterfaceLanguage);
+    widget::pick_list(choices, Some(app.appearance.preferences.language), |language| {
+        Message::Appearance(Action::Language(language))
+    }).font(font()).text_size(13).padding([6, 10]).into()
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub(super) struct Preferences {
+    pub language: InterfaceLanguage,
     pub mode: Mode,
     pub skin: Skin,
     pub font_family: String,
@@ -150,6 +175,7 @@ pub(super) struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            language: InterfaceLanguage::default(),
             mode: Mode::System,
             skin: Skin::Nous,
             font_family: String::new(),
@@ -273,6 +299,7 @@ fn parse_kde_color_dark(value: &str) -> Option<bool> {
 
 #[derive(Clone)]
 pub(super) enum Action {
+    Language(InterfaceLanguage),
     Mode(Mode),
     Skin(Skin),
     Search(String),
@@ -367,6 +394,7 @@ impl State {
         }
     }
     pub fn activate(&self) {
+        i18n::activate(self.preferences.language.0);
         ACTIVE_THEME.store(
             Skin::ALL
                 .iter()
@@ -393,6 +421,10 @@ impl State {
             Action::Search(query) => {
                 self.query = query;
                 return Ok(Task::none());
+            }
+            Action::Language(language) => {
+                self.preferences.language = language;
+                false
             }
             Action::Mode(mode) => {
                 self.preferences.mode = mode;
@@ -469,11 +501,40 @@ impl State {
 }
 
 pub(super) fn font() -> Font {
-    APP_FONT
+    let selected = APP_FONT
         .get_or_init(|| Mutex::new(UI_FONT))
         .lock()
         .map(|font| *font)
-        .unwrap_or(UI_FONT)
+        .unwrap_or(UI_FONT);
+    if selected == UI_FONT {
+        chinese_font(crate::i18n::language()).unwrap_or(selected)
+    } else {
+        selected
+    }
+}
+
+// Cosmic Text picks Han glyphs by OS locale. A manual language choice may differ.
+// Prefer a matching installed family, keeping Iced fallback for other systems.
+fn chinese_font(language: crate::i18n::Language) -> Option<Font> {
+    use crate::i18n::Language;
+    use iced::advanced::graphics::text::{cosmic_text::fontdb, font_system};
+    static SC: OnceLock<Option<Font>> = OnceLock::new();
+    static TC: OnceLock<Option<Font>> = OnceLock::new();
+    let (cached, names) = match language {
+        Language::English => return None,
+        Language::Simplified => (&SC, ["Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", "Noto Sans SC"]),
+        Language::Traditional => (&TC, ["Microsoft JhengHei UI", "PingFang TC", "Noto Sans CJK TC", "Noto Sans TC"]),
+    };
+    *cached.get_or_init(|| {
+        let mut fonts = font_system().write().ok()?;
+        let db = fonts.raw().db();
+        names.into_iter().find_map(|name| {
+            db.query(&fontdb::Query {
+                families: &[fontdb::Family::Name(name)],
+                ..Default::default()
+            }).map(|_| Font::with_name(name))
+        })
+    })
 }
 pub(super) fn terminal_font() -> Font {
     TERMINAL_FONT
@@ -984,9 +1045,9 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark);
     let prefs = &app.appearance.preferences;
     let modes = row![
-        mode_button("Light", Mode::Light, prefs.mode),
-        mode_button("Dark", Mode::Dark, prefs.mode),
-        mode_button("System", Mode::System, prefs.mode)
+        mode_button(tr("Light"), Mode::Light, prefs.mode),
+        mode_button(tr("Dark"), Mode::Dark, prefs.mode),
+        mode_button(tr("System"), Mode::System, prefs.mode)
     ]
     .spacing(2);
     let query = app.appearance.query.trim().to_lowercase();
@@ -1011,21 +1072,23 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     });
     let make_it_yours = make_it_yours(app);
     // Settings only: onboarding shows the same panel above without this row.
-    let layout = row![column![text("Layout").size(13),text("Classic is the earlier Mercury desktop layout, without artwork. Choosing an artwork returns to the current one.").size(11).color(p.muted)].spacing(3).width(Fill),
-        row![layout_button("Current", false, app.artwork.is_none()), layout_button("Classic", true, app.artwork.is_none())].spacing(2)].spacing(16).align_y(Alignment::Center);
+    let layout = row![column![text(tr("Layout")).size(13),text(tr("Classic is the earlier Mercury desktop layout, without artwork. Choosing an artwork returns to the current one.")).size(11).color(p.muted)].spacing(3).width(Fill),
+        row![layout_button(tr("Current"), false, app.artwork.is_none()), layout_button(tr("Classic"), true, app.artwork.is_none())].spacing(2)].spacing(16).align_y(Alignment::Center);
     let mut content=column![
+        row![text(tr("Interface language")).size(13), Space::new().width(Fill), language_picker(app)]
+            .spacing(12).align_y(Alignment::Center),
         make_it_yours,
         layout,
         rule::horizontal(1),
-        text("Appearance").size(14).font(Font{weight:iced::font::Weight::Semibold,..font()}),
-        text("Desktop-only. Mode is brightness; theme is palette and chat chrome.").size(12).color(p.muted),
-        row![column![text("Theme").size(13),text("Desktop palettes only. The selected mode is applied on top.").size(11).color(p.muted)].spacing(3),Space::new().width(Fill),modes].spacing(16).align_y(Alignment::Center),
-        text_input("Search your themes…",&app.appearance.query).on_input(|value|Message::Appearance(Action::Search(value))).padding(8).size(12),gallery,
-        rule::horizontal(1),scale_row("UI Scale",&format!("Scales text and controls across the whole app. Current: {}%.",prefs.ui_scale),&UI_SCALES,prefs.ui_scale,false,app.dark),
-        scale_row("Chat Text Size","Scales conversation text and the message editor relative to UI Scale. Sidebars and controls stay the same size.",&TEXT_SCALES,prefs.chat_scale,true,app.dark),
+        text(tr("Appearance")).size(14).font(Font{weight:iced::font::Weight::Semibold,..font()}),
+        text(tr("Desktop-only. Mode is brightness; theme is palette and chat chrome.")).size(12).color(p.muted),
+        row![column![text(tr("Theme")).size(13),text(tr("Desktop palettes only. The selected mode is applied on top.")).size(11).color(p.muted)].spacing(3),Space::new().width(Fill),modes].spacing(16).align_y(Alignment::Center),
+        text_input(tr("Search your themes…"),&app.appearance.query).on_input(|value|Message::Appearance(Action::Search(value))).padding(8).size(12),gallery,
+        rule::horizontal(1),scale_row(tr("UI Scale"),&crate::tr_format!("Scales text and controls across the whole app. Current: {}%.", "缩放整个应用的文字和控件。目前为 {}%。", "縮放整個應用程式的文字和控制項。目前為 {}%。",prefs.ui_scale),&UI_SCALES,prefs.ui_scale,false,app.dark),
+        scale_row(tr("Chat Text Size"),tr("Scales conversation text and the message editor relative to UI Scale. Sidebars and controls stay the same size."),&TEXT_SCALES,prefs.chat_scale,true,app.dark),
         rule::horizontal(1),font_row(app,false),font_row(app,true),rule::horizontal(1),
-        row![column![text("Chat Backdrop").size(13),text("The faint statue image behind the conversation.").size(11).color(p.muted)].spacing(3),Space::new().width(Fill),widget::toggler(app.backdrop).on_toggle(|_|Message::ToggleBackdrop).size(18)].spacing(16).align_y(Alignment::Center),
-        Space::new().height(8),row![column![text("Reopen Last Chat on Launch").size(13),text("When enabled, the app reopens your most recent chat on cold start. Turn off to always start with a fresh new chat.").size(11).color(p.muted)].spacing(3),Space::new().width(Fill),widget::toggler(prefs.reopen_last_chat).on_toggle(|value|Message::Appearance(Action::ReopenLastChat(value))).size(18)].spacing(16).align_y(Alignment::Center),
+        row![column![text(tr("Chat Backdrop")).size(13),text(tr("The faint statue image behind the conversation.")).size(11).color(p.muted)].spacing(3),Space::new().width(Fill),widget::toggler(app.backdrop).on_toggle(|_|Message::ToggleBackdrop).size(18)].spacing(16).align_y(Alignment::Center),
+        Space::new().height(8),row![column![text(tr("Reopen Last Chat on Launch")).size(13),text(tr("When enabled, the app reopens your most recent chat on cold start. Turn off to always start with a fresh new chat.")).size(11).color(p.muted)].spacing(3),Space::new().width(Fill),widget::toggler(prefs.reopen_last_chat).on_toggle(|value|Message::Appearance(Action::ReopenLastChat(value))).size(18)].spacing(16).align_y(Alignment::Center),
     ].spacing(18);
     if !query.is_empty()
         && Skin::ALL
@@ -1033,8 +1096,7 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
             .all(|skin| !skin.label().to_lowercase().contains(&query))
     {
         content = content.push(
-            text(format!(
-                "No installed themes match \"{}\".",
+            text(crate::tr_format!("No installed themes match \"{}\".", "已安装的主题中没有匹配「{}」的项。", "已安裝的主題中沒有符合「{}」的項目。",
                 app.appearance.query.trim()
             ))
             .size(12)
@@ -1212,19 +1274,19 @@ fn font_row(app: &Mercury, terminal: bool) -> Element<'_, Message> {
         (
             &prefs.terminal_font_family,
             &app.appearance.terminal_options,
-            "Terminal Font",
-            "Choose an installed font for Desktop terminals. Nerd Fonts render Powerlevel10k and shell icons; leave blank to use bundled JetBrains Mono.",
-            "MesloLGS NF or a CSS font stack",
-            "Use default",
+            tr("Terminal Font"),
+            tr("Choose an installed font for Desktop terminals. Nerd Fonts render Powerlevel10k and shell icons; leave blank to use bundled JetBrains Mono."),
+            tr("MesloLGS NF or a CSS font stack"),
+            tr("Use default"),
         )
     } else {
         (
             &prefs.font_family,
             &app.appearance.font_options,
-            "Chat Font",
-            "Choose an installed font for chat and the rest of the app. Handy for readability faces such as OpenDyslexic; leave blank to use the theme's font.",
-            "OpenDyslexic or a CSS font stack",
-            "Use theme font",
+            tr("Chat Font"),
+            tr("Choose an installed font for chat and the rest of the app. Handy for readability faces such as OpenDyslexic; leave blank to use the theme's font."),
+            tr("OpenDyslexic or a CSS font stack"),
+            tr("Use theme font"),
         )
     };
     let selected = (!value.is_empty()).then_some(value);
@@ -1259,8 +1321,8 @@ fn font_row(app: &Mercury, terminal: bool) -> Element<'_, Message> {
         .spacing(12)
         .align_y(Alignment::Center),
         row![
-            text("Preview").size(11).color(p.muted),
-            text("The quick brown fox jumps over the lazy dog. 0123456789")
+            text(tr("Preview")).size(11).color(p.muted),
+            text(tr("The quick brown fox jumps over the lazy dog. 0123456789"))
                 .size(14)
                 .font(if terminal { terminal_font() } else { font() })
         ]
@@ -1313,7 +1375,7 @@ pub(super) fn make_it_yours(app: &Mercury) -> Element<'_, Message> {
     }
     // The custom slot opens the picker and wears the current custom colour (or the rainbow when unset).
     swatches = swatches.push(widget::tooltip(swatch(swatch_style(accent.fill(), accent.is_custom(), p.foreground, hairline, accent.shows_rainbow()), Message::ColorPicker(Picker::Open(Which::Accent))),
-        text("Custom…").size(11), widget::tooltip::Position::Top));
+        text(tr("Custom…")).size(11), widget::tooltip::Position::Top));
 
     let current = super::shell_art::chosen_ground();
     let mut grounds = row![].spacing(10);
@@ -1323,7 +1385,7 @@ pub(super) fn make_it_yours(app: &Mercury) -> Element<'_, Message> {
             text(choice.label()).size(11), widget::tooltip::Position::Top));
     }
     grounds = grounds.push(widget::tooltip(swatch(swatch_style(current.colors(app.dark).base, current.is_custom(), p.foreground, hairline, current.shows_rainbow()), Message::ColorPicker(Picker::Open(Which::Background))),
-        text("Custom…").size(11), widget::tooltip::Position::Top));
+        text(tr("Custom…")).size(11), widget::tooltip::Position::Top));
 
     let painted = app.artwork.map(|a| super::shell_art::for_mode(a, app.dark));
     let mut tiles = column![].spacing(10);
@@ -1333,7 +1395,7 @@ pub(super) fn make_it_yours(app: &Mercury) -> Element<'_, Message> {
             let selected = painted == Some(*artwork); let accent_ink = p.accent;
             let mut tile = column![super::shell_art::thumbnail::<Message>(*artwork, app.dark),
                 row![text(artwork.id()[..1].to_uppercase() + &artwork.id()[1..]).size(12), Space::new().width(Fill),
-                    text(if selected { "Selected" } else { "" }).size(11).color(accent_ink)].padding([6, 8])].spacing(0);
+                    text(if selected { tr("Selected") } else { "" }).size(11).color(accent_ink)].padding([6, 8])].spacing(0);
             tile = tile.width(Fill);
             line = line.push(button(tile).padding(0).width(Fill).on_press(Message::PortalArtwork(*artwork)).style(move |_, status| button::Style {
                 background: Some(p.ink(0.03).into()),
@@ -1344,11 +1406,11 @@ pub(super) fn make_it_yours(app: &Mercury) -> Element<'_, Message> {
         tiles = tiles.push(line);
     }
     let mut content = column![
-        super::settings::section_title("Make it yours", app.dark),
+        super::settings::section_title(tr("Make it yours"), app.dark),
         super::settings::card(vec![
-            super::settings::card_row("Color", "The accent for buttons, switches, links and selection.", swatches.into(), app.dark),
-            super::settings::card_row("Background", "The base colour behind the shell and artwork.", grounds.into(), app.dark),
-            super::settings::card_row("Light or dark", "", row![mode_button("Light", Mode::Light, prefs.mode), mode_button("Dark", Mode::Dark, prefs.mode), mode_button("System", Mode::System, prefs.mode)].spacing(2).into(), app.dark),
+            super::settings::card_row(tr("Color"), tr("The accent for buttons, switches, links and selection."), swatches.into(), app.dark),
+            super::settings::card_row(tr("Background"), tr("The base colour behind the shell and artwork."), grounds.into(), app.dark),
+            super::settings::card_row(tr("Light or dark"), "", row![mode_button("Light", Mode::Light, prefs.mode), mode_button("Dark", Mode::Dark, prefs.mode), mode_button("System", Mode::System, prefs.mode)].spacing(2).into(), app.dark),
         ], app.dark),
     ].spacing(10);
     // The open custom picker sits directly under the card, for whichever slot opened it.
@@ -1356,7 +1418,7 @@ pub(super) fn make_it_yours(app: &Mercury) -> Element<'_, Message> {
         if app.color_picker.is_open(which) { content = content.push(super::color_picker::view(app, which)); }
     }
     content = content.push(Space::new().height(6));
-    content = content.push(super::settings::section_title("Make it beautiful", app.dark));
+    content = content.push(super::settings::section_title(tr("Make it beautiful"), app.dark));
     content = content.push(tiles);
     content.into()
 }

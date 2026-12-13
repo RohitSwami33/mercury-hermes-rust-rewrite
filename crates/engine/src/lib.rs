@@ -5,6 +5,7 @@ pub const MAX_PROMPT_BYTES: usize = 262_144;
 mod channel_attachments;
 pub use channel_attachments::{ChannelAttachment, ChannelAttachments, MAX_CHANNEL_ATTACHMENT_READ};
 pub mod environment;
+pub mod language;
 pub mod herdr;
 mod history;
 pub mod native_root;
@@ -445,6 +446,7 @@ impl Session {
             provider::SYSTEM_PROMPT
         };
         let mut system = base.to_owned();
+        system.push_str(" When the user writes in Chinese, reply in the same script (Simplified or Traditional) unless they request another language or script. Preserve code, identifiers, and quoted text.");
         if let Some(style) = settings::PERSONALITIES.get(&self.settings.personality) {
             system.push_str("\n\n");
             system.push_str(style);
