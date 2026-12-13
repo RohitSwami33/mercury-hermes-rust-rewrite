@@ -29,6 +29,7 @@ The [maintainer map](maintainer-map.md) routes everyday changes. This map record
 
 | Contract | Focused evidence |
 | --- | --- |
+| A reviewed import lists inactive platform bindings, omits private values and checks package availability and provenance only in the destination profile. | [Import tests](../crates/library/src/import/apply/tests.rs) cover all three package workflows, unsupported Labs, missing and withdrawn packages, modified installations and separate profile states. [Desktop tests](../crates/desktop/src/platforms.rs) check stale enable flags and saved settings. |
 | A stored conversation moves between projects only while it is closed. An immediate move after closing waits briefly for a completed turn to release its writer. It keeps its folder, transcript, attachments and branch lineage, and its workspace, project instructions and memory scope follow the destination at the next resume. A member needs the chat's metadata permission in its own scope and the destination project's create/view permission, and a refused move leaves the record and its saved settings as they were. | `a_moved_chat_keeps_its_files_lineage_and_follows_the_destination_workspace` and `a_bot_chat_an_unknown_project_and_an_unchanged_move_leave_the_catalog_alone` in [projects](../crates/library/src/projects/tests.rs), and `moving_a_chat_between_projects_follows_the_destination_and_refuses_an_open_chat` and `a_member_moves_a_chat_only_into_a_project_scope_they_may_publish_to` in [method tests](../crates/gateway/src/methods/tests.rs) and [teams](../crates/gateway/src/teams.rs) |
 | A tool approval settles only for the profile, session, actor and execution generation that admitted the turn. Another signed-in account, a scoped grant or a read-only peer is refused without executing the tool. | `a_scoped_controller_cannot_settle_an_operators_tool_approval` in [Gateway socket tests](../crates/gateway/src/socket_tests.rs) and the settlement table in [permissions.rs](../crates/gateway/src/permissions.rs) |
 | Reconnecting after a transport gap restores saved messages. Retrying a completed native submission after restart returns the original admission. A conflicting input is rejected. | `native_turn_survives_reconnect_approval_and_restart_with_rust_history` in [websocket.rs](../crates/gateway/tests/websocket.rs) |
@@ -76,5 +77,7 @@ The [maintainer map](maintainer-map.md) routes everyday changes. This map record
 - [Update docs and checks with your change](documentation-procedure.md)
 
 ## Notes
+
+For [#321](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/321), run `cargo test --locked -p mercury-library --lib messaging_` and `cargo test --locked -p mercury-desktop --lib platforms::tests`. These tests use local fixtures. A live claim also needs the [per-platform conversation, replay, delivery and revocation checks](../crates/gateway/ADAPTER_CONTRACT.md#package-migration-and-labs).
 
 Check the applicable scope when interpreting results. A focused in-process test and a fresh gateway restart exercise different stages of the same workflow.

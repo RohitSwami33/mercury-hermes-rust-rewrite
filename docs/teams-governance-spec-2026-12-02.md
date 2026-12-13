@@ -4,13 +4,13 @@
 
 ## Purpose
 
-People should be able to sign in to a shared Mercury gateway with their own identities, work in the General, project, bot, and group scopes they are allowed to use, and lose that access immediately when an administrator revokes it. The same Teams role should control Mercury operations and the associated REL permissions where Reliquary is enabled. Mercury currently has one gateway owner per running profile, existing owner sign-in, and a local Bot and Group roster. [Gateway ownership](../ONE-GATEWAY-HERDR-PLAN.md) · [Gateway API](../crates/gateway/README.md)
+This document records the December 2 governance design and its [verification history](#notes). For the installed gateway, see [Teams member profiles](../crates/gateway/README.md#teams-member-profiles). The gateway authenticates people individually, scopes access to General, project, Bot and Group conversations, and rechecks grants when policy changes.
 
 ## Overview
 
-Ship stock Mercury OAuth sign-in and a stock **Teams** plugin in its own Rust crate. OAuth belongs to the stock gateway. Teams adds member enrolment, scoped roles and the management UI. The role and its assignment are stored once in the profile database described in the companion `reliquary-governance-spec-2026-12-02.md` in Reliquary.
+Mercury ships OAuth sign-in in the stock gateway and Teams as a [separate Rust plugin](../crates/plugins/teams/Cargo.toml). The local owner initializes Teams and enables member admission explicitly. Teams stores members, roles and scoped assignments in the profile’s `governance.sqlite3` catalog.
 
-Teams embeds the Reliquary governance library and works with another memory provider or memory off. With Reliquary enabled, show the REL controls, use the same policy catalog, and pass a verified login binding to the Reliquary service. That service authorizes registered PHYs and holds protected REL keys. Other providers continue through their own memory interfaces.
+Teams uses the Reliquary governance library even when memory is off or another provider is selected. With governed Reliquary memory enabled, the [service](../crates/gateway/README.md#governed-reliquary-service) authorizes registered PHYs and holds protected REL keys. Other providers continue through their own memory interfaces.
 
 ### Components and call direction
 
@@ -50,7 +50,7 @@ Use one role record and explicit scoped assignments. **Create Roles**, **Edit Ro
 
 ### Bot Chat and Group Chats
 
-The merged persistent profiles feature already gives each enrolled bot its own REL. The roster opens a Bot Chat in the current gateway's catalog under that bot's profile, and the current native memory paths explicitly skip it. Resolve a server-owned bot capture binding when opening or creating that roster chat. Use that binding for native recall, source validation, completed-turn capture, and later source removal. Reuse the existing bot REL owner and registration. Existing roster transcripts stay in their catalog. Capture future turns on that binding. [Persistent profiles](../crates/gateway/README.md#reliquary-ego) · [Current turn guard](../crates/gateway/src/profile_memory.rs)
+With governed Reliquary memory configured, a roster Bot Chat uses the bot’s existing registered REL. The gateway resolves the capture binding from the roster and uses it for recall, capture and source maintenance. The transcript remains in the gateway catalog. Each Group Chat has its own REL. [Governed roster fixture](../crates/gateway/src/auth/mercury/governed_tests.rs) · [Memory routing](../crates/gateway/src/profile_memory.rs)
 
 Reuse the local Group Chats layout with gateway-backed authorized list, create, open, transcript and message operations. Bind group capture and recall to the group's REL using its stable ID. Grant human group access from Teams policy. Use the existing bot roster as messaging configuration. Preserve source identity on edits and apply normal delete and rewind reporting to the bound REL. Archiving leaves accepted knowledge available. [Group catalog](../crates/library/src/bots.rs) · [Group Chats UI](../crates/desktop/src/bots.rs) · [Source change handling](../crates/gateway/README.md)
 
@@ -62,14 +62,14 @@ Use permission umbrellas in the role editor and make their underlying actions in
 
 ### Current Mercury RPC coverage
 
-The table covers all 104 statically advertised methods from the gateway and profile dispatch tables on the checked-out Mercury baseline. Dynamic registered messaging and plugin actions, REST handlers, and local UI operations follow the same catalog.
+The table groups the original permission requirements by effect. The gateway now assembles discovery from its [dispatch lists](../crates/gateway/src/lib.rs) and registered messaging methods, then filters the result for the caller. See [supported operations](../crates/gateway/README.md#supported-operations) for the current inventory. Ordinary member sessions use restricted execution. A role grant alone cannot enable an effect without a handler that enforces its resource boundary.
 
 | Umbrella | Underlying permission checks and current methods |
 | --- | --- |
 | Gateway discovery and context | Minimal public discovery for `ping` and `gateway.ping`. Gate profile and runtime details behind admission for `rpc.discover`, `runtime.describe`, `gateway.capabilities` and `client.capabilities`. Filter command and diagnostic discovery by supported capabilities and current grants. |
 | Session Access and participation | Scope admission, creation, own attachment lifecycle, listing, transcript, live state, replay and submitting turns through `session.create`, `session.resume`, `session.activate`, `session.list`, `session.active_list`, `session.history`, `session.info`, `session.status`, `session.events.since`, `session.close`, `session.most_recent`, `session.context_breakdown`, `session.usage`, `prompt.submit` and `prompt.receipt`. Search and exact source reads resolve the same scope. |
 | Turn and session controls | Individually grant **Cancel**, **Interrupt**, **Edit Queued Input**, **Steer**, **Redirect**, **Clarify**, **Resolve Unknown**, **Resume Parked**, **Rename**, **Set Model**, **Rewind**, **Pin Session**, **Archive**, **Delete**, and **Compress**. Cover `prompt.cancel`, `session.interrupt`, `prompt.replace_queued`, `session.steer`, `session.redirect`, `clarify.respond`, `prompt.resolve_unknown`, `prompt.resume_parked`, `session.title`, `session.mutate`, `catalog.session.set`, `catalog.session.delete`, `catalog.archive_inactive`, `session.archive`, `session.delete` and `session.compress`. Check every supplied flag and every affected target in a bulk action. |
-| Profile, project, bot and group management | Grant **View Profile**, **Create Profile**, **View Project**, **Create Project**, **Edit Project**, and **Select Project** separately. Bind `profiles.describe`, `profiles.list`, `profiles.create`, `projects.for_cwd`, `projects.get`, `projects.list`, `projects.create`, `projects.update` and `projects.set_active`. Use **View Bots** for `agents.list` and **Delete Bot** for `catalog.bot.delete`. Cover bot create/edit and group create/edit/delete individually when exposing their current local controls through the gateway. Group viewing and posting use group Access. |
+| Profile, project, bot and group management | Grant **View Profile**, **Create Profile**, **View Project**, **Create Project**, **Edit Project**, and **Select Project** separately. Bind `profiles.describe`, `profiles.list`, `profiles.create`, `projects.for_cwd`, `projects.get`, `projects.list`, `projects.create`, `projects.update` and `projects.set_active`. Use **View Bots** for `agents.list` and **Delete Bot** for `catalog.bot.delete`. The gateway checks bot creation and editing and group creation, editing and deletion separately. Group viewing and posting use group Access. |
 | Approvals, files, terminal and rollback | Distinguish **View Approvals**, **Respond to Approval**, **Attach Files**, **Browse Workspace Paths**, **Run Shell**, **List Processes**, **Stop Process**, **Kill Process**, **View Snapshots**, **View Diffs**, and **Restore Snapshot**. Cover `approval.pending`, `approval.received`, `approval.respond`, `file.attach`, `complete.path`, `shell.exec`, `process.list`, `process.stop`, `process.kill`, `rollback.list`, `rollback.diff` and `rollback.restore`. File and process targets must resolve to the permitted workspace or admitted session. |
 | Models, configuration and diagnostics | Use separate **View Model Options**, **Invoke Model**, **Read Configuration**, **View Diagnostics**, **View Setup**, **Check Runtime**, and **View System Status** checks for `model.options`, `llm.oneshot`, `config.show`, `insights.get`, `setup.status`, `setup.runtime_check` and `system.battery`. Provider and credential writes exposed through settings receive explicit grants. Redact secret values in read responses. `i18n.languages` is safe static discovery. |
 | Commands, tools, plugins, skills and memory | Gate `commands.catalog`, `command.resolve`, `tools.list`, `toolsets.list`, `plugins.list`, `mcp.servers.list` and `memory.providers` as authorized discovery. Classify `slash.exec` by the resolved command and its effect. Use separate grants for `reload.mcp`, `skills.reload`, `memory.provider.set` and `plugins.memory.sync`. `plugins.memory.archive_search` requires scope Access and appropriate REL read grants. Classify plugin and settings edits by the specific managed capability. |
@@ -91,7 +91,7 @@ Use the 294 unique method names across the stock v0.23.5 contract and its canoni
 | Automation and integrations | Each routine and webhook action, MCP list/add/test/remove/OAuth actions, plugin list/install/configure/reload/remove, skills and tool configuration, terminal and process control. |
 | Client and media capabilities | Inventory client-local settings and presentation. Authorize server-side file, browser, media and other requests by their effect. Agent-to-agent delegation and agent authority belong outside this project. |
 
-Govern all existing Mercury entry points and the new Teams workflows in the first integration. Track wider parity against the stock inventory as feature ports in this project. The Teams release gate exercises implemented operations and the gateway workflows required for Teams. [Backend parity plan](../BACKEND_PARITY_PLAN.md)
+The [gateway action classifier](../crates/gateway/src/teams/actions.rs) covers Mercury’s advertised operations, including nested actions. New stock methods need their own effect classification and scope checks. [Backend parity plan](../BACKEND_PARITY_PLAN.md)
 
 ### Archive search and source reads
 
@@ -117,15 +117,15 @@ The disposable capture probe loaded checked-out Reliquary Hermes source at `afc5
 
 ## Implementation plan and compatibility
 
-| Work | Depends on | Deliverable |
+| Original milestone | Depends on | Implementation and evidence |
 | --- | --- | --- |
-| M1. Stock gateway identity | — | Add owner-only OAuth, credential and challenge binding, Desktop initiation and WebUI handoff. Keep the current supported local owner flows. |
-| M2. Teams policy and operation coverage | M1, Reliquary R1 | Add the Teams crate, role and member controls, authorization around the current action catalog, revision notifications and revocation. Cover deployments with memory disabled or another provider. |
-| M3. Scoped gateway workflows | M2 | Add simultaneous Desktop gateway connections and scope-filtered General, project, Bot and Group views. Port required group and roster operations with their grants. Update the Hermes parity inventory. |
-| M4. Native Reliquary integration | M2, M3, Reliquary R3 | Use the same policy profile, pass verified login identity, bind the roster Bot Chat to its enrolled REL and Groups to their own RELs, and reach the governed service at a matching Reliquary development pin. Preserve capture, recall, evidence and delete/rewind behavior. |
-| M5. Integration and stock qualification | M4, Reliquary R4 | Pin the verified Reliquary revision, run the end-to-end fixture and normal Mercury build gates, update operator and client docs, and record the stock Hermes routing result. |
+| M1. Stock gateway identity | — | [Gateway authentication fixtures](../crates/gateway/src/auth/mercury/tests.rs) cover owner and member sign-in and browser approval. Production registration still needs release validation. |
+| M2. Teams policy and operation coverage | M1, Reliquary R1 | [Teams](../crates/plugins/teams/Cargo.toml) supplies roles, assignments, policy revisions and revocation. The stock gateway also supports Teams with Reliquary memory disabled. |
+| M3. Scoped gateway workflows | M2 | Desktop supports simultaneous gateway connections. [Roster operations](../crates/gateway/src/roster_sessions.rs) resolve authorized Bot and Group chats. |
+| M4. Native Reliquary integration | M2, M3, Reliquary R3 | The [governed fixture](../crates/gateway/src/auth/mercury/governed_tests.rs) exercises Bot and Group recall, capture, revocation and source maintenance. |
+| M5. Integration and stock qualification | M4, Reliquary R4 | The [stock qualification](#stock-hermes-qualification) confirmed transcript isolation and recorded the capture refusal. See [Notes](#notes) for fixture revisions and remaining release checks. |
 
-The compatibility boundary covers existing gateway clients and persisted Mercury catalogs, roles from the new policy database, and plain Reliquary 2.1 installs. Add opt-in teams admission beside the existing trusted owner entry points. Preserve session IDs and existing project bindings. Update each protected entry point to the final human authorization contract once. The integration branch may carry unexposed intermediate Teams and memory changes until the final gate. Release supported clients together for the Teams workflow.
+Existing local owner entry points remain available. Teams member admission is opt-in. The historical fixture revision below identifies the tested service. Current builds use the [workspace dependency pin](../Cargo.toml). Follow the [REL compatibility guidance](../README.md#moving-a-chat-between-projects) before transferring a chat between owners.
 
 ## Focused verification and completion
 
@@ -139,7 +139,9 @@ Complete with the approved dependency direction, the current gateway action clas
 
 ## Out of scope
 
-Session transfers between projects, per-session membership, agent-to-agent authority, changes to PHY capture rules, upstream Hermes changes, and inference benchmarking. Cross-project session transfer is tracked as future work. [Future work](../BACKEND_PARITY_PLAN.md)
+Per-session membership, agent-to-agent authority, changes to PHY capture rules, upstream Hermes changes and inference benchmarking were outside the original Teams project.
+
+A later change added [`catalog.session.move`](../crates/gateway/README.md#supported-operations). Close the chat first. The gateway checks metadata access in the source scope and create and view access at the destination. The chat keeps its transcript, attachments and branch history. The destination workspace and instructions apply on resume.
 
 ## Related docs
 

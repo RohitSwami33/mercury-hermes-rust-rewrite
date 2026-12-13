@@ -81,6 +81,8 @@ The host publishes one versioned contract, `hermes.plugin.sdk` version 1, so an 
 
 ## Contribution lifecycle
 
+`register_platform` records the contribution for discovery and reload. It never starts a native adapter. The [messaging contract](../gateway/ADAPTER_CONTRACT.md#package-migration-and-labs) separates catalog migration for Feishu/Lark, Weixin and QQ Bot from unsupported Labs integrations and live transport qualification.
+
 When a Python plugin starts, Mercury publishes its contribution inventory after registration and the host handshake succeed. An activation failure runs the plugin's cleanup and withdraws every contribution registered during startup. Each registration has an owner and an idempotent disposal handle. The memory provider, platform registration, context reference, system prompt section, tool, command, and hook registrations all participate in this lifecycle.
 
 **Capabilities → Plugins** and the gateway's `plugins.list` show the timing of changes. Commands and hooks use the current activation. Provider and platform registrations are created during activation and retired on reload. Tool definitions, prompt sections, and context reference bindings follow the chat's saved prompt snapshot. After a plugin is disabled, revoked, or replaced, a chat can retain frozen text and tool descriptions while live callback dispatch checks the current activation.
