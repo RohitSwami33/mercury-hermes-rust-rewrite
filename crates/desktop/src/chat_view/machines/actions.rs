@@ -149,11 +149,7 @@ impl Mercury {
                 .ok_or(CHANGED)?
                 .session(&summary.id)
                 .map_err(|_| CHANGED)?;
-            if live.archived
-                || live.directory != summary.directory
-                || live.bot.is_some()
-                || live.roster_audience.is_some()
-            {
+            if live.archived || live.directory != summary.directory || !personal_chat(&live) {
                 return Err(CHANGED.into());
             }
             summary = live;
