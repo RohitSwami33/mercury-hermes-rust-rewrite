@@ -1,6 +1,6 @@
 # Telegram stock plugin implementation spec
 
-Telegram is the second stock messaging plugin. Local implementation and fixture testing can proceed while Discord's live acceptance is pending. Release integration follows the shared gateway and Discord acceptance gates. Telegram's integration and live acceptance come before [Slack](SLACK_ADAPTER_SPEC.md). The reference is the bundled Telegram platform in Hermes v0.23.4 and Telegram's current Bot API. [Shared gateway contract](ADAPTER_CONTRACT.md) · [Discord spec](DISCORD_ADAPTER_SPEC.md) · [Hermes Telegram guide](https://github.com/NousResearch/hermes-agent/blob/v0.23.4/website/docs/user-guide/messaging/telegram.md) · [Telegram Bot API](https://core.telegram.org/bots/api)
+The gateway [registers Telegram](src/bundled.rs) as the second stock messaging plugin. Its live gate follows shared conformance and Discord live acceptance. Telegram's integration and live acceptance come before [Slack](SLACK_ADAPTER_SPEC.md). The reference is the bundled Telegram platform in Hermes v0.23.4 and Telegram's current Bot API. [Shared gateway contract](ADAPTER_CONTRACT.md) · [Discord spec](DISCORD_ADAPTER_SPEC.md) · [Hermes Telegram guide](https://github.com/NousResearch/hermes-agent/blob/v0.23.4/website/docs/user-guide/messaging/telegram.md) · [Telegram Bot API](https://core.telegram.org/bots/api)
 
 ## Target architecture
 
