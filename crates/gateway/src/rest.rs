@@ -445,6 +445,7 @@ pub(super) struct HistoryQuery {
     order: Option<String>,
     before_cursor: Option<String>,
     include_compacted: Option<bool>,
+    tool_preview_chars: Option<usize>,
 }
 
 pub(super) async fn history(
@@ -468,6 +469,12 @@ pub(super) async fn history(
         return error(
             StatusCode::BAD_REQUEST,
             "order must be one of: oldest, latest",
+        );
+    }
+    if query.tool_preview_chars == Some(0) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "tool_preview_chars must be a positive integer",
         );
     }
     let member = access.member();
@@ -525,7 +532,7 @@ pub(super) async fn history(
             Ok(page) => page,
             Err(detail) => return error(StatusCode::BAD_REQUEST, detail),
         };
-    let page: Vec<_> = messages
+    let mut page: Vec<_> = messages
         .into_iter()
         .map(|mut message| {
             message["id"] = message["row_id"].clone();
@@ -541,6 +548,9 @@ pub(super) async fn history(
             message
         })
         .collect();
+    if let Some(limit) = query.tool_preview_chars {
+        tool_preview::bound(&mut page, limit);
+    }
     protected_read(
         &shared, member, revision, json!({"session_id":id,"profile":shared.profile_name,"messages":page,
         "pagination":{"limit":limit,"offset":offset,"order":order,"returned":end-start,
@@ -730,6 +740,75 @@ mod listing_tests {
         assert_eq!(status, StatusCode::BAD_REQUEST, "same positions can hold rewritten turns");
         let (status, _) = read(&chat.id, "&offset=3").await;
         assert_eq!(status, StatusCode::OK, "offset paging still works for clients without cursors");
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stock_clients_bound_tool_output_and_keep_the_cursor_and_offset_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let chat = library.create_session(None, Some("Long tool output")).unwrap();
+        // A tool log the shipped client asks to see 2048 characters of, twice over.
+        let log = "é".repeat(3_000);
+        let mut history = History::default();
+        history.turns.push(mercury_engine::Turn {
+            message_times: vec![], prompt: "run it".into(), context: String::new(), attachments: vec![],
+            model: "fixture".into(), status: mercury_engine::Status::Complete,
+            entries: vec![
+                Entry::Tool { id: "call-terminal".into(), name: "terminal".into(), approved: true, result: log.clone(), content: None },
+                Entry::Tool { id: "call-write".into(), name: "write_file".into(), approved: true, result: log.clone(), content: None },
+            ],
+        });
+        history.turns.extend((0..3).map(|n| turn(&format!("later {n}"))));
+        mercury_engine::restore_conversation(&chat.directory, serde_json::to_value(&history).unwrap()).unwrap();
+        let gateway = Gateway::start(GatewayConfig::new(dir.path(), Config {
+            base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(),
+            ..Default::default()
+        })).await.unwrap();
+        let read = async |query: &str| {
+            let url = format!("{}/api/sessions/{}/messages?{query}", gateway.http_url(), chat.id);
+            let response = reqwest::Client::new().get(url).bearer_auth(gateway.token()).send().await.unwrap();
+            (response.status(), response.json::<Value>().await.unwrap())
+        };
+        // The client's own read: newest page first, then the cursor it was handed.
+        let mut page = read("limit=2&order=latest&include_compacted=true&tool_preview_chars=2048").await.1;
+        let mut rows = Vec::new();
+        loop {
+            rows.extend(page["messages"].as_array().unwrap().iter().cloned());
+            let Some(cursor) = page["pagination"]["next_cursor"].as_str().map(str::to_owned) else { break };
+            let (status, earlier) = read(&format!("limit=2&order=latest&include_compacted=true&tool_preview_chars=2048&before_cursor={cursor}")).await;
+            assert_eq!(status, StatusCode::OK, "{earlier}");
+            page = earlier;
+        }
+        let mut ids: Vec<_> = rows.iter().map(|row| row["id"].as_u64().unwrap()).collect();
+        let read_count = ids.len();
+        ids.sort_unstable();
+        assert_eq!(ids, (1..=9).collect::<Vec<_>>(), "every row once, none repeated: {read_count}");
+        let find = |name: &str| rows.iter().find(|row| row["tool_name"] == name).cloned().unwrap();
+        let terminal = find("terminal");
+        assert_eq!(terminal["content_truncated"], true, "{terminal}");
+        assert_eq!(terminal["content"].as_str().unwrap().chars().count(), 2048);
+        assert_eq!(terminal["text"].as_str().unwrap().chars().count(), 2048);
+        assert_eq!(terminal["content_chars"], 3_000);
+        assert_eq!(terminal["content_bytes"], 6_000);
+        let card = find("write_file");
+        assert_eq!(card["content"].as_str().unwrap().chars().count(), 3_000, "a structured card stays whole: {card}");
+        assert!(card.get("content_truncated").is_none(), "{card}");
+        // A client that ignores the cursor pages by offset against the same rows.
+        let (status, offset_page) = read("limit=2&order=latest&offset=6&include_compacted=true&tool_preview_chars=2048").await;
+        assert_eq!(status, StatusCode::OK, "{offset_page}");
+        assert_eq!(offset_page["messages"], json!([terminal, card]));
+        assert_eq!(offset_page["pagination"]["offset"], 6);
+        assert_eq!(offset_page["pagination"]["order"], "latest");
+        assert_eq!(offset_page["pagination"]["has_more"], true);
+        // Without the parameter, and for a client that predates it, the rows arrive whole.
+        let whole = read("limit=9&order=oldest&include_compacted=true").await.1;
+        let whole_terminal = whole["messages"].as_array().unwrap().iter()
+            .find(|row| row["tool_name"] == "terminal").cloned().unwrap();
+        assert_eq!(whole_terminal["content"].as_str().unwrap().chars().count(), 3_000);
+        assert!(whole_terminal.get("content_truncated").is_none(), "{whole_terminal}");
+        let (status, refused) = read("tool_preview_chars=0").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
         gateway.shutdown().await.unwrap();
     }
 
