@@ -373,6 +373,36 @@ async fn image_render_lays_out_unicode_and_kitty_or_answers_off() {
         assert_eq!(off["cells"], Value::Null);
     }
 
+    // A FIFO answers off without blocking on a writer (metadata first,
+    // never opened), and an oversized regular file answers off by the
+    // same pre-check.
+    #[cfg(unix)]
+    {
+        let fifo = dir.path().join("render.fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let off = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            shared.dispatch("image.render", &json!({"path": fifo, "cols": 1, "rows": 1}), &local),
+        )
+        .await
+        .expect("image.render must not block on a FIFO")
+        .unwrap();
+        assert_eq!(off["mode"], "off", "{off}");
+    }
+    let oversized = dir.path().join("oversized.png");
+    std::fs::write(&oversized, vec![0u8; 32 * 1024 * 1024 + 1]).unwrap();
+    let off = shared
+        .dispatch("image.render", &json!({"path": oversized, "cols": 1, "rows": 1}), &local)
+        .await
+        .unwrap();
+    assert_eq!(off["mode"], "off", "{off}");
+
     let remote_error = shared
         .dispatch(
             "image.render",
@@ -391,6 +421,16 @@ async fn image_render_lays_out_unicode_and_kitty_or_answers_off() {
         .await
         .unwrap_err();
     assert_eq!(zero.code, -32602, "{zero:?}");
+    // The shared `profile` contract key is accepted like every other verb.
+    let profiled = shared
+        .dispatch(
+            "image.render",
+            &json!({"path": image_path, "cols": 1, "rows": 1, "profile": null}),
+            &local,
+        )
+        .await
+        .unwrap();
+    assert_eq!(profiled["mode"], "unicode", "{profiled}");
     let extra = shared
         .dispatch(
             "image.render",

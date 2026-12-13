@@ -79,10 +79,23 @@ fn render_off() -> Value {
 /// with bare placeholder rows when the caller advertises kitty graphics.
 /// Anything unreadable answers `off`.
 fn render_image_layout(path: PathBuf, cols: u32, rows: u32, graphics: bool, terminal: &str) -> Value {
-    let Ok(bytes) = std::fs::read(&path) else {
+    // Metadata first: a FIFO (or other non-regular file) must answer off
+    // without opening it, where a read would block until a writer appears.
+    // The bounded take below also caps a file that grows after the check.
+    let Ok(metadata) = std::fs::metadata(&path) else {
         return render_off();
     };
-    if bytes.len() as u64 > MAX_RENDER_BYTES {
+    if !metadata.is_file() || metadata.len() > MAX_RENDER_BYTES {
+        return render_off();
+    }
+    use std::io::Read as _;
+    let Ok(file) = std::fs::File::open(&path) else {
+        return render_off();
+    };
+    let mut bytes = Vec::new();
+    if file.take(MAX_RENDER_BYTES + 1).read_to_end(&mut bytes).is_err()
+        || bytes.len() as u64 > MAX_RENDER_BYTES
+    {
         return render_off();
     }
     let mut limits = image::Limits::default();
@@ -762,7 +775,7 @@ impl Shared {
     pub(super) async fn native_image_render(&self, params: &Value, peer: &Peer) -> RpcResult {
         image_params(
             params,
-            &["path", "cols", "rows", "graphics", "terminal"],
+            &["path", "cols", "rows", "graphics", "terminal", "profile"],
             &["path", "cols", "rows"],
         )?;
         if peer.grant().is_some() || peer.member.is_some() || !peer.local_native {
