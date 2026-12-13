@@ -41,6 +41,18 @@ pub enum ClassificationError {
     UnknownAction,
 }
 
+/// The string a field names, Unicode-trimmed the way handlers trim it
+/// (`str::trim`). The dispatch write-gate and this classifier must read
+/// the field through the same normalization as the handler, or a
+/// whitespace-padded write slips past the gate/classifier as an unknown
+/// read while the handler still executes it as the write. Test-only in
+/// this slice (the payload-split classifiers that call it land with
+/// their verbs); the helper pins the shared normalization contract.
+#[cfg(test)]
+pub(crate) fn trimmed_action<'a>(params: &'a Value, field: &str) -> Option<&'a str> {
+    params.get(field)?.as_str().map(str::trim)
+}
+
 pub fn classify(method: &str, params: &Value) -> Result<Operation, ClassificationError> {
     use ClassificationError::{UnknownAction, UnknownMethod};
     use Target::*;
@@ -142,6 +154,8 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "approval.pending" | "approval.received" => on(Session, &["view_approvals"]),
         "approval.respond" => on(Session, &["respond_to_approval"]),
         "file.attach" => on(Session, &["attach_files"]),
+        "input.detect_drop" => on(Session, &["attach_files"]),
+        "image.attach_bytes" | "image.detach" => on(Session, &["attach_files"]),
         "complete.path" => on(Workspace, &["browse_workspace_paths"]),
         "shell.exec" => on(Workspace, &["run_shell"]),
         "process.list" => on(Session, &["list_processes"]),
@@ -205,7 +219,12 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         | "bot_relay.outbox.drain"
         | "bot_relay.reply"
         | "bot_relay.roster.sync"
-        | "bot_relay.settle" => on(UnscopedProfile, &[]),
+        | "bot_relay.settle"
+        // `image.attach` names a file on the gateway host: local-native
+        // only (the handler refuses non-local-native peers again); the
+        // bytes and detach variants above stage through the session
+        // like `file.attach`.
+        | "image.attach" => on(UnscopedProfile, &[]),
         "insights.get" | "usage.bars" => on(Profile, &["view_gateway_diagnostics"]),
         "setup.status" => on(Profile, &["view_setup"]),
         "verification.status" => on(Profile, &["view_setup"]),
@@ -396,6 +415,19 @@ mod tests {
         let session_diff = classify("rollback.session_diff", &json!({"session_id":"s"})).unwrap();
         assert_eq!(session_diff.target, Target::Session);
         assert_eq!(session_diff.actions, &["view_session"]);
+        // Image staging: the drop and the bytes/detach verbs attach
+        // like `file.attach`; the host-path variant stays owner-only.
+        let dropped = classify("input.detect_drop", &json!({"session_id": "s", "text": "x"})).unwrap();
+        assert_eq!(dropped.target, Target::Session);
+        assert_eq!(dropped.actions, &["attach_files"]);
+        for method in ["image.attach_bytes", "image.detach"] {
+            let classified = classify(method, &json!({"session_id": "s"})).unwrap();
+            assert_eq!(classified.target, Target::Session, "{method}");
+            assert_eq!(classified.actions, &["attach_files"], "{method}");
+        }
+        let by_path = classify("image.attach", &json!({"session_id": "s", "path": "/tmp/x.png"})).unwrap();
+        assert_eq!(by_path.target, Target::UnscopedProfile);
+        assert!(by_path.actions.is_empty());
         assert_eq!(
             classify("unknown.operation", &json!({})),
             Err(ClassificationError::UnknownMethod)
