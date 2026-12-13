@@ -1,5 +1,6 @@
 use super::*;
 
+mod learning;
 mod profile;
 
 fn peer(local_native: bool) -> Peer {
@@ -718,6 +719,22 @@ async fn every_advertised_method_answers_in_its_published_shape() {
     call("bot_relay.deliver", json!({"id":settle_id,"profile":"work","message":"shape settle","from_profile":"work"})).await.unwrap();
     assert_eq!(call("bot_relay.settle", json!({"id":settle_id})).await.unwrap()["reason"], "runtime_coordination_required");
 
+    // learning.edit/delete need a resolvable skill id; settle one fixture.
+    let shape_skill = propose("learning-shape");
+    store.resolve(&shape_skill.id, &shape_skill.revision, true).unwrap();
+    let edited = call(
+        "learning.edit",
+        json!({"id":"learning-shape","content":"---\nname: learning-shape\ndescription: Shape fixture\n---\nEdited procedure.\n"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(edited["ok"], true, "{edited:?}");
+    let detail = call("learning.detail", json!({"id":"learning-shape"})).await.unwrap();
+    assert_eq!(detail["ok"], true, "{detail:?}");
+    assert_eq!(detail["kind"], "skill");
+    let deleted = call("learning.delete", json!({"id":"learning-shape"})).await.unwrap();
+    assert_eq!(deleted["ok"], true, "{deleted:?}");
+
     let unanswered = [
         "llm.oneshot", "command.resolve", "skill.curator.consolidate",
         "free_tier.challenge_result", "display.start", "display.lease.acquire",
@@ -731,6 +748,7 @@ async fn every_advertised_method_answers_in_its_published_shape() {
         "skill.protect", "skill.review.get", "skill.review.approve", "skill.review.reject",
         "spawn_tree.load", "spawn_tree.save",
         "inbox.read", "skill.rollback",
+        "learning.delete", "learning.edit", "learning.detail",
     ];
     for method in METHODS.iter().filter(|name| !name.starts_with("session.") && !name.starts_with("rollback.") && !unanswered.contains(name)
         && !exercised_with_arguments.contains(name))

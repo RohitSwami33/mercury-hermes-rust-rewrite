@@ -39,6 +39,10 @@ pub(super) const METHODS: &[&str] = &[
     "inbox.list",
     "inbox.read",
     "insights.get",
+    "learning.delete",
+    "learning.detail",
+    "learning.edit",
+    "learning.frames",
     "llm.oneshot",
     "mcp.servers.list",
     "model.options",
@@ -111,6 +115,7 @@ const PRIVATE: &[&str] = &[
     "session.archive", "session.context.refresh", "session.delete", "session.prune", "llm.oneshot", "complete.path", "rollback.diff", "config.set", "tools.configure",
     "skill.curator.configure", "skill.curator.consolidate", "skill.curator.pause", "skill.curator.pin", "skill.curator.restore",
     "skill.curator.resume", "skill.curator.status", "skill.learning.graph",
+    "learning.delete", "learning.detail", "learning.edit", "learning.frames",
     "free_tier.provision", "free_tier.ack_notice", "free_tier.challenge_result",
     "display.install", "display.lease.acquire", "display.lease.release", "display.start", "display.stop", "display.thumbnail",
     "skill.protect", "skill.review.approve", "skill.review.get", "skill.review.list", "skill.review.reject", "skill.rollback",
@@ -1314,6 +1319,7 @@ fn unlink_profile_assets(dir: &Path, asset: &str) -> Result<usize> {
 }
 
 mod dispatch;
+mod learning;
 
 /// One `cron.manage` list row, shared with the native cron methods.
 fn cron_job_row(job: &cron::Job) -> Value {

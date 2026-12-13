@@ -1097,6 +1097,9 @@ impl Shared {
             | "skill.curator.resume" | "skill.curator.status" | "skill.learning.graph" => {
                 self.skill_review(method, params).await
             }
+            "learning.delete" | "learning.detail" | "learning.edit" | "learning.frames" => {
+                self.learning(method, params).await
+            }
             "skills.reload" => {
                 let status = blocking(move || skill_catalog::status(library.root())).await?;
                 // Skills are read for every turn, so there is nothing cached to drop.
