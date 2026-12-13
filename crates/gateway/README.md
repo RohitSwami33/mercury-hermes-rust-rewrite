@@ -394,12 +394,6 @@ The backend roadmap covers wider shared-host profile routing, history workflows,
 
 Check [native operations](#supported-operations) and the [parity inventory](../../FEATURE_PARITY.md#gateway-contract-inventory) before relying on a stock method or mutation.
 
-## Compaction and archived tool results
-
-When a manual summary is in progress, another client can still submit a prompt. The owner holds the engine while it summarizes. If the transcript and route are unchanged, the summary commits with the current admission receipts before the new turn starts inference. Conflicting edits or handoffs discard the stale summary.
-
-After compression, use `session.transcript` with `archived_tools: true`, `offset` and `limit` (1 to 100). Each entry names the tool and includes its byte length and a `tool_result_ref` scoped to that profile, session, entry and content. To read the stored text, call the same method with the reference and follow `next_byte_offset` as `byte_offset` until it is null. Chunks are at most 64 KiB and never split a UTF-8 character. A reference stops working when the conversation no longer contains that archived result.
-
 ## Scheduled output
 
 The gateway commits a successful script or agent result to run history before publishing it to the saved channel or profile Inbox. The scheduler can resume publication after restart from that record and reuse its outbox intent or Inbox item by run ID.
@@ -574,6 +568,12 @@ session.search {"query":"amber checklist","limit":20}
 - Results follow session activity, then newest matching turn, with messages in transcript order within each turn. A response contains `hits` and `next_offset`. Use the latter as `offset` to request the next page with the same query and filters. Queries are capped at 512 bytes, pages at 100 results and offsets at 10,000.
 
 The index is derived from saved transcript text. Opening a profile adds a missing index and backfills it from the transcript, including for profiles created by the version 2 skill preview. The index follows saved writes, rewinds and deletions. A private owner client can send `session.search.rebuild {}` to rebuild it for the current profile. [Native storage](../engine/src/history_search.rs) · [Catalog visibility](../library/src/lifecycle.rs)
+
+## Compaction and archived tool results
+
+When a manual summary is in progress, another client can still submit a prompt. The owner holds the engine while it summarizes. If the transcript and route are unchanged, the summary commits with the current admission receipts before the new turn starts inference. Conflicting edits or handoffs discard the stale summary.
+
+After compression, use `session.transcript` with `archived_tools: true`, `offset` and `limit` (1 to 100). Each entry names the tool and includes its byte length and a `tool_result_ref` scoped to that profile, session, entry and content. To read the stored text, call the same method with the reference and follow `next_byte_offset` as `byte_offset` until it is null. Chunks are at most 64 KiB and never split a UTF-8 character. A reference stops working when the conversation no longer contains that archived result.
 
 ## Bot screen
 
