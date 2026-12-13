@@ -625,3 +625,56 @@ fn an_unreadable_delegation_ledger_cannot_be_treated_as_empty() {
     fs::create_dir(&path).unwrap();
     assert!(DelegationControls::open(directory.path()).is_err());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_landing_while_start_persists_still_refuses_the_slot() {
+    use std::time::Duration;
+    let directory = tempfile::tempdir().unwrap();
+    let controls = DelegationControls::open(directory.path()).unwrap();
+    let mut task = Progress {
+        id: "task".into(),
+        role: "research".into(),
+        status: "queued".into(),
+        ..Default::default()
+    };
+    // A wide ledger makes the persist inside `start` write long enough
+    // that the watcher below reliably cancels after the first check
+    // and before the post-persist recheck: the persist temp file's
+    // creation strictly precedes the recheck.
+    let mut rows = vec![task.clone()];
+    rows.extend((0..2_000).map(|i| Progress {
+        id: format!("filler-{i}"),
+        role: "writer".into(),
+        status: "queued".into(),
+        summary: Some("x".repeat(1024)),
+        ..Default::default()
+    }));
+    let tokens = controls.enqueue(&rows, &CancellationToken::new()).unwrap();
+    let spawned_controls = controls.clone();
+    let token = tokens[0].clone();
+    let watch_dir = directory.path().to_path_buf();
+    let watch_token = tokens[0].clone();
+    let canceller = std::thread::spawn(move || {
+        loop {
+            if let Ok(entries) = std::fs::read_dir(&watch_dir) {
+                if entries
+                    .flatten()
+                    .any(|entry| entry.file_name().to_string_lossy().starts_with(".tmp"))
+                {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_micros(100));
+        }
+        watch_token.cancel();
+    });
+    let handle = tokio::spawn(async move { spawned_controls.start(&mut task, 1, &token).await });
+    let started = tokio::time::timeout(Duration::from_secs(10), handle)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let _ = canceller.join();
+    assert!(!started, "cancel landing during persist must refuse the slot");
+    assert!(controls.list(Some("running")).is_empty());
+}
