@@ -205,7 +205,11 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         | "bot_relay.outbox.drain"
         | "bot_relay.reply"
         | "bot_relay.roster.sync"
-        | "bot_relay.settle" => on(UnscopedProfile, &[]),
+        | "bot_relay.settle"
+        // pet.select writes the active-pet record (and may install a pet)
+        // under the profile home; it is PRIVATE-gated in dispatch like
+        // paste.collapse.
+        | "pet.select" => on(UnscopedProfile, &[]),
         "insights.get" | "usage.bars" => on(Profile, &["view_gateway_diagnostics"]),
         "setup.status" => on(Profile, &["view_setup"]),
         "verification.status" => on(Profile, &["view_setup"]),
@@ -217,6 +221,11 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "tools.list" | "tools.show" | "toolsets.list" => on(Profile, &["discover_tools"]),
         "tools.configure" => on(Profile, &["configure_tools"]),
         "plugins.list" => on(Profile, &["discover_plugins"]),
+        // Pet reads are profile-scope state views over the engine pet
+        // store, like the connector reads: classified for the
+        // owner-facing scope but kept off member_profile_read, so
+        // members neither discover nor call them.
+        "pet.gallery" | "pet.info" => on(Profile, &["view_profile"]),
         "mcp.servers.list" => on(Profile, &["discover_mcp_servers"]),
         "memory.providers" => on(Profile, &["discover_memory_providers"]),
         "reload.env" => on(Profile, &["reload_env"]),

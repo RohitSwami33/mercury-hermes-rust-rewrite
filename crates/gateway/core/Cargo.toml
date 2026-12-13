@@ -29,6 +29,7 @@ axum = { version = "0.8", features = ["ws", "multipart"] }
 axum-server = { version = "0.9", features = ["tls-rustls-ring"] }
 tower = { version = "0.5", features = ["util"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 futures-util = "0.3"
 directories = "6"
 percent-encoding = "2"

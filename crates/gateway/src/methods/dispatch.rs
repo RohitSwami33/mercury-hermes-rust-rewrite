@@ -975,6 +975,9 @@ impl Shared {
                 Ok(json!({"provider_configured":ready,"ready":ready,"profile":self.profile_name,"ok":true,"credentials":credentials}))
             }
             "verification.status" => self.verification_status(params, peer).await,
+            "pet.gallery" => self.pet_gallery(params).await,
+            "pet.info" => self.pet_info(params).await,
+            "pet.select" => self.pet_select(params).await,
             "setup.runtime_check" => {
                 let provider = self.provider();
                 Ok(match provider.validate() {
