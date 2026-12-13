@@ -216,3 +216,35 @@ async fn watch_ticks_preserve_the_epoch_and_recognition_requires_on_device_suppo
         )))
     ));
 }
+
+#[test]
+fn unsupported_bundle_suppresses_automatic_capture_only_until_reload() {
+    isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        State::save(|prefs| prefs.wake_word = true).unwrap();
+        app.voice = State::open();
+        app.voice.dictation_check = || Some("Unavailable in this bundle");
+        let epoch = app.voice.epoch;
+        let _ = app.voice_update(Action::WakeArm);
+        assert_eq!(
+            app.voice.wake_failure.as_deref(),
+            Some("Unavailable in this bundle")
+        );
+        app.voice.dictation_check = || panic!("automatic retry after unsupported startup");
+        for _ in 0..3 {
+            let _ = app.voice_update(Action::WakeArm);
+        }
+        assert_eq!(app.voice.epoch, epoch);
+        assert!(
+            !app.voice.has_active_input() && !app.voice.wake_listening && app.voice.input.is_none()
+        );
+        assert!(State::open().preferences.wake_word);
+        app.voice = State::open();
+        app.voice.authorizing = true;
+        let _ = app.voice_update(Action::Signal(
+            app.voice.epoch,
+            Signal::MicrophonePermission(false),
+        ));
+        assert!(!State::open().preferences.wake_word);
+    });
+}

@@ -338,3 +338,27 @@ fn disconnect_removes_the_gateway_from_the_reusable_pool() {
         assert!(!app.gateway_pool.contains_key(&Route::Local));
     });
 }
+
+#[test]
+fn disabling_a_spoken_reply_ends_the_conversation_before_a_late_poll() {
+    isolated_ui_test(|| {
+        let (mut app, fake) = fixture();
+        app.voice.conversation = true;
+        let _ = app.read_finished_reply();
+        let epoch = app.voice.speech_epoch;
+        assert!(fake.0.borrow().playing);
+        let _ = app.voice_update(Action::AutoRead(true));
+        assert!(app.voice.conversation && fake.0.borrow().playing);
+        let _ = app.voice_update(Action::AutoRead(false));
+        assert!(!app.voice.conversation && app.voice.speaking.is_none());
+        let _ = app.voice_update(Action::PollSpeech(epoch));
+        assert!(!app.voice.has_active_input());
+        let _ = app.voice_update(Action::Conversation(false));
+        let _ = app.voice_update(Action::PollSpeech(epoch));
+        assert!(!app.voice.conversation && !app.voice.has_active_input());
+        app.voice.conversation = true;
+        app.voice.recording = true;
+        let _ = app.voice_update(Action::AutoRead(false));
+        assert!(app.voice.conversation && app.voice.recording);
+    });
+}

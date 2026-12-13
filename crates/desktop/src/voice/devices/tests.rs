@@ -245,3 +245,48 @@ fn only_manual_dictation_preserves_words_and_only_active_inputs_are_displayed() 
         );
     });
 }
+
+#[test]
+fn switching_or_resetting_routes_keeps_the_final_manual_result_once() {
+    isolated_ui_test(|| {
+        for change in [Change::Input(named("New input")), Change::Reset] {
+            let (mut app, _) = Mercury::new();
+            let _ = app.voice_update(Action::Devices(Change::Input(named("Old input"))));
+            app.voice.recording = true;
+            let epoch = app.voice.epoch;
+            let _ = app.voice_update(Action::StopRecord);
+            let _ = app.voice_update(Action::Devices(change));
+            assert!(app.voice.finishing);
+            assert_eq!(app.voice.epoch, epoch);
+            for text in ["finished dictation", "stale"] {
+                let _ =
+                    app.voice_update(Action::Signal(epoch, Signal::Transcript(text.into(), true)));
+            }
+            let _ = app.voice_update(Action::FinishTimeout(epoch));
+            assert_eq!(app.composer.text().trim(), "finished dictation");
+            assert!(!app.voice.finishing);
+        }
+    });
+}
+
+#[test]
+fn changing_inputs_never_preserves_cancelled_wake_or_conversation_results() {
+    isolated_ui_test(|| {
+        for (wake, conversation) in [(false, false), (true, false), (false, true)] {
+            let (mut app, _) = Mercury::new();
+            app.voice.finishing = true;
+            app.voice.wake_listening = wake;
+            app.voice.conversation = conversation;
+            let epoch = app.voice.epoch;
+            let _ = app.voice_update(Action::Devices(Change::Reset));
+            if !wake && !conversation {
+                let _ = app.voice_update(Action::CancelRecord);
+            }
+            let _ = app.voice_update(Action::Signal(
+                epoch,
+                Signal::Transcript("stale".into(), true),
+            ));
+            assert!(app.composer.text().trim().is_empty());
+        }
+    });
+}

@@ -294,10 +294,17 @@ impl Mercury {
                 let changed_output = reset || before.output != devices.routes.output;
                 self.voice.error = None;
                 if changed_input {
-                    if self.voice.preserve_dictation() {
-                        self.finish_dictation();
+                    // The saved route is for the next recording. A stopped
+                    // manual input still owns its final transcript and timeout.
+                    let awaiting_manual = self.voice.finishing
+                        && !self.voice.conversation
+                        && !self.voice.wake_listening;
+                    if !awaiting_manual {
+                        if self.voice.preserve_dictation() {
+                            self.finish_dictation();
+                        }
+                        self.voice.cancel_input();
                     }
-                    self.voice.cancel_input();
                     self.voice.conversation = false;
                     if self.voice.preferences.wake_word {
                         let _ = self.set_wake(false);

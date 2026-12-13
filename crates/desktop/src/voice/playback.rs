@@ -102,7 +102,7 @@ impl State {
         self.speech_owner = None;
     }
 
-    pub(super) fn stop_automatic_reading(&mut self) {
+    pub(super) fn stop_automatic_reading(&mut self) -> bool {
         self.pending_speech
             .take_if(|s| s.owner.origin == Origin::Reply);
         if self
@@ -111,7 +111,9 @@ impl State {
             .is_some_and(|s| s.origin == Origin::Reply)
         {
             self.stop_output();
+            return true;
         }
+        false
     }
 }
 
