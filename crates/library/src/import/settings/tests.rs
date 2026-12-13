@@ -174,3 +174,38 @@ fn a_config_that_is_not_yaml_is_reported() {
         ProfileSettings::default()
     );
 }
+
+#[test]
+fn review_route_labels_are_short_identifiers() {
+    let longest = "a".repeat(128);
+    assert_eq!(route_label(&format!(" {longest} ")), Some(longest.as_str()));
+    assert_eq!(route_label("vendor/a-b_1.2:latest"), Some("vendor/a-b_1.2:latest"));
+    for unsafe_label in [
+        " ",
+        "host//path",
+        "user@host",
+        "two words",
+        "prefix-XoX-example",
+        "provider-Bearer",
+        "api_key",
+        "SECRET=hidden",
+        &"a".repeat(129),
+    ] {
+        assert_eq!(route_label(unsafe_label), None, "{unsafe_label:?}");
+    }
+}
+
+#[test]
+fn a_model_or_fallback_alone_warrants_a_review_note() {
+    assert_eq!(model_note(&json!({})), None);
+    assert_eq!(model_note(&json!({"fallback_providers": []})), None);
+    let primary = model_note(&json!({"model":"vendor/model"})).unwrap();
+    assert!(primary.contains("used vendor/model."));
+    assert!(!primary.contains("fallback"));
+    let fallback = model_note(&json!({
+        "fallback_providers": [{"model":"backup", "provider":"local"}]
+    }))
+    .unwrap();
+    assert!(fallback.contains("the default model and 1 fallback provider."));
+    assert!(fallback.contains("Fallback 1 uses backup through local"));
+}

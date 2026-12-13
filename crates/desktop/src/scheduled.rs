@@ -1269,6 +1269,9 @@ fn delivery_label(deliver: &str) -> &str {
 }
 
 #[cfg(test)]
+mod import_controls;
+
+#[cfg(test)]
 mod trigger_tests {
     use super::*;
     use mercury_engine::cron::Outcome;

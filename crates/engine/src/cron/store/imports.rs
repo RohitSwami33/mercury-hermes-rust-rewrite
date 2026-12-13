@@ -105,3 +105,49 @@ impl Store {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resume_requires_review_and_works_normally_after_activation() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        let now = Utc::now();
+        let job = store
+            .stage_import(
+                Draft {
+                    prompt: "Summarize the report".into(),
+                    schedule: "every 1h".into(),
+                    ..Draft::default()
+                },
+                now,
+            )
+            .unwrap();
+        let saved = || store.jobs().unwrap().pop().unwrap();
+        assert!(saved().import_review_pending());
+        assert!(store.resume(&job.id, now).is_err());
+        assert!(store.claim_now(&job.id, now).is_err());
+        let inert = saved();
+        assert!(!inert.enabled);
+        assert!(inert.next_run_at.is_none());
+        assert!(
+            store
+                .activate_import_locally(&job.id, job.definition_revision + 1, now)
+                .is_err()
+        );
+        assert!(saved().import_review_pending());
+        store
+            .activate_import_locally(&job.id, job.definition_revision, now)
+            .unwrap();
+        assert!(!saved().import_review_pending());
+        store.pause(&job.id, now).unwrap();
+        assert!(!saved().enabled);
+        store.resume(&job.id, now).unwrap();
+        let resumed = saved();
+        assert!(resumed.enabled);
+        assert!(resumed.next_run_at.is_some());
+        assert!(resumed.paused_at.is_none());
+    }
+}

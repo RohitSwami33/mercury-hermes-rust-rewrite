@@ -289,3 +289,39 @@ skills:
         1
     );
 }
+
+#[test]
+fn review_titles_exclude_links_control_characters_and_credentials() {
+    assert!(display_name("Résumé – morning report"));
+    for title in [
+        "link https://example.test/alerts",
+        "report\nnext",
+        "BeArEr value",
+        "task TOKEN=value",
+        "send sk-example",
+        "ghp_example",
+        "Api_Key=value",
+    ] {
+        assert!(!display_name(title), "{title:?}");
+    }
+}
+
+#[test]
+fn routine_preview_enforces_independent_name_and_prompt_byte_limits() {
+    let at_limit = serde_json::json!({
+        "schedule": "every 10m",
+        "name": "é".repeat(120),
+        "prompt": "é".repeat(32_768),
+    });
+    let (draft, _) = routine_draft(&at_limit, false).unwrap();
+    assert_eq!(draft.prompt.len(), 65_536);
+    for field in ["name", "prompt"] {
+        let mut over = at_limit.clone();
+        over[field] = format!("{}x", at_limit[field].as_str().unwrap()).into();
+        assert_eq!(
+            preview_reason(&over).unwrap_err(),
+            "Shorten the prompt or name before importing",
+            "{field}"
+        );
+    }
+}
