@@ -1,6 +1,21 @@
 use super::*;
 use serde_json::json;
 
+fn select(
+    visible: Range<usize>,
+    scope: Scope<'_>,
+    request: Request<'_>,
+    project: impl FnOnce(Range<usize>) -> Vec<Value>,
+) -> Result<(Window, Vec<Value>), &'static str> {
+    super::select(
+        visible,
+        scope,
+        request,
+        |row| usize::try_from(row).ok()?.checked_sub(1),
+        project,
+    )
+}
+
 fn window(
     messages: &[Value],
     scope: Scope<'_>,

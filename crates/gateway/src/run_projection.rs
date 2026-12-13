@@ -40,7 +40,8 @@ impl Shared {
                 && let Some(index) = receipt.turn_index
                 && index < view.history.turns.len()
             {
-                let preceding_rows = view.history.turns[..index]
+                let retired: usize = view.authority.transcript_gaps().range(..=index).map(|(_, gap)| gap).sum();
+                let preceding_rows: usize = view.history.turns[..index]
                     .iter()
                     .map(|turn| 1 + turn.entries.len())
                     .sum();
@@ -51,7 +52,7 @@ impl Shared {
                         admission_id,
                         Some(receipt),
                         None,
-                        preceding_rows,
+                        retired + preceding_rows,
                         0..1 + view.history.turns[index].entries.len(),
                     )
                     .collect(),

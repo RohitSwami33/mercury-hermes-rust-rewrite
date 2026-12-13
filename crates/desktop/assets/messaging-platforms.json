@@ -279,57 +279,8 @@
  {
   "id": "dingtalk",
   "name": "DingTalk",
-  "description": "DingTalk gateway adapter for Mercury.",
-  "fields": [
-   {
-    "name": "DINGTALK_CLIENT_ID",
-    "label": "DingTalk Client ID (app key)",
-    "description": "DingTalk app key (Client ID)",
-    "secret": false,
-    "url": "https://open-dev.dingtalk.com",
-    "required": true
-   },
-   {
-    "name": "DINGTALK_CLIENT_SECRET",
-    "label": "DingTalk Client Secret",
-    "description": "DingTalk app secret (Client Secret)",
-    "secret": true,
-    "url": "https://open-dev.dingtalk.com",
-    "required": true
-   },
-   {
-    "name": "DINGTALK_WEBHOOK_URL",
-    "label": "DingTalk robot webhook URL (optional)",
-    "description": "Static robot webhook URL for cross-platform / cron delivery",
-    "secret": false,
-    "url": "",
-    "required": false
-   },
-   {
-    "name": "DINGTALK_ALLOWED_USERS",
-    "label": "Allowed users (comma-separated)",
-    "description": "Comma-separated staff/sender IDs allowed to talk to the bot (* = any)",
-    "secret": false,
-    "url": "",
-    "required": false
-   },
-   {
-    "name": "DINGTALK_HOME_CHANNEL",
-    "label": "Home channel ID",
-    "description": "Default conversation ID for cron / notification delivery",
-    "secret": false,
-    "url": "",
-    "required": false
-   },
-   {
-    "name": "DINGTALK_HOME_CHANNEL_NAME",
-    "label": "Home channel display name",
-    "description": "Display name for the DingTalk home channel",
-    "secret": false,
-    "url": "",
-    "required": false
-   }
-  ]
+  "notice": "Unsupported Labs integration",
+  "description": "Mercury leaves these upstream Labs settings and credentials in the source profile."
  },
  {
   "id": "discord",
@@ -452,65 +403,8 @@
  {
   "id": "feishu",
   "name": "Feishu / Lark",
-  "description": "Feishu / Lark gateway adapter for Mercury.",
-  "fields": [
-   {
-    "name": "FEISHU_APP_ID",
-    "label": "Feishu App ID",
-    "description": "Feishu/Lark app ID",
-    "secret": false,
-    "url": "https://open.feishu.cn/",
-    "required": true
-   },
-   {
-    "name": "FEISHU_APP_SECRET",
-    "label": "Feishu App Secret",
-    "description": "Feishu/Lark app secret",
-    "secret": true,
-    "url": "https://open.feishu.cn/",
-    "required": true
-   },
-   {
-    "name": "FEISHU_DOMAIN",
-    "label": "Domain (feishu/lark)",
-    "description": "Domain: 'feishu' (China) or 'lark' (International)",
-    "secret": false,
-    "url": "",
-    "required": false
-   },
-   {
-    "name": "FEISHU_ALLOWED_USERS",
-    "label": "Allowed users (comma-separated)",
-    "description": "Comma-separated Feishu user IDs allowed to talk to the bot",
-    "secret": false,
-    "url": "",
-    "required": false
-   },
-   {
-    "name": "FEISHU_ALLOW_ALL_USERS",
-    "label": "Allow all users? (true/false)",
-    "description": "Allow any Feishu user to trigger the bot (dev only)",
-    "secret": false,
-    "url": "",
-    "required": false
-   },
-   {
-    "name": "FEISHU_HOME_CHANNEL",
-    "label": "Home channel ID",
-    "description": "Default chat ID for cron / notification delivery",
-    "secret": false,
-    "url": "",
-    "required": false
-   },
-   {
-    "name": "FEISHU_HOME_CHANNEL_NAME",
-    "label": "Home channel display name",
-    "description": "Display name for the Feishu home channel",
-    "secret": false,
-    "url": "",
-    "required": false
-   }
-  ]
+  "notice": "Catalog package only",
+  "description": "Review the package in Capabilities › Plugins and authorize it again in this profile if supported. Mercury has no native connection for this service."
  },
  {
   "id": "google_chat",
@@ -1140,121 +1034,8 @@
  {
   "id": "qqbot",
   "name": "QQ Bot",
-  "description": "QQ Bot gateway adapter (Official QQ Bot API v2).",
-  "fields": [
-   {
-    "name": "QQ_APP_ID",
-    "label": "QQ App ID",
-    "description": "QQ Bot App ID from QQ Open Platform (q.qq.com)",
-    "secret": false,
-    "url": "https://q.qq.com",
-    "required": true
-   },
-   {
-    "name": "QQ_CLIENT_SECRET",
-    "label": "QQ Client Secret",
-    "description": "QQ Bot Client Secret from QQ Open Platform",
-    "secret": true,
-    "url": "",
-    "required": true
-   },
-   {
-    "name": "QQ_ALLOWED_USERS",
-    "label": "QQ Allowed Users",
-    "description": "Comma-separated QQ user OpenIDs allowed to use the bot",
-    "secret": false,
-    "url": "",
-    "required": false
-   },
-   {
-    "name": "QQ_GROUP_ALLOWED_USERS",
-    "label": "QQ Group Allowed Users",
-    "description": "Comma-separated QQ group OpenIDs allowed to interact with the bot",
-    "secret": false,
-    "url": "",
-    "required": false
-   },
-   {
-    "name": "QQ_ALLOW_ALL_USERS",
-    "label": "Allow All QQ Users",
-    "description": "Allow all QQ users without an allowlist (true/false)",
-    "secret": false,
-    "url": "",
-    "required": false
-   },
-   {
-    "name": "QQBOT_HOME_CHANNEL",
-    "label": "QQ Home Channel",
-    "description": "Default QQ channel/group for cron delivery and notifications",
-    "secret": false,
-    "url": "",
-    "required": false
-   },
-   {
-    "name": "QQBOT_HOME_CHANNEL_NAME",
-    "label": "QQ Home Channel Name",
-    "description": "Display name for the QQ home channel",
-    "secret": false,
-    "url": "",
-    "required": false
-   },
-   {
-    "name": "QQBOT_HOME_CHANNEL_THREAD_ID",
-    "label": "QQ Home Channel Thread ID",
-    "description": "Thread id for the QQ home channel, when the target is a thread",
-    "secret": false,
-    "url": "",
-    "required": false
-   },
-   {
-    "name": "QQ_MARKDOWN_SUPPORT",
-    "label": "QQ Markdown Support",
-    "description": "Send QQ messages as markdown when the bot is allowed to (true/false)",
-    "secret": false,
-    "url": "",
-    "required": false
-   },
-   {
-    "name": "QQ_SANDBOX",
-    "label": "QQ Sandbox Mode",
-    "description": "Enable QQ sandbox mode for development testing (true/false)",
-    "secret": false,
-    "url": "",
-    "required": false
-   },
-   {
-    "name": "QQ_PORTAL_HOST",
-    "label": "QQ Portal Host",
-    "description": "QQ Open Platform portal host (default q.qq.com)",
-    "secret": false,
-    "url": "",
-    "required": false
-   },
-   {
-    "name": "QQ_STT_API_KEY",
-    "label": "QQ STT API Key",
-    "description": "API key for QQ voice transcription fallback",
-    "secret": true,
-    "url": "",
-    "required": false
-   },
-   {
-    "name": "QQ_STT_BASE_URL",
-    "label": "QQ STT Base URL",
-    "description": "Base URL for the QQ voice transcription provider",
-    "secret": false,
-    "url": "",
-    "required": false
-   },
-   {
-    "name": "QQ_STT_MODEL",
-    "label": "QQ STT Model",
-    "description": "Model name for the QQ voice transcription provider",
-    "secret": false,
-    "url": "",
-    "required": false
-   }
-  ]
+  "notice": "Catalog package only",
+  "description": "Review the package in Capabilities › Plugins and authorize it again in this profile if supported. Mercury has no native connection for this service."
  },
  {
   "id": "raft",
@@ -1692,192 +1473,14 @@
  {
   "id": "wecom",
   "name": "WeCom (Enterprise WeChat)",
-  "description": "WeCom / Enterprise WeChat gateway adapter for Mercury.",
-  "fields": [
-   {
-    "name": "WECOM_BOT_ID",
-    "label": "WeCom bot ID",
-    "description": "WeCom Smart Robot bot ID",
-    "secret": false,
-    "url": "",
-    "required": true
-   },
-   {
-    "name": "WECOM_SECRET",
-    "label": "WeCom secret",
-    "description": "WeCom Smart Robot secret",
-    "secret": true,
-    "url": "",
-    "required": true
-   },
-   {
-    "name": "WECOM_WEBSOCKET_URL",
-    "label": "WeCom WebSocket URL",
-    "description": "WeCom Smart Robot WebSocket URL",
-    "secret": false,
-    "url": "",
-    "required": false
-   },
-   {
-    "name": "WECOM_HOME_CHANNEL",
-    "label": "Home channel ID",
-    "description": "Default chat ID for cron / notification delivery",
-    "secret": false,
-    "url": "",
-    "required": false
-   },
-   {
-    "name": "WECOM_ALLOWED_USERS",
-    "label": "Allowed users (comma-separated)",
-    "description": "Comma-separated WeCom user IDs allowed to talk to the bot",
-    "secret": false,
-    "url": "",
-    "required": false
-   },
-   {
-    "name": "WECOM_CALLBACK_CORP_ID",
-    "label": "WeCom callback corp ID",
-    "description": "WeCom callback-mode corp ID (self-built apps)",
-    "secret": false,
-    "url": "",
-    "required": false
-   },
-   {
-    "name": "WECOM_CALLBACK_CORP_SECRET",
-    "label": "WeCom callback corp secret",
-    "description": "WeCom callback-mode corp secret",
-    "secret": true,
-    "url": "",
-    "required": false
-   },
-   {
-    "name": "WECOM_CALLBACK_AGENT_ID",
-    "label": "WeCom callback agent ID",
-    "description": "WeCom callback-mode agent ID",
-    "secret": false,
-    "url": "",
-    "required": false
-   },
-   {
-    "name": "WECOM_CALLBACK_TOKEN",
-    "label": "WeCom callback token",
-    "description": "WeCom callback verification token",
-    "secret": true,
-    "url": "",
-    "required": false
-   },
-   {
-    "name": "WECOM_CALLBACK_ENCODING_AES_KEY",
-    "label": "WeCom callback EncodingAESKey",
-    "description": "WeCom callback EncodingAESKey for message crypto",
-    "secret": true,
-    "url": "",
-    "required": false
-   }
-  ]
+  "notice": "Unsupported Labs integration",
+  "description": "Mercury leaves these upstream Labs settings and credentials in the source profile."
  },
  {
   "id": "weixin",
   "name": "Weixin / WeChat",
-  "description": "Weixin (personal WeChat) gateway adapter for Mercury over Tencent's iLink Bot API.",
-  "fields": [
-   {
-    "name": "WEIXIN_ACCOUNT_ID",
-    "label": "iLink Bot account ID",
-    "description": "iLink Bot account ID obtained through QR login in mercury gateway setup",
-    "secret": false,
-    "url": "",
-    "required": true
-   },
-   {
-    "name": "WEIXIN_TOKEN",
-    "label": "iLink Bot token",
-    "description": "iLink Bot token obtained through QR login in mercury gateway setup",
-    "secret": true,
-    "url": "",
-    "required": true
-   },
-   {
-    "name": "WEIXIN_BASE_URL",
-    "label": "iLink API base URL",
-    "description": "iLink API base URL saved by QR login (default: https://ilinkai.weixin.qq.com)",
-    "secret": false,
-    "url": "",
-    "required": false
-   },
-   {
-    "name": "WEIXIN_CDN_BASE_URL",
-    "label": "iLink CDN base URL",
-    "description": "iLink media CDN base URL (default: https://novac2c.cdn.weixin.qq.com/c2c)",
-    "secret": false,
-    "url": "",
-    "required": false
-   },
-   {
-    "name": "WEIXIN_DM_POLICY",
-    "label": "DM policy (pairing|open|allowlist|disabled)",
-    "description": "Direct-message policy: pairing, open, allowlist, or disabled (default: pairing)",
-    "secret": false,
-    "url": "",
-    "required": false
-   },
-   {
-    "name": "WEIXIN_GROUP_POLICY",
-    "label": "Group policy (disabled|open|allowlist)",
-    "description": "Group-chat policy: disabled, open, or allowlist (default: disabled)",
-    "secret": false,
-    "url": "",
-    "required": false
-   },
-   {
-    "name": "WEIXIN_ALLOWED_USERS",
-    "label": "Allowed users (comma-separated)",
-    "description": "Comma-separated Weixin user IDs allowed to DM the bot",
-    "secret": false,
-    "url": "",
-    "required": false
-   },
-   {
-    "name": "WEIXIN_GROUP_ALLOWED_USERS",
-    "label": "Allowed group chat IDs (comma-separated)",
-    "description": "Comma-separated group chat IDs allowed when WEIXIN_GROUP_POLICY=allowlist",
-    "secret": false,
-    "url": "",
-    "required": false
-   },
-   {
-    "name": "WEIXIN_ALLOW_ALL_USERS",
-    "label": "Allow all users? (true/false)",
-    "description": "Allow any Weixin user to trigger the bot",
-    "secret": false,
-    "url": "",
-    "required": false
-   },
-   {
-    "name": "WEIXIN_HOME_CHANNEL",
-    "label": "Home channel ID",
-    "description": "Default chat ID for cron / notification delivery",
-    "secret": false,
-    "url": "",
-    "required": false
-   },
-   {
-    "name": "WEIXIN_HOME_CHANNEL_NAME",
-    "label": "Home channel display name",
-    "description": "Display name for the Weixin home channel",
-    "secret": false,
-    "url": "",
-    "required": false
-   },
-   {
-    "name": "WEIXIN_SPLIT_MULTILINE_MESSAGES",
-    "label": "Split multi-line messages? (true/false)",
-    "description": "Send each line of a multi-line reply as its own message (default: false)",
-    "secret": false,
-    "url": "",
-    "required": false
-   }
-  ]
+  "notice": "Catalog package only",
+  "description": "Review the package in Capabilities › Plugins and authorize it again in this profile if supported. Mercury has no native connection for this service."
  },
  {
   "id": "whatsapp",
@@ -2044,5 +1647,11 @@
     "required": false
    }
   ]
+ },
+ {
+  "id": "yuanbao",
+  "name": "Yuanbao",
+  "notice": "Unsupported Labs integration",
+  "description": "Mercury leaves these upstream Labs settings and credentials in the source profile."
  }
 ]

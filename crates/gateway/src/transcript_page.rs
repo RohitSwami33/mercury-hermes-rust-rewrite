@@ -174,7 +174,12 @@ pub(super) fn project(
     let turns = first..first.saturating_add(rows.len()).min(history.turns.len());
     let mut messages = Vec::with_capacity(rows.len());
     let receipts = receipts_for(authority, turns.clone());
+    let gaps = authority
+        .map(Authority::transcript_gaps)
+        .unwrap_or_default();
+    let mut retired: usize = gaps.range(..first).map(|(_, count)| count).sum();
     for turn_index in turns {
+        retired += gaps.get(&turn_index).copied().unwrap_or_default();
         let receipt = receipts.get(&turn_index).copied();
         let turn_id = transcript_turn_id(sid, turn_index, receipt);
         let restored_at =
@@ -190,7 +195,7 @@ pub(super) fn project(
             &turn_id,
             receipt,
             restored_at,
-            offset,
+            offset + retired,
             ordinals,
         ));
         offset += count;
@@ -209,16 +214,63 @@ pub(crate) fn read(
     scope: Scope<'_>,
     request: Request<'_>,
 ) -> Result<(Window, Vec<Value>), &'static str> {
-    let hidden = match (scope.view, history.active_summary()) {
+    let visible = hidden(history, scope.view)..message_count(history);
+    select(
+        visible,
+        scope,
+        request,
+        |row| position(history, authority, row),
+        |range| project(scope.session, history, authority, range),
+    )
+}
+
+pub(super) fn hidden(history: &History, view: View) -> usize {
+    match (view, history.active_summary()) {
         (View::Active, Some(summary)) => history.turns[..summary.through]
             .iter()
             .map(|turn| 1 + turn.entries.len())
             .sum(),
         _ => 0,
-    };
-    select(hidden..message_count(history), scope, request, |range| {
-        project(scope.session, history, authority, range)
-    })
+    }
+}
+
+// A rewind retires a range of IDs at a turn boundary. Only surviving
+// rows consume space in the page, including for a cursor before a gap.
+fn position(history: &History, authority: Option<&Authority>, row: u64) -> Option<usize> {
+    let mut index = usize::try_from(row).ok()?.checked_sub(1)?;
+    let mut offset = 0;
+    let mut first = 0;
+    if let Some(authority) = authority {
+        for (turn, retired) in authority.transcript_gaps() {
+            let boundary = turn.min(history.turns.len());
+            offset += history.turns[first..boundary]
+                .iter()
+                .map(|t| 1 + t.entries.len())
+                .sum::<usize>();
+            if index < offset {
+                break;
+            }
+            index = index.checked_sub(retired)?;
+            if index < offset {
+                return None;
+            }
+            first = boundary;
+        }
+    }
+    Some(index)
+}
+
+pub(super) fn single(
+    history: &History,
+    authority: Option<&Authority>,
+    scope: Scope<'_>,
+    row: u64,
+) -> Option<Value> {
+    let index = position(history, authority, row)?;
+    if !(hidden(history, scope.view)..message_count(history)).contains(&index) {
+        return None;
+    }
+    project(scope.session, history, authority, index..index + 1).pop()
 }
 
 const STALE: &str = "before_cursor no longer matches this transcript";
@@ -229,6 +281,7 @@ fn select(
     visible: Range<usize>,
     scope: Scope<'_>,
     request: Request<'_>,
+    position: impl FnOnce(u64) -> Option<usize>,
     project: impl FnOnce(Range<usize>) -> Vec<Value>,
 ) -> Result<(Window, Vec<Value>), &'static str> {
     let len = visible.len();
@@ -241,9 +294,7 @@ fn select(
                 return Err("before_cursor is incompatible with offset");
             }
             let cursor = decode_anchor(scope, text)?;
-            let index = usize::try_from(cursor.row)
-                .ok()
-                .and_then(|row| row.checked_sub(1))
+            let index = position(cursor.row)
                 .filter(|index| visible.contains(index))
                 .ok_or(STALE)?;
             let end = index - visible.start;
