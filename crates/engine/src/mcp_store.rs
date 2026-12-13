@@ -1201,4 +1201,54 @@ mod tests {
         write_token(&sealed(16_384));
         assert!(read(root).is_err());
     }
+
+    #[test]
+    fn env_token_serializes_only_when_true() {
+        assert!(!is_false(&true), "true is not skipped");
+        assert!(is_false(&false), "false is skipped");
+        // The same distinction through the store shape: a plain entry
+        // carries no env_token field at all, an env-sourced one does.
+        let mut server = entry("files", "http://127.0.0.1:9/mcp");
+        let text = serde_json::to_string(&server).unwrap();
+        assert!(!text.contains("env_token"), "{text}");
+        server.env_token = true;
+        let text = serde_json::to_string(&server).unwrap();
+        assert!(text.contains("\"env_token\":true"), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn corrupt_repair_propagates_non_not_found_metadata_errors() {
+        use std::os::unix::fs::PermissionsExt;
+        // Root bypasses permission checks, so there is no EACCES to see.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        // Only a NotFound from the store-path probe means "nothing to
+        // clear". Any other failure (here EACCES once search permission
+        // is denied while the repair thread is parked on the store
+        // lock) must propagate instead of masquerading as an absent
+        // store. Several attempts cover the scheduling race; on real
+        // code every attempt errors, under a guard that swallows all
+        // errors at least one attempt must surface Ok(false).
+        let mut swallowed = false;
+        for _ in 0..5 {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().to_owned();
+            let held = lock_store(&root).unwrap();
+            let thread_root = root.clone();
+            let repair = std::thread::spawn(move || remove_corrupt(&thread_root));
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o000)).unwrap();
+            drop(held);
+            let result = repair.join().unwrap();
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+            match result {
+                Err(_) => {}
+                Ok(false) => swallowed = true,
+                Ok(true) => panic!("no store file exists to clear"),
+            }
+        }
+        assert!(!swallowed, "a non-NotFound probe failure was treated as an absent store");
+    }
 }
