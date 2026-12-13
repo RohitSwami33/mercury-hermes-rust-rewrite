@@ -563,7 +563,7 @@ fn split_path_input(raw: &str) -> (String, String) {
 /// Expand `$VAR` / `${VAR}` references; unknown names stay literal, as
 /// upstream's `expandvars` leaves them.
 fn expand_env_vars(token: &str) -> String {
-    let expand = |name: &str, raw: &str| std::env::var(name).map_or_else(|_| raw.to_owned(), |v| v);
+    let expand = |name: &str, raw: &str| std::env::var(name).unwrap_or_else(|_| raw.to_owned());
     let mut out = String::new();
     let mut chars = token.chars().peekable();
     while let Some(c) = chars.next() {
