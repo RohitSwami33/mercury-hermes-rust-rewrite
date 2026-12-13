@@ -388,6 +388,13 @@ impl Mercury {
                 if self.voice.wake_is_blocked(self.running, std::time::Instant::now()) {
                     return Task::none();
                 }
+                // The current bundle or OS may not support capture. Suppress
+                // automatic ticks here without changing the saved preference.
+                if let Some(reason) = self.voice.dictation_unavailable() {
+                    self.voice.preferences.wake_word = false;
+                    self.voice.wake_failure = Some(reason.into());
+                    return Task::none();
+                }
                 #[cfg(not(target_os = "macos"))]
                 {
                     if !self.voice.preferences.wake_phrase.chars().any(char::is_alphanumeric) {
@@ -397,9 +404,7 @@ impl Mercury {
                     self.start_local_recording(recorder::Mode::Wake, self.voice.epoch);
                 }
                 #[cfg(target_os = "macos")]
-                if let Some(reason) = self.voice.dictation_unavailable() {
-                    self.input_failed(reason.into());
-                } else {
+                {
                     let record = self.voice_update_record();
                     self.voice.wake_listening = self.voice.has_active_input();
                     return record;
