@@ -448,7 +448,7 @@ impl ProfileSettings {
             && self.warlock.as_ref().is_some_and(|warlock| warlock.enabled)
     }
 
-    pub(crate) fn connect_profile_mcp(&self) -> bool {
+    pub fn connect_profile_mcp(&self) -> bool {
         self.mcp_tools && (!self.external_memory_connector
             || (self.memory_provider == MemoryProvider::External && self.memory_tool))
     }

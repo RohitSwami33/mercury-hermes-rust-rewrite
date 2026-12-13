@@ -890,6 +890,80 @@ impl Shared {
                 }
                 Ok(json!({"servers":servers}))
             }
+            "mcp.servers.status" => {
+                // Cached config state only; never connects. Mercury holds no
+                // persistent MCP connection (servers connect per turn), so a
+                // configured server reports "configured", never "connected".
+                let root = library.root().to_owned();
+                let (summary, settings, records) = blocking(move || Ok((
+                    mercury_engine::connector::summary(&root)?,
+                    ProfileSettings::load(&root)?,
+                    plugin_records(&root)?,
+                ))).await?;
+                let mut servers = Vec::new();
+                if !summary.url.is_empty() {
+                    let disabled = !settings.connect_profile_mcp();
+                    servers.push(json!({"name":"mcp","transport":"http","tools":0,"connected":false,
+                        "disabled":disabled,"status":if disabled {"disabled"} else {"configured"},
+                        "source":"profile","plugin":Value::Null,"needs_auth":false}));
+                }
+                for (plugin, provenance) in &records {
+                    for server in plugin.servers.iter().filter(|kind| *kind != "python") {
+                        let enabled = plugin.enabled && provenance.state == plugins::ProvenanceState::Trusted;
+                        servers.push(json!({"name":server,"transport":"plugin","tools":0,"connected":false,
+                            "disabled":!enabled,"status":if enabled {"configured"} else {"disabled"},
+                            "source":"plugin","plugin":plugin.name,"needs_auth":false}));
+                    }
+                }
+                Ok(json!({"servers":servers,"checked_at":chrono::Utc::now().timestamp_millis()}))
+            }
+            "mcp.servers.test" => {
+                let name = required_string(params, "name")?.trim().to_owned();
+                if name.is_empty() {
+                    return Err(RpcError::invalid("name is required"));
+                }
+                // Mercury keeps no live MCP cache to refresh, so `refresh` is
+                // accepted for contract shape and every test is a cold probe.
+                let _refresh = params["refresh"].as_bool().unwrap_or(false);
+                let root = library.root().to_owned();
+                let (connector_url, mcp_enabled, records) = blocking({ let root = root.clone(); move || Ok((
+                    mercury_engine::connector::summary(&root)?.url,
+                    ProfileSettings::load(&root)?.connect_profile_mcp(),
+                    plugin_records(&root)?,
+                )) }).await?;
+                if name == "mcp" && !connector_url.is_empty() && !mcp_enabled {
+                    // A disabled connector must not be probed (and must not
+                    // present its bearer token), matching status reporting.
+                    return Ok(json!({"ok":false,"error":"MCP server 'mcp' is disabled","tools":[],"oauth_needed":false,"oauth_tokens_present":Value::Null}));
+                }
+                if name == "mcp" && !connector_url.is_empty() {
+                    // A real handshake or a precise transport failure; success
+                    // is only reported once the server answered and listed tools.
+                    let probed = tokio::time::timeout(
+                        std::time::Duration::from_secs(20),
+                        mercury_engine::connector::probe(&root),
+                    ).await;
+                    return Ok(match probed {
+                        Ok(Ok(tools)) => json!({"ok":true,"tools":tools,"oauth_needed":false,"oauth_tokens_present":Value::Null}),
+                        // Static failure text: anyhow chains embed the
+                        // connector URL and transport detail.
+                        Ok(Err(_error)) => json!({"ok":false,"error":"MCP server did not answer the probe handshake","tools":[],"oauth_needed":false,"oauth_tokens_present":Value::Null}),
+                        Err(_) => json!({"ok":false,"error":format!("MCP server '{name}' did not answer within 20 seconds"),"tools":[],"oauth_needed":false,"oauth_tokens_present":Value::Null}),
+                    });
+                }
+                for (plugin, _) in &records {
+                    if plugin.servers.iter().any(|server| server == &name) {
+                        // Plugin servers connect per turn through the plugin
+                        // runtime's admission-checked paths; the gateway has
+                        // no by-name probe for them, so say so instead of
+                        // reporting a result it never observed.
+                        return Ok(json!({"ok":false,
+                            "error":format!("Server '{name}' is provided by plugin '{}' and cannot be probed by name; it connects per turn through the plugin runtime", plugin.name),
+                            "tools":[],"oauth_needed":false,"oauth_tokens_present":Value::Null}));
+                    }
+                }
+                Err(RpcError::new(4064, "not_found", format!("server '{name}' not found")))
+            }
             "model.options" => self.model_catalog_options(params, peer).await,
             // Bot Desktop (tui_gateway/methods_display.py): this profile's own screen.
             "display.status" => {
