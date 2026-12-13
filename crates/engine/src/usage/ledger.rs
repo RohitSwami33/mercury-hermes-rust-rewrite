@@ -41,24 +41,32 @@ struct Stamp {
     #[cfg(unix)]
     changed: (i64, i64),
     #[cfg(windows)]
-    tail: [u8; 32],
+    content: [u8; 32],
 }
 
-// A same-size rewrite of the newest row can share the previous write
-// timestamp on Windows. Check a bounded suffix on the locked handle.
-// Preserve its position, including when reading the suffix fails.
+// Last-write time can be restored after an in-place edit on Windows.
+// Verify the entire locked ledger in bounded memory and restore the offset
+// before the caller appends, even on a short read.
 #[cfg(any(windows, test))]
-fn tail_signature(mut file: &File, length: u64) -> std::io::Result<[u8; 32]> {
-    use ring::digest::{SHA256, digest};
-    let mut block = [0u8; 4096];
-    let start = length.saturating_sub(block.len() as u64);
+fn ledger_signature(mut file: &File, length: u64) -> std::io::Result<[u8; 32]> {
+    use ring::digest::{Context, SHA256};
     let saved = file.stream_position()?;
-    file.seek(SeekFrom::Start(start))?;
-    let tail = &mut block[..(length - start) as usize];
-    let read = file.read_exact(tail);
+    let mut hash = Context::new(&SHA256);
+    let read = (|| -> std::io::Result<()> {
+        file.rewind()?;
+        let mut block = [0; 8192];
+        let mut remaining = length;
+        while remaining != 0 {
+            let n = remaining.min(block.len() as u64) as usize;
+            file.read_exact(&mut block[..n])?;
+            hash.update(&block[..n]);
+            remaining -= n as u64;
+        }
+        Ok(())
+    })();
     file.seek(SeekFrom::Start(saved))?;
     read?;
-    Ok(digest(&SHA256, tail).as_ref().try_into().expect("SHA-256"))
+    Ok(hash.finish().as_ref().try_into().expect("SHA-256"))
 }
 
 impl Stamp {
@@ -87,7 +95,7 @@ impl Stamp {
             #[cfg(unix)]
             changed: (metadata.ctime(), metadata.ctime_nsec()),
             #[cfg(windows)]
-            tail: tail_signature(_file, metadata.len()).ok()?,
+            content: ledger_signature(_file, metadata.len()).ok()?,
         })
     }
 }
@@ -250,7 +258,7 @@ mod tests {
             #[cfg(unix)]
             changed: (1, 2),
             #[cfg(windows)]
-            tail: [7; 32],
+            content: [7; 32],
         };
         for i in 0..CAPACITY {
             insert(
@@ -276,24 +284,23 @@ mod tests {
     #[test]
     fn a_same_length_recent_edit_changes_the_signature_without_moving_the_writer() {
         let mut file = tempfile::tempfile().unwrap();
-        for len in [0usize, 1, 4095, 4096, 4097, 20_000] {
+        for len in [0usize, 1, 4095, 4096, 4097, 8192, 8193, 20_000] {
             file.rewind().unwrap();
             file.set_len(0).unwrap();
             let data = vec![b'a'; len];
             file.write_all(&data).unwrap();
-            let before = tail_signature(&file, len as u64).unwrap();
-            let expected =
-                ring::digest::digest(&ring::digest::SHA256, &data[len.saturating_sub(4096)..]);
+            let before = ledger_signature(&file, len as u64).unwrap();
+            let expected = ring::digest::digest(&ring::digest::SHA256, &data);
             assert_eq!(before.as_slice(), expected.as_ref());
             assert_eq!(file.stream_position().unwrap(), len as u64);
             if len != 0 {
                 file.seek(SeekFrom::End(-1)).unwrap();
                 file.write_all(b"b").unwrap();
                 file.rewind().unwrap();
-                assert_ne!(tail_signature(&file, len as u64).unwrap(), before);
+                assert_ne!(ledger_signature(&file, len as u64).unwrap(), before);
                 assert_eq!(file.stream_position().unwrap(), 0);
             }
-            assert!(tail_signature(&file, len as u64 + 1).is_err());
+            assert!(ledger_signature(&file, len as u64 + 1).is_err());
             assert_eq!(file.stream_position().unwrap(), 0);
         }
     }
