@@ -346,7 +346,9 @@ impl Shared {
             || matches!(method, "cron.submit" | "cron.cancel")
             || (method == "cron.recover"
                 && params.get("job_id").is_none_or(|value| value.is_null())
-                && params.get("request_id").is_none_or(|value| value.is_null()));
+                && params.get("request_id").is_none_or(|value| value.is_null()))
+            || (method == "skills.manage"
+                && params["action"].as_str().unwrap_or("list") == "install");
         if !peer.local_native
             && (changes || PRIVATE.contains(&method))
             && !(peer.member.is_some() && matches!(method, "session.archive" | "session.delete" | "llm.oneshot"))
@@ -874,6 +876,7 @@ impl Shared {
                     .filter(|(plugin, status)| plugin.enabled && status.state == plugins::ProvenanceState::Trusted)
                     .flat_map(|(plugin, _)| plugin.servers.iter()).filter(|kind| *kind != "python").collect::<Vec<_>>()}))
             }
+            "skills.manage" => self.rpc_skills_manage(params).await,
             "mcp.servers.list" => {
                 let mut servers = Vec::new();
                 let root = library.root().to_owned();

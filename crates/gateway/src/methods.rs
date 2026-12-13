@@ -91,6 +91,7 @@ pub(super) const METHODS: &[&str] = &[
     "skill.review.list",
     "skill.review.reject",
     "skill.rollback",
+    "skills.manage",
     "skills.reload",
     "spawn_tree.list",
     "spawn_tree.load",
@@ -1314,6 +1315,7 @@ fn unlink_profile_assets(dir: &Path, asset: &str) -> Result<usize> {
 }
 
 mod dispatch;
+mod skills_manage;
 
 /// One `cron.manage` list row, shared with the native cron methods.
 fn cron_job_row(job: &cron::Job) -> Value {

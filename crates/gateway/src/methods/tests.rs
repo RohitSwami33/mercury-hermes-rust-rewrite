@@ -1,6 +1,7 @@
 use super::*;
 
 mod profile;
+mod skills_manage;
 
 fn peer(local_native: bool) -> Peer {
     Peer { id: new_id(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native, provider_admin: local_native, verified_identity: None, member: None, principal: None, allow_unattached: false }
@@ -717,6 +718,9 @@ async fn every_advertised_method_answers_in_its_published_shape() {
     let settle_id = "d".repeat(32);
     call("bot_relay.deliver", json!({"id":settle_id,"profile":"work","message":"shape settle","from_profile":"work"})).await.unwrap();
     assert_eq!(call("bot_relay.settle", json!({"id":settle_id})).await.unwrap()["reason"], "runtime_coordination_required");
+
+    // The Skills Hub hub verb answers its list shape with no arguments.
+    assert!(call("skills.manage", json!({})).await.unwrap()["skills"].is_object());
 
     let unanswered = [
         "llm.oneshot", "command.resolve", "skill.curator.consolidate",
