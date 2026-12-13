@@ -79,6 +79,28 @@ mod tests {
     use super::*;
     fn at(y: i32, m: u32, d: u32, h: u32) -> i64 { Local.with_ymd_and_hms(y, m, d, h, 0, 0).unwrap().timestamp_millis() }
     #[test]
+    fn chinese_dividers_keep_calendar_keys_and_localize_week_and_month_boundaries() {
+        use crate::i18n::{Language, activate};
+        let now = at(2026, 11, 21, 15);
+        for (lang, today, week, last, month) in [
+            (Language::Simplified, "今天早些时候", "本周早些时候", "上周", "本月早些时候"),
+            (Language::Traditional, "今天稍早", "本週稍早", "上週", "本月稍早"),
+        ] {
+            activate(Some(lang));
+            for (time, key, label) in [
+                (now, "today", today),
+                (at(2026, 11, 20, 15), "yesterday", "昨天"),
+                (at(2026, 11, 16, 15), "this-week", week),
+                (at(2026, 11, 9, 15), "last-week", last),
+                (at(2026, 11, 8, 15), "this-month", month),
+                (at(2026, 9, 2, 15), "m-2026-9", "9月"),
+                (at(2025, 11, 2, 15), "my-2025-11", "2025年11月"),
+            ] {
+                assert_eq!(bucket(time, now), (key.to_owned(), label.to_owned()));
+            }
+        }
+    }
+    #[test]
     fn head_run_is_unlabelled_then_calendar_buckets() {
         let now = at(2026, 11, 21, 15); // Saturday
         let times = [now - 5 * MINUTE, now - 10 * MINUTE, now - 20 * MINUTE, at(2026, 11, 21, 9), at(2026, 11, 20, 18), at(2026, 11, 18, 12), at(2026, 11, 11, 12), at(2026, 11, 2, 12), at(2026, 9, 2, 12), at(2025, 9, 2, 12)];

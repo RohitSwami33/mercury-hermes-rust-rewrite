@@ -136,17 +136,21 @@ impl Output {
             child: RefCell::new(None),
         }
     }
-    pub(super) fn speak(&self, text: &str, voice_id: &str, speed: f32) -> Result<(), String> {
-        self.stop();
+    fn speech_request(
+        path: Option<PathBuf>,
+        text: &str,
+        voice_id: &str,
+        speed: f32,
+    ) -> Result<(Command, Vec<u8>), String> {
         if text.trim().is_empty() {
             return Err(tr("This message has no text to read.").into());
         }
         if text.len() > 128 * 1024 {
             return Err(tr("This message exceeds the 128 KiB speech limit.").into());
         }
-        let path = program().ok_or(tr("The installed system speech service is unavailable"))?;
+        let path = path.ok_or(tr("The installed system speech service is unavailable"))?;
         #[cfg(target_os = "windows")]
-        let (mut command, input) = {
+        let (command, input) = {
             let script = r#"$ErrorActionPreference='Stop'; [Console]::InputEncoding=[System.Text.UTF8Encoding]::new(); Add-Type -AssemblyName System.Speech; $p=([Console]::In.ReadToEnd() | ConvertFrom-Json); $s=New-Object System.Speech.Synthesis.SpeechSynthesizer; try { if ($p.voice.Length -gt 0) { $s.SelectVoice($p.voice) }; $s.Rate=[int]$p.rate; $s.Speak([string]$p.text) } finally { $s.Dispose() }"#;
             let rate = ((speed.log2() * 5.0).round() as i32).clamp(-10, 10);
             let input = serde_json::to_vec(
@@ -156,7 +160,7 @@ impl Output {
             (powershell(path, script), input)
         };
         #[cfg(target_os = "linux")]
-        let (mut command, input) = {
+        let (command, input) = {
             let mut command = Command::new(path);
             command.args([
                 "--stdin",
@@ -169,10 +173,15 @@ impl Output {
             (command, text.as_bytes().to_vec())
         };
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-        let (mut command, input) = {
+        let (command, input) = {
             let _ = (voice_id, speed);
             (Command::new(path), text.as_bytes().to_vec())
         };
+        Ok((command, input))
+    }
+    pub(super) fn speak(&self, text: &str, voice_id: &str, speed: f32) -> Result<(), String> {
+        self.stop();
+        let (mut command, input) = Self::speech_request(program(), text, voice_id, speed)?;
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -221,5 +230,66 @@ impl Output {
 impl Drop for Output {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::{Language, activate};
+
+    #[test]
+    fn speech_limit_counts_utf8_bytes_before_requesting_a_voice() {
+        activate(Some(Language::Traditional));
+        let request = |text: &str| Output::speech_request(None, text, "", 1.0).unwrap_err();
+        assert_eq!(request("　"), "這則訊息沒有可朗讀的文字。");
+        let mut message = "水".repeat(43690) + "!!";
+        assert_eq!(message.len(), 131072);
+        assert_eq!(request(&message), "已安裝的系統語音服務不可用");
+        message.push('!');
+        assert_eq!(request(&message), "這則訊息超過 128 KiB 的朗讀限制。");
+        activate(None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn espeak_sends_only_voice_and_speed_as_options() {
+        let message = "你好，水星！ -v en";
+        for (voice, expected) in [
+            ("", vec!["--stdin", "-s", "350"]),
+            ("sit/cmn", vec!["--stdin", "-s", "350", "-v", "sit/cmn"]),
+        ] {
+            let (command, input) =
+                Output::speech_request(Some("espeak".into()), message, voice, 2.0).unwrap();
+            assert_eq!(command.get_args().collect::<Vec<_>>(), expected);
+            assert_eq!(input, message.as_bytes());
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_receives_the_selected_voice_and_chinese_text_in_json() {
+        for (speed, rate) in [(0.5, -5), (2.0, 5)] {
+            let (command, input) = Output::speech_request(
+                Some("powershell.exe".into()), "早安，水星！", "中文語音", speed,
+            ).unwrap();
+            assert!(command.get_args().all(|arg| !arg.to_string_lossy().contains("水星")));
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&input).unwrap(),
+                serde_json::json!({"text":"早安，水星！", "voice":"中文語音", "rate":rate})
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn speech_status_tracks_a_live_child_until_stopped() {
+        let output = Output::new();
+        assert!(!output.speaking().unwrap());
+        let child = Command::new("/bin/cat").stdin(Stdio::piped()).spawn().unwrap();
+        output.child.replace(Some(child));
+        assert!(output.speaking().unwrap());
+        output.stop();
+        assert!(!output.speaking().unwrap());
     }
 }

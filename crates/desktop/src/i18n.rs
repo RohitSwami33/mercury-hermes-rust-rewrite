@@ -67,6 +67,18 @@ mod tests {
     use crate::appearance::{Action, InterfaceLanguage, State};
 
     #[test]
+    fn plural_suffix_is_english_only() {
+        for (lang, expected) in [
+            (Language::English, ["s", "", "s"]),
+            (Language::Simplified, ["", "", ""]),
+            (Language::Traditional, ["", "", ""]),
+        ] {
+            activate(Some(lang));
+            assert_eq!([0, 1, 2].map(plural), expected);
+        }
+    }
+
+    #[test]
     fn language_persists_across_restarts_and_failed_saves_restore_the_last_choice() {
         let root = tempfile::tempdir().unwrap();
         let prefs = root.path().join("appearance-preferences.json");

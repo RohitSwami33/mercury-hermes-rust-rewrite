@@ -269,7 +269,10 @@ mod tests {
             key::{Named, NativeCode, Physical},
         };
         use iced::widget::{text_editor, text_input};
-        use iced_runtime::{UserInterface, user_interface::Cache};
+        use iced_runtime::{
+            UserInterface,
+            user_interface::{Cache, State},
+        };
 
         #[derive(Clone, Debug)]
         enum Message {
@@ -293,6 +296,7 @@ mod tests {
                 repeat: false,
             })
         };
+        let mut cache = Cache::new();
         for quick in [false, true] {
             let content = text_editor::Content::new();
             let field = if quick {
@@ -304,7 +308,7 @@ mod tests {
                     Message::Dismiss,
                 )
             } else {
-                guarded(
+                terminal_input(
                     text_editor(&content)
                         .id("field")
                         .on_action(Message::Edit)
@@ -315,28 +319,62 @@ mod tests {
                                 text_editor::Binding::from_key_press(press)
                             }
                         }),
-                    false,
-                    None,
                 )
             };
-            let mut ui =
-                UserInterface::build(field, Size::new(300.0, 40.0), Cache::new(), &mut renderer);
+            let mut ui = UserInterface::build(field, Size::new(300.0, 40.0), cache, &mut renderer);
+            let mut messages = Vec::new();
+            // Another field's composition must not block Enter when this one gains focus.
+            let _ = ui.update(
+                &[Event::InputMethod(Ime::Preedit("ni".into(), None))],
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
             ui.operate(
                 &renderer,
                 &mut focusable::focus(iced::advanced::widget::Id::new("field")),
             );
-            let mut messages = Vec::new();
-            let _ = ui.update(
+            let cursor = mouse::Cursor::Available(iced::Point::new(8.0, 8.0));
+            let (state, _) = ui.update(
                 &[
+                    Event::Window(iced::window::Event::RedrawRequested(
+                        iced::time::Instant::now(),
+                    )),
+                    key(Named::Enter),
                     Event::InputMethod(Ime::Opened),
                     Event::InputMethod(Ime::Preedit("zhong".into(), Some(0..5))),
                     key(Named::Escape),
                     Event::InputMethod(Ime::Preedit(String::new(), None)),
+                    key(Named::Enter),
+                ],
+                cursor,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            assert!(matches!(state, State::Updated {
+                input_method, mouse_interaction: mouse::Interaction::Text, ..
+            } if input_method.is_enabled()));
+            ui.draw(
+                &mut renderer,
+                &Theme::Light,
+                &renderer::Style::default(),
+                cursor,
+            );
+            let pixels = renderer.screenshot(Size::new(300, 40), 1.0, iced::Color::BLACK);
+            assert!(pixels.chunks_exact(4).any(|pixel| pixel[0] != 0));
+            assert!(matches!(
+                messages.as_slice(),
+                [Message::Submit, Message::Submit]
+            ));
+            messages.clear();
+            let _ = ui.update(
+                &[
                     Event::InputMethod(Ime::Preedit("zhongwen".into(), Some(0..8))),
                     key(Named::ArrowDown),
                     key(Named::Backspace),
                     key(Named::Enter),
-                    Event::InputMethod(Ime::Preedit(String::new(), None)),
                     Event::InputMethod(Ime::Commit("中文".into())),
                     key(Named::Enter),
                 ],
@@ -350,12 +388,27 @@ mod tests {
                     matches!(messages.as_slice(), [Message::Text(value), Message::Submit] if value == "中文"),
                     "{messages:?}"
                 );
+                messages.clear();
+                let _ = ui.update(
+                    &[
+                        Event::InputMethod(Ime::Preedit("ni".into(), None)),
+                        Event::Window(iced::window::Event::Unfocused),
+                        Event::Window(iced::window::Event::Focused),
+                        key(Named::Escape),
+                    ],
+                    mouse::Cursor::Unavailable,
+                    &mut renderer,
+                    &mut clipboard::Null,
+                    &mut messages,
+                );
+                assert!(matches!(messages.as_slice(), [Message::Dismiss]));
             } else {
                 assert!(
                     matches!(messages.as_slice(), [Message::Edit(text_editor::Action::Edit(text_editor::Edit::Paste(value))), Message::Submit] if value.as_str() == "中文"),
                     "{messages:?}"
                 );
             }
+            cache = ui.into_cache();
         }
     }
 

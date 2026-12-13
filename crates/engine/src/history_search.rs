@@ -241,7 +241,7 @@ pub fn search(root: &Path, session_ids: &[String], query: &Query) -> Result<Page
                     },
                     snippet: if han.is_some() {
                         let body: String = r.get(4)?;
-                        if body.chars().take(SNIPPET_LIMIT + 1).count() <= SNIPPET_LIMIT {
+                        if body.chars().nth(SNIPPET_LIMIT).is_none() {
                             body
                         } else {
                             excerpt(body.chars(), index(5)?, words[0].chars().count())
@@ -348,12 +348,25 @@ mod tests {
         for (text, count) in [
             ("京", 2), ("北京", 2), ("灣", 1), ("繁體", 1), ("臺灣，中文！", 1),
             ("api 北京", 2), ("北京api", 1), ("API_v2，开发", 1), ("API_v2，開發", 0),
-            ("北京 OR 臺灣", 0), ("北京，繁體", 0),
+            ("北京 OR 臺灣", 0), ("北京，繁體", 0), ("北京 _", 1), ("AP", 0),
         ] {
             let page = search(root.path(), &ids, &query(text)).unwrap();
             assert_eq!(page.hits.len(), count, "{text}");
         }
         assert!(query("，。！？").validate().is_err());
+    }
+
+    #[test]
+    fn han_snippets_truncate_only_beyond_the_character_limit_and_center_the_han_term() {
+        let root = tempfile::tempdir().unwrap();
+        let context = format!("{}𠮷{}", "前".repeat(118), "後".repeat(119));
+        let full = format!("ID{context}");
+        assert_eq!(full.chars().count(), SNIPPET_LIMIT);
+        save_prompts(root.path(), vec![full.clone(), format!("{full}！")]);
+        let page = search(root.path(), &["a".into()], &query("id 𠮷")).unwrap();
+        assert_eq!(page.hits.len(), 2);
+        assert_eq!(page.hits[0].snippet, format!("…{context}…"));
+        assert_eq!(page.hits[1].snippet, full);
     }
 
     #[test]

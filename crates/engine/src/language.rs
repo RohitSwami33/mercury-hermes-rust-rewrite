@@ -65,6 +65,28 @@ mod tests {
     use super::Language::*;
 
     #[test]
+    fn language_override_wins_and_blank_uses_system_locale() {
+        if let Ok(expected) = std::env::var("MERCURY_TEST_SPEECH_LOCALE") {
+            assert_eq!(super::Language::detect().speech_locale(), expected);
+            return;
+        }
+        let system = super::Language::from_locale(&sys_locale::get_locale().unwrap_or_default());
+        for (tag, expected) in [
+            ("zh-TW", "zh-TW"),
+            ("zh-CN", "zh-CN"),
+            ("  ", system.speech_locale()),
+        ] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env("MERCURY_LANGUAGE", tag)
+                .env("MERCURY_TEST_SPEECH_LOCALE", expected)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{tag}");
+        }
+    }
+
+    #[test]
     fn script_takes_precedence_over_region_and_unknown_languages_fall_back() {
         for (language, speech, tags) in [
             (
@@ -75,12 +97,27 @@ mod tests {
             (
                 Simplified,
                 "zh-CN",
-                &["zh", "zh_CN.UTF-8", "zh-SG", "zh-Hans-HK", "zh-CN-x-tw"][..],
+                &[
+                    "zh",
+                    "zh_CN.UTF-8",
+                    "zh-SG",
+                    "zh-Hans-HK",
+                    "zh-HK-Hans",
+                    "zh-CN-x-tw",
+                    "zh--tw",
+                ][..],
             ),
             (
                 Traditional,
                 "zh-TW",
-                &["zh-Hant", "zh-Hant-CN", "ZH_tw", " zh_HK.UTF-8 ", "zh-MO"][..],
+                &[
+                    "zh-Hant",
+                    "zh-Hant-CN",
+                    "zh-CN-Hant",
+                    "ZH_tw",
+                    " zh_HK.UTF-8 ",
+                    "zh-MO",
+                ][..],
             ),
         ] {
             assert_eq!(language.speech_locale(), speech);

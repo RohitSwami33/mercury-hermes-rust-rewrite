@@ -182,6 +182,18 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_entry_only_receives_focus_loss_for_the_originating_window() {
+        let id = window::Id::unique();
+        for status in [iced::event::Status::Ignored, iced::event::Status::Captured] {
+            let route = |event| crate::quick_entry_window_event(iced::Event::Window(event), status, id);
+            assert!(route(window::Event::Focused).is_none());
+            assert!(matches!(route(window::Event::Unfocused),
+                Some(Message::QuickEntry(Action::Unfocused(source))) if source == id));
+        }
+    }
+
     #[test]
     fn a_busy_submission_preserves_the_quick_entry_window_and_draft() {
         crate::interaction_tests::isolated_ui_test(|| {

@@ -1199,9 +1199,19 @@ mod wake_tests {
         assert_eq!(prefs.active_wake_phrase(), "Hey Mercury");
         for (language, expected) in [(crate::i18n::Language::Simplified, "zh-CN"), (crate::i18n::Language::Traditional, "zh-TW")] {
             crate::i18n::activate(Some(language));
-            assert_eq!(super::Preferences::default().speech_locale(), expected);
+            let automatic = super::Preferences::default();
+            assert_eq!(automatic.speech_locale(), expected);
+            assert_eq!(automatic.output_voice_id(&voices), expected);
+            assert_eq!(automatic.active_wake_phrase(), "你好水星");
             assert_eq!(prefs.speech_locale(), "fr-CA");
+            assert_eq!(prefs.output_voice_id(&voices), "en-US");
+            assert_eq!(prefs.active_wake_phrase(), "Hey Mercury");
         }
+        prefs.voice_id.clear();
+        assert_eq!(prefs.output_voice_id(&voices), "");
+        prefs.locale = " zh_HANS ".into();
+        assert_eq!(prefs.output_voice_id(&voices), "zh-CN");
+        assert_eq!(prefs.output_voice_id(&voices[1..3]), "cmn");
         crate::i18n::activate(None);
     }
 
@@ -1413,6 +1423,7 @@ mod conversation_tests {
             assert!(app.voice.error.is_none());
             let stored = State::open();
             assert_eq!(stored.preferences.locale, locale);
+            assert_eq!(stored.wake_phrase_draft, phrase);
             assert_eq!(stored.preferences.active_wake_phrase(), phrase);
             assert!(!stored.preferences.wake_word);
 
@@ -1437,6 +1448,40 @@ mod conversation_tests {
             assert!(!app.voice.wake_listening);
             assert_eq!(app.voice.error.as_deref(), Some("device went away"));
             assert!(app.voice.wake_retry_after.unwrap() >= now + Duration::from_secs(30));
+        });
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn custom_wake_and_voice_survive_language_changes_until_cleared() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let _ = app.voice_update(Action::WakePhrase(" 早安水星 ".into()));
+            let _ = app.voice_update(Action::SelectVoice(Voice {
+                id: "missing-fixture".into(), name: "Fixture".into(), locale: "en-US".into(),
+            }));
+            let _ = app.voice_update(Action::Save);
+            crate::i18n::activate(Some(crate::i18n::Language::Traditional));
+            app.voice = State::open();
+            assert_eq!(app.voice.preferences.speech_locale(), "zh-TW");
+            assert_eq!(app.voice.wake_phrase_draft, "早安水星");
+            assert_eq!(app.voice.preferences.active_wake_phrase(), "早安水星");
+            assert_eq!(app.voice.preferences.output_voice_id(&[]), "missing-fixture");
+            assert!(app.voice.selected_voice.is_none());
+            assert_eq!(app.voice.error.as_deref(), Some(tr("Your saved speech voice is not installed. Choose an installed voice to use speech output.")));
+
+            let _ = app.voice_update(Action::SelectVoice(Voice {
+                id: String::new(), name: "System voice".into(), locale: String::new(),
+            }));
+            let _ = app.voice_update(Action::WakePhrase(" ".into()));
+            let _ = app.voice_update(Action::Save);
+            let saved = State::open();
+            assert!(saved.error.is_none());
+            assert!(saved.wake_phrase_draft.is_empty());
+            assert_eq!(saved.preferences.active_wake_phrase(), "你好水星");
+            assert!(saved.preferences.voice_id.is_empty());
+            crate::i18n::activate(None);
+            assert_eq!(saved.preferences.active_wake_phrase(), "Hey Mercury");
         });
     }
 

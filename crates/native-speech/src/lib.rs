@@ -496,11 +496,15 @@ mod tests {
 
     #[test]
     fn joins_han_speech_across_windows_without_inserting_spaces() {
-        for (left, right) in [("", "你好"), ("您好", "水星"), ("台灣，", "天氣"), ("台北", "。"), ("hello ", "world")] {
+        for (left, right) in [
+            ("", "你好"), ("你好", ""), ("您好", "水星"), ("𠮷", "野"), ("二〇", "二六"),
+            ("台灣，", "天氣"), ("台北", "。"), ("hello ", "world"), ("hello", "\u{3000}水星"),
+        ] {
             assert_eq!(speech_separator(left, right), "");
         }
         assert_eq!(speech_separator("hello", "world"), " ");
         assert_eq!(speech_separator("Mercury", "语音"), " ");
+        assert_eq!(speech_separator("語音", "Mercury"), " ");
     }
 
     #[test]
@@ -512,6 +516,14 @@ mod tests {
         assert_eq!(wake_command("你好水星", "请说你好水星"), None);
         assert_eq!(wake_command("你好水星", "你好火星打开笔记"), None);
         assert_eq!(wake_command("你好 Mercury", "你好Mercuryish"), None);
+    }
+
+    #[test]
+    fn wake_command_preserves_the_suffix_after_multibyte_names_and_punctuation() {
+        let phrase = "Mercury 𠮷野";
+        assert_eq!(wake_command(phrase, "「MERCURY𠮷野」，播放 A/B！  "), Some("播放 A/B！"));
+        assert_eq!(wake_command(phrase, "Mercury𠮷"), None);
+        assert_eq!(wake_command(phrase, "Mercury2𠮷野播放"), None);
     }
 
     #[test]
@@ -644,7 +656,9 @@ mod tests {
             );
             assert_eq!(recognizer.transcribe(&pcm, locale, || true)?, "");
         }
-        assert_eq!(recognizer.transcribe(&[0; 4096], "en", || false)?, "");
+        for locale in ["en", "zh-CN", " ZH_Hant_TW "] {
+            assert_eq!(recognizer.transcribe(&[0; 4096], locale, || false)?, "");
+        }
         assert!(
             recognizer
                 .transcribe(&[0; 100], "invalid", || false)
