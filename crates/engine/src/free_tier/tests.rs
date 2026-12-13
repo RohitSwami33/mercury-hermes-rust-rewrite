@@ -170,6 +170,91 @@ async fn a_challenge_off_the_portal_origin_or_a_dead_credential_ends_in_a_sign_i
 }
 
 #[test]
+fn the_sign_in_offer_comes_due_once_per_finished_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let tier = FreeTier::at(dir.path(), "http://127.0.0.1:1").unwrap();
+    // Without the welcome trial the offer cannot show, due or not.
+    tier.record_task_done(TRIAL_OFFER).unwrap();
+    assert!(!tier.claim_offer(TRIAL_OFFER).unwrap());
+    assert_eq!(tier.offer_due_in(TRIAL_OFFER).unwrap(), None);
+
+    // The trial carries inference: the offer is due one delay after the task.
+    tier.save(&Guest { token: "anon_fixture".into(), welcome_claim: true, ..Guest::default() }).unwrap();
+    let due_in = tier.offer_due_in(TRIAL_OFFER).unwrap().expect("the offer is pending");
+    assert!(due_in > 0 && (due_in as f64) <= OFFER_DELAY_S, "due in {due_in}s");
+    assert!(!tier.claim_offer(TRIAL_OFFER).unwrap(), "not due yet");
+
+    // Backdate the record past the delay: exactly one caller claims it.
+    let path = dir.path().join("sign_in_offer.json");
+    let mut record: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let past = Utc::now().timestamp() as f64 - OFFER_DELAY_S - 5.0;
+    record["first_task_at"] = json!(past);
+    record["last_task_at"] = json!(past);
+    std::fs::write(&path, record.to_string()).unwrap();
+    assert_eq!(tier.offer_due_in(TRIAL_OFFER).unwrap(), Some(0));
+    assert!(tier.claim_offer(TRIAL_OFFER).unwrap());
+    assert!(!tier.claim_offer(TRIAL_OFFER).unwrap(), "claimed once");
+    assert_eq!(tier.offer_due_in(TRIAL_OFFER).unwrap(), None, "nothing finished since the offer");
+
+    // A new finished task re-arms the offer behind the reoffer wait.
+    tier.record_task_done(TRIAL_OFFER).unwrap();
+    assert!(tier.offer_due_in(TRIAL_OFFER).unwrap().is_some_and(|due| due > 0));
+    assert!(!tier.claim_offer(TRIAL_OFFER).unwrap());
+
+    // The connector offer never shows here, and unknown kinds are refused.
+    assert_eq!(tier.offer_due_in(CONNECTOR_OFFER).unwrap(), None);
+    assert!(!tier.claim_offer(CONNECTOR_OFFER).unwrap());
+    assert!(tier.claim_offer("billing").is_err());
+}
+
+#[test]
+fn status_surfaces_the_offer_due_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let tier = FreeTier::at(dir.path(), "http://127.0.0.1:1").unwrap();
+    assert!(tier.status(FRESH).to_json().get("nudge_due_in").is_none(), "nothing pending");
+    tier.save(&Guest { token: "anon_fixture".into(), welcome_claim: true, ..Guest::default() }).unwrap();
+    tier.record_task_done(TRIAL_OFFER).unwrap();
+    let status = tier.status(FRESH).to_json();
+    let due = status["nudge_due_in"].as_u64().expect("the trial offer is pending");
+    assert!(due > 0 && (due as f64) <= OFFER_DELAY_S, "due in {due}s");
+    assert!(status.get("connector_nudge_due_in").is_none(), "the connector offer never shows here");
+}
+
+#[test]
+fn a_blank_kind_means_the_trial_and_the_former_filename_migrates_on_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let tier = FreeTier::at(dir.path(), "http://127.0.0.1:1").unwrap();
+    tier.save(&Guest { token: "anon_fixture".into(), welcome_claim: true, ..Guest::default() }).unwrap();
+    tier.record_task_done("").unwrap();
+    assert_eq!(tier.offer_due_in("  ").unwrap(), tier.offer_due_in(TRIAL_OFFER).unwrap());
+    assert!(dir.path().join("sign_in_offer.json").exists());
+
+    // A record under the former name still reads, and the next write moves it.
+    let legacy = dir.path().join("sign-in-offer.json");
+    let current = dir.path().join("sign_in_offer.json");
+    std::fs::rename(&current, &legacy).unwrap();
+    assert!(tier.offer_due_in(TRIAL_OFFER).unwrap().is_some(), "the former name still reads");
+    tier.record_task_done(TRIAL_OFFER).unwrap();
+    assert!(current.exists(), "the write lands under the current name");
+    assert!(!legacy.exists(), "the former name is dropped on write");
+}
+
+#[test]
+fn a_task_stamped_in_the_offer_instant_still_counts_after_it() {
+    // A task finishing in the very instant an offer was claimed must not
+    // collapse onto the claim: the due check reads last_task_at <=
+    // last_offered_at as nothing new finished, losing the re-arm.
+    let mut record = OfferRecord { first_task_at: 100.0, last_task_at: 100.0, offers: 1, last_offered_at: 200.0 };
+    stamp_finished_task(&mut record, 200.0);
+    assert!(record.last_task_at > record.last_offered_at, "stamp {} past offer {}", record.last_task_at, record.last_offered_at);
+    // A repeat stamp in the same instant as the previous task advances too,
+    // so the write is never a no-op that skips the legacy migration.
+    let previous = record.last_task_at;
+    stamp_finished_task(&mut record, previous);
+    assert!(record.last_task_at > previous, "stamp {} past previous {}", record.last_task_at, previous);
+}
+
+#[test]
 fn waits_are_spoken_not_counted() {
     assert_eq!(friendly_wait(5.0), "a few seconds");
     assert_eq!(friendly_wait(60.0), "about a minute");

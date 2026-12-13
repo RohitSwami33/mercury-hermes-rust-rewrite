@@ -962,6 +962,17 @@ impl Shared {
                 Ok(out)
             }
             "free_tier.ack_notice" => Ok(json!({"acked": blocking(|| FreeTier::local()?.ack_notice()).await?})),
+            "free_tier.claim_nudge" => {
+                // A blank kind means the trial offer, as the stock handler's
+                // missing-kind default does.
+                let named = optional_string(params, "kind")?.unwrap_or_default().trim().to_owned();
+                let kind = if named.is_empty() { free_tier::TRIAL_OFFER.to_owned() } else { named };
+                if !matches!(kind.as_str(), free_tier::TRIAL_OFFER | free_tier::CONNECTOR_OFFER) {
+                    return Err(RpcError::invalid("kind must be 'trial' or 'connector'"));
+                }
+                let claimed = blocking(move || FreeTier::local()?.claim_offer(&kind)).await?;
+                Ok(json!({"claimed":claimed}))
+            }
             "free_tier.challenge_result" => {
                 let url = required_string(params, "url")?;
                 let outcome = required_string(params, "outcome")?;
@@ -969,6 +980,9 @@ impl Shared {
                 Ok(json!({"accepted": free_tier::record_challenge_outcome(url, attempt, outcome)}))
             }
             "onboarding.state" => Ok(json!({"run":false,"eligible":false})),
+            "machine.facts" => self.rpc_machine_facts(params).await,
+            "project.facts" => self.rpc_project_facts(params).await,
+            "paste.collapse" => self.collapse_paste(params).await,
             "setup.status" => {
                 let ready = self.provider().validate().is_ok();
                 let credentials = blocking(move || Ok(mercury_engine::secret::policy(library.root()))).await?;

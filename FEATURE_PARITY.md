@@ -67,7 +67,7 @@ Where Iced differs from the browser the port adjusts rather than drops:
 The [pinned Hermes v0.23.5 OpenRPC contract](https://github.com/NousResearch/hermes-agent/blob/a428f5344f777ccafe389c79d5b09384abef1437/apps/shared/src/gateway-contract.openrpc.json) is compared with the default gateway including Reliquary, before role and scope filtering. The table groups regular names by namespace. The canonical-only lists follow it so every stock name appears once. [Comparison method and runtime filters](API_PARITY_REPORT.md#advertised-methods)
 
 <!-- gateway-inventory:begin -->
-The stock contract lists **265** regular and **54** canonical methods. **25** appear in both lists, giving **294** unique names. Mercury declares **210** static methods in the default build. **128** match names in the pinned contract and **82** fall outside its two lists.
+The stock contract lists **265** regular and **54** canonical methods. **25** appear in both lists, giving **294** unique names. Mercury declares **215** static methods in the default build. **133** match names in the pinned contract and **82** fall outside its two lists.
 
 | Regular namespace | In Mercury's static tables | Absent |
 | --- | --- | --- |
@@ -92,9 +92,9 @@ The stock contract lists **265** regular and **54** canonical methods. **25** ap
 | diagnostics | — | `diagnostics.share_nous` |
 | display | `display.install`, `display.lease.acquire`, `display.lease.release`, `display.start`, `display.status`, `display.stop`, `display.thumbnail` | `display.observe`, `display.switchSandboxImage` |
 | file | `file.attach` | — |
-| free_tier | `free_tier.ack_notice`, `free_tier.challenge_result`, `free_tier.provision`, `free_tier.status` | `free_tier.claim_nudge` |
+| free_tier | `free_tier.ack_notice`, `free_tier.challenge_result`, `free_tier.claim_nudge`, `free_tier.provision`, `free_tier.status` | — |
 | gateway | `gateway.capabilities` | — |
-| groups | `groups.create`, `groups.list` | `groups.approve`, `groups.attachment.download`, `groups.attachment.upload`, `groups.capabilities`, `groups.context`, `groups.continue`, `groups.demote`, `groups.disband`, `groups.discard`, `groups.log`, `groups.peer.invite`, `groups.peer.register`, `groups.peer.revoke`, `groups.promote`, `groups.rename`, `groups.replica_state`, `groups.replicate`, `groups.retry`, `groups.send`, `groups.state`, `groups.stop` |
+| groups | `groups.capabilities`, `groups.create`, `groups.list` | `groups.approve`, `groups.attachment.download`, `groups.attachment.upload`, `groups.context`, `groups.continue`, `groups.demote`, `groups.disband`, `groups.discard`, `groups.log`, `groups.peer.invite`, `groups.peer.register`, `groups.peer.revoke`, `groups.promote`, `groups.rename`, `groups.replica_state`, `groups.replicate`, `groups.retry`, `groups.send`, `groups.state`, `groups.stop` |
 | handoff | — | `handoff.fail`, `handoff.request`, `handoff.state` |
 | i18n | `i18n.languages` | `i18n.catalog` |
 | image | — | `image.attach`, `image.attach_bytes`, `image.detach`, `image.generate`, `image.render` |
@@ -102,12 +102,12 @@ The stock contract lists **265** regular and **54** canonical methods. **25** ap
 | insights | `insights.get` | — |
 | learning | — | `learning.delete`, `learning.detail`, `learning.edit`, `learning.frames` |
 | llm | `llm.oneshot` | — |
-| machine | — | `machine.facts` |
+| machine | `machine.facts` | — |
 | mcp | `mcp.servers.list` | `mcp.catalog`, `mcp.servers.add`, `mcp.servers.oauth.callback`, `mcp.servers.oauth.cancel`, `mcp.servers.oauth.poll`, `mcp.servers.oauth.start`, `mcp.servers.remove`, `mcp.servers.set_api_key`, `mcp.servers.status`, `mcp.servers.test` |
 | message | — | `message.react` |
 | model | `model.options` | `model.disconnect`, `model.save_key` |
 | onboarding | `onboarding.state` | `onboarding.set_run`, `onboarding.skip`, `onboarding.start` |
-| paste | — | `paste.collapse` |
+| paste | `paste.collapse` | — |
 | pdf | — | `pdf.attach` |
 | pet | — | `pet.cancel`, `pet.cells`, `pet.disable`, `pet.export`, `pet.gallery`, `pet.generate`, `pet.generate.status`, `pet.hatch`, `pet.info`, `pet.info.meta`, `pet.remove`, `pet.rename`, `pet.scale`, `pet.select`, `pet.thumb` |
 | ping | `ping` | — |
@@ -115,7 +115,7 @@ The stock contract lists **265** regular and **54** canonical methods. **25** ap
 | preview | — | `preview.restart` |
 | process | `process.kill`, `process.list`, `process.stop` | — |
 | profiles | `profiles.configure`, `profiles.create`, `profiles.describe`, `profiles.get_asset`, `profiles.list`, `profiles.set_asset` | — |
-| project | — | `project.facts` |
+| project | `project.facts` | — |
 | projects | `projects.archive`, `projects.create`, `projects.delete`, `projects.for_cwd`, `projects.get`, `projects.list`, `projects.project_sessions`, `projects.set_active`, `projects.update` | `projects.add_folder`, `projects.discover_repos`, `projects.record_repos`, `projects.remove_folder`, `projects.set_primary`, `projects.tree` |
 | prompt | `prompt.background`, `prompt.submit` | `prompt.btw` |
 | reload | `reload.env`, `reload.mcp` | — |

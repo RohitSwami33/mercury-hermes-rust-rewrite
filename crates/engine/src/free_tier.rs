@@ -40,6 +40,29 @@ const MINT_COOLDOWN: Duration = Duration::from_secs(60);
 const CHALLENGE_WAIT: Duration = Duration::from_secs(120);
 const CHALLENGE_COPY: &str = "Nous needs to run a quick check before starting your free session.";
 
+/// The welcome trial's sign-in offer: its clock starts at the first finished
+/// task and each later offer needs another finished task plus a growing wait.
+pub const TRIAL_OFFER: &str = "trial";
+/// The connector sign-in offer, for a guest that connected an app on its own
+/// model key. Mercury's guest carries no connected-app signal, so this offer
+/// is never eligible here; the kind stays claimable in shape only.
+pub const CONNECTOR_OFFER: &str = "connector";
+const TRIAL_OFFER_FILE: &str = "sign_in_offer.json";
+/// The trial record's former name: read as a fallback and removed on the
+/// next write (rename-on-write migration).
+const LEGACY_TRIAL_OFFER_FILE: &str = "sign-in-offer.json";
+const CONNECTOR_OFFER_FILE: &str = "connector-offer.json";
+
+/// The offer kind a caller named: blank (after trimming) means the trial
+/// offer, as the stock handlers treat a missing kind.
+fn offer_kind(kind: &str) -> &str {
+    let kind = kind.trim();
+    if kind.is_empty() { TRIAL_OFFER } else { kind }
+}
+/// Seconds from a finished task until its sign-in offer comes due.
+pub const OFFER_DELAY_S: f64 = 180.0;
+const REOFFER_AFTER_S: [f64; 3] = [60.0 * 60.0, 4.0 * 60.0 * 60.0, 24.0 * 60.0 * 60.0];
+
 // Failure codes, as the Python agent names them: surfaces key their copy on the code.
 pub const GATE_CLOSED: &str = "anon_gate_closed";
 pub const GATE_PAUSED: &str = "anon_gate_paused";
@@ -143,6 +166,19 @@ impl Guest {
     fn usable(&self) -> bool { !self.access_token.is_empty() && self.expires_at > Utc::now().timestamp() + 60 }
 }
 
+/// One sign-in offer's clock: when tasks finished and when offers were claimed.
+#[derive(Serialize, Deserialize, Default, Clone, PartialEq)]
+struct OfferRecord {
+    #[serde(default)]
+    first_task_at: f64,
+    #[serde(default)]
+    last_task_at: f64,
+    #[serde(default)]
+    offers: u64,
+    #[serde(default)]
+    last_offered_at: f64,
+}
+
 /// What the caller knows about this install, read before the free tier answers.
 #[derive(Debug, Clone, Copy)]
 pub struct Install {
@@ -159,6 +195,10 @@ pub struct Status {
     pub enabled: bool,
     pub available: bool,
     pub notice_pending: bool,
+    /// Seconds until the trial sign-in offer comes due, when one is pending.
+    pub nudge_due_in: Option<u64>,
+    /// Seconds until the connector sign-in offer comes due, when pending.
+    pub connector_nudge_due_in: Option<u64>,
     pub failure: Option<Failure>,
     pub challenge: Option<Challenge>,
 }
@@ -166,6 +206,8 @@ impl Status {
     pub fn to_json(&self) -> Value {
         let mut out = json!({"has_guest":self.has_guest,"enabled":self.enabled,"available":self.available,
             "notice_pending":self.notice_pending,"model":MODEL,"label":LABEL});
+        if let Some(due) = self.nudge_due_in { out["nudge_due_in"] = json!(due); }
+        if let Some(due) = self.connector_nudge_due_in { out["connector_nudge_due_in"] = json!(due); }
         if let Some(failure) = &self.failure
             && let (Some(map), Ok(Value::Object(extra))) = (out.as_object_mut(), serde_json::to_value(failure)) {
             map.extend(extra);
@@ -228,6 +270,8 @@ impl FreeTier {
         Status {
             has_guest, enabled, available,
             notice_pending: available && guest.as_ref().is_some_and(|guest| !guest.notice_shown),
+            nudge_due_in: self.offer_due_in(TRIAL_OFFER).ok().flatten(),
+            connector_nudge_due_in: self.offer_due_in(CONNECTOR_OFFER).ok().flatten(),
             failure: (enabled && !has_guest).then(last_failure).flatten(),
             challenge: pending_challenge(),
         }
@@ -280,6 +324,122 @@ impl FreeTier {
             return if payload.is_object() { Ok(payload) } else { Err(Refused::Status { status: StatusCode::BAD_GATEWAY, payload: Value::Null, retry_after: None }) };
         }
         Err(Refused::Status { status, payload, retry_after })
+    }
+
+    /// A task finished: the first one starts the trial offer's clock, later
+    /// ones re-arm it for the next offer.
+    pub fn record_task_done(&self, kind: &str) -> Result<()> {
+        self.offer_update(kind, |record| stamp_finished_task(record, offer_now()))
+    }
+
+    /// Seconds until `kind`'s sign-in offer comes due, or None when nothing
+    /// is pending or the offer cannot show here.
+    pub fn offer_due_in(&self, kind: &str) -> Result<Option<u64>> {
+        let record = self.offer_read(kind)?;
+        Ok(self.offer_due_at(&record, kind).map(|due| {
+            (due - offer_now()).ceil().max(0.0) as u64
+        }))
+    }
+
+    /// Claim the due sign-in offer of `kind`, before showing it, so exactly
+    /// one caller claims each time an offer comes due. False when none is due;
+    /// an unclaimed read writes nothing.
+    pub fn claim_offer(&self, kind: &str) -> Result<bool> {
+        // The clock is read inside the locked edit, against the record the
+        // lock actually holds, so two callers cannot both claim one offer.
+        let mut claimed = false;
+        self.offer_update(kind, |record| {
+            let now = offer_now();
+            if self.offer_due_at(record, kind).is_some_and(|due| due <= now) {
+                record.offers += 1;
+                record.last_offered_at = now;
+                claimed = true;
+            }
+        })?;
+        Ok(claimed)
+    }
+
+    fn offer_path(&self, kind: &str) -> Result<PathBuf> {
+        let kind = offer_kind(kind);
+        let file = match kind {
+            TRIAL_OFFER => TRIAL_OFFER_FILE,
+            CONNECTOR_OFFER => CONNECTOR_OFFER_FILE,
+            _ => anyhow::bail!("Unknown sign-in offer kind {kind}"),
+        };
+        Ok(self.dir.join(file))
+    }
+
+    fn offer_read(&self, kind: &str) -> Result<OfferRecord> {
+        fn read(path: &std::path::Path) -> Option<OfferRecord> {
+            std::fs::read_to_string(path).ok()
+                .and_then(|text| serde_json::from_str::<OfferRecord>(&text).ok())
+                .filter(|record: &OfferRecord| record.first_task_at > 0.0)
+        }
+        let path = self.offer_path(kind)?;
+        if let Some(record) = read(&path) { return Ok(record); }
+        // The trial record's former name still reads, until a write migrates it.
+        if offer_kind(kind) == TRIAL_OFFER
+            && let Some(record) = read(&self.dir.join(LEGACY_TRIAL_OFFER_FILE)) {
+            return Ok(record);
+        }
+        Ok(OfferRecord::default())
+    }
+
+    fn offer_update(&self, kind: &str, edit: impl FnOnce(&mut OfferRecord)) -> Result<()> {
+        let path = self.offer_path(kind)?;
+        std::fs::create_dir_all(&self.dir)?;
+        let lock = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
+            .open(path.with_extension("lock"))?;
+        fs2::FileExt::lock_exclusive(&lock)?;
+        let mut record = self.offer_read(kind)?;
+        let before = record.clone();
+        edit(&mut record);
+        // A record still living under the former name migrates on any
+        // write attempt, even one that leaves the record itself unchanged.
+        let legacy = offer_kind(kind) == TRIAL_OFFER
+            && self.dir.join(LEGACY_TRIAL_OFFER_FILE).exists();
+        if record != before || legacy {
+            let mut out = NamedTempFile::new_in(&self.dir)?;
+            out.write_all(serde_json::to_string(&record)?.as_bytes())?;
+            out.as_file().sync_all()?;
+            out.persist(&path).context("Could not save the sign-in offer record")?;
+            // Rename-on-write migration: the record now lives under its
+            // current name, so the former name is dropped. A removal
+            // failure is reported rather than swallowed: the record is
+            // already persisted under the current name, but leaving the
+            // legacy file in place would silently re-persist (with fsync)
+            // on every later offer update until removal succeeds.
+            if legacy {
+                std::fs::remove_file(self.dir.join(LEGACY_TRIAL_OFFER_FILE))
+                    .context("Could not remove the former sign-in offer record")?;
+            }
+        }
+        Ok(())
+    }
+
+    /// When the offer is due: the first comes one delay after the first
+    /// finished task; each later one needs a task finished since the last
+    /// offer and comes off the later of its delay and the growing reoffer wait.
+    fn offer_due_at(&self, record: &OfferRecord, kind: &str) -> Option<f64> {
+        if record.first_task_at <= 0.0 || !self.offer_eligible(kind) {
+            return None;
+        }
+        if record.offers == 0 {
+            return Some(record.first_task_at + OFFER_DELAY_S);
+        }
+        let last_task = record.last_task_at.max(record.first_task_at);
+        if last_task <= record.last_offered_at {
+            return None;
+        }
+        let wait = REOFFER_AFTER_S[(record.offers as usize).saturating_sub(1).min(REOFFER_AFTER_S.len() - 1)];
+        Some((last_task + OFFER_DELAY_S).max(record.last_offered_at + wait))
+    }
+
+    fn offer_eligible(&self, kind: &str) -> bool {
+        // The trial offer shows while the welcome trial carries inference.
+        // The connector offer needs a guest that connected an app on its own
+        // key, a signal Mercury's guest does not carry, so it never shows.
+        offer_kind(kind) == TRIAL_OFFER && self.active()
     }
 
     /// Mark the availability notice shown on this identity, so it dies with the identity.
@@ -459,6 +619,31 @@ pub fn record_challenge_outcome(url: &str, attempt: u32, outcome: &str) -> bool 
         }
         _ => false,
     }
+}
+
+/// Stamp a finished task onto the record at `now`. The stamp never moves
+/// backwards and stays strictly past the previous stamp and the last
+/// claimed offer, so a task that finishes in the same instant as an offer
+/// (or as the previous task) still counts as finished after it instead of
+/// being indistinguishable from the offer itself.
+fn stamp_finished_task(record: &mut OfferRecord, now: f64) {
+    if record.first_task_at <= 0.0 {
+        record.first_task_at = now;
+    }
+    let mut stamp = now;
+    if stamp <= record.last_task_at {
+        stamp = record.last_task_at + 0.001;
+    }
+    if record.offers > 0 && stamp <= record.last_offered_at {
+        stamp = record.last_offered_at + 0.001;
+    }
+    record.last_task_at = stamp;
+}
+
+/// The offer clock in seconds with microsecond precision, so a task that
+/// finishes in the same second as an offer still counts as finished after it.
+fn offer_now() -> f64 {
+    Utc::now().timestamp_micros() as f64 / 1_000_000.0
 }
 
 fn last_failure() -> Option<Failure> { LAST_FAILURE.lock().unwrap().as_ref().map(|(failure, _)| failure.clone()) }
