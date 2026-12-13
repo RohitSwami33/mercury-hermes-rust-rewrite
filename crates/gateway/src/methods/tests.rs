@@ -13,6 +13,7 @@ mod model;
 mod images;
 mod onboarding;
 mod pdf_attach;
+mod pet_generate;
 mod pets;
 mod plugins_catalog;
 mod plugins_manage;

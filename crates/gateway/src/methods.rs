@@ -78,7 +78,10 @@ pub(super) const METHODS: &[&str] = &[
     "onboarding.state",
     "paste.collapse",
     "pdf.attach",
+    "pet.cancel",
     "pet.gallery",
+    "pet.generate",
+    "pet.hatch",
     "pet.info",
     "pet.select",
     "plugins.catalog.lookup",
@@ -193,6 +196,10 @@ const PRIVATE: &[&str] = &[
     // `pet.gallery` / `pet.info` reads stay open to canonical peers,
     // mirroring the catalog reads.
     "pet.select",
+    // `pet.generate` / `pet.hatch` spend the account's image credits
+    // and `pet.hatch` installs under the profile home; `pet.cancel`
+    // fences that credit-spending work. All three are owner-only.
+    "pet.cancel", "pet.generate", "pet.hatch",
 ];
 
 /// Settings keys a member peer may read, mirroring the `config.show` member filter.
@@ -1414,6 +1421,7 @@ mod model;
 mod native_cron;
 mod onboarding;
 mod pdf_attach;
+mod pet_generate;
 mod pets;
 mod plugins_catalog;
 mod plugins_manage;

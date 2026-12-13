@@ -305,8 +305,14 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         // member resource boundary exists for profile-home writes.
         // pet.select likewise writes the active-pet record (and may
         // install a pet) under the profile home; it is PRIVATE-gated in
-        // dispatch like paste.collapse.
+        // dispatch like paste.collapse. pet.generate/hatch spend image
+        // credits (hatch also installs under the profile home) and
+        // pet.cancel fences that work, so all three classify the same
+        // way and stay PRIVATE-gated as well.
         | "paste.collapse"
+        | "pet.cancel"
+        | "pet.generate"
+        | "pet.hatch"
         | "pet.select" => on(UnscopedProfile, &[]),
         // Handoff verbs route a session's context to an external platform
         // home destination: a routing mutation like `session.handoff`

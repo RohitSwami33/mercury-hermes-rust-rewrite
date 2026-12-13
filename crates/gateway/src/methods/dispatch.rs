@@ -1165,6 +1165,9 @@ impl Shared {
             "pet.gallery" => self.pet_gallery(params).await,
             "pet.info" => self.pet_info(params).await,
             "pet.select" => self.pet_select(params).await,
+            "pet.generate" => self.pet_generate(params).await,
+            "pet.hatch" => self.pet_hatch(params).await,
+            "pet.cancel" => self.pet_cancel(params).await,
             "setup.runtime_check" => {
                 let provider = self.provider();
                 Ok(match provider.validate() {

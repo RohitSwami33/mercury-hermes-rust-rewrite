@@ -285,13 +285,37 @@ pub fn png(img: &RgbaImage) -> Vec<u8> {
     out.into_inner()
 }
 
+/// Fixed internal message when a caller cancels generation. Gateway
+/// handlers map it (and every other substrate failure) to their own
+/// fixed text; it carries no provider detail.
+pub const CANCELLED_MESSAGE: &str = "Pet generation was cancelled";
+
 /// Four candidate base looks (transparent PNGs), drawn in parallel.
 pub async fn drafts(config: &Config, model: &str, concept: &str, style: &str, n: usize) -> Result<Vec<Vec<u8>>> {
+    drafts_cancelable(config, model, concept, style, n, None, &tokio_util::sync::CancellationToken::new()).await
+}
+
+/// [`drafts`] with an optional reference image grounding every look and
+/// cooperative cancellation: cancelling `cancel` abandons the in-flight
+/// model calls and fails with [`CANCELLED_MESSAGE`] instead of returning
+/// partial drafts. With a reference and no concept text, the concept is
+/// the character in the reference image itself.
+pub async fn drafts_cancelable(config: &Config, model: &str, concept: &str, style: &str, n: usize, reference: Option<&[u8]>, cancel: &tokio_util::sync::CancellationToken) -> Result<Vec<Vec<u8>>> {
+    ensure!(!cancel.is_cancelled(), CANCELLED_MESSAGE);
+    let concept = if concept.trim().is_empty() && reference.is_some() { "the character in the attached reference image, recreated faithfully" } else { concept };
     let jobs = (0..n).map(|i| {
         let prompt = base_prompt(concept, style, VARIATIONS[i % VARIATIONS.len()]);
-        async move { let bytes = generate_image(config, model, &prompt, None).await?; let img = keyed(&bytes)?; let (l, t, r, b) = bbox(&img, 0, img.width()).context("empty draft")?; Ok::<_, anyhow::Error>(png(&imageops::crop_imm(&img, l, t, r - l, b - t).to_image())) }
+        async move {
+            let bytes = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => bail!(CANCELLED_MESSAGE),
+                bytes = generate_image(config, model, &prompt, reference) => bytes?,
+            };
+            let img = keyed(&bytes)?; let (l, t, r, b) = bbox(&img, 0, img.width()).context("empty draft")?; Ok::<_, anyhow::Error>(png(&imageops::crop_imm(&img, l, t, r - l, b - t).to_image()))
+        }
     });
     let results = futures_util::future::join_all(jobs).await;
+    ensure!(!cancel.is_cancelled(), CANCELLED_MESSAGE);
     let mut out = vec![];
     let mut last = None;
     for r in results { match r { Ok(p) => out.push(p), Err(e) => last = Some(e) } }
@@ -301,6 +325,14 @@ pub async fn drafts(config: &Config, model: &str, concept: &str, style: &str, n:
 
 /// Hatch the chosen base into a full sheet. `progress(done, total)` reports rows.
 pub async fn hatch(config: &Config, model: &str, base_png: &[u8], concept: &str, style: &str, progress: impl Fn(usize, usize) + Send + Sync) -> Result<RgbaImage> {
+    hatch_cancelable(config, model, base_png, concept, style, &tokio_util::sync::CancellationToken::new(), progress).await
+}
+
+/// [`hatch`] with cooperative cancellation: cancelling `cancel`
+/// abandons the in-flight row calls and fails with
+/// [`CANCELLED_MESSAGE`] instead of composing a partial sheet.
+pub async fn hatch_cancelable(config: &Config, model: &str, base_png: &[u8], concept: &str, style: &str, cancel: &tokio_util::sync::CancellationToken, progress: impl Fn(usize, usize) + Send + Sync) -> Result<RgbaImage> {
+    ensure!(!cancel.is_cancelled(), CANCELLED_MESSAGE);
     let base = image::load_from_memory(base_png)?.to_rgba8();
     // A flat magenta backdrop grounds the rows in the same chroma key.
     let mut grounded = RgbaImage::from_pixel(base.width() + 80, base.height() + 80, Rgba([255, 0, 255, 255]));
@@ -312,11 +344,23 @@ pub async fn hatch(config: &Config, model: &str, base_png: &[u8], concept: &str,
     let semaphore = tokio::sync::Semaphore::new(4);
     let jobs = generated.iter().map(|&(state, row, count)| {
         let (reference, semaphore, done, progress) = (&reference, &semaphore, &done, &progress);
+        let cancel = cancel;
         async move {
-            let _permit = semaphore.acquire().await;
+            let _permit = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                permit = semaphore.acquire() => permit.ok(),
+            };
             let mut result = None;
             for _attempt in 0..2 {
-                let Ok(bytes) = generate_image(config, model, &row_prompt(state, count, concept, style), Some(reference)).await else { continue };
+                if cancel.is_cancelled() { break; }
+                let prompt = row_prompt(state, count, concept, style);
+                let bytes = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    bytes = generate_image(config, model, &prompt, Some(reference)) => bytes,
+                };
+                let Ok(bytes) = bytes else { continue };
                 if let Ok(frames) = keyed(&bytes).and_then(|strip| slice(&strip, count)) { result = Some((row, frames)); break; }
             }
             progress(done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1, total);
@@ -328,6 +372,7 @@ pub async fn hatch(config: &Config, model: &str, base_png: &[u8], concept: &str,
     for (state, result) in futures_util::future::join_all(jobs).await {
         if let Some((row, frames)) = result { filled.push(state); rows.push((row, frames)); }
     }
+    ensure!(!cancel.is_cancelled(), CANCELLED_MESSAGE);
     if let Some((_, right)) = rows.iter().find(|(r, _)| *r == 1).cloned() {
         rows.push((2, right.iter().map(imageops::flip_horizontal).collect()));
         filled.push("running-left");
@@ -435,6 +480,57 @@ mod tests {
         assert_eq!(poses.len(), 5, "the wide run splits into three poses");
         assert!(poses.iter().all(|f| f.height() == 100), "only one band of poses is kept");
         assert!(base_prompt("a fox", "auto", "").contains("a fox") && row_prompt("waving", 4, "a fox", "pixel").contains("4 animation frames"));
+    }
+}
+
+#[cfg(test)]
+mod cancelable {
+    use super::*;
+    use axum::{Json, Router, routing::post};
+    use std::sync::{Arc, Mutex};
+
+    fn blob_png() -> Vec<u8> {
+        let mut img = RgbaImage::from_pixel(200, 200, Rgba([255, 0, 255, 255]));
+        for y in 50..150 { for x in 60..140 { img.put_pixel(x, y, Rgba([20, 40, 200, 255])); } }
+        png(&img)
+    }
+
+    #[tokio::test]
+    async fn precancelled_drafts_and_hatch_fail_without_network() {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        cancel.cancel();
+        // Unreachable endpoint: the cancelled error, not a connect error,
+        // proves the token short-circuits before any request.
+        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), ..Default::default() };
+        let err = drafts_cancelable(&config, "model", "a fox", "auto", 1, None, &cancel).await.unwrap_err();
+        assert_eq!(err.to_string(), CANCELLED_MESSAGE);
+        let err = hatch_cancelable(&config, "model", &blob_png(), "a fox", "auto", &cancel, |_, _| {}).await.unwrap_err();
+        assert_eq!(err.to_string(), CANCELLED_MESSAGE);
+    }
+
+    #[tokio::test]
+    async fn reference_grounded_drafts_send_the_reference_image() {
+        let seen: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(vec![]));
+        let seen2 = seen.clone();
+        let payload = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(blob_png()));
+        type SeenState = Arc<(Arc<Mutex<Vec<bool>>>, String)>;
+        let app = Router::new().route("/chat/completions", post(|axum::extract::State(state): axum::extract::State<SeenState>, Json(body): Json<Value>| async move {
+            let has_image = body.pointer("/messages/0/content").and_then(Value::as_array)
+                .is_some_and(|parts| parts.iter().any(|p| p["type"] == "image_url"));
+            state.0.lock().unwrap().push(has_image);
+            Json(json!({"choices":[{"message":{"images":[{"image_url":{"url":state.1}}]}}]}))
+        })).with_state(Arc::new((seen.clone(), payload)) as SeenState);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = Config { base_url: format!("http://{}", listener.local_addr().unwrap()), ..Default::default() };
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let out = drafts_cancelable(&config, "model", "", "auto", 2, Some(&blob_png()), &cancel).await.unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(*seen2.lock().unwrap(), vec![true, true], "reference sent with every draft");
+        // Without a reference no image part is sent (the desktop behaviour).
+        seen2.lock().unwrap().clear();
+        drafts_cancelable(&config, "model", "a fox", "auto", 1, None, &cancel).await.unwrap();
+        assert_eq!(*seen2.lock().unwrap(), vec![false]);
     }
 }
 

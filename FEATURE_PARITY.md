@@ -108,7 +108,7 @@ Mercury's MCP servers are not a `config.yaml mcp_servers` map: the profile conne
 | onboarding | `onboarding.set_run`, `onboarding.skip`, `onboarding.start`, `onboarding.state` | — |
 | paste | `paste.collapse` | — |
 | pdf | `pdf.attach` | — |
-| pet | `pet.gallery`, `pet.info`, `pet.select` | `pet.cancel`, `pet.cells`, `pet.disable`, `pet.export`, `pet.generate`, `pet.generate.status`, `pet.hatch`, `pet.info.meta`, `pet.remove`, `pet.rename`, `pet.scale`, `pet.thumb` |
+| pet | `pet.cancel`, `pet.gallery`, `pet.generate`, `pet.hatch`, `pet.info`, `pet.select` | `pet.cells`, `pet.disable`, `pet.export`, `pet.generate.status`, `pet.info.meta`, `pet.remove`, `pet.rename`, `pet.scale`, `pet.thumb` |
 | ping | `ping` | — |
 | plugins | `plugins.catalog.lookup`, `plugins.list`, `plugins.manage` | — |
 | preview | — | `preview.restart` |
