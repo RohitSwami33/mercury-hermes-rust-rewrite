@@ -349,7 +349,7 @@ impl Shared {
                 && params.get("request_id").is_none_or(|value| value.is_null()));
         if !peer.local_native
             && (changes || PRIVATE.contains(&method))
-            && !(peer.member.is_some() && matches!(method, "session.archive" | "session.delete" | "llm.oneshot"))
+            && !(peer.member.is_some() && matches!(method, "session.archive" | "session.delete" | "message.react" | "llm.oneshot"))
         {
             return Err(RpcError::new(4403, "permission_denied", "This needs the private profile client"));
         }
@@ -428,6 +428,7 @@ impl Shared {
                 self.catalog_edit("catalog.session.delete", &json!({"session_id":id}), peer).await?;
                 Ok(json!({"deleted":id}))
             }
+            "message.react" => self.session_react(params, peer).await,
             "session.prune" => self.prune_sessions(params, peer).await,
             "session.most_recent" => {
                 let sessions = blocking(move || library.sessions(None)).await?;

@@ -53,6 +53,34 @@ pub enum Entry {
 #[serde(tag = "state", content = "reason", rename_all = "snake_case")]
 pub enum Status { Running, Complete, Interrupted, Failed(String) }
 
+/// Who placed a message reaction (`message.react`): the human user or the agent.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReactionAuthor { User, Agent }
+
+impl ReactionAuthor {
+    pub fn as_str(self) -> &'static str {
+        match self { ReactionAuthor::User => "user", ReactionAuthor::Agent => "agent" }
+    }
+}
+
+/// One author's emoji reaction on one transcript row, persisted with the chat
+/// (`message.react`). `at` is Unix seconds; `seen` is stamped once announced.
+/// `actor` is the acting identity within `author`: each distinct actor holds
+/// its own reaction slot, so two members can both react (and neither retracts
+/// the other's). `None` is the legacy single slot older saves read as.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Reaction {
+    pub emoji: String,
+    pub author: ReactionAuthor,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<bool>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Turn {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -70,13 +98,18 @@ pub struct Turn {
     pub message_times: Vec<Option<i64>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct History {
     version: u32,
     pub turns: Vec<Turn>,
     /// Stands in for the oldest turns in model requests (context.rs). The turns themselves stay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) summary: Option<Summary>,
+    /// Emoji reactions by 1-based transcript row (one prompt row per turn plus
+    /// one row per entry, the gateway's `row_id` mapping). Older saves have
+    /// none and read as empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reactions: BTreeMap<u64, Vec<Reaction>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -93,7 +126,7 @@ pub struct Summary {
 fn is_zero(count: &u32) -> bool { *count == 0 }
 
 impl Default for History {
-    fn default() -> Self { Self { version: 1, turns: Vec::new(), summary: None } }
+    fn default() -> Self { Self { version: 1, turns: Vec::new(), summary: None, reactions: BTreeMap::new() } }
 }
 
 impl History {
@@ -103,9 +136,41 @@ impl History {
         }
     }
 
+    /// Reactions on one 1-based transcript row, empty when none were placed.
+    pub fn reactions(&self, row_id: u64) -> &[Reaction] {
+        self.reactions.get(&row_id).map_or(&[], Vec::as_slice)
+    }
+
+    /// Set, replace, or clear one actor's reaction on one transcript row
+    /// (`message.react`): `emoji` null clears, and the same emoji again
+    /// retracts. The slot is `(author, actor)`, so one actor never replaces
+    /// or retracts another's reaction; `actor` none is the legacy slot.
+    /// Returns the row's full reaction list afterwards.
+    pub fn set_reaction(&mut self, row_id: u64, author: ReactionAuthor, actor: Option<&str>, emoji: Option<&str>, at: f64) -> Vec<Reaction> {
+        let recorded = self.reactions.entry(row_id).or_default();
+        if let Some(position) = recorded.iter().position(|reaction| reaction.author == author && reaction.actor.as_deref() == actor) {
+            if emoji.is_some_and(|emoji| recorded[position].emoji != emoji) {
+                recorded[position] = Reaction { emoji: emoji.unwrap().to_owned(), author, actor: actor.map(str::to_owned), at: Some(at), seen: None };
+            } else {
+                recorded.remove(position);
+            }
+        } else if let Some(emoji) = emoji {
+            recorded.push(Reaction { emoji: emoji.to_owned(), author, actor: actor.map(str::to_owned), at: Some(at), seen: None });
+        }
+        if recorded.is_empty() {
+            self.reactions.remove(&row_id);
+            Vec::new()
+        } else {
+            recorded.clone()
+        }
+    }
+
     /// The summary, unless the chat was rewound to before the turns it covers.
     /// The parts of a transcript permitted as input to a restricted text turn.
     pub fn restrict_to_text(&mut self) {
+        // Dropping tool rows renumbers every later row, so row-keyed
+        // reactions cannot follow; a restricted copy starts unreacted.
+        self.reactions.clear();
         self.summary = None;
         self.clear_provider_continuations();
         for turn in &mut self.turns {
@@ -136,6 +201,9 @@ impl History {
     pub fn rewind(&mut self, turns: usize) {
         let shortened = turns < self.turns.len();
         self.turns.truncate(turns);
+        // Reactions keyed to rows that no longer exist go with their turns.
+        let kept_rows = self.turns.iter().map(|turn| 1 + turn.entries.len()).sum::<usize>() as u64;
+        self.reactions.retain(|row_id, _| *row_id <= kept_rows);
         if shortened {
             self.clear_provider_continuations();
         }
@@ -312,6 +380,21 @@ fn load_record(db: &mut rusqlite::Connection, id: &str) -> Result<Option<NativeR
             prompt_snapshots.insert(scope, serde_json::from_str(&body).context(DAMAGED)?);
         }
     }
+    let has_reactions: bool = read.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'conversation_reactions')",
+        [], |row| row.get(0),
+    )?;
+    let mut reactions = BTreeMap::new();
+    if has_reactions {
+        let mut query = read.prepare("SELECT row_id, body FROM conversation_reactions WHERE conversation = ?1 ORDER BY row_id")?;
+        let rows = query.query_map([id], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (row_id, body) = row?;
+            if let Ok(row_id) = u64::try_from(row_id) {
+                reactions.insert(row_id, serde_json::from_str(&body).context(DAMAGED)?);
+            }
+        }
+    }
     let mut authority: Option<Value> = authority.map(|text| serde_json::from_str(&text)).transpose().context(DAMAGED)?;
     if let Some(Value::Object(authority)) = &mut authority
         && authority.get("receipts").is_some_and(Value::is_null)
@@ -319,7 +402,7 @@ fn load_record(db: &mut rusqlite::Connection, id: &str) -> Result<Option<NativeR
         let receipts = bodies("receipts")?.iter().map(|body| serde_json::from_str(body)).collect::<serde_json::Result<_>>().context(DAMAGED)?;
         authority.insert("receipts".into(), Value::Array(receipts));
     }
-    Ok(Some(NativeRecord { history: History { version, turns, summary }, authority, prompt_snapshots }))
+    Ok(Some(NativeRecord { history: History { version, turns, summary, reactions }, authority, prompt_snapshots }))
 }
 
 /// The authority without its receipts, which are stored one by one.
@@ -350,6 +433,27 @@ fn write_changes(change: &rusqlite::Transaction<'_>, id: &str, before: Option<&N
     let old_turns = before.map_or(&[][..], |record| &record.history.turns);
     write_rows(change, "turns", id, old_turns, &after.history.turns)?;
     write_rows(change, "receipts", id, old_receipts, receipts)?;
+    let no_reactions = BTreeMap::new();
+    let old_reactions = before.map_or(&no_reactions, |record| &record.history.reactions);
+    if old_reactions != &after.history.reactions {
+        change.execute_batch("CREATE TABLE IF NOT EXISTS conversation_reactions (
+            conversation TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+            row_id INTEGER NOT NULL,
+            body TEXT NOT NULL,
+            PRIMARY KEY (conversation, row_id)
+        )")?;
+        for row_id in old_reactions.keys().filter(|row_id| !after.history.reactions.contains_key(*row_id)) {
+            change.execute("DELETE FROM conversation_reactions WHERE conversation = ?1 AND row_id = ?2",
+                rusqlite::params![id, i64::try_from(*row_id)?])?;
+        }
+        for (row_id, recorded) in &after.history.reactions {
+            if old_reactions.get(row_id) != Some(recorded) {
+                change.execute("INSERT INTO conversation_reactions (conversation, row_id, body) VALUES (?1, ?2, ?3)
+                    ON CONFLICT (conversation, row_id) DO UPDATE SET body = excluded.body",
+                    rusqlite::params![id, i64::try_from(*row_id)?, serde_json::to_string(recorded)?])?;
+            }
+        }
+    }
     let old_snapshots = before.map(|record| &record.prompt_snapshots);
     if old_snapshots != Some(&after.prompt_snapshots) {
         if !after.prompt_snapshots.is_empty() {
@@ -702,6 +806,83 @@ mod storage_tests {
         store.save(&reopened).unwrap();
         assert_eq!(read_history(&dir).unwrap(), reopened);
         assert!(!dir.join(LEGACY).exists());
+    }
+
+    #[test]
+    fn reactions_persist_across_reopen_and_old_saves_read_empty() {
+        // A save from before reactions existed has no reactions field.
+        let legacy_history: History = serde_json::from_value(json!({"version": 1, "turns": []})).unwrap();
+        assert!(legacy_history.reactions.is_empty());
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("sessions/chat");
+        let (store, mut history) = Store::open(&dir).unwrap();
+        history.turns.push(running("an answer"));
+        store.save(&history).unwrap();
+
+        // Set, replace, toggle off, and clear semantics on the pure helper.
+        let set = history.set_reaction(2, ReactionAuthor::User, None, Some("👍"), 10.0);
+        assert_eq!(set, vec![Reaction { emoji: "👍".into(), author: ReactionAuthor::User, actor: None, at: Some(10.0), seen: None }]);
+        let replaced = history.set_reaction(2, ReactionAuthor::User, None, Some("❤️"), 11.0);
+        assert_eq!(replaced[0].emoji, "❤️");
+        let both = history.set_reaction(2, ReactionAuthor::Agent, None, Some("✅"), 12.0);
+        assert_eq!(both.len(), 2);
+        let toggled = history.set_reaction(2, ReactionAuthor::User, None, Some("❤️"), 13.0);
+        assert_eq!(toggled, vec![Reaction { emoji: "✅".into(), author: ReactionAuthor::Agent, actor: None, at: Some(12.0), seen: None }]);
+        assert_eq!(history.set_reaction(2, ReactionAuthor::Agent, None, None, 14.0), vec![]);
+        assert!(history.reactions.is_empty());
+        history.set_reaction(1, ReactionAuthor::User, None, Some("👀"), 15.0);
+        store.save(&history).unwrap();
+        drop(store);
+
+        // Reopening from the database keeps the reaction; the JSON backup form carries it too.
+        let reopened = read_history(&dir).unwrap();
+        assert_eq!(reopened, history);
+        assert_eq!(reopened.reactions(1).len(), 1);
+        let backup = conversation_json(&dir).unwrap().unwrap();
+        assert_eq!(backup["reactions"]["1"][0]["emoji"], "👀");
+        assert_eq!(backup["reactions"]["1"][0]["author"], "user");
+
+        // Rewinding past a reacted row drops its reaction with the turn.
+        let mut rewound = reopened;
+        rewound.rewind(0);
+        assert!(rewound.reactions.is_empty());
+    }
+
+    #[test]
+    fn reactions_slot_by_actor_within_author_kind() {
+        // Older saves carry no actor: they read as the legacy slot (None),
+        // which the owner's reactions keep using.
+        let legacy: History = serde_json::from_value(json!({
+            "version": 1,
+            "turns": [],
+            "reactions": {"2": [{"emoji": "👍", "author": "user", "at": 9.0}]},
+        }))
+        .unwrap();
+        let legacy_reaction = &legacy.reactions(2)[0];
+        assert_eq!(legacy_reaction.actor, None);
+
+        let mut history = legacy;
+        // Two distinct user actors hold separate slots on the same row; the
+        // legacy reaction belongs to the None slot.
+        let both = history.set_reaction(2, ReactionAuthor::User, Some("member-a"), Some("🎉"), 10.0);
+        assert_eq!(both.len(), 2, "{both:?}");
+        let all = history.set_reaction(2, ReactionAuthor::User, Some("member-b"), Some("👀"), 11.0);
+        assert_eq!(all.len(), 3, "{all:?}");
+        // Replacing one actor's emoji leaves the other slots untouched.
+        let replaced = history.set_reaction(2, ReactionAuthor::User, Some("member-a"), Some("🚀"), 12.0);
+        assert_eq!(replaced.len(), 3);
+        assert_eq!(replaced.iter().filter(|r| r.actor.as_deref() == Some("member-a")).map(|r| r.emoji.as_str()).collect::<Vec<_>>(), ["🚀"]);
+        assert!(replaced.iter().any(|r| r.actor.is_none() && r.emoji == "👍"), "{replaced:?}");
+        // One actor cannot retract another's: clearing member-b (even with
+        // the legacy emoji) removes only member-b's slot.
+        let cleared = history.set_reaction(2, ReactionAuthor::User, Some("member-b"), None, 13.0);
+        assert_eq!(cleared.len(), 2, "{cleared:?}");
+        assert!(!cleared.iter().any(|r| r.actor.as_deref() == Some("member-b")));
+        // The None slot still retracts only the legacy reaction.
+        let legacy_cleared = history.set_reaction(2, ReactionAuthor::User, None, Some("👍"), 14.0);
+        assert_eq!(legacy_cleared.len(), 1, "{legacy_cleared:?}");
+        assert_eq!(legacy_cleared[0].actor.as_deref(), Some("member-a"));
     }
 
     #[test]

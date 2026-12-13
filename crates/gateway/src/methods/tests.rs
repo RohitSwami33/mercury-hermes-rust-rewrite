@@ -1,5 +1,6 @@
 use super::*;
 
+mod message_react;
 mod profile;
 
 fn peer(local_native: bool) -> Peer {
@@ -632,6 +633,22 @@ async fn every_advertised_method_answers_in_its_published_shape() {
     assert_eq!(call("session.archive", of()).await.unwrap()["archived"], true);
     assert_eq!(call("session.delete", of()).await.unwrap()["deleted"], session);
 
+    // message.react needs a session with transcript rows (stored tier).
+    let react_sid = call("session.create", json!({"title":"React shape"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+    call("session.close", json!({"session_id":react_sid})).await.unwrap();
+    let mut react_history = mercury_engine::History::default();
+    react_history.turns.push(mercury_engine::Turn {
+        message_times: vec![],
+        context: String::new(),
+        attachments: vec![],
+        prompt: "question".to_owned(),
+        model: "fixture".to_owned(),
+        entries: vec![mercury_engine::Entry::Assistant { text: "answer".to_owned(), calls: vec![], continuation: None }],
+        status: mercury_engine::Status::Complete,
+    });
+    mercury_engine::restore_conversation(&shared.library.session_dir(&react_sid).unwrap(), serde_json::to_value(&react_history).unwrap()).unwrap();
+    let reacted = call("message.react", json!({"session_id":react_sid,"row_id":2,"emoji":"👍"})).await.unwrap();
+    assert_eq!(reacted["reactions"][0]["emoji"], "👍");
     // Its url and outcome are required, as upstream's FreeTierChallengeResultParams.
     assert!(call("free_tier.challenge_result", json!({"url":"https://challenge.example/a","outcome":"closed"})).await.unwrap()["accepted"].is_boolean());
     // The screen's lease: one viewer takes over, and the public view never carries its id.
@@ -730,7 +747,7 @@ async fn every_advertised_method_answers_in_its_published_shape() {
         "skill.curator.configure", "skill.curator.pin", "skill.curator.restore",
         "skill.protect", "skill.review.get", "skill.review.approve", "skill.review.reject",
         "spawn_tree.load", "spawn_tree.save",
-        "inbox.read", "skill.rollback",
+        "inbox.read", "skill.rollback", "message.react",
     ];
     for method in METHODS.iter().filter(|name| !name.starts_with("session.") && !name.starts_with("rollback.") && !unanswered.contains(name)
         && !exercised_with_arguments.contains(name))

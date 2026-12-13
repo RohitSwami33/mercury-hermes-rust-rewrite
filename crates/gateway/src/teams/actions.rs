@@ -86,6 +86,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "prompt.resolve_unknown" => on(Session, &["resolve_unknown_turn"]),
         "prompt.resume_parked" => on(Session, &["resume_parked_turn"]),
         "session.title" => on(Session, &["rename_session"]),
+        "message.react" => on(Session, &["react_to_message"]),
         "session.cwd.set" => on(Session, &["set_session_cwd"]),
         "session.mutate" => match params["operation"].as_str() {
             Some("rename") => on(Session, &["rename_session"]),
@@ -320,6 +321,9 @@ mod tests {
                 .actions,
             &["rewind_session"]
         );
+        let reacted = classify("message.react", &json!({"session_id": "s", "row_id": 1, "emoji": "👍"})).unwrap();
+        assert_eq!(reacted.target, Target::Session);
+        assert_eq!(reacted.actions, &["react_to_message"]);
         assert_eq!(
             classify("cron.manage", &json!({"action":"list"}))
                 .unwrap()
