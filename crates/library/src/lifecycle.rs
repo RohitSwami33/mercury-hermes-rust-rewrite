@@ -729,6 +729,8 @@ mod tests {
         crate::tests::save_history(&grandparent.directory, &history);
         let parent = library.branch_session(&grandparent.id, 1, None).unwrap();
         let child = library.branch_session(&parent.id, 1, None).unwrap();
+        let lineage_ids: Vec<String> = library.lineage_sessions(&child.id).unwrap().into_iter().map(|s| s.id).collect();
+        assert_eq!(lineage_ids, [child.id.clone(), parent.id.clone(), grandparent.id.clone()], "the lineage answers its own members, target first");
         // Deleting the middle record must not break hiding the child: the
         // upward walk stops at the gap instead of failing the whole flip.
         library.with_catalog(true, |catalog| {
@@ -740,7 +742,8 @@ mod tests {
         assert!(flipped.iter().all(|summary| summary.hidden), "{flipped:?}");
         assert!(library.session(&child.id).unwrap().hidden);
         assert!(!library.session(&grandparent.id).unwrap().hidden, "the walk stops at the missing record");
-        assert_eq!(library.lineage_sessions(&child.id).unwrap().len(), 1);
+        let remaining: Vec<String> = library.lineage_sessions(&child.id).unwrap().into_iter().map(|s| s.id).collect();
+        assert_eq!(remaining, [child.id.clone()], "only the child answers after the gap");
     }
 
     #[test]
@@ -792,5 +795,81 @@ mod tests {
         // An idempotent retry of an existing branch still answers its child.
         let retry = library.branch_session_keyed(&parent.id, None, None, Some("retry-me")).unwrap();
         assert_eq!(retry.id, keyed.id);
+    }
+
+    #[test]
+    fn branch_capacity_counts_children_recorded_only_by_origin() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = Library::open(temp.path()).unwrap();
+        let turn = || Turn { message_times: vec![], context: String::new(),
+            attachments: vec![],
+            prompt: "Synthetic prompt".into(),
+            model: "fixture".into(),
+            entries: vec![],
+            status: Status::Complete,
+        };
+        let parent = library.create_session(None, Some("Origin parent")).unwrap();
+        { let mut history = History::default(); history.turns.push(turn()); crate::tests::save_history(&parent.directory, &history); }
+        for _ in 0..32 {
+            library.branch_session_keyed(&parent.id, None, None, None).unwrap();
+        }
+        let other_parent = library.create_session(None, Some("Other parent")).unwrap();
+        { let mut history = History::default(); history.turns.push(turn()); crate::tests::save_history(&other_parent.directory, &history); }
+        // Leave the origin as the children's only link to their parent.
+        library.with_catalog(true, |catalog| {
+            for record in &mut catalog.sessions {
+                if record.parent_id.as_deref() == Some(parent.id.as_str()) {
+                    record.parent_id = None;
+                }
+            }
+            Ok(())
+        }).unwrap();
+        // Children of another parent must not count against this parent.
+        let other_child = library.branch_session_keyed(&other_parent.id, None, None, None).unwrap();
+        assert_eq!(library.branches(&other_parent.id).unwrap().len(), 1);
+        assert_eq!(other_child.parent_id.as_deref(), Some(other_parent.id.as_str()));
+        // The thirty-two origin-only children still fill their parent.
+        let refused = library.branch_session_keyed(&parent.id, None, None, None).unwrap_err();
+        assert!(format!("{refused:#}").contains("maximum number of branches"), "{refused:#}");
+        assert_eq!(library.branches(&parent.id).unwrap().len(), 32, "a refused branch copies nothing");
+    }
+
+    #[test]
+    fn title_resolution_prefers_a_live_chat_over_an_archived_namesake() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = Library::open(temp.path()).unwrap();
+        let archived = library.create_session(None, Some("Shared title")).unwrap();
+        library.set_archived(&archived.id, true).unwrap();
+        let live = library.create_session(None, Some("Shared title")).unwrap();
+        assert_eq!(library.resolve_session_id("Shared title").unwrap(), Some(live.id.clone()));
+        assert_eq!(library.resolve_session_id(&archived.id).unwrap(), Some(archived.id.clone()), "an exact id still wins");
+    }
+
+    #[test]
+    fn rebuilding_search_indexes_visible_archived_and_hidden_chats() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = Library::open(temp.path()).unwrap();
+        assert_eq!(library.rebuild_history_search().unwrap(), 0, "an empty library indexes nothing");
+        let make = |title: &str| {
+            let summary = library.create_session(None, Some(title)).unwrap();
+            let mut history = History::default();
+            history.turns.push(Turn { message_times: vec![], context: String::new(),
+                attachments: vec![],
+                prompt: title.into(),
+                model: "fixture".into(),
+                entries: vec![],
+                status: Status::Complete,
+            });
+            crate::tests::save_history(&summary.directory, &history);
+            summary
+        };
+        let visible = make("Visible indexed chat");
+        let archived = make("Archived indexed chat");
+        library.set_archived(&archived.id, true).unwrap();
+        let hidden = make("Hidden indexed chat");
+        library.set_hidden(&hidden.id, true).unwrap();
+        assert_eq!(library.rebuild_history_search().unwrap(), 3, "one prompt per chat, archived and hidden included");
+        assert_eq!(library.rebuild_history_search().unwrap(), 3, "rebuilding again indexes the same three");
+        assert_eq!(library.session(&visible.id).unwrap().title, "Visible indexed chat");
     }
 }

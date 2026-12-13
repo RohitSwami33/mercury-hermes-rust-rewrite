@@ -167,6 +167,9 @@ fn an_old_catalog_without_folders_migrates_its_single_path_to_the_primary_folder
     let library = Library::open(&root).unwrap();
     let projects = library.projects().unwrap();
     assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0].folders.len(), 1, "the migration stores the seeded folder itself");
+    assert!(projects[0].folders[0].is_primary);
+    assert_eq!(projects[0].folders[0].path, workspace, "the seeded folder keeps the stored path");
     let folders = projects[0].folder_list();
     assert_eq!(folders.len(), 1);
     assert_eq!(
@@ -180,6 +183,58 @@ fn an_old_catalog_without_folders_migrates_its_single_path_to_the_primary_folder
     let reopened = Library::open(&root).unwrap().projects().unwrap()[0].clone();
     assert_eq!(reopened.folder_list().len(), 1);
     assert!(reopened.folder_list()[0].is_primary);
+}
+
+#[test]
+fn migration_promotes_the_first_folder_and_resyncs_the_stored_path() {
+    let temporary = tempfile::tempdir().unwrap();
+    let workspace = temporary.path().join("site");
+    let stale = temporary.path().join("stale");
+    fs::create_dir(&workspace).unwrap();
+    let root = temporary.path().join("profile");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("library.json"), serde_json::json!({
+        "version": 1,
+        "projects": [{
+            "id": "project-old",
+            "name": "Site",
+            "path": stale,
+            "archived": false,
+            "folders": [{"path": workspace, "is_primary": false}]
+        }],
+        "sessions": [],
+        "selected_project": null,
+        "active_session": null,
+    }).to_string()).unwrap();
+
+    let library = Library::open(&root).unwrap();
+    let projects = library.projects().unwrap();
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0].folders.len(), 1);
+    assert!(projects[0].folders[0].is_primary, "a folder list with no primary gains one");
+    assert_eq!(projects[0].folders[0].path, workspace);
+    assert_eq!(projects[0].path, workspace, "the stored path follows the primary folder");
+}
+
+#[test]
+fn resolving_a_folder_path_answers_the_storage_path() {
+    let temporary = tempfile::tempdir().unwrap();
+    let base = temporary.path().join("base");
+    let first = base.join("first");
+    fs::create_dir_all(&first).unwrap();
+    let library = Library::open(temporary.path().join("profile")).unwrap();
+    assert_eq!(
+        library.resolve_folder_path(&first).unwrap(),
+        fs::canonicalize(&first).unwrap(),
+        "an existing folder resolves to its canonical path"
+    );
+    let aliased = base.join("x").join("..").join("missing");
+    assert_eq!(
+        library.resolve_folder_path(&aliased).unwrap(),
+        fs::canonicalize(&base).unwrap().join("missing"),
+        "a missing tail resolves past its existing ancestor without the dotdot"
+    );
+    assert!(library.resolve_folder_path(&PathBuf::from("")).is_err(), "an empty path is refused");
 }
 
 #[test]

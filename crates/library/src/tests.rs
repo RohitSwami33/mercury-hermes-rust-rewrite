@@ -1105,3 +1105,160 @@ fn background_session_request_key_lookup_roundtrips() {
         .session_for_request_key("kanban:[\"default\",\"t-1\",8]")
         .is_none());
 }
+
+#[test]
+fn authority_sessions_include_hidden_archived_and_roster_chats() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("library");
+    let library = Library::open(&root).unwrap();
+    let visible = library.create_session(None, Some("Visible chat")).unwrap();
+    let hidden = library.create_session(None, Some("Hidden chat")).unwrap();
+    library.set_hidden(&hidden.id, true).unwrap();
+    let archived = library.create_session(None, Some("Archived chat")).unwrap();
+    library.set_archived(&archived.id, true).unwrap();
+    let bot = library.create_bot("Ada", "", "", "🤖").unwrap();
+    let roster_chat = library.bot_chat(&bot.name).unwrap();
+    let mut ids: Vec<String> = library
+        .authority_sessions()
+        .unwrap()
+        .into_iter()
+        .map(|summary| summary.id)
+        .collect();
+    ids.sort();
+    let mut expected = vec![visible.id, hidden.id, archived.id, roster_chat.id];
+    expected.sort();
+    assert_eq!(ids, expected);
+}
+
+#[test]
+fn a_background_chat_is_not_filed_under_the_default_project() {
+    let temporary = tempfile::tempdir().unwrap();
+    let workspace = temporary.path().join("default-workspace");
+    fs::create_dir(&workspace).unwrap();
+    let root = temporary.path().join("library");
+    fs::create_dir(&root).unwrap();
+    fs::write(
+        root.join("agent-settings.json"),
+        format!("{{\"default_directory\":{}}}", serde_json::to_string(&workspace).unwrap()),
+    )
+    .unwrap();
+    let library = Library::open(&root).unwrap();
+    let background = library
+        .create_background_session("Background run", "run-key-1", |_| Ok(()))
+        .unwrap();
+    assert_eq!(background.project_id, None, "a background chat stays outside every project");
+    assert!(library.projects().unwrap().is_empty(), "the default project is not materialized for a background chat");
+    let foreground = library.create_session(None, Some("Foreground chat")).unwrap();
+    let default_id = foreground.project_id.clone().expect("a foreground chat takes the default project");
+    assert_eq!(library.projects().unwrap().len(), 1);
+    assert_eq!(library.projects().unwrap()[0].id, default_id);
+    assert_eq!(library.session(&background.id).unwrap().project_id, None);
+}
+
+#[test]
+fn a_background_retry_answers_its_own_chat() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("library");
+    let library = Library::open(&root).unwrap();
+    let other = library.create_session(None, Some("Other chat")).unwrap();
+    let created = library
+        .create_background_session("Background run", "retry-key", |_| Ok(()))
+        .unwrap();
+    assert_ne!(created.id, other.id);
+    let seen = std::cell::Cell::new(String::new());
+    let retry = library
+        .create_background_session("Background run", "retry-key", |summary| {
+            seen.set(summary.id.clone());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(retry.id, created.id, "a retry answers the chat its key created");
+    assert_eq!(seen.take(), created.id.clone(), "the initializer sees that same chat");
+    let mut ids: Vec<String> = library
+        .authority_sessions()
+        .unwrap()
+        .into_iter()
+        .map(|summary| summary.id)
+        .collect();
+    ids.sort();
+    let mut expected = vec![other.id, created.id];
+    expected.sort();
+    assert_eq!(ids, expected, "a retry creates no second chat");
+}
+
+#[test]
+fn an_existing_empty_catalog_blocks_the_legacy_copy() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("library");
+    let library = Library::open(&root).unwrap();
+    assert!(library.has_catalog().unwrap(), "the opened library holds a catalog");
+    let mut history = History::default();
+    history.turns.push(Turn {
+        message_times: vec![],
+        context: String::new(),
+        attachments: vec![],
+        prompt: "Legacy synthetic prompt".to_owned(),
+        model: "test".to_owned(),
+        entries: vec![],
+        status: Status::Interrupted,
+    });
+    atomic_json(&root.join("conversation.json"), &history).unwrap();
+    let reopened = Library::open(&root).unwrap();
+    assert_eq!(reopened.sessions(None).unwrap().len(), 0, "an existing catalog wins over the legacy transcript");
+    assert!(reopened.has_catalog().unwrap());
+    let file_root = temporary.path().join("file-only");
+    fs::create_dir(&file_root).unwrap();
+    fs::write(file_root.join("library.json"), b"{}").unwrap();
+    let file_library = Library { root: file_root, identity: None };
+    assert!(file_library.has_catalog().unwrap(), "a catalog file alone counts");
+    let bare_root = temporary.path().join("bare");
+    fs::create_dir(&bare_root).unwrap();
+    let bare = Library { root: bare_root, identity: None };
+    assert!(!bare.has_catalog().unwrap(), "no catalog anywhere does not count");
+}
+
+#[test]
+fn a_catalog_with_an_unsupported_version_is_refused() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("library");
+    fs::create_dir(&root).unwrap();
+    fs::write(
+        root.join("library.json"),
+        serde_json::json!({
+            "version": 99,
+            "projects": [],
+            "sessions": [],
+            "selected_project": null,
+            "active_session": null
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let refused = Library::open(&root).unwrap_err();
+    assert!(format!("{refused:#}").contains("Unsupported native catalog format 99"), "{refused:#}");
+
+    let duplicate_root = temporary.path().join("duplicate");
+    fs::create_dir(&duplicate_root).unwrap();
+    let record = serde_json::json!({
+        "id": "chat-duplicate",
+        "title": "Same chat",
+        "project_id": null,
+        "created_at": "2024-01-01T00:00:00Z",
+        "updated_at": "2024-01-01T00:00:00Z",
+        "source": {"kind": "native"}
+    });
+    fs::write(
+        duplicate_root.join("library.json"),
+        serde_json::json!({
+            "version": 1,
+            "projects": [],
+            "sessions": [record.clone(), record],
+            "selected_project": null,
+            "active_session": null
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let refused = Library::open(&duplicate_root).unwrap_err();
+    assert!(format!("{refused:#}").contains("duplicate"), "{refused:#}");
+}

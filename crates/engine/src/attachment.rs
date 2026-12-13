@@ -412,6 +412,19 @@ mod tests {
     }
 
     #[test]
+    fn byte_len_reports_the_captured_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = Attachment::preview_bytes("empty.txt".into(), b"").unwrap();
+        assert_eq!(empty.byte_len(), 0);
+        let three = Attachment::capture_bytes(dir.path(), "abc.txt".into(), b"abc").unwrap();
+        assert_eq!(three.byte_len(), 3);
+        let five = Attachment::preview_bytes("notes.txt".into(), b"notes").unwrap();
+        assert_eq!(five.byte_len(), 5);
+        let captured = Attachment::capture_bytes(dir.path(), "notes.txt".into(), b"captured").unwrap();
+        assert_eq!(captured.byte_len(), 8);
+    }
+
+    #[test]
     fn attachment_groups_enforce_both_size_and_file_count() {
         let dir = tempfile::tempdir().unwrap();
         let small = Attachment::capture_bytes(dir.path(), "notes.txt".into(), b"notes").unwrap();
