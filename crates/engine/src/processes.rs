@@ -1352,6 +1352,30 @@ mod tests {
 
     #[cfg(windows)]
     #[tokio::test]
+    async fn group_kill_on_drop_wrapped_child_exposes_process_handle() {
+        use std::os::windows::io::AsRawHandle;
+        let mut command = CommandWrap::with_new("ping", |cmd| {
+            cmd.args(["-n", "31", "127.0.0.1"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+        });
+        command.wrap(process_wrap::tokio::JobObject);
+        command.wrap(GroupKillOnDrop);
+        let mut child = command.spawn().expect("spawn sleeper");
+        let handle = child
+            .process_handle()
+            .expect("group-killed child exposes a process handle");
+        assert!(
+            !handle.as_raw_handle().is_null(),
+            "handle must be the real process handle"
+        );
+        child.start_kill().expect("kill delegates");
+        let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
     async fn group_kill_child_try_wait_delegates() {
         let mut command = CommandWrap::with_new("ping", |cmd| {
             cmd.args(["-n", "31", "127.0.0.1"])
