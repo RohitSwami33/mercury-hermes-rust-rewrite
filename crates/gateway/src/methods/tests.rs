@@ -1,6 +1,7 @@
 use super::*;
 
 mod profile;
+mod workspace_move;
 
 fn peer(local_native: bool) -> Peer {
     Peer { id: new_id(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native, provider_admin: local_native, verified_identity: None, member: None, principal: None, allow_unattached: false }
@@ -631,6 +632,14 @@ async fn every_advertised_method_answers_in_its_published_shape() {
     call("session.close", of()).await.unwrap();
     assert_eq!(call("session.archive", of()).await.unwrap()["archived"], true);
     assert_eq!(call("session.delete", of()).await.unwrap()["deleted"], session);
+
+    // workspace.move answers the upstream shape for a stored chat.
+    let shape_session = call("session.create", json!({"title":"Shape"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+    let moved_shape = call("session.workspace.move", json!({"session_key":shape_session,"cwd":folder})).await.unwrap();
+    assert_eq!(moved_shape["cwd"], json!(fs::canonicalize(&folder).unwrap()));
+    assert!(moved_shape["branch"].is_null() || moved_shape["branch"].is_string(), "{moved_shape}");
+    assert!(moved_shape["git_repo_root"].is_null() || moved_shape["git_repo_root"].is_string(), "{moved_shape}");
+    call("session.close", json!({"session_id":shape_session})).await.unwrap();
 
     // Its url and outcome are required, as upstream's FreeTierChallengeResultParams.
     assert!(call("free_tier.challenge_result", json!({"url":"https://challenge.example/a","outcome":"closed"})).await.unwrap()["accepted"].is_boolean());
