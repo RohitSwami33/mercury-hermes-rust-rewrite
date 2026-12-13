@@ -10,6 +10,7 @@ pub mod webhooks;
 pub mod profiles;
 pub mod memory_plugin;
 mod import;
+pub mod kanban;
 mod lifecycle;
 mod native_backup;
 
@@ -389,6 +390,19 @@ impl Library {
         initialize: impl FnOnce(&SessionSummary, Option<&Path>) -> Result<()>,
     ) -> Result<SessionSummary> {
         self.create_initialized(project_id, title, request_key, true, initialize)
+    }
+
+    /// The session `create_background_session` derives for `request_key`, when
+    /// that session already exists. Lets an idempotent retry (e.g. `kanban.run`)
+    /// find its first attempt without creating a second conversation.
+    pub fn session_for_request_key(&self, request_key: &str) -> Option<SessionSummary> {
+        use std::fmt::Write as _;
+        let digest = ring::digest::digest(&ring::digest::SHA256, request_key.as_bytes());
+        let mut id = String::from("session-create-");
+        for byte in digest.as_ref() {
+            write!(&mut id, "{byte:02x}").unwrap();
+        }
+        self.session(&id).ok()
     }
 
     /// Create a durable, idempotent conversation for a background producer.

@@ -343,7 +343,7 @@ impl Shared {
         // `cron.status` and the observatory form of `cron.recover` only read admitted
         // work, so they stay open to any canonical peer; the boot scan settles runs.
         let changes = (method == "cron.manage" && params["action"].as_str().is_some_and(|action| action != "list"))
-            || matches!(method, "cron.submit" | "cron.cancel")
+            || matches!(method, "cron.submit" | "cron.cancel" | "kanban.run")
             || (method == "cron.recover"
                 && params.get("job_id").is_none_or(|value| value.is_null())
                 && params.get("request_id").is_none_or(|value| value.is_null()));
@@ -1076,6 +1076,7 @@ impl Shared {
             "cron.status" => self.native_cron_status(params).await,
             "cron.cancel" => self.native_cron_cancel(params).await,
             "cron.recover" => self.native_cron_recover(params).await,
+            "kanban.run" => self.native_kanban_run(params, peer).await,
             "rollback.list" | "rollback.diff" | "rollback.restore" | "rollback.session_diff" => {
                 self.workspace_recovery(method, params, peer).await
             }
@@ -1363,6 +1364,9 @@ impl Shared {
                     None => Err(RpcError::new(4094, "not_found", format!("no delivery '{id}' on this gateway"))),
                 }
             }
+            "worker.register" => self.worker_register(params, peer).await,
+            "worker.adopt" => self.worker_adopt(params, peer).await,
+            "worker.persist" => self.worker_persist(params, peer).await,
             "bot_delivery.list" => {
                 let requested = optional_string(params, "profile")?.map(str::trim).filter(|value| !value.is_empty())
                     .unwrap_or("default").to_owned();

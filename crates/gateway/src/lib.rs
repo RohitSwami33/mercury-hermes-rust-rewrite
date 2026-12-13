@@ -60,6 +60,7 @@ mod status_report;
 pub use status_report::capture_report_environment;
 mod socket_events;
 mod turn_control;
+mod worker_executions;
 use authority::{Authority, Receipt};
 pub use host::GatewayHost;
 mod telegram_host;
@@ -1806,7 +1807,9 @@ impl Shared {
         // receipt lives under. None is this gateway's routing label, so the
         // label check would refuse every cross-profile relay call before its
         // handler resolves the name (unknown names still answer 4092 there).
-        if !matches!(method, "bot_relay.deliver" | "bot_delivery.list" | "bot_relay.cancel" | "bot_relay.settle")
+        // `worker.*` likewise names its serving profile as a claim field;
+        // the handler answers `profile_mismatch` for a foreign profile.
+        if !matches!(method, "bot_relay.deliver" | "bot_delivery.list" | "bot_relay.cancel" | "bot_relay.settle" | "worker.register" | "worker.adopt" | "worker.persist")
             && (label.is_some_and(|p| p != self.profile_name && p != self.profile_id)
                 || [explicit, nested].into_iter().flatten().any(|p| p != self.profile_id))
         {
