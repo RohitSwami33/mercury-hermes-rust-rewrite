@@ -1109,4 +1109,96 @@ mod tests {
         use std::os::unix::fs::FileTypeExt;
         assert!(fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
     }
+
+    #[test]
+    fn a_server_without_an_enabled_flag_reads_back_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // A store entry written without the `enabled` field (an older
+        // shape) defaults to enabled; an explicit flag is kept as-is.
+        fs::write(store_path(root), r#"{"servers":[{"name":"files","url":"http://127.0.0.1:9/mcp"}]}"#).unwrap();
+        let stored = read(root).unwrap();
+        assert!(stored[0].enabled, "a missing enabled flag defaults to enabled");
+        fs::write(store_path(root), r#"{"servers":[{"name":"files","url":"http://127.0.0.1:9/mcp","enabled":false}]}"#).unwrap();
+        assert!(!read(root).unwrap()[0].enabled);
+        fs::write(store_path(root), r#"{"servers":[{"name":"files","url":"http://127.0.0.1:9/mcp","enabled":true}]}"#).unwrap();
+        assert!(read(root).unwrap()[0].enabled);
+    }
+
+    #[test]
+    fn whole_template_detection_requires_a_valid_variable_name() {
+        assert!(is_whole_template("${MY_TOKEN}"));
+        assert!(is_whole_template("${A}"));
+        assert!(is_whole_template("${A1_2}"));
+        // An empty or non-identifier name is not a whole template, so a
+        // secret carrying it is sealed like any other secret value.
+        assert!(!is_whole_template("${}"));
+        assert!(!is_whole_template("${MY-TOKEN}"));
+        assert!(!is_whole_template("${MY TOKEN}"));
+        assert!(!is_whole_template("${MY.TOKEN}"));
+        assert!(!is_whole_template("Bearer ${MY_TOKEN}"));
+        assert!(!is_whole_template("${MY_TOKEN} suffix"));
+        assert!(!is_whole_template("plain"));
+        assert!(!is_whole_template(""));
+
+        // The same distinction through sealing: the invalid-name secret
+        // is sealed at rest, the valid whole template stays literal.
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".sealed-in-tests"), "").unwrap();
+        let mut server = entry("files", "http://127.0.0.1:9/mcp");
+        server.headers.insert("x-api-key".into(), "${MY-TOKEN}".into());
+        server.headers.insert("x-auth-token".into(), "${MY_TOKEN}".into());
+        server.seal_headers(dir.path()).unwrap();
+        assert!(crate::secret::is_sealed(&server.headers["x-api-key"]));
+        assert_eq!(
+            crate::secret::unseal(&server.headers["x-api-key"]).unwrap(),
+            "${MY-TOKEN}"
+        );
+        assert_eq!(server.headers["x-auth-token"], "${MY_TOKEN}");
+    }
+
+    #[test]
+    fn header_length_limits_hold_at_the_sealed_boundary() {
+        let plain = |len: usize| BTreeMap::from([("x-trace".to_owned(), "A".repeat(len))]);
+        let sealed = |len: usize| {
+            BTreeMap::from([(
+                "x-trace".to_owned(),
+                format!("mercury-sealed:1:{}", "A".repeat(len - 17)),
+            )])
+        };
+        assert!(validate_headers(&plain(8191)).is_ok());
+        assert!(validate_headers(&plain(8192)).is_err());
+        // A sealed value may run to the wider bound, but not reach it:
+        // lengths strictly inside it validate, the bound itself does not.
+        assert!(validate_headers(&sealed(8192)).is_ok());
+        assert!(validate_headers(&sealed(10_000)).is_ok());
+        assert!(validate_headers(&sealed(16_383)).is_ok());
+        assert!(validate_headers(&sealed(16_384)).is_err());
+        assert!(validate_headers(&sealed(16_385)).is_err());
+    }
+
+    #[test]
+    fn stored_credential_length_limits_hold_at_the_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let write_token = |token: &str| {
+            let text = serde_json::json!({
+                "servers": [{"name": "files", "url": "http://127.0.0.1:9/mcp", "token": token}]
+            })
+            .to_string();
+            fs::write(store_path(root), text).unwrap();
+        };
+        // A plain credential must stay strictly under 8192 bytes: the
+        // boundary length itself is refused on the read path.
+        write_token(&"A".repeat(8191));
+        assert!(read(root).is_ok());
+        write_token(&"A".repeat(8192));
+        assert!(read(root).is_err(), "an 8192-byte plain credential is over the limit");
+        // A sealed credential may use the wider bound, strictly under it.
+        let sealed = |len: usize| format!("mercury-sealed:1:{}", "A".repeat(len - 17));
+        write_token(&sealed(16_383));
+        assert!(read(root).is_ok());
+        write_token(&sealed(16_384));
+        assert!(read(root).is_err());
+    }
 }

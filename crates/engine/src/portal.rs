@@ -932,6 +932,11 @@ mod billing_fetch_tests {
             Some("http://127.0.0.1:1234/billing"));
         assert_eq!(absolutize_portal_url(loopback, "http://evil.example/billing"), None);
         assert_eq!(absolutize_portal_url(prod, "http://127.0.0.1:1234/billing"), None);
+        // A non-http(s) scheme to a loopback host is never scheme-ok,
+        // even from a loopback base: http is the only downgrade, and
+        // only onto loopback from loopback.
+        assert_eq!(absolutize_portal_url(loopback, "ftp://127.0.0.1:1234/billing"), None);
+        assert_eq!(absolutize_portal_url(loopback, "ws://127.0.0.1:1234/billing"), None);
         // Ports are pinned too: the candidate's effective port must equal the
         // base's, and the prod Portal host requires the default https port.
         assert_eq!(absolutize_portal_url(prod, "https://portal.nousresearch.com:8443/billing"), None);
@@ -1134,6 +1139,61 @@ mod billing_fetch_tests {
                 assert_eq!(portal_url.as_deref(), Some(format!("{base}/billing?topup=open").as_str()));
             }
             _ => panic!("expected Ready billing payload"),
+        }
+    }
+
+    #[test]
+    fn free_tier_account_lookup_requires_a_claimed_guest_in_the_default_dir() {
+        const CHILD: &str = "MERCURY_TEST_FREE_TIER_LOOKUP_CHILD";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let dir = PathBuf::from(dir);
+            assert!(!has_free_tier_account(), "no guest session means no free tier account");
+            assert!(!has_free_tier_account_at(&dir));
+            std::fs::write(dir.join("portal-guest.json"), r#"{"token":"anon-fixture","welcome_claim":true}"#).unwrap();
+            assert!(has_free_tier_account(), "a claimed guest is a free tier account");
+            assert!(has_free_tier_account_at(&dir));
+            std::fs::write(dir.join("portal-guest.json"), r#"{"token":"anon-fixture","welcome_claim":false}"#).unwrap();
+            assert!(!has_free_tier_account());
+            assert!(!has_free_tier_account_at(&dir));
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "portal::billing_fetch_tests::free_tier_account_lookup_requires_a_claimed_guest_in_the_default_dir"])
+            .env(CHILD, dir.path())
+            .env("MERCURY_DATA_DIR", dir.path())
+            .env("HERMES_HOME", dir.path())
+            .output().unwrap();
+        assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+            "{}", String::from_utf8_lossy(&result.stdout));
+    }
+
+    #[tokio::test]
+    async fn billing_payload_at_the_size_limit_is_accepted_and_past_it_rejected() {
+        let _serial = MERCURY_HOME_SERIAL.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        write_session(dir.path());
+        // Exactly at the 256 KiB cap is inside it; one byte past is not.
+        let body = |extra: usize| -> &'static str {
+            let padding = "x".repeat(256 * 1024 - 8 + extra);
+            Box::leak(format!(r#"{{"a":"{padding}"}}"#).into_boxed_str())
+        };
+        let (base, _) = stub_portal(200, body(0)).await;
+        match billing_state_at(dir.path(), &base).await {
+            PortalStateFetch::Ready { payload, .. } => {
+                assert_eq!(payload["a"].as_str().unwrap().len(), 256 * 1024 - 8);
+            }
+            PortalStateFetch::Failed(message) => {
+                panic!("a payload exactly at the size limit must load: {message}")
+            }
+            _ => panic!("expected Ready billing payload"),
+        }
+        let (base, _) = stub_portal(200, body(1)).await;
+        match billing_state_at(dir.path(), &base).await {
+            PortalStateFetch::Failed(message) => {
+                assert!(message.contains("exceeded the size limit"), "{message}")
+            }
+            _ => panic!("expected Failed past the size limit"),
         }
     }
 }

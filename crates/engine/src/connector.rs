@@ -1127,4 +1127,75 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert!(probe(dir.path()).await.is_err());
     }
+
+    #[test]
+    fn saving_the_environment_endpoint_unchanged_keeps_it_environment_sourced() {
+        const CHILD: &str = "MERCURY_TEST_MCP_ENV_SAVE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            // Saving the environment endpoint back unchanged (no new key,
+            // no clear) must leave the environment authoritative: no
+            // legacy file is written to pin its token to disk.
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join(".sealed-in-tests"), "").unwrap();
+            let saved = save(dir.path(), "http://127.0.0.1:4321/mcp", "", false).unwrap();
+            assert!(saved.environment, "an unchanged environment save stays environment-sourced");
+            assert!(saved.has_token);
+            assert_eq!(saved.url, "http://127.0.0.1:4321/mcp");
+            assert!(!dir.path().join("mcp-endpoint.json").exists(), "no legacy file may pin the environment token");
+
+            // An explicit clear at the same URL is not the unchanged
+            // case: it writes the legacy endpoint with no token.
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join(".sealed-in-tests"), "").unwrap();
+            let cleared = save(dir.path(), "http://127.0.0.1:4321/mcp", "", true).unwrap();
+            assert!(!cleared.environment, "a cleared save leaves the environment behind");
+            assert!(!cleared.has_token);
+            assert!(dir.path().join("mcp-endpoint.json").exists());
+            return;
+        }
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "connector::tests::saving_the_environment_endpoint_unchanged_keeps_it_environment_sourced"])
+            .env(CHILD, "1")
+            .env("MERCURY_MCP_URL", "http://127.0.0.1:4321/mcp")
+            .env("MERCURY_MCP_TOKEN", "env-token-one")
+            .env_remove("HERMES_RUST_MCP_URL")
+            .env_remove("HERMES_RUST_MCP_TOKEN")
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr),
+        );
+    }
+
+    #[test]
+    fn header_expansion_leaves_invalid_template_names_literal() {
+        // A variable name that is not a plain identifier is never
+        // expanded, even when the environment carries a value under
+        // that (invalid) name: only `${NAME}` with NAME made of
+        // letters, digits and underscores resolves, and an unset
+        // valid name stays literal.
+        unsafe {
+            std::env::set_var("MERCURY_TEST_BAD-NAME", "expanded-value");
+            std::env::set_var("MERCURY_TEST_GOOD_NAME", "good-value");
+        }
+        let bad = expand_header("${MERCURY_TEST_BAD-NAME}");
+        let bad_mixed = expand_header("Bearer ${MERCURY_TEST_BAD-NAME}!");
+        let empty = expand_header("${}");
+        let unset = expand_header("${MERCURY_TEST_UNSET_NAME_XYZ}");
+        let good = expand_header("${MERCURY_TEST_GOOD_NAME}");
+        let good_mixed = expand_header("a${MERCURY_TEST_GOOD_NAME}b");
+        unsafe {
+            std::env::remove_var("MERCURY_TEST_BAD-NAME");
+            std::env::remove_var("MERCURY_TEST_GOOD_NAME");
+        }
+        assert_eq!(bad, "${MERCURY_TEST_BAD-NAME}");
+        assert_eq!(bad_mixed, "Bearer ${MERCURY_TEST_BAD-NAME}!");
+        assert_eq!(empty, "${}");
+        assert_eq!(unset, "${MERCURY_TEST_UNSET_NAME_XYZ}");
+        assert_eq!(good, "good-value");
+        assert_eq!(good_mixed, "agood-valueb");
+    }
 }

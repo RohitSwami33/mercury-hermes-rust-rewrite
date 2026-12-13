@@ -1294,4 +1294,35 @@ mod mcp_tool_filter_tests {
         assert!(!filter(Some(vec![]), vec![]).allows("read_file"));
         assert!(filter(None, vec![]).allows("read_file"));
     }
+
+    #[test]
+    fn setting_server_tools_persists_the_filter_and_keeps_siblings() {
+        let root = tempfile::tempdir().unwrap();
+        let url = "https://example.org/mcp";
+        let seeded = serde_json::json!({
+            "https://example.org/mcp": {"supports_parallel_tool_calls": true, "sampling": {"enabled": false}},
+            "https://other.example/mcp": {"supports_parallel_tool_calls": true},
+        });
+        ProfileSettings::update_dotted(root.path(), "mcp_server_settings", seeded).unwrap();
+        let filter = McpToolFilter { include: Some(vec!["read_file".into()]), exclude: vec![] };
+        let returned = ProfileSettings::set_mcp_server_tools(root.path(), url, filter.clone()).unwrap();
+        assert_eq!(returned.mcp_server_settings[url].tools, filter);
+        assert!(
+            returned.mcp_server_settings[url].supports_parallel_tool_calls,
+            "sibling fields of the entry survive a tools-only set"
+        );
+        assert!(!returned.mcp_server_settings[url].sampling.enabled);
+        assert!(
+            returned.mcp_server_settings["https://other.example/mcp"].supports_parallel_tool_calls,
+            "other servers survive a tools-only set"
+        );
+        let loaded = ProfileSettings::load(root.path()).unwrap();
+        assert_eq!(loaded.mcp_server_settings[url].tools, filter);
+        assert!(loaded.mcp_server_settings[url].supports_parallel_tool_calls);
+        assert!(loaded.mcp_server_settings["https://other.example/mcp"].supports_parallel_tool_calls);
+        // Setting again overwrites the filter and persists the overwrite.
+        let replacement = McpToolFilter { include: None, exclude: vec!["write_*".into()] };
+        ProfileSettings::set_mcp_server_tools(root.path(), url, replacement.clone()).unwrap();
+        assert_eq!(ProfileSettings::load(root.path()).unwrap().mcp_server_settings[url].tools, replacement);
+    }
 }
