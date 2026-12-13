@@ -240,6 +240,21 @@ fn a_blank_kind_means_the_trial_and_the_former_filename_migrates_on_write() {
 }
 
 #[test]
+fn a_task_stamped_in_the_offer_instant_still_counts_after_it() {
+    // A task finishing in the very instant an offer was claimed must not
+    // collapse onto the claim: the due check reads last_task_at <=
+    // last_offered_at as nothing new finished, losing the re-arm.
+    let mut record = OfferRecord { first_task_at: 100.0, last_task_at: 100.0, offers: 1, last_offered_at: 200.0 };
+    stamp_finished_task(&mut record, 200.0);
+    assert!(record.last_task_at > record.last_offered_at, "stamp {} past offer {}", record.last_task_at, record.last_offered_at);
+    // A repeat stamp in the same instant as the previous task advances too,
+    // so the write is never a no-op that skips the legacy migration.
+    let previous = record.last_task_at;
+    stamp_finished_task(&mut record, previous);
+    assert!(record.last_task_at > previous, "stamp {} past previous {}", record.last_task_at, previous);
+}
+
+#[test]
 fn waits_are_spoken_not_counted() {
     assert_eq!(friendly_wait(5.0), "a few seconds");
     assert_eq!(friendly_wait(60.0), "about a minute");
