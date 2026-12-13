@@ -1,5 +1,6 @@
 use super::*;
 
+mod plugins_catalog;
 mod profile;
 
 fn peer(local_native: bool) -> Peer {
@@ -730,7 +731,7 @@ async fn every_advertised_method_answers_in_its_published_shape() {
         "skill.curator.configure", "skill.curator.pin", "skill.curator.restore",
         "skill.protect", "skill.review.get", "skill.review.approve", "skill.review.reject",
         "spawn_tree.load", "spawn_tree.save",
-        "inbox.read", "skill.rollback",
+        "inbox.read", "skill.rollback", "plugins.catalog.lookup",
     ];
     for method in METHODS.iter().filter(|name| !name.starts_with("session.") && !name.starts_with("rollback.") && !unanswered.contains(name)
         && !exercised_with_arguments.contains(name))
