@@ -52,7 +52,7 @@ pub(super) enum Action {
     WakePhrase(String),
     /// Start (or restart) listening for the wake word when idle.
     WakeArm,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", test))]
     CheckWakeStream(u64),
 }
 impl std::fmt::Debug for Action {
@@ -405,8 +405,9 @@ impl Mercury {
                     return record;
                 }
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", test))]
             Action::CheckWakeStream(epoch) if self.voice.wake_listening && epoch == self.voice.epoch => {
+                #[cfg(target_os = "macos")]
                 if self.voice.input.as_ref().is_some_and(mac::Recording::active) {
                     return wake::check_stream(epoch);
                 }
@@ -455,7 +456,7 @@ impl Mercury {
             }
             Action::Signal(epoch, Signal::Failure(error)) if epoch == self.voice.epoch && self.voice.wake_listening => {
                 #[cfg(target_os = "macos")]
-                if self.voice.input.as_ref().is_some_and(|input| !input.active()) {
+                if let Some(false) = self.voice.input.as_ref().map(mac::Recording::active) {
                     self.input_failed(error);
                     return Task::none();
                 }
@@ -953,6 +954,8 @@ mod mac {
         tapped: bool,
     }
     impl Recording {
+        // AVAudioEngine startup needs a real microphone and OS permission.
+        #[cfg_attr(test, mutants::skip)]
         pub fn start(language: &str, epoch: u64, sender: Sender) -> Result<Self, Signal> {
             unsafe {
                 let recognizer = if language.trim().is_empty() {
@@ -965,12 +968,7 @@ mod mac {
                     SFSpeechRecognizer::initWithLocale(SFSpeechRecognizer::alloc(), &locale)
                 }
                 .ok_or_else(|| Signal::Failure("Speech recognition is unavailable for that language".into()))?;
-                if !recognizer.supportsOnDeviceRecognition() {
-                    return Err(Signal::Failure("No on-device dictation model is available for this language. Enable or download its dictation language in macOS System Settings, then try again. Audio was not sent to a server.".into()));
-                }
-                if !recognizer.isAvailable() {
-                    return Err(Signal::Failure("On-device speech recognition is temporarily unavailable.".into()));
-                }
+                super::wake::check_recognizer(recognizer.supportsOnDeviceRecognition(), recognizer.isAvailable())?;
                 let request = SFSpeechAudioBufferRecognitionRequest::new();
                 request.setRequiresOnDeviceRecognition(true);
                 request.setShouldReportPartialResults(true);
@@ -1028,6 +1026,8 @@ mod mac {
                 Ok(recording)
             }
         }
+        // Querying the native engine requires a running macOS recording.
+        #[cfg_attr(test, mutants::skip)]
         pub fn active(&self) -> bool {
             unsafe { self.engine.isRunning() }
         }

@@ -62,7 +62,20 @@ impl Mercury {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn check_recognizer(on_device: bool, available: bool) -> Result<(), Signal> {
+    if !on_device {
+        return Err(Signal::Failure("No on-device dictation model is available for this language. Enable or download its dictation language in macOS System Settings, then try again. Audio was not sent to a server.".into()));
+    }
+    if !available {
+        return Err(Signal::Failure(
+            "On-device speech recognition is temporarily unavailable.".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
 pub(super) fn check_stream(epoch: u64) -> Task<Message> {
     Task::perform(
         async { tokio::time::sleep(Duration::from_secs(2)).await },
