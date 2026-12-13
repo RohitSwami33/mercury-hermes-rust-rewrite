@@ -689,9 +689,12 @@ impl Shared {
     /// change flips the `mcp_tools` master gate (the engine's
     /// external-memory gate still applies on top of it, exactly as the
     /// get revision reports); a `tools` change replaces the endpoint
-    /// filter's exclude list and clears any include, which is the
-    /// disabled-tools list the contract sends. Only connector `mcp`
-    /// carries policy Mercury applies, so other slugs are refused.
+    /// filter's exclude list, which is the disabled-tools list the
+    /// contract sends. While an allowlist (`include`) filter stands, a
+    /// `tools` change is refused instead: writing it would clear the
+    /// allowlist and silently flip allow mode to deny mode. Only
+    /// connector `mcp` carries policy Mercury applies, so other slugs
+    /// are refused.
     ///
     /// `expected_revision` is compared literally to the current get
     /// revision inside the settings lock: Mercury's revision is a
@@ -730,16 +733,46 @@ impl Shared {
             atomic::{AtomicBool, Ordering},
         };
         let applied = StdArc::new(AtomicBool::new(false));
+        let include_refused = StdArc::new(AtomicBool::new(false));
+        let load_failed = StdArc::new(AtomicBool::new(false));
         let next = blocking({
             let root = root.clone();
             let url = url.clone();
             let applied = applied.clone();
+            let include_refused = include_refused.clone();
+            let load_failed = load_failed.clone();
             move || {
                 let settings = ProfileSettings::transact(&root, |previous| {
-                    if connector_policy_revision(previous, &url) != expected {
+                    // Re-read the endpoint inside the settings lock: the
+                    // URL read above can be stale by the time the lock is
+                    // taken, and keying the revision check or the filter
+                    // write by a superseded URL would check one endpoint
+                    // and write another. A changed URL takes the conflict
+                    // path below and writes nothing.
+                    let inner_url = match mercury_engine::connector::summary(&root) {
+                        Ok(summary) => summary.url,
+                        Err(_) => {
+                            load_failed.store(true, Ordering::SeqCst);
+                            return Ok(previous.clone());
+                        }
+                    };
+                    if inner_url != url {
+                        return Ok(previous.clone());
+                    }
+                    if connector_policy_revision(previous, &inner_url) != expected {
                         // Stale expectation: report the untouched settings
                         // and let the caller answer the conflict. Nothing
                         // is written on this path.
+                        return Ok(previous.clone());
+                    }
+                    if matches!(change, ConnectorPolicyChange::Tools { .. })
+                        && connector_policy_filter(previous, &inner_url)
+                            .is_some_and(|filter| filter.include.is_some())
+                    {
+                        // Writing the disabled list here would clear the
+                        // allowlist and flip allow mode to deny mode.
+                        // Refuse until the allowlist is cleared first.
+                        include_refused.store(true, Ordering::SeqCst);
                         return Ok(previous.clone());
                     }
                     applied.store(true, Ordering::SeqCst);
@@ -748,7 +781,7 @@ impl Shared {
                         ConnectorPolicyChange::Connector { enabled } => next.mcp_tools = *enabled,
                         ConnectorPolicyChange::Tools { disabled_tools } => {
                             next.mcp_server_settings
-                                .entry(url.clone())
+                                .entry(inner_url.clone())
                                 .or_default()
                                 .tools = mercury_engine::settings::McpToolFilter {
                                 include: None,
@@ -763,6 +796,16 @@ impl Shared {
         })
         .await
         .map_err(|_| RpcError::internal("Connector policy could not be saved"))?;
+        if load_failed.load(Ordering::SeqCst) {
+            return Err(RpcError::internal("Connector state could not be loaded"));
+        }
+        if include_refused.load(Ordering::SeqCst) {
+            return Err(RpcError::new(
+                4409,
+                "policy_conflict",
+                "Connector tool policy currently has an allowlist; clear the allowlist before setting disabled tools",
+            ));
+        }
         if !applied.load(Ordering::SeqCst) {
             return Err(RpcError::new(
                 4409,

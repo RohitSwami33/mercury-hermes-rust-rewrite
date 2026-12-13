@@ -740,3 +740,40 @@ async fn policy_set_is_owner_only_for_remote_peers() {
     assert_eq!(ProfileSettings::load(dir.path()).unwrap().mcp_tools, true);
     gateway.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn policy_set_tools_refuses_while_an_allowlist_stands() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = "http://127.0.0.1:1234/mcp";
+    mercury_engine::connector::save(dir.path(), url, "fixture-token-secret", false).unwrap();
+    // Include-mode fixture: the endpoint filter is an allowlist.
+    let changes = json!({"mcp_server_settings": {url: {"tools": {"include": ["read_file"], "exclude": ["read_file"]}}}});
+    ProfileSettings::update(dir.path(), changes.as_object().unwrap()).unwrap();
+    let gateway = start_gateway(dir.path()).await;
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+
+    let policy = call("connectors.policy.get", json!({})).await.unwrap();
+    assert_eq!(policy["effective"]["mode"], "allow", "{policy}");
+    let revision = policy["effective"]["revision"].as_str().unwrap().to_owned();
+
+    // A tools change would clear the allowlist and flip allow to deny;
+    // it is refused and nothing is written.
+    let refused = call(
+        "connectors.policy.set",
+        json!({"expected_revision": revision, "change": {"type": "tools", "connector": "mcp", "disabled_tools": ["write_file"]}}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code, 4409, "{refused:?}");
+    assert_eq!(refused.data["reason"], "policy_conflict", "{refused:?}");
+    assert!(refused.message.contains("allowlist"), "{refused:?}");
+    let stored = ProfileSettings::load(dir.path()).unwrap();
+    assert_eq!(stored.mcp_server_settings[url].tools.include, Some(vec!["read_file".to_owned()]));
+    assert_eq!(stored.mcp_server_settings[url].tools.exclude, ["read_file"]);
+    let after = call("connectors.policy.get", json!({})).await.unwrap();
+    assert_eq!(after["effective"]["mode"], "allow", "{after}");
+    assert_eq!(after["effective"]["revision"], revision, "{after}");
+    gateway.shutdown().await.unwrap();
+}
