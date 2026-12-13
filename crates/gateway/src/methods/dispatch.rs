@@ -345,6 +345,12 @@ impl Shared {
         // `cron.status` and the observatory form of `cron.recover` only read admitted
         // work, so they stay open to any canonical peer; the boot scan settles runs.
         let changes = (method == "cron.manage" && params["action"].as_str().is_some_and(|action| action != "list"))
+            || (method == "plugins.manage"
+                && matches!(
+                    params["action"].as_str().unwrap_or("list"),
+                    "toggle" | "install" | "install_desktop" | "remove_desktop" | "update" | "remove"
+                        | "settings" | "update_all" | "auto_update"
+                ))
             || matches!(method, "cron.submit" | "cron.cancel" | "kanban.run" | "image.attach" | "image.generate" | "image.render")
             || (method == "cron.recover"
                 && params.get("job_id").is_none_or(|value| value.is_null())
@@ -935,6 +941,7 @@ impl Shared {
                     .filter(|(plugin, status)| plugin.enabled && status.state == plugins::ProvenanceState::Trusted)
                     .flat_map(|(plugin, _)| plugin.servers.iter()).filter(|kind| *kind != "python").collect::<Vec<_>>()}))
             }
+            "plugins.manage" => self.rpc_plugins_manage(params).await,
             "mcp.servers.list" => {
                 let mut servers = Vec::new();
                 let root = library.root().to_owned();

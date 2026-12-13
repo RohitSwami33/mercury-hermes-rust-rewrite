@@ -12,6 +12,7 @@ mod model;
 mod images;
 mod onboarding;
 mod pets;
+mod plugins_manage;
 mod profile;
 mod request_answer;
 mod small_verbs;

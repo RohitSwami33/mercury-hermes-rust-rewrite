@@ -309,6 +309,23 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "tools.list" | "tools.show" | "toolsets.list" => on(Profile, &["discover_tools"]),
         "tools.configure" => on(Profile, &["configure_tools"]),
         "plugins.list" => on(Profile, &["discover_plugins"]),
+        // Reads mirror `plugins.list` discovery and stay off
+        // `member_profile_read` like it, so members neither discover nor
+        // call them; writes need the private local client in dispatch
+        // (owner-only), so members are denied every action here.
+        "plugins.manage" => match params.get("action") {
+            None | Some(Value::Null) => on(Profile, &["discover_plugins"]),
+            Some(action) => match action.as_str() {
+                Some("list" | "inspect" | "onboarding" | "presence") => {
+                    on(Profile, &["discover_plugins"])
+                }
+                Some(
+                    "toggle" | "install" | "install_desktop" | "remove_desktop" | "update"
+                    | "remove" | "settings" | "update_all" | "auto_update",
+                ) => on(Profile, &["manage_plugins"]),
+                _ => return Err(UnknownAction),
+            },
+        },
         "mcp.servers.list" | "mcp.servers.status" | "mcp.servers.test" => on(Profile, &["discover_mcp_servers"]),
         // Connector reads are profile-scope state views, mirroring
         // telegram.status's view_connector_state action on the Profile
@@ -607,5 +624,27 @@ mod tests {
         let browser = classify("browser.manage", &json!({})).unwrap();
         assert_eq!(browser.target, Target::Profile);
         assert_eq!(browser.actions, &["manage_browser"]);
+    }
+
+    #[test]
+    fn plugins_manage_reads_discover_and_writes_manage() {
+        for params in [json!({}), json!({"action":null}), json!({"action":"list"}), json!({"action":"inspect"})] {
+            let classified = classify("plugins.manage", &params).unwrap();
+            assert_eq!(classified.target, Target::Profile, "{params}");
+            assert_eq!(classified.actions, &["discover_plugins"], "{params}");
+        }
+        for action in ["toggle", "install", "install_desktop", "remove_desktop", "update", "remove", "settings", "update_all", "auto_update"] {
+            let classified = classify("plugins.manage", &json!({"action":action})).unwrap();
+            assert_eq!(classified.target, Target::Profile, "{action}");
+            assert_eq!(classified.actions, &["manage_plugins"], "{action}");
+        }
+        assert_eq!(
+            classify("plugins.manage", &json!({"action":"explode"})),
+            Err(ClassificationError::UnknownAction)
+        );
+        assert_eq!(
+            classify("plugins.manage", &json!({"action":false})),
+            Err(ClassificationError::UnknownAction)
+        );
     }
 }
