@@ -448,3 +448,49 @@ async fn scheduler_observes_the_saved_deadline_and_an_explicit_pause_wins_over_a
     assert_eq!(lock(&session.view).authority.receipts.len(), 1);
     gateway.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn a_native_single_bot_uses_one_check_but_a_group_cannot_claim_or_resume() {
+    let home = tempfile::tempdir().unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    let gateway = open(home.path()).await;
+    let shared = &gateway.shared;
+    let bot = shared.library.create_bot("Ada", "", "", "").unwrap();
+    let chat = shared.library.bot_chat(&bot.name).unwrap();
+    let session = shared.session(&chat.id).await.unwrap();
+    install(&session, waiting(now, 20));
+    input(&session, now + 1);
+    let snapshot = || {
+        lock(&session.view)
+            .authority
+            .session_loop
+            .as_ref()
+            .unwrap()
+            .control_goal_snapshot()
+            .unwrap()
+    };
+    crate::scheduler::service_session_loops(shared, now + 120_000)
+        .await
+        .unwrap();
+    assert_eq!(snapshot()["status"], "active");
+    assert_eq!(snapshot()["turns_used"], 2);
+    assert!(snapshot().get("blocker_checks").is_none());
+
+    // Recheck the owner after the snapshot read as well as at claim time.
+    install(&session, waiting(now, 20));
+    let check = shared
+        .claim_goal_check(&session, now + 120_000)
+        .unwrap()
+        .unwrap();
+    lock(&session.summary).bot = Some("group:team".into());
+    shared.verify_goal_check(&session, check).await.unwrap();
+    assert_eq!(snapshot()["status"], "paused");
+    assert!(
+        shared
+            .claim_goal_check(&session, now + 420_000)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(snapshot()["blocker_checks"], 1);
+    gateway.shutdown().await.unwrap();
+}

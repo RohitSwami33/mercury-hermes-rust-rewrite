@@ -238,7 +238,10 @@ impl Shared {
         if self.shutdown.is_cancelled()
             || self.admission_paused.is_cancelled()
             || summary.archived
-            || summary.bot.is_some()
+            || summary
+                .bot
+                .as_deref()
+                .is_some_and(|bot| bot.starts_with("group:"))
             || view
                 .authority
                 .session_loop
@@ -287,7 +290,10 @@ impl Shared {
         if self.shutdown.is_cancelled()
             || self.admission_paused.is_cancelled()
             || summary.archived
-            || summary.bot.is_some()
+            || summary
+                .bot
+                .as_deref()
+                .is_some_and(|bot| bot.starts_with("group:"))
             || !idle(&view)
             || evidence(&view, &check.blocker) != check.input
         {
