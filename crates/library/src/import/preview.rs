@@ -492,6 +492,14 @@ fn read_projects(root: &Path) -> Result<Vec<Project>> {
         )
         .is_ok();
     if has_folders {
+        // Keep the projects in query order and map each ID to its first row,
+        // including when an older database lacks the primary key constraint.
+        let mut by_id = HashMap::with_capacity(projects.len());
+        for project in &mut projects {
+            by_id
+                .entry(project.id.as_str())
+                .or_insert(&mut project.folders);
+        }
         let mut statement = connection
             .prepare("SELECT project_id, path FROM project_folders ORDER BY project_id, path")?;
         let mut rows = statement.query([])?;
@@ -503,12 +511,15 @@ fn read_projects(root: &Path) -> Result<Vec<Project>> {
                 "This profile has more than {MAX_ENTRIES} project folders"
             );
             let (id, path): (String, String) = (row.get(0)?, row.get(1)?);
-            if let Some(project) = projects.iter_mut().find(|project| project.id == id) {
-                let path = PathBuf::from(path);
-                if !project.folders.contains(&path) {
-                    project.folders.push(path);
-                }
+            if let Some(folders) = by_id.get_mut(id.as_str()) {
+                folders.push(PathBuf::from(path));
             }
+        }
+        // Retain the primary path and the first spelling of every other
+        // path. Only the membership check uses a hash table, never the order.
+        for folders in by_id.into_values() {
+            let mut unique = HashSet::new();
+            folders.retain(|path| unique.insert(path.clone()));
         }
     }
     Ok(projects)
