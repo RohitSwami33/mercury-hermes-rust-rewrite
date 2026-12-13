@@ -174,6 +174,16 @@ mod tests {
     }
 
     #[test]
+    fn morning_brief_requests_workspace_only_through_the_catalog() {
+        let brief = TEMPLATES.iter().find(|t| t.key == "morning-brief").unwrap();
+        let (_, _, prompt) = fill(brief, &defaults(brief)).unwrap();
+        let reference = format!("catalog:{}", mercury_engine::skill_catalog::WORKSPACE_ID);
+        assert!(prompt.contains(&reference));
+        assert_eq!(prompt.matches("google-workspace").count(), 1);
+        assert!(!brief.skills.iter().any(|skill| skill == "google-workspace"));
+    }
+
+    #[test]
     fn every_template_fills_with_its_defaults_into_a_valid_schedule() {
         assert_eq!(TEMPLATES.len(), 16);
         for t in TEMPLATES.iter() {

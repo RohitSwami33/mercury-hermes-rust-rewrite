@@ -105,7 +105,20 @@ async fn aliases_keep_the_original_review_identity_and_edited_copy() {
         .insert(PREVIOUS.to_string(), original.to_owned());
     write(root, &store).unwrap();
     let previous = fs::read(root.join("desktop-skills.json")).unwrap();
-    let listing = merge(root, "skills_list", &json!({}), Ok(json!({"skills":[]}))).unwrap();
+    let listing = merge(
+        root,
+        "skills_list",
+        &json!({"category":"PRODUCTIVITY"}),
+        Ok(json!({"skills":[]})),
+    )
+    .unwrap();
+    assert!(
+        listing["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["category"] == "productivity")
+    );
     assert_eq!(
         listing["skills"]
             .as_array()
@@ -138,6 +151,22 @@ async fn aliases_keep_the_original_review_identity_and_edited_copy() {
     assert!(view(root, WORKSPACE_ID).is_err());
     enable(root, WORKSPACE_ID, true).unwrap();
     assert_eq!(read(root).unwrap().installed, store.installed);
+}
+
+#[tokio::test]
+async fn restoring_a_built_in_skill_leaves_workspace_disabled_and_does_not_copy_the_document() {
+    let home = tempdir().unwrap();
+    let root = home.path();
+    let id = format!("{BUILTIN_PREFIX}productivity/meeting-action-items");
+    let mut store = Store::default();
+    store.disabled.insert(PREVIOUS.to_string());
+    write(root, &store).unwrap();
+    enable(root, &id, false).unwrap();
+    let state = install(root, &id).await.unwrap();
+    assert!(state.installed.contains(&id));
+    assert!(!state.disabled.contains(&id));
+    assert!(state.disabled.contains(WORKSPACE_ID));
+    assert!(read(root).unwrap().installed.is_empty());
 }
 
 #[tokio::test]

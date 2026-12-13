@@ -287,6 +287,10 @@ Issue a hosted lease ticket with `OwnerConnection::mint_hosted_room`. Use `peer.
 
 The bundled executable registers Discord, Telegram, Slack, WhatsApp linked device, and WhatsApp Business Cloud API adapters. The registry contributes `messaging.profile.<platform>.list`, `.create` and `.update` to `rpc.discover`. Connections are configured and enabled per profile. The default gateway build also links the optional Reliquary memory plugin. [Adapter registry](src/bundled.rs) · [Bundle features](Cargo.toml)
 
+See the [messaging plan](../../BACKEND_PARITY_PLAN.md#messaging-implementation-order) for live acceptance and future adapters. [WhatsApp Business Cloud routing and delivery status](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/305) precede Signal. Microsoft Teams messaging is planned separately from [Teams access control](#teams-member-profiles).
+
+[Package migration and Labs](ADAPTER_CONTRACT.md#package-migration-and-labs) covers installed Feishu/Lark, Weixin and QQ Bot packages and unsupported DingTalk, WeCom and Yuanbao entries. None has a bundled messaging adapter.
+
 Requests use JSON-RPC 2.0 IDs and object parameters. Unknown methods return `-32601`; malformed JSON returns `-32700`; invalid arguments return `-32602`; state/policy refusals include `error.data.reason` and, for stale fences, current revision/generation. Each listener serves its configured profile. Batch JSON-RPC requests are not supported.
 
 ### Recovering a conversation or its workspace
