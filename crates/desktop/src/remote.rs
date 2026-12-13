@@ -450,13 +450,16 @@ impl Connection {
             seen_cursors.insert(initial.to_owned());
         }
         let mut cursor = listing["next_cursor"].take();
+        // Inserts can shift a page entirely onto rows we already have.
+        // Return the next validated cursor if two pages in a row overlap.
+        let mut overlaps = 0;
         while let Value::String(next) = &cursor {
             if next.trim().is_empty() || !seen_cursors.insert(next.clone()) {
                 cursor = Value::Null;
                 break;
             }
             let remaining = wanted - sessions.len();
-            if remaining == 0 { break; }
+            if remaining == 0 || overlaps == 2 { break; }
             let mut page = asked.clone();
             if self.prepare_stock_request_for("session.list", &mut page, false).await.is_err() {
                 cursor = Value::Null;
@@ -467,9 +470,14 @@ impl Connection {
             let mut reply = self.client.request("session.list", page).await?;
             let rows = reply.get_mut("sessions").and_then(Value::as_array_mut)
                 .map(std::mem::take).unwrap_or_default();
+            if rows.is_empty() { break; }
             let before = sessions.len();
             sessions.extend(rows.into_iter().filter(&mut unseen).take(remaining));
-            if sessions.len() == before { break; }
+            if sessions.len() == before {
+                overlaps += 1;
+            } else {
+                overlaps = 0;
+            }
             cursor = reply["next_cursor"].take();
         }
         listing["sessions"] = Value::Array(sessions);
