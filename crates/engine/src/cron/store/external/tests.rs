@@ -170,3 +170,117 @@ fn a_full_scheduler_does_not_consume_a_valid_ticket() {
         .unwrap();
     assert!(!store.fire_external(&fire, at, true).unwrap().duplicate);
 }
+
+#[test]
+fn only_an_enabled_unpaused_unexhausted_job_can_be_armed() {
+    let (_dir, store, _fire, at) = fixture();
+    let mut job = store.jobs().unwrap().pop().unwrap();
+    for enabled in [true, false] {
+        for paused in [true, false] {
+            for used in [0, 1, 2] {
+                job.enabled = enabled;
+                job.paused_at = paused.then(|| stamp(at));
+                job.repeat.times = Some(1);
+                job.repeat.completed = used;
+                assert_eq!(scheduled(&job), enabled && !paused && used == 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn grace_and_cleanup_use_the_exact_expiry_boundary() {
+    let (_dir, store, fire, at) = fixture();
+    let mut job = store.jobs().unwrap().pop().unwrap();
+    assert_eq!(occurrence_grace(&job, at).unwrap(), 120);
+    job.grace_minutes = Some(0);
+    assert_eq!(occurrence_grace(&job, at).unwrap(), 30);
+    job.grace_minutes = Some(7);
+    assert_eq!(occurrence_grace(&job, at).unwrap(), 420);
+    let expires = at + Duration::seconds(120);
+    let second = store.create(job.draft(), expires).unwrap();
+    assert!(store.fire_external(&fire, expires, true).is_err());
+    let next = store.arm_external("home", &second.id, expires).unwrap();
+    assert_eq!(
+        instant(&next.expires_at).unwrap() - instant(&next.fire.fire_at).unwrap(),
+        Duration::seconds(300)
+    );
+    let pending = permits(&store.read().unwrap()).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(pending.contains_key(&fingerprint(&next.fire.token)));
+    assert!(!pending.contains_key(&fingerprint(&fire.token)));
+}
+
+#[test]
+fn pausing_editing_or_removing_one_job_only_revokes_its_own_tickets() {
+    let (dir, store, fire, at) = fixture();
+    let now = at - Duration::seconds(10);
+    let first = store.jobs().unwrap().pop().unwrap();
+    let other = store.create(first.draft(), now).unwrap();
+    let retained = store.arm_external("home", &other.id, now).unwrap().fire;
+    let check = |revoked: &ExternalFire| {
+        let pending = permits(&store.read().unwrap()).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(pending.contains_key(&fingerprint(&retained.token)));
+        assert!(!pending.contains_key(&fingerprint(&revoked.token)));
+    };
+    store.pause(&first.id, now).unwrap();
+    check(&fire);
+    store.resume(&first.id, now).unwrap();
+    let edited = store.arm_external("home", &first.id, now).unwrap().fire;
+    store.update(&first.id, first.draft(), now).unwrap();
+    check(&edited);
+    let last = store.arm_external("home", &first.id, now).unwrap().fire;
+    let run = store.claim_gateway_now(&first.id, "manual", now).unwrap();
+    store.remove(&first.id).unwrap();
+    check(&last);
+    assert!(store.remove(&first.id).is_err());
+    assert_eq!(store.jobs().unwrap().len(), 1);
+    assert!(
+        store
+            .all_runs()
+            .unwrap()
+            .iter()
+            .any(|r| r.id == run.run.id && r.cancel_requested)
+    );
+    drop(store);
+    let owner = Store::open_gateway(dir.path()).unwrap();
+    assert_eq!(owner.jobs().unwrap()[0].id, other.id);
+    assert!(
+        owner
+            .fire_external(&last, instant(&last.fire_at).unwrap(), true)
+            .is_err()
+    );
+    assert!(
+        !owner
+            .fire_external(&retained, instant(&retained.fire_at).unwrap(), true)
+            .unwrap()
+            .duplicate
+    );
+}
+
+#[test]
+fn the_next_slot_stays_distinct_from_the_previous_scheduled_receipt() {
+    let (_dir, store, fire, at) = fixture();
+    let previous = store.fire_external(&fire, at, true).unwrap();
+    let claim = store.gateway_claims().unwrap().pop().unwrap();
+    store.begin(&claim, at).unwrap();
+    store
+        .finish_gateway_inbox(&claim, "first".into(), at)
+        .unwrap();
+    let next = store.arm_external("home", &fire.job_id, at).unwrap().fire;
+    let due = instant(&next.fire_at).unwrap();
+    assert!(due > at);
+    let second = store.fire_external(&next, due, true).unwrap();
+    assert!(!second.duplicate);
+    assert_ne!(second.run_id, previous.run_id);
+    assert_eq!(
+        store.fire_external(&next, due, true).unwrap().run_id,
+        second.run_id
+    );
+    assert_eq!(
+        store.fire_external(&fire, due, true).unwrap().run_id,
+        previous.run_id
+    );
+    assert_eq!(store.runs(&fire.job_id).unwrap().len(), 2);
+}
