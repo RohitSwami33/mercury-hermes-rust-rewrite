@@ -62,15 +62,21 @@ fn a_changed_grant_or_route_drops_sealed_items_and_keeps_readable_input() {
         item("sealed"),
     ]);
     let saved = body.clone();
-    owner.revalidate_replay(&mut body, &mut attempt, Some(&scope), &scope, &credential);
+    owner
+        .revalidate_replay(&mut body, &mut attempt, Some(&scope), &scope, &credential)
+        .unwrap();
     assert!(attempt.is_some());
     assert_eq!(body, saved);
     credential.grant = Some("new-grant".into());
-    owner.revalidate_replay(&mut body, &mut attempt, Some(&scope), &scope, &credential);
+    owner
+        .revalidate_replay(&mut body, &mut attempt, Some(&scope), &scope, &credential)
+        .unwrap();
     assert!(attempt.is_none());
     assert_eq!(body, initial());
     body = saved;
-    owner.revalidate_replay(&mut body, &mut attempt, Some("other"), &scope, &credential);
+    owner
+        .revalidate_replay(&mut body, &mut attempt, Some("other"), &scope, &credential)
+        .unwrap();
     assert_eq!(body, initial());
 }
 

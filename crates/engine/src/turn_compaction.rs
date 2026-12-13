@@ -46,3 +46,30 @@ impl TurnCompaction {
         }
     }
 }
+
+impl Session {
+    pub(super) async fn refit_checkpoint(
+        &mut self,
+        index: usize,
+        provider: &Provider,
+        messages: &mut Vec<serde_json::Value>,
+        tools: &[serde_json::Value],
+        budget: usize,
+        events: &async_channel::Sender<crate::Event>,
+        defer: bool,
+    ) -> anyhow::Result<()> {
+        crate::provider::clear_replay(messages);
+        crate::context::shorten_tool_results(messages, tools, budget);
+        if crate::context::estimate(messages, tools) > budget {
+            self.fit_model_messages(
+                index, provider, messages, tools, budget, None, events, defer,
+            )
+            .await?;
+        }
+        anyhow::ensure!(
+            crate::context::estimate(messages, tools) <= budget,
+            "The readable turn exceeds the context budget after credential renewal"
+        );
+        Ok(())
+    }
+}

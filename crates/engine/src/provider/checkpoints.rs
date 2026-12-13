@@ -15,6 +15,19 @@ const MAX_ITEM: usize = 512 * 1024;
 const MIN_THRESHOLD: usize = 1024;
 const MAX_THRESHOLD: usize = 200_000;
 
+/// The turn skipped local fitting because a checkpoint covered its prefix.
+/// Never send the original body if that checkpoint becomes unusable.
+#[derive(Debug)]
+pub(crate) struct RefitRequired;
+
+impl std::fmt::Display for RefitRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Checkpoint no longer matches the active credential")
+    }
+}
+
+impl std::error::Error for RefitRequired {}
+
 #[derive(Default)]
 pub(super) struct Policy {
     threshold: Option<usize>,
@@ -43,15 +56,19 @@ impl Provider {
         replay: Option<&str>,
         scope: &str,
         credential: &RequestCredential,
-    ) {
+    ) -> Result<(), RefitRequired> {
         if replay != Some(scope)
             || attempt
                 .as_ref()
                 .is_some_and(|a| !a.matches(scope, credential))
         {
-            *attempt = None;
+            let replayed = attempt.take().is_some_and(|attempt| attempt.replayed);
             self.discard_wire_continuation(body);
+            if replayed {
+                return Err(RefitRequired);
+            }
         }
+        Ok(())
     }
 
     fn subscription_grant(&self) -> Option<String> {

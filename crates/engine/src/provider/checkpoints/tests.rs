@@ -308,6 +308,45 @@ async fn recording_server_replays_only_one_checkpoint_after_reopen_and_keeps_the
             .unwrap()
             .contains("recent-seal")
     );
+    // The credential can rotate after the plan has skipped local fitting.
+    // The first request under the new key must already fit.
+    let mut large = messages.clone();
+    let tool = large.iter_mut().find(|m| m["role"] == "tool").unwrap();
+    tool["content"] = json!("long".repeat(48_000));
+    let budget = 8192;
+    assert!(crate::context::estimate(&large, &[]) > budget);
+    same.configure_compaction(true, budget);
+    let mut raw = same.stream_body(&large, &[]).unwrap();
+    let mut attempt = prepare(&same, &mut raw);
+    assert!(attempt.as_ref().unwrap().replayed);
+    let mut renewed = RequestCredential::borrowed("fixture-b".into());
+    renewed.grant = Some("fixture-grant".into());
+    let next = other.continuation_route().unwrap();
+    same.revalidate_replay(&mut raw, &mut attempt, Some(&scope), &next, &renewed)
+        .unwrap_err();
+    assert!(attempt.is_none());
+    let mut session = crate::Session::open(root.path().join("renewed").as_path()).unwrap();
+    session.history = reopened.clone();
+    let (events, _rx) = async_channel::unbounded();
+    session
+        .refit_checkpoint(1, &other, &mut large, &[], budget, &events, true)
+        .await
+        .unwrap();
+    let fitted = other.stream_body(&large, &[]).unwrap();
+    other
+        .post(&local, &fitted, "text/event-stream", "fixture-b")
+        .send()
+        .await
+        .unwrap();
+    {
+        let requests = log.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        let sent = &requests[2];
+        assert!(sent.get("context_management").is_none());
+        assert!(!sent.to_string().contains("encrypted_content"));
+        assert!(sent.to_string().contains("Next question"));
+        assert!(crate::context::estimate(sent["input"].as_array().unwrap(), &[]) <= budget);
+    }
     let mut rewind = reopened.clone();
     rewind.clear_provider_continuations();
     assert!(!same.can_replay_checkpoint(&rewind));

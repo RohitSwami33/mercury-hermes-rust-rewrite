@@ -85,6 +85,7 @@ pub struct ProfileSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback_providers: Option<Vec<crate::fallback::FallbackProvider>>,
     pub delegation_fallback_providers: Option<Vec<crate::fallback::FallbackProvider>>,
+    pub credential_pool: Option<crate::fallback::CredentialPool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_routing: Option<crate::fallback::ProviderRoutingPolicy>,
     pub delegation: crate::subagents::DelegationSettings,
@@ -222,7 +223,7 @@ impl Default for McpCallbackSettings {
 }
 
 impl Default for ProfileSettings {
-    fn default()->Self {Self {fallback_providers: None, delegation_fallback_providers: None, provider_routing: None, memory_provider: MemoryProvider::Auto, memory_provider_revision: 0, external_memory_connector: false, memory_embedding: None, memory_phy_perception_enabled: false, memory_ego_enabled: false, memory_persistent_agent: false, memory_shared_phylactery: None, memory_shared_project_rels: BTreeMap::new(), memory_context_enabled: true, checkpoints_enabled:false,checkpoint_max_snapshots:20,redact_secrets:true,clock_tools:true,terminal_tools:true,file_tools:true,skill_tools:true,memory_tool:true,mcp_tools:true, personality:"default".into(), timezone:String::new(), default_directory:None,
+    fn default()->Self {Self {fallback_providers: None, credential_pool: None, delegation_fallback_providers: None, provider_routing: None, memory_provider: MemoryProvider::Auto, memory_provider_revision: 0, external_memory_connector: false, memory_embedding: None, memory_phy_perception_enabled: false, memory_ego_enabled: false, memory_persistent_agent: false, memory_shared_phylactery: None, memory_shared_project_rels: BTreeMap::new(), memory_context_enabled: true, checkpoints_enabled:false,checkpoint_max_snapshots:20,redact_secrets:true,clock_tools:true,terminal_tools:true,file_tools:true,skill_tools:true,memory_tool:true,mcp_tools:true, personality:"default".into(), timezone:String::new(), default_directory:None,
         mcp_server_settings: BTreeMap::new(),
         subscription_compaction: false,
         warlock: None,
@@ -266,6 +267,9 @@ impl ProfileSettings {
                 .context("Invalid MCP server settings URL")?;
             ensure!(endpoint.as_str() == url, "Use the canonical MCP server settings URL {endpoint}");
             server.tools.validate()?;
+        }
+        if let Some(pool) = &self.credential_pool {
+            pool.validate()?;
         }
         if let Some(routes) = &self.fallback_providers {
             crate::fallback::validate(routes)?;

@@ -623,35 +623,43 @@ impl Session {
                 .with_policy(routing)
                 .with_required(required);
             let mut tried = std::collections::HashSet::new();
-            let provider = match Provider::resolve_config(config).await {
-                Ok(config) => {
-                    hosted_effects::check()?;
-                    let primary = Provider::new_with_options(config, options)?.with_model_route().await?
-                        .override_wire(controls.delegate_wire)?.renewing(&original);
-                    hosted_effects::check()?;
-                    let identity = primary.cooldown_identity();
-                    tried.insert(primary.route_identity());
-                    if fallbacks.has_next() && fallback::cooling(&identity)
-                        && let Some(next) = fallbacks.next(&self.profile_root, &mut tried).await
-                    {
-                        let _ = events.try_send(Event::Warning(format!(
-                            "The primary provider is rate limited. Using fallback model {}.", next.config().model
-                        )));
-                        next.protect_fallback(primary.failed_credentials())
-                    } else {
-                        primary
+            let provider = if !self.child && !controls.model_route_pinned
+                && let Some(pool) = self.settings.credential_pool.as_ref().filter(|pool| pool.matches(&original))
+            {
+                fallbacks.use_pool(pool);
+                fallbacks.next(&self.profile_root, &mut tried).await.ok_or_else(||
+                    fallbacks.exhaustion_error(anyhow::anyhow!("Credential pool unavailable")))?
+            } else {
+                match Provider::resolve_config(config).await {
+                    Ok(config) => {
+                        hosted_effects::check()?;
+                        let primary = Provider::new_with_options(config, options)?.with_model_route().await?
+                            .override_wire(controls.delegate_wire)?.renewing(&original);
+                        hosted_effects::check()?;
+                        let identity = primary.cooldown_identity();
+                        tried.insert(primary.route_identity());
+                        if fallbacks.has_next() && fallback::cooling(&identity)
+                            && let Some(next) = fallbacks.next(&self.profile_root, &mut tried).await
+                        {
+                            let _ = events.try_send(Event::Warning(format!(
+                                "The primary provider is rate limited. Using fallback model {}.", next.config().model
+                            )));
+                            next.protect_fallback(primary.failed_credentials())
+                        } else {
+                            primary
+                        }
                     }
-                }
-                Err(error) => {
-                    hosted_effects::check()?;
-                    original.validate()?;
-                    let Some(next) = fallbacks.next(&self.profile_root, &mut tried).await else {
-                        return Err(fallbacks.exhaustion_error(error));
-                    };
-                    let _ = events.try_send(Event::Warning(format!(
-                        "Could not sign in to the primary provider. Using fallback model {} for this turn.", next.config().model
-                    )));
-                    next.protect_fallback(original.credential_values().map(str::to_owned).collect())
+                    Err(error) => {
+                        hosted_effects::check()?;
+                        original.validate()?;
+                        let Some(next) = fallbacks.next(&self.profile_root, &mut tried).await else {
+                            return Err(fallbacks.exhaustion_error(error));
+                        };
+                        let _ = events.try_send(Event::Warning(format!(
+                            "Could not sign in to the primary provider. Using fallback model {} for this turn.", next.config().model
+                        )));
+                        next.protect_fallback(original.credential_values().map(str::to_owned).collect())
+                    }
                 }
             };
             hosted_effects::check()?;
@@ -1199,13 +1207,20 @@ impl Session {
                             native_memory::settle_context(query, handoff, true).await;
                             native_tools = query.tools();
                         }
-                        Err(error) if !streamed && (context::is_overflow(error) || provider::can_fallback(error)) => {
+                        Err(error) if !streamed && (context::is_overflow(error) || provider::can_fallback(error) || error.is::<provider::RefitRequired>()) => {
                             native_memory::settle_context(query, handoff, false).await;
                         }
                         _ => {}
                     }
                 }
                 match reply {
+                    Err(error) if error.is::<provider::RefitRequired>() && !streamed && !retried => {
+                        hosted_effects::check()?;
+                        retried = true;
+                        continuation_route = None;
+                        provider.configure_compaction(false, 0);
+                        self.refit_checkpoint(index, &provider, &mut messages, advertised, budget, events, controls.restricted).await?;
+                    }
                     Err(error) if context::is_overflow(&error) && !streamed && !std::mem::replace(&mut retried, true) => {
                         // The window is smaller than it was thought to be. Fit this request and send it again.
                         hosted_effects::check()?;

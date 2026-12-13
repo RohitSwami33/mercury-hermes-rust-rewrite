@@ -32,6 +32,7 @@ const TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(100);
 const MAX_RETRY_WAIT: Duration = Duration::from_millis(300);
 
 mod checkpoints;
+pub(crate) use checkpoints::RefitRequired;
 mod inference;
 pub(crate) use responses_reasoning::clear_replay;
 mod responses_reasoning;
@@ -1624,6 +1625,7 @@ pub(crate) struct Provider {
     unresolved: Option<Config>,
     cliproxyapi_route: crate::models::ModelRoute,
     fallback_credentials: Option<Vec<String>>,
+    pub(crate) pool_member: Option<crate::fallback::Member>,
 }
 
 fn skips_provider_resolution(kind: ProviderKind) -> bool {
@@ -1739,6 +1741,7 @@ impl Provider {
             unresolved: None,
             cliproxyapi_route: Default::default(),
             fallback_credentials: None,
+            pool_member: None,
         })
     }
 
@@ -1819,6 +1822,11 @@ impl Provider {
             endpoint.as_str(), self.protocol.path(), self.config.model.trim(),
             self.options.provider_group.as_deref().unwrap_or_default(), key.trim(),
         ])
+    }
+
+    pub(crate) fn with_pool_member(mut self, member: crate::fallback::Member) -> Self {
+        self.pool_member = Some(member);
+        self
     }
 
     pub(crate) fn protect_fallback(mut self, credentials: Vec<String>) -> Self {
@@ -2476,6 +2484,9 @@ impl Provider {
             RequestFormat::Stream { timeout, .. } => ("text/event-stream", timeout),
         };
         loop {
+            if let Some(member) = &self.pool_member && member.check(&self.config).is_err() {
+                return Err(ProviderFailure::new(FailureKind::Authentication, "Pooled credential is no longer active").into());
+            }
             self.record_credential(&credential);
             let route = self.identity_for(endpoint, &credential.key);
             let cooldown_route = self.cooldown_identity_for(endpoint, &credential.key, credential.grant.as_deref());
@@ -2490,7 +2501,7 @@ impl Provider {
             }
             let scope = hex(&route);
             // Routine renewal can change the credential after the caller assembled its transcript.
-            self.revalidate_replay(body, &mut compact, replay, &scope, &credential);
+            self.revalidate_replay(body, &mut compact, replay, &scope, &credential)?;
             let wire = compact.as_ref().map_or(&*body, |attempt| &attempt.wire);
             let mut request = self.post(endpoint, wire, accept, &credential.key);
             if let Some(timeout) = timeout { request = request.timeout(timeout); }
@@ -2548,6 +2559,9 @@ impl Provider {
                     rejected_reasoning = true;
                     continue;
                 }
+            }
+            if let Some(member) = &self.pool_member && failure.kind == FailureKind::Authentication {
+                member.reject(&self.config)?;
             }
             failure.message = self.error_message(&failure.message);
             let error = failure.into();
