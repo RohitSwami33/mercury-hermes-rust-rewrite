@@ -171,7 +171,7 @@ impl Route {
     pub fn stock_profile(&self) -> Option<&str> {
         match self { Self::Remote { profile, .. } => profile.as_deref(), Self::Local => None }
     }
-    fn for_stock_profile(mut self, profile: &str) -> Result<Self, String> {
+    pub(super) fn for_stock_profile(mut self, profile: &str) -> Result<Self, String> {
         if let Self::Remote { stock_base: Some(_), profile: slot, .. } = &mut self {
             if !valid_stock_profile(profile) {
                 return Err("Invalid gateway profile name.".into());

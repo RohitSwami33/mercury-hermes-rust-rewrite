@@ -2,6 +2,7 @@ use super::*;
 use serde_json::{Value, json};
 
 pub(super) mod listing;
+pub(super) mod machines;
 #[cfg(test)]
 mod plugin_command_tests;
 #[cfg(test)]
@@ -154,6 +155,7 @@ impl Mercury {
             self.draft_files = attachments::DraftFiles::default(); self.approvals.clear(); self.subagents.clear();
             self.running = false; self.stopping = false; self.rebuild_markdown(); self.terminal.clear_context(); self.slash.invalidate();
         }
+        self.machines.invalidate(route);
         if let Some(connection) = self.gateway_pool.remove(route) { connection.close(); }
         Ok(())
     }
@@ -185,6 +187,7 @@ impl Mercury {
     pub(super) fn gateway_policy(&mut self, route: remote::Route, withdrawn: bool) -> Task<Message> {
         if !self.gateway_pool.contains_key(&route) { return Task::none(); }
         let selected = self.chat.connection.as_ref().is_some_and(|connection| connection.route == route);
+        if !selected { self.machines.invalidate(&route); }
         if withdrawn {
             if let (Some(library), remote::Route::Remote { origin, stock_base, binding, token, .. }) = (&self.library, &route) && token.is_empty() {
                 if let Err(error) = gateway_oauth::forget_withdrawn(library.root(), stock_base.as_deref().unwrap_or(origin), binding) { self.error(error); }
@@ -301,11 +304,15 @@ impl Mercury {
         Task::none()
     }
     pub fn refresh_gateway_route(&mut self) {
+        self.route_to_chat(None);
+    }
+
+    fn route_to_chat(&mut self, requested: Option<SessionSummary>) {
         let Some(root) = self.library.as_ref().map(|l| l.root().to_owned()) else {
             return;
         };
         let route = remote::Route::selected(&root, &self.connections);
-        if let Ok(route) = &route
+        if requested.is_none() && let Ok(route) = &route
             && self
                 .chat
                 .connection
@@ -314,10 +321,12 @@ impl Mercury {
         {
             return;
         }
-        if let Err(e) = self.save_draft() {
+        if requested.is_none() && let Err(e) = self.save_draft() {
             self.error(e);
             return;
         }
+        if let Some(detach) = self.chat.detach.take() { detach.cancel(); }
+        self.machines = machines::List::default();
         self.bots.clear_remote();
         self.chat = View::default();
         self.slash.invalidate();
@@ -339,11 +348,19 @@ impl Mercury {
             return;
         }
         let prior = if self.connections.config.mode == connections::Mode::Local {
-            self.restore_local_sidebar()
+            self.restore_local_sidebar(requested.as_ref())
         } else {
             None
         };
-        self.restore_gateway_chat(prior);
+        if let Some(summary) = requested {
+            if self.connections.config.mode != connections::Mode::Local {
+                self.chat.scope = summary.project_id.clone();
+                self.chat.scopes_available = self.chat.scope.is_some();
+            }
+            self.open_gateway_chat(summary);
+        } else {
+            self.restore_gateway_chat(prior);
+        }
         if self.bots.roster && self.chat.is_remote() {
             let task = super::bots::update_remote(self, super::bots::Action::RemoteRefresh);
             self.chat.tasks.push(task);
@@ -946,6 +963,9 @@ impl Mercury {
         let mut followup = Task::none();
         match update {
             Update::PolicyChanged | Update::AccessWithdrawn | Update::SignedOut => {
+                if let Some(connection) = &self.chat.connection {
+                    self.machines.invalidate(&connection.route);
+                }
                 let signed_out = matches!(update, Update::SignedOut);
                 let withdrawn = matches!(update, Update::AccessWithdrawn | Update::SignedOut);
                 let draft_error = if withdrawn { None } else { self.save_draft().err() };

@@ -860,7 +860,12 @@ impl Mercury {
             container(head).padding(Padding { top: 30.0, right: 18.0, bottom: 26.0, left: 28.0 }),
             container(actions).padding([0, 18]),
             Space::new().height(18),
-            scrollable(column![lists, machine].spacing(0).padding([0, 14])).height(Fill),
+            scrollable({
+                let mut content = column![].spacing(0).padding([0, 14]);
+                if self.has_other_machines() { content = content.push(self.machine_toggle()); }
+                if self.show_machine_chats() { content.push(self.machine_chats()) }
+                else { content.push(lists).push(machine) }
+            }).height(Fill),
         ];
         container(body).width(SIDEBAR).height(Fill).style(move |_| container::Style {
             background: Some(roles::sidebar(dark).into()), border: Border { radius: corners(true, false), ..Default::default() }, ..Default::default()

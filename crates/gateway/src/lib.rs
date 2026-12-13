@@ -2849,7 +2849,8 @@ impl Shared {
             .await
             .map_err(RpcError::internal)??;
         if peer.canonical {
-            Ok(json!({"sessions":rows,"scope":scope,"next_cursor":null,"project_scope_available":true,"audience_available":true}))
+            Ok(json!({"sessions":rows,"scope":scope,"profile_name":self.profile_name,
+                "next_cursor":null,"project_scope_available":true,"audience_available":true}))
         } else {
             Ok(json!({"sessions":rows}))
         }

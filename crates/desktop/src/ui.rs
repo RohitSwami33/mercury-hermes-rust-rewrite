@@ -440,7 +440,12 @@ impl Mercury {
             && self.archive_filter == ArchiveFilter::Active
             && self.sessions.iter().all(|s| !self.visible_session(s));
         let mut body = column![top, tabs, container(nav).padding(Padding { top: 4.0, right: 10.0, bottom: 8.0, left: 10.0 })];
-        if no_sessions {
+        if self.has_other_machines() {
+            body = body.push(container(self.machine_toggle()).padding([0, 10]));
+        }
+        if self.show_machine_chats() {
+            body = body.push(scrollable(self.machine_chats()).height(Fill));
+        } else if no_sessions {
             body = body.push(container(column![icon("root-folder", 20, p.ink(0.36)),
                 text("No sessions yet").size(12).color(p.ink(0.54)),
                 button(row![icon("add", 12, p.muted), text("New project").size(12).color(p.muted)].spacing(5).align_y(Alignment::Center))
