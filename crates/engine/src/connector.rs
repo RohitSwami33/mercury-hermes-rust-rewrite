@@ -1198,4 +1198,43 @@ mod tests {
         assert_eq!(good, "good-value");
         assert_eq!(good_mixed, "agood-valueb");
     }
+
+    #[test]
+    fn clearing_without_an_endpoint_file_succeeds() {
+        const CHILD: &str = "MERCURY_TEST_MCP_CLEAR_MISSING_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            // No legacy endpoint file exists: clearing succeeds (the
+            // NotFound from the unlink is the already-cleared case),
+            // leaving an empty summary and no file behind.
+            let saved = save(root, "", "", false).unwrap();
+            assert_eq!(saved.url, "");
+            assert!(!saved.has_token);
+            assert!(!root.join("mcp-endpoint.json").exists());
+            // Positive control: clearing an existing endpoint removes
+            // it, and clearing again (now missing) still succeeds.
+            fs::write(root.join("mcp-endpoint.json"), r#"{"url":"https://mcp.example/mcp","token":null}"#).unwrap();
+            let cleared = save(root, "", "", false).unwrap();
+            assert_eq!(cleared.url, "");
+            assert!(!root.join("mcp-endpoint.json").exists());
+            save(root, "", "", false).unwrap();
+            return;
+        }
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "connector::tests::clearing_without_an_endpoint_file_succeeds"])
+            .env(CHILD, "1")
+            .env_remove("MERCURY_MCP_URL")
+            .env_remove("MERCURY_MCP_TOKEN")
+            .env_remove("HERMES_RUST_MCP_URL")
+            .env_remove("HERMES_RUST_MCP_TOKEN")
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr),
+        );
+    }
 }
