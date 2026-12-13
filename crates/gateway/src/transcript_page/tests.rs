@@ -361,3 +361,40 @@ fn offset_reads_still_page_and_say_whether_rows_remain() {
     let empty = window(&messages, CHAT, latest(0, None)).unwrap();
     assert_eq!((empty.has_more, empty.next_cursor), (true, None));
 }
+
+#[test]
+fn long_transcripts_construct_only_the_returned_json_and_one_cursor_anchor() {
+    // Count actual JSON projections, not elapsed time. A huge last turn
+    // exercises skipping inside a turn as well as between turns.
+    let mut history = History::default();
+    let mut turn: mercury_engine::Turn = serde_json::from_value(json!({
+        "prompt": "question", "model": "fixture", "status": {"state":"complete"},
+        "entries": [{"role":"assistant","text":"answer","calls":[]}]
+    }))
+    .unwrap();
+    history.turns.resize(2_000, turn.clone());
+    turn.entries.resize(6_000, turn.entries[0].clone());
+    history.turns.push(turn);
+    PROJECTED.set(0);
+    let mut cursor = None;
+    let mut end = 10_001usize;
+    for page in 0..80 {
+        let limit = 127;
+        let (window, rows) = read(&history, None, CHAT, latest(limit, cursor.as_deref())).unwrap();
+        let start = end.saturating_sub(limit);
+        assert_eq!((window.start, window.end), (start, end));
+        assert_eq!(rows.len(), end - start);
+        assert_eq!(rows[0]["row_id"], start + 1);
+        assert_eq!(rows.last().unwrap()["row_id"], end);
+        assert_eq!(PROJECTED.replace(0), rows.len() + usize::from(page > 0));
+        assert_eq!(window.has_more, start > 0);
+        cursor = window.next_cursor;
+        if start == 0 {
+            assert!(cursor.is_none());
+            return;
+        }
+        assert!(cursor.is_some());
+        end = start;
+    }
+    panic!("backward paging did not reach the first row");
+}

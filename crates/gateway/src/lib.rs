@@ -44,13 +44,13 @@ mod roster_sessions;
 mod shell_exec;
 mod workspace_recovery;
 mod transcript_page;
-mod session_stats;
 mod upload;
 mod webhooks;
 mod terminal;
 mod authority;
 mod plugin_updates;
 mod scheduler;
+mod session_stats;
 mod session_loop;
 mod catalog;
 mod drain;
@@ -4313,6 +4313,8 @@ fn turn_transcript<'a>(
     let turn = &history.turns[turn_index];
     let compacted = u8::from(history.active_summary().is_some_and(|summary| turn_index < summary.through));
     transcript_page::entries(turn, receipt, restored_at).map(move |(ordinal, entry, timestamp)| {
+        #[cfg(test)]
+        transcript_page::PROJECTED.set(transcript_page::PROJECTED.get() + 1);
         let mut message = match entry {
             None => json!({"role":"user","text":turn.prompt,"content":turn.prompt,
                 "turn_index":turn_index,"attachments":turn.attachments,"model":turn.model,"status":turn.status}),

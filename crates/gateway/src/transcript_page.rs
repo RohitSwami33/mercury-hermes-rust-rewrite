@@ -286,4 +286,9 @@ fn decode_anchor(scope: Scope<'_>, text: &str) -> Result<Cursor, &'static str> {
 }
 
 #[cfg(test)]
+std::thread_local! {
+    pub(super) static PROJECTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 mod tests;
