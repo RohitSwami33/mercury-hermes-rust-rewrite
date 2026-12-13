@@ -114,7 +114,7 @@ async fn btw_answers_from_snapshot_without_touching_history() {
         .unwrap();
     let task_id = reply["task_id"].as_str().unwrap().to_owned();
     assert!(task_id.starts_with("btw_"), "{task_id}");
-    assert!(reply.get("text").is_none(), "the answer rides the event, not the result: {reply}");
+    assert!(reply.get("text").is_none(), "the answer rides the event, not the result");
 
     let event = wait_btw_complete(shared, &sid, &task_id).await;
     assert_eq!(event["session_id"], sid);
