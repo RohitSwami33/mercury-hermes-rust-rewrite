@@ -241,3 +241,37 @@ async fn selecting_local_clears_remote_address_and_tls_pin() {
     assert!(app.connections.config.url.is_empty());
     assert!(app.connections.config.tls_ca.is_empty());
 }
+
+#[tokio::test]
+async fn unsaved_gateways_only_appear_while_their_exact_connection_is_selected() {
+    if !in_isolated_profile() {
+        return;
+    }
+    let (mut app, _) = local();
+    let conn = saved(&mut app, "http://127.0.0.1:1", "Office");
+    let root = app.library.as_ref().unwrap().root().to_owned();
+    app.connections.config.registry.gateways.clear();
+    assert!(Owner::remote(&app, &root, &conn).is_none());
+    app.chat.connection = Some(conn.clone());
+    let owner = Owner::remote(&app, &root, &conn).unwrap();
+    assert_eq!(owner.label, "Selected gateway");
+    assert!(owner.selected(&app));
+    app.chat.connection = None;
+    assert!(Owner::remote(&app, &root, &conn).is_none());
+}
+
+#[tokio::test]
+async fn an_attachment_in_flight_blocks_opening_another_chat() {
+    if !in_isolated_profile() {
+        return;
+    }
+    let (mut app, row) = local();
+    let owner = local_list(&mut app, vec![row.clone()]);
+    app.draft_files.pending = 1;
+    let _ = app.machine_event(Event::Open(owner.clone(), row.id.clone()));
+    assert!(app.show_machine_chats());
+    app.draft_files.pending = 0;
+    let _ = app.machine_event(Event::Open(owner, row.id.clone()));
+    assert!(!app.show_machine_chats());
+    assert_eq!(app.current.as_ref().unwrap().id, row.id);
+}
