@@ -168,6 +168,24 @@ Follow a run by polling with the returned `latest_seq` as the next `last_sequenc
 
 The mounted listener selects the profile. Each request uses the existing full-profile HTTP credentials for that listener. Replaying a submission against the same session preserves its admission ID. A stale approval or clarification returns HTTP 409 and the native error reason. During drain, new work receives HTTP 503 and pending decisions remain available through their original run addresses.
 
+### OpenAI-compatible routes
+
+Stock Hermes deployments that point an OpenAI-compatible frontend at this gateway can use the profile listener's `/v1` routes. They share the listener, loopback/TLS posture, and full-profile credentials with the routes above: send the gateway token (or deployment token) as `Authorization: Bearer …`. Teams member identities are refused, because these routes run unattended profile turns. Errors use the OpenAI envelope `{"error":{"message","type","param","code"}}`.
+
+| Request | Result |
+| --- | --- |
+| `GET /v1/models` | Lists the profile's configured model only. No provider catalog is fetched. |
+| `GET /v1/models/{model}` | The same one model object, or `404` with code `model_not_found`. |
+| `POST /v1/chat/completions` | Runs one unattended background turn and returns a non-streaming `chat.completion`. |
+
+`POST /v1/chat/completions` accepts a `messages` array of `system`, `developer`, `user`, and `assistant` text content (strings or text parts). Each request runs through the same background admission as `prompt.background`, with tool approvals and clarifications declined rather than parked. Without an `X-Hermes-Session-Id` header, each request gets a fresh `OpenAI chat` background session: earlier user/assistant pairs are seeded as native history turns, and system texts are prepended to the final prompt because background admission has no ephemeral system-prompt channel. With `X-Hermes-Session-Id`, the named existing session is continued instead (its stored history is used, and only the body's last user message is submitted); the response echoes the session ID in the same header. The response `usage` block sums the token counts the provider reported for that turn; when the provider reports nothing, the block is omitted rather than zeroed.
+
+Subset limits of this first slice, each refused with an OpenAI-shaped `400` instead of being silently ignored or faked:
+
+- Streaming: `stream: true` is refused with code `streaming_unsupported`. There is no SSE writer yet.
+- Client-provided `tools` or `tool_choice`, assistant tool-call history, and non-text content parts are refused.
+- `n` values other than `1` are refused. Sampling parameters such as `temperature` and `max_tokens` are accepted but ignored; the profile's generation options apply.
+
 ### Mercury OAuth clients
 
 The selected gateway advertises `mercury_oauth` in `GET /api/status`. Desktop opens a loopback callback and sends `POST /auth/mercury/start` with `redirect_uri`, a random `state`, and the base64url S256 `code_challenge`. Open its `authorization_url` in the system browser and confirm the returned state. Send the returned provider code, matching `state`, `request` from the start response, and `code_verifier` to `POST /auth/mercury/token`. Add `enroll_owner: true` only for local enrollment and authenticate both requests with the existing private local owner credential. Private authenticated status also returns `oauth_owner_enrolled`.

@@ -897,10 +897,15 @@ impl Shared {
     }
 
     pub(crate) async fn submit_background(self: &Arc<Self>, session: Arc<LiveSession>, text: String, submission_id: String, unattended: bool, model_route_pinned: bool) -> RpcResult {
-        if text.trim().is_empty() || text.len() > MAX_PROMPT_BYTES || submission_id.is_empty() || submission_id.len() > 256 {
+        self.submit_background_attachments(session, text, Vec::new(), submission_id, unattended, model_route_pinned).await
+    }
+
+    pub(crate) async fn submit_background_attachments(self: &Arc<Self>, session: Arc<LiveSession>, text: String, attachments: Vec<Attachment>, submission_id: String, unattended: bool, model_route_pinned: bool) -> RpcResult {
+        if (text.trim().is_empty() && attachments.is_empty()) || text.len() > MAX_PROMPT_BYTES || submission_id.is_empty() || submission_id.len() > 256 {
             return Err(RpcError::invalid("Invalid background submission"));
         }
-        self.admit(session, text, Vec::new(), Some(submission_id), true, AdmissionOrigin::Background { unattended, model_route_pinned }, None).await
+        Attachment::validate_set(&attachments).map_err(|e| RpcError::invalid(e.to_string()))?;
+        self.admit(session, text, attachments, Some(submission_id), true, AdmissionOrigin::Background { unattended, model_route_pinned }, None).await
     }
 
     pub(super) async fn submit_loop(
