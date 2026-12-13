@@ -236,13 +236,13 @@ fn serialize_card(raw: &Value) -> Value {
         "last4": last4,
         "masked": masked,
         "display": display,
-        "resolved_via": opt_string(&raw["resolvedVia"]),
+        "resolved_via": capped_portal_text(opt_string(&raw["resolvedVia"]), 64),
     })
 }
 
 fn serialize_payment_method(raw: &Value) -> Value {
     let kind = raw["kind"].as_str().unwrap_or_default();
-    let resolved_via = opt_string(&raw["resolvedVia"]);
+    let resolved_via = capped_portal_text(opt_string(&raw["resolvedVia"]), 64);
     if kind == "card"
         && opt_string(&raw["brand"]).is_some_and(|brand| !brand.is_empty())
         && opt_string(&raw["last4"]).is_some_and(|last4| valid_last4(&last4))
@@ -263,7 +263,7 @@ fn serialize_payment_method(raw: &Value) -> Value {
     } else {
         json!({
             "kind": "unknown",
-            "raw_kind": raw["kind"].as_str(),
+            "raw_kind": capped_portal_text(raw["kind"].as_str().map(str::to_owned), 64),
             "resolved_via": resolved_via,
         })
     }
@@ -292,7 +292,7 @@ fn serialize_auto_reload(raw: &Value) -> Value {
             {
                 json!({
                     "kind": "distinct",
-                    "payment_method_id": opt_string(&card["paymentMethodId"]),
+                    "payment_method_id": capped_portal_text(opt_string(&card["paymentMethodId"]), 64),
                     "brand": capped_portal_text(opt_string(&card["brand"]), 64),
                     "last4": opt_string(&card["last4"]),
                 })

@@ -178,9 +178,7 @@ impl HandoffQueue {
 
     fn load(&self) -> Result<HandoffFile, RpcError> {
         match std::fs::read_to_string(self.data_path()) {
-            Ok(raw) if raw.trim().is_empty() => {
-                Err(RpcError::internal("Handoff queue file is empty"))
-            }
+            Ok(raw) if raw.trim().is_empty() => Ok(HandoffFile::default()),
             Ok(raw) => {
                 let mut file: HandoffFile =
                     serde_json::from_str(&raw).map_err(RpcError::internal)?;
@@ -724,14 +722,15 @@ impl Shared {
         let session_id = self.handoff_resolve_session(&target).await?;
         let now = chrono::Utc::now().timestamp();
         let (record, _fresh) = self.queue().enqueue(&session_id, &platform, now)?;
-        // `queued` claims staging, not delivery: a claimed record, or a
-        // pending record an earlier attempt already staged, is queued.
-        // A fresh record, and a pending record whose staging never
-        // landed (crash between persist and staging), (re)attempt
-        // staging now; failure settles the record failed with the
-        // staging error, and an abort (watcher fail or re-queue won
-        // the race) keeps that newer state.
-        let queued = if record.state == HANDOFF_RUNNING || record.staged {
+        // `queued` claims staging, not delivery: only a record an
+        // earlier attempt already staged is queued. A claimed but
+        // unstaged record (watcher won the race before staging
+        // landed) is not queued either. A fresh record, and a pending
+        // record whose staging never landed (crash between persist
+        // and staging), (re)attempt staging now; failure settles the
+        // record failed with the staging error, and an abort (watcher
+        // fail or re-queue won the race) keeps that newer state.
+        let queued = if record.staged {
             true
         } else if record.state == HANDOFF_PENDING {
             match self.handoff_stage_delivery(&record).await? {

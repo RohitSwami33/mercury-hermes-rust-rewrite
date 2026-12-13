@@ -1041,13 +1041,15 @@ impl Shared {
             Some(aspect) => format!("{prompt} (aspect ratio: {aspect})"),
             None => prompt.to_owned(),
         };
-        // The substrate streams remote bytes under a hard cap: the
-        // caller's `max_bytes`, floored at the substrate attachment
-        // maximum so a just-over-cap image still comes back for the
-        // shape decision below. Excess over the cap is a substrate
+        // The substrate streams remote bytes under a hard cap fixed at
+        // the substrate attachment maximum: the caller's `max_bytes`
+        // never raises it (a huge caller value must not turn into an
+        // unbounded buffer), and it only governs the shape decision
+        // below — whether inline bytes come back or the link alone
+        // answers. Excess over the substrate cap is a substrate
         // error, mapped to the fixed failure text like every other
         // provider failure (no URL or provider body echoes).
-        let cap = max_bytes.max(mercury_engine::MAX_ATTACHMENT_BYTES);
+        let cap = mercury_engine::MAX_ATTACHMENT_BYTES;
         let linked = mercury_engine::petgen::generate_image_linked_capped(
             &config,
             &config.model,

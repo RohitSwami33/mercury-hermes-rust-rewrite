@@ -699,8 +699,11 @@ impl Shared {
                             }));
                         }
                     }
+                    let any_failed = outcomes.iter().any(|outcome| {
+                        matches!(outcome, plugins::updates::Outcome::Failed { .. })
+                    });
                     Ok(json!({
-                        "ok": true,
+                        "ok": !any_failed,
                         "catalog_error": Value::Null,
                         "checked_at": checked_at,
                         "results": results,

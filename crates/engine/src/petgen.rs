@@ -99,7 +99,11 @@ pub async fn generate_image_linked_capped(config: &Config, model: &str, prompt: 
     if !config.api_key.trim().is_empty() { request = request.bearer_auth(config.api_key.trim()); }
     let response = request.send().await.context("Could not reach the image model")?;
     let status = response.status();
-    let body: Value = response.json().await.unwrap_or(Value::Null);
+    let body: Value = match read_capped_json(response, cap).await {
+        Ok(value) => value,
+        Err(error) if status.is_success() => return Err(error),
+        Err(_) => Value::Null,
+    };
     if !status.is_success() {
         let detail = body.pointer("/error/message").and_then(Value::as_str).map(str::to_owned).unwrap_or_else(|| body.to_string().chars().take(300).collect());
         bail!("The image model refused the request (HTTP {status}): {detail}");
@@ -115,6 +119,25 @@ pub async fn generate_image_linked_capped(config: &Config, model: &str, prompt: 
     }
     ensure!(url.starts_with("https://"), "The image model returned an unusable image link");
     Ok((Some(url.to_owned()), download_image_capped(&client, url, cap).await?))
+}
+
+/// Read one provider JSON body under a hard cap instead of buffering
+/// it whole: an inline base64 image can legitimately reach about 4/3
+/// of the image cap plus envelope, so the body bound is twice the
+/// image cap plus 1 MiB of slack. Oversize refuses with
+/// [`IMAGE_TOO_LARGE_MESSAGE`]; unparseable bodies read as
+/// `Value::Null`, matching the previous whole-body parse fallback.
+async fn read_capped_json(mut response: reqwest::Response, cap: u64) -> Result<Value> {
+    let limit = cap.saturating_mul(2).saturating_add(1024 * 1024);
+    if response.content_length().is_some_and(|len| len > limit) {
+        bail!(IMAGE_TOO_LARGE_MESSAGE);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(bytes.len() as u64 + chunk.len() as u64 <= limit, IMAGE_TOO_LARGE_MESSAGE);
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(serde_json::from_slice(&bytes).unwrap_or(Value::Null))
 }
 
 /// Stream one remote image with a hard cap: the announced length (when

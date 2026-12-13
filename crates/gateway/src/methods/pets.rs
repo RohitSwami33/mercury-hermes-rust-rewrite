@@ -51,7 +51,16 @@ pub(super) fn pet_sheet_ext(bytes: &[u8]) -> Option<&'static str> {
 /// blocking thread (callers invoke it inside `blocking(...)`): image
 /// decoding is CPU work that must not occupy the async runtime.
 fn pet_sheet_dimensions(bytes: &[u8]) -> anyhow::Result<(u32, u32)> {
-    let decoded = image::load_from_memory(bytes)
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16384);
+    limits.max_image_height = Some(16384);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| anyhow::anyhow!("The sprite sheet could not be read"))?;
+    reader.limits(limits);
+    let decoded = reader
+        .decode()
         .map_err(|_| anyhow::anyhow!("The sprite sheet could not be read"))?;
     let (width, height) = (decoded.width(), decoded.height());
     if width < mercury_engine::pet::FRAME_W || height < mercury_engine::pet::FRAME_H {
@@ -239,7 +248,7 @@ impl Shared {
         let _profile = optional_string(params, "profile")?;
         let slug = required_string(params, "slug")?.trim().to_owned();
         if !mercury_engine::pet::slug_valid(&slug) {
-            return Err(RpcError::invalid(format!("invalid pet slug '{slug}'")));
+            return Err(RpcError::invalid("invalid pet slug"));
         }
         let root = self.library.root().to_path_buf();
 

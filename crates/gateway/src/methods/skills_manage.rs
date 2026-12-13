@@ -340,7 +340,7 @@ impl Shared {
                 let entry_name = entry.name.clone();
                 let status = skill_catalog::install(&root, &entry_id)
                     .await
-                    .map_err(|error| RpcError::invalid(format!("{error:#}")))?;
+                    .map_err(|_| RpcError::invalid("Skill install failed"))?;
                 if !status.installed.contains(&entry_id) {
                     return Err(RpcError::internal(
                         "Skill install did not record the skill",

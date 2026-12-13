@@ -770,14 +770,15 @@ pub fn merge_config(root: &Path, name: &str, values: &serde_json::Map<String, Va
     crate::profile_home::ensure_live(root, expected)?;
     let schema = config_schema(root, name);
     let validated = validate_config(&schema, values)?;
-    let secret_keys: std::collections::BTreeSet<&str> = schema
+    let secret_keys: std::collections::BTreeSet<String> = schema
         .iter()
         .filter(|field| field.secret)
-        .map(|field| field.key.as_str())
+        .map(|field| field.key.trim().to_ascii_lowercase())
         .collect();
     let mut merged = saved_config(root, name);
     for (key, value) in validated {
-        if !secret_keys.contains(key.as_str()) {
+        let normalized = key.trim().to_ascii_lowercase();
+        if !secret_keys.contains(&normalized) {
             merged.insert(key, value);
         }
     }

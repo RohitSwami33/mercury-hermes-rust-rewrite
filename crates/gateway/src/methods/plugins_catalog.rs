@@ -39,7 +39,7 @@ impl Shared {
         let _profile = optional_string(params, "profile")?;
         let name = required_string(params, "name")?.trim();
         let root = self.library.root().to_path_buf();
-        let catalog = plugins::updates::catalog(&root);
+        let catalog = blocking(move || Ok(plugins::updates::catalog(&root))).await?;
         Ok(catalog_lookup_value(&catalog, name))
     }
 }
