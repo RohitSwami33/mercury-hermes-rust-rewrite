@@ -6,6 +6,7 @@ use std::{cell::RefCell, rc::Rc};
 struct OutputLog {
     playing: bool,
     messages: Vec<String>,
+    outputs: Vec<devices::Choice>,
     stops: usize,
     polls: usize,
     failed: bool,
@@ -14,8 +15,9 @@ struct OutputLog {
 #[derive(Clone, Default)]
 struct Fake(Rc<RefCell<OutputLog>>);
 impl Sink for Fake {
-    fn play(&self, body: &str, _: &Preferences) -> Result<(), String> {
+    fn play(&self, body: &str, _: &Preferences, output: &devices::Choice) -> Result<(), String> {
         let mut log = self.0.borrow_mut();
+        log.outputs.push(output.clone());
         log.playing = true;
         log.messages.push(body.into());
         Ok(())
@@ -72,6 +74,32 @@ fn fixture() -> (Mercury, Fake) {
     let fake = Fake::default();
     app.voice.output = Some(Box::new(fake.clone()));
     (app, fake)
+}
+
+#[test]
+fn changing_speakers_stops_the_old_sink_and_routes_the_next_message() {
+    isolated_ui_test(|| {
+        let (mut app, fake) = fixture();
+        let select = |name: &str| {
+            Action::Devices(devices::Change::Output(devices::Choice::Named(name.into())))
+        };
+        let _ = app.voice_update(select("Laptop"));
+        let _ = app.read_finished_reply();
+        let epoch = app.voice.speech_epoch;
+        let _ = app.voice_update(select("Headset"));
+        assert_eq!(fake.0.borrow().stops, 1);
+        let _ = app.voice_update(Action::Speak("manual".into(), "Here".into()));
+        let _ = app.voice_update(Action::PollSpeech(epoch));
+        let log = fake.0.borrow();
+        assert_eq!(
+            log.outputs,
+            [
+                devices::Choice::Named("Laptop".into()),
+                devices::Choice::Named("Headset".into())
+            ]
+        );
+        assert!(log.playing && log.polls == 0);
+    });
 }
 
 #[test]

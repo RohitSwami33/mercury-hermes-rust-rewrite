@@ -24,6 +24,14 @@ The recognizer works in memory. Only the model files are downloaded. Audio is no
 
 Turn off **Read replies aloud** to stop automatic playback and clear a reply waiting for dictation to finish. The read button on an individual message remains available. **Stop speaking** cancels the current and queued audio. In a voice conversation, starting another spoken turn interrupts the previous reply. Switching chats or signing out ends playback.
 
+## Choose audio devices
+
+Open **Voice & Audio** and choose **Refresh devices**. Choose **System default** to follow the operating system, or select a microphone by name. Dictation, conversations and wake listening use the same input. The active input and sample rate appear while listening. Selections are saved on this computer outside profile settings.
+
+If the microphone is missing or several inputs share its name, recording stops. Reconnect or rename the device, refresh the list, and select a unique input. Changing the microphone turns off wake listening. Enable it again when ready.
+
+On Linux you can also select a speaker. Mercury routes local eSpeak audio to the selected output. On macOS and Windows the system speech service manages the speaker. Use the operating system sound settings to switch it.
+
 ## Offline setup
 
 You can preinstall the three pinned files below under `speech-models/whisper-base-q8` in the active profile data directory, or set `MERCURY_NATIVE_VOICE_MODEL` to a directory containing them. Rename the downloaded weights file to `model.gguf`. Mercury verifies all three checksums before loading them.

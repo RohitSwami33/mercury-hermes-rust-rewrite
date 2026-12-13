@@ -11,14 +11,32 @@ use system::Output;
 mod tests;
 
 pub(super) trait Sink {
-    fn play(&self, body: &str, preferences: &Preferences) -> Result<(), String>;
+    fn play(
+        &self,
+        body: &str,
+        preferences: &Preferences,
+        output: &devices::Choice,
+    ) -> Result<(), String>;
     fn busy(&self) -> Result<bool, String>;
     fn stop(&self);
 }
 
 impl Sink for Output {
-    fn play(&self, body: &str, preferences: &Preferences) -> Result<(), String> {
-        self.speak(body, preferences)
+    fn play(
+        &self,
+        body: &str,
+        preferences: &Preferences,
+        output: &devices::Choice,
+    ) -> Result<(), String> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            if !matches!(output, devices::Choice::Default) {
+                return Err("Speech uses the system-managed speaker on this platform.".into());
+            }
+            self.speak(body, preferences)
+        }
+        #[cfg(target_os = "linux")]
+        self.speak(body, preferences, output)
     }
 
     fn busy(&self) -> Result<bool, String> {
@@ -153,7 +171,14 @@ impl Mercury {
             .voice
             .output
             .get_or_insert_with(|| Box::new(Output::new()));
-        match output.play(&body, &self.voice.preferences) {
+        let route = match self.voice.devices.output() {
+            Ok(route) => route,
+            Err(reason) => {
+                self.voice.error = Some(reason.into());
+                return Task::none();
+            }
+        };
+        match output.play(&body, &self.voice.preferences, route) {
             Ok(()) => {
                 self.voice.speaking = Some(id);
                 self.voice.speech_owner = Some(owner);

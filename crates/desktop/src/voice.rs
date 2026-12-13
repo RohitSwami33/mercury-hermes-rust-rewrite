@@ -15,6 +15,7 @@ mod system;
 mod recorder;
 mod wake;
 mod playback;
+mod devices;
 use playback::{Origin, PendingSpeech};
 #[cfg(test)]
 mod dictation_tests;
@@ -31,6 +32,7 @@ const fn platform_dictation_unavailable() -> Option<&'static str> {
 
 #[derive(Clone)]
 pub(super) enum Action {
+    Devices(devices::Change),
     Record,
     StopRecord,
     CancelRecord,
@@ -55,7 +57,7 @@ pub(super) enum Action {
     /// Start (or restart) listening for the wake word when idle.
     WakeArm,
     #[cfg(target_os = "macos")]
-    CheckWakeStream(u64),
+    CheckInputStream(u64),
 }
 impl std::fmt::Debug for Action {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -69,6 +71,7 @@ pub(super) enum Signal {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     MicrophonePermission(bool),
     Transcript(String, bool),
+    InputOpened(String, u32),
     InputFailure(String),
     Failure(String),
 }
@@ -128,6 +131,7 @@ impl Preferences {
 }
 
 pub(super) struct State {
+    devices: devices::Devices,
     pub preferences: Preferences,
     #[cfg(not(target_os = "macos"))]
     wake_phrase_draft: String,
@@ -168,6 +172,7 @@ impl Default for State {
     fn default() -> Self {
         let (sender, receiver) = async_channel::unbounded();
         Self {
+            devices: devices::Devices::default(),
             preferences: Preferences::default(),
             #[cfg(not(target_os = "macos"))]
             wake_phrase_draft: default_wake_phrase(),
@@ -203,6 +208,7 @@ impl Default for State {
 impl State {
     pub fn open() -> Self {
         let mut state = Self::default();
+        state.devices = devices::Devices::open();
         if let Ok(dir) = Session::default_dir() {
             match std::fs::read(dir.join("voice-settings.json")) {
                 Ok(bytes) => match serde_json::from_slice::<Preferences>(&bytes) {
@@ -270,10 +276,13 @@ impl State {
         self.conversation = false;
     }
     pub fn dictation_unavailable(&self) -> Option<&'static str> {
-        (self.dictation_check)()
+        self.devices.input().err().or_else(|| (self.dictation_check)())
     }
 
     pub fn speech_unavailable(&self) -> Option<&'static str> {
+        if let Err(reason) = self.devices.output() {
+            return Some(reason);
+        }
         if !self.voices.is_empty() {
             return None;
         }
@@ -299,6 +308,7 @@ impl State {
 impl Mercury {
     pub(super) fn voice_update(&mut self, action: Action) -> Task<Message> {
         match action {
+            Action::Devices(change) => self.change_device(change),
             Action::Record => {
                 if self.voice.wake_listening && !self.voice.conversation {
                     self.voice.cancel_input();
@@ -348,6 +358,10 @@ impl Mercury {
     }
     #[cfg(not(target_os = "macos"))]
     fn start_local_recording(&mut self, mode: recorder::Mode, epoch: u64) {
+        let device = match self.voice.devices.input() {
+            Ok(device) => device.clone(),
+            Err(reason) => { self.input_failed(reason.into()); return; }
+        };
         let data = match Session::default_dir() {
             Ok(data) => data,
             Err(error) => { self.voice.error = Some(error.to_string()); return; }
@@ -358,6 +372,7 @@ impl Mercury {
         self.voice.error = None;
         self.voice.input = Some(recorder::Recording::start(
             data, self.voice.speech.clone(), self.voice.preferences.locale.clone(), mode, epoch, self.voice.sender.clone(), self.voice.microphone,
+            device,
         ));
         self.voice.recording = mode != recorder::Mode::Wake;
         self.voice.wake_listening = mode == recorder::Mode::Wake;
@@ -395,11 +410,16 @@ impl Mercury {
                 }
             }
             #[cfg(target_os = "macos")]
-            Action::CheckWakeStream(epoch) if self.voice.wake_listening && epoch == self.voice.epoch => {
+            Action::CheckInputStream(epoch) if self.voice.recording && epoch == self.voice.epoch => {
                 if self.voice.input.as_ref().is_some_and(mac::Recording::active) {
                     return wake::check_stream(epoch);
                 }
                 self.input_failed("The microphone disconnected.".into());
+            }
+            #[cfg(target_os = "macos")]
+            Action::Signal(epoch, Signal::Transcript(_, _)) if epoch == self.voice.epoch
+                && self.voice.recording && self.voice.input.as_ref().is_some_and(|input| !input.on_selected_device()) => {
+                self.input_failed("The selected microphone disconnected.".into());
             }
             Action::Signal(epoch, Signal::Transcript(text, final_result)) if epoch == self.voice.epoch && self.voice.wake_listening => {
                 #[cfg(not(target_os = "macos"))]
@@ -453,6 +473,9 @@ impl Mercury {
                 self.voice.wake_retry_after = Some(std::time::Instant::now() + Duration::from_secs(30));
             }
             Action::Signal(epoch, signal) if epoch == self.voice.epoch => match signal {
+                Signal::InputOpened(name, rate) if self.voice.recording || self.voice.wake_listening => {
+                    self.voice.devices.active_input = Some(format!("{name} · {rate} Hz"));
+                }
                 Signal::InputFailure(error) => self.input_failed(error),
                 Signal::SpeechPermission(true) if self.voice.authorizing => {
                     #[cfg(target_os = "macos")]
@@ -470,15 +493,17 @@ impl Mercury {
                     {
                         match mac::Recording::start(
                             &self.voice.preferences.locale,
+                            match self.voice.devices.input() {
+                                Ok(device) => device,
+                                Err(reason) => { self.input_failed(reason.into()); return Task::none(); }
+                            },
                             epoch,
                             self.voice.sender.clone(),
                         ) {
                             Ok(input) => {
                                 self.voice.input = Some(input);
                                 self.voice.recording = true;
-                                if self.voice.wake_listening {
-                                    return wake::check_stream(epoch);
-                                }
+                                return wake::check_stream(epoch);
                             }
                             Err(signal) => return self.voice_update(Action::Signal(epoch, signal)),
                         }
@@ -612,6 +637,7 @@ impl Mercury {
         Task::none()
     }
     fn finish_dictation(&mut self) {
+        self.voice.devices.active_input = None;
         let text = std::mem::take(&mut self.voice.transcript);
         self.voice.epoch = self.voice.epoch.wrapping_add(1);
         self.voice.recording = false;
@@ -644,6 +670,7 @@ impl Mercury {
 pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark);
     let mut body = column![
+        devices::view(app),
         super::settings::section_title("Dictation", app.dark)
     ]
     .spacing(12);
@@ -742,6 +769,7 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
 
 #[cfg(target_os = "macos")]
 mod mac {
+    use super::devices::{Choice, apple};
     use super::{Preferences, Signal, Voice};
     use block2::RcBlock;
     use objc2_foundation::{NSBundle, NSError, NSLocale, NSString};
@@ -838,10 +866,11 @@ mod mac {
         input: Retained<AVAudioInputNode>,
         request: Retained<SFSpeechAudioBufferRecognitionRequest>,
         task: Retained<SFSpeechRecognitionTask>,
+        device: Option<u32>,
         tapped: bool,
     }
     impl Recording {
-        pub fn start(language: &str, epoch: u64, sender: Sender) -> Result<Self, Signal> {
+        pub fn start(language: &str, device: &Choice, epoch: u64, sender: Sender) -> Result<Self, Signal> {
             unsafe {
                 let recognizer = if language.trim().is_empty() {
                     SFSpeechRecognizer::init(SFSpeechRecognizer::alloc())
@@ -862,6 +891,14 @@ mod mac {
                 let request = SFSpeechAudioBufferRecognitionRequest::new();
                 request.setRequiresOnDeviceRecognition(true);
                 request.setShouldReportPartialResults(true);
+                let engine = AVAudioEngine::new();
+                let input = engine.inputNode();
+                let (device, name) = apple::route(&input, device).map_err(Signal::InputFailure)?;
+                let format = input.outputFormatForBus(0);
+                if format.channelCount() == 0 || format.sampleRate() <= 0.0 {
+                    return Err(Signal::InputFailure("No usable microphone input is available.".into()));
+                }
+                let opened = sender.clone();
                 let results = RcBlock::new(
                     move |result: *mut SFSpeechRecognitionResult, error: *mut NSError| {
                         if let Some(result) = result.as_ref() {
@@ -881,13 +918,6 @@ mod mac {
                     },
                 );
                 let task = recognizer.recognitionTaskWithRequest_resultHandler(&request, &results);
-                let engine = AVAudioEngine::new();
-                let input = engine.inputNode();
-                let format = input.outputFormatForBus(0);
-                if format.channelCount() == 0 || format.sampleRate() <= 0.0 {
-                    task.cancel();
-                    return Err(Signal::InputFailure("No usable microphone input is available.".into()));
-                }
                 let append = request.clone();
                 let tap = RcBlock::new(
                     move |buffer: NonNull<AVAudioPCMBuffer>, _: NonNull<AVAudioTime>| {
@@ -906,6 +936,7 @@ mod mac {
                     input,
                     request,
                     task,
+                    device,
                     tapped: true,
                 };
                 recording.engine.prepare();
@@ -913,11 +944,18 @@ mod mac {
                     recording.finish();
                     return Err(Signal::InputFailure(error.localizedDescription().to_string()));
                 }
+                if !recording.active() {
+                    return Err(Signal::InputFailure("The selected microphone disconnected.".into()));
+                }
+                let _ = opened.try_send((epoch, Signal::InputOpened(name, format.sampleRate() as u32)));
                 Ok(recording)
             }
         }
         pub fn active(&self) -> bool {
-            unsafe { self.engine.isRunning() }
+            (unsafe { self.engine.isRunning() }) && self.on_selected_device()
+        }
+        pub fn on_selected_device(&self) -> bool {
+            self.device.is_none_or(|id| apple::current(&self.input) == Some(id))
         }
         pub fn finish(&mut self) {
             unsafe {

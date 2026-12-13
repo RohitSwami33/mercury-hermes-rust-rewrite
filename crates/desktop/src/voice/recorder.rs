@@ -1,6 +1,9 @@
 //! Microphone recording for platforms without a native dictation service. The recording is
 //! transcribed on this computer and then discarded.
-use super::Signal;
+use super::{
+    Signal,
+    devices::{Choice, endpoints},
+};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use mercury_engine::transcribe::Speech;
 use std::{
@@ -34,19 +37,23 @@ pub(super) enum Mode {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Microphone(fn(Mode, Arc<Mutex<Captured>>) -> Result<InputStream, String>);
+pub(super) struct Microphone(
+    fn(Mode, Arc<Mutex<Captured>>, &Choice) -> Result<InputStream, String>,
+);
 
 pub(super) const SYSTEM_MICROPHONE: Microphone = Microphone(open_input);
 
 #[cfg(test)]
-pub(super) const SILENT_MICROPHONE: Microphone = Microphone(|_, _| {
+pub(super) const SILENT_MICROPHONE: Microphone = Microphone(|_, _, _| {
     Ok(InputStream {
+        name: "Test".into(),
         rate: RATE,
         _stream: None,
     })
 });
 
 struct InputStream {
+    name: String,
     rate: u32,
     _stream: Option<cpal::Stream>,
 }
@@ -60,6 +67,7 @@ impl Recording {
         epoch: u64,
         sender: async_channel::Sender<(u64, Signal)>,
         microphone: Microphone,
+        device: Choice,
     ) -> Self {
         let (stop, discard) = (Arc::new(AtomicBool::new(false)), CancellationToken::new());
         let recording = Self {
@@ -67,22 +75,23 @@ impl Recording {
             discard: discard.clone(),
         };
         std::thread::spawn(move || {
-            let result = record(&stop, mode, microphone)
-                .map_err(Signal::InputFailure)
-                .and_then(|samples| {
-                    let Some((samples, locale)) =
-                        transcription_input(samples, locale, mode, &discard)
-                    else {
-                        return Ok(String::new());
-                    };
-                    let runtime = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .map_err(|e| Signal::Failure(e.to_string()))?;
-                    runtime
-                        .block_on(speech.transcribe(data, samples, locale, discard.clone()))
-                        .map_err(|e| Signal::Failure(format!("{e:#}")))
-                });
+            let result = record(&stop, mode, microphone, &device, |name, rate| {
+                let _ = sender.try_send((epoch, Signal::InputOpened(name, rate)));
+            })
+            .map_err(Signal::InputFailure)
+            .and_then(|samples| {
+                let Some((samples, locale)) = transcription_input(samples, locale, mode, &discard)
+                else {
+                    return Ok(String::new());
+                };
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| Signal::Failure(e.to_string()))?;
+                runtime
+                    .block_on(speech.transcribe(data, samples, locale, discard.clone()))
+                    .map_err(|e| Signal::Failure(format!("{e:#}")))
+            });
             if !discard.is_cancelled() {
                 let signal = match result {
                     Ok(text) => Signal::Transcript(text, true),
@@ -135,9 +144,16 @@ fn wake_sample_rate(mode: Mode, rate: u32) -> Option<usize> {
     (mode == Mode::Wake).then_some(rate as usize)
 }
 
-fn record(stop: &AtomicBool, mode: Mode, microphone: Microphone) -> Result<Vec<i16>, String> {
+fn record(
+    stop: &AtomicBool,
+    mode: Mode,
+    microphone: Microphone,
+    device: &Choice,
+    opened: impl FnOnce(String, u32),
+) -> Result<Vec<i16>, String> {
     let captured = Arc::new(Mutex::new(Captured::default()));
-    let stream = (microphone.0)(mode, captured.clone())?;
+    let stream = (microphone.0)(mode, captured.clone(), device)?;
+    opened(stream.name.clone(), stream.rate);
     let started = Instant::now();
     while !stop.load(Ordering::Acquire) && started.elapsed() < MAX {
         std::thread::sleep(Duration::from_millis(50));
@@ -162,10 +178,18 @@ fn record(stop: &AtomicBool, mode: Mode, microphone: Microphone) -> Result<Vec<i
     Ok(captured_pcm(&state, rate, mode, started.elapsed()))
 }
 
-fn open_input(mode: Mode, captured: Arc<Mutex<Captured>>) -> Result<InputStream, String> {
-    let device = cpal::default_host()
-        .default_input_device()
-        .ok_or("No microphone was found.")?;
+fn open_input(
+    mode: Mode,
+    captured: Arc<Mutex<Captured>>,
+    selected: &Choice,
+) -> Result<InputStream, String> {
+    let host = cpal::default_host();
+    let device = selected.resolve(
+        "microphone",
+        || host.default_input_device(),
+        || endpoints(host.input_devices()),
+    )?;
+    let name = device.name().unwrap_or_else(|_| selected.to_string());
     let config = device
         .default_input_config()
         .map_err(|error| format!("The microphone could not be opened: {error}"))?;
@@ -221,6 +245,7 @@ fn open_input(mode: Mode, captured: Arc<Mutex<Captured>>) -> Result<InputStream,
         .play()
         .map_err(|error| format!("The microphone could not be started: {error}"))?;
     Ok(InputStream {
+        name,
         rate,
         _stream: Some(stream),
     })
@@ -336,20 +361,73 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_local_capture_mode_uses_the_resolved_device_and_its_own_rate() {
+        let microphone = Microphone(|_, _, device| {
+            let (name, rate) = device.resolve(
+                "microphone",
+                || Some(("Laptop", 44_100)),
+                || {
+                    Ok(vec![
+                        ("Laptop".into(), ("Laptop", 44_100)),
+                        ("Headset".into(), ("Headset", 48_000)),
+                    ])
+                },
+            )?;
+            Ok(InputStream {
+                name: name.into(),
+                rate,
+                _stream: None,
+            })
+        });
+        let stop = AtomicBool::new(true);
+        for mode in [Mode::Wake, Mode::Dictation, Mode::Conversation] {
+            for (choice, expected) in [
+                (Choice::Named("Headset".into()), ("Headset".into(), 48_000)),
+                (Choice::Default, ("Laptop".into(), 44_100)),
+            ] {
+                let mut opened = None;
+                record(&stop, mode, microphone, &choice, |name, rate| {
+                    opened = Some((name, rate))
+                })
+                .unwrap();
+                assert_eq!(opened, Some(expected));
+            }
+            assert!(
+                record(
+                    &stop,
+                    mode,
+                    microphone,
+                    &Choice::Named("Missing".into()),
+                    |_, _| panic!()
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn completed_capture_resamples_the_microphone_input() {
-        let microphone = Microphone(|mode, captured| {
+        let microphone = Microphone(|mode, captured, _| {
             assert!(mode == Mode::Dictation);
             let mut captured = captured.lock().unwrap();
             add(&mut captured, &[0.25, -0.5], None);
             captured.failure = Some("fixture device disconnected during stop".into());
             Ok(InputStream {
+                name: "Test".into(),
                 rate: 8_000,
                 _stream: None,
             })
         });
         let stop = AtomicBool::new(true);
         assert_eq!(
-            record(&stop, Mode::Dictation, microphone).unwrap(),
+            record(
+                &stop,
+                Mode::Dictation,
+                microphone,
+                &Choice::Default,
+                |_, _| {}
+            )
+            .unwrap(),
             [8191, 8191, -16383, -16383]
         );
     }
@@ -367,7 +445,8 @@ mod tests {
             Mode::Wake,
             42,
             sender,
-            Microphone(|_, _| Err("fixture device unavailable".into())),
+            Microphone(|_, _, _| Err("fixture device unavailable".into())),
+            Choice::Default,
         );
         let (epoch, signal) = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
             .await
@@ -381,15 +460,23 @@ mod tests {
 
     #[test]
     fn a_disconnected_stream_reports_input_failure_even_during_finish() {
-        let removed = Microphone(|_, state| {
+        let removed = Microphone(|_, state, _| {
             state.lock().unwrap().failure = Some("Microphone disconnected".into());
             Ok(InputStream {
+                name: "Test".into(),
                 rate: RATE,
                 _stream: None,
             })
         });
         for stopping in [false, true] {
-            let error = record(&AtomicBool::new(stopping), Mode::Wake, removed).unwrap_err();
+            let error = record(
+                &AtomicBool::new(stopping),
+                Mode::Wake,
+                removed,
+                &Choice::Default,
+                |_, _| {},
+            )
+            .unwrap_err();
             assert_eq!(error, "Microphone disconnected");
         }
     }

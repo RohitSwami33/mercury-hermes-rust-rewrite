@@ -123,14 +123,23 @@ pub(super) fn voices() -> Vec<Voice> {
 
 pub(super) struct Output {
     child: RefCell<Option<Child>>,
+    #[cfg(target_os = "linux")]
+    route: RefCell<Option<super::devices::speaker::Route>>,
 }
 impl Output {
     pub(super) fn new() -> Self {
         Self {
             child: RefCell::new(None),
+            #[cfg(target_os = "linux")]
+            route: RefCell::new(None),
         }
     }
-    pub(super) fn speak(&self, text: &str, preferences: &Preferences) -> Result<(), String> {
+    pub(super) fn speak(
+        &self,
+        text: &str,
+        preferences: &Preferences,
+        #[cfg(target_os = "linux")] output: &super::devices::Choice,
+    ) -> Result<(), String> {
         self.stop();
         if text.trim().is_empty() {
             return Err("This message has no text to read.".into());
@@ -167,12 +176,34 @@ impl Output {
             let _ = preferences;
             (Command::new(path), text.as_bytes().to_vec())
         };
+        let stdout = Stdio::null();
+        #[cfg(target_os = "linux")]
+        let (stdout, routed) = if matches!(output, super::devices::Choice::Named(_)) {
+            let device = super::devices::speaker::resolve(output)?;
+            command.arg("--stdout");
+            (Stdio::piped(), Some(device))
+        } else {
+            (stdout, None)
+        };
         let mut child = command
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(stdout)
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("Could not start system speech: {e}"))?;
+        #[cfg(target_os = "linux")]
+        if let Some(device) = routed {
+            match super::devices::speaker::Route::start(device, child.stdout.take()) {
+                Ok(route) => {
+                    self.route.replace(Some(route));
+                }
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(error);
+                }
+            }
+        }
         if let Some(mut stdin) = child.stdin.take() {
             std::thread::spawn(move || {
                 let _ = stdin.write_all(&input);
@@ -182,6 +213,14 @@ impl Output {
         Ok(())
     }
     pub(super) fn speaking(&self) -> Result<bool, String> {
+        #[cfg(target_os = "linux")]
+        if let Some(route) = self.route.borrow().as_ref()
+            && route.busy()?
+        {
+            return Ok(true);
+        }
+        #[cfg(target_os = "linux")]
+        self.route.borrow_mut().take();
         let mut current = self.child.borrow_mut();
         let Some(child) = current.as_mut() else {
             return Ok(false);
@@ -206,6 +245,8 @@ impl Output {
         }
     }
     pub(super) fn stop(&self) {
+        #[cfg(target_os = "linux")]
+        self.route.borrow_mut().take();
         if let Some(mut child) = self.child.borrow_mut().take() {
             let _ = child.kill();
             let _ = child.wait();
