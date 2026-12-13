@@ -14,6 +14,8 @@ mod system;
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 mod recorder;
 mod wake;
+mod playback;
+use playback::{Origin, PendingSpeech};
 #[cfg(test)]
 mod dictation_tests;
 #[cfg(test)]
@@ -118,11 +120,6 @@ impl Default for Preferences {
     }
 }
 
-struct PendingSpeech {
-    id: String,
-    body: String,
-    draft: Option<std::path::PathBuf>,
-}
 
 impl Preferences {
     pub(super) fn active_wake_phrase(&self) -> &str {
@@ -162,10 +159,8 @@ pub(super) struct State {
     receiver: async_channel::Receiver<(u64, Signal)>,
     #[cfg(target_os = "macos")]
     input: Option<mac::Recording>,
-    #[cfg(target_os = "macos")]
-    output: Option<mac::Output>,
-    #[cfg(not(target_os = "macos"))]
-    output: Option<system::Output>,
+    output: Option<Box<dyn playback::Sink>>,
+    speech_owner: Option<playback::Owner>,
     #[cfg(not(target_os = "macos"))]
     input: Option<recorder::Recording>,
 }
@@ -201,6 +196,7 @@ impl Default for State {
             receiver,
             input: None,
             output: None,
+            speech_owner: None,
         }
     }
 }
@@ -270,11 +266,8 @@ impl State {
     }
     pub fn stop_all(&mut self) {
         self.cancel_input();
-        if let Some(output) = &self.output {
-            output.stop();
-        }
-        self.speaking = None;
-        self.speech_epoch = self.speech_epoch.wrapping_add(1);
+        self.interrupt_speech();
+        self.conversation = false;
     }
     pub fn dictation_unavailable(&self) -> Option<&'static str> {
         (self.dictation_check)()
@@ -328,11 +321,7 @@ impl Mercury {
                     self.voice.error = Some(reason.into());
                     return Task::none();
                 }
-                if let Some(output) = &self.voice.output {
-                    output.stop();
-                }
-                self.voice.speaking = None;
-                self.voice.speech_epoch = self.voice.speech_epoch.wrapping_add(1);
+                self.voice.interrupt_speech();
                 self.voice.error = None;
                 self.voice.transcript.clear();
                 self.voice.epoch = self.voice.epoch.wrapping_add(1);
@@ -499,6 +488,9 @@ impl Mercury {
                     self.input_failed("Microphone permission was denied. You can allow Mercury in System Settings → Privacy & Security → Microphone.".into());
                 }
                 Signal::Transcript(text, final_result) => {
+                    if self.voice.conversation && !text.trim().is_empty() {
+                        self.voice.stop_automatic_reading();
+                    }
                     self.voice.transcript_revision = self.voice.transcript_revision.wrapping_add(1);
                     self.voice.transcript = text;
                     if final_result {
@@ -548,111 +540,9 @@ impl Mercury {
                 return Task::batch([stop, Task::perform(async { tokio::time::sleep(Duration::from_millis(800)).await; }, |_| Message::Voice(Action::WakeArm))]);
             }
             Action::CancelRecord => self.voice.cancel_input(),
-            Action::Speak(id, body) => {
-                if let Some(reason) = self.voice.speech_unavailable() {
-                    self.voice.error = Some(reason.into());
-                    return Task::none();
-                }
-                // Wake listening yields the microphone to speech; it is not dictation to finish.
-                if self.voice.wake_listening {
-                    self.voice.wake_listening = false;
-                    let _ = self.voice_update(Action::CancelRecord);
-                }
-                if self.voice.recording || self.voice.finishing {
-                    // Windows and Linux deliver no transcript until recording and recognition
-                    // finish. Keep that callback's epoch valid before starting speech output.
-                    self.voice.pending_speech = Some(PendingSpeech {
-                        id,
-                        body,
-                        draft: self.current.as_ref().map(|current| current.directory.clone()),
-                    });
-                    return if self.voice.recording {
-                        self.voice_update(Action::StopRecord)
-                    } else {
-                        Task::none()
-                    };
-                }
-                if self.voice.authorizing {
-                    let _ = self.voice_update(Action::CancelRecord);
-                }
-                self.voice.error = None;
-                self.voice.speech_epoch = self.voice.speech_epoch.wrapping_add(1);
-                #[cfg(target_os = "macos")]
-                {
-                    let output = self.voice.output.get_or_insert_with(mac::Output::new);
-                    match output.speak(&body, &self.voice.preferences) {
-                        Ok(()) => {
-                            self.voice.speaking = Some(id);
-                            let epoch = self.voice.speech_epoch;
-                            return Task::perform(
-                                async {
-                                    tokio::time::sleep(Duration::from_millis(250)).await;
-                                },
-                                move |_| Message::Voice(Action::PollSpeech(epoch)),
-                            );
-                        }
-                        Err(error) => self.voice.error = Some(error),
-                    }
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    let output = self.voice.output.get_or_insert_with(system::Output::new);
-                    match output.speak(&body, &self.voice.preferences) {
-                        Ok(()) => {
-                            self.voice.speaking = Some(id);
-                            let epoch = self.voice.speech_epoch;
-                            return Task::perform(
-                                async {
-                                    tokio::time::sleep(Duration::from_millis(250)).await;
-                                },
-                                move |_| Message::Voice(Action::PollSpeech(epoch)),
-                            );
-                        }
-                        Err(error) => self.voice.error = Some(error),
-                    }
-                }
-            }
-            Action::PollSpeech(epoch) if epoch == self.voice.speech_epoch => {
-                #[cfg(target_os = "macos")]
-                if self
-                    .voice
-                    .output
-                    .as_ref()
-                    .is_some_and(mac::Output::speaking)
-                {
-                    return Task::perform(
-                        async {
-                            tokio::time::sleep(Duration::from_millis(250)).await;
-                        },
-                        move |_| Message::Voice(Action::PollSpeech(epoch)),
-                    );
-                }
-                #[cfg(not(target_os = "macos"))]
-                if let Some(output) = &self.voice.output {
-                    match output.speaking() {
-                        Ok(true) => {
-                            return Task::perform(
-                                async {
-                                    tokio::time::sleep(Duration::from_millis(250)).await;
-                                },
-                                move |_| Message::Voice(Action::PollSpeech(epoch)),
-                            );
-                        }
-                        Err(error) => self.voice.error = Some(error),
-                        Ok(false) => {}
-                    }
-                }
-                self.voice.speaking = None;
-                // The reply has been read: listen for the next turn.
-                if self.voice.conversation && !self.running { return self.voice_update(Action::Record); }
-            }
-            Action::StopSpeaking => {
-                if let Some(output) = &self.voice.output {
-                    output.stop();
-                }
-                self.voice.speaking = None;
-                self.voice.speech_epoch = self.voice.speech_epoch.wrapping_add(1);
-            }
+            Action::Speak(id, body) => return self.play_speech(id, body, Origin::Message),
+            Action::PollSpeech(epoch) => return self.poll_speech(epoch),
+            Action::StopSpeaking => self.voice.interrupt_speech(),
             Action::SelectVoice(voice) => {
                 self.voice.preferences.voice_id = voice.id.clone();
                 self.voice.selected_voice = Some(voice);
@@ -668,6 +558,7 @@ impl Mercury {
             }
             Action::AutoRead(value) => {
                 self.voice.preferences.auto_read = value;
+                if !value { self.voice.stop_automatic_reading(); }
                 if let Err(error) = State::save(|saved| saved.auto_read = value) {
                     self.voice.error = Some(error);
                 }
@@ -709,18 +600,15 @@ impl Mercury {
     /// In a voice conversation, send what was just dictated.
     fn finish_voice_turn(&mut self) -> Task<Message> {
         let pending_speech = self.voice.pending_speech.take();
-        if pending_speech.as_ref().is_some_and(|speech| {
-            speech.draft.as_deref()
-                != self.current.as_ref().map(|current| current.directory.as_path())
-        }) {
+        if pending_speech.as_ref().is_some_and(|speech| !speech.owner.matches(self)) {
             return self.voice_update(Action::CancelRecord);
         }
         let spoken = !self.voice.transcript.trim().is_empty();
         self.finish_dictation();
-        if let Some(speech) = pending_speech {
-            return self.voice_update(Action::Speak(speech.id, speech.body));
-        }
         if spoken && self.voice.conversation && !self.running { return self.update(Message::Send); }
+        if let Some(speech) = pending_speech {
+            return self.play_speech(speech.id, speech.body, speech.owner.origin);
+        }
         Task::none()
     }
     fn finish_dictation(&mut self) {
