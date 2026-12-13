@@ -1409,12 +1409,15 @@ impl Shared {
         // Compaction runs on the chat's own provider route and `x-opencode-session`, not a
         // generic Chat Completions fallback with a new identity. Only the route travels:
         // temperature and output limits stay the summarizer's own.
-        let mut options = mercury_engine::models::GenerationOptions::default();
-        {
+        let current_route = || {
             let settings = lock(&session.settings);
-            options.provider_group.clone_from(&settings.generation_options.provider_group);
-            options.fill_native_route(&settings.generation_options.native_route());
-        }
+            let options = &settings.generation_options;
+            (options.provider_group.clone(), options.native_route())
+        };
+        let selected = current_route();
+        let mut options = mercury_engine::models::GenerationOptions::default();
+        options.provider_group.clone_from(&selected.0);
+        options.fill_native_route(&selected.1);
         options.session_id = engine.opencode_session_id();
         let changed = mercury_engine::compress_history_with_options(
             &mut history, config.clone(), self.library.root(), &session.dir, options,
@@ -1423,7 +1426,7 @@ impl Shared {
             let _catalog_order = self.catalog_edits.lock().await;
             let _admissions = lock(&self.admissions);
             let refresh_prompt = peer.local_native && !lock(&session.summary).archived;
-            let same_config = *lock(&session.config) == config;
+            let same_config = *lock(&session.config) == config && current_route() == selected;
             let mut view = lock(&session.view);
             view.authority.route.require_unhosted_maintenance()?;
             // The engine lock prevents an admitted worker from writing a new turn.

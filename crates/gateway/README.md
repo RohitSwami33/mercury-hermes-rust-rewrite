@@ -141,7 +141,11 @@ mercury-gateway gateway password --data-dir /path/to/profile --username operator
 
 Restart the standalone listener for the selected profile. To rotate its password, supply the new value and omit `--username` to keep the current name. The command writes a salted scrypt hash. If the deployment supplies sign-in credentials in the environment, update them at their source. A profile mounted on a shared local listener accepts private tickets and has no published password to rotate.
 
-After authenticating, read `/api/profiles` or `/api/profiles/active` to identify the listener's configured profile. Session lists are available at `/api/sessions`, `/api/profiles/sessions`, and `/api/profiles/sessions/sidebar`. `GET /api/sessions/{id}/messages` uses the canonical transcript projection. Its default is the latest 500 rows, ordered chronologically within the page. Use `order=latest` and `offset` to page backward, or use an explicit `limit` with the default oldest-first paging. A `latest` page also returns `has_more` and a `next_cursor`; send that cursor back as `before_cursor` to read the page before it, which keeps its place while messages are appended. Add `tool_preview_chars=N` to bound long tool results: an eligible result is cut to N characters and reports `content_truncated`, `content_chars` and `content_bytes`, while structured card results and results a turn shows through `MEDIA:` stay whole.
+After authenticating, read `/api/profiles` or `/api/profiles/active` to identify the listener's configured profile. Session lists are available at `/api/sessions`, `/api/profiles/sessions`, and `/api/profiles/sessions/sidebar`. `GET /api/sessions/{id}/messages` uses the canonical transcript projection. Its default is the latest 500 rows, ordered chronologically within the page. Use `order=latest` and `offset` to page backward, or use an explicit `limit` with the default oldest-first paging. A `latest` page also returns `has_more` and a `next_cursor`; send that cursor back as `before_cursor` to read the page before it, which keeps its place while messages are appended.
+
+Add `tool_preview_chars=N` to preview long tool results. Plain text keeps the first N characters. For recognized JSON results, the gateway shortens text fields inside the object and preserves status and paging metadata. When both `stdout` and `stderr` are present they share the text budget. Structured cards and plugin results needed by an assistant's `MEDIA:` reply stay whole, even across pages.
+
+A shortened row carries `content_truncated`, `content_chars` and `content_bytes` for the original result. For **Show all** or **Copy**, fetch `GET /api/sessions/{id}/messages/{row_id}` with the same profile. The response's `message` contains the full stored row. The same session permissions apply, and a missing or hidden row returns 404. Use the returned row ID, which can have gaps after a rewind. Mercury records the number of removed rows on each new rewind so a later turn cannot reuse their IDs. Earlier saved rewinds keep their existing numbering.
 
 Mint a one-use ticket with authenticated `POST /api/auth/ws-ticket`. Browser and Desktop clients can dial with `?ticket=...`. Android-style clients can offer both WebSocket subprotocols without an Origin. Terminal tickets use `POST /api/webapp/socket-ticket?socket=host-terminal` and are redeemed only on the terminal route. Remote upgrades use a remote ticket, including when the underlying peer is a local proxy.
 
@@ -287,6 +291,10 @@ Issue a hosted lease ticket with `OwnerConnection::mint_hosted_room`. Use `peer.
 
 The bundled executable registers Discord, Telegram, Slack, WhatsApp linked device, and WhatsApp Business Cloud API adapters. The registry contributes `messaging.profile.<platform>.list`, `.create` and `.update` to `rpc.discover`. Connections are configured and enabled per profile. The default gateway build also links the optional Reliquary memory plugin. [Adapter registry](src/bundled.rs) · [Bundle features](Cargo.toml)
 
+See the [messaging plan](../../BACKEND_PARITY_PLAN.md#messaging-implementation-order) for live acceptance and future adapters. [WhatsApp Business Cloud routing and delivery status](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/305) precede Signal. Microsoft Teams messaging is planned separately from [Teams access control](#teams-member-profiles).
+
+[Package migration and Labs](ADAPTER_CONTRACT.md#package-migration-and-labs) covers installed Feishu/Lark, Weixin and QQ Bot packages and unsupported DingTalk, WeCom and Yuanbao entries. None has a bundled messaging adapter.
+
 Requests use JSON-RPC 2.0 IDs and object parameters. Unknown methods return `-32601`; malformed JSON returns `-32700`; invalid arguments return `-32602`; state/policy refusals include `error.data.reason` and, for stale fences, current revision/generation. Each listener serves its configured profile. Batch JSON-RPC requests are not supported.
 
 ### Recovering a conversation or its workspace
@@ -327,6 +335,16 @@ Events use `{"jsonrpc":"2.0","method":"event","params":{"type":"message.delta","
 When a turn reaches inference, `message.complete` and its durable receipt include a `route` object with the effective `provider` scope and `model`. CLIProxyAPI routes also report their group and wire when applicable. The reported route can reflect a fallback from the saved primary selection.
 
 ## Provider routing and recovery
+
+### Preferred account recovery
+
+To pool API keys, save each account as a separate endpoint in this profile. Set `credential_pool` through the private profile settings with the canonical `base_url`, one exact `model` and `endpoints` containing two to eight saved endpoint IDs in preference order. For example, a local test provider can use `{"base_url":"http://127.0.0.1:8080/v1","model":"example","endpoints":["primary","reserve"]}`. Use the IDs returned when saving the endpoints. Keep secrets in the endpoint store. Set the option to `null` to disable pooling.
+
+The pool applies only to unpinned primary turns on the selected direct API-key route. Each turn starts at the front of the list, skips cooling accounts before catalog discovery, and checks the saved scope, model, capabilities and profile routing policy. The provider must list that model. When no member qualifies the turn fails. An authentication rejection takes that key out of the pool until replaced. A late rejection cannot disable a new key. Removing an endpoint also prevents its reuse on a later model request in the same turn.
+
+A pooled usage row carries an opaque suffix derived from the endpoint ID, so a switch of account stays visible without recording display names or key material. Other routes retain their existing fallback policy. Managed sign-ins keep their grant-based cooldown across token renewal.
+
+### Model fallbacks
 
 The active conversation, its Python callbacks, auxiliary structured completions, delegated children, scheduled runs, and native memory queries carry the selected route together with its group and transport. A saved endpoint ID and credential scope fence queued turns and background copy work. An older CLIProxyAPI submission whose provider binding cannot be recovered needs a fresh submission after the operator selects a provider. Switchboard slots with explicit saved endpoints keep their own bindings.
 

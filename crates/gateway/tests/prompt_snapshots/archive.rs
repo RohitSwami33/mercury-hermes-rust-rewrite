@@ -4,6 +4,15 @@ use tokio::sync::Notify;
 
 #[tokio::test]
 async fn queued_turns_keep_the_summary_and_archived_output_after_owner_restart() {
+    paused_summary(false).await;
+}
+
+#[tokio::test]
+async fn a_protocol_change_with_waiting_turns_fences_the_old_summary() {
+    paused_summary(true).await;
+}
+
+async fn paused_summary(change_protocol: bool) {
     let root = tempfile::tempdir().unwrap();
     ProfileSettings::update(
         root.path(),
@@ -77,6 +86,14 @@ async fn queued_turns_keep_the_summary_and_archived_output_after_owner_restart()
         timeout(Duration::from_secs(15), started.notified())
             .await
             .unwrap();
+        if change_protocol {
+            let before = b.request("session.resume", session.clone()).await.unwrap();
+            b.request("session.mutate", json!({
+                "session_id":id,"operation":"model","request_id":"switch-protocol",
+                "expected_revision":before["revision"],"expected_generation":before["execution_generation"],
+                "payload":{"model":"snapshot-fixture","generation_options":{"api_protocol":"responses"}}
+            })).await.unwrap();
+        }
         for (key, text) in [
             ("next", "accepted during summary"),
             ("queued", "queued during summary"),
@@ -91,6 +108,20 @@ async fn queued_turns_keep_the_summary_and_archived_output_after_owner_restart()
         resume.notify_one();
     };
     let (compressed, ()) = tokio::join!(compact, submit);
+    if change_protocol {
+        let err = compressed.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("changed while it was being summarized"),
+            "{err}"
+        );
+        let usage = b.request("session.usage", session.clone()).await.unwrap();
+        assert_eq!(usage["compressions"], 0);
+        a.close();
+        b.close();
+        server.abort();
+        return;
+    }
     let compressed = compressed.unwrap();
     assert_eq!(compressed["status"], "compressed", "{compressed}");
     for _ in 0..2 {

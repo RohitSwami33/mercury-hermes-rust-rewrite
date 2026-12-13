@@ -82,11 +82,11 @@ field rather than the file name.
 
 A downloaded catalog is mapped by `parse_live`, filtered by `valid_name` and `PluginSource`, and
 written by `encode`, without the host-platform filter. The builder is an ignored test beside the code
-it reproduces:
+it reproduces. From the repository root, with the download saved as `plugin-catalog.json`, run
 
-```console
-HERMES_CATALOG_JSON=<downloaded plugin-catalog.json> HERMES_CATALOG_ASSET=<asset path> \
-  cargo test --locked -p hermes-engine --lib refresh_the_bundled_catalog_from_a_download -- --ignored --nocapture
+```sh
+MERCURY_CATALOG_JSON="$PWD/plugin-catalog.json" MERCURY_CATALOG_ASSET="$PWD/crates/engine/assets/catalog/plugins.json.gz" \
+  cargo test --locked -p mercury-engine --lib refresh_the_bundled_catalog_from_a_download -- --ignored --nocapture
 ```
 
 Two runs over one download produce byte-identical output. The current asset is
