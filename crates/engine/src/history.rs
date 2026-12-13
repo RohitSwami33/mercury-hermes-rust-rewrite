@@ -66,10 +66,15 @@ impl ReactionAuthor {
 
 /// One author's emoji reaction on one transcript row, persisted with the chat
 /// (`message.react`). `at` is Unix seconds; `seen` is stamped once announced.
+/// `actor` is the acting identity within `author`: each distinct actor holds
+/// its own reaction slot, so two members can both react (and neither retracts
+/// the other's). `None` is the legacy single slot older saves read as.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Reaction {
     pub emoji: String,
     pub author: ReactionAuthor,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -136,19 +141,21 @@ impl History {
         self.reactions.get(&row_id).map_or(&[], Vec::as_slice)
     }
 
-    /// Set, replace, or clear one author's reaction on one transcript row
+    /// Set, replace, or clear one actor's reaction on one transcript row
     /// (`message.react`): `emoji` null clears, and the same emoji again
-    /// retracts. Returns the row's full reaction list afterwards.
-    pub fn set_reaction(&mut self, row_id: u64, author: ReactionAuthor, emoji: Option<&str>, at: f64) -> Vec<Reaction> {
+    /// retracts. The slot is `(author, actor)`, so one actor never replaces
+    /// or retracts another's reaction; `actor` none is the legacy slot.
+    /// Returns the row's full reaction list afterwards.
+    pub fn set_reaction(&mut self, row_id: u64, author: ReactionAuthor, actor: Option<&str>, emoji: Option<&str>, at: f64) -> Vec<Reaction> {
         let recorded = self.reactions.entry(row_id).or_default();
-        if let Some(position) = recorded.iter().position(|reaction| reaction.author == author) {
+        if let Some(position) = recorded.iter().position(|reaction| reaction.author == author && reaction.actor.as_deref() == actor) {
             if emoji.is_some_and(|emoji| recorded[position].emoji != emoji) {
-                recorded[position] = Reaction { emoji: emoji.unwrap().to_owned(), author, at: Some(at), seen: None };
+                recorded[position] = Reaction { emoji: emoji.unwrap().to_owned(), author, actor: actor.map(str::to_owned), at: Some(at), seen: None };
             } else {
                 recorded.remove(position);
             }
         } else if let Some(emoji) = emoji {
-            recorded.push(Reaction { emoji: emoji.to_owned(), author, at: Some(at), seen: None });
+            recorded.push(Reaction { emoji: emoji.to_owned(), author, actor: actor.map(str::to_owned), at: Some(at), seen: None });
         }
         if recorded.is_empty() {
             self.reactions.remove(&row_id);
@@ -814,17 +821,17 @@ mod storage_tests {
         store.save(&history).unwrap();
 
         // Set, replace, toggle off, and clear semantics on the pure helper.
-        let set = history.set_reaction(2, ReactionAuthor::User, Some("👍"), 10.0);
-        assert_eq!(set, vec![Reaction { emoji: "👍".into(), author: ReactionAuthor::User, at: Some(10.0), seen: None }]);
-        let replaced = history.set_reaction(2, ReactionAuthor::User, Some("❤️"), 11.0);
+        let set = history.set_reaction(2, ReactionAuthor::User, None, Some("👍"), 10.0);
+        assert_eq!(set, vec![Reaction { emoji: "👍".into(), author: ReactionAuthor::User, actor: None, at: Some(10.0), seen: None }]);
+        let replaced = history.set_reaction(2, ReactionAuthor::User, None, Some("❤️"), 11.0);
         assert_eq!(replaced[0].emoji, "❤️");
-        let both = history.set_reaction(2, ReactionAuthor::Agent, Some("✅"), 12.0);
+        let both = history.set_reaction(2, ReactionAuthor::Agent, None, Some("✅"), 12.0);
         assert_eq!(both.len(), 2);
-        let toggled = history.set_reaction(2, ReactionAuthor::User, Some("❤️"), 13.0);
-        assert_eq!(toggled, vec![Reaction { emoji: "✅".into(), author: ReactionAuthor::Agent, at: Some(12.0), seen: None }]);
-        assert_eq!(history.set_reaction(2, ReactionAuthor::Agent, None, 14.0), vec![]);
+        let toggled = history.set_reaction(2, ReactionAuthor::User, None, Some("❤️"), 13.0);
+        assert_eq!(toggled, vec![Reaction { emoji: "✅".into(), author: ReactionAuthor::Agent, actor: None, at: Some(12.0), seen: None }]);
+        assert_eq!(history.set_reaction(2, ReactionAuthor::Agent, None, None, 14.0), vec![]);
         assert!(history.reactions.is_empty());
-        history.set_reaction(1, ReactionAuthor::User, Some("👀"), 15.0);
+        history.set_reaction(1, ReactionAuthor::User, None, Some("👀"), 15.0);
         store.save(&history).unwrap();
         drop(store);
 
@@ -840,6 +847,42 @@ mod storage_tests {
         let mut rewound = reopened;
         rewound.rewind(0);
         assert!(rewound.reactions.is_empty());
+    }
+
+    #[test]
+    fn reactions_slot_by_actor_within_author_kind() {
+        // Older saves carry no actor: they read as the legacy slot (None),
+        // which the owner's reactions keep using.
+        let legacy: History = serde_json::from_value(json!({
+            "version": 1,
+            "turns": [],
+            "reactions": {"2": [{"emoji": "👍", "author": "user", "at": 9.0}]},
+        }))
+        .unwrap();
+        let legacy_reaction = &legacy.reactions(2)[0];
+        assert_eq!(legacy_reaction.actor, None);
+
+        let mut history = legacy;
+        // Two distinct user actors hold separate slots on the same row; the
+        // legacy reaction belongs to the None slot.
+        let both = history.set_reaction(2, ReactionAuthor::User, Some("member-a"), Some("🎉"), 10.0);
+        assert_eq!(both.len(), 2, "{both:?}");
+        let all = history.set_reaction(2, ReactionAuthor::User, Some("member-b"), Some("👀"), 11.0);
+        assert_eq!(all.len(), 3, "{all:?}");
+        // Replacing one actor's emoji leaves the other slots untouched.
+        let replaced = history.set_reaction(2, ReactionAuthor::User, Some("member-a"), Some("🚀"), 12.0);
+        assert_eq!(replaced.len(), 3);
+        assert_eq!(replaced.iter().filter(|r| r.actor.as_deref() == Some("member-a")).map(|r| r.emoji.as_str()).collect::<Vec<_>>(), ["🚀"]);
+        assert!(replaced.iter().any(|r| r.actor.is_none() && r.emoji == "👍"), "{replaced:?}");
+        // One actor cannot retract another's: clearing member-b (even with
+        // the legacy emoji) removes only member-b's slot.
+        let cleared = history.set_reaction(2, ReactionAuthor::User, Some("member-b"), None, 13.0);
+        assert_eq!(cleared.len(), 2, "{cleared:?}");
+        assert!(!cleared.iter().any(|r| r.actor.as_deref() == Some("member-b")));
+        // The None slot still retracts only the legacy reaction.
+        let legacy_cleared = history.set_reaction(2, ReactionAuthor::User, None, Some("👍"), 14.0);
+        assert_eq!(legacy_cleared.len(), 1, "{legacy_cleared:?}");
+        assert_eq!(legacy_cleared[0].actor.as_deref(), Some("member-a"));
     }
 
     #[test]

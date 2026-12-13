@@ -119,6 +119,23 @@ fn workspace_target(params: &Value) -> std::result::Result<std::path::PathBuf, R
     normalize_cwd(required_string(params, "cwd")?)
 }
 
+/// The reaction slot identity for this peer within the author kind: agent
+/// reactions keep the legacy slot, a human reaction slots by the acting
+/// identity (peer-route actor, scoped grant actor, or member id), and the
+/// owner's own client keeps the legacy slot older saves read as.
+fn reaction_actor(peer: &Peer, author: mercury_engine::ReactionAuthor) -> Option<String> {
+    if author == mercury_engine::ReactionAuthor::Agent {
+        return None;
+    }
+    if let Some(route) = peer.peer_route() {
+        return Some(route.identity.actor.clone());
+    }
+    if let Some(grant) = peer.grant() {
+        return Some(grant.actor.clone());
+    }
+    peer.member.map(|member| member.member().to_string())
+}
+
 impl Shared {
     /// `session.set_hidden`: set/clear `hidden` on a session and its lineage.
     /// A live runtime id resolves first, then a stored id, key, or exact title.
@@ -290,7 +307,7 @@ impl Shared {
         Ok(json!({"cwd": cwd, "branch": branch, "git_repo_root": root}))
     }
 
-    /// `message.react`: set, replace, or clear one author's emoji reaction
+    /// `message.react`: set, replace, or clear one actor's emoji reaction
     /// on one transcript row, persisted with the chat. `row_id` names the row
     /// directly (the transcript's 1-based ordinal); a not-yet-persisted live
     /// message is named by `newest_role` instead. `emoji` null clears, and
@@ -326,6 +343,9 @@ impl Shared {
                 if emoji.is_empty() || emoji.len() > 128 {
                     return Err(RpcError::invalid("emoji must be 1-128 bytes"));
                 }
+                if emoji.chars().any(char::is_control) {
+                    return Err(RpcError::invalid("emoji must not contain control characters"));
+                }
                 Some(emoji.to_owned())
             }
         };
@@ -346,10 +366,27 @@ impl Shared {
         let resolved = blocking(move || Ok(library.resolve_session_id(&named)?)).await?
             .ok_or_else(|| not_found("session not found"))?;
         let at = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+        let actor = reaction_actor(peer, author);
         // A live session reacts in its in-memory history and persists through
-        // its writer while the view lock is held, so no new turn can commit
-        // a stale history over the reaction in between.
+        // its writer while both locks are held, so no new turn can commit a
+        // stale history over the reaction in between. The engine lock comes
+        // first (the turn path is engine -> view) and is only tried: a busy
+        // engine fences instead of waiting. The committed history is handed
+        // to the engine as well, because the next turn starts from the
+        // engine's history and its commit would otherwise delete the
+        // reaction row the writer just saved.
         if let Some(session) = self.sessions.lock().await.get(&resolved).cloned() {
+            let mut engine = match session.engine.try_lock() {
+                Ok(engine) => engine,
+                Err(_) => {
+                    let view = lock(&session.view);
+                    return Err(RpcError::fenced(
+                        "session_busy",
+                        "Finish the turn before reacting",
+                        &view,
+                    ));
+                }
+            };
             let mut view = lock(&session.view);
             if view.running {
                 return Err(RpcError::fenced(
@@ -359,9 +396,13 @@ impl Shared {
                 ));
             }
             let row_id = reaction_target(&view.history, row_id, newest_role.as_deref())?;
-            let recorded = view.history.set_reaction(row_id, author, emoji.as_deref(), at);
-            session.writer.save(&view.history).map_err(RpcError::internal)?;
+            let mut history = view.history.clone();
+            let recorded = history.set_reaction(row_id, author, actor.as_deref(), emoji.as_deref(), at);
+            session.writer.save(&history).map_err(RpcError::internal)?;
+            view.history = history.clone();
+            engine.accept_committed_history(history);
             drop(view);
+            drop(engine);
             self.emit(&session, "session.info", self.info(&session));
             return Ok(json!({"row_id": row_id, "reactions": recorded}));
         }
@@ -373,7 +414,7 @@ impl Shared {
             let summary = library.session(&stored_id).map_err(RpcError::internal)?;
             let (store, mut history) = mercury_engine::ConversationWriter::open(&summary.directory).map_err(RpcError::internal)?;
             let row_id = reaction_target(&history, row_id, newest_role.as_deref())?;
-            let recorded = history.set_reaction(row_id, author, emoji.as_deref(), at);
+            let recorded = history.set_reaction(row_id, author, actor.as_deref(), emoji.as_deref(), at);
             store.save(&history).map_err(RpcError::internal)?;
             Ok((row_id, recorded))
         }).await.map_err(|_| RpcError::internal("spawn_blocking failed"))??;
