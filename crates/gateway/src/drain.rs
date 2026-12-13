@@ -58,7 +58,8 @@ pub(super) fn starts_operation(method: &str, action: Option<&str>) -> bool {
         | "messaging.bind_conversation"
         | "messaging.bind_provisioned_destination"
         | "messaging.wake_target"
-        | "messaging.send" => true,
+        | "messaging.send"
+        | "handoff.request" => true,
         _ => false,
     }
 }

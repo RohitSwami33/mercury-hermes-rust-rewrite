@@ -205,7 +205,16 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         | "bot_relay.outbox.drain"
         | "bot_relay.reply"
         | "bot_relay.roster.sync"
-        | "bot_relay.settle" => on(UnscopedProfile, &[]),
+        | "bot_relay.settle"
+        // Handoff verbs route a session's context to an external platform
+        // home destination: a routing mutation like `session.handoff`
+        // above and `messaging.send` (Messaging/send_message, which member
+        // dispatch refuses). No member resource boundary exists for the
+        // destination route, so all three stay owner-only and PRIVATE
+        // (private local client) in dispatch.
+        | "handoff.request"
+        | "handoff.state"
+        | "handoff.fail" => on(UnscopedProfile, &[]),
         "insights.get" | "usage.bars" => on(Profile, &["view_gateway_diagnostics"]),
         "setup.status" => on(Profile, &["view_setup"]),
         "verification.status" => on(Profile, &["view_setup"]),

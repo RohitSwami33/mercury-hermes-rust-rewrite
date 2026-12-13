@@ -1,5 +1,6 @@
 use super::*;
 
+mod handoff;
 mod profile;
 
 fn peer(local_native: bool) -> Peer {
@@ -718,6 +719,25 @@ async fn every_advertised_method_answers_in_its_published_shape() {
     call("bot_relay.deliver", json!({"id":settle_id,"profile":"work","message":"shape settle","from_profile":"work"})).await.unwrap();
     assert_eq!(call("bot_relay.settle", json!({"id":settle_id})).await.unwrap()["reason"], "runtime_coordination_required");
 
+    // Handoff verbs need their session/platform arguments; with no home
+    // destination configured staging fails, so the request answers
+    // queued:false and the record settles failed with that error.
+    let handoff_sid = call("session.create", json!({"title":"Handoff shape"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+    let queued = call("handoff.request", json!({"session_id":handoff_sid,"platform":"telegram"})).await.unwrap();
+    assert_eq!(queued, json!({"queued":false,"session_key":handoff_sid,"platform":"telegram","home_name":""}));
+    let handoff_state = call("handoff.state", json!({"session_id":handoff_sid})).await.unwrap();
+    assert_eq!(handoff_state["state"], "failed");
+    assert_eq!(handoff_state["platform"], "telegram");
+    assert!(
+        handoff_state["error"].as_str().unwrap().contains("no home destination"),
+        "expected no home destination error"
+    );
+    // Already terminal from the staging settle: the watcher CAS refuses.
+    assert_eq!(
+        call("handoff.fail", json!({"session_id":handoff_sid,"error":"shape timeout"})).await.unwrap(),
+        json!({"failed":false,"state":"failed"})
+    );
+
     let unanswered = [
         "llm.oneshot", "command.resolve", "skill.curator.consolidate",
         "free_tier.challenge_result", "display.start", "display.lease.acquire",
@@ -731,6 +751,7 @@ async fn every_advertised_method_answers_in_its_published_shape() {
         "skill.protect", "skill.review.get", "skill.review.approve", "skill.review.reject",
         "spawn_tree.load", "spawn_tree.save",
         "inbox.read", "skill.rollback",
+        "handoff.request", "handoff.state", "handoff.fail",
     ];
     for method in METHODS.iter().filter(|name| !name.starts_with("session.") && !name.starts_with("rollback.") && !unanswered.contains(name)
         && !exercised_with_arguments.contains(name))

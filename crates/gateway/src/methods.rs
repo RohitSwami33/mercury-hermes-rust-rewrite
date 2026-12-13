@@ -35,6 +35,9 @@ pub(super) const METHODS: &[&str] = &[
     "free_tier.challenge_result",
     "free_tier.provision",
     "free_tier.status",
+    "handoff.fail",
+    "handoff.request",
+    "handoff.state",
     "i18n.languages",
     "inbox.list",
     "inbox.read",
@@ -114,6 +117,9 @@ const PRIVATE: &[&str] = &[
     "free_tier.provision", "free_tier.ack_notice", "free_tier.challenge_result",
     "display.install", "display.lease.acquire", "display.lease.release", "display.start", "display.stop", "display.thumbnail",
     "skill.protect", "skill.review.approve", "skill.review.get", "skill.review.list", "skill.review.reject", "skill.rollback",
+    // Handoff verbs move a session's context to an external platform route;
+    // like `messaging.send` they need the private local client.
+    "handoff.fail", "handoff.request", "handoff.state",
 ];
 
 /// Settings keys a member peer may read, mirroring the `config.show` member filter.
@@ -1314,6 +1320,7 @@ fn unlink_profile_assets(dir: &Path, asset: &str) -> Result<usize> {
 }
 
 mod dispatch;
+mod handoff;
 
 /// One `cron.manage` list row, shared with the native cron methods.
 fn cron_job_row(job: &cron::Job) -> Value {
