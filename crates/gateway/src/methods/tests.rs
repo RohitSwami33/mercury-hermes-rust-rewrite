@@ -1110,6 +1110,8 @@ async fn every_advertised_method_answers_in_its_published_shape() {
         "worker.register", "worker.adopt", "worker.persist",
         "input.detect_drop", "paste.collapse",
         "onboarding.set_run", "onboarding.skip",
+        "connectors.tools",
+        "learning.delete", "learning.detail", "learning.edit",
         "bot_relay.cancel", "bot_relay.deliver", "bot_relay.reply", "bot_relay.settle",
         "config.get", "config.set", "tools.configure", "mcp.servers.test",
         "profiles.configure", "profiles.create", "profiles.get_asset", "profiles.set_asset", "projects.archive", "projects.create", "projects.delete", "projects.project_sessions", "projects.update", "projects.get",
