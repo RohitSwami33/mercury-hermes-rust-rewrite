@@ -949,6 +949,7 @@ impl Shared {
                     .filter(|(plugin, status)| plugin.enabled && status.state == plugins::ProvenanceState::Trusted)
                     .flat_map(|(plugin, _)| plugin.servers.iter()).filter(|kind| *kind != "python").collect::<Vec<_>>()}))
             }
+            "plugins.catalog.lookup" => self.rpc_plugins_catalog_lookup(params).await,
             "plugins.manage" => self.rpc_plugins_manage(params).await,
             "skills.manage" => self.rpc_skills_manage(params).await,
             "mcp.servers.list" => {

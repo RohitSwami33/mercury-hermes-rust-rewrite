@@ -209,7 +209,7 @@ fn save(root: &Path, list: &[Installed]) -> Result<()> {
 
 /// A plugin ID as the catalog publishes it. Upstream IDs such as `hermes_otel` use underscores, and
 /// an ID is kept exactly: `hermes_otel` and `hermes-otel` are different plugins.
-pub(crate) fn valid_name(name: &str) -> bool {
+pub fn valid_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 64 && !name.contains("--") && !name.contains("..")
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.' | b'_'))
         && name.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())

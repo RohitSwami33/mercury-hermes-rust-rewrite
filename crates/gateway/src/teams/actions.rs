@@ -318,7 +318,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         }
         "tools.list" | "tools.show" | "toolsets.list" => on(Profile, &["discover_tools"]),
         "tools.configure" => on(Profile, &["configure_tools"]),
-        "plugins.list" => on(Profile, &["discover_plugins"]),
+        "plugins.list" | "plugins.catalog.lookup" => on(Profile, &["discover_plugins"]),
         // Reads mirror `plugins.list` discovery and stay off
         // `member_profile_read` like it, so members neither discover nor
         // call them; writes need the private local client in dispatch
@@ -704,6 +704,15 @@ mod tests {
                 Err(ClassificationError::UnknownAction),
                 "{params}"
             );
+        }
+    }
+
+    #[test]
+    fn plugins_catalog_lookup_reads_discover() {
+        for params in [json!({}), json!({"name": "example"}), json!({"name": null})] {
+            let classified = classify("plugins.catalog.lookup", &params).unwrap();
+            assert_eq!(classified.target, Target::Profile);
+            assert_eq!(classified.actions, &["discover_plugins"]);
         }
     }
 }

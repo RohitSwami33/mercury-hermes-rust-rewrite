@@ -80,6 +80,7 @@ pub(super) const METHODS: &[&str] = &[
     "pet.gallery",
     "pet.info",
     "pet.select",
+    "plugins.catalog.lookup",
     "plugins.list",
     "plugins.manage",
     "profiles.configure",
@@ -1412,6 +1413,7 @@ mod model;
 mod native_cron;
 mod onboarding;
 mod pets;
+mod plugins_catalog;
 mod plugins_manage;
 mod projects;
 mod skills_manage;
