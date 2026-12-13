@@ -595,8 +595,16 @@ impl Shared {
                     .projects()
                     .map_err(RpcError::internal)?
                     .into_iter()
-                    .filter(|project| cwd.starts_with(&project.path))
-                    .max_by_key(|project| project.path.as_os_str().len())
+                    .filter(|project| project.folder_list().iter().any(|folder| cwd.starts_with(&folder.path)))
+                    .max_by_key(|project| {
+                        project
+                            .folder_list()
+                            .iter()
+                            .filter(|folder| cwd.starts_with(&folder.path))
+                            .map(|folder| folder.path.as_os_str().len())
+                            .max()
+                            .unwrap_or(0)
+                    })
                     .map(|project| resource_scope(profile, ScopeKind::Project, &project.id))
                     .ok_or_else(denied)?
             }
