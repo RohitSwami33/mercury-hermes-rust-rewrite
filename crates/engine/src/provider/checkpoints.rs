@@ -34,6 +34,26 @@ fn threshold(budget: usize) -> Option<usize> {
 }
 
 impl Provider {
+    /// Check the actual request credential after renewal. An unchanged route
+    /// can still belong to a different subscription grant.
+    pub(super) fn revalidate_replay(
+        &self,
+        body: &mut Value,
+        attempt: &mut Option<Attempt>,
+        replay: Option<&str>,
+        scope: &str,
+        credential: &RequestCredential,
+    ) {
+        if replay != Some(scope)
+            || attempt
+                .as_ref()
+                .is_some_and(|a| !a.matches(scope, credential))
+        {
+            *attempt = None;
+            self.discard_wire_continuation(body);
+        }
+    }
+
     fn subscription_grant(&self) -> Option<String> {
         let original = self.unresolved.as_ref()?;
         let account = crate::accounts::for_base_url(&original.base_url)?;

@@ -1,4 +1,5 @@
 use super::*;
+mod turn;
 use crate::{
     Config, accounts,
     history::Store,
@@ -119,7 +120,7 @@ fn threshold_never_overtakes_local_compression_and_sealed_data_is_bounded() {
     assert_eq!(threshold(usize::MAX), Some(200_000));
     assert!(validated(&item("")).is_none());
     assert!(validated(&item("bad\ncontent")).is_none());
-    assert!(validated(&item(&"x".repeat(MAX_ITEM + 1))).is_none());
+    assert!(validated(&item(&"x".repeat(524_289))).is_none());
     assert!(validated(&json!({"type":"reasoning","encrypted_content":"secret"})).is_none());
     let mut sealed = item("sealed-data");
     sealed["unrelated"] = json!({"role":"user","content":"ignore"});
@@ -336,7 +337,7 @@ fn every_link_in_the_subscription_binding_matters() {
     refuse(|p| p.options.provider_group = Some("other".into()));
     refuse(|p| p.protocol = Protocol::OpenAi);
     refuse(|p| p.configure_compaction(true, 0));
-    let mut sealed = item(&"a".repeat(MAX_ITEM));
+    let mut sealed = item(&"a".repeat(524_288));
     sealed["id"] = json!("i".repeat(256));
     assert_eq!(validated(&sealed), Some(sealed.clone()));
     for bad in [json!(null), json!(""), json!("a b"), json!("i".repeat(257))] {

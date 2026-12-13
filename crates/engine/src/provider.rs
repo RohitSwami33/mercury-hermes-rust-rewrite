@@ -2490,13 +2490,7 @@ impl Provider {
             }
             let scope = hex(&route);
             // Routine renewal can change the credential after the caller assembled its transcript.
-            if replay != Some(scope.as_str()) {
-                self.discard_wire_continuation(body);
-            }
-            if compact.as_ref().is_some_and(|attempt| !attempt.matches(&scope, &credential)) {
-                compact = None;
-                self.discard_wire_continuation(body);
-            }
+            self.revalidate_replay(body, &mut compact, replay, &scope, &credential);
             let wire = compact.as_ref().map_or(&*body, |attempt| &attempt.wire);
             let mut request = self.post(endpoint, wire, accept, &credential.key);
             if let Some(timeout) = timeout { request = request.timeout(timeout); }

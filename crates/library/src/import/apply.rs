@@ -21,7 +21,7 @@ pub struct ProfileImportReport {
     /// says what changed, such as a delivery target to choose again.
     pub routines: Vec<(PreviewItem, String)>,
     /// Items that need attention, including unlinked attachments, credentials,
-    /// and files requiring a manual merge. Each reason describes the next step.
+    /// inactive messaging bindings and files requiring a manual merge.
     pub pending: Vec<PreviewItem>,
 }
 
@@ -118,6 +118,7 @@ impl Library {
                 Staged::Pending(item) => pending.push(item),
             }
         }
+        preview::messaging::report(self.root(), &current, &mut pending);
         pending.extend(current.items.into_iter().filter(|item| {
             if item.kind == PreviewKind::Attachment {
                 return !item.destination.as_ref().is_some_and(|target| copied_attachments.contains(target));

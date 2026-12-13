@@ -65,6 +65,8 @@ mod prompt_snapshot;
 mod project_instructions;
 pub mod inference;
 mod context;
+mod turn_compaction;
+use turn_compaction::TurnCompaction;
 mod turn_controls;
 pub mod models;
 pub mod credentials;
@@ -1022,13 +1024,11 @@ impl Session {
             let size = context::conversation_size(&self.history, advertised).saturating_add(system.len().div_ceil(4));
             let budget = context::budget(&provider, size).await;
             hosted_effects::check()?;
-            let subscription = self.settings.subscription_compaction && input == SessionInput::Native
-                && !self.child && !self.scheduled && !controls.unattended && !controls.volatile_history
-                && self.bot_chat.is_none();
-            provider.configure_compaction(subscription, budget);
-            let checkpoint = provider.can_replay_checkpoint(&self.history);
-            if size > budget && !checkpoint && context::compress(&mut self.history, index, &provider, budget, self.settings.redact_secrets, &self.directory).await? {
-                self.publish(events, controls.defer_history())?;
+            let compaction = TurnCompaction::begin(self, input, controls, &mut provider, budget);
+            if compaction.needs_summary(size, budget) {
+                if context::compress(&mut self.history, index, &provider, budget, self.settings.redact_secrets, &self.directory).await? {
+                    self.publish(events, controls.defer_history())?;
+                }
             }
             let mut messages = provider::conversation_messages(&self.history, &self.directory, continuation_route.as_deref())?;
             messages[0]["content"] = Value::String(system.clone());
@@ -1048,8 +1048,8 @@ impl Session {
             let mut saved = Instant::now();
             if self.settings.redact_secrets {privacy::redact_messages(&mut messages);}
             let mut native_tools = native.as_ref().map(|query| query.tools()).unwrap_or_default();
-            let size = context::estimate(&messages, advertised);
-            if !checkpoint {
+            if let TurnCompaction::Local = compaction {
+                let size = context::estimate(&messages, advertised);
                 context::shorten_tool_results(&mut messages, advertised, context::budget(&provider, size).await);
             }
             let mut retried = false;
@@ -1059,9 +1059,7 @@ impl Session {
                     "The active provider credential conflicts with a saved tool definition");
                 let mut request = messages.clone();
                 let current = settings::ProfileSettings::load(&self.profile_root)?;
-                if !current.subscription_compaction || retried {
-                    provider.configure_compaction(false, budget);
-                }
+                let request_plan = compaction.for_request(&mut provider, current.subscription_compaction, retried);
                 if let Some(host) = &snapshot.host_system {
                     let approved = if let Some(ego) = &ego {
                         native_ego::approved_identity(ego, &self.profile_root, provider.config()).await
@@ -1151,8 +1149,8 @@ impl Session {
                     native_memory::attach_context(query, &mut request, advertised, &provider, &current).await
                 } else {
                     if current.redact_secrets {privacy::redact_messages(&mut request);}
-                    let size = context::estimate(&request, advertised);
-                    if !checkpoint || retried || !current.subscription_compaction {
+                    if let TurnCompaction::Local = request_plan {
+                        let size = context::estimate(&request, advertised);
                         context::shorten_tool_results(&mut request, advertised, context::budget(&provider, size).await);
                     }
                     None
