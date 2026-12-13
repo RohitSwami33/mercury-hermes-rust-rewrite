@@ -55,6 +55,30 @@ fn generic_text(name: &str) -> bool {
     )
 }
 
+/// The desktop renders agent-to-agent replies from the full result of the
+/// issuing terminal command. Other commands in the same batch remain bounded.
+fn delivery(previous: &[Value], row: &Value) -> bool {
+    let Some(id) = row["tool_call_id"].as_str() else { return false };
+    let Some(calls) = previous.iter().rev().find(|row| row["role"] == "assistant")
+        .and_then(|issuer| issuer["tool_calls"].as_array()) else { return false };
+    calls.iter().any(|call| {
+        // Imported calls may bridge provider IDs as call_id|response_item_id.
+        let paired = ["id", "call_id", "response_item_id"].iter()
+            .filter_map(|key| call[*key].as_str())
+            .flat_map(|key| key.split('|'))
+            .any(|key| !key.is_empty() && id.split('|').any(|part| part == key));
+        if !paired {
+            return false;
+        }
+        let Some(args) = call["function"]["arguments"].as_str() else { return false };
+        let args = args.to_ascii_lowercase();
+        args.split_once("-p ")
+            .and_then(|(_, tail)| tail.split_once("chat"))
+            .and_then(|(_, tail)| tail.split_once("-q "))
+            .is_some_and(|(_, tail)| tail.contains("message from"))
+    })
+}
+
 /// Preserve the fields the stock client uses for status badges and pagination. Never
 /// copy an arbitrary nested value or an unbounded metadata string into the preview.
 fn envelope(name: &str, text: &str, limit: usize) -> Option<String> {
@@ -73,12 +97,12 @@ fn envelope(name: &str, text: &str, limit: usize) -> Option<String> {
         ),
         _ => return None,
     };
-    if !text.trim_start().starts_with('{') {
+    if !text.trim_start_matches(' ').starts_with('{') {
         return None;
     }
     let result: Value = serde_json::from_str(text).ok()?;
     let split = result["stdout"].is_string() && result["stderr"].is_string();
-    let mut preview = json!({});
+    let mut preview = serde_json::Map::new();
     for &key in bodies {
         if let Some(body) = result[key].as_str() {
             let cap = if split && matches!(key, "stdout" | "stderr") {
@@ -86,27 +110,36 @@ fn envelope(name: &str, text: &str, limit: usize) -> Option<String> {
             } else {
                 limit
             };
-            preview[key] = Value::String(body.chars().take(cap).collect());
+            preview.insert(key.into(), Value::String(body.chars().take(cap).collect()));
         }
+    }
+    // Native search results use a matches array. Keep the raw text prefix for
+    // unfamiliar bodies instead of reducing them to a status flag.
+    if preview.is_empty() {
+        return None;
     }
     for &key in metadata.iter().chain(["error"].iter()) {
         match &result[key] {
             Value::String(value) => {
                 let cap = if key == "error" { limit } else { 256 };
-                preview[key] = Value::String(value.chars().take(cap).collect());
+                preview.insert(key.into(), Value::String(value.chars().take(cap).collect()));
             }
-            value @ (Value::Bool(_) | Value::Number(_)) => preview[key] = value.clone(),
+            value @ (Value::Bool(_) | Value::Number(_)) => {
+                preview.insert(key.into(), value.clone());
+            }
             _ => {}
         }
     }
-    (preview != json!({})).then(|| preview.to_string())
+    Some(Value::Object(preview).to_string())
 }
 
 /// Walk backwards once. The first prompt after the page bounds the only turn
 /// that can have an attachment on a later page.
-pub(crate) fn bound(rows: &mut [Value], following: &[Value], limit: usize) {
-    let mut media = following.iter().take_while(|row| row["role"] != "user").any(assistant_media);
-    for row in rows.iter_mut().rev() {
+pub(crate) fn bound(rows: &mut [Value], page: std::ops::Range<usize>, limit: usize) {
+    let mut media = rows[page.end..].iter().take_while(|row| row["role"] != "user").any(assistant_media);
+    for index in page.rev() {
+        let (previous, rest) = rows.split_at_mut(index);
+        let row = &mut rest[0];
         match row["role"].as_str() {
             Some("user") => media = false,
             Some("assistant") => media |= assistant_media(row),
@@ -117,7 +150,9 @@ pub(crate) fn bound(rows: &mut [Value], following: &[Value], limit: usize) {
                 }
                 let Some(text) = row["content"].as_str() else { continue };
                 let chars = text.chars().count();
-                if chars <= limit || text.contains("MEDIA:") {
+                if chars <= limit || text.contains("MEDIA:") || text.starts_with("\0json:")
+                    || (name == "terminal" && delivery(previous, row))
+                {
                     continue;
                 }
                 let bytes = text.len();

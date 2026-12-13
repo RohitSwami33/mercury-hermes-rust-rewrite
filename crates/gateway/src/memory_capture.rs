@@ -19,6 +19,9 @@ pub(super) struct CommittedRewind {
     request_id: String,
     event_id: String,
     kept_turns: usize,
+    // Older rewinds used contiguous row IDs. Keep those IDs until the next rewind.
+    #[serde(default)]
+    removed_rows: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     through_turn_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -324,6 +327,7 @@ impl Shared {
                 request_id: request.to_owned(),
                 event_id: format!("rewind-{}", new_id()),
                 kept_turns: kept,
+                removed_rows: view.history.turns[kept..].iter().map(|turn| 1 + turn.entries.len()).sum(),
                 through_turn_id: match target {
                     RewindTarget::Keep(_) => None,
                     RewindTarget::Through(id) => Some(id.to_owned()),
@@ -1644,12 +1648,60 @@ mod tests {
         let saved = mercury_engine::conversation_json(&session.dir).unwrap().unwrap();
         let prompts: Vec<_> = saved["turns"].as_array().unwrap().iter().map(|turn| turn["prompt"].as_str().unwrap()).collect();
         assert_eq!(prompts, ["kept-turn", "after-rewind"]);
+        // Each turn has a prompt and an answer. Rows 3 through 6 belonged to removed turns.
+        let url = format!("{}/api/sessions/{sid}/messages", gateway.http_url());
+        let client = reqwest::Client::new();
+        let read = async |suffix: &str| client.get(format!("{url}{suffix}"))
+            .bearer_auth(gateway.token()).send().await.unwrap();
+        assert_eq!(read("/3").await.status(), StatusCode::NOT_FOUND);
+        let current = read("").await.json::<Value>().await.unwrap();
+        let ids = |rows: &[Value]| rows.iter().map(|row| row["row_id"].as_u64().unwrap()).collect::<Vec<_>>();
+        assert_eq!(ids(current["messages"].as_array().unwrap()), [1, 2, 7, 8]);
+        assert_eq!(read("/7").await.json::<Value>().await.unwrap()["message"]["content"], "after-rewind");
+
+        // Replay the last admission as the active run with an out-of-date epoch.
+        let admission = {
+            let mut view = lock(&session.view);
+            let id = view.authority.receipts.back().unwrap().id.clone();
+            view.running = true;
+            view.current_admission = Some(id.clone());
+            id
+        };
+        let replay = shared.http_run_snapshot(&sid, &admission, 0, Some("stale")).await.unwrap();
+        assert_eq!(ids(replay["messages"].as_array().unwrap()), [7, 8]);
+        {
+            let mut view = lock(&session.view);
+            view.running = false;
+            view.current_admission = None;
+        }
+
+        // Crossing the first rewind must carry its gap forward even after reopening.
+        let before = shared.snapshot(&session, &peer, false);
+        shared.mutate(&json!({"session_id":sid,"operation":"rewind","request_id":"again","payload":{"keep_turns":0},
+            "expected_revision":before["revision"],"expected_generation":before["execution_generation"]}), &peer, true)
+            .await.unwrap_or_else(|e| panic!("{}", e.message));
+        say("replacement").await;
+        let saved = read_record(&session.dir).unwrap();
+        assert_eq!(ids(&transcript(&sid, &saved.history, saved.authority.as_ref())), [9, 10]);
+        assert_eq!(read("/7").await.status(), StatusCode::NOT_FOUND);
         gateway.shutdown().await.unwrap();
         server.abort();
     }
 }
 
 impl Authority {
+    /// Never reuse row IDs cached by Show all or Copy. If a later rewind cuts
+    /// past an earlier gap, both sets of retired IDs precede the next new turn.
+    pub(super) fn transcript_gaps(&self) -> BTreeMap<usize, usize> {
+        let mut gaps = BTreeMap::new();
+        let mut boundary = usize::MAX;
+        for rewind in self.source_rewinds.iter().rev() {
+            boundary = boundary.min(rewind.kept_turns);
+            *gaps.entry(boundary).or_default() += rewind.removed_rows;
+        }
+        gaps
+    }
+
     pub(super) fn moved_capture(&self, generation: u64) -> bool {
         self.source_moves
             .last()

@@ -569,8 +569,7 @@ pub(super) async fn history(
         };
     // Fingerprint the original cursor row before previewing only the requested window.
     if let Some(limit) = query.tool_preview_chars {
-        let (through_page, following) = messages.split_at_mut(end);
-        tool_preview::bound(&mut through_page[start..], following, limit);
+        tool_preview::bound(&mut messages, start..end, limit);
     }
     let page: Vec<_> = messages.into_iter().skip(start).take(end - start).map(project).collect();
     protected_read(
