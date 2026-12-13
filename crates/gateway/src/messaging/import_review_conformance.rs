@@ -118,6 +118,7 @@ async fn import_review_verifies_one_route_then_reopens_with_the_same_next_slot()
     }
     // Save a separate profile default and reselect the direct provider.
     // The scheduler must not claim an occurrence on a different endpoint.
+    mercury_engine::models::register_cliproxyapi(&REPORT);
     let home = gateway.shared.library.root();
     let proxy = mercury_engine::Config {
         kind: mercury_engine::ProviderKind::CliProxyApi,

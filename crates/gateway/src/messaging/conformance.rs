@@ -368,18 +368,17 @@ fn prompt_id(attempt: &SendAttempt) -> &str {
     action_id
 }
 
-#[tokio::test]
-async fn cpa_channel_report_is_operator_only_and_keeps_other_messages_moving() {
+mod report_fixture {
     use futures_util::future::BoxFuture;
     use mercury_engine::{Config, models::{ConfiguredEndpoint, Model as CatalogModel, ModelRoute, ProviderCatalog}};
     use reqwest::Client;
     use std::{path::Path, sync::atomic::{AtomicUsize, Ordering}};
     use tokio::sync::Semaphore;
 
-    struct ReportFixture {
-        calls: AtomicUsize,
-        started: Semaphore,
-        release: Semaphore,
+    pub(super) struct ReportFixture {
+        pub(super) calls: AtomicUsize,
+        pub(super) started: Semaphore,
+        pub(super) release: Semaphore,
     }
 
     impl ProviderCatalog for ReportFixture {
@@ -391,7 +390,9 @@ async fn cpa_channel_report_is_operator_only_and_keeps_other_messages_moving() {
             Box::pin(async { ModelRoute::default() })
         }
         fn context_length(&self, _: &Config) -> Option<u64> { None }
-        fn identity(&self, _: &Config) -> Option<[u8; 32]> { None }
+        fn identity(&self, config: &Config) -> Option<[u8; 32]> {
+            (config.api_key == "proxy-fixture").then_some([7; 32])
+        }
         fn group_label<'a>(&self, group: &'a str) -> &'a str { group }
         fn report<'a>(&self, _: &'a Config, _: &'a Client, _: Option<&'a str>, _: bool, _: bool)
             -> BoxFuture<'a, anyhow::Result<String>> {
@@ -411,11 +412,18 @@ async fn cpa_channel_report_is_operator_only_and_keeps_other_messages_moving() {
         }
     }
 
-    static REPORT: ReportFixture = ReportFixture {
+    pub(super) static REPORT: ReportFixture = ReportFixture {
         calls: AtomicUsize::new(0),
         started: Semaphore::const_new(0),
         release: Semaphore::const_new(0),
     };
+}
+
+use report_fixture::REPORT;
+
+#[tokio::test]
+async fn cpa_channel_report_is_operator_only_and_keeps_other_messages_moving() {
+    use std::sync::atomic::Ordering;
     mercury_engine::models::register_cliproxyapi(&REPORT);
 
     let root = TempDir::new().unwrap();
