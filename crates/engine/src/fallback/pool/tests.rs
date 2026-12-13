@@ -37,6 +37,58 @@ fn enable(profile: &Path, base: &str) {
 }
 
 #[test]
+fn a_pool_requires_the_same_model_kind_and_canonical_api_path() {
+    let base = "http://127.0.0.1:19873/one/v1";
+    let pool = CredentialPool {
+        base_url: base.into(),
+        model: "selected".into(),
+        endpoints: vec!["first".into(), "second".into()],
+    };
+    let config = Config {
+        base_url: format!("{base}/"),
+        model: " selected ".into(),
+        ..Default::default()
+    };
+    assert!(pool.matches(&config));
+    assert!(!pool.matches(&Config {
+        model: "other".into(),
+        ..config.clone()
+    }));
+    assert!(!pool.matches(&Config {
+        kind: ProviderKind::CommandCode,
+        ..config.clone()
+    }));
+    assert!(!pool.matches(&Config {
+        base_url: "http://127.0.0.1:19873/two/v1".into(),
+        ..config
+    }));
+}
+
+#[test]
+fn a_rejection_stays_with_the_failed_endpoint_even_when_keys_match() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = home.path();
+    let store = EndpointStore::open(&profile.join("providers")).unwrap();
+    let a = "http://127.0.0.1:19873/one/v1";
+    let b = "http://127.0.0.1:19873/two/v1";
+    let first = save(profile, a, "first", "shared-fixture");
+    let second = save(profile, b, "second", "shared-fixture");
+    let alternate = save(profile, a, "alternate", "another-fixture");
+    store.reject_pool_key(&first).unwrap();
+    assert!(store.pool_config("first").is_err());
+    assert!(store.pool_config("second").unwrap() == second);
+    assert!(store.pool_config("alternate").unwrap() == alternate);
+
+    // An alias saved later inherits a rejection only within the same scope.
+    save(profile, a, "alias", "shared-fixture");
+    save(profile, b, "remote", "shared-fixture");
+    assert!(store.pool_config("alias").is_err());
+    assert!(store.pool_config("remote").unwrap() == second);
+    save(profile, a, "first", "another-fixture");
+    assert!(store.pool_config("first").unwrap() == alternate);
+}
+
+#[test]
 fn membership_requires_the_same_scope_key_and_profile_even_after_rotation() {
     let a = tempfile::tempdir().unwrap();
     let b = tempfile::tempdir().unwrap();
@@ -202,7 +254,7 @@ async fn a_pool_cannot_substitute_a_different_destination_or_drop_required_capab
         .unwrap()
         .credential_pool
         .unwrap();
-    let mut chain = Chain::new(config, GenerationOptions::default(), vec![]).with_required(
+    let mut chain = Chain::new(config.clone(), GenerationOptions::default(), vec![]).with_required(
         RequiredCapabilities {
             tools: true,
             images: true,
@@ -211,6 +263,19 @@ async fn a_pool_cannot_substitute_a_different_destination_or_drop_required_capab
     );
     chain.use_pool(&pool);
     assert!(chain.next(dir.path(), &mut HashSet::new()).await.is_none());
+    // The same catalog satisfies a text-only request, but supplies no free pricing.
+    let mut cost = Chain::new(config.clone(), GenerationOptions::default(), vec![]);
+    cost.routing.defaults.free_only = Some(true);
+    cost.use_pool(&pool);
+    assert!(cost.next(dir.path(), &mut HashSet::new()).await.is_none());
+    let mut allowed = Chain::new(config, GenerationOptions::default(), vec![]);
+    allowed.use_pool(&pool);
+    assert!(
+        allowed
+            .next(dir.path(), &mut HashSet::new())
+            .await
+            .is_some()
+    );
     task.abort();
 }
 
@@ -273,10 +338,20 @@ async fn out_of_scope_seen_and_cooling_members_make_no_catalog_requests() {
     );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 
+    // Keyless local endpoints remain usable directly, never as saved pool keys.
+    save(profile, &base, "first", "");
+    endpoints.remove("second").unwrap();
+    assert!(
+        new_chain()
+            .next(profile, &mut HashSet::new())
+            .await
+            .is_none()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
     // Rebuild the profile from saved endpoints. Each route now has exactly
     // one exclusion, so neither can be probed to discover the catalog.
     endpoints.remove("first").unwrap();
-    endpoints.remove("second").unwrap();
     let first = Provider::new(save(profile, &base, "first", "fixture-seen")).unwrap();
     let second = Provider::new(save(profile, &base, "second", "fixture-cooling")).unwrap();
     let mut seen = HashSet::from([first.route_identity()]);
