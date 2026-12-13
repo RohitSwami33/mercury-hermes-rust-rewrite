@@ -22,7 +22,7 @@ Mercury stores its own catalog, turns, receipts and routines in `mercury.db`. Th
 
 ## Advertised methods
 
-Mercury declares **266** static methods in its gateway, profile, Teams, and roster dispatch tables. It also advertises methods from registered stock adapters. Request schemas, transport requirements, and effect authorization govern use of each method. [Gateway discovery](crates/gateway/src/lib.rs) · [Mercury operation catalog](crates/gateway/src/teams/actions.rs)
+Mercury declares **269** static methods in its gateway, profile, Teams, and roster dispatch tables. It also advertises methods from registered stock adapters. Request schemas, transport requirements, and effect authorization govern use of each method. [Gateway discovery](crates/gateway/src/lib.rs) · [Mercury operation catalog](crates/gateway/src/teams/actions.rs)
 
 | Stock list | Stock names | Advertised by Mercury | Absent |
 | --- | ---: | ---: | ---: |

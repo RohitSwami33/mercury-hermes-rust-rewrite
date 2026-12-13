@@ -661,7 +661,7 @@ impl Store {
         })
     }
 
-    fn home(&self, connection: &str) -> Result<Option<String>> {
+    pub(super) fn home(&self, connection: &str) -> Result<Option<String>> {
         self.read(|db| {
             Ok(db
                 .query_row(

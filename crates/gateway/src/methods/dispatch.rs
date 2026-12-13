@@ -445,6 +445,9 @@ impl Shared {
             "session.save" => self.session_save(params).await,
             "message.react" => self.session_react(params, peer).await,
             "session.prune" => self.prune_sessions(params, peer).await,
+            "handoff.request" => self.handoff_request(params).await,
+            "handoff.state" => self.handoff_state(params).await,
+            "handoff.fail" => self.handoff_fail(params).await,
             "session.most_recent" => {
                 let sessions = blocking(move || library.sessions(None)).await?;
                 let latest = sessions.into_iter().filter(|s| !s.archived && s.bot.is_none() && peer.member.is_none_or(|actor| self.member_views_session(&actor, s))).max_by(|a, b| a.recency().cmp(b.recency()))

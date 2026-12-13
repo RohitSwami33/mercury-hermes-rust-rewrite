@@ -45,6 +45,9 @@ pub(super) const METHODS: &[&str] = &[
     "free_tier.claim_nudge",
     "free_tier.provision",
     "free_tier.status",
+    "handoff.fail",
+    "handoff.request",
+    "handoff.state",
     "i18n.catalog",
     "i18n.languages",
     "image.attach",
@@ -172,6 +175,9 @@ const PRIVATE: &[&str] = &[
     "mcp.servers.test",
     "connectors.policy.set",
     "worker.adopt", "worker.persist", "worker.register",
+    // Handoff verbs move a session's context to an external platform route;
+    // like `messaging.send` they need the private local client.
+    "handoff.fail", "handoff.request", "handoff.state",
 ];
 
 /// Settings keys a member peer may read, mirroring the `config.show` member filter.
@@ -1382,6 +1388,7 @@ mod connectors;
 mod delegation;
 mod dispatch;
 mod foreign_sessions;
+mod handoff;
 // `pub(super)` so the OpenAI adapter can reuse the strict data-URL
 // decoder; the `image.*` handlers themselves stay peer-gated in `dispatch`.
 pub(super) mod images;

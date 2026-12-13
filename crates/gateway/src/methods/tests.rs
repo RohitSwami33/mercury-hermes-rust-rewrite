@@ -4,6 +4,7 @@ mod browser;
 mod btw;
 mod connectors;
 mod groups;
+mod handoff;
 mod learning;
 mod mcp;
 mod model;
@@ -1148,6 +1149,20 @@ async fn every_advertised_method_answers_in_its_published_shape() {
     let deleted = call("learning.delete", json!({"id":"learning-shape"})).await.unwrap();
     assert_eq!(deleted["ok"], true, "{deleted:?}");
 
+    // Handoff verbs need their session/platform arguments; with no home
+    // destination configured the request queues and state stays pending.
+    let handoff_sid = call("session.create", json!({"title":"Handoff shape"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+    let queued = call("handoff.request", json!({"session_id":handoff_sid,"platform":"telegram"})).await.unwrap();
+    assert_eq!(queued, json!({"queued":true,"session_key":handoff_sid,"platform":"telegram","home_name":""}));
+    assert_eq!(
+        call("handoff.state", json!({"session_id":handoff_sid})).await.unwrap(),
+        json!({"state":"pending","platform":"telegram","error":""})
+    );
+    assert_eq!(
+        call("handoff.fail", json!({"session_id":handoff_sid,"error":"shape timeout"})).await.unwrap(),
+        json!({"failed":true,"state":"failed"})
+    );
+
     let unanswered = [
         "llm.oneshot", "prompt.btw", "command.resolve", "skill.curator.consolidate",
         "free_tier.challenge_result", "display.start", "display.lease.acquire",
@@ -1170,6 +1185,7 @@ async fn every_advertised_method_answers_in_its_published_shape() {
         "inbox.read", "skill.rollback",
         "command.dispatch", "connectors.tools", "request.answer", "message.react",
         "learning.delete", "learning.edit", "learning.detail",
+        "handoff.request", "handoff.state", "handoff.fail",
     ];
     for method in METHODS.iter().filter(|name| !name.starts_with("session.") && !name.starts_with("rollback.") && !unanswered.contains(name)
         && !exercised_with_arguments.contains(name))

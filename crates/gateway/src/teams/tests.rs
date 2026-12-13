@@ -151,7 +151,7 @@
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 248);
+        assert_eq!(methods.len(), 251);
         assert!(!member_profile_read("profiles.configure"));
         assert!(member_profile_read("spawn_tree.list"));
         assert!(member_profile_read("spawn_tree.load"));
@@ -238,6 +238,19 @@
         // members neither discover nor call them, and scoped session grants
         // carry no operation entry for them.
         for method in ["worker.adopt", "worker.persist", "worker.register"] {
+            assert_eq!(
+                actions::classify(method, &json!({})).map(|operation| operation.target),
+                Ok(Target::UnscopedProfile),
+                "{method}"
+            );
+            assert!(!member_profile_read(method), "{method}");
+            assert!(!member_session_effect(method, &json!({})), "{method}");
+            assert!(crate::permissions::operation(method).is_none(), "{method}");
+        }
+        // Handoff verbs route session context to an external platform home
+        // destination, like `session.handoff`/`messaging.send`: owner-only,
+        // with no member profile read or session effect.
+        for method in ["handoff.request", "handoff.state", "handoff.fail"] {
             assert_eq!(
                 actions::classify(method, &json!({})).map(|operation| operation.target),
                 Ok(Target::UnscopedProfile),

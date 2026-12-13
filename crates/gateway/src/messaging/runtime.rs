@@ -1453,6 +1453,24 @@ impl Host {
         self.store.set_wake_target(identity, &target)
     }
 
+    /// The configured home destination route for a platform, when an
+    /// enabled connection for that platform has one. The store records no
+    /// display name for a home route, so callers get only the route id.
+    pub(crate) fn home_route_for_platform(&self, platform: &str) -> Result<Option<String>> {
+        let wanted = platform.trim().to_ascii_lowercase();
+        if wanted.is_empty() {
+            return Ok(None);
+        }
+        for settings in self.store.connection_settings()? {
+            if settings.enabled && settings.platform.eq_ignore_ascii_case(&wanted)
+                && let Some(route) = self.store.home(&settings.name)?
+            {
+                return Ok(Some(route));
+            }
+        }
+        Ok(None)
+    }
+
     pub fn manual_notification(&self, route: &str, request: &str, text: String) -> Result<String> {
         ensure!(valid_id(route) && valid_id(request), "Invalid messaging destination or request identity");
         let route = self.store.route(route)?.context("Unknown messaging destination")?;
