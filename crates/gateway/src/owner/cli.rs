@@ -37,8 +37,8 @@ pub async fn serve(
     args: impl IntoIterator<Item = String>,
     configure_stock_plugins: impl FnOnce(&mut GatewayConfig),
 ) -> Result<()> {
-    let mut port = 8765;
-    let mut host: IpAddr = "127.0.0.1".parse()?;
+    let mut port: Option<u16> = None;
+    let mut host: Option<IpAddr> = None;
     let mut allow_remote = false;
     let mut tls_cert = None;
     let mut tls_key = None;
@@ -87,18 +87,20 @@ pub async fn serve(
             }
             "--bound-provider-env" => bound_provider = true,
             "--port" => {
-                port = args
-                    .next()
-                    .context("--port requires a port number")?
-                    .parse()
-                    .context("Invalid port")?
+                port = Some(
+                    args.next()
+                        .context("--port requires a port number")?
+                        .parse()
+                        .context("Invalid port")?,
+                )
             }
             "--host" => {
-                host = args
-                    .next()
-                    .context("--host requires an IP address")?
-                    .parse()
-                    .context("Invalid IP address")?
+                host = Some(
+                    args.next()
+                        .context("--host requires an IP address")?
+                        .parse()
+                        .context("Invalid IP address")?,
+                )
             }
             "--allow-remote" => allow_remote = true,
             "--tls-cert" => {
@@ -123,7 +125,7 @@ pub async fn serve(
             }
             "--help" | "-h" => {
                 println!(
-                    "Mercury gateway\n\nUsage: mercury-gateway [--host 127.0.0.1] [--port 8765] [--data-dir PATH] [--token-file PATH] [--allow-remote --tls-cert PATH --tls-key PATH] [--hosted-rooms]\n       mercury-gateway client --url URL [--token TOKEN] [--token-file PATH] [--tls-ca PATH | --accept-cert] [--method NAME] [--params JSON]\n\nProvider: MERCURY_BASE_URL, MERCURY_MODEL, MERCURY_API_KEY\nSet MERCURY_PROVIDER_KIND=cliproxyapi for a CLIProxyAPI endpoint. Optional settings use MERCURY_CLIPROXYAPI_SETTINGS JSON.\nAuthentication: MERCURY_GATEWAY_SERVER_TOKEN or a private generated token file\nRemote mode: --allow-remote requires a non-loopback --host, --tls-cert, --tls-key, and MERCURY_DASHBOARD_SESSION_TOKEN or dashboard basic auth\nClient token: MERCURY_DASHBOARD_SESSION_TOKEN or MERCURY_GATEWAY_TOKEN\nHosted rooms require --hosted-rooms.\nSupports a documented subset of the upstream legacy and hermes-gateway-v1 WebSocket protocols.\nUse rpc.discover for the supported method list.\nUse mercury-gateway gateway skills --help for managed skill reviews.\nUse mercury-gateway gateway telegram --help for headless Telegram.\nUse mercury-gateway gateway password --help for published sign-in.\nUse mercury-gateway gateway status for private readiness and mercury-gateway gateway drain to settle work before restart. Ctrl-C or SIGTERM shuts down immediately."
+                    "Mercury gateway\n\nUsage: mercury-gateway [--host 127.0.0.1] [--port 8000] [--data-dir PATH] [--token-file PATH] [--allow-remote --tls-cert PATH --tls-key PATH] [--hosted-rooms]\n       mercury-gateway client --url URL [--token TOKEN] [--token-file PATH] [--tls-ca PATH | --accept-cert] [--method NAME] [--params JSON]\n\nProvider: MERCURY_BASE_URL, MERCURY_MODEL, MERCURY_API_KEY\nSet MERCURY_PROVIDER_KIND=cliproxyapi for a CLIProxyAPI endpoint. Optional settings use MERCURY_CLIPROXYAPI_SETTINGS JSON.\nBind env: MERCURY_GATEWAY_HOST (default 127.0.0.1), MERCURY_GATEWAY_PORT (default 8000), MERCURY_DATA_DIR. Explicit --host/--port/--data-dir flags win over env; an invalid env value refuses startup.\nAuthentication: MERCURY_GATEWAY_SERVER_TOKEN or a private generated token file\nRemote mode: --allow-remote requires a non-loopback --host, --tls-cert, --tls-key, and MERCURY_DASHBOARD_SESSION_TOKEN or dashboard basic auth\nClient token: MERCURY_DASHBOARD_SESSION_TOKEN or MERCURY_GATEWAY_TOKEN\nHosted rooms require --hosted-rooms.\nSupports a documented subset of the upstream legacy and hermes-gateway-v1 WebSocket protocols.\nUse rpc.discover for the supported method list.\nUse mercury-gateway gateway skills --help for managed skill reviews.\nUse mercury-gateway gateway telegram --help for headless Telegram.\nUse mercury-gateway gateway password --help for published sign-in.\nUse mercury-gateway gateway status for private readiness and mercury-gateway gateway drain to settle work before restart. The first Ctrl-C or SIGTERM drains in-flight work for up to MERCURY_DRAIN_TIMEOUT_SECS seconds (default 25); a second signal abandons the drain and exits at once (teardown bounded to two seconds)."
                 );
                 println!(
                     "\nUse mercury-gateway [gateway] chat --help for terminal chat.\nUse mercury-gateway [gateway] admin --help for owner administration."
@@ -133,6 +135,9 @@ pub async fn serve(
             _ => bail!("Unknown option: {arg}. Use --help"),
         }
     }
+    let host = resolve_host(host, env_value("MERCURY_GATEWAY_HOST")?)?;
+    let port = resolve_port(port, env_value("MERCURY_GATEWAY_PORT")?)?;
+    let drain_timeout = parse_drain_timeout(env_value("MERCURY_DRAIN_TIMEOUT_SECS")?)?;
     ensure!(
         host.is_loopback() || allow_remote,
         "Only loopback gateway listeners are supported unless --allow-remote is present"
@@ -147,7 +152,7 @@ pub async fn serve(
         "Remote mode requires --tls-cert and --tls-key"
     );
     mercury_engine::environment::validate_provider()?;
-    let root = match root {
+    let root = match resolve_data_dir(root, env_value("MERCURY_DATA_DIR")?) {
         Some(root) => root,
         None => default_dir().await?,
     };
@@ -192,15 +197,35 @@ pub async fn serve(
     let ctrl = tokio_util::sync::CancellationToken::new();
     let shared = gateway.shared.clone();
     let shutdown = shared.shutdown.clone();
+    let drain_shared = shared.clone();
     let service = serve_control(control, &root, shared, ctrl.clone());
     let cause = tokio::select! {
-        result = service => result,
-        _ = ctrl.cancelled() => Ok(()),
-        _ = shutdown.cancelled() => Ok(()),
-        result = shutdown_signal() => result,
+        result = service => result.map(|()| false),
+        _ = ctrl.cancelled() => Ok(false),
+        _ = shutdown.cancelled() => Ok(false),
+        result = drain_on_signal(drain_shared.clone(), drain_timeout) => result,
     };
-    gateway.shutdown().await?;
-    cause
+    // Bound the teardown on every path: shutdown's tail can linger on a
+    // stuck service or connection, and a supervisor (Docker, systemd)
+    // must still see the process exit after the drain. Profile locks are
+    // flock-based and release on exit. A timeout is logged, not hidden.
+    // A second signal ("impatient") gets the tighter bound.
+    let impatient = matches!(cause, Ok(true));
+    let bound = if impatient {
+        Duration::from_secs(2)
+    } else {
+        Duration::from_secs(10)
+    };
+    let shutdown_result = match tokio::time::timeout(bound, gateway.shutdown()).await {
+        Ok(result) => result,
+        Err(_) => {
+            eprintln!("gateway shutdown did not finish within {bound:?}; exiting anyway");
+            Ok(())
+        }
+    };
+    // The initiating cause wins: a shutdown failure must not mask why the
+    // serve loop actually ended.
+    cause.and(shutdown_result).map(|_| ())
 }
 
 async fn control(command: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
@@ -241,29 +266,31 @@ async fn serve_host(
 ) -> Result<()> {
     use serde_json::json;
 
-    let mut port = 8765;
-    let mut host: IpAddr = "127.0.0.1".parse()?;
+    let mut port: Option<u16> = None;
+    let mut host: Option<IpAddr> = None;
     let mut homes = Vec::new();
     let mut hosted_rooms = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--host" => {
-                host = args.next().context("--host requires an address")?.parse()?;
+                host = Some(args.next().context("--host requires an address")?.parse()?);
             }
             "--port" => {
-                port = args.next().context("--port requires a number")?.parse()?;
+                port = Some(args.next().context("--port requires a number")?.parse()?);
             }
             "--profile" => homes.push(PathBuf::from(
                 args.next().context("--profile requires a profile home")?,
             )),
             "--hosted-rooms" => hosted_rooms = true,
             "--help" | "-h" => {
-                println!("mercury-gateway gateway host [--host 127.0.0.1] [--port 8765] [--hosted-rooms] --profile PATH [--profile PATH ...]");
+                println!("mercury-gateway gateway host [--host 127.0.0.1] [--port 8000] [--hosted-rooms] --profile PATH [--profile PATH ...] (MERCURY_GATEWAY_HOST/MERCURY_GATEWAY_PORT env fallbacks apply; flags win)");
                 return Ok(());
             }
             _ => bail!("Unknown host option {arg}. Use --help"),
         }
     }
+    let host = resolve_host(host, env_value("MERCURY_GATEWAY_HOST")?)?;
+    let port = resolve_port(port, env_value("MERCURY_GATEWAY_PORT")?)?;
     ensure!(!homes.is_empty(), "Supply at least one --profile home");
     let gateway = GatewayHost::bind((host, port).into()).await?;
     mercury_engine::environment::validate_provider()?;
@@ -305,6 +332,104 @@ async fn shutdown_signal() -> Result<()> {
     #[cfg(not(unix))]
     tokio::signal::ctrl_c().await?;
     Ok(())
+}
+
+const DEFAULT_GATEWAY_HOST: &str = "127.0.0.1";
+const DEFAULT_GATEWAY_PORT: u16 = 8000;
+const DEFAULT_DRAIN_TIMEOUT_SECS: u64 = 25;
+
+/// Read an env var, treating unset, empty, and whitespace-only values as
+/// unset. A non-UTF8 value is a startup error naming the variable, never a
+/// silent unset.
+fn env_value(name: &str) -> Result<Option<String>> {
+    match std::env::var(name) {
+        Ok(value) if !value.trim().is_empty() => Ok(Some(value)),
+        Ok(_) => Ok(None),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("{name} is not valid UTF-8")
+        }
+    }
+}
+
+fn resolve_host(cli: Option<IpAddr>, env: Option<String>) -> Result<IpAddr> {
+    // An invalid env value refuses startup even when a flag overrides it:
+    // silently ignoring a misconfigured variable hides operator mistakes.
+    let env_host = env
+        .map(|value| {
+            value.trim().parse().map_err(|_| {
+                anyhow::anyhow!(
+                    "Invalid MERCURY_GATEWAY_HOST '{value}': expected an IP address"
+                )
+            })
+        })
+        .transpose()?;
+    if let Some(host) = cli {
+        return Ok(host);
+    }
+    match env_host {
+        Some(host) => Ok(host),
+        None => Ok(DEFAULT_GATEWAY_HOST.parse()?),
+    }
+}
+
+fn resolve_port(cli: Option<u16>, env: Option<String>) -> Result<u16> {
+    let env_port = env
+        .map(|value| {
+            value.trim().parse().map_err(|_| {
+                anyhow::anyhow!(
+                    "Invalid MERCURY_GATEWAY_PORT '{value}': expected a port number 0-65535"
+                )
+            })
+        })
+        .transpose()?;
+    if let Some(port) = cli {
+        return Ok(port);
+    }
+    match env_port {
+        Some(port) => Ok(port),
+        None => Ok(DEFAULT_GATEWAY_PORT),
+    }
+}
+
+fn resolve_data_dir(cli: Option<PathBuf>, env: Option<String>) -> Option<PathBuf> {
+    cli.or_else(|| env.map(|value| PathBuf::from(value.trim())))
+}
+
+fn parse_drain_timeout(env: Option<String>) -> Result<Duration> {
+    let Some(value) = env else {
+        return Ok(Duration::from_secs(DEFAULT_DRAIN_TIMEOUT_SECS));
+    };
+    let seconds: u64 = value.trim().parse().map_err(|_| {
+        anyhow::anyhow!(
+            "Invalid MERCURY_DRAIN_TIMEOUT_SECS '{value}': expected whole seconds 0-60"
+        )
+    })?;
+    let grace = Duration::from_secs(seconds);
+    crate::drain::validate_grace(grace).map_err(|error| {
+        anyhow::anyhow!("Invalid MERCURY_DRAIN_TIMEOUT_SECS '{value}': {error}")
+    })?;
+    Ok(grace)
+}
+
+/// Drain in-flight work on the first signal. A second signal during the
+/// grace window returns `true` ("impatient"): the operator asked to stop
+/// now, so the caller bounds the remaining teardown instead of waiting
+/// on it indefinitely.
+async fn drain_on_signal(
+    shared: std::sync::Arc<crate::Shared>,
+    grace: Duration,
+) -> Result<bool> {
+    shutdown_signal().await?;
+    // start_drain fences new work and cancels `shutdown` once admitted work
+    // settles or the grace deadline passes. A repeat call (or one racing an
+    // existing shutdown) just reports the standing deadline or errors, and
+    // waiting on `shutdown` below is correct either way.
+    let _ = shared.start_drain(grace);
+    tokio::select! {
+        _ = shared.shutdown.cancelled() => Ok(false),
+        result = shutdown_signal() => result.map(|()| true),
+    }
 }
 
 fn read_or_create_token(path: &Path) -> Result<String> {
@@ -354,5 +479,125 @@ fn read_or_create_token(path: &Path) -> Result<String> {
             Ok(token)
         }
         Err(error) => Err(error).context("Could not inspect token file"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn some_env(value: &str) -> Option<String> {
+        Some(value.to_string())
+    }
+
+    #[test]
+    fn port_cli_wins_over_env() {
+        assert_eq!(resolve_port(Some(1234), some_env("9999")).unwrap(), 1234);
+    }
+
+    #[test]
+    fn port_env_used_without_cli() {
+        assert_eq!(resolve_port(None, some_env("9999")).unwrap(), 9999);
+        assert_eq!(resolve_port(None, some_env("0")).unwrap(), 0);
+    }
+
+    #[test]
+    fn port_defaults_to_8000() {
+        assert_eq!(resolve_port(None, None).unwrap(), 8000);
+    }
+
+    #[test]
+    fn port_invalid_env_refuses_startup() {
+        for value in ["abc", "65536", "-1", "80.5"] {
+            let error = resolve_port(None, some_env(value)).unwrap_err();
+            assert!(
+                error.to_string().contains("MERCURY_GATEWAY_PORT"),
+                "{value}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_env_refuses_even_with_cli_flag() {
+        assert!(resolve_port(Some(1234), some_env("abc")).is_err());
+        assert!(
+            resolve_host(Some("127.0.0.1".parse().unwrap()), some_env("localhost")).is_err()
+        );
+    }
+
+    #[test]
+    fn host_cli_wins_over_env() {
+        let cli: IpAddr = "127.0.0.1".parse().unwrap();
+        assert_eq!(resolve_host(Some(cli), some_env("0.0.0.0")).unwrap(), cli);
+    }
+
+    #[test]
+    fn host_env_used_without_cli() {
+        let expected: IpAddr = "0.0.0.0".parse().unwrap();
+        assert_eq!(resolve_host(None, some_env("0.0.0.0")).unwrap(), expected);
+    }
+
+    #[test]
+    fn host_defaults_to_loopback() {
+        let expected: IpAddr = "127.0.0.1".parse().unwrap();
+        assert_eq!(resolve_host(None, None).unwrap(), expected);
+    }
+
+    #[test]
+    fn host_invalid_env_refuses_startup() {
+        for value in ["localhost", "999.0.0.1", "127.0.0.1:8000"] {
+            let error = resolve_host(None, some_env(value)).unwrap_err();
+            assert!(
+                error.to_string().contains("MERCURY_GATEWAY_HOST"),
+                "{value}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn data_dir_cli_wins_over_env() {
+        let cli = resolve_data_dir(Some(PathBuf::from("/cli")), some_env("/env"));
+        assert_eq!(cli, Some(PathBuf::from("/cli")));
+    }
+
+    #[test]
+    fn data_dir_env_used_without_cli() {
+        assert_eq!(
+            resolve_data_dir(None, some_env("/env")),
+            Some(PathBuf::from("/env"))
+        );
+        assert_eq!(resolve_data_dir(None, None), None);
+    }
+
+    #[test]
+    fn drain_timeout_defaults_to_25_seconds() {
+        assert_eq!(parse_drain_timeout(None).unwrap(), Duration::from_secs(25));
+    }
+
+    #[test]
+    fn drain_timeout_parses_env_seconds() {
+        assert_eq!(
+            parse_drain_timeout(some_env("10")).unwrap(),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            parse_drain_timeout(some_env("0")).unwrap(),
+            Duration::from_secs(0)
+        );
+        assert_eq!(
+            parse_drain_timeout(some_env(" 60 ")).unwrap(),
+            Duration::from_secs(60)
+        );
+    }
+
+    #[test]
+    fn drain_timeout_invalid_env_refuses_startup() {
+        for value in ["abc", "-5", "61", "99999999999999999999999"] {
+            let error = parse_drain_timeout(some_env(value)).unwrap_err();
+            assert!(
+                error.to_string().contains("MERCURY_DRAIN_TIMEOUT_SECS"),
+                "{value}: {error}"
+            );
+        }
     }
 }
