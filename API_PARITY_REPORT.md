@@ -24,7 +24,7 @@ The [HTTP Runs API](crates/gateway/src/http_runs.rs) accepts submissions, approv
 
 ## Advertised methods
 
-Mercury declares **279** static methods in its gateway, profile, Teams, and roster dispatch tables. It also advertises methods from registered stock adapters. Request schemas, transport requirements, and effect authorization govern use of each method. [Gateway discovery](crates/gateway/src/lib.rs) · [Mercury operation catalog](crates/gateway/src/teams/actions.rs)
+Mercury declares **281** static methods in its gateway, profile, Teams, and roster dispatch tables. It also advertises methods from registered stock adapters. Request schemas, transport requirements, and effect authorization govern use of each method. [Gateway discovery](crates/gateway/src/lib.rs) · [Mercury operation catalog](crates/gateway/src/teams/actions.rs)
 
 | Stock set | Distinct names | In Mercury’s four tables | Absent from those tables |
 | --- | ---: | ---: | ---: |
