@@ -855,6 +855,8 @@ impl Library {
     }
 
     fn with_catalog<T>(&self, save: bool, f: impl FnOnce(&mut Catalog) -> Result<T>) -> Result<T> {
+        #[cfg(test)]
+        catalog_snapshot::CATALOG_READS.set(catalog_snapshot::CATALOG_READS.get() + 1);
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)

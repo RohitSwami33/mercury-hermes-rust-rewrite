@@ -158,3 +158,76 @@ fn compare_startup_catalog_reads() {
         timings.0[4], timings.1[4]
     );
 }
+
+#[test]
+fn startup_queries_share_one_catalog_read_for_a_large_profile() {
+    let root = tempfile::tempdir().unwrap();
+    let lib = Library::open(root.path()).unwrap();
+    let project = lib.add_project(root.path()).unwrap();
+    lib.with_catalog(true, |catalog| {
+        for i in 0..256 {
+            let mut row = lib.new_record(Some(&project.id), Some("Test"), SessionSource::Native);
+            row.archived = i % 4 == 0;
+            row.last_active = Some(now());
+            fs::create_dir(root.path().join("sessions").join(&row.id))?;
+            catalog.sessions.push(row);
+        }
+        catalog.selected_project = Some(project.id.clone());
+        catalog.active_session = Some(catalog.sessions.last().unwrap().id.clone());
+        Ok(())
+    })
+    .unwrap();
+    CATALOG_READS.set(0);
+    let view = lib.catalog_snapshot().unwrap();
+    let mut scoped = SessionQuery {
+        hide_empty: true,
+        project_id: Some(project.id.clone()),
+        ..Default::default()
+    };
+    assert!(view.has_sessions(&scoped).unwrap());
+    assert_eq!(view.selected_project(), Some(&project));
+    assert_eq!(view.projects().len(), 1);
+    assert_eq!(view.list_sessions(&scoped).unwrap().len(), 192);
+    assert!(view.active_session().is_some());
+    scoped.archive = ArchiveFilter::All;
+    assert_eq!(view.list_sessions(&scoped).unwrap().len(), 256);
+    scoped.archive = ArchiveFilter::Archived;
+    assert_eq!(view.list_sessions(&scoped).unwrap().len(), 64);
+    assert_eq!(CATALOG_READS.replace(0), 1, "startup reopened the catalog");
+}
+
+#[test]
+fn rebuilding_search_counts_active_and_archived_messages_without_roster_rows() {
+    let root = tempfile::tempdir().unwrap();
+    let lib = Library::open(root.path()).unwrap();
+    let mut ids = Vec::new();
+    for title in ["Current", "Archived", "Roster only"] {
+        let row = lib.create_session(None, Some(title)).unwrap();
+        mercury_engine::Session::open(&row.directory)
+            .unwrap()
+            .record_turn(mercury_engine::Turn {
+                message_times: vec![],
+                prompt: title.into(),
+                context: String::new(),
+                attachments: vec![],
+                model: "fixture".into(),
+                entries: vec![],
+                status: mercury_engine::Status::Complete,
+            })
+            .unwrap();
+        lib.touch_session(&row.id).unwrap();
+        ids.push(row.id);
+    }
+    lib.set_archived(&ids[1], true).unwrap();
+    lib.with_catalog(true, |catalog| {
+        find_session_mut(catalog, &ids[2])?.bot = Some("fixture".into());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(lib.rebuild_history_search().unwrap(), 2);
+    assert_eq!(
+        lib.rebuild_history_search().unwrap(),
+        2,
+        "rebuild must replace prior rows"
+    );
+}

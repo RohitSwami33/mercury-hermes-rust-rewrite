@@ -81,3 +81,76 @@ fn archive_hints_follow_the_project_while_command_center_keeps_all_chats() {
         assert_eq!(app.sessions, [lib.session(&archived.id).unwrap()]);
     });
 }
+
+#[test]
+fn closed_archived_tabs_and_empty_project_hints_survive_startup() {
+    isolated_ui_test(|| {
+        let lib = Library::open_default().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let project = lib.add_project(workspace.path()).unwrap();
+        let old = saved(&lib, None, "Archived elsewhere");
+        let mut tabs = tabs::State::default();
+        tabs.activate(&old, false);
+        tabs.close(&old.id);
+        tabs.save(lib.root()).unwrap();
+        lib.set_archived(&old.id, true).unwrap();
+        lib.select_project(Some(&project.id)).unwrap();
+
+        let (mut app, _) = Mercury::new();
+        app.refresh_sessions();
+        assert!(app.sessions.is_empty());
+        assert!(
+            !app.has_archived_sessions,
+            "another project's archive leaked into the hint"
+        );
+        let snapshot = lib.catalog_snapshot().unwrap();
+        assert!(!app.has_archived(&snapshot));
+        let mut restored = tabs::State::load(&snapshot);
+        assert!(restored.entries.is_empty() && restored.active.is_none());
+        assert_eq!(restored.reopen().as_deref(), Some(old.id.as_str()));
+        assert!(restored.reopen().is_none());
+    });
+}
+
+#[test]
+fn archive_hint_and_command_center_follow_the_live_gateway_selection() {
+    isolated_ui_test(|| {
+        let lib = Library::open_default().unwrap();
+        let old = saved(&lib, None, "Old notes");
+        lib.set_archived(&old.id, true).unwrap();
+        let active = saved(&lib, None, "Current");
+        let (mut app, _) = Mercury::new();
+        app.refresh_sessions();
+        assert_eq!(app.archive_filter, ArchiveFilter::Active);
+        assert!(app.sessions.iter().any(|s| s.id == active.id));
+        assert!(!app.needs_archive_hint());
+        assert!(!app.has_archived_sessions);
+        app.archive_filter = ArchiveFilter::Archived;
+        app.sessions.clear();
+        assert!(!app.needs_archive_hint());
+        app.archive_filter = ArchiveFilter::Active;
+        assert!(app.needs_archive_hint());
+        app.command_sessions.clear();
+        app.command_error = Some("old error".into());
+        app.refresh_command_center();
+        assert!(app.command_error.is_none());
+        assert!(app.command_sessions.iter().any(|s| s.id == old.id));
+        assert!(app.command_sessions.iter().any(|s| s.id == active.id));
+        let origin = "http://127.0.0.1:1";
+        connections::save_test_token(lib.root(), origin, "fixture").unwrap();
+        app.connections.config.url = origin.into();
+        app.connections.config.mode = connections::Mode::Remote;
+        app.refresh_gateway_route();
+        app.chat.tasks.clear();
+        assert!(app.chat.is_remote());
+        assert!(!app.needs_archive_hint());
+        app.refresh_command_center();
+        assert!(app.command_sessions.is_empty() && app.command_error.is_none());
+        app.connections.config.mode = connections::Mode::Local;
+        app.refresh_gateway_route();
+        assert!(!app.chat.is_remote());
+        assert_eq!(app.current.as_ref().unwrap().id, active.id);
+        assert!(app.sessions.iter().any(|s| s.id == active.id));
+        app.chat.tasks.clear();
+    });
+}

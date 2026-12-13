@@ -153,9 +153,13 @@ async fn rapid_edits_send_one_query_and_late_results_cannot_replace_the_newer_li
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let mut app = remote_app(&origin);
     let _ = app.update(Message::ToggleChatSearch);
-    let edits = ["p", "pl", "plan"].map(|query| app.update(Message::Search(query.into())));
+    // A full burst must still result in one request per resource.
+    let edits = (0..99)
+        .map(|i| format!("draft {i}"))
+        .chain(std::iter::once("plan".to_owned()))
+        .map(|query| app.update(Message::Search(query)));
     let mut timers = outputs(Task::batch(edits)).await;
-    assert_eq!(timers.len(), 3);
+    assert_eq!(timers.len(), 100);
     let queries = Task::batch(timers.drain(..).map(|message| app.update(message)));
     let older = outputs(queries).await;
     assert_eq!(older.len(), 2, "one session list and one project list");

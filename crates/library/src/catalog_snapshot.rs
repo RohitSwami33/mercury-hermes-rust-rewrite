@@ -99,4 +99,9 @@ impl CatalogSnapshot {
 }
 
 #[cfg(test)]
+std::thread_local! {
+    pub(super) static CATALOG_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 mod tests;
