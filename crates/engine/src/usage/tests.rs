@@ -129,9 +129,17 @@ fn a_new_request_replaces_only_the_incomplete_tail_even_inside_a_utf8_character(
         .append(true)
         .open(&ledger)
         .unwrap()
-        .write_all(b"{\"turn\":1")
+        .write_all(&[0xc3; 20_000])
         .unwrap();
     append(dir.path(), &next).unwrap();
+    // A reader ignores partial records. Inspect the bytes as well so a
+    // shorter replacement cannot leave a hidden tail on disk.
+    let expected = format!(
+        "{}\n{}\n",
+        serde_json::to_string(&first).unwrap(),
+        serde_json::to_string(&next).unwrap()
+    );
+    assert_eq!(fs::read(&ledger).unwrap(), expected.as_bytes());
     assert_eq!(read(dir.path()).unwrap(), [first, next]);
 }
 
@@ -301,7 +309,6 @@ fn concurrent_profiles_keep_independent_usage_without_lost_appends() {
     );
 }
 
-
 #[test]
 fn rewriting_the_last_timestamp_in_place_invalidates_idle_time_at_the_same_file_time() {
     let dir = tempfile::tempdir().unwrap();
@@ -318,4 +325,25 @@ fn rewriting_the_last_timestamp_in_place_invalidates_idle_time_at_the_same_file_
     file.set_modified(previous.modified().unwrap()).unwrap();
     drop(file);
     assert_eq!(summary(dir.path()).unwrap().last_at_ms, Some(row.at_ms));
+}
+
+#[test]
+fn editing_the_prefix_with_the_original_timestamp_invalidates_totals_before_append() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(LEDGER);
+    for turn in 0..80 {
+        append(dir.path(), &record(turn, 1, 0)).unwrap();
+    }
+    assert_eq!(summary(dir.path()).unwrap().total.input, 80);
+    let original = fs::metadata(&path).unwrap();
+    let first = serde_json::to_string(&record(0, 7, 0)).unwrap();
+    assert!(original.len() > first.len() as u64 + 4096);
+    let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    writeln!(file, "{first}").unwrap();
+    file.set_modified(original.modified().unwrap()).unwrap();
+    drop(file);
+    assert_eq!(summary(dir.path()).unwrap().total.input, 86);
+    append(dir.path(), &record(80, 3, 0)).unwrap();
+    assert_eq!(summary(dir.path()).unwrap().total.input, 89);
+    assert_eq!(read(dir.path()).unwrap()[0].usage.input, 7);
 }

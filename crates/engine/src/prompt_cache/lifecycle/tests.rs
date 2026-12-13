@@ -42,7 +42,8 @@ async fn a_metered_refresh_needs_a_warm_matching_route_and_positive_savings() {
                 };
                 let data = include_str!("../../provider/fixtures/anthropic_text.sse")
                     .replace(r#""input_tokens":12"#, usage)
-                    .replace(r#""output_tokens":4"#, r#""output_tokens":1"#);
+                    .replace(r#""output_tokens":4"#, r#""output_tokens":1"#)
+                    .replace("end_turn", if first { "end_turn" } else { "max_tokens" });
                 ([("content-type", "text/event-stream")], data)
             }
         }),
@@ -245,6 +246,7 @@ fn estimates_require_a_matching_price_and_the_final_tenth_of_the_lifetime() {
     let price = &settings.prompt_cache_prices[0];
     let mut clock = Clock {
         identity: [0; 32],
+        routing: None,
         at_ms: 10,
         turn: 0,
         tier: Tier::FiveMinutes,
@@ -435,4 +437,38 @@ fn disabled_and_oversized_replays_are_never_retained_and_short_only_routes_downg
     assert!(validate(&[rate.clone(), rate.clone()]).is_err());
     rate.cache_read = -1.0;
     assert!(validate(&[rate]).is_err());
+}
+
+#[tokio::test]
+async fn tightening_openrouter_policy_prevents_replay_of_a_warm_prompt() {
+    let home = tempfile::tempdir().unwrap();
+    let base = "https://openrouter.ai/api/v1";
+    configure(home.path(), base, 0.3, true);
+    let chat = home.path().join("chat");
+    let mut session = Session::open_for_profile(&chat, None, home.path()).unwrap();
+    let config = Config {
+        base_url: base.into(),
+        model: "claude-fixture".into(),
+        api_key: "unused-fixture".into(),
+        ..Default::default()
+    };
+    let policy = |value| GenerationOptions {
+        openrouter_provider: Some(json!({"data_collection": value})),
+        ..Default::default()
+    };
+    let provider = session.cache_provider(config.clone(), policy("allow")).unwrap();
+    session.cache_clock = Clock::capture(
+        &provider,
+        &session.settings.prompt_cache_prices,
+        0,
+        0,
+        Usage { cache_read: 4000, ..Default::default() },
+        Some(json!({"model":config.model,"messages":[],"provider":{"data_collection":"allow"}})),
+    );
+    let near = 280_000;
+    assert_eq!(session.prompt_cache_status(config.clone(), policy("allow"), near)["eligible"], true);
+    assert_eq!(session.prompt_cache_status(config.clone(), policy("deny"), near)["state"], "cold");
+    let result = session.keep_alive_at(config, policy("deny"), || near).await.unwrap();
+    assert_eq!(result["sent"], false);
+    assert!(usage::read(&chat).unwrap().is_empty());
 }

@@ -90,6 +90,7 @@ impl Tier {
 
 pub(crate) struct Clock {
     identity: [u8; 32],
+    routing: Option<Value>,
     tier: Tier,
     at_ms: i64,
     turn: usize,
@@ -113,6 +114,11 @@ impl std::io::Write for Limit {
 }
 
 impl Clock {
+    fn matches(&self, provider: &Provider) -> bool {
+        self.identity == provider.route_identity()
+            && self.routing == provider.options().openrouter_provider
+    }
+
     pub(crate) fn capture(
         provider: &Provider,
         rates: &[Rates],
@@ -144,6 +150,7 @@ impl Clock {
             });
         Some(Self {
             identity: provider.route_identity(),
+            routing: provider.options().openrouter_provider.clone(),
             tier,
             at_ms,
             turn,
@@ -259,7 +266,7 @@ impl Session {
             .iter()
             .find(|r| r.matches(provider.config()));
         let mut status = match &self.cache_clock {
-            Some(clock) if clock.identity == provider.route_identity() => {
+            Some(clock) if clock.matches(&provider) => {
                 clock.estimate(now_ms, rate)
             }
             _ => json!({"state":"cold","eligible":false}),
@@ -297,10 +304,7 @@ impl Session {
         }
         let provider = self.cache_provider(config.clone(), options.clone())?;
         let mut clock = self.cache_clock.take().context("No warm cache")?;
-        ensure!(
-            clock.identity == provider.route_identity(),
-            "Provider changed"
-        );
+        ensure!(clock.matches(&provider), "Provider changed");
         let payload = clock.replay.take().context("No replayable prompt")?;
         let mut body: Value = serde_json::from_slice(&payload)?;
         body["max_tokens"] = json!(1);
