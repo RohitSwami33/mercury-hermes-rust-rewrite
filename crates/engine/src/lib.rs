@@ -880,7 +880,7 @@ impl Session {
                 prompt_snapshot::add_tools(&mut live, "notes", memory_spec.iter().cloned());
             }
             if self.processes.is_some() && self.settings.terminal_tools {
-                prompt_snapshot::add_tools(&mut live, "processes", processes::specs());
+                prompt_snapshot::add_tools(&mut live, "processes", processes::specs(self.settings.checkpoints_enabled));
             }
             #[cfg(feature = "warlock")]
             if let Some(turn) = &warlock {
