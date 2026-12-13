@@ -874,8 +874,7 @@ impl Mercury {
     }
     /// Read a finished reply aloud during auto-read or a voice conversation.
     fn read_finished_reply(&mut self) -> Task<Message> {
-        let wait_for_dictation = self.voice.finishing && self.voice.preferences.auto_read
-            && !self.voice.conversation && self.voice.speech_unavailable().is_none();
+        let wait_for_dictation = self.voice.defer_automatic_reply();
         if (self.reads_replies_now() || wait_for_dictation)
             && let Some((turn_index, turn))=self.history.turns.iter().enumerate().next_back()
             && turn.status==mercury_engine::Status::Complete

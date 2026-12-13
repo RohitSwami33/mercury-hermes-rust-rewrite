@@ -224,3 +224,89 @@ fn completed_or_failed_playback_is_retired_only_once() {
         }
     });
 }
+
+#[test]
+fn playback_only_defers_or_restarts_for_the_matching_input_state() {
+    isolated_ui_test(|| {
+        let (mut app, _) = fixture();
+        let voice = &mut app.voice;
+        assert!(!voice.defer_automatic_reply());
+        voice.finishing = true;
+        assert!(voice.defer_automatic_reply());
+        voice.preferences.auto_read = false;
+        assert!(!voice.defer_automatic_reply());
+        voice.preferences.auto_read = true;
+        voice.voices.clear();
+        assert!(!voice.defer_automatic_reply());
+        voice.voices.push(Voice {
+            id: "test".into(),
+            name: "Test".into(),
+        });
+        voice.conversation = true;
+        assert!(!voice.defer_automatic_reply());
+        assert!(!voice.resume_after_speech(false));
+        voice.finishing = false;
+        assert!(voice.resume_after_speech(false));
+        assert!(!voice.resume_after_speech(true));
+        voice.authorizing = true;
+        assert!(!voice.resume_after_speech(false));
+        voice.authorizing = false;
+        voice.conversation = false;
+        assert!(!voice.resume_after_speech(false));
+    });
+}
+
+#[test]
+fn automatic_playback_yields_to_authorization_recording_and_manual_speech() {
+    isolated_ui_test(|| {
+        let (mut app, fake) = fixture();
+        app.voice.authorizing = true;
+        let _ = app.read_reply("reply".into(), "answer".into());
+        assert!(app.voice.authorizing && !fake.0.borrow().playing);
+        let _ = app.voice_update(Action::Speak("manual".into(), "chosen".into()));
+        assert!(!app.voice.authorizing && fake.0.borrow().playing);
+        let _ = app.voice_update(Action::StopSpeaking);
+        app.voice.recording = true;
+        let _ = app.read_reply("during".into(), "reply".into());
+        assert!(app.voice.recording && app.voice.pending_speech.is_none());
+        app.voice.recording = false;
+        app.voice.finishing = true;
+        let _ = app.voice_update(Action::Speak("chosen".into(), "keep".into()));
+        let _ = app.read_reply("later".into(), "auto".into());
+        assert_eq!(app.voice.pending_speech.as_ref().unwrap().id, "chosen");
+    });
+}
+
+#[test]
+fn partial_transcripts_interrupt_replies_only_in_a_live_conversation() {
+    isolated_ui_test(|| {
+        let (mut app, fake) = fixture();
+        let _ = app.read_finished_reply();
+        let epoch = app.voice.epoch;
+        let words = |s: &str| Action::Signal(epoch, Signal::Transcript(s.into(), false));
+        let _ = app.voice_update(words("manual note"));
+        assert!(fake.0.borrow().playing);
+        app.voice.conversation = true;
+        let _ = app.voice_update(words("  "));
+        assert!(fake.0.borrow().playing);
+        let _ = app.voice_update(words("continue"));
+        assert!(!fake.0.borrow().playing);
+        let current = app.voice.speech_epoch;
+        let _ = app.voice_update(Action::PollSpeech(current));
+        assert_eq!(fake.0.borrow().polls, 0);
+        assert_eq!(app.voice.speech_epoch, current);
+    });
+}
+
+#[test]
+fn disconnect_removes_the_gateway_from_the_reusable_pool() {
+    isolated_ui_test(|| {
+        use crate::remote::{Connection, Route};
+        let (mut app, _) = fixture();
+        let root = app.library.as_ref().unwrap().root().to_owned();
+        let connection = Connection::new(root, Route::Local, Default::default());
+        app.gateway_pool.insert(Route::Local, connection);
+        app.disconnect_gateway(&Route::Local).unwrap();
+        assert!(!app.gateway_pool.contains_key(&Route::Local));
+    });
+}
