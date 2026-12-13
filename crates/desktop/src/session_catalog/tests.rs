@@ -154,3 +154,34 @@ fn archive_hint_and_command_center_follow_the_live_gateway_selection() {
         app.chat.tasks.clear();
     });
 }
+
+#[test]
+fn empty_drafts_do_not_skip_the_welcome_screen_or_advertise_an_archive() {
+    isolated_ui_test(|| {
+        let library = Library::open_default().unwrap();
+        let draft = library.create_session(None, Some("Unsent")).unwrap();
+        assert!(draft.last_active.is_none());
+        let catalog = library.catalog_snapshot().unwrap();
+        assert!(catalog.has_sessions(&SessionQuery::default()).unwrap());
+        let (mut app, _) = Mercury::new();
+        assert_eq!(app.onboarding.kind, onboarding::Kind::Welcome);
+        assert!(app.sessions.is_empty());
+        library.set_archived(&draft.id, true).unwrap();
+        let catalog = library.catalog_snapshot().unwrap();
+        assert!(
+            catalog
+                .has_sessions(&SessionQuery {
+                    archive: ArchiveFilter::Archived,
+                    ..Default::default()
+                })
+                .unwrap()
+        );
+        assert!(!app.has_archived(&catalog));
+        app.refresh_sessions();
+        assert!(!app.has_archived_sessions);
+        let saved = saved(&library, None, "Visible");
+        library.set_archived(&saved.id, true).unwrap();
+        app.refresh_sessions();
+        assert!(app.has_archived_sessions);
+    });
+}
