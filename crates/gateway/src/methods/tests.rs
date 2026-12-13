@@ -102,6 +102,66 @@ async fn session_control_reads_idle_and_drives_the_live_loop_state() {
 }
 
 #[tokio::test]
+async fn concurrent_delegation_pauses_leave_flag_and_ledgers_agreed() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    let local = peer(true);
+    let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &local).await;
+    let sid = call("session.create", json!({"title":"Pauses"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+    call("session.resume", json!({"session_id":sid})).await.unwrap();
+
+    let live = gateway.shared.session(&sid).await.unwrap();
+    let flag = || gateway.shared.delegation_paused.load(std::sync::atomic::Ordering::SeqCst);
+
+    for paused in [true, false] {
+        assert_eq!(flag(), !paused);
+        assert_eq!(live.delegations.is_paused(), !paused);
+        let sessions = gateway.shared.sessions.lock().await;
+        let shared = gateway.shared.clone();
+        let dispatch = tokio::spawn(async move {
+            let params = json!({"paused": paused});
+            let peer = peer(true);
+            shared.dispatch("delegation.pause", &params, &peer).await
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        for _ in 0..100 {
+            assert_eq!(flag(), !paused, "pause flag moved while the sessions lock was held");
+            assert!(!dispatch.is_finished(), "pause dispatch finished while the sessions lock was held");
+            if tokio::time::Instant::now() >= deadline {
+                panic!("spawned delegation.pause dispatch did not reach the sessions lock await within the bounded yields while the lock was held");
+            }
+            tokio::task::yield_now().await;
+        }
+        drop(sessions);
+        dispatch.await.unwrap().unwrap();
+        assert_eq!(flag(), paused);
+        assert_eq!(live.delegations.is_paused(), paused);
+    }
+
+    for _ in 0..4 {
+        let race = |paused: bool| {
+            let shared = gateway.shared.clone();
+            let peer = peer(true);
+            tokio::spawn(async move {
+                let params = json!({"paused": paused});
+                shared.dispatch("delegation.pause", &params, &peer).await
+            })
+        };
+        let (pausing, unpausing) = (race(true), race(false));
+        pausing.await.unwrap().unwrap();
+        unpausing.await.unwrap().unwrap();
+        let flag = gateway.shared.delegation_paused.load(std::sync::atomic::Ordering::SeqCst);
+        let sessions = gateway.shared.sessions.lock().await;
+        assert!(!sessions.is_empty());
+        for session in sessions.values() {
+            assert_eq!(session.delegations.is_paused(), flag);
+        }
+    }
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn session_control_drives_the_goal_lifecycle_and_it_survives_a_restart() {
     use crate::session_loop::{LoopCommand, LoopSpec};
 
@@ -718,6 +778,36 @@ async fn every_advertised_method_answers_in_its_published_shape() {
     call("bot_relay.deliver", json!({"id":settle_id,"profile":"work","message":"shape settle","from_profile":"work"})).await.unwrap();
     assert_eq!(call("bot_relay.settle", json!({"id":settle_id})).await.unwrap()["reason"], "runtime_coordination_required");
 
+    {
+        use mercury_engine::subagents::Progress;
+        use std::collections::BTreeMap;
+        let owner = call("session.create", json!({"title":"Delegation shape"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+        call("session.close", json!({"session_id":owner})).await.unwrap();
+        let ledger: BTreeMap<String, Progress> = BTreeMap::from([
+            ("child-held".into(), Progress { id: "child-held".into(), delegation_id: "batch".into(), goal: "Hold".into(), status: "running".into(), started_at: 1700000000, updated_at: 1700000000, ..Default::default() }),
+            ("child-done".into(), Progress { id: "child-done".into(), delegation_id: "batch".into(), goal: "Finish".into(), status: "completed".into(), summary: Some("Done".into()), task_index: 1, started_at: 1700000000, updated_at: 1700000060, ..Default::default() }),
+        ]);
+        let dir = shared.library.session_dir(&owner).unwrap();
+        fs::write(dir.join("delegations.json"), serde_json::to_vec(&ledger).unwrap()).unwrap();
+        call("session.resume", json!({"session_id":owner})).await.unwrap();
+        let listed = call("subagent.list", json!({"session_id":owner})).await.unwrap();
+        assert_eq!(listed["subagents"], json!([]));
+        assert_eq!(listed["delegations"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["delegations"][0]["delegation_id"], "batch");
+        assert_eq!(listed["delegations"][0]["status"], "interrupted");
+        let missed = call("subagent.interrupt", json!({"session_id":owner,"subagent_id":"child-held"})).await.unwrap();
+        assert_eq!(missed, json!({"found":false,"subagent_id":"child-held"}));
+        assert_eq!(call("subagent.roster", json!({})).await.unwrap()["sessions"], json!([]));
+        let status = call("delegation.status", json!({})).await.unwrap();
+        assert_eq!(status["active"], json!([]));
+        assert_eq!(status["paused"], false);
+        assert_eq!(status["max_spawn_depth"], 1);
+        assert_eq!(status["max_concurrent_children"], 3);
+        assert_eq!(call("delegation.pause", json!({"paused":true})).await.unwrap(), json!({"paused":true}));
+        assert_eq!(call("delegation.status", json!({})).await.unwrap()["paused"], true);
+        assert_eq!(call("delegation.pause", json!({"paused":false})).await.unwrap(), json!({"paused":false}));
+    }
+
     let unanswered = [
         "llm.oneshot", "command.resolve", "skill.curator.consolidate",
         "free_tier.challenge_result", "display.start", "display.lease.acquire",
@@ -730,6 +820,8 @@ async fn every_advertised_method_answers_in_its_published_shape() {
         "skill.curator.configure", "skill.curator.pin", "skill.curator.restore",
         "skill.protect", "skill.review.get", "skill.review.approve", "skill.review.reject",
         "spawn_tree.load", "spawn_tree.save",
+        "delegation.pause", "delegation.status",
+        "subagent.interrupt", "subagent.list", "subagent.roster", "subagent.steer", "subagent.tail",
         "inbox.read", "skill.rollback",
     ];
     for method in METHODS.iter().filter(|name| !name.starts_with("session.") && !name.starts_with("rollback.") && !unanswered.contains(name)

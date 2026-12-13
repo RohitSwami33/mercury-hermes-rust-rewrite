@@ -24,6 +24,8 @@ pub(super) const METHODS: &[&str] = &[
     "cron.recover",
     "cron.status",
     "cron.submit",
+    "delegation.pause",
+    "delegation.status",
     "display.install",
     "display.lease.acquire",
     "display.lease.release",
@@ -95,6 +97,11 @@ pub(super) const METHODS: &[&str] = &[
     "spawn_tree.list",
     "spawn_tree.load",
     "spawn_tree.save",
+    "subagent.interrupt",
+    "subagent.list",
+    "subagent.roster",
+    "subagent.steer",
+    "subagent.tail",
     "system.battery",
     "tools.configure",
     "tools.list",
@@ -1313,6 +1320,7 @@ fn unlink_profile_assets(dir: &Path, asset: &str) -> Result<usize> {
     Ok(removed)
 }
 
+mod delegation;
 mod dispatch;
 
 /// One `cron.manage` list row, shared with the native cron methods.

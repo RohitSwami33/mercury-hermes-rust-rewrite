@@ -1076,6 +1076,13 @@ impl Shared {
             "cron.status" => self.native_cron_status(params).await,
             "cron.cancel" => self.native_cron_cancel(params).await,
             "cron.recover" => self.native_cron_recover(params).await,
+            "delegation.status" => self.delegation_status(params, peer).await,
+            "delegation.pause" => self.delegation_pause(params, peer).await,
+            "subagent.list" => self.subagent_list(params, peer).await,
+            "subagent.roster" => self.subagent_roster(params, peer).await,
+            "subagent.interrupt" => self.subagent_interrupt(params, peer).await,
+            "subagent.steer" => self.subagent_steer(params, peer).await,
+            "subagent.tail" => self.subagent_tail(params, peer).await,
             "rollback.list" | "rollback.diff" | "rollback.restore" | "rollback.session_diff" => {
                 self.workspace_recovery(method, params, peer).await
             }
