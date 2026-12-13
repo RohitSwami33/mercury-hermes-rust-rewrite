@@ -329,13 +329,7 @@ impl FreeTier {
     /// A task finished: the first one starts the trial offer's clock, later
     /// ones re-arm it for the next offer.
     pub fn record_task_done(&self, kind: &str) -> Result<()> {
-        self.offer_update(kind, |record| {
-            let now = offer_now();
-            if record.first_task_at <= 0.0 {
-                record.first_task_at = now;
-            }
-            record.last_task_at = now;
-        })
+        self.offer_update(kind, |record| stamp_finished_task(record, offer_now()))
     }
 
     /// Seconds until `kind`'s sign-in offer comes due, or None when nothing
@@ -400,7 +394,11 @@ impl FreeTier {
         let mut record = self.offer_read(kind)?;
         let before = record.clone();
         edit(&mut record);
-        if record != before {
+        // A record still living under the former name migrates on any
+        // write attempt, even one that leaves the record itself unchanged.
+        let legacy = offer_kind(kind) == TRIAL_OFFER
+            && self.dir.join(LEGACY_TRIAL_OFFER_FILE).exists();
+        if record != before || legacy {
             let mut out = NamedTempFile::new_in(&self.dir)?;
             out.write_all(serde_json::to_string(&record)?.as_bytes())?;
             out.as_file().sync_all()?;
@@ -618,10 +616,29 @@ pub fn record_challenge_outcome(url: &str, attempt: u32, outcome: &str) -> bool 
     }
 }
 
-/// The offer clock in seconds with millisecond precision, so a task that
+/// Stamp a finished task onto the record at `now`. The stamp never moves
+/// backwards and stays strictly past the previous stamp and the last
+/// claimed offer, so a task that finishes in the same instant as an offer
+/// (or as the previous task) still counts as finished after it instead of
+/// being indistinguishable from the offer itself.
+fn stamp_finished_task(record: &mut OfferRecord, now: f64) {
+    if record.first_task_at <= 0.0 {
+        record.first_task_at = now;
+    }
+    let mut stamp = now;
+    if stamp <= record.last_task_at {
+        stamp = record.last_task_at + 0.001;
+    }
+    if record.offers > 0 && stamp <= record.last_offered_at {
+        stamp = record.last_offered_at + 0.001;
+    }
+    record.last_task_at = stamp;
+}
+
+/// The offer clock in seconds with microsecond precision, so a task that
 /// finishes in the same second as an offer still counts as finished after it.
 fn offer_now() -> f64 {
-    Utc::now().timestamp_millis() as f64 / 1000.0
+    Utc::now().timestamp_micros() as f64 / 1_000_000.0
 }
 
 fn last_failure() -> Option<Failure> { LAST_FAILURE.lock().unwrap().as_ref().map(|(failure, _)| failure.clone()) }

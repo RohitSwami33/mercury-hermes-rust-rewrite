@@ -2019,12 +2019,14 @@ async fn legacy_desktop_reads_readiness_before_opening_a_session() {
     let runtime = desktop.ok("setup.runtime_check", json!({})).await;
     assert_eq!(runtime["ok"], true);
     assert_eq!(runtime["model"], "fixture-model");
-    assert_eq!(
-        desktop
-            .ok("onboarding.state", json!({"assume_fresh":true}))
-            .await,
-        json!({"run":false,"eligible":false})
-    );
+    let onboarding = desktop
+        .ok("onboarding.state", json!({"assume_fresh":true}))
+        .await;
+    assert_eq!(onboarding["run"], true);
+    assert_eq!(onboarding["eligible"], false);
+    assert_eq!(onboarding["session_id"], Value::Null);
+    assert_eq!(onboarding["run_id"], Value::Null);
+    assert_eq!(onboarding["started"], false);
 
     let wrong_profile = desktop.call("setup.status", json!({"profile":"another"})).await;
     assert_eq!(
