@@ -1,5 +1,6 @@
 use super::*;
 
+mod onboarding;
 mod profile;
 
 fn peer(local_native: bool) -> Peer {
@@ -724,6 +725,7 @@ async fn every_advertised_method_answers_in_its_published_shape() {
     ];
     let exercised_with_arguments = [
         "cron.cancel", "cron.recover", "cron.status", "cron.submit",
+        "onboarding.set_run", "onboarding.skip",
         "bot_relay.cancel", "bot_relay.deliver", "bot_relay.reply", "bot_relay.settle",
         "config.get", "config.set", "tools.configure",
         "profiles.configure", "profiles.create", "profiles.get_asset", "profiles.set_asset", "projects.archive", "projects.create", "projects.delete", "projects.project_sessions", "projects.update", "projects.get",

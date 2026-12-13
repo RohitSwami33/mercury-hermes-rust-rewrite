@@ -426,6 +426,11 @@ impl Shared {
                     self.catalog_edit("catalog.session.set", &json!({"session_id":id,"archived":true}), peer).await?;
                 }
                 self.catalog_edit("catalog.session.delete", &json!({"session_id":id}), peer).await?;
+                // A deleted onboarding chat must not leave a stale pointer
+                // wedging the next start's resume.
+                let root = library.root().to_owned();
+                let deleted = id.to_owned();
+                let _ = blocking(move || Onboarding::clear_open_run(&root, &deleted)).await;
                 Ok(json!({"deleted":id}))
             }
             "session.prune" => self.prune_sessions(params, peer).await,
@@ -968,7 +973,10 @@ impl Shared {
                 let attempt = params.get("attempt").and_then(Value::as_u64).unwrap_or(0).min(u64::from(u32::MAX)) as u32;
                 Ok(json!({"accepted": free_tier::record_challenge_outcome(url, attempt, outcome)}))
             }
-            "onboarding.state" => Ok(json!({"run":false,"eligible":false})),
+            "onboarding.state" => self.onboarding_state(params, peer).await,
+            "onboarding.set_run" => self.onboarding_set_run(params, peer).await,
+            "onboarding.start" => self.onboarding_start(params, peer).await,
+            "onboarding.skip" => self.onboarding_skip(params).await,
             "setup.status" => {
                 let ready = self.provider().validate().is_ok();
                 let credentials = blocking(move || Ok(mercury_engine::secret::policy(library.root()))).await?;

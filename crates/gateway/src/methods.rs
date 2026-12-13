@@ -1,7 +1,7 @@
 //! Profile-level methods of the published gateway contract, over the native library.
 //! Most reads need a native session. Changes need the private local client.
 use super::*;
-use mercury_engine::{bot_desktop, cron, free_tier::{self, FreeTier}, plugins, settings::ProfileSettings, skill_catalog, tools};
+use mercury_engine::{bot_desktop, cron, free_tier::{self, FreeTier}, onboarding::Onboarding, plugins, settings::ProfileSettings, skill_catalog, tools};
 
 pub(super) const METHODS: &[&str] = &[
     "agents.list",
@@ -42,6 +42,9 @@ pub(super) const METHODS: &[&str] = &[
     "llm.oneshot",
     "mcp.servers.list",
     "model.options",
+    "onboarding.set_run",
+    "onboarding.skip",
+    "onboarding.start",
     "onboarding.state",
     "plugins.list",
     "profiles.configure",
@@ -112,6 +115,7 @@ const PRIVATE: &[&str] = &[
     "skill.curator.configure", "skill.curator.consolidate", "skill.curator.pause", "skill.curator.pin", "skill.curator.restore",
     "skill.curator.resume", "skill.curator.status", "skill.learning.graph",
     "free_tier.provision", "free_tier.ack_notice", "free_tier.challenge_result",
+    "onboarding.set_run", "onboarding.skip", "onboarding.start",
     "display.install", "display.lease.acquire", "display.lease.release", "display.start", "display.stop", "display.thumbnail",
     "skill.protect", "skill.review.approve", "skill.review.get", "skill.review.list", "skill.review.reject", "skill.rollback",
 ];
@@ -1314,6 +1318,7 @@ fn unlink_profile_assets(dir: &Path, asset: &str) -> Result<usize> {
 }
 
 mod dispatch;
+mod onboarding;
 
 /// One `cron.manage` list row, shared with the native cron methods.
 fn cron_job_row(job: &cron::Job) -> Value {
