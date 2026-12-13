@@ -1,5 +1,6 @@
 use super::*;
 
+mod model;
 mod profile;
 
 fn peer(local_native: bool) -> Peer {
