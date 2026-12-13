@@ -277,7 +277,11 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         | "worker.register" => on(UnscopedProfile, &[]),
         // paste.collapse writes a spill file under the profile home; no
         // member resource boundary exists for profile-home writes.
-        | "paste.collapse" => on(UnscopedProfile, &[]),
+        // pet.select likewise writes the active-pet record (and may
+        // install a pet) under the profile home; it is PRIVATE-gated in
+        // dispatch like paste.collapse.
+        | "paste.collapse"
+        | "pet.select" => on(UnscopedProfile, &[]),
         // Handoff verbs route a session's context to an external platform
         // home destination: a routing mutation like `session.handoff`
         // above and `messaging.send` (Messaging/send_message, which member
@@ -315,6 +319,11 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "connectors.catalog" | "connectors.list" | "connectors.tools" | "connectors.policy.get" => {
             on(Profile, &["view_connector_state"])
         }
+        // Pet reads are profile-scope state views over the engine pet
+        // store, like the connector reads: classified for the
+        // owner-facing scope but kept off member_profile_read, so
+        // members neither discover nor call them.
+        "pet.gallery" | "pet.info" => on(Profile, &["view_profile"]),
         // The policy write stays off member_profile_read like the reads
         // and is PRIVATE-gated in dispatch, so members and non-local
         // peers never reach the handler; the classification names the

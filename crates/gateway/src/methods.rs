@@ -77,6 +77,9 @@ pub(super) const METHODS: &[&str] = &[
     "onboarding.start",
     "onboarding.state",
     "paste.collapse",
+    "pet.gallery",
+    "pet.info",
+    "pet.select",
     "plugins.list",
     "profiles.configure",
     "profiles.create",
@@ -181,6 +184,11 @@ const PRIVATE: &[&str] = &[
     // Handoff verbs move a session's context to an external platform route;
     // like `messaging.send` they need the private local client.
     "handoff.fail", "handoff.request", "handoff.state",
+    // `pet.select` writes the active-pet record (and may install a pet)
+    // under the profile home: owner-only, like `paste.collapse`. The
+    // `pet.gallery` / `pet.info` reads stay open to canonical peers,
+    // mirroring the catalog reads.
+    "pet.select",
 ];
 
 /// Settings keys a member peer may read, mirroring the `config.show` member filter.
@@ -1401,6 +1409,7 @@ mod learning;
 mod model;
 mod native_cron;
 mod onboarding;
+mod pets;
 mod projects;
 mod small_verbs;
 

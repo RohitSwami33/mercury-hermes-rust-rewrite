@@ -1136,6 +1136,9 @@ impl Shared {
             "project.facts" => self.rpc_project_facts(params).await,
             "input.detect_drop" => self.native_detect_drop(params, peer).await,
             "paste.collapse" => self.collapse_paste(params).await,
+            "pet.gallery" => self.pet_gallery(params).await,
+            "pet.info" => self.pet_info(params).await,
+            "pet.select" => self.pet_select(params).await,
             "setup.runtime_check" => {
                 let provider = self.provider();
                 Ok(match provider.validate() {

@@ -8,22 +8,22 @@ use crate::appearance::text;
 use iced::{Alignment, Color, Element, Fill, Task, widget::{Space, button, column, container, image, row, scrollable, text_input}};
 use std::path::{Path, PathBuf};
 
-const MANIFEST: &str = "https://petdex.dev/api/manifest";
-const FRAME_W: u32 = 192;
-const FRAME_H: u32 = 208;
+const MANIFEST: &str = mercury_engine::pet::MANIFEST_URL;
+const FRAME_W: u32 = mercury_engine::pet::FRAME_W;
+const FRAME_H: u32 = mercury_engine::pet::FRAME_H;
 const FRAMES: u32 = 6;
-const CODEX_ROWS: [&str; 9] = ["idle", "running-right", "running-left", "waving", "jumping", "failed", "waiting", "running", "review"];
-const LEGACY_ROWS: [&str; 8] = ["idle", "wave", "run", "failed", "review", "jump", "extra1", "extra2"];
+const CODEX_ROWS: [&str; 9] = mercury_engine::pet::CODEX_ROWS;
+const LEGACY_ROWS: [&str; 8] = mercury_engine::pet::LEGACY_ROWS;
 
 #[derive(Debug, Clone)]
 pub(super) struct Entry { pub slug: String, pub display_name: String, pub kind: String, pub submitted_by: String, pub spritesheet_url: String, pub pet_json_url: String }
 
 /// The manifest's pets, skipping any entry without a slug or sprite sheet (fields may be null).
+/// Parsing lives in the engine pet store, shared with the gateway.
 fn entries(doc: &serde_json::Value) -> Vec<Entry> {
-    let s = |v: &serde_json::Value, k: &str| v[k].as_str().unwrap_or_default().to_owned();
-    doc["pets"].as_array().into_iter().flatten().filter_map(|v| {
-        let e = Entry { slug: s(v, "slug"), display_name: s(v, "displayName"), kind: s(v, "kind"), submitted_by: s(v, "submittedBy"), spritesheet_url: s(v, "spritesheetUrl"), pet_json_url: s(v, "petJsonUrl") };
-        (safe(&e.slug) && !e.spritesheet_url.is_empty()).then(|| Entry { display_name: if e.display_name.is_empty() { e.slug.clone() } else { e.display_name.clone() }, ..e })
+    mercury_engine::pet::parse_manifest(doc).into_iter().map(|e| Entry {
+        slug: e.slug, display_name: e.display_name, kind: e.kind,
+        submitted_by: e.submitted_by, spritesheet_url: e.spritesheet_url, pet_json_url: e.pet_json_url,
     }).collect()
 }
 
@@ -54,16 +54,13 @@ fn slugify(name: &str) -> String {
     format!("{}-{:06x}", if base.is_empty() { "pet" } else { &base }, chrono::Utc::now().timestamp_subsec_micros() & 0xffffff)
 }
 
-fn dir(root: &Path) -> PathBuf { root.join("pets") }
-fn safe(slug: &str) -> bool { !slug.is_empty() && slug.len() <= 120 && slug.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') }
-fn active(root: &Path) -> Option<String> { std::fs::read_to_string(dir(root).join("active")).ok().map(|s| s.trim().to_owned()).filter(|s| safe(s)) }
-fn sheet_path(root: &Path, slug: &str) -> Option<PathBuf> {
-    ["sprite.webp", "spritesheet.webp", "sprite.png", "spritesheet.png"].iter().map(|n| dir(root).join(slug).join(n)).find(|p| p.is_file())
-}
-fn installed(root: &Path) -> Vec<String> {
-    let mut out: Vec<String> = std::fs::read_dir(dir(root)).map(|d| d.flatten().filter(|e| e.path().is_dir()).filter_map(|e| e.file_name().into_string().ok()).filter(|n| safe(n) && sheet_path(root, n).is_some()).collect()).unwrap_or_default();
-    out.sort(); out
-}
+// The on-disk layout is the engine pet store's, shared with the gateway;
+// these keep the gallery's local names for the same rules.
+fn dir(root: &Path) -> PathBuf { mercury_engine::pet::pets_dir(root) }
+fn safe(slug: &str) -> bool { mercury_engine::pet::slug_valid(slug) }
+fn active(root: &Path) -> Option<String> { mercury_engine::pet::active_slug(root) }
+fn sheet_path(root: &Path, slug: &str) -> Option<PathBuf> { mercury_engine::pet::sheet_path(root, slug) }
+fn installed(root: &Path) -> Vec<String> { mercury_engine::pet::installed(root).into_iter().map(|p| p.slug).collect() }
 fn decode(path: &Path) -> Option<(::image::RgbaImage, Vec<&'static str>)> {
     let img = ::image::open(path).ok()?.to_rgba8();
     let rows = img.height() / FRAME_H;
@@ -118,12 +115,7 @@ impl State {
 }
 
 async fn download(url: &str, max: usize) -> Result<Vec<u8>, String> {
-    let parsed = reqwest::Url::parse(url).map_err(|_| "bad URL".to_owned())?;
-    if parsed.scheme() != "https" { return Err("pets download over HTTPS only".into()); }
-    let mut response = reqwest::get(parsed).await.map_err(|e| e.to_string())?.error_for_status().map_err(|e| e.to_string())?;
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? { bytes.extend_from_slice(&chunk); if bytes.len() > max { return Err("download too large".into()); } }
-    Ok(bytes)
+    mercury_engine::pet::download(url, max).await
 }
 
 pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
@@ -167,8 +159,10 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             match result { Ok(()) => { state.notice = Some("Adopted. It's now your desktop pet.".into()); return update(app, Action::Use(Some(slug))); } Err(e) => state.error = Some(e) }
         }
         Action::Use(slug) => {
-            let _ = std::fs::create_dir_all(dir(&root));
-            let _ = match &slug { Some(s) if safe(s) => std::fs::write(dir(&root).join("active"), s), _ => std::fs::remove_file(dir(&root).join("active")) };
+            // Recorded through the shared engine store (the gateway's
+            // `pet.select` writes the same file); an unsafe slug clears,
+            // as before, and a failed write leaves the gallery as it was.
+            let _ = mercury_engine::pet::set_active(&root, slug.as_deref().filter(|s| safe(s)));
             state.load_active(&root);
             let gallery = update(app, Action::Open);
             if app.overlays.pet.is_none() {
@@ -238,7 +232,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         Action::Drafted(..) | Action::HatchProgress(..) | Action::Hatched(..) => {}
         Action::Remove(slug) => if safe(&slug) {
             let _ = std::fs::remove_dir_all(dir(&root).join(&slug));
-            if active(&root).as_deref() == Some(slug.as_str()) { let _ = std::fs::remove_file(dir(&root).join("active")); }
+            if active(&root).as_deref() == Some(slug.as_str()) { let _ = mercury_engine::pet::set_active(&root, None); }
             state.thumbs.remove(&slug);
             state.load_active(&root);
         },

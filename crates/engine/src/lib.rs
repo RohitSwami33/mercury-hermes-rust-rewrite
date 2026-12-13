@@ -82,6 +82,7 @@ pub mod subagents;
 pub mod usage;
 pub mod prompt_cache;
 pub mod petgen;
+pub mod pet;
 
 pub use history::{Entry, History, Reaction, ReactionAuthor, Status, ToolCall, Turn, read_conversation, read_history, read_original_conversation, conversation_json, conversation_may_have_turns, conversation_turns, create_conversation, delete_conversation, has_conversation, restore_conversation, saved_conversation};
 pub mod cliproxyapi;
