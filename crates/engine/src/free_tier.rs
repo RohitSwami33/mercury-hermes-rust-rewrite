@@ -404,9 +404,14 @@ impl FreeTier {
             out.as_file().sync_all()?;
             out.persist(&path).context("Could not save the sign-in offer record")?;
             // Rename-on-write migration: the record now lives under its
-            // current name, so the former name is dropped.
-            if offer_kind(kind) == TRIAL_OFFER {
-                let _ = std::fs::remove_file(self.dir.join(LEGACY_TRIAL_OFFER_FILE));
+            // current name, so the former name is dropped. A removal
+            // failure is reported rather than swallowed: the record is
+            // already persisted under the current name, but leaving the
+            // legacy file in place would silently re-persist (with fsync)
+            // on every later offer update until removal succeeds.
+            if legacy {
+                std::fs::remove_file(self.dir.join(LEGACY_TRIAL_OFFER_FILE))
+                    .context("Could not remove the former sign-in offer record")?;
             }
         }
         Ok(())
