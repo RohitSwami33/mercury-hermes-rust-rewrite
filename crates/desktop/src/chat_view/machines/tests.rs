@@ -2,6 +2,8 @@ use super::*;
 use crate::interaction_tests::in_isolated_profile;
 use iced::futures::StreamExt;
 
+mod approval;
+
 async fn outputs(task: Task<Message>) -> Vec<Message> {
     let mut result = vec![];
     if let Some(mut stream) = iced_runtime::task::into_stream(task) {

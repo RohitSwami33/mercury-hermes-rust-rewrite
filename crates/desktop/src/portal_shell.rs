@@ -1099,8 +1099,7 @@ impl Mercury {
             if dot { content = content.push(container(Space::new().width(4).height(4)).style(move |_| panel(shell_art::accent().ink(dark), 2.0, None))); }
             button(content.push(icon("chevron-down", 10, quiet))).padding([2, 4]).style(quiet_button).on_press_maybe(message).into()
         };
-        let mode = self.profile_settings.saved.approval_mode.as_str();
-        let approval = statusbar::APPROVAL_MODES.iter().find(|(v, _, _)| *v == mode).map_or("Smart", |(_, label, _)| *label);
+        let approval = self.approval_label();
         let shown = self.composer_config();
         let mut top = row![
             button(row![icon("zap", 13, muted), text(approval.to_owned()).size(13).color(muted), icon("chevron-down", 10, quiet)].spacing(5).align_y(Alignment::Center))

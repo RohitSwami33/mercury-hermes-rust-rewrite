@@ -173,6 +173,14 @@ The gateway saves one verified owner issuer and subject in `oauth-owner.json` in
 At the published `/login`, choose **Open Mercury Desktop** and compare the code displayed in the browser with the code in the Desktop approval prompt. The browser creates a short-lived request at `/auth/mercury/handoff/start`, and Desktop submits its approval at `/auth/mercury/handoff/approve` using the verified access token for the published address. The original browser polls `/auth/mercury/handoff/redeem` from its initiating origin. Redemption consumes the approval and sets the normal browser session cookie. The Desktop launch URL carries the gateway address and approval identifier.
 
 
+### Approval mode in a desktop chat
+
+The status bar, Portal composer and `/approvals` show the selected session's effective `approval_mode`. A running turn keeps its own policy. If the connection drops or the gateway cannot report a mode, the desktop displays **Unknown** and disables changes.
+
+The native resume snapshot and direct `session.info` reply include `approval_mode_editable` for the requesting connection. The private profile client can change an idle operator chat's default using `config.set` and then read the effective mode again. The server checks permissions on every write. A regular remote viewer, bot chat or older gateway remains read-only. Pending tool approvals still require a separate response.
+
+Settings → Approvals changes the profile shown in Settings. Switching between machines with identically named profiles keeps their chat policies separate.
+
 ## Teams member profiles
 
 Teams uses one policy catalog named `governance.sqlite3` in the gateway profile's trusted data directory. The stock Teams plugin loads it at startup in both embedded and headless gateways. A core-only gateway requires the Teams plugin to open an existing Teams profile. Member admission and scoped Mercury grants work with memory off or with a different provider.

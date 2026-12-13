@@ -456,11 +456,10 @@ pub(super) fn run_with_origin(app: &mut Mercury, line: &str, from_composer: bool
         }
         Some("/approvals") | Some("/yolo") => {
             clear(app);
-            let mode = if word == "/yolo" { if app.profile_settings.saved.approval_mode == "off" { "smart".to_owned() } else { "off".to_owned() } } else { arg.to_lowercase() };
-            if mode.is_empty() { app.note(format!("Approval mode: {}", app.profile_settings.saved.approval_mode)); return Some(Task::none()); }
+            let mode = if word == "/yolo" { if app.approval_mode() == "off" { "smart".to_owned() } else { "off".to_owned() } } else { arg.to_lowercase() };
+            if mode.is_empty() { return Some(app.refresh_approval(true)); }
             let Some(value) = super::statusbar::APPROVAL_MODES.iter().find(|(v, _, _)| *v == mode).map(|(v, _, _)| *v) else { app.error("Use /approvals manual|smart|off."); return Some(Task::none()); };
-            let task = app.update(Message::Statusbar(super::statusbar::Action::SetApproval(value)));
-            app.note(format!("Approval mode: {value}")); task
+            app.update(Message::Statusbar(super::statusbar::Action::SetApproval(value)))
         }
         Some("/personality") => {
             clear(app);
@@ -491,7 +490,7 @@ pub(super) fn run_with_origin(app: &mut Mercury, line: &str, from_composer: bool
         Some("/status") => {
             clear(app);
             let title = app.current.as_ref().map_or("New chat".to_owned(), |c| c.title.clone());
-            app.note(format!("{title} · {} turns · model {} · approvals {}", app.history.turns.len(), app.models.model_label(&app.config), app.profile_settings.saved.approval_mode));
+            app.note(format!("{title} · {} turns · model {} · approvals {}", app.history.turns.len(), app.models.model_label(&app.config), app.approval_mode()));
             Task::none()
         }
         Some("/config") => { clear(app); app.update(Message::SettingsView(settings::View::Models)) }
@@ -522,7 +521,7 @@ pub(super) fn run_with_origin(app: &mut Mercury, line: &str, from_composer: bool
         Some("/debug") => {
             clear(app);
             let report = format!("Mercury {} (native Rust)\n{} / {}\nmodel {}\napprovals {}\nturns {}", crate::updates::current(), std::env::consts::OS, std::env::consts::ARCH,
-                app.config.model, app.profile_settings.saved.approval_mode, app.history.turns.len());
+                app.config.model, app.approval_mode(), app.history.turns.len());
             app.note("Debug report copied. It has versions and settings only — no message text.");
             iced::clipboard::write(report)
         }

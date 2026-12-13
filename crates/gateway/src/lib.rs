@@ -1032,6 +1032,14 @@ fn with_approval_mode(mut info: Value, view: &View, configured: &str) -> Value {
     info
 }
 
+// This hint is specific to the requesting socket. Never put it in a shared
+// replay event. A bot's effective policy may come from a different profile.
+fn approval_hint(info: &mut Value, peer: &Peer, summary: &SessionSummary, settings: &Settings) {
+    info["approval_mode_editable"] = json!(peer.canonical && peer.local_native
+        && peer.member.is_none() && !peer.scoped() && peer.peer_route().is_none()
+        && summary.roster_audience.is_none() && operator_conversation(summary, settings));
+}
+
 struct View {
     /// Identifies this in-memory event buffer, rather than the gateway process.
     /// Reopening an evicted conversation starts a new sequence space.
@@ -1618,12 +1626,19 @@ impl Shared {
     }
 
     fn info(&self, session: &LiveSession) -> Value {
+        self.info_for(session, None)
+    }
+
+    fn info_for(&self, session: &LiveSession, peer: Option<&Peer>) -> Value {
         let configured_approval_mode = session.configured_approval_mode();
         let summary = lock(&session.summary);
         let settings = lock(&session.settings);
         let config = lock(&session.config);
         let view = lock(&session.view);
-        let info = self.session_info(&summary, &settings, &config, &view);
+        let mut info = self.session_info(&summary, &settings, &config, &view);
+        if let Some(peer) = peer {
+            approval_hint(&mut info, peer, &summary, &settings);
+        }
         with_approval_mode(info, &view, &configured_approval_mode)
     }
 
@@ -1681,7 +1696,8 @@ impl Shared {
         config: &Config,
         view: &View,
     ) -> Value {
-        let info = self.session_info(summary, settings, config, view);
+        let mut info = self.session_info(summary, settings, config, view);
+        approval_hint(&mut info, peer, summary, settings);
         let info = with_approval_mode(info, view, configured_approval_mode);
         let id = summary.id.clone();
         let messages = transcript(&id, &view.history, Some(&view.authority));
@@ -1887,7 +1903,7 @@ impl Shared {
             }
             "session.info" => {
                 let session = self.resolve(params).await?;
-                Ok(self.info(&session))
+                Ok(self.info_for(&session, Some(peer)))
             }
             "session.status" => {
                 let session = self.resolve(params).await?;

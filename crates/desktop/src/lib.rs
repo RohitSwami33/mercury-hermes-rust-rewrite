@@ -453,6 +453,7 @@ enum Message {
     Edit(text_editor::Action), Send, Stop,
     GatewayListing(chat_view::listing::Event),
     MachineChats(chat_view::machines::Event),
+    ApprovalResult(chat_view::approval_mode::Reply),
     Approve(String, u64, bool), Gateway(u64, remote::Update), GatewayPolicy(remote::Route, bool), GatewayOffline(remote::Route), Teams(teams::Action),
     NewChat, SelectChat(String), Search(String), Navigate(Screen), GatewayScope(Option<String>), GatewayQueue(String, String, chat_view::QueueAction),
     ChoosePortal(bool), BaseUrl(String), Model(String), ApiKey(String), SaveProvider,
@@ -508,6 +509,7 @@ impl fmt::Debug for Message {
             Self::ApiKey(_) => "ApiKey([redacted])", Self::SyncTick => "SyncTick", #[cfg(feature = "ui-test")] Self::HudTestInput => "HudTestInput", Self::Edit(_) => "Edit", Self::Send => "Send", Self::Stop => "Stop",
             Self::GatewayListing(_) => "GatewayListing",
             Self::MachineChats(_) => "MachineChats",
+            Self::ApprovalResult(_) => "ApprovalResult",
             Self::Approve(..) => "Approve", Self::Gateway(..) => "Gateway", Self::GatewayPolicy(..) => "GatewayPolicy", Self::GatewayOffline(_) => "GatewayOffline", Self::Teams(_) => "Teams",
             Self::NewChat => "NewChat", Self::SelectChat(_) => "SelectChat", Self::Search(_) => "Search", Self::GatewayScope(_) => "GatewayScope", Self::GatewayQueue(..) => "GatewayQueue",
             Self::Navigate(_) => "Navigate", Self::ChoosePortal(_) => "ChoosePortal", Self::BaseUrl(_) => "BaseUrl",
@@ -1419,6 +1421,7 @@ impl Mercury {
             Message::Gateway(epoch, update) => { if epoch == self.run_id { return self.gateway_update(update); } }
             Message::GatewayListing(event) => return self.update_listing(event),
             Message::MachineChats(event) => return self.machine_event(event),
+            Message::ApprovalResult(reply) => return self.finish_approval(reply),
             Message::GatewayPolicy(route, withdrawn) => {
                 teams::invalidate(self, &route);
                 let selected = route.view_key().is_some_and(|key| self.chat.route_key().as_deref()==Some(key.as_str()));
@@ -2369,12 +2372,12 @@ impl Mercury {
             }
             Message::Statusbar(statusbar::Action::SetApproval(mode)) => {
                 let _ = self.statusbar.update(statusbar::Action::SetApproval(mode), None);
-                if let Some(library) = &self.library {
-                    let mut changes = serde_json::Map::new(); changes.insert("approval_mode".into(), serde_json::json!(mode));
-                    match mercury_engine::settings::ProfileSettings::update(library.root(), &changes) {
-                        Ok(saved) => self.profile_settings.saved = saved,
-                        Err(error) => self.error(format!("Could not change the approval mode: {error:#}")),
-                    }
+                return self.change_approval(mode);
+            }
+            Message::Statusbar(statusbar::Action::Approval) => {
+                let _ = self.statusbar.update(statusbar::Action::Approval, None);
+                if self.statusbar.menu == Some(statusbar::Menu::Approval) {
+                    return self.refresh_approval(false);
                 }
             }
             Message::Statusbar(action) => {

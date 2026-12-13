@@ -394,6 +394,18 @@ impl Connection {
         profiles.retain(|profile| valid_stock_profile(&profile.name));
         Ok(profiles)
     }
+    /// Use only the socket that supplied the policy. Do not connect on
+    /// demand or replay a settings write through another dialect.
+    pub async fn approval_request(&self, sid: &str, change: Option<&str>, cancel: &CancellationToken) -> Option<Value> {
+        if !self.is_open() || self.is_stock() || cancel.is_cancelled() {
+            return None;
+        }
+        let (method, params) = match change {
+            Some(mode) => ("config.set", json!({"key":"approval_mode","value":mode})),
+            None => ("session.info", json!({"session_id":sid})),
+        };
+        self.client.request_with_cancel(method, params, Duration::from_secs(10), Some(cancel)).await.ok()
+    }
     pub async fn request(&self, method: &str, mut params: Value) -> Result<Value, String> {
         self.connect().await?;
         let stock = self.is_stock();

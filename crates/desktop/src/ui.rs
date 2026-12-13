@@ -616,9 +616,9 @@ impl Mercury {
             let label = sb.memory.map_or("RAM —".into(), |(used, total)| format!("RAM {}/{}", statusbar::gigabytes(used), statusbar::gigabytes(total)));
             right = right.push(bar_item("pulse", label, "System resources", Message::Statusbar(statusbar::Action::Resources), sb.menu == Some(statusbar::Menu::Resources), p));
         }
-        if backend_ready && sb.shows("approval-mode") {
-            let mode = self.profile_settings.saved.approval_mode.as_str();
-            let (_, label, _) = statusbar::APPROVAL_MODES.iter().find(|(v, _, _)| *v == mode).copied().unwrap_or(statusbar::APPROVAL_MODES[1]);
+        if sb.shows("approval-mode") {
+            let mode = self.approval_mode();
+            let label = self.approval_label();
             right = right.push(bar_item("zap", label.into(), "Approval mode", Message::Statusbar(statusbar::Action::Approval), mode == "off" || sb.menu == Some(statusbar::Menu::Approval), p));
         }
         if sb.shows("terminal") && self.screen == Screen::Chat {
@@ -707,14 +707,18 @@ impl Mercury {
                     .push(menu_action("folder", "Change workspace", Message::Navigate(Screen::Workspaces), p));
             }
             statusbar::Menu::Approval => {
-                let current = self.profile_settings.saved.approval_mode.as_str();
+                let current = self.approval_mode();
+                let reason = self.approval_unavailable();
                 content = content.push(heading("Approval mode")).push(rule::horizontal(1));
+                if let Some(reason) = reason {
+                    content = content.push(text(reason).size(11).color(p.muted));
+                }
                 for (value, label, description) in statusbar::APPROVAL_MODES {
                     let selected = current == value;
                     content = content.push(button(row![
                         container(if selected { icon("circle-filled", 7, p.foreground) } else { text("") }).width(14).center_x(14).padding(iced::Padding { top: 4.0, ..Default::default() }),
                         column![text(label).size(12), text(description).size(11).color(p.muted)].spacing(2)].spacing(6).align_y(Alignment::Start))
-                        .on_press(Message::Statusbar(statusbar::Action::SetApproval(value))).padding([6, 8]).width(Fill)
+                        .on_press_maybe(reason.is_none().then_some(Message::Statusbar(statusbar::Action::SetApproval(value)))).padding([6, 8]).width(Fill)
                         .style(move |t, s| bar_button(t, s, false)));
                 }
             }
