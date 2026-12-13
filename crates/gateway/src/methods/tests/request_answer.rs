@@ -98,6 +98,8 @@ async fn request_answer_settles_clarification_by_id_across_sessions() {
         json!({"answer": 7}),
         json!({"answers": {"q1": "one", "q2": "two"}}),
         json!({"answers": {"q1": null}}),
+        json!({"answers": {"q1": 7, "q2": "two"}}),
+        json!({"answers": {"q1": "one", "q2": 7}}),
     ] {
         assert!(
             call("request.answer", json!({"id": "req-clarify", "result": result}))
@@ -250,5 +252,50 @@ async fn request_answer_settles_tool_approval_by_choice() {
         assert!(view.approvals.contains_key("tool-keep"));
         assert!(!view.approvals.contains_key("tool-once"));
     }
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn request_answer_expires_a_stale_session_arc_without_settling() {
+    let (_dir, gateway) = started_gateway().await;
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let sid = created_session(shared).await;
+    let other = created_session(shared).await;
+
+    let (send, recv) = async_channel::bounded(1);
+    let holder = shared.session(&sid).await.unwrap();
+    lock(&holder.view).clarifications.insert(
+        "req-stale-arc".into(),
+        Clarification {
+            payload: json!({"kind": "clarification", "request_id": "req-stale-arc"}),
+            expires_ms: i64::MAX,
+            answer: send,
+        },
+    );
+
+    // Hold the holder's view lock so the handler blocks inside its
+    // per-session scan, then replace its live-table entry with another
+    // session's Arc (the close + reopen shape): the handler's snapshot
+    // Arc is stale by the time it would settle.
+    let view_guard = lock(&holder.view);
+    let shared_clone = shared.clone();
+    let settle = tokio::spawn(async move {
+        shared_clone
+            .dispatch(
+                "request.answer",
+                &json!({"id": "req-stale-arc", "result": {"answer": "late"}}),
+                &local,
+            )
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let replacement = shared.session(&other).await.unwrap();
+    shared.sessions.lock().await.insert(sid.clone(), replacement);
+    drop(view_guard);
+
+    let result = settle.await.unwrap().unwrap();
+    assert_eq!(result, json!({"status": "expired"}));
+    assert!(recv.try_recv().is_err(), "stale Arc prompt must not settle");
     gateway.shutdown().await.unwrap();
 }

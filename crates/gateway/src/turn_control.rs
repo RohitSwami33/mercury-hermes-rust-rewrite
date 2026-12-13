@@ -10,15 +10,19 @@ fn clarification_answer(result: &Value) -> Result<String, RpcError> {
     let answer = match result.get("answer").and_then(Value::as_str) {
         Some(answer) => answer.to_owned(),
         None => {
-            let mut values = result
+            // The map must hold exactly one entry and it must be a string:
+            // filtering to the string values would silently pick one answer
+            // out of a wider (or mistyped) batch and settle the prompt with
+            // an answer nobody sent for it alone.
+            let answer = result
                 .get("answers")
                 .and_then(Value::as_object)
-                .into_iter()
-                .flat_map(|answers| answers.values())
-                .filter_map(Value::as_str);
-            match (values.next(), values.next()) {
-                (Some(answer), None) => answer.to_owned(),
-                _ => {
+                .filter(|answers| answers.len() == 1)
+                .and_then(|answers| answers.values().next())
+                .and_then(Value::as_str);
+            match answer {
+                Some(answer) => answer.to_owned(),
+                None => {
                     return Err(RpcError::invalid(
                         "result must carry the single clarification answer",
                     ));
@@ -670,7 +674,9 @@ impl Shared {
     /// refused here as well, so no scoped caller settles another scope's
     /// prompt by guessing its id. Identity-review approvals stay bound to
     /// the peer that opened them (see `respond`): they are not open server
-    /// requests and do not settle by id.
+    /// requests and do not settle by id. A snapshot Arc the live table has
+    /// since replaced (close + reopen) is stale and answers `expired`
+    /// without settling, revalidated by identity before any settle.
     pub(super) async fn request_answer(&self, params: &Value, peer: &Peer) -> RpcResult {
         if !peer.canonical {
             return Err(RpcError::unsupported(
@@ -693,6 +699,29 @@ impl Shared {
         let sessions: Vec<_> = self.sessions.lock().await.values().cloned().collect();
         for session in sessions {
             let sid = lock(&session.summary).id.clone();
+            // Only a session still holding this id can settle it. The
+            // snapshot can hold an Arc the live table has since replaced
+            // (close + reopen); settling that Arc's prompt would answer a
+            // session nobody can see any more, so the Arc is revalidated
+            // against the live entry by identity before any settle. The
+            // view lock is dropped for the revalidation (the sessions map
+            // lock order is map -> view elsewhere) and the holder checks
+            // below run again under the re-acquired lock.
+            let holds = {
+                let view = lock(&session.view);
+                view.clarifications.contains_key(&id)
+                    || view
+                        .approvals
+                        .get(&id)
+                        .is_some_and(|approval| matches!(approval.action, ApprovalAction::Tool(_)))
+            };
+            if !holds {
+                continue;
+            }
+            let current = self.sessions.lock().await.get(&sid).cloned();
+            if !current.is_some_and(|current| Arc::ptr_eq(&current, &session)) {
+                continue;
+            }
             let mut view = lock(&session.view);
             if view.clarifications.contains_key(&id) {
                 peer.check_native_route(&view)?;
