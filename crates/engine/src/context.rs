@@ -22,6 +22,7 @@ use std::{
 
 /// Used when neither the provider nor the model's name says otherwise.
 const DEFAULT_WINDOW: usize = 128_000;
+pub(crate) mod prepared;
 /// Leave room for the reply and for the estimate being approximate.
 const FILL: f64 = 0.75;
 /// How much of the window the turns kept in full may use after a summary.
@@ -389,6 +390,9 @@ fn fold_through(history: &History, running: usize, keep: usize) -> usize {
 
 /// Summarize older turns so the next request is smaller. Returns whether anything changed.
 pub(crate) async fn compress(history: &mut History, running: usize, provider: &Provider, budget: usize, redact: bool, session: &Path) -> Result<bool> {
+    if prepared::reuse(history,running,provider,budget,redact,session) {
+        return Ok(true);
+    }
     let previous = history.active_summary().cloned();
     let already = previous.as_ref().map_or(0, |summary| summary.through);
     let compressions = previous.as_ref().map_or(0, |summary| summary.compressions.max(1)) + 1;
@@ -426,7 +430,7 @@ async fn summarize(provider: &Provider, previous: &str, piece: &str, redact: boo
     }
 }
 
-async fn ask(provider: &Provider, previous: &str, piece: &str, redact: bool) -> Result<String> {
+fn summary_messages(previous: &str, piece: &str, redact: bool) -> Vec<Value> {
     let mut request = String::new();
     if !previous.is_empty() {
         request.push_str(&format!("Summary so far:\n{previous}\n\nExtend that summary with what follows, keeping everything still relevant.\n\n"));
@@ -436,6 +440,11 @@ async fn ask(provider: &Provider, previous: &str, piece: &str, redact: bool) -> 
     if redact {
         privacy::redact_messages(&mut messages);
     }
+    messages
+}
+
+async fn ask(provider: &Provider, previous: &str, piece: &str, redact: bool) -> Result<String> {
+    let messages = summary_messages(previous, piece, redact);
     let mut text = String::new();
     provider.stream_with_evidence(messages, &[], |delta| {
         text.push_str(delta);

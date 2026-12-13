@@ -336,6 +336,14 @@ An attached private client can explicitly request `session.compress` with `actio
 
 The owner keeps at most one 1 MiB replay in memory for a priced, opted-in direct key. It discards the replay on a new turn, context change, restart or refresh attempt. No background timer sends provider requests. A refresh never executes returned tool calls or creates a chat message.
 
+### Preparing a summary before a long chat fills up
+
+On a direct Chat Completions route with an explicit API key, set `prepare_summary_budget_micros` on the matching `prompt_cache_prices` entry. The amount is in millionths of a US dollar per attempt. For example, `50000` allows an estimated five cents. The default is zero, and the largest accepted value is 10000000. This choice is independent of `allow_keep_alive`.
+
+Once reported usage reaches 80% of the chat's compression budget, a completed operator turn can prepare a summary in the background. This requires a known window and an idle native conversation. The owner skips managed logins, native Responses routes, alternate routes, queued work, cancelled turns and unattended runs. It allows one attempt per source window, including across restarts. An attempt has no tools or retries, a 30 second timeout and a maximum of 1024 output tokens. The preflight estimate uses prompt bytes plus framing at the highest configured prompt rate and the full output allowance. Provider billing can differ from that estimate.
+
+`session.usage` counts metered attempts in `prepared_summaries` and their estimated cost in `prepared_summary_micros`, including paid replies later discarded. Preparation leaves the transcript untouched. Manual and automatic compression can reuse a smaller reply only for the same conversation, source turns, tool calls, provider credentials, prices and redaction policy. Rewinds and committed compressions retire the candidate. Newer turns stay in order. If no valid candidate remains, the usual inline compression still applies.
+
 ## Provider routing and recovery
 
 The active conversation, its Python callbacks, auxiliary structured completions, delegated children, scheduled runs, and native memory queries carry the selected route together with its group and transport. A saved endpoint ID and credential scope fence queued turns and background copy work. An older CLIProxyAPI submission whose provider binding cannot be recovered needs a fresh submission after the operator selects a provider. Switchboard slots with explicit saved endpoints keep their own bindings.

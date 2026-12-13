@@ -457,6 +457,8 @@ impl Shared {
                     let summary = blocking(move || mercury_engine::usage::summary(&dir)).await?;
                     let mut usage = usage_fields(model, &summary.total);
                     usage["keep_alives"] = json!(summary.keep_alives);
+                    usage["prepared_summaries"] = json!(summary.prepared_summaries);
+                    usage["prepared_summary_micros"] = json!(summary.prepared_summary_micros);
                     usage["prompt_cache"] = match session.engine.try_lock() {
                         Ok(engine) => engine.prompt_cache_status(config.clone(),
                             lock(&session.settings).generation_options.clone(), chrono::Utc::now().timestamp_millis()),

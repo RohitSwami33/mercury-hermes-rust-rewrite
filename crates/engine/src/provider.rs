@@ -2445,6 +2445,43 @@ impl Provider {
         Ok(output)
     }
 
+    /// One priced text-only pass on the selected API-key route. Never retry,
+    /// change protocol, renew a login or dispatch calls from its output.
+    pub(crate) async fn prepare_summary(&self, messages: &[Value], limit: u64) -> Result<(String, ProviderOutput)> {
+        ensure!(self.can_prepare_summary() && (1..=1024).contains(&limit), "Invalid summary route or limit");
+        let mut body = self.stream_body(messages, &[])?;
+        let cap = if self.options.max_completion_tokens { "max_completion_tokens" } else { "max_tokens" };
+        body[cap] = json!(limit);
+        body["stream_options"] = json!({"include_usage":true});
+        let format = RequestFormat::Stream {
+            keep_items: false, timeout: Some(Duration::from_secs(30)), retry: false,
+        };
+        let mut text = String::new();
+        let mut oversized = false;
+        let (response, _) = self.model_request(&self.endpoint, &mut body, None, format, |part| {
+            if text.len().saturating_add(part.len()) > 8192 {
+                oversized = true;
+            } else if !oversized {
+                text.push_str(part);
+            }
+            Ok(())
+        }).await?;
+        let ModelResponse::Stream(output) = response else { unreachable!("expected model event stream") };
+        if oversized {
+            text.clear();
+        }
+        Ok((text, output))
+    }
+
+    pub(crate) fn can_prepare_summary(&self) -> bool {
+        self.config.kind == ProviderKind::Auto && !self.config.api_key.trim().is_empty()
+            && self.protocol == Protocol::OpenAi && self.options.provider_group.is_none()
+            && matches!(self.options.api_protocol.as_deref(), None | Some("chat-completions"))
+            && self.options.api_base_url.is_none()
+            && self.options.openrouter_provider.is_none()
+            && self.fallback_credentials.is_none() && self.renew.is_none()
+    }
+
     pub(crate) fn set_cache_tier(&mut self, tier: crate::prompt_cache::Tier) {
         self.options.cache_tier = tier;
     }

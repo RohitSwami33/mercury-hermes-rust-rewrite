@@ -107,6 +107,9 @@ pub struct Record {
     pub cache_ttl: Option<crate::prompt_cache::Tier>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_alive: bool,
+    /// Cost computed from metered tokens and this route's configured prices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_summary_micros: Option<u64>,
     #[serde(flatten)]
     pub usage: Usage,
 }
@@ -131,6 +134,7 @@ pub(crate) fn record(
         route,
         cache_ttl,
         keep_alive: false,
+        prepared_summary_micros: None,
         usage,
     };
     if append(directory, &record).is_err() {

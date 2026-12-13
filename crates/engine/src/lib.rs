@@ -47,6 +47,7 @@ pub mod native_memory;
 pub mod native_ego;
 mod python_memory;
 pub use python_memory::RecallStatus;
+pub use context::prepared::{SummaryPreparation, discard_prepared_summary};
 pub use context::{
     compress_history, compress_history_in, compress_history_with_group, compress_history_with_options,
     endpoint_window, oneshot, oneshot_on_route, oneshot_with_group, oneshot_with_options,
@@ -253,6 +254,7 @@ pub struct Session { processes: Option<processes::Registry>, child: bool, profil
     reasoning_summaries: Vec<memory_capture::CapturedReasoningSummary>,
     effective_route: Option<inference::ModelIdentity>,
     cache_clock: Option<prompt_cache::Clock>,
+    summary_plan: Option<Box<context::prepared::Plan>>,
     delegation: subagents::DelegationControls,
     delegation_grant: Option<subagents::ChildGrant>,
     /// Canonical Bot Chat bot name when the gateway opened this session as one.
@@ -399,7 +401,7 @@ impl Session {
         let memory = Self::open_notes(profile_root,config.clone())?;
         let mut tools=tools::Context::new(&workspace)?.with_checkpoints(profile_root,settings.checkpoints_enabled && input != SessionInput::TextOnly,settings.checkpoint_max_snapshots)?;
         tools.configure(&settings);
-        Ok(Self { #[cfg(feature = "warlock")] warlock: None, processes:None, child: false, profile_root:profile_root.into(), scheduled, input, settings, directory: dir.into(), store: Arc::new(store), history, tools, memory, notes_config:config, native_enrolled, native_query: None, native_ego: None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, cache_clock:None, delegation, delegation_grant:None, bot_chat:None, dm_chain: Default::default() })
+        Ok(Self { #[cfg(feature = "warlock")] warlock: None, processes:None, child: false, profile_root:profile_root.into(), scheduled, input, settings, directory: dir.into(), store: Arc::new(store), history, tools, memory, notes_config:config, native_enrolled, native_query: None, native_ego: None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, cache_clock:None, summary_plan:None, delegation, delegation_grant:None, bot_chat:None, dm_chain: Default::default() })
     }
     /// Create an independently configured profile view over this session's
     /// exclusive writer and transcript. The caller serializes all turns.
@@ -412,7 +414,7 @@ impl Session {
             .with_checkpoints(profile_root, settings.checkpoints_enabled, settings.checkpoint_max_snapshots)?;
         tools.configure(&settings);
         let mut session = Self { #[cfg(feature = "warlock")] warlock: None, processes: None, child: false, profile_root: profile_root.into(), scheduled: false, input: SessionInput::Native,
-            settings, directory: self.directory.clone(), store: self.store.clone(), history: self.history.clone(), tools, memory, notes_config, native_enrolled:false, native_query:None, native_ego:None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, cache_clock:None,
+            settings, directory: self.directory.clone(), store: self.store.clone(), history: self.history.clone(), tools, memory, notes_config, native_enrolled:false, native_query:None, native_ego:None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, cache_clock:None, summary_plan:None,
             delegation: self.delegation.clone(), delegation_grant: None, bot_chat: None, dm_chain: Default::default() };
         // Terminals belong to the gateway's authorized profile while tools and
         // memory continue to use the member's profile.
@@ -506,6 +508,7 @@ impl Session {
 
     async fn execute(&mut self, config:Config, options:models::GenerationOptions, prompt:String, attachments:Vec<Attachment>, events:Sender<Event>, cancel:CancellationToken, save_terminal: bool, mut controls: TurnControls) -> Result<()> {
         self.effective_route = None;
+        self.summary_plan = None;
         self.clear_prompt_cache();
         let python_memory = self.python_memory.take();
         let mut options = options;
@@ -1270,6 +1273,7 @@ impl Session {
                 }
             };
             self.clear_prompt_cache();
+            self.summary_plan = None;
             if let Some(usage) = output.usage {
                 usage::record(&self.directory, self.effective_route.as_ref(), index, (usage, provider.cache_marks()), events)?;
                 if !self.child && !self.scheduled && self.input == SessionInput::Native
@@ -1277,6 +1281,9 @@ impl Session {
                 {
                     self.cache_clock = prompt_cache::Clock::capture(&provider, &self.settings.prompt_cache_prices,
                         chrono::Utc::now().timestamp_millis(), index, usage, output.cache_body);
+                    if !controls.unattended && !cancel.is_cancelled() && self.bot_chat.is_none() {
+                        self.summary_plan = context::prepared::Plan::capture(&provider,&self.settings,usage,budget,index).map(Box::new);
+                    }
                 }
             }
             if output.rejected_reasoning && let Some(route) = continuation_route.as_deref() {
