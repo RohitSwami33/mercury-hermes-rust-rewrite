@@ -68,11 +68,27 @@ pub async fn generate_image(config: &Config, model: &str, prompt: &str, referenc
     Ok(generate_image_linked(config, model, prompt, reference).await?.1)
 }
 
+/// Fixed internal message for a generated image that exceeds the
+/// download cap. Callers that surface errors map this (and every other
+/// substrate failure) to their own fixed text; the cap itself is the
+/// only information this carries.
+pub const IMAGE_TOO_LARGE_MESSAGE: &str = "the generated image exceeds the size cap";
+
 /// Like [`generate_image`], but also keeps the remote link when the model
 /// answers with an `https://` image URL instead of inline bytes: the
 /// gateway's `image.generate` hands that URL back as `image` and falls
 /// back to it when the inline data URL would exceed the caller's cap.
+/// The download cap is the substrate attachment maximum, preserving the
+/// pet-generation callers' behaviour.
 pub async fn generate_image_linked(config: &Config, model: &str, prompt: &str, reference: Option<&[u8]>) -> Result<(Option<String>, Vec<u8>)> {
+    generate_image_linked_capped(config, model, prompt, reference, crate::MAX_ATTACHMENT_BYTES).await
+}
+
+/// [`generate_image_linked`] with an explicit hard download cap: a
+/// remote image is streamed in chunks and refused as soon as the cap
+/// would be exceeded, instead of buffering the whole body first. Inline
+/// data-URL bytes over the cap refuse the same way.
+pub async fn generate_image_linked_capped(config: &Config, model: &str, prompt: &str, reference: Option<&[u8]>, cap: u64) -> Result<(Option<String>, Vec<u8>)> {
     let mut content = vec![json!({"type":"text","text":prompt})];
     if let Some(png) = reference {
         content.push(json!({"type":"image_url","image_url":{"url":format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png))}}));
@@ -92,9 +108,30 @@ pub async fn generate_image_linked(config: &Config, model: &str, prompt: &str, r
     let url = message["images"].as_array().and_then(|i| i.first()).and_then(|i| i.pointer("/image_url/url").and_then(Value::as_str))
         .or_else(|| message["content"].as_array().and_then(|parts| parts.iter().find_map(|p| p.pointer("/image_url/url").and_then(Value::as_str))))
         .context("The image model returned no image (it may have declined the prompt)")?;
-    if let Some(data) = url.split_once("base64,").map(|(_, d)| d) { return Ok((None, base64::engine::general_purpose::STANDARD.decode(data.trim())?)); }
+    if let Some(data) = url.split_once("base64,").map(|(_, d)| d) {
+        let bytes = base64::engine::general_purpose::STANDARD.decode(data.trim())?;
+        ensure!(bytes.len() as u64 <= cap, IMAGE_TOO_LARGE_MESSAGE);
+        return Ok((None, bytes));
+    }
     ensure!(url.starts_with("https://"), "The image model returned an unusable image link");
-    Ok((Some(url.to_owned()), client.get(url).send().await?.error_for_status()?.bytes().await?.to_vec()))
+    Ok((Some(url.to_owned()), download_image_capped(&client, url, cap).await?))
+}
+
+/// Stream one remote image with a hard cap: the announced length (when
+/// the server sends one) or the running chunk total crossing `cap`
+/// refuses with [`IMAGE_TOO_LARGE_MESSAGE`] before the excess is
+/// buffered.
+async fn download_image_capped(client: &reqwest::Client, url: &str, cap: u64) -> Result<Vec<u8>> {
+    let mut response = client.get(url).send().await?.error_for_status()?;
+    if response.content_length().is_some_and(|length| length > cap) {
+        bail!(IMAGE_TOO_LARGE_MESSAGE);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(bytes.len() as u64 + chunk.len() as u64 <= cap, IMAGE_TOO_LARGE_MESSAGE);
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 /// Resolve the user's Nous Portal sign-in into a chat endpoint for image models.
@@ -305,6 +342,39 @@ mod tests {
         let config = Config { base_url: format!("http://{}", listener.local_addr().unwrap()), ..Default::default() };
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         assert_eq!(generate_image_linked(&config, "model", "draw a pet", None).await.unwrap(), (None, b"\x89PNG".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn capped_download_streams_under_the_cap_and_refuses_over_it() {
+        use axum::{Router, routing::get};
+        let app = Router::new()
+            .route("/small", get(|| async { b"tiny-image".to_vec() }))
+            .route("/big", get(|| async { vec![7u8; 4096] }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        assert_eq!(download_image_capped(&client, &format!("{base}/small"), 64).await.unwrap(), b"tiny-image");
+        let refused = download_image_capped(&client, &format!("{base}/big"), 64).await.unwrap_err();
+        assert_eq!(refused.to_string(), IMAGE_TOO_LARGE_MESSAGE);
+    }
+
+    #[tokio::test]
+    async fn capped_generation_refuses_inline_bytes_over_the_cap() {
+        use axum::{Json, Router, routing::post};
+        use base64::Engine as _;
+        let inline = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(vec![9u8; 128]));
+        let app = Router::new().route("/chat/completions", post(move || {
+            let inline = inline.clone();
+            async move { Json(json!({"choices":[{"message":{"images":[{"image_url":{"url":inline}}]}}]})) }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = Config { base_url: format!("http://{}", listener.local_addr().unwrap()), ..Default::default() };
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let refused = generate_image_linked_capped(&config, "model", "draw a pet", None, 16).await.unwrap_err();
+        assert_eq!(refused.to_string(), IMAGE_TOO_LARGE_MESSAGE);
+        // The uncapped wrapper keeps the substrate-maximum behaviour.
+        assert_eq!(generate_image_linked(&config, "model", "draw a pet", None).await.unwrap().1.len(), 128);
     }
 
     #[test]

@@ -1150,17 +1150,22 @@ async fn every_advertised_method_answers_in_its_published_shape() {
     assert_eq!(deleted["ok"], true, "{deleted:?}");
 
     // Handoff verbs need their session/platform arguments; with no home
-    // destination configured the request queues and state stays pending.
+    // destination configured staging fails, so the request answers
+    // queued:false and the record settles failed with that error.
     let handoff_sid = call("session.create", json!({"title":"Handoff shape"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
     let queued = call("handoff.request", json!({"session_id":handoff_sid,"platform":"telegram"})).await.unwrap();
-    assert_eq!(queued, json!({"queued":true,"session_key":handoff_sid,"platform":"telegram","home_name":""}));
-    assert_eq!(
-        call("handoff.state", json!({"session_id":handoff_sid})).await.unwrap(),
-        json!({"state":"pending","platform":"telegram","error":""})
+    assert_eq!(queued, json!({"queued":false,"session_key":handoff_sid,"platform":"telegram","home_name":""}));
+    let handoff_state = call("handoff.state", json!({"session_id":handoff_sid})).await.unwrap();
+    assert_eq!(handoff_state["state"], "failed", "{handoff_state}");
+    assert_eq!(handoff_state["platform"], "telegram", "{handoff_state}");
+    assert!(
+        handoff_state["error"].as_str().unwrap().contains("no home destination"),
+        "{handoff_state}"
     );
+    // Already terminal from the staging settle: the watcher CAS refuses.
     assert_eq!(
         call("handoff.fail", json!({"session_id":handoff_sid,"error":"shape timeout"})).await.unwrap(),
-        json!({"failed":true,"state":"failed"})
+        json!({"failed":false,"state":"failed"})
     );
 
     let unanswered = [

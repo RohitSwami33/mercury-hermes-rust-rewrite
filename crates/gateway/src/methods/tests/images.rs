@@ -570,6 +570,10 @@ async fn image_generate_probes_and_generates_through_a_loopback_provider() {
         );
     }
 
+    // Over the caller's cap with inline bytes and no provider URL to
+    // fall back to, nothing usable is handed back: success false with
+    // the explanatory error (pinned in full; the URL-present shape is
+    // pinned by the helper test below).
     let capped = shared
         .dispatch(
             "image.generate",
@@ -578,11 +582,15 @@ async fn image_generate_probes_and_generates_through_a_loopback_provider() {
         )
         .await
         .unwrap();
-    assert_eq!(capped["success"], true, "{capped}");
-    assert_eq!(capped["image_data"], Value::Null, "{capped}");
-    assert_eq!(capped["image"], Value::Null, "{capped}");
-    assert!(
-        capped["error"].as_str().unwrap().contains("max_bytes"),
+    assert_eq!(
+        capped,
+        json!({
+            "available": true,
+            "success": false,
+            "image": Value::Null,
+            "image_data": Value::Null,
+            "error": "Generated image exceeds max_bytes and the provider returned no URL"
+        }),
         "{capped}"
     );
 
@@ -601,8 +609,9 @@ async fn image_generate_probes_and_generates_through_a_loopback_provider() {
     assert_eq!(hits.load(Ordering::SeqCst), 2, "promptless must not generate");
 
     // A plain-http result link refuses (the substrate only follows
-    // https), and a provider failure answers success:false — neither
-    // error text ever carries the provider key.
+    // https), and a provider failure answers success:false — both map
+    // to the one fixed failure text: no status, provider body, URL, or
+    // provider key ever reaches the caller.
     mode.store(1, Ordering::SeqCst);
     let insecure = shared
         .dispatch("image.generate", &json!({"prompt": "a teal owl"}), &local)
@@ -611,7 +620,8 @@ async fn image_generate_probes_and_generates_through_a_loopback_provider() {
     assert_eq!(insecure["success"], false, "{insecure}");
     assert_eq!(insecure["image_data"], Value::Null, "{insecure}");
     let insecure_error = insecure["error"].as_str().unwrap();
-    assert!(insecure_error.contains("unusable image link"), "{insecure}");
+    assert_eq!(insecure_error, "The image provider failed to generate an image", "{insecure}");
+    assert!(!insecure_error.contains("127.0.0.1"), "{insecure}");
     assert!(!insecure_error.contains("fixture-key"), "{insecure}");
     mode.store(2, Ordering::SeqCst);
     let refused = shared
@@ -619,8 +629,11 @@ async fn image_generate_probes_and_generates_through_a_loopback_provider() {
         .await
         .unwrap();
     assert_eq!(refused["success"], false, "{refused}");
+    assert_eq!(refused["available"], true, "{refused}");
     let refused_error = refused["error"].as_str().unwrap();
-    assert!(refused_error.contains("500"), "{refused}");
+    assert_eq!(refused_error, "The image provider failed to generate an image", "{refused}");
+    assert!(!refused_error.contains("500"), "{refused}");
+    assert!(!refused_error.contains("provider exploded"), "{refused}");
     assert!(!refused_error.contains("fixture-key"), "{refused}");
     mode.store(0, Ordering::SeqCst);
 
@@ -640,6 +653,11 @@ async fn image_generate_probes_and_generates_through_a_loopback_provider() {
         json!({"probe": "yes"}),
         json!({"prompt": "x", "max_bytes": 0}),
         json!({"prompt": "x", "max_bytes": -1}),
+        json!({"prompt": "x", "aspect_ratio": "diagonal"}),
+        json!({"prompt": "x", "aspect_ratio": "1:2:3"}),
+        json!({"prompt": "x", "aspect_ratio": "0:9"}),
+        json!({"prompt": "x", "aspect_ratio": "16:9\u{1}"}),
+        json!({"probe": true, "aspect_ratio": "diagonal"}),
     ] {
         let error = shared
             .dispatch("image.generate", &params, &local)
@@ -647,9 +665,25 @@ async fn image_generate_probes_and_generates_through_a_loopback_provider() {
             .unwrap_err();
         assert_eq!(error.code, -32602, "{params} {error:?}");
     }
+    // Named shapes and W:H / decimal ratios pass validation (probed,
+    // so nothing generates).
+    for aspect in ["square", "PORTRAIT", "16:9", "9:16", "1.5", "4:3"] {
+        let probed = shared
+            .dispatch("image.generate", &json!({"probe": true, "aspect_ratio": aspect}), &local)
+            .await
+            .unwrap();
+        assert_eq!(probed["available"], true, "{aspect} {probed}");
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 4, "probes and refusals must not generate");
     // The shared `profile` contract key is accepted like every other verb.
     let profiled = shared
         .dispatch("image.generate", &json!({"probe": true, "profile": null}), &local)
+        .await
+        .unwrap();
+    assert_eq!(profiled["available"], true, "{profiled}");
+    // `profile_id` is an allowed contract key too.
+    let profiled = shared
+        .dispatch("image.generate", &json!({"probe": true, "profile_id": null}), &local)
         .await
         .unwrap();
     assert_eq!(profiled["available"], true, "{profiled}");
@@ -693,4 +727,89 @@ async fn image_generate_probes_and_generates_through_a_loopback_provider() {
     assert_eq!(bare_attempt["success"], false, "{bare_attempt}");
     assert_eq!(bare_attempt["image_data"], Value::Null, "{bare_attempt}");
     bare.shutdown().await.unwrap();
+}
+
+#[test]
+fn image_generate_portal_helpers_pin_key_availability_and_over_cap_shape() {
+    use super::super::images::{
+        configured_portal_image_config, over_cap_generate_result, portal_image_available,
+    };
+    let mut provider = Config {
+        base_url: mercury_engine::portal::INFERENCE.into(),
+        model: "configured-model".into(),
+        api_key: "configured-key".into(),
+        ..Default::default()
+    };
+    // A Portal provider with its own key is used as-is: the attempt
+    // must not discard the configured key and model for the sign-in
+    // resolver's defaults.
+    let resolved = configured_portal_image_config(&provider, true).unwrap();
+    assert_eq!(resolved.api_key, "configured-key");
+    assert_eq!(resolved.model, "configured-model");
+    assert_eq!(resolved.base_url, mercury_engine::portal::INFERENCE);
+    // Keyless Portal falls back to sign-in resolution; the helper is
+    // Portal-only (non-Portal providers keep their existing path).
+    provider.api_key = String::new();
+    assert!(configured_portal_image_config(&provider, true).is_none());
+    assert!(configured_portal_image_config(&provider, false).is_none());
+
+    // Probe availability is credential presence, free tier included:
+    // the presence half already counts a free-tier welcome credential,
+    // and a configured key counts on its own.
+    assert!(portal_image_available(&provider, true), "credential present (sign-in or free tier)");
+    assert!(!portal_image_available(&provider, false), "no key and no credential");
+    provider.api_key = "configured-key".into();
+    assert!(portal_image_available(&provider, false), "configured key alone");
+
+    // Over-cap shape: a handed-back URL is a usable result with no
+    // error; inline-only over-cap is a failure with the error kept.
+    assert_eq!(
+        over_cap_generate_result(Some("https://images.example.invalid/owl.png".to_owned())),
+        json!({
+            "available": true, "success": true,
+            "image": "https://images.example.invalid/owl.png",
+            "image_data": Value::Null, "error": Value::Null
+        })
+    );
+    assert_eq!(
+        over_cap_generate_result(None),
+        json!({
+            "available": true, "success": false,
+            "image": Value::Null, "image_data": Value::Null,
+            "error": "Generated image exceeds max_bytes and the provider returned no URL"
+        })
+    );
+}
+
+#[tokio::test]
+async fn image_generate_probe_counts_a_configured_portal_key_without_network() {
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = Gateway::start(GatewayConfig::new(
+        dir.path(),
+        Config {
+            base_url: mercury_engine::portal::INFERENCE.into(),
+            model: "configured-model".into(),
+            api_key: "configured-key".into(),
+            ..Default::default()
+        },
+    ))
+    .await
+    .unwrap();
+    let local = peer(true);
+    // Probe only: a configured Portal key makes the provider available
+    // with no sign-in lookup and no network generation attempt.
+    let probed = gateway
+        .shared
+        .dispatch("image.generate", &json!({"probe": true}), &local)
+        .await
+        .unwrap();
+    assert_eq!(
+        probed,
+        json!({
+            "available": true, "success": Value::Null, "image": Value::Null,
+            "image_data": Value::Null, "error": Value::Null
+        }),
+        "{probed}"
+    );
+    gateway.shutdown().await.unwrap();
 }
