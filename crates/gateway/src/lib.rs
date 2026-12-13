@@ -675,6 +675,7 @@ fn profile_router(shared: Arc<Shared>) -> Router {
             .route("/api/profiles/sessions/sidebar", get(rest::sidebar))
             .route("/api/sessions", get(rest::sessions))
             .route("/api/sessions/{session_id}/messages", get(rest::history))
+            .route("/api/sessions/{session_id}/messages/{message_id}", get(rest::history))
             .merge(http_runs::routes())
             .route("/api/ws", get(upgrade))
             .route("/api/webapp/socket-ticket", post(terminal::ticket))
@@ -4314,11 +4315,14 @@ fn transcript(sid: &str, history: &History, authority: Option<&Authority>) -> Ve
     let mut messages = Vec::new();
     let receipts: HashMap<usize, &Receipt> = authority.into_iter().flat_map(|a| a.receipts.iter())
         .filter_map(|r| r.turn_index.map(|n| (n,r))).collect();
+    let gaps = authority.map(Authority::transcript_gaps).unwrap_or_default();
+    let mut retired = 0;
     for turn_index in 0..history.turns.len() {
+        retired += gaps.get(&turn_index).copied().unwrap_or_default();
         let receipt = receipts.get(&turn_index).copied();
         let turn_id = transcript_turn_id(sid, turn_index, receipt);
         let restored_at = authority.and_then(|authority| authority.restored_times.get(&turn_index).copied());
-        messages.extend(turn_transcript(history, turn_index, &turn_id, receipt, restored_at, messages.len()));
+        messages.extend(turn_transcript(history, turn_index, &turn_id, receipt, restored_at, retired + messages.len()));
     }
     messages
 }
