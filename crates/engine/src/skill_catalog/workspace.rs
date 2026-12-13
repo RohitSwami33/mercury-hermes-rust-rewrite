@@ -6,6 +6,11 @@ pub const WORKSPACE_ID: &str = "official/productivity/google-workspace";
 const SLUG: &str = "productivity/google-workspace";
 static PREVIOUS: LazyLock<String> = LazyLock::new(|| format!("{BUILTIN_PREFIX}{SLUG}"));
 
+/// Both IDs can appear in a saved routine, even after the catalog is updated.
+pub fn workspace_ids() -> [&'static str; 2] {
+    [WORKSPACE_ID, PREVIOUS.as_str()]
+}
+
 pub(super) fn canonical(id: &str) -> &str {
     if id == PREVIOUS.as_str() {
         WORKSPACE_ID

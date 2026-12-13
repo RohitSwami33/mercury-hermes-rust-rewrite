@@ -27,7 +27,9 @@ pub(super) static TEMPLATES: LazyLock<Vec<Template>> = LazyLock::new(|| {
 });
 
 pub(super) fn needs_workspace(prompt: &str) -> bool {
-    prompt.contains(&format!("catalog:{}", mercury_engine::skill_catalog::WORKSPACE_ID))
+    mercury_engine::skill_catalog::workspace_ids()
+        .iter()
+        .any(|id| prompt.contains(&format!("catalog:{id}")))
         || prompt.contains("google-workspace skill's references/daily-brief.md")
 }
 

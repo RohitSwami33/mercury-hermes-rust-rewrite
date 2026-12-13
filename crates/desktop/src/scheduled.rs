@@ -1329,22 +1329,32 @@ mod trigger_tests {
         assert!(prompt.contains(WORKSPACE_ID));
         assert!(!prompt.contains("references/daily-brief.md"));
         skill_catalog::install(other.path(), WORKSPACE_ID).await.unwrap();
-        apply(&mut scheduled, Action::Save).await;
-        assert!(scheduled.error.as_deref().unwrap().contains("Install Google Workspace"));
-        assert!(store.jobs().unwrap().is_empty());
-        assert!(scheduled.editor.is_some());
-        skill_catalog::install(root, WORKSPACE_ID).await.unwrap();
-        skill_catalog::enable(root, WORKSPACE_ID, false).unwrap();
-        apply(&mut scheduled, Action::Save).await;
-        assert!(scheduled.error.as_deref().unwrap().contains("disabled"));
-        assert!(store.jobs().unwrap().is_empty());
+        let [current, previous] = skill_catalog::workspace_ids();
+        assert_ne!(current, previous);
+        for expected in ["Install Google Workspace", "disabled"] {
+            for id in [current, previous] {
+                let draft = prompt.replace(WORKSPACE_ID, id);
+                scheduled.editor.as_mut().unwrap().prompt = text_editor::Content::with_text(&draft);
+                apply(&mut scheduled, Action::Save).await;
+                assert!(scheduled.error.as_deref().unwrap().contains(expected));
+                assert!(store.jobs().unwrap().is_empty());
+                assert_eq!(scheduled.editor.as_ref().unwrap().prompt.text(), draft);
+            }
+            if expected == "Install Google Workspace" {
+                // An older profile keeps the document under its original catalog key.
+                let saved = serde_json::json!({"installed":{(previous):"Legacy briefing instructions"}});
+                std::fs::write(root.join("desktop-skills.json"), saved.to_string()).unwrap();
+                skill_catalog::enable(root, WORKSPACE_ID, false).unwrap();
+            }
+        }
         skill_catalog::enable(root, WORKSPACE_ID, true).unwrap();
         apply(&mut scheduled, Action::Save).await;
         assert!(scheduled.error.is_none(), "{:?}", scheduled.error);
         assert!(scheduled.editor.is_none());
         let jobs = store.jobs().unwrap();
         assert_eq!(jobs.len(), 1);
-        assert!(jobs[0].prompt.contains(WORKSPACE_ID));
+        assert!(jobs[0].prompt.contains(previous));
+        assert!(crate::routines::check_setup(Some(root), &prompt).is_ok());
         skill_catalog::remove(root, WORKSPACE_ID).unwrap();
         assert!(crate::routines::check_setup(Some(root), &jobs[0].prompt).is_err());
         assert!(crate::routines::check_setup(None, "Review today's notes").is_ok());
