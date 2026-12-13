@@ -1154,15 +1154,7 @@ impl Session {
                 hosted_effects::check()?;
                 let identity = inference::effective_identity(&provider);
                 if provider.cache_marks().is_some() {
-                    let machine_paced = self.scheduled || self.child;
-                    let setting = self.settings.prompt_cache_ttl.as_str();
-                    let timing = if setting == "auto" && !machine_paced {
-                        usage::summary(&self.directory).unwrap_or_default().timing_for(&identity.model, &identity.provider)
-                    } else {
-                        usage::Summary::default()
-                    };
-                    let tier = prompt_cache::Tier::from_summary(setting, machine_paced, &timing, chrono::Utc::now().timestamp_millis());
-                    provider.set_cache_tier(tier.supported(provider.config(), &self.settings.prompt_cache_prices));
+                    self.configure_cache_tier(&mut provider, &identity);
                 }
                 self.effective_route = Some(identity);
                 let reply = provider.stream_with_replay(request, advertised, continuation_route.as_deref(), |delta| {
@@ -1272,9 +1264,7 @@ impl Session {
             self.clear_prompt_cache();
             if let Some(usage) = output.usage {
                 usage::record(&self.directory, self.effective_route.as_ref(), index, (usage, provider.cache_marks()), events)?;
-                if !self.child && !self.scheduled && self.input == SessionInput::Native
-                    && !controls.restricted && !controls.volatile_history && output.calls.is_empty()
-                {
+                if self.can_retain_prompt(controls, output.calls.is_empty()) {
                     self.cache_clock = prompt_cache::Clock::capture(&provider, &self.settings.prompt_cache_prices,
                         chrono::Utc::now().timestamp_millis(), index, usage, output.cache_body);
                 }

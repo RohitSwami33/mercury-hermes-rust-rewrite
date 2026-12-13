@@ -74,6 +74,8 @@ async fn a_metered_refresh_needs_a_warm_matching_route_and_positive_savings() {
     let near = at + 280_000;
     let options = GenerationOptions::default();
     let original = session.history().clone();
+    // Committing the same snapshot after a turn must preserve its replay.
+    session.accept_committed_history(original.clone());
     let call = async |s: &mut Session, c: &Config, now: i64| {
         s.keep_alive_at(c.clone(), options.clone(), || now)
             .await
@@ -114,23 +116,37 @@ async fn a_metered_refresh_needs_a_warm_matching_route_and_positive_savings() {
     assert_eq!(seen.lock().unwrap().len(), 1);
     configure(dir.path(), &base, 0.3, true);
     let estimate = session.prompt_cache_status(config.clone(), options.clone(), near);
-    assert!(estimate["estimated_savings_usd"].as_f64().unwrap() > 0.0);
+    // 4,000 cache reads, 12 full-price inputs, and one output token.
+    let cost = (4000.0 * 0.3 + 12.0 * 3.0 + 15.0) / 1e6;
+    let saved = 4000.0 * (3.75 - 0.3) / 1e6 - cost;
+    assert!((estimate["estimated_keep_alive_usd"].as_f64().unwrap() - cost).abs() < 1e-12);
+    assert!((estimate["estimated_savings_usd"].as_f64().unwrap() - saved).abs() < 1e-12);
     let sent = call(&mut session, &config, near).await;
     assert_eq!(sent["sent"], true);
     assert_eq!(sent["usage"]["cache_read"], 4000);
     assert_eq!(sent["usage"]["keep_alive"], true);
     assert_eq!(sent["usage"]["cache_ttl"], "5m");
+    assert_eq!(sent["cache"]["last_response_ms"], near);
+    assert_eq!(sent["cache"]["remaining_ms"], 300_000);
+    assert_eq!(sent["cache"]["state"], "unavailable");
     assert_eq!(
         call(&mut session, &config, near + 280_000).await["sent"],
         false
     );
     assert_eq!(session.history(), &original);
+    let mut changed = original;
+    changed.turns.clear();
+    session.accept_committed_history(changed.clone());
+    assert_eq!(session.history(), &changed);
+    assert_eq!(call(&mut session, &config, near).await["state"], "cold");
     let records = usage::read(&chat).unwrap();
     assert_eq!(records.len(), 2);
     assert!(!records[0].keep_alive && records[1].keep_alive);
     assert_eq!(records[0].model, records[1].model);
     assert_eq!(records[0].route, records[1].route);
-    assert_eq!(usage::summary(&chat).unwrap().total.cache_read, 4000);
+    let totals = usage::summary(&chat).unwrap();
+    assert_eq!(totals.total.cache_read, 4000);
+    assert_eq!(totals.keep_alives, 1);
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 2);
     assert_eq!(seen[1]["max_tokens"], 1);
@@ -138,6 +154,173 @@ async fn a_metered_refresh_needs_a_warm_matching_route_and_positive_savings() {
         assert_eq!(seen[0][field], seen[1][field]);
     }
     task.abort();
+}
+
+#[tokio::test]
+async fn refresh_misses_and_transient_failures_disarm_replay_without_retrying() {
+    use axum::{http::StatusCode, response::IntoResponse};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let app = Router::new().route("/anthropic/v1/messages", post(move || {
+        let attempt = observed.fetch_add(1, Ordering::SeqCst);
+        async move {
+            let fixture = include_str!("../../provider/fixtures/anthropic_text.sse");
+            let body = match attempt {
+                0 => fixture.to_owned(),
+                1 => fixture.replace(r#""input_tokens":12"#,
+                    r#""input_tokens":12,"cache_read_input_tokens":200,"cache_creation_input_tokens":500"#),
+                _ => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            };
+            ([("content-type","text/event-stream")], body).into_response()
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/anthropic", listener.local_addr().unwrap());
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+    let home = tempfile::tempdir().unwrap();
+    configure(home.path(), &base, 0.3, true);
+    let chat = home.path().join("chat");
+    let mut session = Session::open_for_profile(&chat, None, home.path()).unwrap();
+    let config = Config {
+        base_url: base,
+        model: "claude-fixture".into(),
+        api_key: "test-key".into(),
+        ..Default::default()
+    };
+    let provider = Provider::new(config.clone()).unwrap();
+    for attempt in 0..3 {
+        session.cache_clock = Clock::capture(
+            &provider,
+            &session.settings.prompt_cache_prices,
+            0,
+            attempt,
+            Usage {
+                cache_read: 4000,
+                ..Default::default()
+            },
+            Some(json!({"model":config.model,"messages":[{"role":"user","content":"hello"}]})),
+        );
+        let result = session
+            .keep_alive_at(config.clone(), GenerationOptions::default(), || 270_000)
+            .await;
+        if attempt == 2 {
+            assert!(result.is_err());
+        } else {
+            let response = result.unwrap();
+            assert_eq!(response["sent"], true);
+            assert_eq!(response["cache"]["state"], "cold");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), attempt + 1);
+        assert!(session.cache_clock.is_none());
+    }
+    assert_eq!(usage::summary(&chat).unwrap().keep_alives, 2);
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_cold_cache_does_not_send_a_public_refresh_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        base_url: "http://127.0.0.1:1/anthropic".into(),
+        model: "claude-fixture".into(),
+        api_key: "test-key".into(),
+        ..Default::default()
+    };
+    let mut session =
+        Session::open_for_profile(&dir.path().join("chat"), None, dir.path()).unwrap();
+    let status = session
+        .keep_prompt_cache_alive(config, GenerationOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "cold");
+    assert_eq!(status["sent"], false);
+}
+
+#[test]
+fn estimates_require_a_matching_price_and_the_final_tenth_of_the_lifetime() {
+    let home = tempfile::tempdir().unwrap();
+    configure(home.path(), "http://127.0.0.1:1/anthropic", 2.0, true);
+    let settings = ProfileSettings::load(home.path()).unwrap();
+    let price = &settings.prompt_cache_prices[0];
+    let mut clock = Clock {
+        identity: [0; 32],
+        at_ms: 10,
+        turn: 0,
+        tier: Tier::FiveMinutes,
+        replay: Some(vec![]),
+        usage: Usage {
+            cache_read: 100,
+            cache_write: 100,
+            ..Default::default()
+        },
+    };
+    assert_eq!(clock.estimate(9, Some(price))["state"], "expired");
+    assert_eq!(clock.estimate(10, Some(price))["state"], "not_economical");
+    assert_eq!(clock.estimate(10, None)["state"], "unpriced");
+    clock.tier = Tier::OneHour;
+    let threshold = 10 + 3_240_000;
+    assert_eq!(clock.estimate(threshold - 1, Some(price))["state"], "warm");
+    assert_eq!(clock.estimate(threshold, Some(price))["eligible"], true);
+    assert_eq!(clock.estimate(3_600_010, Some(price))["state"], "expired");
+}
+
+#[test]
+fn only_personal_chats_use_prior_timing_and_retain_final_prompts() {
+    use crate::{SessionInput, TurnControls};
+
+    let home = tempfile::tempdir().unwrap();
+    let chat = home.path().join("chat");
+    let mut session = Session::open_for_profile(&chat, None, home.path()).unwrap();
+    session.settings.prompt_cache_ttl = "auto".into();
+    let mut provider = Provider::new(Config {
+        base_url: "http://127.0.0.1:1/anthropic".into(),
+        model: "claude-fixture".into(),
+        api_key: "test-key".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let route = crate::inference::effective_identity(&provider);
+    let (events, _receiver) = async_channel::unbounded();
+    usage::record(
+        &chat,
+        Some(&route),
+        0,
+        (Usage::default(), Some(Tier::OneHour)),
+        &events,
+    )
+    .unwrap();
+    let normal = TurnControls::default();
+    session.configure_cache_tier(&mut provider, &route);
+    assert_eq!(provider.cache_marks(), Some(Tier::OneHour));
+    assert!(session.can_retain_prompt(&normal, true));
+    assert!(!session.can_retain_prompt(&normal, false));
+    for controls in [
+        TurnControls {
+            restricted: true,
+            ..Default::default()
+        },
+        TurnControls {
+            volatile_history: true,
+            ..Default::default()
+        },
+    ] {
+        assert!(!session.can_retain_prompt(&controls, true));
+    }
+    for (child, scheduled) in [(false, true), (true, false)] {
+        session.child = child;
+        session.scheduled = scheduled;
+        provider.set_cache_tier(Tier::OneHour);
+        session.configure_cache_tier(&mut provider, &route);
+        assert_eq!(provider.cache_marks(), Some(Tier::FiveMinutes));
+        assert!(!session.can_retain_prompt(&normal, true));
+    }
+    session.child = false;
+    session.scheduled = false;
+    for input in [SessionInput::Channel, SessionInput::TextOnly] {
+        session.input = input;
+        assert!(!session.can_retain_prompt(&normal, true));
+    }
 }
 
 #[test]
@@ -219,6 +402,20 @@ fn disabled_and_oversized_replays_are_never_retained_and_short_only_routes_downg
             .is_none()
     );
     rate.allow_keep_alive = true;
+    let rates = std::slice::from_ref(&rate);
+    assert_eq!(Tier::OneHour.supported(&config, &[]), Tier::OneHour);
+    let mut other = config.clone();
+    other.base_url = "http://127.0.0.1:2/anthropic".into();
+    assert_eq!(Tier::OneHour.supported(&other, rates), Tier::OneHour);
+    assert!(!rate.matches(&other));
+    let exact = json!({"payload":"x".repeat(MAX_BODY - r#"{"payload":""}"#.len())});
+    assert_eq!(capture(rates, exact).replay.unwrap().len(), 1024 * 1024);
+    for body in [
+        json!({"reasoning":{"enabled":true}}),
+        json!({"reasoning_effort":"low"}),
+    ] {
+        assert!(capture(rates, body).replay.is_none());
+    }
     assert!(
         capture(
             std::slice::from_ref(&rate),

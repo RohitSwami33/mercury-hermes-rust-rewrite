@@ -3519,6 +3519,25 @@ fn only_hosts_known_to_accept_it_are_asked_to_stream_usage() {
 }
 
 #[tokio::test]
+async fn unmarked_and_fallback_streams_do_not_retain_a_cache_body() {
+    let router = Router::new()
+        .route("/v1/chat/completions", post(|| async { sse(OPENAI_TEXT) }))
+        .route("/v1/messages", post(|| async { sse(ANTHROPIC_TEXT) }));
+    let (base, server) = serve(router).await;
+    let plain = Provider::new(config(format!("{base}/v1"))).unwrap();
+    let fallback = Provider::new(config(format!("{base}/v1/messages")))
+        .unwrap()
+        .protect_fallback(vec!["test-key".into()]);
+    assert!(plain.cache_marks().is_none());
+    assert!(fallback.cache_marks().is_some());
+    for provider in [plain, fallback] {
+        let output = provider.stream_with_evidence(user_messages(), &[], |_| Ok(())).await.unwrap();
+        assert!(output.cache_body.is_none());
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn a_streamed_reply_carries_its_usage_to_the_caller() {
     let (base, server) =
         serve(Router::new().route("/v1/messages", post(|| async { sse(ANTHROPIC_TEXT) }))).await;
