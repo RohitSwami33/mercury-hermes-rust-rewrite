@@ -454,7 +454,7 @@ enum Message {
     GatewayListing(chat_view::listing::Event),
     MachineChats(chat_view::machines::Event),
     ApprovalResult(chat_view::approval_mode::Reply),
-    Approve(String, u64, bool), Gateway(u64, remote::Update), GatewayPolicy(remote::Route, bool), GatewayOffline(remote::Route), Teams(teams::Action),
+    Approve(String, u64, bool), Gateway(u64, remote::Update), GatewayPolicy(remote::Route, bool), GatewayOffline(std::sync::Weak<remote::Connection>), Teams(teams::Action),
     NewChat, SelectChat(String), Search(String), Navigate(Screen), GatewayScope(Option<String>), GatewayQueue(String, String, chat_view::QueueAction),
     ChoosePortal(bool), BaseUrl(String), Model(String), ApiKey(String), SaveProvider,
     Models(models::Action),
@@ -1430,9 +1430,16 @@ impl Mercury {
                 let roster=if selected && !withdrawn && self.bots.roster && self.chat.is_remote() { bots::update_remote(self,bots::Action::RemoteRefresh) } else { Task::none() };
                 return Task::batch([policy,roster]);
             }
-            Message::GatewayOffline(route) => {
-                if self.gateway_pool.contains_key(&route) && route.view_key().is_some_and(|key|self.chat.route_key().as_deref()==Some(key.as_str())) {
-                    self.bots.clear_remote(); teams::disconnected(self,&route);
+            Message::GatewayOffline(source) => {
+                let Some(conn) = source.upgrade() else { return Task::none() };
+                let route = &conn.route;
+                if !self.gateway_pool.get(route).is_some_and(|live| Arc::ptr_eq(live, &conn)) {
+                    return Task::none();
+                }
+                // Retire outstanding rows, but keep the pooled connection for Retry.
+                self.machines.invalidate(route);
+                if self.chat.connection().as_ref().is_some_and(|active| Arc::ptr_eq(active, &conn)) {
+                    self.bots.clear_remote(); teams::disconnected(self,route);
                     return self.gateway_update(remote::Update::Offline("Gateway disconnected".into()));
                 }
             }

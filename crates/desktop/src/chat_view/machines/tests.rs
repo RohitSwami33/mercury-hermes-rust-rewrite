@@ -355,3 +355,81 @@ async fn a_slow_list_cannot_cross_a_switch_or_a_replaced_login() {
     assert!(app.machines.sections[1].owner.connection(&app).is_none());
     conn.close();
 }
+
+#[tokio::test]
+async fn inactive_socket_loss_retires_rows_and_retry_switches_without_old_teams_data() {
+    use crate::interaction_tests::element_texts;
+    if !in_isolated_profile() {
+        return;
+    }
+    let (mut app, _) = local();
+    let mut a = Fixture::new().await;
+    let mut b = Fixture::new().await;
+    let left = saved(&mut app, &a.addr, "First");
+    let right = saved(&mut app, &b.addr, "Second");
+    let first = json!({"sessions":[{"id":"left","title":"First chat"}]});
+    let second = json!({"sessions":[{"id":"right","title":"Second chat"}]});
+    let query = tokio::spawn(outputs(app.machine_event(Event::Toggle)));
+    a.list().await.send(first.clone()).unwrap();
+    b.list().await.send(second.clone()).unwrap();
+    finish(&mut app, query).await;
+    let owner = app.machines.sections[1].owner.clone();
+    let _ = app.machine_event(Event::Open(owner, "left".into()));
+    app.chat.tasks.clear();
+    let query = tokio::spawn(outputs(app.machine_event(Event::Toggle)));
+    a.list().await.send(first).unwrap();
+    b.list().await.send(second.clone()).unwrap();
+    finish(&mut app, query).await;
+    let old = app.machines.sections[2].owner.clone();
+    assert!(app.machine_row(&old, "right").is_some());
+    let mut events = iced_runtime::task::into_stream(right.clone().watch_policy()).unwrap();
+    let request = right.clone();
+    let probe = tokio::spawn(async move { request.request("teams.status", json!({})).await });
+    // Closing the fixture's reply channel closes the server end of the WebSocket.
+    drop(b.next("teams.status").await.1);
+    let event = tokio::time::timeout(Duration::from_secs(6), events.next())
+        .await
+        .unwrap()
+        .unwrap();
+    let iced_runtime::Action::Output(message @ Message::GatewayOffline(_)) = event else {
+        panic!("expected socket disconnect");
+    };
+    let _ = app.update_inner(message);
+    probe.abort();
+    assert!(app.machines.sections[1].owner.selected(&app));
+    assert_eq!(app.machines.sections[1].rows.len(), 1);
+    assert!(app.machines.sections[2].failed);
+    assert!(app.machines.sections[2].rows.is_empty());
+    assert!(!app.machines.contains(&old));
+    assert!(element_texts(app.machine_chats()).contains(&"Retry".into()));
+    let failed = app.machines.sections[2].owner.clone();
+    let retry = tokio::spawn(outputs(app.machine_event(Event::Retry(failed))));
+    b.list().await.send(second).unwrap();
+    finish(&mut app, retry).await;
+    let target = app.machines.sections[2].owner.clone();
+    assert!(app.machine_row(&target, "right").is_some());
+
+    let load = tokio::spawn(outputs(
+        app.update_inner(Message::Teams(teams::Action::Refresh)),
+    ));
+    a.next("teams.status")
+        .await
+        .1
+        .send(json!({"initialized":true,"revision":42,"profile":"First"}))
+        .unwrap();
+    let reply = load.await.unwrap().pop().unwrap();
+    let _ = app.update_inner(reply.clone());
+    let shows_first = |app: &Mercury| {
+        element_texts(teams::view(app))
+            .iter()
+            .any(|s| s.contains("Revision 42"))
+    };
+    assert!(shows_first(&app));
+    let _ = app.machine_event(Event::Open(target, "right".into()));
+    assert_eq!(app.connections.config.url, b.addr);
+    assert!(!shows_first(&app));
+    let _ = app.update_inner(reply);
+    assert!(!shows_first(&app));
+    left.close();
+    right.close();
+}

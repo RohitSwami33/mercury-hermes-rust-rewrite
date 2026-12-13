@@ -165,6 +165,9 @@ impl Mercury {
         self.search.clear();
         self.archive_filter = ArchiveFilter::Active;
         self.bots.roster = false;
+        if !owner.selected(self) {
+            crate::teams::clear(self);
+        }
         self.route_to_chat(Some(summary));
         Ok(())
     }
