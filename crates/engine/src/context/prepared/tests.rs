@@ -577,3 +577,100 @@ async fn replies_at_the_output_cap_are_usable_but_overruns_and_tool_calls_are_on
         assert_eq!(storage::read(&f.session).unwrap().is_some(), expected);
     }
 }
+
+#[tokio::test]
+async fn unlimited_and_empty_windows_never_schedule_even_at_maximum_usage() {
+    let f = Fixture::new("Brief", true).await;
+    let settings = f.settings();
+    let capture = |turn, budget| {
+        Plan::capture(
+            &f.provider,
+            &settings,
+            Usage {
+                input: u64::MAX,
+                ..Default::default()
+            },
+            budget,
+            turn,
+        )
+    };
+    assert!(capture(2, 3000).is_some());
+    assert!(capture(0, 3000).is_none());
+    assert!(capture(2, 0).is_none());
+    assert!(capture(2, usize::MAX).is_none());
+}
+
+#[tokio::test]
+async fn preparing_rechecks_the_persisted_turn_and_summary_before_claiming_a_ticket() {
+    let f = Fixture::new("Brief", true).await;
+    let (store, original) = Store::open(&f.session).unwrap();
+    let job = f.job();
+    // A database that predates the optional summary table must still work.
+    assert!(storage::read(&f.session).unwrap().is_none());
+    storage::invalidate(&f.session).unwrap();
+    let mut changed = original.clone();
+    changed.turns[2].status = Status::Interrupted;
+    store.save(&changed).unwrap();
+    assert!(job.build().unwrap().is_none());
+    changed = original.clone();
+    changed.summary = Some(Summary {
+        through: 1,
+        text: "Already folded".into(),
+        compressions: 1,
+    });
+    store.save(&changed).unwrap();
+    assert!(job.build().unwrap().is_none());
+    store.save(&original).unwrap();
+    assert!(job.build().unwrap().is_some());
+    assert_eq!(f.count(), 0);
+}
+
+#[tokio::test]
+async fn preparation_requires_at_least_two_tokens_of_savings_opportunity() {
+    let f = Fixture::new("Brief", true).await;
+    let (store, mut history) = Store::open(&f.session).unwrap();
+    let job = f.job();
+    // Fill the retained window exactly. Only the first turn can be folded.
+    history.turns[1] = turn(&"x".repeat(3596));
+    assert_eq!(turn_tokens(&history.turns[1]), 900);
+    history.turns[0] = turn("");
+    assert_eq!(turn_tokens(&history.turns[0]), 1);
+    store.save(&history).unwrap();
+    assert!(job.build().unwrap().is_none());
+    history.turns[0] = turn("x");
+    store.save(&history).unwrap();
+    let request = job.build().unwrap().unwrap();
+    assert_eq!((request.through, request.covered), (1, 2));
+    assert_eq!(f.count(), 0);
+}
+
+#[tokio::test]
+async fn authentic_candidates_must_also_shrink_the_covered_text() {
+    let f = Fixture::new("Brief", true).await;
+    let mut history = f.history();
+    let plan = f.job().plan;
+    let covered = covered_tokens(&history, 0, 1);
+    let mut candidate = Candidate {
+        seen: 3,
+        through: 1,
+        text: "x".repeat(4 * covered),
+        proof: [0; 32],
+    };
+    assert!(candidate.text.len() <= MAX_OUTPUT_BYTES);
+    candidate.proof = candidate
+        .sign(&history, &f.provider, &plan.price, plan.redact, &f.session)
+        .unwrap();
+    assert!(
+        !candidate
+            .apply(
+                &mut history,
+                2,
+                &f.provider,
+                plan.budget,
+                plan.redact,
+                &f.session
+            )
+            .unwrap()
+    );
+    assert!(history.active_summary().is_none());
+}
