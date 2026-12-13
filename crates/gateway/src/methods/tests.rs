@@ -1102,6 +1102,52 @@ async fn every_advertised_method_answers_in_its_published_shape() {
         assert_eq!(detached, json!({"detached":true,"count":1}));
     }
 
+    // command.dispatch needs its command name; the version builtin answers.
+    assert_eq!(call("command.dispatch", json!({"name":"version"})).await.unwrap()["type"], "exec");
+    // connectors.tools needs its slug; with the endpoint configured but
+    // MCP tools disabled it answers the empty stale list without probing.
+    mercury_engine::connector::save(shared.library.root(), "http://127.0.0.1:1234/mcp", "", false).unwrap();
+    mercury_engine::settings::ProfileSettings::update(shared.library.root(), json!({"mcp_tools":false}).as_object().unwrap()).unwrap();
+    let mcp_tools_reply = call("connectors.tools", json!({"slug":"mcp"})).await.unwrap();
+    assert_eq!(mcp_tools_reply["tools"], json!([]));
+    assert_eq!(mcp_tools_reply["stale"], true);
+    // request.answer with an unknown id answers expired as a result.
+    assert_eq!(
+        call("request.answer", json!({"id":"req-missing-shape","result":{"answer":"x"}})).await.unwrap(),
+        json!({"status":"expired"})
+    );
+    // message.react needs a session with transcript rows (stored tier).
+    let react_sid = call("session.create", json!({"title":"React shape"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+    call("session.close", json!({"session_id":react_sid})).await.unwrap();
+    let mut react_history = mercury_engine::History::default();
+    react_history.turns.push(mercury_engine::Turn {
+        message_times: vec![],
+        context: String::new(),
+        attachments: vec![],
+        prompt: "question".to_owned(),
+        model: "fixture".to_owned(),
+        entries: vec![mercury_engine::Entry::Assistant { text: "answer".to_owned(), calls: vec![], continuation: None }],
+        status: mercury_engine::Status::Complete,
+    });
+    mercury_engine::restore_conversation(&shared.library.session_dir(&react_sid).unwrap(), serde_json::to_value(&react_history).unwrap()).unwrap();
+    let reacted = call("message.react", json!({"session_id":react_sid,"row_id":2,"emoji":"👍"})).await.unwrap();
+    assert_eq!(reacted["reactions"][0]["emoji"], "👍");
+    // learning.edit/delete need a resolvable skill id; settle one fixture.
+    let shape_skill = propose("learning-shape");
+    store.resolve(&shape_skill.id, &shape_skill.revision, true).unwrap();
+    let edited = call(
+        "learning.edit",
+        json!({"id":"learning-shape","content":"---\nname: learning-shape\ndescription: Shape fixture\n---\nEdited procedure.\n"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(edited["ok"], true, "{edited:?}");
+    let detail = call("learning.detail", json!({"id":"learning-shape"})).await.unwrap();
+    assert_eq!(detail["ok"], true, "{detail:?}");
+    assert_eq!(detail["kind"], "skill");
+    let deleted = call("learning.delete", json!({"id":"learning-shape"})).await.unwrap();
+    assert_eq!(deleted["ok"], true, "{deleted:?}");
+
     let unanswered = [
         "llm.oneshot", "prompt.btw", "command.resolve", "skill.curator.consolidate",
         "free_tier.challenge_result", "display.start", "display.lease.acquire",
@@ -1122,6 +1168,8 @@ async fn every_advertised_method_answers_in_its_published_shape() {
         "delegation.pause", "delegation.status",
         "subagent.interrupt", "subagent.list", "subagent.roster", "subagent.steer", "subagent.tail",
         "inbox.read", "skill.rollback",
+        "command.dispatch", "connectors.tools", "request.answer", "message.react",
+        "learning.delete", "learning.edit", "learning.detail",
     ];
     for method in METHODS.iter().filter(|name| !name.starts_with("session.") && !name.starts_with("rollback.") && !unanswered.contains(name)
         && !exercised_with_arguments.contains(name))
