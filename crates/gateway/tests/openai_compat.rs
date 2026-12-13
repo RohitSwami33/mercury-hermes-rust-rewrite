@@ -7,7 +7,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 use tempfile::TempDir;
@@ -25,6 +25,12 @@ struct Provider {
 
 impl Provider {
     async fn start() -> Self {
+        Self::start_gated(Arc::new(AtomicBool::new(true))).await
+    }
+
+    /// A provider whose completions wait until the returned flag is set:
+    /// a turn stays in flight while a test drives a concurrent retry.
+    async fn start_gated(release: Arc<AtomicBool>) -> Self {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();
@@ -35,14 +41,18 @@ impl Provider {
         let observed_bodies = Arc::clone(&bodies);
         let task = tokio::spawn(async move {
             async fn complete(
-                axum::extract::State((requests, bodies)): axum::extract::State<(
+                axum::extract::State((requests, bodies, release)): axum::extract::State<(
                     Arc<AtomicUsize>,
                     Arc<Mutex<Vec<Value>>>,
+                    Arc<AtomicBool>,
                 )>,
                 Json(request): Json<Value>,
             ) -> Response {
                 requests.fetch_add(1, Ordering::Relaxed);
                 bodies.lock().unwrap().push(request.clone());
+                while !release.load(Ordering::Relaxed) {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
                 let joined = request["messages"]
                     .as_array()
                     .map(|messages| {
@@ -87,7 +97,7 @@ impl Provider {
                 listener,
                 Router::new()
                     .route("/v1/chat/completions", post(complete))
-                    .with_state((observed_requests, observed_bodies)),
+                    .with_state((observed_requests, observed_bodies, release)),
             )
             .await
             .unwrap();
@@ -421,5 +431,212 @@ async fn chat_completions_continues_the_session_named_by_header() {
     assert_openai_error(&body, "invalid_request_error");
     assert_eq!(body["error"]["code"], "session_not_found");
 
+    gateway.shutdown().await.unwrap();
+}
+
+fn idempotent_payload() -> Value {
+    json!({
+        "model": MODEL,
+        "messages": [
+            {"role": "user", "content": "first question-sentinel"},
+            {"role": "assistant", "content": "first answer-sentinel"},
+            {"role": "user", "content": "second question"},
+        ],
+    })
+}
+
+async fn wait_for_provider_requests(provider: &Provider, expected: usize) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while provider.requests.load(Ordering::Relaxed) < expected {
+        assert!(std::time::Instant::now() < deadline, "provider never saw {expected} requests");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// Continue `session_id` with a ping so the provider's next request carries
+/// the whole transcript; returns that request's joined message texts.
+async fn transcript_seen_by_provider(
+    client: &reqwest::Client,
+    gateway: &RunningGateway,
+    provider: &Provider,
+    session_id: &str,
+) -> String {
+    let response = client
+        .post(format!("{}/v1/chat/completions", gateway.http_url()))
+        .bearer_auth(gateway.token())
+        .header("x-hermes-session-id", session_id)
+        .json(&json!({"messages": [{"role": "user", "content": "ping for transcript"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    provider.provider_messages()
+}
+
+#[tokio::test]
+async fn idempotency_key_retry_after_completion_replays_without_duplicating_history() {
+    let home = TempDir::new().unwrap();
+    let provider = Provider::start().await;
+    let gateway = launch(home.path(), &provider).await;
+    let client = http();
+    let url = format!("{}/v1/chat/completions", gateway.http_url());
+    let token = gateway.token().to_owned();
+    let send = |client: reqwest::Client| {
+        let url = url.clone();
+        let token = token.clone();
+        async move {
+            client
+                .post(&url)
+                .bearer_auth(token)
+                .header("Idempotency-Key", "retry-after-key")
+                .json(&idempotent_payload())
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+
+    let first = send(client.clone()).await;
+    assert_eq!(first.status(), reqwest::StatusCode::OK);
+    let session_id = first
+        .headers()
+        .get("x-hermes-session-id")
+        .and_then(|value| value.to_str().ok())
+        .unwrap()
+        .to_owned();
+    let body: Value = first.json().await.unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], REPLY);
+    let calls_after_first = provider.requests.load(Ordering::Relaxed);
+
+    // The identical retry replays the settled receipt: no new provider
+    // call, and the seeded pair is not appended a second time.
+    let retry = send(client.clone()).await;
+    assert_eq!(retry.status(), reqwest::StatusCode::OK);
+    let body: Value = retry.json().await.unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], REPLY);
+    assert_eq!(
+        provider.requests.load(Ordering::Relaxed),
+        calls_after_first,
+        "retry must not call the provider again"
+    );
+
+    let seen = transcript_seen_by_provider(&client, &gateway, &provider, &session_id).await;
+    assert_eq!(seen.matches("first question-sentinel").count(), 1, "provider saw:\n{seen}");
+    assert_eq!(seen.matches("first answer-sentinel").count(), 1, "provider saw:\n{seen}");
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn idempotency_key_retry_during_generation_waits_without_duplicating_history() {
+    let home = TempDir::new().unwrap();
+    let release = Arc::new(AtomicBool::new(false));
+    let provider = Provider::start_gated(Arc::clone(&release)).await;
+    let gateway = launch(home.path(), &provider).await;
+    let client = http();
+    let url = format!("{}/v1/chat/completions", gateway.http_url());
+    let send = {
+        let client = client.clone();
+        let url = url.clone();
+        let token = gateway.token().to_owned();
+        move || {
+            let client = client.clone();
+            let url = url.clone();
+            let token = token.clone();
+            async move {
+                client
+                    .post(&url)
+                    .bearer_auth(token)
+                    .header("Idempotency-Key", "retry-during-key")
+                    .json(&idempotent_payload())
+                    .send()
+                    .await
+                    .unwrap()
+            }
+        }
+    };
+
+    let first = tokio::spawn(send());
+    wait_for_provider_requests(&provider, 1).await;
+    let retry = tokio::spawn(send());
+    // While the first turn is still generating, the retry must wait for
+    // the same receipt rather than seeding again or failing busy.
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert!(!retry.is_finished(), "retry settled before the first turn");
+    assert_eq!(provider.requests.load(Ordering::Relaxed), 1);
+
+    release.store(true, Ordering::Relaxed);
+    let first = first.await.unwrap();
+    assert_eq!(first.status(), reqwest::StatusCode::OK);
+    let session_id = first
+        .headers()
+        .get("x-hermes-session-id")
+        .and_then(|value| value.to_str().ok())
+        .unwrap()
+        .to_owned();
+    let retry = retry.await.unwrap();
+    assert_eq!(retry.status(), reqwest::StatusCode::OK);
+    assert_eq!(provider.requests.load(Ordering::Relaxed), 1);
+
+    let seen = transcript_seen_by_provider(&client, &gateway, &provider, &session_id).await;
+    assert_eq!(seen.matches("first question-sentinel").count(), 1, "provider saw:\n{seen}");
+    assert_eq!(seen.matches("first answer-sentinel").count(), 1, "provider saw:\n{seen}");
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn idempotency_key_changed_history_fails_without_mutating_the_transcript() {
+    let home = TempDir::new().unwrap();
+    let provider = Provider::start().await;
+    let gateway = launch(home.path(), &provider).await;
+    let client = http();
+    let url = format!("{}/v1/chat/completions", gateway.http_url());
+
+    let first = client
+        .post(&url)
+        .bearer_auth(gateway.token())
+        .header("Idempotency-Key", "changed-history-key")
+        .json(&idempotent_payload())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), reqwest::StatusCode::OK);
+    let session_id = first
+        .headers()
+        .get("x-hermes-session-id")
+        .and_then(|value| value.to_str().ok())
+        .unwrap()
+        .to_owned();
+    let _: Value = first.json().await.unwrap();
+    let calls_after_first = provider.requests.load(Ordering::Relaxed);
+
+    // Same key, same final prompt, different seeded history: the key is
+    // bound to the complete request, so this fails before any seeding,
+    // admission, or provider call can mutate the transcript.
+    let changed = client
+        .post(&url)
+        .bearer_auth(gateway.token())
+        .header("Idempotency-Key", "changed-history-key")
+        .json(&json!({
+            "model": MODEL,
+            "messages": [
+                {"role": "user", "content": "changed question-sentinel"},
+                {"role": "assistant", "content": "changed answer-sentinel"},
+                {"role": "user", "content": "second question"},
+            ],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(changed.status(), reqwest::StatusCode::CONFLICT);
+    let body: Value = changed.json().await.unwrap();
+    assert_openai_error(&body, "invalid_request_error");
+    assert_eq!(body["error"]["code"], "admission_conflict");
+    assert_eq!(provider.requests.load(Ordering::Relaxed), calls_after_first);
+
+    let seen = transcript_seen_by_provider(&client, &gateway, &provider, &session_id).await;
+    assert_eq!(seen.matches("first question-sentinel").count(), 1, "provider saw:\n{seen}");
+    assert_eq!(seen.matches("first answer-sentinel").count(), 1, "provider saw:\n{seen}");
+    assert!(!seen.contains("changed question-sentinel"), "provider saw:\n{seen}");
+    assert!(!seen.contains("changed answer-sentinel"), "provider saw:\n{seen}");
     gateway.shutdown().await.unwrap();
 }

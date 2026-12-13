@@ -628,6 +628,13 @@ fn rpc_error(error: &RpcError) -> ApiError {
             Some("session_id"),
         ),
         "invalid_params" => ApiError::invalid(error.message.clone(), None),
+        "admission_conflict" => ApiError::coded(
+            StatusCode::CONFLICT,
+            "Submission identity was reused with a different payload",
+            "invalid_request_error",
+            "admission_conflict",
+            Some("Idempotency-Key"),
+        ),
         _ => ApiError::server(
             StatusCode::INTERNAL_SERVER_ERROR,
             "The gateway could not run this request",
@@ -667,6 +674,21 @@ fn continuation_session(headers: &HeaderMap) -> Result<Option<String>, ApiError>
 /// are checked from the decoded sizes before any blob is written, so a
 /// refused set leaves no new blob behind.
 fn capture_images(dir: &Path, images: &[ImageDataPart]) -> Result<Vec<Attachment>, ApiError> {
+    image_attachments(dir, images, true)
+}
+
+/// The attachment identities `capture_images` would produce, without
+/// writing any blob. Seed binding compares a retry against the turns the
+/// first attempt published before it stages anything new.
+fn preview_images(images: &[ImageDataPart]) -> Result<Vec<Attachment>, ApiError> {
+    image_attachments(Path::new(""), images, false)
+}
+
+fn image_attachments(
+    dir: &Path,
+    images: &[ImageDataPart],
+    store: bool,
+) -> Result<Vec<Attachment>, ApiError> {
     let total = images
         .iter()
         .fold(0usize, |total, image| total.saturating_add(image.data.len()));
@@ -683,7 +705,7 @@ fn capture_images(dir: &Path, images: &[ImageDataPart]) -> Result<Vec<Attachment
     }
     let mut attachments = Vec::with_capacity(images.len());
     for image in images {
-        attachments.push(
+        let attachment = if store {
             Attachment::capture_bytes(dir, image.name.clone(), &image.data).map_err(|error| {
                 eprintln!("OpenAI adapter: could not stage an image part: {error:#}");
                 ApiError::server(
@@ -691,8 +713,18 @@ fn capture_images(dir: &Path, images: &[ImageDataPart]) -> Result<Vec<Attachment
                     "Could not store the attached image",
                     "internal_error",
                 )
-            })?,
-        );
+            })?
+        } else {
+            Attachment::preview_bytes(image.name.clone(), &image.data).map_err(|error| {
+                eprintln!("OpenAI adapter: could not stage an image part: {error:#}");
+                ApiError::server(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not store the attached image",
+                    "internal_error",
+                )
+            })?
+        };
+        attachments.push(attachment);
     }
     Attachment::validate_set(&attachments).map_err(|_| {
         ApiError::invalid(
@@ -703,28 +735,95 @@ fn capture_images(dir: &Path, images: &[ImageDataPart]) -> Result<Vec<Attachment
     Ok(attachments)
 }
 
+fn seed_turn(
+    attachments: Vec<Attachment>,
+    model: &str,
+    user: &str,
+    assistant: &str,
+) -> mercury_engine::Turn {
+    mercury_engine::Turn {
+        attachments,
+        prompt: user.to_owned(),
+        context: String::new(),
+        model: model.to_owned(),
+        entries: vec![Entry::Assistant {
+            text: assistant.to_owned(),
+            calls: Vec::new(),
+            continuation: None,
+        }],
+        status: Status::Complete,
+        message_times: Vec::new(),
+    }
+}
+
 fn seed_history(
     shared: &Arc<Shared>,
     session: &Arc<LiveSession>,
-    completion_id: &str,
+    seed_prefix: &str,
+    submission_id: Option<&str>,
     model: &str,
     pairs: &[(String, Vec<ImageDataPart>, String)],
 ) -> Result<(), ApiError> {
-    for (index, (user, user_images, assistant)) in pairs.iter().enumerate() {
-        let turn = mercury_engine::Turn {
-            attachments: capture_images(&session.dir, user_images)?,
-            prompt: user.clone(),
-            context: String::new(),
-            model: model.to_owned(),
-            entries: vec![Entry::Assistant {
-                text: assistant.clone(),
-                calls: Vec::new(),
-                continuation: None,
-            }],
-            status: Status::Complete,
-            message_times: Vec::new(),
+    let expected: Vec<mercury_engine::Turn> = pairs
+        .iter()
+        .map(|(user, user_images, assistant)| {
+            Ok(seed_turn(preview_images(user_images)?, model, user, assistant))
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
+    // An idempotency key binds the complete request, seeded history
+    // included. Compare the turns this key already published before
+    // staging or publishing anything: a changed history fails here, with
+    // the transcript untouched, instead of appending a second copy of
+    // the past exchange after the answer (or 409ing while it runs).
+    if let Some(submission_id) = submission_id {
+        let prefix = format!("producer-result:{seed_prefix}:");
+        let (submitted, published) = {
+            let view = lock(&session.view);
+            let submitted = view
+                .authority
+                .receipts
+                .iter()
+                .any(|receipt| receipt.input_id.as_deref() == Some(submission_id));
+            let mut published: Vec<(usize, Value)> = view
+                .authority
+                .receipts
+                .iter()
+                .filter_map(|receipt| {
+                    let index = receipt
+                        .input_id
+                        .as_deref()?
+                        .strip_prefix(prefix.as_str())?
+                        .parse::<usize>()
+                        .ok()?;
+                    Some((index, receipt.result.clone().unwrap_or(Value::Null)))
+                })
+                .collect();
+            published.sort_by_key(|(index, _)| *index);
+            (submitted, published)
         };
-        let source = format!("openai-seed:{completion_id}:{index}");
+        let changed = published.iter().any(|(index, result)| {
+            expected
+                .get(*index)
+                .is_none_or(|turn| serde_json::to_value(turn).ok().as_ref() != Some(result))
+        }) || (submitted && published.len() != expected.len());
+        if changed {
+            return Err(ApiError::coded(
+                StatusCode::CONFLICT,
+                "Idempotency-Key was reused with a different request",
+                "invalid_request_error",
+                "admission_conflict",
+                Some("Idempotency-Key"),
+            ));
+        }
+    }
+    for (index, (user, user_images, assistant)) in pairs.iter().enumerate() {
+        let turn = seed_turn(
+            capture_images(&session.dir, user_images)?,
+            model,
+            user,
+            assistant,
+        );
+        let source = format!("{seed_prefix}:{index}");
         match shared.try_publish_background_turn(session, &source, &turn, || Ok(())) {
             Ok(true) => {}
             Ok(false) => {
@@ -901,6 +1000,10 @@ async fn chat_completions_inner(
         }
     };
     let completion_id = format!("chatcmpl-{}", &new_id()[..29]);
+    let submission_id = match &idempotency_key {
+        Some(key) => format!("openai:idem:{key}"),
+        None => format!("openai:{completion_id}"),
+    };
     let created = now() as u64;
     let (session, session_id) = match &continuation {
         Some(id) => {
@@ -966,13 +1069,23 @@ async fn chat_completions_inner(
                 .session(&session_id)
                 .await
                 .map_err(|error| rpc_error(&error))?;
-            seed_history(&shared, &session, &completion_id, &model, &parsed.pairs)?;
+            // Stable publication identities under an idempotency key: a
+            // retry replays the same seed receipts instead of appending
+            // the seeded history again under a fresh completion id.
+            let seed_prefix = match &idempotency_key {
+                Some(key) => format!("openai-seed:idem:{key}"),
+                None => format!("openai-seed:{completion_id}"),
+            };
+            seed_history(
+                &shared,
+                &session,
+                &seed_prefix,
+                idempotency_key.is_some().then_some(submission_id.as_str()),
+                &model,
+                &parsed.pairs,
+            )?;
             (session, session_id)
         }
-    };
-    let submission_id = match &idempotency_key {
-        Some(key) => format!("openai:idem:{key}"),
-        None => format!("openai:{completion_id}"),
     };
     // On the continuation path the seeded pairs are already in the
     // session from the request that created it, so only the final
