@@ -37,34 +37,43 @@ impl Summary {
 struct Stamp {
     length: u64,
     modified: SystemTime,
+    identity: (u64, u64),
     #[cfg(unix)]
-    identity: (u64, u64, i64, i64),
-    #[cfg(not(unix))]
-    created: SystemTime,
+    changed: (i64, i64),
 }
 
 impl Stamp {
-    fn new(metadata: &Metadata) -> Option<Self> {
+    fn new(_file: &File, metadata: &Metadata) -> Option<Self> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
+        #[cfg(unix)]
+        let identity = (metadata.dev(), metadata.ino());
+        // Creation and write times can be identical on two different files.
+        // Ask the locked handle itself, never a second lookup of the path.
+        #[cfg(windows)]
+        let identity = {
+            let info = winapi_util::file::information(_file).ok()?;
+            let index = info.file_index();
+            if index == 0 {
+                return None;
+            }
+            (info.volume_serial_number(), index)
+        };
+        #[cfg(not(any(unix, windows)))]
+        let identity = None?;
         Some(Self {
             length: metadata.len(),
             modified: metadata.modified().ok()?,
+            identity,
             #[cfg(unix)]
-            identity: (
-                metadata.dev(),
-                metadata.ino(),
-                metadata.ctime(),
-                metadata.ctime_nsec(),
-            ),
-            #[cfg(not(unix))]
-            created: metadata.created().ok()?,
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
         })
     }
 }
 
 const CAPACITY: usize = 128;
-static RECENT: Mutex<VecDeque<(PathBuf, Stamp, Summary)>> = Mutex::new(VecDeque::new());
+type Recent = VecDeque<(PathBuf, Stamp, Summary)>;
+static RECENT: Mutex<Recent> = Mutex::new(VecDeque::new());
 
 fn lookup(path: &Path, stamp: Option<Stamp>) -> Option<Summary> {
     let stamp = stamp?;
@@ -80,6 +89,10 @@ fn remember(path: &Path, stamp: Option<Stamp>, summary: Summary) {
     let (Some(stamp), Ok(mut recent)) = (stamp, RECENT.lock()) else {
         return;
     };
+    insert(&mut recent, path, stamp, summary);
+}
+
+fn insert(recent: &mut Recent, path: &Path, stamp: Stamp, summary: Summary) {
     recent.retain(|(key, _, _)| key != path);
     if recent.len() == CAPACITY {
         recent.pop_front();
@@ -93,13 +106,15 @@ fn complete_end(file: &mut File, len: u64) -> std::io::Result<u64> {
     if len == 0 {
         return Ok(0);
     }
-    file.seek(SeekFrom::Start(len - 1))?;
+    file.seek(SeekFrom::End(-1))?;
     let mut last = [0];
     file.read_exact(&mut last)?;
     if last == [b'\n'] {
         return Ok(len);
     }
-    let mut end = len - 1;
+    // On the exceptional recovery path include the final byte in the first
+    // block too, so all blocks are anchored at the original length.
+    let mut end = len;
     let mut buf = [0u8; 8192];
     while end > 0 {
         let start = end.saturating_sub(buf.len() as u64);
@@ -130,7 +145,7 @@ pub(super) fn append(directory: &Path, record: &Record) -> Result<()> {
     let previous = if committed == 0 {
         Some(Summary::default())
     } else {
-        lookup(&path, Stamp::new(&metadata))
+        lookup(&path, Stamp::new(&file, &metadata))
     };
     if committed != metadata.len() {
         file.set_len(committed)?;
@@ -142,7 +157,7 @@ pub(super) fn append(directory: &Path, record: &Record) -> Result<()> {
         // The write has already succeeded. A metadata error only costs a cache miss.
         remember(
             &path,
-            file.metadata().ok().as_ref().and_then(Stamp::new),
+            file.metadata().ok().and_then(|m| Stamp::new(&file, &m)),
             summary,
         );
     }
@@ -162,7 +177,7 @@ fn scan(directory: &Path, mut collect: Option<&mut Vec<Record>>) -> Result<Summa
     fs2::FileExt::lock_shared(&file).context(READ_ERROR)?;
     let metadata = file.metadata().context(READ_ERROR)?;
     anyhow::ensure!(metadata.is_file(), READ_ERROR);
-    let stamp = Stamp::new(&metadata);
+    let stamp = Stamp::new(&file, &metadata);
     if collect.is_none()
         && let Some(summary) = lookup(&path, stamp)
     {
@@ -198,4 +213,51 @@ pub fn read(directory: &Path) -> Result<Vec<Record>> {
 /// update totals under the writer lock, and other changes trigger a fresh scan.
 pub fn summary(directory: &Path) -> Result<Summary> {
     scan(directory, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn updating_a_full_cache_replaces_only_that_entry_then_evicts_the_oldest() {
+        let mut recent = Recent::new();
+        let stamp = Stamp {
+            length: 7,
+            modified: SystemTime::UNIX_EPOCH,
+            identity: (3, 8),
+            #[cfg(unix)]
+            changed: (1, 2),
+        };
+        for i in 0..CAPACITY {
+            insert(
+                &mut recent,
+                Path::new(&i.to_string()),
+                stamp,
+                Summary::default(),
+            );
+        }
+        assert_eq!(recent.len(), 128);
+        let mut updated = Summary::default();
+        updated.total.input = 37;
+        insert(&mut recent, Path::new("0"), stamp, updated);
+        assert_eq!(recent.len(), CAPACITY);
+        assert_eq!(recent.front().unwrap().0, Path::new("1"));
+        assert_eq!(recent.back().unwrap().2, updated);
+        insert(&mut recent, Path::new("next"), stamp, Summary::default());
+        assert_eq!(recent.len(), CAPACITY);
+        assert_eq!(recent.front().unwrap().0, Path::new("2"));
+        assert_eq!(recent[CAPACITY - 2].0, Path::new("0"));
+    }
+
+    #[test]
+    fn recovery_finds_the_last_newline_at_each_block_boundary() {
+        for tail in [0, 1, 8191, 8192, 8193, 16384] {
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(b"one\ntwo\n").unwrap();
+            file.write_all(&vec![0xc3; tail]).unwrap();
+            let length = file.metadata().unwrap().len();
+            assert_eq!(complete_end(&mut file, length).unwrap(), 8);
+        }
+    }
 }

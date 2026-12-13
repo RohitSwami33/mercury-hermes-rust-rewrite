@@ -258,6 +258,20 @@ fn a_second_writer_replacement_torn_tail_and_corruption_never_reuse_stale_totals
         fs::metadata(&replacement).unwrap().len(),
         fs::metadata(&path).unwrap().len()
     );
+    // Reproduce filesystems where a fast replacement has identical timestamps.
+    let original = fs::metadata(&path).unwrap();
+    let times = fs::FileTimes::new().set_modified(original.modified().unwrap());
+    #[cfg(windows)]
+    let times = {
+        use std::os::windows::fs::FileTimesExt;
+        times.set_created(original.created().unwrap())
+    };
+    fs::File::options()
+        .write(true)
+        .open(&replacement)
+        .unwrap()
+        .set_times(times)
+        .unwrap();
     fs::rename(replacement, &path).unwrap();
     assert_eq!(summary(dir.path()).unwrap().total, second.usage);
     fs::remove_file(&path).unwrap();
