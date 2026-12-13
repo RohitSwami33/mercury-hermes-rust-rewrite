@@ -674,3 +674,69 @@ def register(ctx):
     // FILE_TYPE_CHAR == 2 (NUL device), never FILE_TYPE_PIPE == 3.
     assert_eq!(reply["result"]["content"][0]["text"].as_str(), Some(r#"{"file_type": 2}"#), "{reply}");
 }
+
+#[test]
+fn plugins_plugin_storage_creates_profile_scoped_data_dir_and_wal_db() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = dir.path().join("gwscli-workspace");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(plugin.join("plugin.yaml"), "name: gwscli-workspace\n").unwrap();
+    std::fs::write(plugin.join("__init__.py"), r#"
+from pathlib import Path
+from plugins.plugin_storage import plugin_data_dir, plugin_db
+
+def check_storage(args, **_):
+    data_dir = plugin_data_dir("gwscli-workspace")
+    assert isinstance(data_dir, Path) and data_dir.is_dir()
+    (data_dir / "state.txt").write_text("saved", encoding="utf-8")
+
+    conn = plugin_db("gwscli-workspace")
+    try:
+        mode = conn.execute("PRAGMA journal_mode").fetchone()[0].lower()
+        conn.execute("CREATE TABLE IF NOT EXISTS items (k TEXT PRIMARY KEY, v TEXT)")
+        conn.execute("INSERT OR REPLACE INTO items (k, v) VALUES ('hello', 'world')")
+        conn.commit()
+        row = conn.execute("SELECT v FROM items WHERE k = 'hello'").fetchone()[0]
+    finally:
+        conn.close()
+
+    rejected = []
+    for bad in ("", ".", "..", "../escape", "a/b", "a\\b"):
+        try:
+            plugin_data_dir(bad)
+        except ValueError:
+            rejected.append(bad)
+    for bad_file in ("", ".", "..", "../out.db", "sub/data.db"):
+        try:
+            plugin_db("gwscli-workspace", bad_file)
+        except ValueError:
+            rejected.append(f"file:{bad_file}")
+
+    return {"dir": str(data_dir), "mode": mode, "row": row, "rejected_count": len(rejected)}
+
+def register(ctx):
+    ctx.register_tool(
+        "check_storage",
+        "storage",
+        {"name": "check_storage", "description": "", "parameters": {"type": "object"}},
+        check_storage,
+    )
+"#).unwrap();
+
+    let mut host = Host::spawn(fixture_command(&dir, &plugin));
+    let hello = host.request("initialize", json!({"protocolVersion": "2025-06-18"}));
+    assert!(hello.get("result").is_some(), "plugin failed to initialize: {hello}");
+
+    let reply = host.request("tools/call", json!({"name": "check_storage", "arguments": {}}));
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap_or_else(|| panic!("{reply}"));
+    let body: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(body["mode"], "wal");
+    assert_eq!(body["row"], "world");
+    assert_eq!(body["rejected_count"], 11);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("mercury-home/plugin-data/gwscli-workspace/state.txt")).unwrap(),
+        "saved",
+    );
+    assert!(dir.path().join("mercury-home/plugin-data/gwscli-workspace/data.db").is_file());
+    host.expect_exit();
+}

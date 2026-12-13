@@ -96,6 +96,37 @@ def get_default_hermes_root():
     return home.parent.parent if home.parent.name == "profiles" else home
 
 
+def _safe_storage_segment(value, label):
+    if not isinstance(value, str) or not value or value in (".", ".."):
+        raise ValueError(f"Invalid {label}")
+    if "/" in value or "\\" in value or "\x00" in value or Path(value).name != value:
+        raise ValueError(f"Invalid {label}")
+    return value
+
+
+def plugin_data_dir(name):
+    """Return (and create) the persistent data directory for a plugin under `<home>/plugin-data/<name>`."""
+    segment = _safe_storage_segment(name, "plugin name")
+    target = get_hermes_home() / "plugin-data" / segment
+    target.mkdir(parents=True, exist_ok=True)
+    return _profile_path(target)
+
+
+def plugin_db(name, filename="data.db"):
+    """Open a WAL-mode SQLite database inside the plugin's persistent data directory."""
+    file_segment = _safe_storage_segment(filename, "database filename")
+    path = plugin_data_dir(name) / file_segment
+    if path.exists() or path.is_symlink():
+        _profile_path(path)
+    db = sqlite3.connect(str(_ordinary_path(path)), check_same_thread=False)
+    try:
+        db.execute("PRAGMA journal_mode=WAL")
+    except Exception:
+        db.close()
+        raise
+    return db
+
+
 def set_session_cwd(path):
     return _WORKSPACE.set(os.fspath(path) if path else "")
 
@@ -531,4 +562,6 @@ def install(home):
             resolve_agent_cwd=lambda: resolve_context_cwd() or get_hermes_home())
     _module("hermes_cli", __path__=[])
     _module("hermes_cli.auth", _file_lock=_file_lock)
+    _module("plugins", __path__=[])
+    _module("plugins.plugin_storage", plugin_data_dir=plugin_data_dir, plugin_db=plugin_db)
     _module("utils", atomic_json_write=atomic_json_write)
