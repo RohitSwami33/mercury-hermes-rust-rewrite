@@ -336,6 +336,16 @@ When a turn reaches inference, `message.complete` and its durable receipt includ
 
 ## Provider routing and recovery
 
+### Preferred account recovery
+
+To pool API keys, save each account as a separate endpoint in this profile. Set `credential_pool` through the private profile settings with the canonical `base_url`, one exact `model` and `endpoints` containing two to eight saved endpoint IDs in preference order. For example, a local test provider can use `{"base_url":"http://127.0.0.1:8080/v1","model":"example","endpoints":["primary","reserve"]}`. Use the IDs returned when saving the endpoints. Keep secrets in the endpoint store. Set the option to `null` to disable pooling.
+
+The pool applies only to unpinned primary turns on the selected direct API-key route. Each turn starts at the front of the list, skips cooling accounts before catalog discovery, and checks the saved scope, model, capabilities and profile routing policy. The provider must list that model. When no member qualifies the turn fails. An authentication rejection takes that key out of the pool until replaced. A late rejection cannot disable a new key. Removing an endpoint also prevents its reuse on a later model request in the same turn.
+
+A pooled usage row carries an opaque suffix derived from the endpoint ID, so a switch of account stays visible without recording display names or key material. Other routes retain their existing fallback policy. Managed sign-ins keep their grant-based cooldown across token renewal.
+
+### Model fallbacks
+
 The active conversation, its Python callbacks, auxiliary structured completions, delegated children, scheduled runs, and native memory queries carry the selected route together with its group and transport. A saved endpoint ID and credential scope fence queued turns and background copy work. An older CLIProxyAPI submission whose provider binding cannot be recovered needs a fresh submission after the operator selects a provider. Switchboard slots with explicit saved endpoints keep their own bindings.
 
 Each resolved route is classified by wire protocol (`chat_completions`, `responses`, `anthropic_messages`), authentication family (`api_key`, `managed_oauth`, `local`, `plugin_proxy`), and advertised model capabilities (`tools`, `reasoning`, `images`, `structured_output`, `context_window`). Profiles can configure `provider_routing` (`sort`, `only`, `ignore`, `order`, `require_parameters`, `data_collection`, `free_only`, plus spelling-tolerant per-model overrides under `models`). On OpenRouter endpoints, the resolved rule is sent as the `provider` routing object and omitted on Nous Portal and direct providers.

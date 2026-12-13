@@ -71,6 +71,12 @@ pub(crate) fn effective_identity(provider: &Provider) -> ModelIdentity {
         let suffix: String = digest.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect();
         scope = format!("{scope}#{suffix}");
     }
+    if let Some(member) = &provider.pool_member {
+        // Attribute to a saved account without storing its display name or key.
+        let digest = ring::digest::digest(&ring::digest::SHA256, member.id.as_bytes());
+        let suffix: String = digest.as_ref()[..12].iter().map(|b| format!("{b:02x}")).collect();
+        scope.push_str(&format!("#pool-{suffix}"));
+    }
     ModelIdentity { provider: scope, model: config.model.trim().to_owned(), group, wire }
 }
 
