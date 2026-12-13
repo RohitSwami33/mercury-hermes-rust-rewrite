@@ -1288,6 +1288,40 @@ mod tests {
         assert!(!status.success(), "signalled sleeper must exit");
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn group_kill_child_try_wait_delegates() {
+        let mut command = CommandWrap::with_new("sleep", |cmd| {
+            cmd.arg("60")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+        });
+        command.wrap(process_wrap::tokio::ProcessGroup::leader());
+        let child = command.spawn().expect("spawn sleeper");
+        let mut wrapped = GroupKillChild {
+            inner: Some(child),
+        };
+        assert_eq!(
+            wrapped.try_wait().expect("try_wait on running child"),
+            None,
+            "running child must not report an exit"
+        );
+        wrapped.signal(libc::SIGTERM).expect("signal delegates to the group");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = wrapped.try_wait().expect("try_wait polls") {
+                break status;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "try_wait must report the exit within bound"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(!status.success(), "signalled sleeper must exit");
+    }
+
     #[cfg(windows)]
     #[tokio::test]
     async fn group_kill_child_delegates_process_handle() {
@@ -1314,6 +1348,40 @@ mod tests {
         );
         wrapped.start_kill().expect("kill delegates");
         let _ = tokio::time::timeout(Duration::from_secs(5), wrapped.wait()).await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn group_kill_child_try_wait_delegates() {
+        let mut command = CommandWrap::with_new("ping", |cmd| {
+            cmd.args(["-n", "31", "127.0.0.1"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+        });
+        command.wrap(process_wrap::tokio::JobObject);
+        let child = command.spawn().expect("spawn sleeper");
+        let mut wrapped = GroupKillChild {
+            inner: Some(child),
+        };
+        assert_eq!(
+            wrapped.try_wait().expect("try_wait on running child"),
+            None,
+            "running child must not report an exit"
+        );
+        wrapped.start_kill().expect("kill delegates");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = wrapped.try_wait().expect("try_wait polls") {
+                break status;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "try_wait must report the exit within bound"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(!status.success(), "killed sleeper must exit");
     }
 
     #[test]
