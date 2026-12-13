@@ -598,10 +598,77 @@ fn continuation_session(headers: &HeaderMap) -> Result<Option<String>, ApiError>
     Ok(Some(id.to_owned()))
 }
 
+fn idempotency_conflict() -> ApiError {
+    ApiError::coded(
+        StatusCode::CONFLICT,
+        "Idempotency-Key was already used for a different request",
+        "invalid_request_error",
+        "idempotency_key_reused",
+        Some("Idempotency-Key"),
+    )
+}
+
+/// The complete request an idempotent submission is already bound to, when
+/// its submission receipt exists: the seeded pairs (rebuilt from the
+/// published seed turns), the submitted prompt text, and the model. A retry
+/// whose key is bound to a different complete request fails before any
+/// seeding, so the transcript is never mutated by the mismatch.
+fn bound_idempotent_request(
+    session: &LiveSession,
+    submission_id: &str,
+    seed_identity: &str,
+) -> Option<(Vec<(String, String)>, String, String)> {
+    let view = lock(&session.view);
+    let submission = view
+        .authority
+        .receipts
+        .iter()
+        .find(|receipt| receipt.input_id.as_deref() == Some(submission_id))?;
+    let prefix = format!("producer-result:openai-seed:{seed_identity}:");
+    let mut seeds: Vec<(usize, String, String)> = Vec::new();
+    for receipt in &view.authority.receipts {
+        let Some(source) = receipt.input_id.as_deref() else {
+            continue;
+        };
+        let Some(index) = source
+            .strip_prefix(&prefix)
+            .and_then(|index| index.parse::<usize>().ok())
+        else {
+            continue;
+        };
+        let turn = receipt
+            .turn_index
+            .and_then(|turn| view.history.turns.get(turn));
+        let (user, assistant) = match turn {
+            Some(turn) => (
+                turn.prompt.clone(),
+                turn.entries
+                    .iter()
+                    .find_map(|entry| match entry {
+                        Entry::Assistant { text, .. } => Some(text.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default(),
+            ),
+            None => (String::new(), String::new()),
+        };
+        seeds.push((index, user, assistant));
+    }
+    seeds.sort_by_key(|(index, _, _)| *index);
+    Some((
+        seeds
+            .into_iter()
+            .map(|(_, user, assistant)| (user, assistant))
+            .collect(),
+        submission.text.clone(),
+        submission.model.clone(),
+    ))
+}
+
 fn seed_history(
     shared: &Arc<Shared>,
     session: &Arc<LiveSession>,
-    completion_id: &str,
+    seed_identity: &str,
     model: &str,
     pairs: &[(String, String)],
 ) -> Result<(), ApiError> {
@@ -619,7 +686,7 @@ fn seed_history(
             status: Status::Complete,
             message_times: Vec::new(),
         };
-        let source = format!("openai-seed:{completion_id}:{index}");
+        let source = format!("openai-seed:{seed_identity}:{index}");
         match shared.try_publish_background_turn(session, &source, &turn, || Ok(())) {
             Ok(true) => {}
             Ok(false) => {
@@ -630,6 +697,13 @@ fn seed_history(
                 ));
             }
             Err(error) => {
+                // A stable seed identity reused for a different turn means
+                // the idempotency key is bound to another request (seeded
+                // before its submission settled): fail as a conflict and
+                // publish nothing further.
+                if error.to_string().contains("Producer identity reused") {
+                    return Err(idempotency_conflict());
+                }
                 eprintln!("OpenAI adapter: could not seed conversation history: {error:#}");
                 return Err(ApiError::server(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -759,7 +833,9 @@ async fn chat_completions_inner(
     // Idempotency-Key makes retries safe: the same key resumes the same
     // adapter session (deterministic request key) and settles under the
     // same submission id, so the admission layer replays the receipt
-    // instead of running (and billing) the turn twice.
+    // instead of running (and billing) the turn twice. The key is bound
+    // to the complete request (seeded history, prompt, model): reusing it
+    // for a different request is a conflict, never a mutation.
     let idempotency_key = match headers.get("idempotency-key") {
         None => None,
         Some(value) => {
@@ -778,6 +854,13 @@ async fn chat_completions_inner(
     };
     let completion_id = format!("chatcmpl-{}", &new_id()[..29]);
     let created = now() as u64;
+    // The submission id is derived before routing so the keyed-session path
+    // can check what the key is already bound to (see
+    // `bound_idempotent_request`) before seeding anything.
+    let submission_id = match &idempotency_key {
+        Some(key) => format!("openai:idem:{key}"),
+        None => format!("openai:{completion_id}"),
+    };
     let (session, session_id) = match &continuation {
         Some(id) => {
             // Continuation is an adapter contract: only sessions this
@@ -842,13 +925,30 @@ async fn chat_completions_inner(
                 .session(&session_id)
                 .await
                 .map_err(|error| rpc_error(&error))?;
-            seed_history(&shared, &session, &completion_id, &model, &parsed.pairs)?;
+            // Stable seed publication identities for a keyed retry: derived
+            // from the key, never from this call's fresh completion id, so
+            // `try_publish_background_turn` deduplicates the seeded pairs
+            // instead of appending them again after the answer (and a retry
+            // during generation finds them committed instead of busy).
+            // The key is bound to the complete request: if its submission
+            // already exists for different seeded history, prompt, or
+            // model, fail before seeding so nothing mutates.
+            let seed_identity = match &idempotency_key {
+                Some(key) => format!("idem:{key}"),
+                None => completion_id.clone(),
+            };
+            if idempotency_key.is_some()
+                && let Some((bound_pairs, bound_text, bound_model)) =
+                    bound_idempotent_request(&session, &submission_id, &seed_identity)
+                && (bound_pairs != parsed.pairs
+                    || bound_text != prompt_text
+                    || bound_model != model)
+            {
+                return Err(idempotency_conflict());
+            }
+            seed_history(&shared, &session, &seed_identity, &model, &parsed.pairs)?;
             (session, session_id)
         }
-    };
-    let submission_id = match &idempotency_key {
-        Some(key) => format!("openai:idem:{key}"),
-        None => format!("openai:{completion_id}"),
     };
     shared
         .submit_background(
