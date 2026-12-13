@@ -1,5 +1,5 @@
 //! One-use scheduled slots shared by the native sweep and private scheduler adapters.
-//! Only the digest goes into the profile database. The run is the durable receipt.
+//! The permit stores the token digest and winning run ID, independent of run retention.
 use super::*;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ring::{
@@ -38,6 +38,8 @@ struct Permit {
     revision: u64,
     fire_at: String,
     expires_at_s: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    run_id: Option<String>,
 }
 
 type Permits = BTreeMap<String, Permit>;
@@ -53,6 +55,25 @@ pub(super) fn revoke(document: &mut Document, id: &str) -> Result<()> {
     if document.extra.contains_key(KEY) {
         let mut pending = permits(document)?;
         pending.retain(|_, permit| permit.job_id != id);
+        document
+            .extra
+            .insert(KEY.into(), serde_json::to_value(pending)?);
+    }
+    Ok(())
+}
+
+// Both the timer and the external adapter pass through the same claim.
+pub(super) fn record_winner(document: &mut Document, run: &Run) -> Result<()> {
+    let Some(at) = run.scheduled_instant.as_deref() else {
+        return Ok(());
+    };
+    let mut pending = permits(document)?;
+    let slot = (run.job_id.as_str(), run.definition_revision, at);
+    if let Some(permit) = pending
+        .values_mut()
+        .find(|p| (p.job_id.as_str(), p.revision, p.fire_at.as_str()) == slot)
+    {
+        permit.run_id = Some(run.id.clone());
         document
             .extra
             .insert(KEY.into(), serde_json::to_value(pending)?);
@@ -123,6 +144,7 @@ impl Store {
                     revision: job.definition_revision,
                     fire_at: fire_at.clone(),
                     expires_at_s: expires_at.timestamp(),
+                    run_id: None,
                 },
             );
             document
@@ -172,6 +194,13 @@ impl Store {
                 .context(INVALID)?;
             let job = &document.jobs[index];
             ensure!(permit.revision == job.definition_revision, "{INVALID}");
+            if let Some(run_id) = permit.run_id {
+                return Ok(ExternalReceipt {
+                    run_id,
+                    duplicate: true,
+                });
+            }
+            // Before receipts were stored on permits, only the run identified the winner.
             if let Some(run) = document.runs.iter().find(|run| {
                 run.job_id == job.id
                     && run.definition_revision == permit.revision

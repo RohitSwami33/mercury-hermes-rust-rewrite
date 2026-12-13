@@ -1152,6 +1152,7 @@ fn claim(
         job: job.clone(),
         run: run.clone(),
     };
+    external::record_winner(document, &run)?;
     document.runs.push(run);
     Ok(claim)
 }

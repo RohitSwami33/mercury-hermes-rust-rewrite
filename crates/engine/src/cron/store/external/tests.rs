@@ -284,3 +284,73 @@ fn the_next_slot_stays_distinct_from_the_previous_scheduled_receipt() {
     );
     assert_eq!(store.runs(&fire.job_id).unwrap().len(), 2);
 }
+
+#[test]
+fn both_timer_and_external_receipts_outlive_run_pruning_and_restart() {
+    for native in [false, true] {
+        let (dir, store, fire, at) = fixture();
+        let winner = if native {
+            store.claim_due(at).unwrap().pop().unwrap().run.id
+        } else {
+            store.fire_external(&fire, at, true).unwrap().run_id
+        };
+        let claim = store.gateway_claims().unwrap().pop().unwrap();
+        store.begin(&claim, at).unwrap();
+        store
+            .finish_gateway_inbox(&claim, "done".into(), at)
+            .unwrap();
+        store
+            .transaction(|doc| {
+                let mut seed = doc.runs[0].clone();
+                seed.manual = true;
+                seed.scheduled_instant = None;
+                seed.gateway_job = None;
+                for i in 1..MAX_RUNS {
+                    seed.id = format!("old-{i}");
+                    seed.gateway_request_id = Some(format!("manual-{i}"));
+                    doc.runs.push(seed.clone());
+                }
+                Ok(())
+            })
+            .unwrap();
+        store
+            .claim_gateway_now(&fire.job_id, "another", at)
+            .unwrap();
+        assert!(
+            !store
+                .runs(&fire.job_id)
+                .unwrap()
+                .iter()
+                .any(|r| r.id == winner)
+        );
+        drop(store);
+        let owner = Store::open_gateway(dir.path()).unwrap();
+        let retry = owner.fire_external(&fire, at, true).unwrap();
+        assert!(retry.duplicate);
+        assert_eq!(retry.run_id, winner);
+        assert!(
+            owner
+                .fire_external(&fire, at + Duration::seconds(301), true)
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn earlier_permits_can_still_resolve_a_retained_run() {
+    let (_dir, store, fire, at) = fixture();
+    let winner = store.fire_external(&fire, at, true).unwrap();
+    store
+        .transaction(|doc| {
+            doc.extra.get_mut(KEY).unwrap()[fingerprint(&fire.token)]
+                .as_object_mut()
+                .unwrap()
+                .remove("run_id");
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        store.fire_external(&fire, at, true).unwrap().run_id,
+        winner.run_id
+    );
+}
