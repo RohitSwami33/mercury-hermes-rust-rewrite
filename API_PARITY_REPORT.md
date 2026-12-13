@@ -24,13 +24,13 @@ The [HTTP Runs API](crates/gateway/src/http_runs.rs) accepts submissions, approv
 
 ## Advertised methods
 
-Mercury declares **277** static methods in its gateway, profile, Teams, and roster dispatch tables. It also advertises methods from registered stock adapters. Request schemas, transport requirements, and effect authorization govern use of each method. [Gateway discovery](crates/gateway/src/lib.rs) · [Mercury operation catalog](crates/gateway/src/teams/actions.rs)
+Mercury declares **278** static methods in its gateway, profile, Teams, and roster dispatch tables. It also advertises methods from registered stock adapters. Request schemas, transport requirements, and effect authorization govern use of each method. [Gateway discovery](crates/gateway/src/lib.rs) · [Mercury operation catalog](crates/gateway/src/teams/actions.rs)
 
 | Stock set | Distinct names | In Mercury’s four tables | Absent from those tables |
 | --- | ---: | ---: | ---: |
-| `methods` | 265 | 170 | 95 |
+| `methods` | 265 | 171 | 94 |
 | `x-canonical-methods` | 54 | 42 | 12 |
-| Either list | 294 | 196 | 98 |
+| Either list | 294 | 197 | 97 |
 
 To reproduce the comparison, take the exact, case-sensitive `name` values from each OpenRPC array. At `e2fef0cd09`, combine the strings from the `METHODS` constants in [gateway](crates/gateway/src/lib.rs) (94), [profile](crates/gateway/src/methods.rs) (98), [Teams](crates/gateway/src/teams.rs) (6) and [roster](crates/gateway/src/roster_sessions.rs) (11). Intersect each stock set with that union. The final row uses the union of the two stock lists so that a method shared by both contributes once.
 
