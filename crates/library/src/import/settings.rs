@@ -5,6 +5,8 @@ use super::stage::Staged;
 use super::*;
 use mercury_engine::settings::ProfileSettings;
 
+pub(super) const INVALID_CONFIG: &str = "config.yaml is not valid YAML. Fix it and import again.";
+
 /// Where each supported setting lives in `config.yaml`, and its Mercury name. The first path
 /// found wins, so `agent.max_turns` is read before the older top-level `max_turns`.
 const SETTINGS: [(&[&str], &str); 18] = [
@@ -43,7 +45,7 @@ impl Library {
         let Some(item) = preview
             .items
             .iter()
-            .find(|item| item.kind == PreviewKind::Settings)
+            .find(|item| item.origin == "upstream:file:config.yaml")
         else {
             return Ok(vec![]);
         };
@@ -56,11 +58,7 @@ impl Library {
         let config: Value =
             match serde_yaml::from_str(&fs::read_to_string(root.join("config.yaml"))?) {
                 Ok(config) => config,
-                Err(_) => {
-                    return Ok(vec![pending(
-                        "config.yaml is not valid YAML. Fix it and import again".into(),
-                    )]);
-                }
+                Err(_) => return Ok(vec![pending(INVALID_CONFIG.into())]),
             };
         let defaults = serde_json::to_value(ProfileSettings::default())?;
         let (mut applied, mut kept, mut refused) = (vec![], vec![], vec![]);

@@ -162,12 +162,20 @@ fn a_config_that_is_not_yaml_is_reported() {
     fs::write(fixture.root.join("config.yaml"), "model: [unclosed\n").unwrap();
     let directory = tempfile::tempdir().unwrap();
     let library = Library::open(directory.path().join("mercury")).unwrap();
-    let report = import(&library, &fixture.root);
-    assert!(
+    let preview = preview_upstream_profile(&fixture.root).unwrap();
+    let warning = &find(&preview.items, "upstream:file:config.yaml").unwrap().reason;
+    assert_eq!(
+        warning,
+        "config.yaml is not valid YAML. Fix it and import again."
+    );
+    let report = library
+        .import_upstream_profile(&fixture.root, &preview)
+        .unwrap();
+    assert_eq!(
         find(&report.pending, "upstream:file:config.yaml")
             .unwrap()
-            .reason
-            .starts_with("config.yaml is not valid YAML")
+            .reason,
+        *warning
     );
     assert_eq!(
         ProfileSettings::load(library.root()).unwrap(),
