@@ -359,6 +359,15 @@ impl Shared {
                 ))
             || (method == "skills.manage"
                 && params["action"].as_str().unwrap_or("list") == "install")
+            // `pdf.attach` with a host `path` (and no base64 payload,
+            // which wins in the handler) reads a gateway-host file like
+            // `image.attach`: trimmed the same way here, in the Teams
+            // classifier, and in the handler, so a padded path cannot
+            // slip this gate while the handler still reads the file.
+            || (method == "pdf.attach"
+                && crate::teams::actions::trimmed_action(params, "path").is_some_and(|path| !path.is_empty())
+                && crate::teams::actions::trimmed_action(params, "content_base64").is_none_or(|value| value.is_empty())
+                && crate::teams::actions::trimmed_action(params, "data").is_none_or(|value| value.is_empty()))
             || matches!(method, "cron.submit" | "cron.cancel" | "kanban.run" | "image.attach" | "image.generate" | "image.render")
             || (method == "cron.recover"
                 && params.get("job_id").is_none_or(|value| value.is_null())
@@ -1266,6 +1275,7 @@ impl Shared {
             "subagent.interrupt" => self.subagent_interrupt(params, peer).await,
             "subagent.steer" => self.subagent_steer(params, peer).await,
             "subagent.tail" => self.subagent_tail(params, peer).await,
+            "pdf.attach" => self.native_pdf_attach(params, peer).await,
             "image.attach" => self.native_image_attach(params, peer).await,
             "image.attach_bytes" => self.native_image_attach_bytes(params, peer).await,
             "image.detach" => self.native_image_detach(params, peer).await,

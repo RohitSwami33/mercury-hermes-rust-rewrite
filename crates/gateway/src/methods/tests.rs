@@ -11,6 +11,7 @@ mod mcp;
 mod model;
 mod images;
 mod onboarding;
+mod pdf_attach;
 mod pets;
 mod plugins_catalog;
 mod plugins_manage;

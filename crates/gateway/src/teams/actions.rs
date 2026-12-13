@@ -180,6 +180,22 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "file.attach" => on(Session, &["attach_files"]),
         "input.detect_drop" => on(Session, &["attach_files"]),
         "image.attach_bytes" | "image.detach" => on(Session, &["attach_files"]),
+        // `pdf.attach` splits like the image verbs: a base64 payload
+        // (trimmed non-empty, winning over `path` in the handler, the
+        // dispatch gate, and here alike) stages pages through the
+        // session like `image.attach_bytes`; the host-`path` variant
+        // names a gateway-host file and stays native-only like
+        // `image.attach` below.
+        "pdf.attach" => {
+            let has_bytes = ["content_base64", "data"]
+                .iter()
+                .any(|field| trimmed_action(params, field).is_some_and(|value| !value.is_empty()));
+            if has_bytes {
+                on(Session, &["attach_files"])
+            } else {
+                on(UnscopedProfile, &[])
+            }
+        }
         "complete.path" => on(Workspace, &["browse_workspace_paths"]),
         "shell.exec" => on(Workspace, &["run_shell"]),
         "process.list" => on(Session, &["list_processes"]),

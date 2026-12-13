@@ -151,7 +151,7 @@
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 260);
+        assert_eq!(methods.len(), 261);
         assert!(!member_profile_read("profiles.configure"));
         assert!(member_profile_read("spawn_tree.list"));
         assert!(member_profile_read("spawn_tree.load"));
@@ -242,6 +242,33 @@
             assert!(member_session_effect(method, &json!({})), "{method}");
             assert!(crate::permissions::operation(method).is_none(), "{method}");
         }
+        // pdf.attach splits the same way, by trimmed payload presence:
+        // bytes stage through the session; a host path (even padded,
+        // with no payload) stays native-only like image.attach.
+        for params in [
+            json!({"session_id":"s","content_base64":"QUJD"}),
+            json!({"session_id":"s","data":" QUJD "}),
+            json!({"session_id":"s","path":"/tmp/x.pdf","content_base64":"QUJD"}),
+        ] {
+            let classified = actions::classify("pdf.attach", &params).unwrap();
+            assert_eq!(classified.target, Target::Session, "{params}");
+            assert_eq!(classified.actions, &["attach_files"], "{params}");
+        }
+        assert!(member_session_effect("pdf.attach", &json!({"content_base64":"QUJD"})));
+        for params in [
+            json!({}),
+            json!({"session_id":"s","path":"/tmp/x.pdf"}),
+            json!({"session_id":"s","path":"  /tmp/x.pdf  "}),
+            json!({"session_id":"s","path":"/tmp/x.pdf","content_base64":"  "}),
+        ] {
+            assert_eq!(
+                actions::classify("pdf.attach", &params).map(|operation| operation.target),
+                Ok(Target::UnscopedProfile),
+                "{params}"
+            );
+            assert!(!member_session_effect("pdf.attach", &params), "{params}");
+        }
+        assert!(crate::permissions::operation("pdf.attach").is_none());
         // Worker verbs likewise stay native-only (private local client):
         // members neither discover nor call them, and scoped session grants
         // carry no operation entry for them.

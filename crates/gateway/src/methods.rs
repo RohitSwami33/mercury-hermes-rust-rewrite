@@ -77,6 +77,7 @@ pub(super) const METHODS: &[&str] = &[
     "onboarding.start",
     "onboarding.state",
     "paste.collapse",
+    "pdf.attach",
     "pet.gallery",
     "pet.info",
     "pet.select",
@@ -1412,6 +1413,7 @@ mod learning;
 mod model;
 mod native_cron;
 mod onboarding;
+mod pdf_attach;
 mod pets;
 mod plugins_catalog;
 mod plugins_manage;

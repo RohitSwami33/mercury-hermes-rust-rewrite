@@ -22,7 +22,7 @@ const IMAGE_EXTENSIONS: &[&str] = &[".png", ".jpg", ".jpeg", ".gif", ".webp", ".
 /// Strict contract keys (pinned `ImageAttachParams` / `ImageAttachBytesParams`
 /// / `ImageDetachParams`, all `additionalProperties: false`), like the
 /// worker handlers' exact-key rule.
-fn image_params(params: &Value, allowed: &[&str], required: &[&str]) -> std::result::Result<(), RpcError> {
+pub(super) fn image_params(params: &Value, allowed: &[&str], required: &[&str]) -> std::result::Result<(), RpcError> {
     let object = params
         .as_object()
         .ok_or_else(|| RpcError::invalid("params must be an object"))?;
@@ -409,7 +409,7 @@ fn extension_of(name: &str) -> Option<String> {
 
 /// Upstream `_sanitize_attachment_name`: basename only, control characters
 /// replaced, surrounding dots trimmed, `"attachment"` when nothing remains.
-fn sanitize_image_name(raw: &str) -> String {
+pub(super) fn sanitize_image_name(raw: &str) -> String {
     let base = raw.rsplit(['/', '\\']).next().unwrap_or("");
     let clean: String = base
         .chars()
@@ -426,7 +426,7 @@ fn sanitize_image_name(raw: &str) -> String {
 
 /// Width/height from the image header, mirroring upstream `_image_meta`
 /// (PIL when readable). `None` omits width/height/token_estimate entirely.
-fn image_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+pub(super) fn image_dimensions(data: &[u8]) -> Option<(u32, u32)> {
     let be32 = |at: usize| -> Option<u32> {
         data.get(at..at + 4)
             .map(|bytes| u32::from_be_bytes(bytes.try_into().unwrap()))
@@ -818,7 +818,7 @@ impl Shared {
     /// write) runs only after they pass, so refused staging leaves no
     /// new blob file. Returns the staged snapshot path, the staged
     /// count, and the captured attachment.
-    fn stage_image(
+    pub(super) fn stage_image(
         &self,
         session: &Arc<LiveSession>,
         peer: &Peer,

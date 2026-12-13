@@ -1240,6 +1240,15 @@ fn member_session_effect(method: &str, params: &Value) -> bool {
         | "catalog.session.move"
         | "catalog.session.delete"
         | "session.delete" => true,
+        // `pdf.attach` is a session effect only for its base64 variant
+        // (trimmed non-empty payload, like the classifier and handler);
+        // the host-path variant stays native-only.
+        "pdf.attach" => ["content_base64", "data"].iter().any(|field| {
+            params
+                .get(*field)
+                .and_then(Value::as_str)
+                .is_some_and(|value| !value.trim().is_empty())
+        }),
         "session.title" => true,
         "session.cwd.set" => true,
         "session.mutate" => matches!(
