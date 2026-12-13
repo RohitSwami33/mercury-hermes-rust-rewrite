@@ -69,6 +69,46 @@ fn model_selection(args: &str) -> Result<(&str, Option<&str>), RpcError> {
 }
 
 impl Shared {
+    /// Run an inner dispatch on a dedicated large-stack thread. Polling
+    /// it inline (`Box::pin(...).await`) stacks every nesting level
+    /// (connection handler, slash.exec, this runner, inner dispatch) on
+    /// the polling thread; in debug builds those frames are large enough
+    /// to overflow small stacks (the Windows websocket test thread dies
+    /// with STATUS_STACK_OVERFLOW inside the first nested dispatch).
+    /// The dispatch future is not `Send`, so `tokio::spawn` is not
+    /// available; a scoped thread with its own current-thread runtime
+    /// resets the stack base for the inner call, and the blocking pool
+    /// awaits its join without stalling an async worker.
+    async fn dispatch_spawned(
+        self: &Arc<Self>,
+        method: &str,
+        payload: &Value,
+        peer: &Peer,
+    ) -> RpcResult {
+        let this = Arc::clone(self);
+        let method = method.to_owned();
+        let payload = payload.clone();
+        let peer = peer.clone();
+        tokio::task::spawn_blocking(move || -> RpcResult {
+            let handle = std::thread::Builder::new()
+                .name("slash-dispatch".into())
+                .stack_size(16 * 1024 * 1024)
+                .spawn(move || -> RpcResult {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(RpcError::internal)?;
+                    runtime.block_on(async move { this.dispatch(&method, &payload, &peer).await })
+                })
+                .map_err(RpcError::internal)?;
+            handle
+                .join()
+                .map_err(|_| RpcError::internal("inner dispatch thread panicked"))?
+        })
+        .await
+        .map_err(RpcError::internal)?
+    }
+
     pub(super) async fn run_native_command(
         self: &Arc<Self>,
         action: Action,
@@ -239,7 +279,7 @@ impl Shared {
                     (id, generation)
                 };
                 let payload = json!({"session_id":sid,"prompt_id":id,"execution_generation":generation,"choice":if action == Action::Approve {"once"} else {"deny"}});
-                Box::pin(self.dispatch("approval.respond", &payload, peer)).await?
+                self.dispatch_spawned("approval.respond", &payload, peer).await?
             }
             _ => {
                 let (method, payload) = match action {
@@ -371,7 +411,7 @@ impl Shared {
                     }
                     _ => return Err(RpcError::unsupported("Unsupported native command")),
                 };
-                Box::pin(self.dispatch(method, &payload, peer)).await?
+                self.dispatch_spawned(method, &payload, peer).await?
             }
         };
         Ok(reply(action, args, result))
