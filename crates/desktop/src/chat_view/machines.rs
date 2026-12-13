@@ -254,7 +254,7 @@ impl Owner {
 impl List {
     /// Hide previously visible titles on access changes. Replace the handle to
     /// discard any in-flight response that used the previous permissions.
-    pub(super) fn invalidate(&mut self, route: &remote::Route) {
+    pub(crate) fn invalidate(&mut self, route: &remote::Route) {
         for section in &mut self.sections {
             let connection = section.owner.socket.as_ref().and_then(Weak::upgrade);
             if connection.is_some_and(|c| &c.route == route) {

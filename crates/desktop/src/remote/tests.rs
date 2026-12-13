@@ -1167,6 +1167,17 @@ async fn a_hosted_agent_lists_past_the_gateways_page_cap() {
                             other => panic!("unexpected cursor {other:?}"),
                         };
                         json!({"jsonrpc":"2.0","id":request["id"],"result":{"sessions":rows,"next_cursor":cursor}})
+                    } else if matches!(params["query"].as_str(), Some("shift" | "overlap" | "moving" | "empty")) {
+                        let page = params["cursor"].as_str().unwrap_or("0").parse::<usize>().unwrap();
+                        assert!(page < 6, "unbounded overlap");
+                        let (rows, next) = match (params["query"].as_str().unwrap(), page) {
+                            ("shift", 2) => (json!([{"id":"B"}]), Value::Null),
+                            ("empty", 1) => (json!([]), json!("2")),
+                            ("moving", 2 | 3) => (json!([{"id":"B"}]), json!((page + 1).to_string())),
+                            ("moving", 4) => (json!([{"id":"C"}]), Value::Null),
+                            _ => (json!([{"id":"A"}]), json!((page + 1).to_string())),
+                        };
+                        json!({"jsonrpc":"2.0","id":request["id"],"result":{"sessions":rows,"next_cursor":next}})
                     } else if params["query"] == "duplicate" {
                         let cursor = if params["cursor"].is_null() { "next" } else { "different" };
                         json!({"jsonrpc":"2.0","id":request["id"],"result":{"sessions":[{"id":"same"}],"next_cursor":cursor}})
@@ -1210,6 +1221,17 @@ async fn a_hosted_agent_lists_past_the_gateways_page_cap() {
     let repeated = agent.request("session.list", json!({"query":"duplicate","limit":8})).await.unwrap();
     assert_eq!(ids(&repeated), ["same"]);
     assert!(repeated["next_cursor"].is_null());
+    let shifted = agent.request("session.list", json!({"query":"shift","limit":2})).await.unwrap();
+    assert_eq!(ids(&shifted), ["A", "B"]);
+    assert!(shifted["next_cursor"].is_null());
+    let bounded = agent.request("session.list", json!({"query":"overlap","limit":8})).await.unwrap();
+    assert_eq!(ids(&bounded), ["A"]);
+    assert_eq!(bounded["next_cursor"], "3");
+    let moving = agent.request("session.list", json!({"query":"moving","limit":3})).await.unwrap();
+    assert_eq!(ids(&moving), ["A", "B", "C"]);
+    let empty = agent.request("session.list", json!({"query":"empty","limit":2})).await.unwrap();
+    assert_eq!(ids(&empty), ["A"]);
+    assert!(empty["next_cursor"].is_null());
     let partial = agent.request("session.list", json!({"scope":"stored","limit":220})).await.unwrap();
     let some = ids(&partial);
     assert_eq!(some.len(), 220, "the next page asks only for what is still missing");
