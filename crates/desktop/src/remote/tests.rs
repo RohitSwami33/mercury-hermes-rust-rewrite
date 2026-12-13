@@ -1152,7 +1152,10 @@ async fn a_hosted_agent_lists_past_the_gateways_page_cap() {
                     let request: Value = serde_json::from_str(&text).unwrap();
                     let params = &request["params"];
                     let limit = params["limit"].as_u64().unwrap_or(200);
-                    let reply = if request["method"] != "session.list" || params["scope"] != "stored" || !(1..=200).contains(&limit) {
+                    let reply = if request["method"] == "session.search" {
+                        json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                            "sessions":[{"id":"hit"}],"next_cursor":"10"}})
+                    } else if request["method"] != "session.list" || params["scope"] != "stored" || !(1..=200).contains(&limit) {
                         json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":4001,"message":"invalid_params"}})
                     } else if params["query"] == "cycle" {
                         assert_eq!(params["picker"], true);
@@ -1196,6 +1199,10 @@ async fn a_hosted_agent_lists_past_the_gateways_page_cap() {
         .map(|row| row["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
     let all = ids(&agent.request("session.list", json!({"scope":"stored","query":"","archive":"active","limit":1000})).await.unwrap());
     assert_eq!(all.len(), 250, "the sidebar's 1,000-row window reaches past the first page");
+    // Similar response fields do not authorize a follow-up session.list call.
+    let search = agent.request("session.search", json!({"query":"notes","limit":2})).await.unwrap();
+    assert_eq!(ids(&search), ["hit"]);
+    assert_eq!(search["next_cursor"], "10");
     assert_eq!((all[0].as_str(), all[249].as_str()), ("chat-0", "chat-249"));
     let cycle = agent.request("session.list", json!({"scope":"stored","query":"cycle","include_hidden":true,"limit":12})).await.unwrap();
     assert_eq!(ids(&cycle), ["first","second","third","fourth"]);
