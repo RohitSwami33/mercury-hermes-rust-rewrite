@@ -35,6 +35,7 @@ pub(super) const METHODS: &[&str] = &[
     "free_tier.challenge_result",
     "free_tier.provision",
     "free_tier.status",
+    "i18n.catalog",
     "i18n.languages",
     "inbox.list",
     "inbox.read",
@@ -74,6 +75,7 @@ pub(super) const METHODS: &[&str] = &[
     "session.prune",
     "session.search",
     "session.search.rebuild",
+    "session.undo",
     "session.usage",
     "setup.runtime_check",
     "setup.status",
@@ -1314,6 +1316,7 @@ fn unlink_profile_assets(dir: &Path, asset: &str) -> Result<usize> {
 }
 
 mod dispatch;
+mod session_undo;
 
 /// One `cron.manage` list row, shared with the native cron methods.
 fn cron_job_row(job: &cron::Job) -> Value {

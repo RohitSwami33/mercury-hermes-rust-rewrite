@@ -1,6 +1,7 @@
 use super::*;
 
 mod profile;
+mod session_undo;
 
 fn peer(local_native: bool) -> Peer {
     Peer { id: new_id(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native, provider_admin: local_native, verified_identity: None, member: None, principal: None, allow_unattached: false }
@@ -626,6 +627,7 @@ async fn every_advertised_method_answers_in_its_published_shape() {
     assert_eq!(call("session.most_recent", json!({})).await.unwrap()["session_id"], session);
     assert_eq!(call("session.usage", of()).await.unwrap()["context_estimated"], true);
     assert_eq!(call("session.context_breakdown", of()).await.unwrap()["categories"].as_array().unwrap().len(), 4);
+    assert_eq!(call("i18n.catalog", json!({"lang":"en"})).await.unwrap(), json!({"lang":"en","surface":"core","messages":{}}));
     assert_eq!(call("session.compress", of()).await.unwrap()["status"], "noop");
     assert_eq!(call("rollback.list", of()).await.unwrap()["enabled"], false);
     call("session.close", of()).await.unwrap();
@@ -730,7 +732,7 @@ async fn every_advertised_method_answers_in_its_published_shape() {
         "skill.curator.configure", "skill.curator.pin", "skill.curator.restore",
         "skill.protect", "skill.review.get", "skill.review.approve", "skill.review.reject",
         "spawn_tree.load", "spawn_tree.save",
-        "inbox.read", "skill.rollback",
+        "inbox.read", "skill.rollback", "i18n.catalog",
     ];
     for method in METHODS.iter().filter(|name| !name.starts_with("session.") && !name.starts_with("rollback.") && !unanswered.contains(name)
         && !exercised_with_arguments.contains(name))

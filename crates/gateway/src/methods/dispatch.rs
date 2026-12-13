@@ -428,6 +428,7 @@ impl Shared {
                 self.catalog_edit("catalog.session.delete", &json!({"session_id":id}), peer).await?;
                 Ok(json!({"deleted":id}))
             }
+            "session.undo" => self.session_undo(params, peer).await,
             "session.prune" => self.prune_sessions(params, peer).await,
             "session.most_recent" => {
                 let sessions = blocking(move || library.sessions(None)).await?;
@@ -1228,6 +1229,18 @@ impl Shared {
                 }
             }
             "i18n.languages" => Ok(json!({"languages":LANGUAGES.iter().map(|(id, name)| json!({"id":id,"endonym":name,"rtl":false,"source":"bundled","surfaces":["desktop"]})).collect::<Vec<_>>()})),
+            // Mercury supplies no pack or user-overlay catalog layer, so the
+            // merged layer is empty; an unknown id resolves to en with an
+            // empty layer, exactly as the contract describes.
+            "i18n.catalog" => {
+                required_string(params, "lang")?;
+                let surface = match params.get("surface") {
+                    None | Some(Value::Null) => "core",
+                    Some(value) => value.as_str().filter(|s| matches!(*s, "core" | "tui" | "desktop"))
+                        .ok_or_else(|| RpcError::invalid("surface must be core, tui, or desktop"))?,
+                };
+                Ok(json!({"lang":"en","surface":surface,"messages":{}}))
+            }
             "system.battery" => Ok(blocking(|| Ok(battery())).await?.unwrap_or_else(|| json!({"available":false}))),
             // Bot-relay doors: see the bot_relay helpers above for the subset
             // contract. None is PRIVATE-listed, so a canonical non-local peer
