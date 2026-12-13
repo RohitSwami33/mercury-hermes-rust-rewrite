@@ -247,3 +247,70 @@ fn totals_saturate_and_do_not_include_the_expired_subset_twice() {
         }
     );
 }
+
+#[test]
+fn missing_entries_are_optional_but_failed_inspections_and_wrong_kinds_are_partial() {
+    let tmp = tempfile::tempdir().unwrap();
+    put(tmp.path(), "uploads", 5);
+    fs::create_dir(tmp.path().join("mercury.db")).unwrap();
+    let root = directory(tmp.path());
+    let mut check = Scan {
+        report: ProfileStorage::default(),
+        now: SystemTime::now(),
+        remaining: ENTRY_LIMIT,
+    };
+    assert!(
+        check
+            .root_entry(root.symlink_metadata("sessions"), Metadata::is_dir)
+            .is_none()
+    );
+    assert!(!check.report.partial);
+    for error in [ErrorKind::PermissionDenied, ErrorKind::NotADirectory] {
+        check.report.partial = false;
+        assert!(
+            check
+                .root_entry(Err(error.into()), Metadata::is_dir)
+                .is_none()
+        );
+        assert!(check.report.partial);
+    }
+    check.report.partial = false;
+    assert!(
+        check
+            .root_entry(root.symlink_metadata("uploads"), Metadata::is_dir)
+            .is_none()
+    );
+    assert!(check.report.partial);
+    check.report.partial = false;
+    assert!(
+        check
+            .root_entry(root.symlink_metadata("mercury.db"), Metadata::is_file)
+            .is_none()
+    );
+    assert!(check.report.partial);
+    let report = scan(&root, SystemTime::now(), ENTRY_LIMIT);
+    assert!(report.partial);
+    assert_eq!(report.total(), StorageTally::default());
+}
+
+#[test]
+fn reparse_points_are_recognized_even_with_other_attribute_bits() {
+    for attributes in [0, 0x10, 0x80, 0x1010] {
+        assert!(!reparse_point(attributes));
+        assert!(reparse_point(attributes | 0x0400));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_to_a_readable_directory_is_rejected_before_traversal() {
+    let tmp = tempfile::tempdir().unwrap();
+    put(tmp.path(), "files/attachment", 23);
+    std::os::unix::fs::symlink("files", tmp.path().join("uploads")).unwrap();
+    let root = directory(tmp.path());
+    assert!(link(&root.symlink_metadata("uploads").unwrap()));
+    assert!(!link(&root.symlink_metadata("files").unwrap()));
+    let report = scan(&root, SystemTime::now(), ENTRY_LIMIT);
+    assert!(report.partial);
+    assert_eq!(report.total(), StorageTally::default());
+}

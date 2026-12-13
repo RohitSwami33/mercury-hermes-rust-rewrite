@@ -144,7 +144,7 @@ impl State {
             ("Saved gateway views", report.gateway_views),
             ("Staged uploads", report.uploads),
         ] {
-            let share = item.bytes as f32 / total.bytes.max(1) as f32;
+            let share = byte_share(item, total);
             body = body.push(
                 column![
                     row![
@@ -165,6 +165,10 @@ impl State {
         }
         body.push(text("File sizes can differ from disk space used. The database also includes routines and run history.").size(11).color(p.muted)).into()
     }
+}
+
+fn byte_share(item: StorageTally, total: StorageTally) -> f32 {
+    item.bytes as f32 / total.bytes.max(1) as f32
 }
 
 fn describe(item: StorageTally) -> String {

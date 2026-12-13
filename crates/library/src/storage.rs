@@ -114,10 +114,8 @@ fn scan(root: &Dir, now: SystemTime, budget: usize) -> ProfileStorage {
     // Never enumerate the profile root, other named profiles or project folders.
     for suffix in ["", "-wal", "-shm", "-journal"] {
         let name = format!("{}{suffix}", mercury_engine::db::FILE);
-        match root.symlink_metadata(&name) {
-            Ok(meta) if !link(&meta) && meta.is_file() => scan.report.database.include(meta.len()),
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            _ => scan.report.partial = true,
+        if let Some(meta) = scan.root_entry(root.symlink_metadata(&name), Metadata::is_file) {
+            scan.report.database.include(meta.len());
         }
     }
     for (name, area) in [
@@ -125,10 +123,11 @@ fn scan(root: &Dir, now: SystemTime, budget: usize) -> ProfileStorage {
         ("gateway-views", Area::Gateway),
         ("uploads", Area::Uploads),
     ] {
-        match root.symlink_metadata(name) {
-            Ok(meta) if !link(&meta) && meta.is_dir() => scan.descend(root, name.as_ref(), area, 1),
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            _ => scan.report.partial = true,
+        if scan
+            .root_entry(root.symlink_metadata(name), Metadata::is_dir)
+            .is_some()
+        {
+            scan.descend(root, name.as_ref(), area, 1);
         }
     }
     scan.report
@@ -138,12 +137,21 @@ fn link(meta: &Metadata) -> bool {
     #[cfg(windows)]
     {
         use cap_std::fs::MetadataExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        if reparse_point(meta.file_attributes()) {
             return true;
         }
     }
     meta.file_type().is_symlink()
+}
+
+#[cfg(any(windows, test))]
+fn reparse_point(attributes: u32) -> bool {
+    #[cfg(windows)]
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    // Exercise the same bit test on hosts without the Windows SDK.
+    #[cfg(not(windows))]
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
 struct Scan {
@@ -153,6 +161,23 @@ struct Scan {
 }
 
 impl Scan {
+    // A managed path may not exist yet. A link, unexpected file type or
+    // failed inspection means we cannot report the total as complete.
+    fn root_entry(
+        &mut self,
+        result: std::io::Result<Metadata>,
+        expected: fn(&Metadata) -> bool,
+    ) -> Option<Metadata> {
+        match result {
+            Ok(meta) if !link(&meta) && expected(&meta) => Some(meta),
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            _ => {
+                self.report.partial = true;
+                None
+            }
+        }
+    }
+
     fn descend(&mut self, parent: &Dir, name: &OsStr, area: Area, depth: usize) {
         if depth > DEPTH_LIMIT {
             self.report.partial = true;

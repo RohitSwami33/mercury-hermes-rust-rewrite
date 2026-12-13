@@ -135,3 +135,127 @@ fn storage_sizes_use_binary_units_and_handle_empty_and_large_profiles() {
     assert_eq!(size(1 << 50), "1.0 PiB");
     assert_eq!(size(u64::MAX), "16.0 EiB");
 }
+
+#[test]
+fn bars_use_bytes_and_empty_profiles_render_at_zero() {
+    let empty = StorageTally::default();
+    let segment = StorageTally {
+        files: 5,
+        bytes: 32,
+    };
+    let total = StorageTally {
+        files: 6,
+        bytes: 128,
+    };
+    assert_eq!(byte_share(empty, empty), 0.0);
+    assert_eq!(byte_share(segment, total), 0.25);
+    assert_eq!(byte_share(total, total), 1.0);
+}
+
+#[test]
+fn storage_actions_follow_the_current_profile_and_backup_state() {
+    use crate::interaction_tests::{click_label, isolated_ui_test};
+
+    isolated_ui_test(|| {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path()).unwrap();
+        let click = |state: &State, busy, label: &str| {
+            click_label(state.view(Some(&lib), false, busy), label)
+        };
+        let enabled = |messages: Vec<Message>| {
+            assert!(matches!(
+                messages.as_slice(),
+                [Message::Backup(Action::MeasureStorage)]
+            ));
+        };
+        let idle = State::Idle;
+        assert!(click_label(idle.view(None, false, false), "Measure").is_empty());
+        assert!(click(&idle, true, "Measure").is_empty());
+        enabled(click(&idle, false, "Measure"));
+        let request = Arc::new(lib.clone());
+        let measuring = State::Measuring(request.clone());
+        assert!(click(&measuring, false, "Measuring…").is_empty());
+        let mut reading = Reading {
+            request,
+            report: None,
+            measured_at: chrono::Local::now(),
+        };
+        enabled(click(&State::Ready(reading.clone()), false, "Retry"));
+        reading.report = Some(Arc::new(ProfileStorage::default()));
+        let ready = State::Ready(reading);
+        enabled(click(&ready, false, "Refresh"));
+        assert!(click(&ready, true, "Refresh").is_empty());
+    });
+}
+
+#[test]
+fn cleanup_advice_only_appears_if_at_least_one_upload_is_eligible() {
+    use crate::interaction_tests::{element_texts, isolated_ui_test};
+
+    isolated_ui_test(|| {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path()).unwrap();
+        for files in [0, 1, 3] {
+            let report = ProfileStorage {
+                uploads: StorageTally {
+                    files: 3,
+                    bytes: 12,
+                },
+                expired_uploads: StorageTally {
+                    files,
+                    bytes: files * 4,
+                },
+                ..Default::default()
+            };
+            let state = State::Ready(Reading {
+                request: Arc::new(lib.clone()),
+                report: Some(Arc::new(report)),
+                measured_at: chrono::Local::now(),
+            });
+            let labels = element_texts(state.view(Some(&lib), false, false));
+            assert!(labels.iter().any(|s| s == "12 B · 3 files"));
+            let advice = labels.iter().find(|s| s.contains("eligible for cleanup"));
+            if files == 0 {
+                assert!(advice.is_none());
+            } else {
+                assert!(
+                    advice
+                        .unwrap()
+                        .contains(&format!("{} B · {files} file", files * 4))
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn only_a_successful_restore_invalidates_an_existing_measurement() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lib = Library::open(tmp.path()).unwrap();
+    let mut backup = backup::State {
+        busy: true,
+        storage: State::Ready(Reading {
+            request: Arc::new(lib.clone()),
+            report: Some(Arc::new(ProfileStorage::default())),
+            measured_at: chrono::Local::now(),
+        }),
+        ..Default::default()
+    };
+    let _ = backup.update(
+        Action::Imported(Err("Read error".into())),
+        Some(lib.clone()),
+        false,
+    );
+    assert!(!backup.busy);
+    assert_eq!(backup.error.as_deref(), Some("Read error"));
+    assert!(matches!(backup.storage, State::Ready(_)));
+    backup.begin("Importing backup…");
+    let restored = mercury_library::NativeRestoreReport {
+        sessions: 2,
+        recovery_directory: tmp.path().join("recovery"),
+    };
+    let _ = backup.update(Action::Imported(Ok(restored)), Some(lib), false);
+    assert!(!backup.busy && backup.error.is_none());
+    assert!(backup.result.unwrap().contains("Imported 2 conversations"));
+    assert!(matches!(backup.storage, State::Idle));
+}
