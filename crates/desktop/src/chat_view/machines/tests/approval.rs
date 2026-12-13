@@ -377,7 +377,7 @@ async fn a_late_policy_reply_cannot_cross_a_changed_session_or_detached_view() {
     let mut remote = Fixture::new().await;
     let conn = saved(&mut app, &remote.addr, "Office");
     conn.connect().await.unwrap();
-    for change in ["session", "epoch", "unready"] {
+    for change in ["session", "epoch", "unready", "connection"] {
         select(&mut app, &conn, &row.id, info(&row.id, "manual", true));
         let read = tokio::spawn(outputs(app.refresh_approval(false)));
         remote
@@ -390,9 +390,11 @@ async fn a_late_policy_reply_cannot_cross_a_changed_session_or_detached_view() {
         match change {
             "session" => app.chat.sid = Some("sibling".into()),
             "epoch" => app.run_id = app.run_id.wrapping_add(1),
+            "connection" => app.chat.connection = None,
             _ => app.chat.ready = false,
         }
         let _ = apply(&mut app, queued);
+        app.chat.connection = Some(conn.clone());
         app.chat.ready = true;
         app.chat.sid = Some(row.id.clone());
         assert_eq!(app.approval_mode(), "manual", "{change}");
@@ -402,6 +404,33 @@ async fn a_late_policy_reply_cannot_cross_a_changed_session_or_detached_view() {
     app.reset_gateway_connection();
     assert!(detach.is_cancelled());
     assert!(!app.chat.ready && app.chat.connection.is_none());
+    assert_eq!(app.approval_mode(), "unknown");
+    conn.close();
+}
+
+#[tokio::test]
+async fn a_pending_read_is_unique_and_dropping_the_owner_retires_even_an_unpolled_task() {
+    if !in_isolated_profile() {
+        return;
+    }
+    let (mut app, row) = local();
+    let mut remote = Fixture::new().await;
+    let conn = saved(&mut app, &remote.addr, "Office");
+    conn.connect().await.unwrap();
+    select(&mut app, &conn, &row.id, info(&row.id, "manual", true));
+
+    let first = app.refresh_approval(false);
+    assert_ne!(first.units(), 0);
+    assert_eq!(app.refresh_approval(false).units(), 0);
+
+    // A view can disappear between scheduling its read and polling the task.
+    app.chat.approval = Default::default();
+    let messages = tokio::select! {
+        result = outputs(first) => result,
+        _ = remote.incoming.recv() => panic!("a retired read reached the gateway"),
+    };
+    assert!(remote.incoming.try_recv().is_err());
+    let _ = apply(&mut app, messages);
     assert_eq!(app.approval_mode(), "unknown");
     conn.close();
 }
