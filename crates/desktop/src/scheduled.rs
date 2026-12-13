@@ -157,6 +157,14 @@ impl fmt::Display for CatchUp {
         })
     }
 }
+// Render localized choices while passing the original schedule and enum values.
+#[derive(Clone, PartialEq)]
+struct Choice(String);
+impl fmt::Display for Choice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(tr(&self.0))
+    }
+}
 struct Editor {
     id: Option<String>,
     draft: Draft,
@@ -611,14 +619,6 @@ impl Scheduled {
     /// Routines › New: the curated templates (cron/blueprint_catalog.py), then their blanks.
     fn templates_view(&self) -> Element<'_, Action> {
         use super::routines::TEMPLATES;
-        // Render localized choices while passing the original schedule and enum values.
-        #[derive(Clone, PartialEq)]
-        struct Choice(String);
-        impl std::fmt::Display for Choice {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str(tr(&self.0))
-            }
-        }
         if let Some((i, values)) = &self.template && let Some(t) = TEMPLATES.get(*i) {
             let mut form = column![text(tr(&t.title)).size(15).font(semibold()), text(tr(&t.description)).size(12).style(muted)].spacing(10);
             for slot in t.slots.iter().filter(|s| s.name != "deliver") {
@@ -1266,6 +1266,29 @@ mod trigger_tests {
 
     fn config() -> Config {
         Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() }
+    }
+
+    #[test]
+    fn chinese_template_choices_keep_schedule_ids_when_opening_the_editor() {
+        use crate::i18n::{Language, activate};
+        let i = crate::routines::TEMPLATES.iter().position(|t| t.key == "custom-reminder").unwrap();
+        activate(Some(Language::Traditional));
+        let mut scheduled = Scheduled::new();
+        let _ = scheduled.update(Action::TemplatePick(i), config());
+        let labels = crate::interaction_tests::element_texts(scheduled.templates_view().map(crate::Message::Scheduled));
+        assert!(labels.iter().any(|s| s == "本機時間，24 小時制，例如 08:00"));
+        let days = Choice("weekdays".into());
+        assert_eq!(days.to_string(), "工作日");
+        for (key, value) in [("recurrence", days.0), ("time", "09:00".into()), ("what", "Review 週報".into())] {
+            let _ = scheduled.update(Action::TemplateSlot(key.into(), value), config());
+        }
+        let _ = scheduled.update(Action::TemplateUse, config());
+        let editor = scheduled.editor.as_ref().unwrap();
+        assert_eq!(editor.draft.name, "自訂提醒");
+        assert_eq!(editor.draft.schedule, "0 9 * * 1-5");
+        assert_eq!(editor.frequency, Frequency::Weekdays);
+        assert!(editor.draft.prompt.contains("Review 週報"));
+        activate(None);
     }
 
     async fn apply(scheduled: &mut Scheduled, action: Action) {

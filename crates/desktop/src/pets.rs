@@ -342,11 +342,22 @@ mod tests {
         let folder = dir(root.path()).join(&slug);
         std::fs::create_dir_all(&folder).unwrap();
         assert_eq!(pet_name(root.path(), &slug), "pet");
-        for name in ["小狐狸", "小龍"] {
+        for (name, expected) in [
+            ("小狐狸", "小狐狸"), (" 小龍 ", "小龍"), ("  ", "pet"), ("小\n龍", "pet"),
+            ("一二三四五六七八九", "一二三四五六七…"),
+        ] {
             let data = serde_json::json!({"displayName": name});
             std::fs::write(folder.join("pet.json"), data.to_string()).unwrap();
-            assert_eq!(pet_name(root.path(), &slug), name);
+            assert_eq!(pet_name(root.path(), &slug), expected);
         }
+        let path = folder.join("pet.json");
+        let json = r#"{"displayName":"小龍"}"#;
+        let mut data = " ".repeat(256 * 1024 - json.len()) + json;
+        std::fs::write(&path, &data).unwrap();
+        assert_eq!(pet_name(root.path(), &slug), "小龍");
+        data.push(' ');
+        std::fs::write(&path, &data).unwrap();
+        assert_eq!(pet_name(root.path(), &slug), "pet");
     }
 
     fn rgba(handle: &image::Handle) -> &[u8] {
@@ -492,8 +503,13 @@ mod gallery_tests {
     fn opening_the_gallery_schedules_its_load_and_enter_keeps_the_current_generation() {
         crate::interaction_tests::isolated_ui_test(|| {
             let (mut app, _boot) = Mercury::new();
+            let folder = dir(app.library.as_ref().unwrap().root()).join("pet-123456");
+            std::fs::create_dir_all(&folder).unwrap();
+            ::image::RgbaImage::new(FRAME_W, FRAME_H).save(folder.join("sprite.png")).unwrap();
+            std::fs::write(folder.join("pet.json"), r#"{"displayName":"小龍"}"#).unwrap();
             let fetch = app.update(Message::Navigate(crate::Screen::Pets));
             assert!(app.pets.loading && fetch.units() > 0);
+            assert_eq!(app.pets.thumbs["pet-123456"].1, "小龍");
             app.pets.hatchery.concept = "a fox".into();
             app.pets.hatchery.busy = Some("Hatching".into());
             let run = app.pets.hatchery.run;

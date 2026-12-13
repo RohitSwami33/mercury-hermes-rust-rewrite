@@ -94,6 +94,11 @@ pub(super) struct State {
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Choice(&'static str, &'static str);
+impl Choice {
+    fn selected(options: &[Self], id: &str) -> Option<Self> {
+        options.iter().find(|choice| choice.0 == id).copied()
+    }
+}
 impl std::fmt::Display for Choice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(tr(self.1)) }
 }
@@ -558,7 +563,7 @@ fn switchboard_route_row(app: &Mercury, slot: ModelSlot) -> Element<'_, Message>
         controls = controls.push(model);
         if slot != ModelSlot::Embedding && !slot.is_decision() {
             let choices = ["Default", "none", "minimal", "low", "medium", "high", "xhigh", "max"].map(|id| Choice(id, id));
-            let selected = choices.iter().find(|choice| choice.0 == route.reasoning_effort.as_deref().unwrap_or("Default")).copied();
+            let selected = Choice::selected(&choices, route.reasoning_effort.as_deref().unwrap_or("Default"));
             let reasoning = pick_list(choices, selected, move |value| {
                 Message::ProfileSetting(Action::SwitchboardReasoning(slot, value.0.into()))
             }).text_size(11).width(90);
@@ -598,7 +603,7 @@ fn switchboard_rows(app: &Mercury) -> Vec<Element<'_, Message>> {
         state.switchboard_normalization.clone()
     };
     let options = [Choice("None", "None"), Choice("L2", "L2")];
-    let selected = options.iter().find(|choice| choice.0 == normalization).copied();
+    let selected = Choice::selected(&options, &normalization);
     let norm = pick_list(options, selected, |value| {
         Message::ProfileSetting(Action::SwitchboardNormalization(value.0.into()))
     }).text_size(11).width(90);
@@ -632,7 +637,7 @@ pub(super) fn view(app:&Mercury,page:View)->Element<'_,Message>{
     let mut rows=Vec::new();
     if page == View::Safety {
         let modes = super::statusbar::APPROVAL_MODES.map(|(id, label, _)| Choice(id, label));
-        let selected = modes.iter().find(|mode| mode.0 == state.saved.approval_mode).copied();
+        let selected = Choice::selected(&modes, &state.saved.approval_mode);
         let selector = pick_list(modes, selected,
             |mode| Message::Statusbar(super::statusbar::Action::SetApproval(mode.0)))
             .width(165).text_size(13).padding([7, 10]);
@@ -751,6 +756,23 @@ fn selected_workspace_stages_the_default_directory() {
 #[cfg(test)]
 mod switchboard_tests {
     use super::effective_route;
+
+    #[test]
+    fn profile_choices_select_by_id_and_display_the_active_language() {
+        use super::Choice;
+        use crate::i18n::{Language, activate};
+
+        let modes = crate::statusbar::APPROVAL_MODES.map(|(id, label, _)| Choice(id, label));
+        let selected = Choice::selected(&modes, "smart").unwrap();
+        for (lang, label) in [(Language::Simplified, "智能"), (Language::Traditional, "智慧")] {
+            activate(Some(lang));
+            assert_eq!(selected.to_string(), label);
+            assert_eq!(selected.0, "smart");
+            assert!(Choice::selected(&modes, label).is_none());
+        }
+        activate(None);
+        assert_eq!(selected.to_string(), "Smart");
+    }
 
     #[cfg(feature = "reliquary")]
     #[test]

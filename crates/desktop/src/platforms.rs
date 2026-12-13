@@ -104,6 +104,9 @@ impl State {
         if field.secret { self.secrets.get(platform).is_some_and(|s| s.contains(&field.name)) }
         else { self.saved.values.get(platform).and_then(|m| m.get(&field.name)).is_some_and(|v| !v.trim().is_empty()) }
     }
+    fn placeholder<'a>(&self, platform: &str, field: &'a Field) -> &'a str {
+        if field.secret && self.has_value(platform, field) { tr("Saved · paste to replace") } else { tr(&field.label) }
+    }
     fn enabled(&self, platform: &Platform) -> bool {
         platform.notice.is_none() && self.saved.enabled.contains(&platform.id)
     }
@@ -214,7 +217,7 @@ pub(super) fn detail<'a>(state: &'a State, dark: bool) -> Element<'a, Message> {
         for field in fields {
             let saved = state.saved.values.get(&platform.id).and_then(|m| m.get(&field.name)).cloned().unwrap_or_default();
             let value = state.draft.get(&field.name).cloned().unwrap_or(if field.secret { String::new() } else { saved });
-            let placeholder = if field.secret && state.has_value(&platform.id, field) { tr("Saved · paste to replace") } else { tr(&field.label) };
+            let placeholder = state.placeholder(&platform.id, field);
             let name = field.name.clone();
             let mut input = text_input(placeholder, &value).size(13).padding([7, 10]).on_input(move |v| Message::Platform(Action::Field(name.clone(), v)));
             if field.secret { input = input.secure(true); }
@@ -297,6 +300,29 @@ mod tests {
                 assert!(!state.enabled(platform));
             }
         }
+        activate(None);
+    }
+
+    #[test]
+    fn chinese_channel_fields_mark_only_saved_secrets_and_show_distinct_help_once() {
+        use crate::i18n::{Language, activate};
+        activate(Some(Language::Simplified));
+        let mut state = State::default();
+        for query in [" sms ", "短信", "SMS (Twilio)"] {
+            assert_eq!(rail_rows(&state, query, crate::ui::palette(false)).len(), 1);
+        }
+        state.update(Action::Select("sms".into()));
+        let sms = state.platform().unwrap();
+        let token = sms.fields.iter().find(|f| f.name == "TWILIO_AUTH_TOKEN").unwrap();
+        let account = sms.fields.iter().find(|f| f.name == "TWILIO_ACCOUNT_SID").unwrap();
+        assert_eq!(state.placeholder("sms", token), "Twilio 身份验证令牌");
+        state.secrets.entry("sms".into()).or_default().insert(token.name.clone());
+        state.saved.values.entry("sms".into()).or_default().insert(account.name.clone(), "abc".into());
+        assert_eq!(state.placeholder("sms", token), "已保存 · 粘贴以替换");
+        assert_eq!(state.placeholder("sms", account), "Twilio 账户 SID");
+        let labels = crate::interaction_tests::element_texts(detail(&state, false).map(crate::Message::Messaging));
+        assert_eq!(labels.iter().filter(|s| *s == "Twilio 账户 SID").count(), 1);
+        assert!(labels.iter().any(|s| s == "Twilio 电话号码（支持短信，E.164 格式）"));
         activate(None);
     }
 

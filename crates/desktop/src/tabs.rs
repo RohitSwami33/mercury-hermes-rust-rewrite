@@ -164,6 +164,8 @@ mod tests {
     fn wide_tab_titles_and_truncation_preserve_whole_graphemes() {
         use crate::ui::short;
         let width = |title: &str| tab_width(&Tab { id: String::new(), title: title.into(), draft: false });
+        assert_eq!(width("中"), 112.);
+        assert!(width("中文標題") > width("中"));
         assert_eq!(width("中文標題"), width("12345678"));
         assert_eq!(width("abcdef👩‍💻"), width("12345678"));
         assert_eq!(short("中文標題", 8), "中文標題");
@@ -172,6 +174,17 @@ mod tests {
         assert_eq!(short("x中文", 3), "x…");
         assert_eq!(short("中文", 0), "");
         assert_eq!(short("Hello", 4), "Hel…");
+    }
+
+    #[test]
+    fn draft_tabs_measure_the_localized_label() {
+        use crate::i18n::{Language, activate};
+        let draft = Tab { id: String::new(), title: String::new(), draft: true };
+        for (language, label) in [(Language::Simplified, "新建会话"), (Language::Traditional, "新增工作階段")] {
+            activate(Some(language));
+            let named = Tab { id: String::new(), title: label.into(), draft: false };
+            assert_eq!(tab_width(&draft), tab_width(&named));
+        }
     }
 
     #[test]

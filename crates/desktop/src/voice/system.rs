@@ -253,6 +253,21 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn espeak_lists_the_system_default_and_installed_voice_locales() {
+        activate(Some(Language::Simplified));
+        let installed = voices();
+        if program().is_some() {
+            assert_eq!(installed[0].name, "系统语音");
+            assert!(installed[0].id.is_empty() && installed[0].locale.is_empty());
+            assert!(installed.iter().any(|v| !v.id.is_empty() && !v.locale.is_empty()));
+        } else {
+            assert!(installed.is_empty());
+        }
+        activate(None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn espeak_sends_only_voice_and_speed_as_options() {
         let message = "你好，水星！ -v en";
         for (voice, expected) in [

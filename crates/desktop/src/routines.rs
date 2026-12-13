@@ -14,7 +14,6 @@ pub(super) struct Template { #[cfg_attr(not(test), allow(dead_code))] pub key: S
 
 pub(super) static TEMPLATES: LazyLock<Vec<Template>> = LazyLock::new(|| serde_json::from_slice(include_bytes!("../assets/routine-templates.json")).unwrap_or_default());
 
-/// The values a template starts with.
 /// The catalog's own categories first, in this order; any other follows by name.
 const CATEGORY_ORDER: [&str; 4] = ["daily", "weekly", "email", "general"];
 
@@ -44,11 +43,12 @@ pub(super) fn groups(templates: &[Template], query: &str) -> Vec<(String, Vec<us
     groups
 }
 
+fn slot_default(slot: &Slot) -> &str {
+    if slot.kind == "text" { tr(&slot.default) } else { &slot.default }
+}
+
 pub(super) fn defaults(t: &Template) -> BTreeMap<String, String> {
-    t.slots.iter().map(|s| {
-        let value = if s.kind == "text" { tr(&s.default) } else { &s.default };
-        (s.name.clone(), value.to_owned())
-    }).collect()
+    t.slots.iter().map(|s| (s.name.clone(), slot_default(s).to_owned())).collect()
 }
 
 fn day_number(day: &str) -> Option<&'static str> {
@@ -81,7 +81,8 @@ pub(super) fn fill(t: &Template, values: &BTreeMap<String, String>) -> Result<(S
     let mut prompt = t.prompt.clone();
     let mut answers = Vec::new();
     for slot in &t.slots {
-        let value = values.get(&slot.name).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()).unwrap_or_else(|| slot.default.clone());
+        let value = values.get(&slot.name).map(|v| v.trim()).filter(|v| !v.is_empty())
+            .unwrap_or_else(|| slot_default(slot)).to_owned();
         match slot.kind.as_str() {
             "time" => {
                 let (h, m) = value.split_once(':').ok_or(crate::tr_format!("{}: use HH:MM", "{}：请使用 HH:MM 格式", "{}：請使用 HH:MM 格式", tr(&slot.label)))?;
@@ -152,14 +153,37 @@ mod tests {
         use crate::i18n::{Language, activate};
         let template = TEMPLATES.iter().find(|t| t.key == "weekly-review").unwrap();
         let reminder = TEMPLATES.iter().find(|t| t.key == "custom-reminder").unwrap();
-        for (language, query) in [(Language::Simplified, "早间简报"), (Language::Traditional, "早間簡報")] {
+        for (language, query, text) in [
+            (Language::Simplified, "早间简报", "休息一下，伸展身体"),
+            (Language::Traditional, "早間簡報", "休息一下，伸展身體"),
+        ] {
             activate(Some(language));
             assert_eq!(groups(&TEMPLATES, query), groups(&TEMPLATES, "morning briefing"));
             assert!(!groups(&TEMPLATES, query).is_empty());
             assert_eq!(fill(template, &defaults(template)).unwrap().1, "0 18 * * 0");
             let mut values = defaults(reminder);
+            assert_eq!(values["what"], text);
+            assert_eq!(values["recurrence"], "everyday");
+            assert!(fill(reminder, &values).unwrap().2.contains(text));
+            values.insert("what".into(), "　".into());
+            assert!(fill(reminder, &values).unwrap().2.contains(text));
             values.insert("what".into(), "Save {time} 週五见".into());
             assert!(fill(reminder, &values).unwrap().2.contains("Save {time} 週五见"));
+        }
+        activate(None);
+    }
+
+    #[test]
+    fn localized_time_validation_accepts_the_last_minute_and_rejects_each_overflow() {
+        use crate::i18n::{Language, activate};
+        let template = TEMPLATES.iter().find(|t| t.key == "news-digest").unwrap();
+        let mut values = defaults(template);
+        values.insert("time".into(), "23:59".into());
+        activate(Some(Language::Traditional));
+        assert_eq!(fill(template, &values).unwrap().1, "59 23 * * 1-5");
+        for time in ["24:00", "00:60"] {
+            values.insert("time".into(), time.into());
+            assert_eq!(fill(template, &values).unwrap_err(), "幾點？：請使用 24 小時制");
         }
         activate(None);
     }

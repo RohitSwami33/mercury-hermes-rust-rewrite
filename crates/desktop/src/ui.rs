@@ -1448,6 +1448,40 @@ mod composer_focus_tests {
     }
 
     #[test]
+    fn only_the_focused_composer_handles_ime_commit_and_enter() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            use iced::advanced::{clipboard, input_method, mouse, renderer::Headless, widget::operation::focusable};
+            use iced::keyboard::{Key, key::{Code, Named, Physical}};
+            use iced_runtime::{UserInterface, user_interface::Cache};
+
+            let (app, _boot) = Mercury::new();
+            let mut renderer = iced::futures::executor::block_on(
+                iced::Renderer::new(appearance::UI_FONT, 14.into(), Some("tiny-skia"))
+            ).unwrap();
+            let mut ui = UserInterface::build(app.composer_view(), iced::Size::new(900., 180.), Cache::new(), &mut renderer);
+            let events = [
+                iced::Event::InputMethod(input_method::Event::Commit("中文".into())),
+                iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: Key::Named(Named::Enter), modified_key: Key::Named(Named::Enter),
+                    physical_key: Physical::Code(Code::Enter), location: keyboard::Location::Standard,
+                    modifiers: keyboard::Modifiers::empty(), text: None, repeat: false,
+                }),
+            ];
+            for focused in [false, true] {
+                if focused {
+                    ui.operate(&renderer, &mut focusable::focus(iced::advanced::widget::Id::new(COMPOSER_ID)));
+                }
+                let mut messages = Vec::new();
+                let _ = ui.update(&events, mouse::Cursor::Unavailable, &mut renderer, &mut clipboard::Null, &mut messages);
+                assert_eq!(messages.iter().any(|m| matches!(m, Message::Send)), focused);
+                assert_eq!(messages.iter().any(|m| matches!(m,
+                    Message::Edit(text_editor::Action::Edit(text_editor::Edit::Paste(value))) if value.as_str() == "中文"
+                )), focused);
+            }
+        });
+    }
+
+    #[test]
     fn opening_and_closing_the_composer_menu_keeps_keyboard_focus() {
         crate::interaction_tests::isolated_ui_test(|| {
             let (mut app, _boot) = Mercury::new();

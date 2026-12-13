@@ -88,6 +88,8 @@ For Chinese captures, start with a separate empty `MERCURY_DATA_DIR` for each sc
 
 Keep the [Chinese catalog](../crates/desktop/assets/zh.json) sorted by exact English key. Each row contains English, Simplified Chinese and Traditional Chinese in that order. Use `tr` for application labels and `tr_format!` for formatted text. Keep data and command IDs separate from their display labels. Run `cargo test --locked -p mercury-desktop --lib i18n::` to check lookup, ordering, both translations and preference recovery.
 
+Run `python3 scripts/check-zh-catalog.py` to check literal lookups and format arguments against both scripts. For PR #470 only, lint runs this check and compares Rust tokens outside translation wrappers before selecting mutations. Changes to conditions, arguments and other behavior remain eligible. Native speech cases run on their target OS. Linux runs the shared cases with CJK fonts and eSpeak installed. This PR can use up to 24 jobs per platform. Other PRs retain the default mutation workflow.
+
 Run the desktop with a disposable profile and a test provider. Follow [the first-chat guide](first-chat.md) and capture the welcome screen, a chat reply, a pending tool approval, and **Settings → Keyboard Shortcuts**. Use a scratch workspace for the approval example. Replace the matching PNGs in [the documentation assets](../assets/docs) after checking that the captures show no credentials or personal data.
 
 ## Publish and verify a package

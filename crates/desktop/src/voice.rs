@@ -1090,9 +1090,8 @@ mod mac {
                 synth: unsafe { AVSpeechSynthesizer::new() },
             }
         }
-        pub fn speak(&self, text: &str, voice_id: &str, speed: f32) -> Result<(), String> {
+        fn utterance(text: &str, voice_id: &str, speed: f32) -> Result<Retained<AVSpeechUtterance>, String> {
             unsafe {
-                self.stop();
                 if text.trim().is_empty() {
                     return Err(crate::i18n::tr("This message has no text to read.").into());
                 }
@@ -1106,9 +1105,14 @@ mod mac {
                     utterance.setVoice(Some(&voice));
                 }
                 utterance.setRate((0.5 * speed).clamp(0.1, 1.0));
-                self.synth.speakUtterance(&utterance);
-                Ok(())
+                Ok(utterance)
             }
+        }
+        pub fn speak(&self, text: &str, voice_id: &str, speed: f32) -> Result<(), String> {
+            self.stop();
+            let utterance = Self::utterance(text, voice_id, speed)?;
+            unsafe { self.synth.speakUtterance(&utterance) };
+            Ok(())
         }
         pub fn speaking(&self) -> bool {
             unsafe { self.synth.isSpeaking() }
@@ -1124,6 +1128,26 @@ mod mac {
         fn drop(&mut self) {
             self.stop();
         }
+    }
+
+    #[test]
+    fn mac_speech_retains_voice_locale_text_and_rate_without_playback() {
+        crate::i18n::activate(Some(crate::i18n::Language::Traditional));
+        let installed = voices();
+        assert_eq!(installed[0].name, "系統語音");
+        assert!(installed[0].id.is_empty() && installed[0].locale.is_empty());
+        let message = "早安，水星！";
+        let utterance = Output::utterance(message, "", 0.5).unwrap();
+        assert_eq!(unsafe { utterance.speechString() }.to_string(), message);
+        assert_eq!(unsafe { utterance.rate() }, 0.25);
+        assert!(Output::utterance(message, "missing-fixture", 1.0).is_err());
+        if let Some(voice) = installed.get(1) {
+            let utterance = Output::utterance(message, &voice.id, 1.0).unwrap();
+            let selected = unsafe { utterance.voice() }.unwrap();
+            assert_eq!(unsafe { selected.identifier() }.to_string(), voice.id);
+            assert_eq!(unsafe { selected.language() }.to_string(), voice.locale);
+        }
+        crate::i18n::activate(None);
     }
 }
 
