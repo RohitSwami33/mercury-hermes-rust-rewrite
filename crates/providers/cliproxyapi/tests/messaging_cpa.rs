@@ -45,9 +45,17 @@ impl Proxy {
         let probes = Arc::new(AtomicUsize::new(0));
         let list_count = listings.clone();
         let probe_count = probes.clone();
+        // One credential per installed proxy: the status cache keys listings
+        // by (endpoint, credential), and an ephemeral port reused by a later
+        // test in this process would otherwise serve the earlier test's
+        // cached listing without touching this proxy's counters.
+        static PROXY_KEYS: AtomicUsize = AtomicUsize::new(0);
+        let key = format!("fixture-management-key-{}-{}", std::process::id(), PROXY_KEYS.fetch_add(1, Ordering::SeqCst));
+        let list_key = key.clone();
+        let probe_key = key.clone();
         let app = Router::new()
             .route("/v8/management/credentials", get(move |headers: HeaderMap| {
-                assert_eq!(headers[AUTHORIZATION], "Bearer fixture-management-key");
+                assert_eq!(headers[AUTHORIZATION], format!("Bearer {list_key}"));
                 list_count.fetch_add(1, Ordering::SeqCst);
                 async {
                     Json(json!({"files":[{
@@ -57,7 +65,7 @@ impl Proxy {
                 }
             }))
             .route("/v8/management/requests/api-call", post(move |headers: HeaderMap, Json(body): Json<Value>| {
-                assert_eq!(headers[AUTHORIZATION], "Bearer fixture-management-key");
+                assert_eq!(headers[AUTHORIZATION], format!("Bearer {probe_key}"));
                 assert_eq!(body["auth_index"], "private-fixture-index");
                 probe_count.fetch_add(1, Ordering::SeqCst);
                 async {
@@ -71,7 +79,7 @@ impl Proxy {
         let address = listener.local_addr().unwrap();
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let mut options = CliproxyApiOptions::default();
-        options.management_api_key = "fixture-management-key".into();
+        options.management_api_key = key;
         EndpointStore::open(&profile.join("providers"))
             .unwrap()
             .save(

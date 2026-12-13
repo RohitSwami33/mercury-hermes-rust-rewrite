@@ -90,7 +90,10 @@ async fn small_verbs_paste_collapse_spills_file_and_refuses_empty() {
     let spilled = call("paste.collapse", json!({"text": "a\nb\nc"})).await.unwrap();
     assert_eq!(spilled["lines"], 3);
     let path = spilled["path"].as_str().unwrap();
-    assert!(path.contains("/pastes/paste_"), "{path}");
+    // Path components, not separators: Windows joins with backslashes.
+    let spilled_path = std::path::Path::new(path);
+    assert_eq!(spilled_path.parent().and_then(|parent| parent.file_name()).map(|name| name.to_string_lossy().into_owned()), Some("pastes".to_owned()), "{path}");
+    assert!(spilled_path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("paste_")), "{path}");
     assert_eq!(fs::read_to_string(path).unwrap(), "a\nb\nc");
     assert!(spilled["placeholder"].as_str().unwrap().contains("[Pasted text #"), "{}", spilled["placeholder"]);
     assert!(spilled["placeholder"].as_str().unwrap().contains("3 lines"), "{}", spilled["placeholder"]);

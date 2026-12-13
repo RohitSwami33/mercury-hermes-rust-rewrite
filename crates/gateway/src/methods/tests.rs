@@ -248,7 +248,7 @@ async fn session_control_drives_the_goal_lifecycle_and_it_survives_a_restart() {
 
     // Kept validation: blank text and a zero index never reach the state.
     let blank = call("session.control", json!({"session_id":sid,"action":"subgoal.add","args":{"text":"  "}})).await.unwrap_err();
-    assert_eq!(blank.code, -32602);
+    assert_eq!(blank.code, 4004);
     let zero = call("session.control", json!({"session_id":sid,"action":"subgoal.remove","args":{"index":0}})).await.unwrap_err();
     assert_eq!(zero.code, 4004);
     let bounds = call("session.control", json!({"session_id":sid,"action":"subgoal.remove","args":{"index":99}})).await.unwrap_err();
@@ -1104,6 +1104,7 @@ async fn every_advertised_method_answers_in_its_published_shape() {
         "cron.cancel", "cron.recover", "cron.status", "cron.submit", "kanban.run",
         "image.attach", "image.attach_bytes", "image.detach",
         "worker.register", "worker.adopt", "worker.persist",
+        "input.detect_drop", "paste.collapse",
         "onboarding.set_run", "onboarding.skip",
         "bot_relay.cancel", "bot_relay.deliver", "bot_relay.reply", "bot_relay.settle",
         "config.get", "config.set", "tools.configure", "mcp.servers.test",
