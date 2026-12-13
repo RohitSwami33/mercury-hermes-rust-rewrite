@@ -276,3 +276,201 @@ async fn image_attach_bytes_submit_consumes_and_detach_drops_and_path_needs_loca
     gateway.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+async fn small_verbs_input_detect_drop_stages_image_and_file_text() {
+    let png = |width: u32, height: u32| {
+        let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+        data.extend_from_slice(&13u32.to_be_bytes());
+        data.extend_from_slice(b"IHDR");
+        data.extend_from_slice(&width.to_be_bytes());
+        data.extend_from_slice(&height.to_be_bytes());
+        data
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    let local = peer(true);
+    let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &local).await;
+
+    let folder = tempfile::tempdir().unwrap();
+    let sid = call("session.create", json!({"title": "Drops", "cwd": folder.path()})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+    call("session.resume", json!({"session_id": sid})).await.unwrap();
+
+    let shot = folder.path().join("shot.png");
+    fs::write(&shot, png(3, 2)).unwrap();
+    let dropped = call("input.detect_drop", json!({"session_id": sid, "text": shot})).await.unwrap();
+    assert_eq!(dropped["matched"], true);
+    assert_eq!(dropped["is_image"], true);
+    assert_eq!(dropped["name"], "shot.png");
+    assert_eq!(dropped["width"], 3);
+    assert_eq!(dropped["height"], 2);
+    assert_eq!(dropped["count"], 1);
+    assert_eq!(dropped["text"], "[User attached image: shot.png]");
+    assert_ne!(dropped["path"], shot.display().to_string(), "image drops stage a snapshot like image.attach");
+    let again = call("input.detect_drop", json!({"session_id": sid, "text": shot})).await.unwrap();
+    assert_eq!(again["count"], 1, "the same dropped image stages once");
+
+    let note = folder.path().join("note.txt");
+    fs::write(&note, "hello").unwrap();
+    let canonical = fs::canonicalize(&note).unwrap();
+    let file = call("input.detect_drop", json!({"session_id": sid, "text": format!("{} please read", note.display())})).await.unwrap();
+    assert_eq!(file["matched"], true);
+    assert_eq!(file["is_image"], false);
+    assert_eq!(file["path"], canonical.display().to_string());
+    assert_eq!(file["name"], "note.txt");
+    assert_eq!(file["text"], format!("[User attached file: {}]\nplease read", canonical.display()));
+    // Relative drops resolve against the session cwd.
+    let relative = call("input.detect_drop", json!({"session_id": sid, "text": "./note.txt"})).await.unwrap();
+    assert_eq!(relative["path"], canonical.display().to_string());
+
+    for text in ["hello there", "/definitely/not/here.png", "", "   "] {
+        let plain = call("input.detect_drop", json!({"session_id": sid, "text": text})).await.unwrap();
+        assert_eq!(plain, json!({"matched": false}), "{text:?}");
+    }
+    for params in [
+        json!({"session_id": sid, "text": 42}),
+        json!({"text": "x"}),
+        json!({"session_id": sid, "bogus": 1}),
+    ] {
+        let refused = call("input.detect_drop", params).await.unwrap_err();
+        assert_eq!(refused.code, -32602, "{refused:?}");
+    }
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn small_verbs_detect_drop_fence_refuses_member_before_any_probing() {
+    use reliquary_governance::{
+        Assignment, HostAction, MemberId, MembershipSource, Permission, PolicyChange, PolicyMutation,
+        RequestId, RoleDefinition, RoleId,
+    };
+    let png = |width: u32, height: u32| {
+        let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+        data.extend_from_slice(&13u32.to_be_bytes());
+        data.extend_from_slice(b"IHDR");
+        data.extend_from_slice(&width.to_be_bytes());
+        data.extend_from_slice(&height.to_be_bytes());
+        data
+    };
+    let home = tempfile::tempdir().unwrap();
+    fs::write(home.path().join("agent-settings.json"), r#"{"memory_provider":"off"}"#).unwrap();
+    let mut config = GatewayConfig::new(
+        home.path(),
+        Config {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            model: "fixture".into(),
+            api_key: "fixture".into(),
+            ..Default::default()
+        },
+    );
+    config.teams_plugin = Some(stock_plugins::TEST_TEAMS);
+    let gateway = Gateway::start(config).await.unwrap();
+    let shared = &gateway.shared;
+    let identity = auth::mercury::VerifiedIdentity {
+        issuer: "https://accounts.google.com".into(),
+        subject: "drop-member-fixture".into(),
+    };
+    let catalog = shared
+        .auth
+        .teams
+        .initialize(
+            &identity.issuer,
+            reliquary_governance::VerifiedIdentity::from_verified_claims(&identity.issuer, "owner-fixture"),
+        )
+        .unwrap();
+    let owner = catalog.trusted_recovery_actor().unwrap();
+    let scope = teams::general_scope(catalog.profile());
+    let assignment = Assignment { member: MemberId::new(), role: RoleId::new(), scope };
+    catalog
+        .apply(
+            &owner,
+            &PolicyMutation {
+                request_id: RequestId::new(),
+                expected_revision: catalog.revision().unwrap(),
+                changes: vec![
+                    PolicyChange::AddMember {
+                        member: assignment.member,
+                        source: MembershipSource::Teams,
+                        identity: identity.policy_binding(),
+                    },
+                    PolicyChange::CreateRole {
+                        role: assignment.role,
+                        definition: RoleDefinition {
+                            name: "Attach".into(),
+                            tier: 0,
+                            permissions: [
+                                Permission::Access,
+                                Permission::ViewSession,
+                                Permission::UseSession,
+                                Permission::Host(HostAction::new("mercury.attach_files").unwrap()),
+                            ].into(),
+                            scopes: [scope].into(),
+                        },
+                    },
+                    PolicyChange::AssignRole(assignment),
+                    PolicyChange::SetTeamsEnabled(true),
+                ],
+            },
+        )
+        .unwrap();
+    let actor = shared.auth.teams.admit(&identity.policy_binding()).unwrap();
+    let member = Peer {
+        id: new_id(),
+        events: Arc::default(),
+        stop: CancellationToken::new(),
+        canonical: true,
+        local_native: false,
+        provider_admin: false,
+        verified_identity: Some(auth::mercury::VerifiedLogin::fixture(identity)),
+        member: Some(actor),
+        principal: None,
+        allow_unattached: false,
+    };
+    let local = peer(true);
+    let folder = tempfile::tempdir().unwrap();
+    let sid = shared
+        .dispatch("session.create", &json!({"title":"Drops","cwd":folder.path()}), &local)
+        .await
+        .unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let live = shared.session(&sid).await.unwrap();
+    member.subscribe(&live, &sid);
+
+    // The member holds `attach_files`, but dispatch denies members this
+    // method outright (`member_session_effect`); the handler fence is
+    // the second layer grant and remote peers meet on their way in.
+    // Exercise it directly: it must refuse before any probing, for a
+    // text drop and an image drop alike, leaking neither existence
+    // nor path.
+    let note = folder.path().join("note.txt");
+    fs::write(&note, "hello").unwrap();
+    let shot = folder.path().join("shot.png");
+    fs::write(&shot, png(3, 2)).unwrap();
+    let dispatched = shared
+        .dispatch("input.detect_drop", &json!({"session_id": sid, "text": &note}), &member)
+        .await
+        .unwrap_err();
+    assert!(!dispatched.message.contains("note.txt"), "{}", dispatched.message);
+    for path in [&note, &shot] {
+        let refused = shared
+            .native_detect_drop(&json!({"session_id": sid, "text": path}), &member)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, 4403, "{refused:?}");
+        assert_eq!(refused.data["reason"], "permission_denied", "{refused:?}");
+        assert!(
+            refused.message.contains("private profile client"),
+            "{}",
+            refused.message
+        );
+        assert!(
+            !refused.message.contains("note.txt") && !refused.message.contains("shot.png"),
+            "{}",
+            refused.message
+        );
+    }
+    assert!(lock(&live.view).authority.staged.is_empty(), "a fenced drop stages nothing");
+    gateway.shutdown().await.unwrap();
+}
