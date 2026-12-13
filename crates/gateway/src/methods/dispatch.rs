@@ -428,6 +428,9 @@ impl Shared {
                 self.catalog_edit("catalog.session.delete", &json!({"session_id":id}), peer).await?;
                 Ok(json!({"deleted":id}))
             }
+            "session.foreign.list" => self.session_foreign_list(params).await,
+            "session.foreign.preview" => self.session_foreign_preview(params).await,
+            "session.foreign.import" => self.session_foreign_import(params).await,
             "session.prune" => self.prune_sessions(params, peer).await,
             "session.most_recent" => {
                 let sessions = blocking(move || library.sessions(None)).await?;

@@ -388,7 +388,20 @@ impl Library {
         request_key: Option<&str>,
         initialize: impl FnOnce(&SessionSummary, Option<&Path>) -> Result<()>,
     ) -> Result<SessionSummary> {
-        self.create_initialized(project_id, title, request_key, true, initialize)
+        self.create_initialized(project_id, title, request_key, true, None, initialize)
+    }
+
+    /// The session `create_background_session` derives for `request_key`, when
+    /// that session already exists. Lets an idempotent retry (e.g. `kanban.run`)
+    /// find its first attempt without creating a second conversation.
+    pub fn session_for_request_key(&self, request_key: &str) -> Option<SessionSummary> {
+        use std::fmt::Write as _;
+        let digest = ring::digest::digest(&ring::digest::SHA256, request_key.as_bytes());
+        let mut id = String::from("session-create-");
+        for byte in digest.as_ref() {
+            write!(&mut id, "{byte:02x}").unwrap();
+        }
+        self.session(&id).ok()
     }
 
     /// Create a durable, idempotent conversation for a background producer.
@@ -398,7 +411,28 @@ impl Library {
         request_key: &str,
         initialize: impl FnOnce(&SessionSummary) -> Result<()>,
     ) -> Result<SessionSummary> {
-        self.create_initialized(None, Some(title), Some(request_key), false, |summary, _| initialize(summary))
+        self.create_background_session_with_member_readable(title, request_key, true, initialize)
+    }
+
+    /// Like [`Library::create_background_session`], but the caller chooses
+    /// whether team members may read the session. `false` retains host
+    /// ownership (members are refused at the session-scope gate); the
+    /// default for every other create path stays member-readable.
+    pub fn create_background_session_with_member_readable(
+        &self,
+        title: &str,
+        request_key: &str,
+        member_readable: bool,
+        initialize: impl FnOnce(&SessionSummary) -> Result<()>,
+    ) -> Result<SessionSummary> {
+        self.create_initialized(
+            None,
+            Some(title),
+            Some(request_key),
+            false,
+            Some(member_readable),
+            |summary, _| initialize(summary),
+        )
     }
 
     /// Fork `source_id` into a new chat in the same project, copying its saved
@@ -517,6 +551,7 @@ impl Library {
         title: Option<&str>,
         request_key: Option<&str>,
         activate: bool,
+        member_readable: Option<bool>,
         initialize: impl FnOnce(&SessionSummary, Option<&Path>) -> Result<()>,
     ) -> Result<SessionSummary> {
         let default_project = if activate && project_id.is_none() { self.default_project()? } else { None };
@@ -535,13 +570,19 @@ impl Library {
                 return Ok(summary);
             }
             let mut record = self.new_record(project_id, title, SessionSource::Native);
+            if let Some(member_readable) = member_readable {
+                record.member_readable = Some(member_readable);
+            }
             if let Some(key) = request_key {
                 use std::fmt::Write;
                 let digest = ring::digest::digest(&ring::digest::SHA256,key.as_bytes());
                 let mut id = String::from("session-create-");
                 for byte in digest.as_ref() { write!(&mut id,"{byte:02x}")?; }
                 record.id = id;
-                if let Some(existing) = catalog.sessions.iter().find(|existing| existing.id==record.id) {
+                if let Some(existing) = catalog.sessions.iter_mut().find(|existing| existing.id==record.id) {
+                    if let Some(member_readable) = member_readable {
+                        existing.member_readable = Some(member_readable);
+                    }
                     let summary = self.summary(existing);
                     initialize(&summary, workspace.as_deref())?;
                     return Ok(summary);
