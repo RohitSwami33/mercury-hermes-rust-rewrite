@@ -8,7 +8,7 @@ Mercury users need to bring over their CPA configuration and confirm that model 
 
 ## Current parity inventory
 
-The local evidence below comes from the production Rust entry points exercised through fixtures, build checks, and packaged smoke tests. [Local acceptance results](#local-acceptance-results) identifies where a published CPA binary was also exercised. [Open plugin acceptance](#open-plugin-acceptance) tracks the remaining real CPA account and billing checks.
+The [local acceptance results](#local-acceptance-results) record a historical provider baseline. Current Rust fixtures cover the registered provider, synthetic accounts and loopback services. Signed-in vendor accounts and billing attribution remain [open acceptance checks](#open-plugin-acceptance). The [host checks](#mercury-release-and-gateway-acceptance) cover live messaging and the packaged macOS picker separately.
 
 | Capability | Implementation in the current worktree | Local evidence |
 | --- | --- | --- |
@@ -19,11 +19,11 @@ The local evidence below comes from the production Rust entry points exercised t
 | `/cpa` account health | `command.rs` and `status.rs` report pool and account health, recorded quota, cooldown, renewal, version, and management errors. | Fixtures verify alias and account scope, safe diagnostics, shared key rejection, and zero vendor calls for health. [Command scope] · [Status fixtures] · [Gateway fixtures] |
 | `/cpa quota` | `quota.rs` dispatches the six built-in adapter families and the CPA plugin quota family through the shared management and probe policy. | Rust fixtures and published CPA runs cover all seven families using synthetic accounts and a local dynamic quota plugin. [Quota requests] · [Quota decoding] · [Catalog fixtures] · [Status fixtures] |
 | Operator and channel commands | The optional launcher crate registers `/cpa`. The gateway owns admission, authorization, reply routing, and formatting. | Loaded-plugin fixtures cover the native owner, Telegram, Discord, Slack, and both WhatsApp transports. [Gateway launcher] · [Desktop launcher] · [Gateway fixtures] · [Messaging fixtures] |
-| Optional crate and packaging | The provider plugin depends on Mercury's engine; the launcher crate composes a host with the plugin and supplies the release binaries. The release scripts select those binaries. | Cargo's all-features inverse tree has no consumers. Windows and Ubuntu packages loaded the plugin. The stock hosts built without it. [Plugin manifest] · [Windows package] · [Linux package] |
+| Optional crate and packaging | The provider plugin depends on Mercury's engine; the launcher crate composes a host with the plugin and supplies the release binaries. The release scripts select those binaries. | The launcher is the only direct runtime consumer. The engine and desktop use the plugin in tests. Windows and Ubuntu packages loaded the plugin. The stock hosts built without it. [Plugin manifest] · [Windows package] · [Linux package] |
 
 ## Target architecture
 
-The dependency direction stays **`mercury-cliproxyapi-launcher` → `mercury-cliproxyapi-plugin` → Mercury** and **`mercury-cliproxyapi-launcher` → Mercury's gateway and desktop**. The plugin registers through the existing engine `ProviderCatalog` seam and does not depend on either host. The launcher's optional gateway and desktop binaries compose the host and plugin. No core or sibling adapter may import, link, or depend on the plugin crate through any Cargo feature, build dependency, or test dependency. Keep the launchers as the composition entry points. [Plugin manifest] · [Gateway launcher] · [Desktop launcher] · [Engine provider seam]
+The dependency direction stays **`mercury-cliproxyapi-launcher` → `mercury-cliproxyapi-plugin` → Mercury** and **`mercury-cliproxyapi-launcher` → Mercury's gateway and desktop**. The plugin registers through the existing engine `ProviderCatalog` seam and does not depend on either host. The launcher's optional gateway and desktop binaries compose the host and plugin. Core and sibling adapters keep the plugin out of normal and build dependencies. The [engine](../../engine/Cargo.toml) and [desktop](../../desktop/Cargo.toml) use it as a development dependency for integration tests. Keep the launchers as the composition entry points. [Plugin manifest] · [Gateway launcher] · [Desktop launcher] · [Engine provider seam]
 
 | Ownership | Current seam | Target responsibility |
 | --- | --- | --- |
@@ -138,7 +138,7 @@ The stock gateway and desktop remain independently buildable with all optional p
 
 ### Mercury release and gateway acceptance
 
-Mercury's release workflow packages and launches the desktop on Windows, Linux, and macOS. Run the graphical smoke checks against the packaged application. [Package workflow] · [Windows package] · [Linux package] · [macOS package]
+The release workflow launches the packaged desktop on Windows, Linux and macOS. A window smoke test alone leaves the following interactions unverified. [Package workflow] · [Windows package] · [Linux package] · [macOS package]
 
 | Host check | Prerequisite | Pass condition |
 | --- | --- | --- |
@@ -170,7 +170,7 @@ Use the plugin's existing `src/tests.rs`, owner and gateway tests, `tests/turn.r
 ## Plugin completion gates
 
 1. Pass the production-path fixtures using the workspace's runtime prerequisites. The targeted Rust check is `cargo test --locked -p mercury-cliproxyapi-plugin`. Follow it with `cargo check --locked -p mercury-cliproxyapi-launcher --features gateway,desktop` and `cargo test --locked --workspace --features mercury-cliproxyapi-launcher/gateway,mercury-cliproxyapi-launcher/desktop`.
-2. Run `cargo check --locked -p mercury-gateway -p mercury-desktop` and `cargo tree -i mercury-cliproxyapi-plugin --workspace --locked --all-features --edges normal,build,dev`. The inverse tree contains only the launcher crate. Exercise both launcher binaries and verify the standalone stock gateway starts. [Plugin manifest] · [Gateway launcher] · [Desktop launcher]
+2. Run `cargo check --locked -p mercury-gateway -p mercury-desktop` and `cargo tree -i mercury-cliproxyapi-plugin --workspace --locked --all-features --edges normal,build`. The launcher should be the only direct dependent. Include `dev` to see the engine and desktop test dependencies. Exercise both launcher binaries and verify the standalone stock gateway starts. [Plugin manifest] · [Gateway launcher] · [Desktop launcher]
 3. Record supported CPA release compatibility separately from mocks. Cover public grouping (4.1.1+), legacy health (5.0.0+), version and update hints (6.3.36+ and 6.5.42+), built-in live quota (management API from 6.6.63+, Devin from 7.3.2+), management grouping (6.7.26+), recorded quota (reference floors 7.2.142+, Devin 7.3.0+), the v8 route family (8.0.0+), plugin quota (8.0.25+) and plugin definitions (8.0.34+). Exercise a legacy v0 deployment and a current qualified v8 release. Record which optional fields each published binary supplies. [Python release compatibility] · [CPA body token substitution]
 4. Complete the live CPA account and billing scenarios below. Record the CPA version, scenario, and outcome with account secrets omitted.
 
@@ -184,7 +184,7 @@ Use the plugin's existing `src/tests.rs`, owner and gateway tests, `tests/turn.r
 
 ### Local acceptance results
 
-The stock-crate baseline in `feat/cliproxyapi-provider` over `2e0b25e` passed 686 workspace tests on Windows with 27 ignored and 694 tests on Ubuntu 24.04 with 26 ignored. All 50 targeted plugin tests passed on each platform. The loaded-plugin suites exercised the owner, Telegram, Discord, Slack, WhatsApp Cloud and WhatsApp Linked command paths through local fixtures. After an intermittent Ubuntu timeout, the Telegram gateway fixture waits for the mock transport to send both replies before checking their durable records. The gateway fixture passed on both platforms. The standalone gateway and desktop built and launched with the plugin omitted. Cargo's reverse dependency tree contains only `mercury-cliproxyapi-plugin`.
+The stock-crate baseline in `feat/cliproxyapi-provider` over `2e0b25e` passed 686 workspace tests on Windows with 27 ignored and 694 tests on Ubuntu 24.04 with 26 ignored. All 50 targeted plugin tests passed on each platform. The loaded-plugin suites exercised the owner, Telegram, Discord, Slack, WhatsApp Cloud and WhatsApp Linked command paths through local fixtures. After an intermittent Ubuntu timeout, the Telegram gateway fixture waits for the mock transport to send both replies before checking their durable records. The gateway fixture passed on both platforms. The standalone gateway and desktop built and launched with the plugin omitted.
 
 The Windows packager produced the portable ZIP and an unsigned installer. The installer passed integrity validation, and all 3,641 application files in each package matched the release staging directory. The desktop opened a responsive window from the installer payload. The gateway role served the plugin, and the Python worker loaded the bundled runtime from both packages. Both payloads reported the Devin version requirement and sent zero quota probes against a v7.3.1 management fixture. The ZIP contained all five locked dependency notices.
 

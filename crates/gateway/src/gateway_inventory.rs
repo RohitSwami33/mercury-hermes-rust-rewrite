@@ -77,6 +77,7 @@ fn reports<'a>(
     mercury: &Names<'a>,
 ) -> [(&'static str, String); 2] {
     let stock = regular | native;
+    let overlap = regular & native;
     let summary = format!(
         "Mercury declares **{}** static methods in the default build. **{}** match names in the pinned contract and **{}** fall outside its two lists.",
         mercury.len(),
@@ -89,6 +90,7 @@ fn reports<'a>(
     for (label, names) in [
         ("`methods`", regular),
         ("`x-canonical-methods`", native),
+        ("In both", &overlap),
         ("Either list", &stock),
     ] {
         write!(
@@ -101,10 +103,10 @@ fn reports<'a>(
         .unwrap();
     }
     let mut detail = format!(
-        "The stock contract lists **{}** regular and **{}** native methods. **{}** appear in both lists, giving **{}** unique names. {summary}\n\n| Regular namespace | In Mercury's static tables | Absent |\n| --- | --- | --- |",
+        "The stock contract lists **{}** regular and **{}** canonical methods. **{}** appear in both lists, giving **{}** unique names. {summary}\n\n| Regular namespace | In Mercury's static tables | Absent |\n| --- | --- | --- |",
         regular.len(),
         native.len(),
-        regular.intersection(native).count(),
+        overlap.len(),
         stock.len()
     );
     let mut groups: BTreeMap<&str, Names> = BTreeMap::new();
@@ -123,20 +125,20 @@ fn reports<'a>(
     }
     let native_only = native - regular;
     for (title, methods) in [
+        ("Canonical-only names present", &native_only & mercury),
+        ("Canonical-only names absent", &native_only - mercury),
         (
-            "Native-only names in Mercury's static tables",
-            display(native_only.intersection(mercury)),
-        ),
-        (
-            "Outstanding native-only names",
-            display(native_only.difference(mercury)),
-        ),
-        (
-            "Mercury methods outside the stock lists",
-            display(mercury.difference(&stock)),
+            "Mercury static names outside both stock lists",
+            mercury - &stock,
         ),
     ] {
-        write!(detail, "\n\n**{title}.** {methods}.").unwrap();
+        write!(
+            detail,
+            "\n\n**{title} ({}).** {}.",
+            methods.len(),
+            display(methods.iter())
+        )
+        .unwrap();
     }
     [
         ("API_PARITY_REPORT.md", counts),
@@ -208,8 +210,11 @@ fn overlap_counts_once_and_renames_change_the_detailed_report() {
     let [(_, counts), (_, detail)] = reports(&regular, &native, &registered);
     assert!(counts.contains("| `methods` | 2 | 1 | 1 |"));
     assert!(counts.contains("| `x-canonical-methods` | 3 | 2 | 1 |"));
+    assert!(counts.contains("| In both | 1 | 1 | 0 |"));
     assert!(counts.contains("| Either list | 4 | 2 | 2 |"));
     assert!(detail.contains("| a | `a.both` | `a.one` |"));
+    assert!(detail.contains("Canonical-only names present (1).** `b.two`"));
+    assert!(detail.contains("Canonical-only names absent (1).** `b.missing`"));
     assert!(!detail.contains("| b |"));
     for name in ["a.both", "b.two", "b.missing", "extra"] {
         assert_eq!(detail.matches(&format!("`{name}`")).count(), 1);
