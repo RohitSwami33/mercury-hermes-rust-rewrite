@@ -11,8 +11,12 @@ use iced::{
 };
 use std::{fmt, path::PathBuf, sync::Arc};
 
+mod storage;
+
 #[derive(Clone)]
 pub(super) enum Action {
+    MeasureStorage,
+    StorageMeasured(storage::Reading),
     ExportPath(String),
     SourcePath(String),
     BrowseExport,
@@ -29,6 +33,8 @@ pub(super) enum Action {
 impl fmt::Debug for Action {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::MeasureStorage => "MeasureStorage",
+            Self::StorageMeasured(_) => "StorageMeasured",
             Self::ExportPath(_) => "BackupDestination",
             Self::SourcePath(_) => "BackupSource",
             Self::BrowseExport => "ChooseBackupDestination",
@@ -47,6 +53,7 @@ impl fmt::Debug for Action {
 
 #[derive(Default)]
 pub(super) struct State {
+    storage: storage::State,
     export_path: String,
     source_path: String,
     busy: bool,
@@ -63,6 +70,8 @@ impl State {
         running: bool,
     ) -> Task<Action> {
         match action {
+            Action::MeasureStorage if !self.busy => return self.storage.measure(library),
+            Action::StorageMeasured(reading) => self.storage.accept(reading, library.as_ref()),
             Action::ExportPath(path) if !self.busy => {
                 self.export_path = path;
                 self.error = None;
@@ -216,6 +225,7 @@ impl State {
                 self.busy = false;
                 match result {
                     Ok(report) => {
+                        self.storage = storage::State::default();
                         self.plan = None;
                         self.result = Some(format!(
                             "Imported {} conversations as new copies. Recovery files: {}. Your current chat and workspace selection were retained.",
@@ -306,6 +316,9 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
         content = content.push(text(result).size(12).color(p.muted));
     }
     content=content.push(Space::new().height(12)).push(text("Native archive v1 (.mercury-native.json). This covers the files listed above; it is distinct from the upstream whole-profile backup and Hermes Cloud transfer formats.").size(11).color(p.muted));
+    content = content.push(Space::new().height(12)).push(
+        state.storage.view(app.library.as_ref(), app.dark, state.busy)
+    );
     scrollable(
         container(content)
             .padding(Padding {
