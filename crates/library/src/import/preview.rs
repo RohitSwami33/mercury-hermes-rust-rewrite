@@ -7,6 +7,8 @@
 //! every other input is checked for changes across the whole preview.
 use super::*;
 
+pub(super) mod messaging;
+
 const MAX_TEXT_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_ENTRIES: usize = 20_000;
 const ATTEMPTS: usize = 3;
@@ -95,7 +97,10 @@ pub fn preview_upstream_profile(root: &Path) -> Result<ImportPreview> {
         root.join("state.db").is_file() || root.join("config.yaml").is_file(),
         "This folder is not an upstream profile: it has neither state.db nor config.yaml"
     );
-    stable_read(|| profile_stamps(&root), || read_preview(&root))
+    stable_read(
+        || Ok((profile_stamps(&root)?, messaging::installed_dirs(&root))),
+        || read_preview(&root),
+    )
 }
 
 /// Runs `read` until the inputs `stamps` describes stay the same across it.
@@ -169,6 +174,7 @@ fn profile_stamps(root: &Path) -> Result<BTreeMap<PathBuf, Option<Stamp>>> {
         "projects.db-wal",
         "projects.db-journal",
         "config.yaml",
+        "gateway.json",
         ".env",
         "auth.json",
         "SOUL.md",
@@ -548,38 +554,10 @@ fn file_items(root: &Path) -> Result<Vec<PreviewItem>> {
             "Provider sign-ins are not transferred; sign in again in Mercury",
         ));
     }
-    for name in env_keys(&root.join(".env"))? {
-        let (disposition, reason) = match labs_platform(&name) {
-            Some(platform) => (Disposition::Skip, labs_reason(platform)),
-            None => (
-                Disposition::SignIn,
-                "The preview never reads secret values; add this secret to the Mercury profile"
-                    .into(),
-            ),
-        };
-        items.push(PreviewItem {
-            folders: vec![],
-            workspace: None,
-            kind: PreviewKind::Credential,
-            origin: format!("upstream:secret:{name}"),
-            label: name,
-            disposition,
-            destination: None,
-            reason,
-        });
-    }
-    for (key, platform) in configured_labs_platforms(root) {
-        items.push(PreviewItem {
-            folders: vec![],
-            workspace: None,
-            kind: PreviewKind::Settings,
-            origin: format!("upstream:platform:{key}"),
-            label: format!("platforms.{key}"),
-            disposition: Disposition::Skip,
-            destination: None,
-            reason: labs_reason(platform),
-        });
-    }
+    let config = read_small(&root.join("config.yaml"))?
+        .and_then(|bytes| serde_yaml::from_slice::<serde_yaml::Value>(&bytes).ok())
+        .unwrap_or_default();
+    items.extend(messaging::items(root, &config)?);
     for (kind, directory, reason) in [
         (PreviewKind::Memory, "memories", "Memory is copied as it is"),
         (
@@ -599,7 +577,7 @@ fn file_items(root: &Path) -> Result<Vec<PreviewItem>> {
             ));
         }
     }
-    let disabled = disabled_skills(root);
+    let disabled = disabled_skills(&config);
     for path in walk(&root.join("skills"), 4)? {
         if path.file_name().is_some_and(|name| name == "SKILL.md") {
             let skill = relative(root, path.parent().unwrap_or(root));
@@ -660,52 +638,9 @@ fn relative(root: &Path, path: &Path) -> String {
         .join("/")
 }
 
-/// Unsupported upstream Labs messaging integrations, by settings key and the
-/// prefix of their `.env` variables. Mercury has no adapter for them.
-const LABS_PLATFORMS: [(&str, &str, &str); 4] = [
-    ("dingtalk", "DINGTALK_", "DingTalk"),
-    ("wecom", "WECOM_", "WeCom"),
-    ("wecom_callback", "WECOM_CALLBACK_", "WeCom"),
-    ("yuanbao", "YUANBAO_", "Yuanbao"),
-];
-
-fn labs_platform(variable: &str) -> Option<&'static str> {
-    LABS_PLATFORMS
-        .iter()
-        .find(|(_, prefix, _)| variable.starts_with(prefix))
-        .map(|(_, _, label)| *label)
-}
-
-fn labs_reason(platform: &str) -> String {
-    format!(
-        "{platform} is an upstream Labs integration that Mercury does not support, so this stays behind and nothing connects to it"
-    )
-}
-
-/// The Labs integrations with their own section under `platforms` in config.yaml.
-fn configured_labs_platforms(root: &Path) -> Vec<(&'static str, &'static str)> {
-    let Some(config) = fs::read_to_string(root.join("config.yaml"))
-        .ok()
-        .and_then(|text| serde_yaml::from_str::<serde_yaml::Value>(&text).ok())
-    else {
-        return vec![];
-    };
-    LABS_PLATFORMS
-        .iter()
-        .filter(|(key, _, _)| !config["platforms"][*key].is_null())
-        .map(|(key, _, label)| (*key, *label))
-        .collect()
-}
-
 /// The stock profile accepts a list, a name or a stringified list under
 /// `skills.disabled`. Its built-in agent skill always stays enabled.
-fn disabled_skills(root: &Path) -> BTreeSet<String> {
-    let Some(config) = fs::read_to_string(root.join("config.yaml"))
-        .ok()
-        .and_then(|text| serde_yaml::from_str::<serde_yaml::Value>(&text).ok())
-    else {
-        return BTreeSet::new();
-    };
+fn disabled_skills(config: &serde_yaml::Value) -> BTreeSet<String> {
     let names = match &config["skills"]["disabled"] {
         serde_yaml::Value::Sequence(names) => names.clone(),
         serde_yaml::Value::String(text) if text.trim_start().starts_with('[') => {
@@ -779,27 +714,49 @@ fn read_small(path: &Path) -> Result<Option<Vec<u8>>> {
     Ok(Some(fs::read(path)?))
 }
 
-/// The variable names in a `.env` file. Values are dropped as soon as the line
-/// is split, so they never reach the preview.
-fn env_keys(path: &Path) -> Result<Vec<String>> {
+/// Quoted values can span lines. Never mistake a continuation such as
+/// base64 ending in '=' for a variable name.
+fn env_keys(path: &Path) -> Result<BTreeSet<String>> {
+    let mut keys = BTreeSet::new();
     let Some(bytes) = read_small(path)? else {
-        return Ok(vec![]);
+        return Ok(keys);
     };
-    let mut keys: Vec<String> = String::from_utf8_lossy(&bytes)
-        .lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            let line = line.strip_prefix("export ").unwrap_or(line);
-            let (key, _) = line.split_once('=')?;
-            let key = key.trim();
-            (!key.is_empty()
-                && !key.starts_with('#')
-                && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
-            .then(|| key.to_owned())
-        })
-        .collect();
-    keys.sort();
-    keys.dedup();
+    let mut quoted = None;
+    for line in String::from_utf8_lossy(&bytes).lines() {
+        let (quote, rest) = if let Some(quote) = quoted {
+            (quote, line)
+        } else {
+            let line = line.trim_start();
+            if line.starts_with('#') {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let key = key.strip_prefix("export")
+                .and_then(|rest| rest.strip_prefix(char::is_whitespace))
+                .unwrap_or(key)
+                .trim();
+            if !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                keys.insert(key.to_owned());
+            }
+            let value = value.trim_start();
+            let Some(quote @ ('\'' | '"')) = value.chars().next() else {
+                continue;
+            };
+            quoted = Some(quote);
+            (quote, &value[1..])
+        };
+        let mut chars = rest.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                chars.next();
+            } else if c == quote {
+                quoted = None;
+                break;
+            }
+        }
+    }
     Ok(keys)
 }
 
