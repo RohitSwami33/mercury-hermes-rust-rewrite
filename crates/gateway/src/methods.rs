@@ -12,6 +12,7 @@ pub(super) const METHODS: &[&str] = &[
     "bot_relay.reply",
     "bot_relay.roster.sync",
     "bot_relay.settle",
+    "browser.manage",
     "command.complete",
     "command.resolve",
     "complete.path",
@@ -96,6 +97,7 @@ pub(super) const METHODS: &[&str] = &[
     "spawn_tree.load",
     "spawn_tree.save",
     "system.battery",
+    "terminal.resize",
     "tools.configure",
     "tools.list",
     "tools.show",
@@ -108,7 +110,7 @@ pub(super) const METHODS: &[&str] = &[
 const PRIVATE: &[&str] = &[
     "session.search.rebuild",
     "profiles.configure", "profiles.create", "profiles.set_asset", "projects.archive", "projects.create", "projects.delete", "projects.set_active", "projects.update", "rollback.restore", "spawn_tree.save",
-    "session.archive", "session.context.refresh", "session.delete", "session.prune", "llm.oneshot", "complete.path", "rollback.diff", "config.set", "tools.configure",
+    "session.archive", "session.context.refresh", "session.delete", "session.prune", "terminal.resize", "llm.oneshot", "complete.path", "rollback.diff", "config.set", "tools.configure",
     "skill.curator.configure", "skill.curator.consolidate", "skill.curator.pause", "skill.curator.pin", "skill.curator.restore",
     "skill.curator.resume", "skill.curator.status", "skill.learning.graph",
     "free_tier.provision", "free_tier.ack_notice", "free_tier.challenge_result",
@@ -1313,7 +1315,9 @@ fn unlink_profile_assets(dir: &Path, asset: &str) -> Result<usize> {
     Ok(removed)
 }
 
+mod browser;
 mod dispatch;
+mod terminal;
 
 /// One `cron.manage` list row, shared with the native cron methods.
 fn cron_job_row(job: &cron::Job) -> Value {

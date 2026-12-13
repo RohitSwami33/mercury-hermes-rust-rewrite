@@ -105,6 +105,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "catalog.archive_inactive" => on(BulkSessions, &["archive_session"]),
         "session.prune" => on(BulkSessions, &["delete_session"]),
         "session.archive" => on(Session, &["archive_session"]),
+        "terminal.resize" => on(Session, &["view_session"]),
         "catalog.session.delete" | "session.delete" => on(Session, &["delete_session"]),
         "session.compress" => on(Session, &["compress_session"]),
         "session.rewind.preview" => on(UnscopedProfile, &[]),
@@ -219,6 +220,10 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "plugins.list" => on(Profile, &["discover_plugins"]),
         "mcp.servers.list" => on(Profile, &["discover_mcp_servers"]),
         "memory.providers" => on(Profile, &["discover_memory_providers"]),
+        // No CDP browser substrate exists to manage; the handler answers
+        // status truthfully and errors connect/disconnect typed. Kept
+        // off member_profile_read like the connector reads.
+        "browser.manage" => on(Profile, &["manage_browser"]),
         "reload.env" => on(Profile, &["reload_env"]),
         "reload.mcp" => on(Profile, &["reload_mcp"]),
         "skills.reload" => on(Profile, &["reload_skills"]),
@@ -396,6 +401,9 @@ mod tests {
         let session_diff = classify("rollback.session_diff", &json!({"session_id":"s"})).unwrap();
         assert_eq!(session_diff.target, Target::Session);
         assert_eq!(session_diff.actions, &["view_session"]);
+        let browser = classify("browser.manage", &json!({})).unwrap();
+        assert_eq!(browser.target, Target::Profile);
+        assert_eq!(browser.actions, &["manage_browser"]);
         assert_eq!(
             classify("unknown.operation", &json!({})),
             Err(ClassificationError::UnknownMethod)
