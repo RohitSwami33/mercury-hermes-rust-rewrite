@@ -295,12 +295,43 @@ fn checked_catalog_source(staging: &Path, entry: &CatalogEntry, pin: &PluginSour
     Ok(source)
 }
 
+/// How long one git invocation in [`checkout_pinned`] may run before it is
+/// killed. The fetch behind `inspect`/`install` is a single-pinned-SHA
+/// shallow fetch; without a bound a hung remote holds the caller forever.
+const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 fn checkout_pinned(staging: &Path, repo: &str, sha: &str) -> Result<()> {
     let git = |args: &[&str]| -> Result<Vec<u8>> {
-        let out = Command::new("git").args(["-c", "http.followRedirects=false"])
-            .args(args).current_dir(staging).env("GIT_TERMINAL_PROMPT", "0").output().context("git is not available on this computer")?;
-        ensure!(out.status.success(), "git {} failed: {}", args.first().unwrap_or(&""), String::from_utf8_lossy(&out.stderr).trim());
-        Ok(out.stdout)
+        let mut child = Command::new("git").args(["-c", "http.followRedirects=false"])
+            .args(args).current_dir(staging).env("GIT_TERMINAL_PROMPT", "0")
+            .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
+            .spawn().context("git is not available on this computer")?;
+        let deadline = std::time::Instant::now() + GIT_TIMEOUT;
+        let status = loop {
+            match child.try_wait().context("git is not available on this computer")? {
+                Some(status) => break status,
+                None if std::time::Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    bail!("git {} timed out after {} seconds", args.first().unwrap_or(&""), GIT_TIMEOUT.as_secs());
+                }
+                None => std::thread::sleep(std::time::Duration::from_millis(25)),
+            }
+        };
+        use std::io::Read as _;
+        let mut stdout = Vec::new();
+        if let Some(mut pipe) = child.stdout.take() {
+            let _ = pipe.read_to_end(&mut stdout);
+        }
+        let mut stderr = Vec::new();
+        if let Some(mut pipe) = child.stderr.take() {
+            let _ = pipe.read_to_end(&mut stderr);
+        }
+        let stderr_text = String::from_utf8_lossy(&stderr);
+        let stderr_text = stderr_text.trim();
+        let stderr_text: String = stderr_text.chars().take(500).collect();
+        ensure!(status.success(), "git {} failed: {}", args.first().unwrap_or(&""), stderr_text);
+        Ok(stdout)
     };
     git(&["init", "-q"])?;
     let destination = git(&["ls-remote", "--get-url", "--", repo])?;
@@ -723,6 +754,36 @@ pub fn set_config(root: &Path, name: &str, values: &serde_json::Map<String, Valu
     write_sealed_config(root, name, &schema, &validated, None)
 }
 
+/// Patch a plugin's non-secret settings over the saved config, preserving
+/// every secret entry untouched at the sealed level. `values` is validated
+/// against the schema, then overlaid on the existing sealed map: supplied
+/// non-secret keys replace their saved values, omitted keys keep theirs,
+/// and secret entries are copied verbatim (ciphertext is never decrypted,
+/// re-sealed, or dropped just because the caller did not re-supply them).
+/// Supplied secret keys are ignored rather than applied — callers that
+/// accept secrets from users must refuse them first (the gateway's
+/// `plugins.manage` settings action does). Clearing a secret stays with
+/// [`save_config_form`]; a full replacement that drops omitted readable
+/// secrets stays with [`set_config`].
+pub fn merge_config(root: &Path, name: &str, values: &serde_json::Map<String, Value>, expected: Option<&str>) -> Result<()> {
+    ensure!(valid_name(name), "That plugin name is not valid");
+    crate::profile_home::ensure_live(root, expected)?;
+    let schema = config_schema(root, name);
+    let validated = validate_config(&schema, values)?;
+    let secret_keys: std::collections::BTreeSet<&str> = schema
+        .iter()
+        .filter(|field| field.secret)
+        .map(|field| field.key.as_str())
+        .collect();
+    let mut merged = saved_config(root, name);
+    for (key, value) in validated {
+        if !secret_keys.contains(key.as_str()) {
+            merged.insert(key, value);
+        }
+    }
+    write_sealed_map(root, name, &schema, merged)
+}
+
 /// Validate and save string form inputs (desktop UI or CLI), preserving any previously saved
 /// secrets left blank unless explicitly listed in `cleared_secrets`.
 pub fn save_config_form(
@@ -786,6 +847,19 @@ fn write_sealed_config(
     cleared_secrets: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<()> {
     let next_sealed = sealed_config(root, name, schema, validated, cleared_secrets)?;
+    write_sealed_map(root, name, schema, next_sealed)
+}
+
+/// Persist an already-sealed config map (`config.json` at rest), advancing
+/// the memory-provider revision only when the effective config changed.
+/// Callers build the map at the sealed level: secret entries stay as the
+/// ciphertext copied from the saved map, never as re-sealed plaintext.
+fn write_sealed_map(
+    root: &Path,
+    name: &str,
+    schema: &[Field],
+    next_sealed: serde_json::Map<String, Value>,
+) -> Result<()> {
     let before = saved_config(root, name);
     if !same_effective_config(&before, &next_sealed, schema) {
         crate::settings::ProfileSettings::invalidate_plugin_memory(root, name)?;

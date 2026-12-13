@@ -245,10 +245,13 @@ pub fn frame_geometry(width: u32, height: u32) -> (Vec<&'static str>, Vec<u32>) 
 }
 
 /// The manifest's pets, skipping any entry without a safe slug or a
-/// sprite sheet URL (fields may be null). A missing display name falls
-/// back to the slug.
+/// sprite sheet URL (fields may be null) and de-duplicating by slug
+/// (first row wins, so a repeated slug later in the manifest cannot
+/// shadow the row a gallery already showed). A missing display name
+/// falls back to the slug.
 pub fn parse_manifest(doc: &Value) -> Vec<ManifestEntry> {
     let s = |v: &Value, k: &str| v[k].as_str().unwrap_or_default().to_owned();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     doc["pets"]
         .as_array()
         .into_iter()
@@ -272,26 +275,42 @@ pub fn parse_manifest(doc: &Value) -> Vec<ManifestEntry> {
                 ..e
             })
         })
+        .filter(|entry| seen.insert(entry.slug.clone()))
         .collect()
 }
 
-/// Download `url` over HTTPS only, refusing more than `max` bytes.
-pub async fn download(url: &str, max: usize) -> Result<Vec<u8>, String> {
-    let parsed = reqwest::Url::parse(url).map_err(|_| "bad URL".to_owned())?;
-    if parsed.scheme() != "https" {
-        return Err("pets download over HTTPS only".into());
+/// Redirects a pet download may follow: only HTTPS targets, at most five
+/// hops. The initial URL is HTTPS-checked in [`download`], but a manifest
+/// or sheet URL can still redirect — following an `http://` target would
+/// silently downgrade the HTTPS-only promise, so any other scheme stops
+/// the redirect (the response then fails the redirection check in
+/// `download_with_client` instead of yielding a body).
+fn pet_redirect(attempt: reqwest::redirect::Attempt<'_>) -> reqwest::redirect::Action {
+    if attempt.previous().len() < 5 && attempt.url().scheme() == "https" {
+        attempt.follow()
+    } else {
+        attempt.stop()
     }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let mut response = client
-        .get(parsed)
+}
+
+/// Fetch `url` with `client`, refusing more than `max` bytes and refusing
+/// a response that is still a redirect (the client's redirect policy
+/// stopped following it). Split from [`download`] so tests can drive the
+/// redirect policy against a loopback stub.
+async fn download_with_client(
+    client: &reqwest::Client,
+    url: reqwest::Url,
+    max: usize,
+) -> Result<Vec<u8>, String> {
+    let response = client
+        .get(url)
         .send()
         .await
-        .map_err(|e| e.to_string())?
-        .error_for_status()
         .map_err(|e| e.to_string())?;
+    if response.status().is_redirection() {
+        return Err("pets download redirect refused".into());
+    }
+    let mut response = response.error_for_status().map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
     while let Some(chunk) = response
         .chunk()
@@ -304,6 +323,21 @@ pub async fn download(url: &str, max: usize) -> Result<Vec<u8>, String> {
         }
     }
     Ok(bytes)
+}
+
+/// Download `url` over HTTPS only (redirects included), refusing more
+/// than `max` bytes.
+pub async fn download(url: &str, max: usize) -> Result<Vec<u8>, String> {
+    let parsed = reqwest::Url::parse(url).map_err(|_| "bad URL".to_owned())?;
+    if parsed.scheme() != "https" {
+        return Err("pets download over HTTPS only".into());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::custom(pet_redirect))
+        .build()
+        .map_err(|e| e.to_string())?;
+    download_with_client(&client, parsed, max).await
 }
 
 /// Fetch and parse the remote petdex manifest.
@@ -409,5 +443,49 @@ mod tests {
     async fn downloads_refuse_non_https_before_any_request() {
         assert_eq!(download("http://petdex.dev/x", 16).await.unwrap_err(), "pets download over HTTPS only");
         assert_eq!(download("not a url", 16).await.unwrap_err(), "bad URL");
+    }
+
+    #[test]
+    fn manifest_parsing_dedupes_by_slug_first_row_wins() {
+        let doc = serde_json::json!({"pets":[
+            {"slug":"bongo","displayName":"First","spritesheetUrl":"https://x/one.webp"},
+            {"slug":"bongo","displayName":"Second","spritesheetUrl":"https://x/two.webp"},
+        ]});
+        let entries = parse_manifest(&doc);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].display_name, "First");
+        assert_eq!(entries[0].spritesheet_url, "https://x/one.webp");
+    }
+
+    #[tokio::test]
+    async fn download_redirect_to_http_is_refused() {
+        use std::io::{Read as _, Write as _};
+        // Loopback stub: any request answers 302 to an http:// target on
+        // the same stub. The production client policy (HTTPS targets
+        // only) must refuse to follow it and surface no body. The public
+        // `download` cannot be pointed at an http loopback (it refuses
+        // non-HTTPS upfront), so the inner fetch drives the same policy.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stub = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut socket, _)) = listener.accept() else { break };
+                let mut buf = [0u8; 2048];
+                let _ = socket.read(&mut buf);
+                let response = format!(
+                    "HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1:{port}/final\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(response.as_bytes());
+            }
+        });
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::custom(pet_redirect))
+            .build()
+            .unwrap();
+        let url = reqwest::Url::parse(&format!("http://127.0.0.1:{port}/start")).unwrap();
+        let error = download_with_client(&client, url, 1024).await.unwrap_err();
+        assert!(error.contains("redirect"), "{error}");
+        stub.join().unwrap();
     }
 }

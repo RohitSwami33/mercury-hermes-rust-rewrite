@@ -217,6 +217,21 @@ fn pending<'a, 'b>(list: &'a [Installed], catalog: &'b [Row]) -> impl Iterator<I
     })
 }
 
+/// Apply the automatic catalog updates `pending` admits — installed
+/// records whose recorded provenance still matches their checkout, whose
+/// pin moved, and whose catalog pin stays at the recorded source — each
+/// through `install_checked` with the recorded provenance as the expected
+/// source, so a record changed since the pending set was taken (or one
+/// with no usable provenance) is never silently moved. This is the same
+/// routing the daily automatic run uses; callers that apply pins outside
+/// that run (the gateway's `update_all`) go through here instead of
+/// installing catalog entries directly.
+pub fn apply_pending_updates(root: &Path, catalog: &[Row]) -> Result<Vec<Outcome>> {
+    update_all(root, catalog, |root, entry, previous| {
+        super::install_checked(root, entry, Some(previous))
+    })
+}
+
 /// A failed update leaves its existing installation in place and allows the next one to run.
 fn update_all(
     root: &Path,
