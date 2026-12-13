@@ -1,21 +1,25 @@
 name: Standards
 
+run-name: ${{ github.event_name == 'pull_request' && (github.event.label.name == 'run-ci' && format('CI for PR {0}', github.event.number) || 'Unrelated PR label') || '' }}
 on:
   push:
     branches: [main]
   pull_request:
+    types: [labeled]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
-# A new push to a pull request cancels its older run; main runs are never cancelled.
+# Unrelated labels must neither cancel a run nor replace a required check with a skip.
 concurrency:
-  group: standards-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: standards-${{ github.event_name == 'pull_request' && github.event.label.name == 'run-ci' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.label.name == 'run-ci' }}
 
 jobs:
   repository:
-    name: Documentation and crate direction
+    name: ${{ github.event_name == 'pull_request' && github.event.label.name != 'run-ci' && 'Idle - ' || '' }}Documentation and crate direction
+    if: &ci github.event_name != 'pull_request' || github.event.label.name == 'run-ci'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     defaults:
@@ -43,6 +47,7 @@ jobs:
         run: |
           python -B scripts/check_crate_boundaries.py
           python -B scripts/test_standards.py
+          python -B scripts/test_pr_triage.py
       - name: Check the macOS notarization preflight
         run: sh scripts/test-notary-preflight.sh
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
@@ -71,7 +76,8 @@ jobs:
           "$ddocs" check --config demon-docs.toml --root docs --links
 
   semantic:
-    name: Rust source boundaries
+    name: ${{ github.event_name == 'pull_request' && github.event.label.name != 'run-ci' && 'Idle - ' || '' }}Rust source boundaries
+    if: *ci
     runs-on: ubuntu-24.04
     timeout-minutes: 18
     steps:

@@ -3,21 +3,25 @@ name: Security
 #
 # Pull requests from forks run here with a read-only token and no secrets. Keep the trigger
 # `pull_request`: `pull_request_target` would run a stranger's code with this repository's access.
+run-name: ${{ github.event_name == 'pull_request' && (github.event.label.name == 'run-ci' && format('CI for PR {0}', github.event.number) || 'Unrelated PR label') || '' }}
 on:
   pull_request:
+    types: [labeled]
   push:
     branches: [main]
   schedule:
     - cron: '17 5 * * 1' # new advisories and queries reach code that has not changed
   workflow_dispatch:
 permissions: {}
+# Unrelated labels must neither cancel a run nor replace a required check with a skip.
 concurrency:
-  group: security-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: security-${{ (github.event_name == 'pull_request' && github.event.label.name != 'run-ci') && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.label.name == 'run-ci' }}
 jobs:
   # Dependencies the pull request adds: known vulnerabilities, and licences that cannot ship.
   dependencies:
-    if: github.event_name == 'pull_request'
+    name: ${{ github.event_name == 'pull_request' && github.event.label.name != 'run-ci' && 'Idle - ' || '' }}dependencies
+    if: &pr github.event_name == 'pull_request' && github.event.label.name == 'run-ci'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -32,6 +36,8 @@ jobs:
 
   # Where every locked dependency comes from and how it is licensed (deny.toml).
   supply-chain:
+    name: ${{ github.event_name == 'pull_request' && github.event.label.name != 'run-ci' && 'Idle - ' || '' }}supply-chain
+    if: &ci github.event_name != 'pull_request' || github.event.label.name == 'run-ci'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -51,7 +57,8 @@ jobs:
 
   # Keys and tokens in the commits, including ones a later commit removed.
   secrets:
-    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    name: ${{ github.event_name == 'pull_request' && github.event.label.name != 'run-ci' && 'Idle - ' || '' }}secrets
+    if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.label.name == 'run-ci')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -75,7 +82,8 @@ jobs:
 
   # Commits made under a computer's own identity publish its owner's name.
   commit-identity:
-    if: github.event_name == 'pull_request'
+    name: ${{ github.event_name == 'pull_request' && github.event.label.name != 'run-ci' && 'Idle - ' || '' }}commit-identity
+    if: *pr
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -93,6 +101,8 @@ jobs:
 
   # Workflow mistakes: unpinned actions, script injection, excess permissions.
   workflows:
+    name: ${{ github.event_name == 'pull_request' && github.event.label.name != 'run-ci' && 'Idle - ' || '' }}workflows
+    if: *ci
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -105,6 +115,8 @@ jobs:
 
   # Results appear under Security > Code scanning.
   codeql:
+    name: ${{ github.event_name == 'pull_request' && github.event.label.name != 'run-ci' && 'Idle - ' || '' }}codeql (${{ matrix.language }})
+    if: *ci
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
