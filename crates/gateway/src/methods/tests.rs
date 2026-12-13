@@ -1633,3 +1633,95 @@ async fn worker_register_adopt_persist_round_trip_over_dispatch() {
     child.wait().unwrap();
     gateway.shutdown().await.unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn worker_persist_blocked_behind_the_registry_lock_refuses_stale_after_a_new_prompt() {
+    use fs2::FileExt as _;
+
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let birth = crate::worker_executions::live_birth(pid).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    let local = peer(true);
+    let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &local).await;
+    let sid = call("session.create", json!({"title":"Worker race chat"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+    let resumed = call("session.resume", json!({"session_id":sid})).await.unwrap();
+    let generation = resumed["execution_generation"].as_u64().unwrap();
+    let profile_id = gateway.shared.profile_id.clone();
+    let epoch = gateway.shared.authority_epoch;
+    let secret = "w".repeat(32);
+    let scope = json!({
+        "profile_id": profile_id,
+        "session_id": sid,
+        "execution_id": "race-fixture",
+        "generation": generation,
+        "pid": pid,
+        "birth": birth,
+        "secret": secret,
+    });
+    let mut register_params = scope.clone();
+    register_params["kind"] = json!("compute");
+    call("worker.register", register_params).await.unwrap();
+    call("worker.adopt", scope.clone()).await.unwrap();
+    let title_before = gateway.shared.library.session(&sid).unwrap().title;
+
+    let mut persist_params = scope.clone();
+    persist_params["epoch"] = json!(epoch);
+    persist_params["sequence"] = json!(1);
+    persist_params["operation"] = json!("session.title");
+    persist_params["payload"] = json!({"title": "Stale Worker Title", "source": "user"});
+
+    // Block the persist on the registry lock, the point where it used to
+    // hold a stale generation snapshot taken before the lock.
+    let lock_path = gateway.shared.library.root().join("workers/executions.json.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    lock_file.lock_exclusive().unwrap();
+    let shared = gateway.shared.clone();
+    let blocked_peer = peer(true);
+    let blocked = tokio::spawn(async move {
+        shared.dispatch("worker.persist", &persist_params, &blocked_peer).await
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!blocked.is_finished(), "persist should be blocked on the registry lock");
+
+    // A new prompt claims the session and advances its generation while
+    // the persist is still waiting.
+    call("prompt.submit", json!({"session_id":sid,"text":"advance the generation"})).await.unwrap();
+    let resumed = call("session.resume", json!({"session_id":sid})).await.unwrap();
+    let advanced = resumed["execution_generation"].as_u64().unwrap();
+    assert!(advanced > generation, "prompt did not advance generation: {generation} -> {advanced}");
+
+    lock_file.unlock().unwrap();
+    drop(lock_file);
+    let refused = blocked.await.unwrap().unwrap_err();
+    assert_eq!(refused.data["reason"], "stale_generation", "{refused:?}");
+    assert_eq!(gateway.shared.library.session(&sid).unwrap().title, title_before);
+    // No receipt was committed for the refused effect.
+    let registry_path = gateway.shared.library.root().join("workers/executions.json");
+    let registry: Value = serde_json::from_str(&std::fs::read_to_string(registry_path).unwrap()).unwrap();
+    let receipts = registry["receipts"].as_array().unwrap();
+    assert!(
+        receipts.iter().all(|receipt| receipt["execution_id"] != "race-fixture"),
+        "refused persist committed a receipt: {receipts:?}"
+    );
+
+    child.kill().unwrap();
+    child.wait().unwrap();
+    gateway.shutdown().await.unwrap();
+}
