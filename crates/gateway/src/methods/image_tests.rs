@@ -300,11 +300,12 @@ async fn same_digest_restage_with_new_name_passes_at_count_cap() {
         .await
         .unwrap();
     assert_eq!(restaged["name"], "renamed.png");
-    let view = lock(&live.view);
-    assert_eq!(view.authority.staged.len(), 8);
-    assert!(view.authority.staged.values().any(|entry| entry.name == "renamed.png"));
-    assert!(!view.authority.staged.values().any(|entry| entry.name == "p1.png"));
-    drop(view);
+    {
+        let view = lock(&live.view);
+        assert_eq!(view.authority.staged.len(), 8);
+        assert!(view.authority.staged.values().any(|entry| entry.name == "renamed.png"));
+        assert!(!view.authority.staged.values().any(|entry| entry.name == "p1.png"));
+    }
     assert_eq!(blob_names(&live).len(), 8);
     gateway.shutdown().await.unwrap();
 }
