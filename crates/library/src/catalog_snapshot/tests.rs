@@ -231,3 +231,27 @@ fn rebuilding_search_counts_active_and_archived_messages_without_roster_rows() {
         "rebuild must replace prior rows"
     );
 }
+
+#[test]
+fn reordering_pins_in_another_window_only_changes_the_next_snapshot() {
+    let root = tempfile::tempdir().unwrap();
+    let library = Library::open(root.path()).unwrap();
+    let a = library.create_session(None, Some("A")).unwrap();
+    let b = library.create_session(None, Some("B")).unwrap();
+    library.create_session(None, Some("Unpinned")).unwrap();
+    library.set_pinned(&a.id, true).unwrap();
+    library.set_pinned(&b.id, true).unwrap();
+    let before = library.catalog_snapshot().unwrap();
+    library.move_pinned(&b.id, Some(&a.id)).unwrap();
+    let after = library.catalog_snapshot().unwrap();
+    let titles = |snapshot: &CatalogSnapshot| {
+        snapshot
+            .list_sessions(&SessionQuery::default())
+            .unwrap()
+            .into_iter()
+            .map(|row| row.title)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(titles(&before), ["A", "B", "Unpinned"]);
+    assert_eq!(titles(&after), ["B", "A", "Unpinned"]);
+}

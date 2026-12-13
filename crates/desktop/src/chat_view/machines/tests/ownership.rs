@@ -186,7 +186,11 @@ async fn remote_rows_keep_advertised_project_scope_and_suppress_invalid_profiles
         failed: false,
         loading: false,
     });
-    app.gateway_pool.remove(&conn.route);
+    let current = app.current.clone();
+    app.disconnect_gateway(&conn.route).unwrap();
+    assert_eq!(app.current, current);
+    assert!(!app.gateway_pool.contains_key(&conn.route));
+    assert!(app.machines.sections.last().unwrap().failed);
     assert!(
         labels(&app)
             .iter()
@@ -274,4 +278,20 @@ async fn an_attachment_in_flight_blocks_opening_another_chat() {
     let _ = app.machine_event(Event::Open(owner, row.id.clone()));
     assert!(!app.show_machine_chats());
     assert_eq!(app.current.as_ref().unwrap().id, row.id);
+}
+
+#[tokio::test]
+async fn local_machine_lists_and_reopens_exclude_roster_and_legacy_bot_chats() {
+    if !in_isolated_profile() {
+        return;
+    }
+    let (_, mut row) = local();
+    assert!(personal_chat(&row));
+    row.roster_audience = Some(mercury_library::RosterAudience::Group {
+        group_id: "group".into(),
+    });
+    assert!(!personal_chat(&row));
+    row.roster_audience = None;
+    row.bot = Some("fixture".into());
+    assert!(!personal_chat(&row));
 }

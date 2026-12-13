@@ -60,6 +60,11 @@ pub(crate) enum Event {
     Stop(Arc<Owner>, String, u64),
 }
 
+// Apply the same rule when listing a local chat and revalidating it on open.
+fn personal_chat(row: &SessionSummary) -> bool {
+    row.roster_audience.is_none() && row.bot.is_none()
+}
+
 impl Owner {
     fn local(root: &Path) -> Self {
         Self {
@@ -219,16 +224,9 @@ impl Owner {
                                 hide_empty: true,
                                 ..Default::default()
                             })
-                            .map(|rows| {
-                                rows.into_iter()
-                                    .filter(|row| {
-                                        row.roster_audience.is_none() && row.bot.is_none()
-                                    })
-                                    .collect()
-                            })
                             .map(|rows| Loaded {
                                 profile: owner.profile.clone(),
-                                rows,
+                                rows: rows.into_iter().filter(personal_chat).collect(),
                             })
                             .map_err(|_| ())
                     })
