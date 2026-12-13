@@ -922,8 +922,10 @@ struct Settings {
     /// project workspace, matching upstream's pinned session cwd.
     #[serde(default)]
     cwd_explicit: bool,
-    /// The client column width last recorded by `terminal.resize`, for
-    /// server-side rendering. Absent until a client names one.
+    /// The client column width last recorded by `terminal.resize`.
+    /// Absent until a client names one. Recorded only: no server-side
+    /// renderer reads this value at this revision (host-terminal attach
+    /// uses its own per-request cols).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cols: Option<u16>,
     #[serde(default)]

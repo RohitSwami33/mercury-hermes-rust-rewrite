@@ -85,5 +85,16 @@ async fn billing_dispatch_reads_the_stub_portal() {
         .dispatch("billing.state", &json!({"profile": 5}), &local)
         .await
         .is_err());
+    // Only `profile` is an accepted param; unknown keys refuse like the
+    // sibling verbs instead of being silently ignored.
+    let unknown = shared
+        .dispatch("billing.state", &json!({"bogus": 1}), &local)
+        .await
+        .unwrap_err();
+    assert_eq!(unknown.code, -32602, "{unknown:?}");
+    assert!(shared
+        .dispatch("billing.state", &json!({"profile": null}), &local)
+        .await
+        .is_ok());
     gateway.shutdown().await.unwrap();
 }

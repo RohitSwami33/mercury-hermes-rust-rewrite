@@ -160,3 +160,68 @@ async fn pet_verbs_refuse_bad_params_and_unknown_pets_without_touching_state() {
 
     gateway.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn pet_select_refuses_corrupt_or_tiny_installed_sheets_without_activating() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    let root = gateway.shared.library.root().to_path_buf();
+    let local = peer(true);
+    let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &local).await;
+
+    seed_pet(&root, "bongo", "Bongo Cat", false);
+    call("pet.select", json!({"slug": "bongo"})).await.unwrap();
+
+    // A partial/corrupt sheet on disk (as an interrupted install could
+    // leave) must be validated before activation: refused, and the
+    // current active pet is untouched.
+    let corrupt = root.join("pets").join("broken");
+    fs::create_dir_all(&corrupt).unwrap();
+    fs::write(corrupt.join("sprite.png"), b"not a png at all").unwrap();
+    let refused = call("pet.select", json!({"slug": "broken"})).await.unwrap_err();
+    assert!(refused.message.contains("could not be read"), "{refused:?}");
+    assert_eq!(fs::read_to_string(root.join("pets").join("active")).unwrap(), "bongo");
+
+    // A decodable but sub-frame sheet is likewise refused up front.
+    let tiny = root.join("pets").join("tiny");
+    fs::create_dir_all(&tiny).unwrap();
+    image::RgbaImage::new(1, 1).save(tiny.join("sprite.png")).unwrap();
+    let refused = call("pet.select", json!({"slug": "tiny"})).await.unwrap_err();
+    assert!(refused.message.contains("too small"), "{refused:?}");
+    assert_eq!(fs::read_to_string(root.join("pets").join("active")).unwrap(), "bongo");
+
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn pet_info_mime_comes_from_bytes_not_the_filename() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    let root = gateway.shared.library.root().to_path_buf();
+    let local = peer(true);
+    let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &local).await;
+
+    // The sniff follows magic bytes, never a filename: PNG buffers
+    // sniff as png whatever they might be named (a mislabeled file is
+    // not loadable by the engine's dimension probe, so this branch is
+    // pinned at the helper; the integration half below pins WebP).
+    let mut png_bytes = Vec::new();
+    image::DynamicImage::ImageRgba8(image::RgbaImage::new(1536, 1872))
+        .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .unwrap();
+    assert_eq!(crate::methods::pets::pet_sheet_ext(&png_bytes), Some("png"));
+    assert_eq!(crate::methods::pets::pet_sheet_ext(b"not an image"), None);
+
+    let dir_path = root.join("pets").join("bongo");
+    fs::create_dir_all(&dir_path).unwrap();
+    image::RgbaImage::new(1536, 1872).save(dir_path.join("sprite.webp")).unwrap();
+    fs::write(dir_path.join("pet.json"), json!({"displayName": "Bongo Cat"}).to_string()).unwrap();
+    call("pet.select", json!({"slug": "bongo"})).await.unwrap();
+
+    let info = call("pet.info", json!({})).await.unwrap();
+    assert_eq!(info["mime"], "image/webp", "{info}");
+
+    gateway.shutdown().await.unwrap();
+}

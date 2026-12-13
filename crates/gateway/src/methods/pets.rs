@@ -35,6 +35,31 @@ fn pet_reject_unknown(params: &Value, allowed: &[&str]) -> Result<(), RpcError> 
     Ok(())
 }
 
+/// The stored sheet extension for sheet bytes, sniffed from magic bytes
+/// (`sniff_profile_asset`, the attachment sniffing the profile-asset
+/// verbs use) rather than trusted from a URL or filename. Only the two
+/// formats the pet store layout searches for are storable sheets.
+pub(super) fn pet_sheet_ext(bytes: &[u8]) -> Option<&'static str> {
+    match sniff_profile_asset(bytes) {
+        Some("png") => Some("png"),
+        Some("webp") => Some("webp"),
+        _ => None,
+    }
+}
+
+/// Decode-validate sheet bytes and return their dimensions. Runs on a
+/// blocking thread (callers invoke it inside `blocking(...)`): image
+/// decoding is CPU work that must not occupy the async runtime.
+fn pet_sheet_dimensions(bytes: &[u8]) -> anyhow::Result<(u32, u32)> {
+    let decoded = image::load_from_memory(bytes)
+        .map_err(|_| anyhow::anyhow!("The sprite sheet could not be read"))?;
+    let (width, height) = (decoded.width(), decoded.height());
+    if width < mercury_engine::pet::FRAME_W || height < mercury_engine::pet::FRAME_H {
+        anyhow::bail!("The sprite sheet is too small");
+    }
+    Ok((width, height))
+}
+
 fn pet_bool(params: &Value, name: &str) -> Result<bool, RpcError> {
     match params.get(name) {
         None | Some(Value::Null) => Ok(false),
@@ -87,7 +112,10 @@ impl Shared {
     /// `pet.gallery`: the petdex gallery plus local install state.
     /// `localOnly` skips the remote manifest; a failed manifest fetch
     /// falls back to installed-only, as the published summary promises
-    /// ("installed-only offline"), instead of failing the picker.
+    /// ("installed-only offline"), instead of failing the picker. The
+    /// pinned result shape carries no degraded marker for that fallback
+    /// (its keys are exactly `enabled`/`active`/`pets`), so the
+    /// installed-only answer is returned silently, as before.
     /// Installed pets the manifest does not list (locally generated
     /// ones) are appended after the manifest rows.
     pub(super) async fn pet_gallery(&self, params: &Value) -> RpcResult {
@@ -161,7 +189,9 @@ impl Shared {
             )));
         }
         let (states, counts) = mercury_engine::pet::frame_geometry(sheet.width, sheet.height);
-        let mime = match sheet.path.extension().and_then(|e| e.to_str()) {
+        // Sniffed from the sheet bytes themselves, never the filename: a
+        // mislabeled or renamed file must not misreport its media type.
+        let mime = match pet_sheet_ext(&sheet.bytes) {
             Some("png") => "image/png",
             Some("webp") => "image/webp",
             _ => "application/octet-stream",
@@ -192,9 +222,16 @@ impl Shared {
     /// `pet.select`: adopt a pet — install it from the gallery when it is
     /// not installed yet (sheet validated before anything is written),
     /// then record it active through the engine store the desktop
-    /// gallery uses. The active record is written only after the install
-    /// succeeds, so a failed adopt leaves the current pet untouched; a
-    /// failed active write is reported, never answered as success.
+    /// gallery uses. The already-installed shortcut validates the sheet
+    /// on disk exactly like a fresh download (decode plus frame
+    /// dimensions, on a blocking thread) before activating: a corrupt
+    /// or partial sheet left by an interrupted install is refused, never
+    /// activated. Downloads stage into a sibling temp directory and
+    /// rename into place only when complete and valid, so a failure at
+    /// any point leaves no partial sheet behind to activate later; the
+    /// active record is written only after the install succeeds, so a
+    /// failed adopt leaves the current pet untouched, and a failed
+    /// active write is reported, never answered as success.
     /// Owner-only: the PRIVATE gate in `profile_method` keeps this on
     /// the private local client, like every other profile-home write.
     pub(super) async fn pet_select(&self, params: &Value) -> RpcResult {
@@ -206,11 +243,21 @@ impl Shared {
         }
         let root = self.library.root().to_path_buf();
 
-        if mercury_engine::pet::sheet_path(&root, &slug).is_some() {
+        if let Some(sheet_file) = mercury_engine::pet::sheet_path(&root, &slug) {
             let display = blocking({
                 let root = root.clone();
                 let slug = slug.clone();
-                move || {
+                move || -> anyhow::Result<String> {
+                    use std::io::Read as _;
+                    let mut bytes = Vec::new();
+                    let mut file = std::fs::File::open(&sheet_file)?;
+                    std::io::Read::by_ref(&mut file)
+                        .take((mercury_engine::pet::SHEET_MAX_BYTES + 1) as u64)
+                        .read_to_end(&mut bytes)?;
+                    if bytes.len() > mercury_engine::pet::SHEET_MAX_BYTES {
+                        anyhow::bail!("The sprite sheet exceeds {} bytes", mercury_engine::pet::SHEET_MAX_BYTES);
+                    }
+                    pet_sheet_dimensions(&bytes)?;
                     Ok(mercury_engine::pet::installed(&root)
                         .iter()
                         .find(|p| p.slug == slug)
@@ -245,13 +292,6 @@ impl Shared {
         )
         .await
         .map_err(|e| RpcError::internal(format!("Could not download '{slug}': {e}")))?;
-        let decoded = image::load_from_memory(&sheet)
-            .map_err(|_| RpcError::internal("The sprite sheet could not be read"))?;
-        if decoded.width() < mercury_engine::pet::FRAME_W
-            || decoded.height() < mercury_engine::pet::FRAME_H
-        {
-            return Err(RpcError::internal("The sprite sheet is too small"));
-        }
         let meta = if entry.pet_json_url.is_empty() {
             None
         } else {
@@ -259,24 +299,47 @@ impl Shared {
                 .await
                 .ok()
         };
-        let ext = if entry.spritesheet_url.ends_with(".png") { "png" } else { "webp" };
         let display = entry.display_name.clone();
         let target_slug = slug.clone();
+        // Validate (decode, dimensions, sniffed format) and install on a
+        // blocking thread: stage beside the target, then rename into
+        // place. Any failure before the rename leaves the target exactly
+        // as it was (no partial sheet, pre-existing directory included)
+        // and the staged temp directory is removed with it.
         blocking(move || -> anyhow::Result<()> {
-            let target = mercury_engine::pet::pets_dir(&root).join(&target_slug);
-            let existed = target.exists();
-            let install = (|| -> anyhow::Result<()> {
-                std::fs::create_dir_all(&target)?;
-                std::fs::write(target.join(format!("sprite.{ext}")), &sheet)?;
+            pet_sheet_dimensions(&sheet)?;
+            let ext = pet_sheet_ext(&sheet)
+                .ok_or_else(|| anyhow::anyhow!("The sprite sheet could not be read"))?;
+            let pets_dir = mercury_engine::pet::pets_dir(&root);
+            std::fs::create_dir_all(&pets_dir)?;
+            let stage = tempfile::Builder::new()
+                .prefix(".adopt-")
+                .tempdir_in(&pets_dir)?;
+            let staged = (|| -> anyhow::Result<()> {
+                std::fs::write(stage.path().join(format!("sprite.{ext}")), &sheet)?;
                 if let Some(meta) = &meta {
-                    let _ = std::fs::write(target.join("pet.json"), meta);
+                    let _ = std::fs::write(stage.path().join("pet.json"), meta);
                 }
                 Ok(())
             })();
-            if install.is_err() && !existed {
-                let _ = std::fs::remove_dir_all(&target);
+            if let Err(error) = staged {
+                return Err(error);
             }
-            install?;
+            let target = pets_dir.join(&target_slug);
+            let backup = pets_dir.join(format!(".adopt-backup-{}-{target_slug}", new_id()));
+            let had_target = target.exists();
+            if had_target {
+                std::fs::rename(&target, &backup)?;
+            }
+            if let Err(error) = std::fs::rename(stage.path(), &target) {
+                if had_target {
+                    let _ = std::fs::rename(&backup, &target);
+                }
+                return Err(error.into());
+            }
+            if had_target {
+                let _ = std::fs::remove_dir_all(&backup);
+            }
             mercury_engine::pet::set_active(&root, Some(&target_slug))?;
             Ok(())
         })

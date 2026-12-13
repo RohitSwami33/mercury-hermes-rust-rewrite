@@ -1,7 +1,11 @@
 //! Read-only `billing.state` (pinned `BillingStateResult`): a structured
 //! Portal read via the engine, fail-open like upstream — a logged-out,
-//! free-tier, or unreachable Portal answers a valid empty view with
-//! `ok: true`, never a JSON-RPC error. No charge or plan mutations and no
+//! free-tier, or unreachable Portal answers a valid empty view, never a
+//! JSON-RPC error. The result's `ok` mirrors whether the fetch recorded
+//! an error (`ok: false` exactly when `error` is present), as the pinned
+//! contract specifies; the platform lineage hardcodes `ok: true` even on
+//! failure — that divergence is deliberate contract compliance, not a
+//! regression. No charge or plan mutations and no
 //! step-up flow live here. Money stays decimal strings end-to-end (the
 //! Portal emits strings; display forms are formatted here exactly as
 //! upstream's `format_money`). The shared two-bar dollar `usage` model and
@@ -13,6 +17,12 @@ use mercury_engine::portal::{has_free_tier_account, PortalStateFetch};
 
 impl Shared {
     pub(super) async fn billing_state(&self, params: &Value) -> RpcResult {
+        let object = params
+            .as_object()
+            .ok_or_else(|| RpcError::invalid("params must be an object"))?;
+        if let Some(key) = object.keys().find(|key| key.as_str() != "profile") {
+            return Err(RpcError::invalid(format!("Unknown billing.state parameter {key}")));
+        }
         let _profile = optional_string(params, "profile")?;
         Ok(billing_state_value().await)
     }
@@ -25,13 +35,31 @@ impl Shared {
 async fn billing_state_value() -> Value {
     let fetch = mercury_engine::portal::billing_state().await;
     // The Nous free tier has no account to bill: answered locally, without a
-    // Portal round-trip. A real account above always wins over a stale guest.
-    let free_tier = matches!(fetch, PortalStateFetch::LoggedOut) && has_free_tier_account();
+    // Portal round-trip. Serialization only reports it while logged out,
+    // so a real account always wins over a stale guest — and a failed
+    // fetch with an active guest still reports the free tier.
+    let free_tier = has_free_tier_account();
     serialize_billing_state(&fetch, free_tier)
 }
 
 fn opt_string(value: &Value) -> Option<String> {
     value.as_str().map(str::to_owned)
+}
+
+/// Portal-echoed display text (brand, email, org fields), bounded for the
+/// wire: control characters stripped, ends trimmed, at most `max`
+/// characters kept. Portal payloads are external input; an unbounded or
+/// control-laden name must not reach a client verbatim.
+fn capped_portal_text(value: Option<String>, max: usize) -> Option<String> {
+    value.map(|text| {
+        text.chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+            .trim()
+            .chars()
+            .take(max)
+            .collect()
+    })
 }
 
 /// Validate a Portal money value and normalize it to its wire string form
@@ -81,7 +109,9 @@ fn normalize_money(text: &str) -> Option<String> {
 }
 
 /// Upstream `format_money`: `$X` for whole dollars, `$X.YY` (exactly 2dp,
-/// half-even) otherwise, `—` for a missing amount.
+/// half-even) otherwise, `—` for a missing amount. The sign follows the
+/// dollar (`$-5.50`) exactly as the platform lineage's identical
+/// formatter renders it — compared function-for-function, no divergence.
 fn format_money(wire: Option<&str>) -> String {
     let Some(wire) = wire else {
         return "—".into();
@@ -185,7 +215,7 @@ fn valid_last4(value: &str) -> bool {
 }
 
 fn serialize_card(raw: &Value) -> Value {
-    let brand = opt_string(&raw["brand"]).unwrap_or_default();
+    let brand = capped_portal_text(opt_string(&raw["brand"]), 64).unwrap_or_default();
     let last4 = opt_string(&raw["last4"])
         .filter(|value| valid_last4(value))
         .unwrap_or_default();
@@ -219,7 +249,7 @@ fn serialize_payment_method(raw: &Value) -> Value {
     {
         json!({
             "kind": "card",
-            "brand": opt_string(&raw["brand"]),
+            "brand": capped_portal_text(opt_string(&raw["brand"]), 64),
             "last4": opt_string(&raw["last4"]),
             "wallet": opt_string(&raw["wallet"]),
             "resolved_via": resolved_via,
@@ -227,7 +257,7 @@ fn serialize_payment_method(raw: &Value) -> Value {
     } else if kind == "link" {
         json!({
             "kind": "link",
-            "email": raw["email"].as_str().filter(|email| !email.is_empty()),
+            "email": capped_portal_text(raw["email"].as_str().filter(|email| !email.is_empty()).map(str::to_owned), 254),
             "resolved_via": resolved_via,
         })
     } else {
@@ -263,7 +293,7 @@ fn serialize_auto_reload(raw: &Value) -> Value {
                 json!({
                     "kind": "distinct",
                     "payment_method_id": opt_string(&card["paymentMethodId"]),
-                    "brand": opt_string(&card["brand"]),
+                    "brand": capped_portal_text(opt_string(&card["brand"]), 64),
                     "last4": opt_string(&card["last4"]),
                 })
             }
@@ -337,14 +367,18 @@ fn serialize_billing_state(fetch: &PortalStateFetch, free_tier_account: bool) ->
     };
     let min_usd = money_wire(&bounds["minUsd"]);
     let max_usd = money_wire(&bounds["maxUsd"]);
+    // Pinned contract: `ok` is the fetch success flag — false exactly
+    // when an error was recorded (the platform lineage hardcodes true;
+    // see the module docs for the deliberate divergence).
+    let ok = error.is_none();
     json!({
-        "ok": true,
+        "ok": ok,
         "logged_in": logged_in,
         "free_tier_account": free_tier_account && !logged_in,
         "free_tier_model": (free_tier_account && !logged_in).then_some(mercury_engine::free_tier::MODEL),
-        "org_name": opt_string(&org["name"]),
-        "org_slug": opt_string(&org["slug"]),
-        "role": role,
+        "org_name": capped_portal_text(opt_string(&org["name"]), 128),
+        "org_slug": capped_portal_text(opt_string(&org["slug"]), 128),
+        "role": capped_portal_text(role, 64),
         "is_admin": is_admin,
         "can_change_plan": can_change_plan,
         "can_charge": can_change_plan && cli_billing_enabled,
@@ -505,9 +539,21 @@ mod tests {
             false,
         );
         assert_keys(&failed, BILLING_KEYS);
-        assert_eq!(failed["ok"], true);
+        // Pinned contract: ok mirrors the recorded error (the platform
+        // lineage hardcodes true here — deliberate divergence, see the
+        // module docs).
+        assert_eq!(failed["ok"], false);
         assert_eq!(failed["logged_in"], false);
         assert_eq!(failed["error"], "Billing is unavailable (HTTP 500).");
+
+        // A failed fetch with an active guest still reports the free tier.
+        let failed_guest = serialize_billing_state(
+            &PortalStateFetch::Failed("Billing is unavailable (HTTP 500).".into()),
+            true,
+        );
+        assert_eq!(failed_guest["ok"], false);
+        assert_eq!(failed_guest["free_tier_account"], true);
+        assert_eq!(failed_guest["free_tier_model"], "nous/welcome");
     }
 
     #[test]
@@ -518,9 +564,32 @@ mod tests {
         assert_eq!(format_money(Some("10.00")), "$10");
         assert_eq!(format_money(Some("0.005")), "$0");
         assert_eq!(format_money(Some("99.999")), "$100");
+        // Negative amounts keep the platform formatter's sign placement.
+        assert_eq!(format_money(Some("-5.5")), "$-5.50");
+        assert_eq!(format_money(Some("-10")), "$-10");
         assert_eq!(normalize_money("010.50").as_deref(), Some("10.50"));
         assert_eq!(normalize_money("1e3"), None);
         assert_eq!(normalize_money("junk"), None);
+    }
+
+    #[test]
+    fn portal_echoed_text_is_capped_and_control_stripped() {
+        let payload = json!({
+            "org": {"name": format!("Acme\u{1} {}", "x".repeat(300)), "slug": "ac\u{0}me", "role": "OWNER"},
+            "card": {"brand": format!("Vi\u{7}sa{}", "b".repeat(200)), "last4": "4242"},
+            "paymentMethod": {"kind": "link", "email": format!("{}@example.com\u{1b}", "a".repeat(300))},
+        });
+        let out = serialize_billing_state(
+            &PortalStateFetch::Ready { payload, portal_url: None },
+            false,
+        );
+        assert_eq!(out["org_name"].as_str().unwrap().chars().count(), 128);
+        assert!(!out["org_name"].as_str().unwrap().contains('\u{1}'));
+        assert_eq!(out["org_slug"], "acme");
+        assert_eq!(out["card"]["brand"].as_str().unwrap().chars().count(), 64);
+        assert!(!out["card"]["brand"].as_str().unwrap().contains('\u{7}'));
+        assert_eq!(out["payment_method"]["email"].as_str().unwrap().chars().count(), 254);
+        assert!(!out.to_string().contains('\u{1b}'), "control char leaked: {out}");
     }
 
     #[test]
