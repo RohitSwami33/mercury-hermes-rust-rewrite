@@ -1183,15 +1183,15 @@ mod billing_fetch_tests {
             PortalStateFetch::Ready { payload, .. } => {
                 assert_eq!(payload["a"].as_str().unwrap().len(), 256 * 1024 - 8);
             }
-            PortalStateFetch::Failed(message) => {
-                panic!("a payload exactly at the size limit must load: {message}")
+            PortalStateFetch::Failed(_message) => {
+                panic!("a payload exactly at the size limit must load")
             }
             _ => panic!("expected Ready billing payload"),
         }
         let (base, _) = stub_portal(200, body(1)).await;
         match billing_state_at(dir.path(), &base).await {
             PortalStateFetch::Failed(message) => {
-                assert!(message.contains("exceeded the size limit"), "{message}")
+                assert!(message.contains("exceeded the size limit"))
             }
             _ => panic!("expected Failed past the size limit"),
         }
