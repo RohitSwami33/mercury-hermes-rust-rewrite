@@ -47,6 +47,7 @@ fn closing_local_search_restores_the_catalog_without_gateway_tasks() {
             .unwrap();
         library.touch_session(&row.id).unwrap();
         let _ = app.update_inner(Message::ToggleChatSearch);
+        assert!(app.chat_search);
         let _ = app.update_inner(Message::Search("no such chat".into()));
         assert!(app.sessions.is_empty());
         let _ = app.update_inner(Message::ToggleChatSearch);
