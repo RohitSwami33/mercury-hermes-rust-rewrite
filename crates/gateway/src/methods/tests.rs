@@ -1722,3 +1722,87 @@ async fn worker_register_adopt_persist_round_trip_over_dispatch() {
     child.wait().unwrap();
     gateway.shutdown().await.unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn worker_persist_blocked_behind_a_new_prompt_refuses_stale_generation() {
+    use fs2::FileExt;
+
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let birth = crate::worker_executions::live_birth(pid).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    let local = peer(true);
+    let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &local).await;
+    let sid = call("session.create", json!({"title":"Worker chat"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+    let resumed = call("session.resume", json!({"session_id":sid})).await.unwrap();
+    let generation = resumed["execution_generation"].as_u64().unwrap();
+    let profile_id = gateway.shared.profile_id.clone();
+    let epoch = gateway.shared.authority_epoch;
+    let secret = "w".repeat(32);
+    let scope = |execution_id: &str| {
+        json!({
+            "profile_id": profile_id,
+            "session_id": sid,
+            "execution_id": execution_id,
+            "generation": generation,
+            "pid": pid,
+            "birth": birth,
+            "secret": secret,
+        })
+    };
+    let mut register_params = scope("compute-race");
+    register_params["kind"] = json!("compute");
+    call("worker.register", register_params).await.unwrap();
+    call("worker.adopt", scope("compute-race")).await.unwrap();
+
+    // Block the persist inside the registry lock, holding no admission or
+    // view lock, then admit a new prompt: claim advances the generation
+    // while the persist waits.
+    let lock_path = gateway.shared.library.root().join("workers").join("executions.json.lock");
+    let lock_file = std::fs::OpenOptions::new().read(true).write(true).open(&lock_path).unwrap();
+    lock_file.lock_exclusive().unwrap();
+    let mut persist_params = scope("compute-race");
+    persist_params["epoch"] = json!(epoch);
+    persist_params["sequence"] = json!(1);
+    persist_params["operation"] = json!("session.title");
+    persist_params["payload"] = json!({"title": "Stale Title", "source": "user"});
+    let shared = gateway.shared.clone();
+    let persist = tokio::spawn(async move {
+        let peer = peer(true);
+        shared.dispatch("worker.persist", &persist_params, &peer).await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!persist.is_finished(), "persist should still be blocked on the registry lock");
+
+    let session = gateway.shared.session(&sid).await.unwrap();
+    gateway.shared
+        .submit_background(session, "new prompt".into(), "stale-persist-prompt".into(), true, false)
+        .await
+        .unwrap();
+    assert_eq!(gateway.shared.library.session(&sid).unwrap().title, "Worker chat");
+
+    lock_file.unlock().unwrap();
+    drop(lock_file);
+    let refused = persist.await.unwrap().unwrap_err();
+    assert_eq!(refused.data["reason"], "stale_generation", "{refused:?}");
+    assert_eq!(gateway.shared.library.session(&sid).unwrap().title, "Worker chat");
+    let registry: Value = serde_json::from_str(
+        &std::fs::read_to_string(gateway.shared.library.root().join("workers").join("executions.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(registry["receipts"], json!([]), "stale persist committed a receipt: {registry}");
+
+    child.kill().unwrap();
+    child.wait().unwrap();
+    gateway.shutdown().await.unwrap();
+}
