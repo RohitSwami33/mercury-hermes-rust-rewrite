@@ -60,7 +60,7 @@ Where Iced differs from the browser the port adjusts rather than drops:
 
 ## Gateway contract inventory
 
-The pinned stock Hermes v0.23.5 OpenRPC describes **265** regular methods and **54** native methods, with **25** shared names and **294** unique names. Mercury advertises **273** static methods, including **166** names from the stock contract and **26** further native-only names (192 of the 294 unique pinned names; the other 81 are Mercury-only). A shared name establishes dispatch coverage. Stock request schemas, result shapes, and side effects require separate verification. [Pinned OpenRPC contract](https://github.com/NousResearch/hermes-agent/blob/a428f5344f777ccafe389c79d5b09384abef1437/apps/shared/src/gateway-contract.openrpc.json) · [Advertised gateway methods](crates/gateway/src/lib.rs) · [Parity report](API_PARITY_REPORT.md#advertised-methods)
+The pinned stock Hermes v0.23.5 OpenRPC describes **265** regular methods and **54** native methods, with **25** shared names and **294** unique names. Mercury advertises **276** static methods, including **169** names from the stock contract and **26** further native-only names (195 of the 294 unique pinned names; the other 81 are Mercury-only). A shared name establishes dispatch coverage. Stock request schemas, result shapes, and side effects require separate verification. [Pinned OpenRPC contract](https://github.com/NousResearch/hermes-agent/blob/a428f5344f777ccafe389c79d5b09384abef1437/apps/shared/src/gateway-contract.openrpc.json) · [Advertised gateway methods](crates/gateway/src/lib.rs) · [Parity report](API_PARITY_REPORT.md#advertised-methods)
 
 Mercury's MCP servers are not a `config.yaml mcp_servers` map: the profile connector is one sealed-token HTTP endpoint in `mcp-endpoint.json` (surfaced as `mcp`), and plugin servers come from installed plugin manifests, so `mcp.servers.add` and `mcp.servers.remove` have no safe multi-server store to edit yet and stay outstanding. `mcp.servers.status` reports configured state only because Mercury connects per turn and holds no persistent connection; `mcp.servers.test` cold-probes the profile connector with a real handshake.
 
@@ -68,7 +68,7 @@ Mercury's MCP servers are not a `config.yaml mcp_servers` map: the profile conne
 | --- | --- | --- |
 | agents | `agents.list` | — |
 | approval | `approval.pending`, `approval.received`, `approval.respond` | — |
-| billing | — | `billing.auto_reload`, `billing.charge`, `billing.charge_status`, `billing.keep_going_on_credits`, `billing.state`, `billing.step_up` |
+| billing | `billing.state` | `billing.auto_reload`, `billing.charge`, `billing.charge_status`, `billing.keep_going_on_credits`, `billing.step_up` |
 | bot_delivery | `bot_delivery.list` | — |
 | bot_relay | `bot_relay.cancel`, `bot_relay.deliver`, `bot_relay.outbox.drain`, `bot_relay.reply`, `bot_relay.roster.sync`, `bot_relay.settle` | — |
 | browser | `browser.manage` | — |
@@ -106,7 +106,7 @@ Mercury's MCP servers are not a `config.yaml mcp_servers` map: the profile conne
 | pdf | — | `pdf.attach` |
 | pet | `pet.gallery`, `pet.info`, `pet.select` | `pet.cancel`, `pet.cells`, `pet.disable`, `pet.export`, `pet.generate`, `pet.generate.status`, `pet.hatch`, `pet.info.meta`, `pet.remove`, `pet.rename`, `pet.scale`, `pet.thumb` |
 | ping | `ping` | — |
-| plugins | `plugins.list` | `plugins.catalog.lookup`, `plugins.manage` |
+| plugins | `plugins.list`, `plugins.manage` | `plugins.catalog.lookup` |
 | preview | — | `preview.restart` |
 | process | `process.kill`, `process.list`, `process.stop` | — |
 | profiles | `profiles.configure`, `profiles.create`, `profiles.describe`, `profiles.get_asset`, `profiles.list`, `profiles.set_asset` | — |
@@ -126,7 +126,7 @@ Mercury's MCP servers are not a `config.yaml mcp_servers` map: the profile conne
 | subagent | `subagent.interrupt`, `subagent.list`, `subagent.roster`, `subagent.steer`, `subagent.tail` | — |
 | subscription | — | `subscription.change`, `subscription.preview`, `subscription.resume`, `subscription.state`, `subscription.upgrade` |
 | system | `system.battery` | — |
-| terminal | — | `terminal.resize` |
+| terminal | `terminal.resize` | — |
 | tools | `tools.configure`, `tools.list`, `tools.show` | — |
 | toolsets | `toolsets.list` | — |
 | usage | `usage.bars` | — |

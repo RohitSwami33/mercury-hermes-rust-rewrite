@@ -1172,6 +1172,12 @@ async fn every_advertised_method_answers_in_its_published_shape() {
         json!({"failed":false,"state":"failed"})
     );
 
+    // terminal.resize needs its session_id; it records the client width.
+    assert_eq!(
+        call("terminal.resize", json!({"session_id":react_sid,"cols":120})).await.unwrap(),
+        json!({"cols":120})
+    );
+
     let unanswered = [
         "llm.oneshot", "prompt.btw", "command.resolve", "skill.curator.consolidate",
         "free_tier.challenge_result", "display.start", "display.lease.acquire",
@@ -1195,7 +1201,7 @@ async fn every_advertised_method_answers_in_its_published_shape() {
         "command.dispatch", "connectors.tools", "request.answer", "message.react",
         "learning.delete", "learning.edit", "learning.detail",
         "handoff.request", "handoff.state", "handoff.fail",
-        "pet.select",
+        "pet.select", "terminal.resize",
     ];
     for method in METHODS.iter().filter(|name| !name.starts_with("session.") && !name.starts_with("rollback.") && !unanswered.contains(name)
         && !exercised_with_arguments.contains(name))
