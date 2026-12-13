@@ -107,7 +107,9 @@ def _safe_storage_segment(value, label):
 def plugin_data_dir(name):
     """Return (and create) the persistent data directory for a plugin under `<home>/plugin-data/<name>`."""
     segment = _safe_storage_segment(name, "plugin name")
-    target = get_hermes_home() / "plugin-data" / segment
+    if _HOME is None:
+        raise RuntimeError("No Mercury profile is bound to the plugin host")
+    target = _HOME / "plugin-data" / segment
     target.mkdir(parents=True, exist_ok=True)
     return _profile_path(target)
 
