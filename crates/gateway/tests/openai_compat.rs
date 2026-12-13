@@ -20,6 +20,8 @@ struct Provider {
     address: SocketAddr,
     requests: Arc<AtomicUsize>,
     bodies: Arc<Mutex<Vec<Value>>>,
+    gate: Arc<tokio::sync::Semaphore>,
+    gated: Arc<std::sync::atomic::AtomicBool>,
     task: JoinHandle<()>,
 }
 
@@ -33,11 +35,17 @@ impl Provider {
         let observed_requests = Arc::clone(&requests);
         let bodies = Arc::new(Mutex::new(Vec::new()));
         let observed_bodies = Arc::clone(&bodies);
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let observed_gate = Arc::clone(&gate);
+        let gated = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed_gated = Arc::clone(&gated);
         let task = tokio::spawn(async move {
             async fn complete(
-                axum::extract::State((requests, bodies)): axum::extract::State<(
+                axum::extract::State((requests, bodies, gate, gated)): axum::extract::State<(
                     Arc<AtomicUsize>,
                     Arc<Mutex<Vec<Value>>>,
+                    Arc<tokio::sync::Semaphore>,
+                    Arc<std::sync::atomic::AtomicBool>,
                 )>,
                 Json(request): Json<Value>,
             ) -> Response {
@@ -53,6 +61,9 @@ impl Provider {
                             .join("\n")
                     })
                     .unwrap_or_default();
+                if joined.contains("gate-sentinel") && gated.load(Ordering::Relaxed) {
+                    let _permit = gate.acquire().await.unwrap();
+                }
                 let mut body = format!(
                     "data: {}\n\n",
                     json!({
@@ -87,7 +98,7 @@ impl Provider {
                 listener,
                 Router::new()
                     .route("/v1/chat/completions", post(complete))
-                    .with_state((observed_requests, observed_bodies)),
+                    .with_state((observed_requests, observed_bodies, observed_gate, observed_gated)),
             )
             .await
             .unwrap();
@@ -96,6 +107,8 @@ impl Provider {
             address,
             requests,
             bodies,
+            gate,
+            gated,
             task,
         }
     }
@@ -122,6 +135,16 @@ impl Provider {
                     .join("\n---\n")
             })
             .unwrap_or_default()
+    }
+
+    /// Hold every `gate-sentinel` completion at the provider until released.
+    fn hold_requests(&self) {
+        self.gated.store(true, Ordering::Relaxed);
+    }
+
+    fn release_requests(&self) {
+        self.gated.store(false, Ordering::Relaxed);
+        self.gate.add_permits(1);
     }
 }
 
@@ -422,4 +445,118 @@ async fn chat_completions_continues_the_session_named_by_header() {
     assert_eq!(body["error"]["code"], "session_not_found");
 
     gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn idempotency_key_retries_during_and_after_without_duplicating_history() {
+    let home = TempDir::new().unwrap();
+    let provider = Provider::start().await;
+    let gateway = launch(home.path(), &provider).await;
+    let client = http();
+    let url = format!("{}/v1/chat/completions", gateway.http_url());
+    let token = gateway.token().to_owned();
+    let payload = json!({
+        "model": MODEL,
+        "messages": [
+            {"role": "user", "content": "first question"},
+            {"role": "assistant", "content": "first answer-sentinel"},
+            {"role": "user", "content": "gate-sentinel second question"},
+        ],
+    });
+    let send = |payload: Value| {
+        let client = client.clone();
+        let url = url.clone();
+        let token = token.clone();
+        async move {
+            let response = client
+                .post(&url)
+                .bearer_auth(&token)
+                .header("idempotency-key", "retry-key-1")
+                .json(&payload)
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            let session = response
+                .headers()
+                .get("x-hermes-session-id")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let body: Value = response.json().await.unwrap();
+            (status, session, body)
+        }
+    };
+
+    // A retry sent while the first attempt is still at the provider must
+    // settle under the same submission, not refuse as busy and not seed
+    // the past pair a second time.
+    provider.hold_requests();
+    let first = tokio::spawn(send(payload.clone()));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while provider.requests.load(Ordering::Relaxed) < 1 {
+        assert!(std::time::Instant::now() < deadline, "first attempt never reached the provider");
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let retry_during = tokio::spawn(send(payload.clone()));
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    provider.release_requests();
+    let (first_status, first_session, first_body) =
+        tokio::time::timeout(std::time::Duration::from_secs(30), first)
+            .await
+            .expect("first attempt settles")
+            .unwrap();
+    let (retry_status, retry_session, retry_body) =
+        tokio::time::timeout(std::time::Duration::from_secs(30), retry_during)
+            .await
+            .expect("retry during inference settles")
+            .unwrap();
+    assert_eq!(first_status, reqwest::StatusCode::OK, "{first_body}");
+    assert_eq!(retry_status, reqwest::StatusCode::OK, "{retry_body}");
+    assert!(first_session.is_some());
+    assert_eq!(first_session, retry_session);
+    assert_eq!(first_body["choices"][0]["message"]["content"], REPLY);
+    assert_eq!(retry_body["choices"][0]["message"]["content"], REPLY);
+    assert_eq!(provider.requests.load(Ordering::Relaxed), 1, "the turn ran twice");
+
+    // The identical retry after completion replays the same receipt.
+    let (after_status, after_session, after_body) = send(payload.clone()).await;
+    assert_eq!(after_status, reqwest::StatusCode::OK, "{after_body}");
+    assert_eq!(after_session, first_session);
+    assert_eq!(after_body["choices"][0]["message"]["content"], REPLY);
+    assert_eq!(provider.requests.load(Ordering::Relaxed), 1, "the after-completion retry re-ran the turn");
+
+    // The same key with a changed seeded history, or a changed prompt,
+    // is a different request: it fails without touching the transcript.
+    for changed in [
+        json!({"model": MODEL, "messages": [
+            {"role": "user", "content": "first question"},
+            {"role": "assistant", "content": "changed answer"},
+            {"role": "user", "content": "gate-sentinel second question"},
+        ]}),
+        json!({"model": MODEL, "messages": [
+            {"role": "user", "content": "first question"},
+            {"role": "assistant", "content": "first answer-sentinel"},
+            {"role": "user", "content": "gate-sentinel changed question"},
+        ]}),
+    ] {
+        let (status, _session, body) = send(changed.clone()).await;
+        assert_eq!(status, reqwest::StatusCode::CONFLICT, "{body}");
+        assert_openai_error(&body, "invalid_request_error");
+        assert_eq!(body["error"]["code"], "idempotency_conflict", "{body}");
+    }
+    assert_eq!(provider.requests.load(Ordering::Relaxed), 1);
+
+    let session_id = first_session.unwrap();
+    gateway.shutdown().await.unwrap();
+
+    // Exactly the seeded pair plus the answered turn: no retry appended
+    // the history again, and no changed request mutated the transcript.
+    let library = Library::open(home.path()).unwrap();
+    let summary = library.session(&session_id).unwrap();
+    let Some((history, _authority)) = mercury_engine::saved_conversation(&summary.directory).unwrap() else {
+        panic!("keyed session saved no conversation");
+    };
+    assert_eq!(history.turns.len(), 2, "transcript now holds {history:?}");
+    assert_eq!(history.turns[0].prompt, "first question");
+    assert_eq!(history.turns[1].prompt, "gate-sentinel second question");
 }

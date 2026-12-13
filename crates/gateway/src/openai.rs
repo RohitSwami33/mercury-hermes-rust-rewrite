@@ -703,10 +703,65 @@ fn capture_images(dir: &Path, images: &[ImageDataPart]) -> Result<Vec<Attachment
     Ok(attachments)
 }
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    digest
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn image_fingerprints(images: &[ImageDataPart]) -> Value {
+    json!(images
+        .iter()
+        .map(|image| json!([image.name, image.media_type, sha256_hex(&image.data)]))
+        .collect::<Vec<_>>())
+}
+
+/// Bind an Idempotency-Key to the complete request: model, continuation,
+/// system text, every seeded pair (text and image digests), and the final
+/// prompt with its images. A retry that changes any of these is a
+/// different request under the same key and must fail before it mutates
+/// the keyed session.
+fn request_fingerprint(
+    key: &str,
+    model: &str,
+    continuation: &Option<String>,
+    parsed: &Parsed,
+) -> String {
+    let canonical = json!({
+        "key": key,
+        "model": model,
+        "continuation": continuation,
+        "system": parsed.system,
+        "pairs": parsed
+            .pairs
+            .iter()
+            .map(|(user, images, assistant)| {
+                json!([user, image_fingerprints(images), assistant])
+            })
+            .collect::<Vec<_>>(),
+        "prompt": parsed.prompt,
+        "prompt_images": image_fingerprints(&parsed.prompt_images),
+    });
+    sha256_hex(&serde_json::to_vec(&canonical).unwrap_or_default())
+}
+
+fn idempotency_conflict() -> ApiError {
+    ApiError::coded(
+        StatusCode::CONFLICT,
+        "Idempotency-Key was already used with a different request",
+        "invalid_request_error",
+        "idempotency_conflict",
+        Some("Idempotency-Key"),
+    )
+}
+
 fn seed_history(
     shared: &Arc<Shared>,
     session: &Arc<LiveSession>,
-    completion_id: &str,
+    source_prefix: &str,
     model: &str,
     pairs: &[(String, Vec<ImageDataPart>, String)],
 ) -> Result<(), ApiError> {
@@ -724,7 +779,7 @@ fn seed_history(
             status: Status::Complete,
             message_times: Vec::new(),
         };
-        let source = format!("openai-seed:{completion_id}:{index}");
+        let source = format!("{source_prefix}:{index}");
         match shared.try_publish_background_turn(session, &source, &turn, || Ok(())) {
             Ok(true) => {}
             Ok(false) => {
@@ -733,6 +788,11 @@ fn seed_history(
                     "The chat session is busy",
                     "session_busy",
                 ));
+            }
+            Err(error) if error.to_string().contains("Producer identity reused for another result") => {
+                // The stable seed identity already published a different
+                // payload: the key was reused with a changed history.
+                return Err(idempotency_conflict());
             }
             Err(error) => {
                 eprintln!("OpenAI adapter: could not seed conversation history: {error:#}");
@@ -900,6 +960,32 @@ async fn chat_completions_inner(
             Some(key.to_owned())
         }
     };
+    let request_fingerprint = idempotency_key
+        .as_deref()
+        .map(|key| request_fingerprint(key, &model, &continuation, &parsed));
+    // A keyed retry of a changed request fails here, before the keyed
+    // session is opened, seeded, or submitted to: the first request bound
+    // the key to its fingerprint in the session settings at creation.
+    if continuation.is_none()
+        && let (Some(key), Some(fingerprint)) = (&idempotency_key, &request_fingerprint)
+    {
+        let session_key = format!("openai-chat:idem:{key}");
+        if let Some(existing) = shared.library.session_for_request_key(&session_key) {
+            let stored = Settings::read(&existing.directory)
+                .map_err(|error| {
+                    eprintln!("OpenAI adapter: could not read the keyed session: {error:#}");
+                    ApiError::server(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Could not prepare the chat session",
+                        "internal_error",
+                    )
+                })?
+                .creation_fingerprint;
+            if stored.as_deref().is_some_and(|stored| stored != fingerprint) {
+                return Err(idempotency_conflict());
+            }
+        }
+    }
     let completion_id = format!("chatcmpl-{}", &new_id()[..29]);
     let created = now() as u64;
     let (session, session_id) = match &continuation {
@@ -942,15 +1028,23 @@ async fn chat_completions_inner(
             let settings = Settings {
                 source: "api".into(),
                 model: Some(model.clone()),
+                creation_fingerprint: request_fingerprint.clone(),
                 ..Default::default()
             };
             let key = match &idempotency_key {
                 Some(key) => format!("openai-chat:idem:{key}"),
                 None => format!("openai-chat:{completion_id}"),
             };
+            // The initialize closure also runs for an existing keyed
+            // session; preserve its settings (and the fingerprint bound
+            // at creation) instead of overwriting them on a retry.
+            let preserve_existing = idempotency_key.is_some();
             let summary = shared
                 .library
                 .create_background_session("OpenAI chat", &key, |summary| {
+                    if preserve_existing && summary.directory.join("gateway.json").exists() {
+                        return Ok(());
+                    }
                     settings.save(&summary.directory)
                 })
                 .map_err(|error| {
@@ -966,7 +1060,40 @@ async fn chat_completions_inner(
                 .session(&session_id)
                 .await
                 .map_err(|error| rpc_error(&error))?;
-            seed_history(&shared, &session, &completion_id, &model, &parsed.pairs)?;
+            // Re-check the binding on the live session before seeding: a
+            // concurrent first request may have bound the key after the
+            // pre-check above read no existing session. An unbound keyed
+            // session (created before this binding existed) binds now.
+            if let Some(fingerprint) = &request_fingerprint {
+                let mut bound = lock(&session.settings).clone();
+                match bound.creation_fingerprint.as_deref() {
+                    Some(stored) if stored != fingerprint => {
+                        return Err(idempotency_conflict());
+                    }
+                    Some(_) => {}
+                    None => {
+                        bound.creation_fingerprint = Some(fingerprint.clone());
+                        bound.save(&session.dir).map_err(|error| {
+                            eprintln!("OpenAI adapter: could not bind the idempotency key: {error:#}");
+                            ApiError::server(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "Could not prepare the chat session",
+                                "internal_error",
+                            )
+                        })?;
+                        *lock(&session.settings) = bound;
+                    }
+                }
+            }
+            // Seed identities are stable for a keyed request, so a retry
+            // during or after inference replays the published seeds
+            // instead of appending the history again or hitting the busy
+            // fence. Unkeyed requests keep their per-response identity.
+            let seed_prefix = match &idempotency_key {
+                Some(key) => format!("openai-seed:idem:{key}"),
+                None => format!("openai-seed:{completion_id}"),
+            };
+            seed_history(&shared, &session, &seed_prefix, &model, &parsed.pairs)?;
             (session, session_id)
         }
     };
@@ -1292,6 +1419,85 @@ mod tests {
         // An honest set still captures.
         let staged = capture_images(dir.path(), &oversize[..2]).unwrap();
         assert_eq!(staged.len(), 2);
+    }
+
+    #[test]
+    fn request_fingerprint_binds_the_complete_request() {
+        let base = messages(json!([
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "first"},
+            {"role": "assistant", "content": "answer one"},
+            {"role": "user", "content": "next"},
+        ]))
+        .unwrap();
+        let fingerprint = |parsed: &Parsed, continuation: Option<String>| {
+            request_fingerprint("key-1", "fixture-model", &continuation, parsed)
+        };
+        assert_eq!(fingerprint(&base, None), fingerprint(&base, None));
+        // The key, model, continuation, system, every history pair, and
+        // the final prompt all bind: changing any one changes the digest.
+        assert_ne!(
+            request_fingerprint("key-1", "fixture-model", &None, &base),
+            request_fingerprint("key-2", "fixture-model", &None, &base)
+        );
+        assert_ne!(
+            request_fingerprint("key-1", "other-model", &None, &base),
+            request_fingerprint("key-1", "fixture-model", &None, &base)
+        );
+        assert_ne!(
+            fingerprint(&base, Some("session-1".into())),
+            fingerprint(&base, None)
+        );
+        for changed in [
+            json!([
+                {"role": "system", "content": "other system"},
+                {"role": "user", "content": "first"},
+                {"role": "assistant", "content": "answer one"},
+                {"role": "user", "content": "next"},
+            ]),
+            json!([
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "changed first"},
+                {"role": "assistant", "content": "answer one"},
+                {"role": "user", "content": "next"},
+            ]),
+            json!([
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "first"},
+                {"role": "assistant", "content": "changed answer"},
+                {"role": "user", "content": "next"},
+            ]),
+            json!([
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "first"},
+                {"role": "assistant", "content": "answer one"},
+                {"role": "user", "content": "changed next"},
+            ]),
+        ] {
+            let parsed = messages(changed).unwrap();
+            assert_ne!(fingerprint(&parsed, None), fingerprint(&base, None));
+        }
+        // An image part binds by content digest, not by reference.
+        let mut with_image = Parsed {
+            system: base.system.clone(),
+            pairs: base.pairs.clone(),
+            prompt: base.prompt.clone(),
+            prompt_images: base.prompt_images.clone(),
+        };
+        with_image.pairs[0].1.push(ImageDataPart {
+            name: "image.png".into(),
+            media_type: "image/png".into(),
+            data: vec![1, 2, 3],
+        });
+        assert_ne!(fingerprint(&with_image, None), fingerprint(&base, None));
+        let mut other_image = Parsed {
+            system: with_image.system.clone(),
+            pairs: with_image.pairs.clone(),
+            prompt: with_image.prompt.clone(),
+            prompt_images: with_image.prompt_images.clone(),
+        };
+        other_image.pairs[0].1[0].data = vec![1, 2, 4];
+        assert_ne!(fingerprint(&other_image, None), fingerprint(&with_image, None));
     }
 
     #[test]
