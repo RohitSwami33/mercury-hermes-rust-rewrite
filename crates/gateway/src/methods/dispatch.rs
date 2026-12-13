@@ -344,10 +344,16 @@ impl Shared {
         // Writes need the private local client, like `cron.manage` changes. Upstream
         // `cron.status` and the observatory form of `cron.recover` only read admitted
         // work, so they stay open to any canonical peer; the boot scan settles runs.
+        // `plugins.manage` reads its action trimmed (like its handler and
+        // Teams classifier, via the shared `trimmed_action`), so a padded
+        // write cannot slip this gate while the handler executes it.
+        let plugins_manage_action = crate::teams::actions::trimmed_action(params, "action")
+            .filter(|action| !action.is_empty())
+            .unwrap_or("list");
         let changes = (method == "cron.manage" && params["action"].as_str().is_some_and(|action| action != "list"))
             || (method == "plugins.manage"
                 && matches!(
-                    params["action"].as_str().unwrap_or("list"),
+                    plugins_manage_action,
                     "toggle" | "install" | "install_desktop" | "remove_desktop" | "update" | "remove"
                         | "settings" | "update_all" | "auto_update"
                 ))

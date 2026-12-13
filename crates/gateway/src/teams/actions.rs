@@ -41,6 +41,16 @@ pub enum ClassificationError {
     UnknownAction,
 }
 
+/// The string an `action` field names, Unicode-trimmed the way the
+/// `plugins.manage` handler trims it (`str::trim`). The dispatch
+/// write-gate and this classifier must read the action through the same
+/// normalization as the handler, or a whitespace-padded write action
+/// (`" toggle "`) slips past the gate/classifier as an unknown read
+/// while the handler still executes it as the write.
+pub(crate) fn trimmed_action<'a>(params: &'a Value, field: &str) -> Option<&'a str> {
+    params.get(field)?.as_str().map(str::trim)
+}
+
 pub fn classify(method: &str, params: &Value) -> Result<Operation, ClassificationError> {
     use ClassificationError::{UnknownAction, UnknownMethod};
     use Target::*;
@@ -315,8 +325,11 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         // (owner-only), so members are denied every action here.
         "plugins.manage" => match params.get("action") {
             None | Some(Value::Null) => on(Profile, &["discover_plugins"]),
-            Some(action) => match action.as_str() {
-                Some("list" | "inspect" | "onboarding" | "presence") => {
+            // Trimmed exactly like the handler (and empty-after-trim
+            // reads as the handler's `list` default), so padded writes
+            // classify as writes and padded reads as reads.
+            Some(action) => match action.as_str().map(str::trim) {
+                Some("" | "list" | "inspect" | "onboarding" | "presence") => {
                     on(Profile, &["discover_plugins"])
                 }
                 Some(
@@ -637,6 +650,17 @@ mod tests {
             let classified = classify("plugins.manage", &json!({"action":action})).unwrap();
             assert_eq!(classified.target, Target::Profile, "{action}");
             assert_eq!(classified.actions, &["manage_plugins"], "{action}");
+        }
+        // Whitespace-padded actions normalize like the handler trims:
+        // padded writes are writes (members denied the manage scope),
+        // padded reads and blank actions are reads.
+        for action in [" toggle ", "\tsettings\n", " update_all "] {
+            let classified = classify("plugins.manage", &json!({"action":action})).unwrap();
+            assert_eq!(classified.actions, &["manage_plugins"], "{action:?}");
+        }
+        for action in [" list ", " inspect ", "  "] {
+            let classified = classify("plugins.manage", &json!({"action":action})).unwrap();
+            assert_eq!(classified.actions, &["discover_plugins"], "{action:?}");
         }
         assert_eq!(
             classify("plugins.manage", &json!({"action":"explode"})),
