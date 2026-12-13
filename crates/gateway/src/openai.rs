@@ -627,6 +627,7 @@ fn rpc_error(error: &RpcError) -> ApiError {
             "session_not_found",
             Some("session_id"),
         ),
+        "admission_conflict" => idempotency_conflict(),
         "invalid_params" => ApiError::invalid(error.message.clone(), None),
         _ => ApiError::server(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -703,10 +704,72 @@ fn capture_images(dir: &Path, images: &[ImageDataPart]) -> Result<Vec<Attachment
     Ok(attachments)
 }
 
+/// One idempotency reuse with a different complete request. Static text:
+/// no part of either request reaches the reply.
+fn idempotency_conflict() -> ApiError {
+    ApiError::coded(
+        StatusCode::CONFLICT,
+        "Idempotency-Key was already used with a different request",
+        "invalid_request_error",
+        "idempotency_key_conflict",
+        Some("Idempotency-Key"),
+    )
+}
+
+fn image_fingerprint(part: &ImageDataPart) -> Value {
+    let digest = ring::digest::digest(&ring::digest::SHA256, &part.data);
+    json!({
+        "name": part.name,
+        "media_type": part.media_type,
+        "bytes": part.data.len(),
+        "sha256": digest.as_ref().iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+    })
+}
+
+/// Stable identity for one idempotent request: the configured model, the
+/// continuation target if any, every system, history, and final-prompt
+/// text, and every image part's identity. The same key carrying any of
+/// these changed is a different request, never a replay.
+fn request_fingerprint(model: &str, continuation: Option<&str>, parsed: &Parsed) -> String {
+    let canonical = json!({
+        "model": model,
+        "continuation": continuation,
+        "system": parsed.system,
+        "pairs": parsed.pairs.iter().map(|(user, images, assistant)| json!({
+            "user": user,
+            "images": images.iter().map(image_fingerprint).collect::<Vec<_>>(),
+            "assistant": assistant,
+        })).collect::<Vec<_>>(),
+        "prompt": parsed.prompt,
+        "prompt_images": parsed.prompt_images.iter().map(image_fingerprint).collect::<Vec<_>>(),
+    });
+    let digest = ring::digest::digest(
+        &ring::digest::SHA256,
+        &serde_json::to_vec(&canonical).unwrap_or_default(),
+    );
+    digest.as_ref().iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Whether a stored submission belongs to `key` under a different
+/// fingerprint than the submission this request will settle under. A
+/// stored id is `openai:idem:{key}:{fingerprint}`; the key itself may
+/// contain `:` (any graphic character), so the fingerprint is matched by
+/// its fixed trailing width, never by splitting on the first colon.
+fn other_fingerprint_submission(input_id: &str, key: &str, submission_id: &str) -> bool {
+    input_id != submission_id
+        && input_id
+            .strip_prefix("openai:idem:")
+            .is_some_and(|rest| {
+                rest.len() == key.len() + 65
+                    && rest.starts_with(key)
+                    && rest.as_bytes().get(key.len()) == Some(&b':')
+            })
+}
+
 fn seed_history(
     shared: &Arc<Shared>,
     session: &Arc<LiveSession>,
-    completion_id: &str,
+    seed_prefix: &str,
     model: &str,
     pairs: &[(String, Vec<ImageDataPart>, String)],
 ) -> Result<(), ApiError> {
@@ -724,7 +787,7 @@ fn seed_history(
             status: Status::Complete,
             message_times: Vec::new(),
         };
-        let source = format!("openai-seed:{completion_id}:{index}");
+        let source = format!("{seed_prefix}:{index}");
         match shared.try_publish_background_turn(session, &source, &turn, || Ok(())) {
             Ok(true) => {}
             Ok(false) => {
@@ -733,6 +796,11 @@ fn seed_history(
                     "The chat session is busy",
                     "session_busy",
                 ));
+            }
+            // The stable seed identity already published a different turn:
+            // the key was reused with changed history.
+            Err(error) if error.to_string().contains("Producer identity reused") => {
+                return Err(idempotency_conflict());
             }
             Err(error) => {
                 eprintln!("OpenAI adapter: could not seed conversation history: {error:#}");
@@ -881,9 +949,10 @@ async fn chat_completions_inner(
     }
     let continuation = continuation_session(headers)?;
     // Idempotency-Key makes retries safe: the same key resumes the same
-    // adapter session (deterministic request key) and settles under the
-    // same submission id, so the admission layer replays the receipt
-    // instead of running (and billing) the turn twice.
+    // adapter session (deterministic request key) and, bound to the
+    // complete request fingerprint below, settles under the same
+    // submission id, so the admission layer replays the receipt instead
+    // of running (and billing) the turn twice.
     let idempotency_key = match headers.get("idempotency-key") {
         None => None,
         Some(value) => {
@@ -902,6 +971,17 @@ async fn chat_completions_inner(
     };
     let completion_id = format!("chatcmpl-{}", &new_id()[..29]);
     let created = now() as u64;
+    // Bind the key to the complete request: this submission id settles
+    // only this exact model, continuation, system, history, prompt, and
+    // image set, so a retry replays it and any change under the same key
+    // is detected below instead of running (or seeding) a second time.
+    let submission_id = match &idempotency_key {
+        Some(key) => format!(
+            "openai:idem:{key}:{}",
+            request_fingerprint(&model, continuation.as_deref(), &parsed)
+        ),
+        None => format!("openai:{completion_id}"),
+    };
     let (session, session_id) = match &continuation {
         Some(id) => {
             // Continuation is an adapter contract: only sessions this
@@ -966,14 +1046,41 @@ async fn chat_completions_inner(
                 .session(&session_id)
                 .await
                 .map_err(|error| rpc_error(&error))?;
-            seed_history(&shared, &session, &completion_id, &model, &parsed.pairs)?;
             (session, session_id)
         }
     };
-    let submission_id = match &idempotency_key {
-        Some(key) => format!("openai:idem:{key}"),
-        None => format!("openai:{completion_id}"),
-    };
+    if let Some(key) = &idempotency_key {
+        // Refuse a changed request under a settled key before seeding or
+        // admitting anything: the stored submission for this key carries a
+        // different fingerprint, so this attempt must not mutate the
+        // transcript the key already produced.
+        let reused = {
+            let view = lock(&session.view);
+            view.authority
+                .receipts
+                .iter()
+                .any(|receipt| {
+                    receipt
+                        .input_id
+                        .as_deref()
+                        .is_some_and(|input_id| other_fingerprint_submission(input_id, key, &submission_id))
+                })
+        };
+        if reused {
+            return Err(idempotency_conflict());
+        }
+    }
+    if continuation.is_none() {
+        // Stable per-key seed identities make an identical retry a no-op
+        // (the publication check finds the settled seed before the busy
+        // check, even while its answer is still generating) instead of
+        // appending the history a second time under a fresh identity.
+        let seed_prefix = match &idempotency_key {
+            Some(key) => format!("openai-seed:idem:{key}"),
+            None => format!("openai-seed:{completion_id}"),
+        };
+        seed_history(&shared, &session, &seed_prefix, &model, &parsed.pairs)?;
+    }
     // On the continuation path the seeded pairs are already in the
     // session from the request that created it, so only the final
     // prompt's images stage here; on creation they were seeded above.
@@ -1292,6 +1399,73 @@ mod tests {
         // An honest set still captures.
         let staged = capture_images(dir.path(), &oversize[..2]).unwrap();
         assert_eq!(staged.len(), 2);
+    }
+
+    #[test]
+    fn request_fingerprint_binds_the_complete_request() {
+        let image = |byte: u8| ImageDataPart {
+            name: "image.png".into(),
+            media_type: "image/png".into(),
+            data: vec![byte; 4],
+        };
+        let parsed = |assistant: &str, prompt: &str, data: u8| Parsed {
+            system: Some("Be terse.".into()),
+            pairs: vec![("first question".into(), vec![image(data)], assistant.into())],
+            prompt: prompt.into(),
+            prompt_images: vec![image(data)],
+        };
+        let base = request_fingerprint("model", None, &parsed("first answer", "second question", 1));
+        assert_eq!(base.len(), 64);
+        assert_eq!(
+            base,
+            request_fingerprint("model", None, &parsed("first answer", "second question", 1))
+        );
+        // Changed history, changed prompt, changed image bytes, a changed
+        // continuation target, and a changed model all bind differently.
+        assert_ne!(
+            base,
+            request_fingerprint("model", None, &parsed("tampered answer", "second question", 1))
+        );
+        assert_ne!(
+            base,
+            request_fingerprint("model", None, &parsed("first answer", "different question", 1))
+        );
+        assert_ne!(
+            base,
+            request_fingerprint("model", None, &parsed("first answer", "second question", 2))
+        );
+        assert_ne!(
+            base,
+            request_fingerprint("model", Some("session-1"), &parsed("first answer", "second question", 1))
+        );
+        assert_ne!(
+            base,
+            request_fingerprint("other-model", None, &parsed("first answer", "second question", 1))
+        );
+    }
+
+    #[test]
+    fn other_fingerprint_submission_matches_only_the_same_key() {
+        let key = "retry:1";
+        let submission_id = format!("openai:idem:{key}:{}", "a".repeat(64));
+        assert!(other_fingerprint_submission(
+            &format!("openai:idem:{key}:{}", "b".repeat(64)),
+            key,
+            &submission_id
+        ));
+        // The identical submission and a different key's submission (even
+        // one sharing a colon-bearing prefix) are not reuse under this key.
+        assert!(!other_fingerprint_submission(&submission_id, key, &submission_id));
+        assert!(!other_fingerprint_submission(
+            &format!("openai:idem:retry:{}", "b".repeat(64)),
+            key,
+            &submission_id
+        ));
+        assert!(!other_fingerprint_submission(
+            &format!("openai:{key}"),
+            key,
+            &submission_id
+        ));
     }
 
     #[test]

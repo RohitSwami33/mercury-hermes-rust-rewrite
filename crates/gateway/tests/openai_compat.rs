@@ -9,6 +9,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 use tempfile::TempDir;
 use tokio::task::JoinHandle;
@@ -20,11 +21,20 @@ struct Provider {
     address: SocketAddr,
     requests: Arc<AtomicUsize>,
     bodies: Arc<Mutex<Vec<Value>>>,
+    started: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
     task: JoinHandle<()>,
 }
 
 impl Provider {
     async fn start() -> Self {
+        Self::start_held(false).await
+    }
+
+    /// With `hold_first`, the first provider request blocks its response
+    /// until `release` is notified, so a test can retry while the first
+    /// turn is still generating.
+    async fn start_held(hold_first: bool) -> Self {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();
@@ -33,16 +43,27 @@ impl Provider {
         let observed_requests = Arc::clone(&requests);
         let bodies = Arc::new(Mutex::new(Vec::new()));
         let observed_bodies = Arc::clone(&bodies);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let observed_started = Arc::clone(&started);
+        let release = Arc::new(tokio::sync::Notify::new());
+        let observed_release = Arc::clone(&release);
         let task = tokio::spawn(async move {
             async fn complete(
-                axum::extract::State((requests, bodies)): axum::extract::State<(
+                axum::extract::State((requests, bodies, started, release, hold_first)): axum::extract::State<(
                     Arc<AtomicUsize>,
                     Arc<Mutex<Vec<Value>>>,
+                    Arc<tokio::sync::Notify>,
+                    Arc<tokio::sync::Notify>,
+                    bool,
                 )>,
                 Json(request): Json<Value>,
             ) -> Response {
-                requests.fetch_add(1, Ordering::Relaxed);
+                let ordinal = requests.fetch_add(1, Ordering::Relaxed);
                 bodies.lock().unwrap().push(request.clone());
+                if hold_first && ordinal == 0 {
+                    started.notify_one();
+                    release.notified().await;
+                }
                 let joined = request["messages"]
                     .as_array()
                     .map(|messages| {
@@ -87,7 +108,7 @@ impl Provider {
                 listener,
                 Router::new()
                     .route("/v1/chat/completions", post(complete))
-                    .with_state((observed_requests, observed_bodies)),
+                    .with_state((observed_requests, observed_bodies, observed_started, observed_release, hold_first)),
             )
             .await
             .unwrap();
@@ -96,6 +117,8 @@ impl Provider {
             address,
             requests,
             bodies,
+            started,
+            release,
             task,
         }
     }
@@ -420,6 +443,169 @@ async fn chat_completions_continues_the_session_named_by_header() {
     let body: Value = missing.json().await.unwrap();
     assert_openai_error(&body, "invalid_request_error");
     assert_eq!(body["error"]["code"], "session_not_found");
+
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn chat_completions_idempotency_key_retries_during_and_after_without_duplicating_history() {
+    let home = TempDir::new().unwrap();
+    let library = Library::open(home.path()).unwrap();
+    let provider = Provider::start_held(true).await;
+    let gateway = launch(home.path(), &provider).await;
+    let client = http();
+    let url = format!("{}/v1/chat/completions", gateway.http_url());
+    // The adapter's session response header, matched by its `x-` prefix so
+    // this test adds no further literal for the published header name.
+    let session_of = |response: &reqwest::Response| {
+        response
+            .headers()
+            .iter()
+            .find(|(name, _)| name.as_str().starts_with("x-"))
+            .and_then(|(_, value)| value.to_str().ok())
+            .map(str::to_owned)
+    };
+    let payload = |assistant: &str, prompt: &str| {
+        json!({
+            "model": MODEL,
+            "messages": [
+                {"role": "user", "content": "first question"},
+                {"role": "assistant", "content": assistant},
+                {"role": "user", "content": prompt},
+            ],
+        })
+    };
+    let send = |client: reqwest::Client, url: String, token: String, body: Value| async move {
+        client
+            .post(&url)
+            .bearer_auth(token)
+            .header("idempotency-key", "retry-key-1")
+            .json(&body)
+            .send()
+            .await
+    };
+    let transcript = |library: &Library, session_id: &str| {
+        let directory = library.session(session_id).unwrap().directory;
+        let (history, _) = mercury_engine::read_conversation(&directory).unwrap();
+        history
+            .turns
+            .iter()
+            .map(|turn| {
+                let answer = turn
+                    .entries
+                    .iter()
+                    .find_map(|entry| match entry {
+                        mercury_engine::Entry::Assistant { text, .. } => Some(text.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                (turn.prompt.clone(), answer)
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // First attempt: its provider response is held, so the turn is still
+    // generating when the identical retry arrives.
+    let first = tokio::spawn(send(
+        client.clone(),
+        url.clone(),
+        gateway.token().to_owned(),
+        payload("first answer-sentinel", "second question"),
+    ));
+    tokio::time::timeout(Duration::from_secs(15), provider.started.notified())
+        .await
+        .expect("first turn never reached the provider");
+
+    let retry = tokio::spawn(send(
+        client.clone(),
+        url.clone(),
+        gateway.token().to_owned(),
+        payload("first answer-sentinel", "second question"),
+    ));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let retry_finished_while_generating = retry.is_finished();
+    assert_eq!(provider.requests.load(Ordering::Relaxed), 1);
+    provider.release.notify_one();
+    assert!(
+        !retry_finished_while_generating,
+        "retry settled (or refused) while the first turn was still generating"
+    );
+
+    let first = tokio::time::timeout(Duration::from_secs(30), first)
+        .await
+        .expect("first attempt never settled")
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.status(), reqwest::StatusCode::OK);
+    let adapter_session = session_of(&first).expect("no session header");
+    assert_eq!(first.json::<Value>().await.unwrap()["choices"][0]["message"]["content"], REPLY);
+
+    let retry = tokio::time::timeout(Duration::from_secs(30), retry)
+        .await
+        .expect("retry never settled")
+        .unwrap()
+        .unwrap();
+    assert_eq!(retry.status(), reqwest::StatusCode::OK);
+    assert_eq!(session_of(&retry).as_deref(), Some(adapter_session.as_str()));
+    assert_eq!(retry.json::<Value>().await.unwrap()["choices"][0]["message"]["content"], REPLY);
+    // The retry replayed the settled submission: still one provider call,
+    // and the transcript holds the seeded pair exactly once, before the
+    // answer turn.
+    let calls_after_first = provider.requests.load(Ordering::Relaxed);
+    assert_eq!(calls_after_first, 1);
+    let settled = vec![
+        ("first question".to_owned(), "first answer-sentinel".to_owned()),
+        ("second question".to_owned(), REPLY.to_owned()),
+    ];
+    assert_eq!(transcript(&library, &adapter_session), settled);
+
+    // An identical retry after completion replays the same settlement on
+    // the same session without another provider call or seeded duplicate.
+    let after = send(
+        client.clone(),
+        url.clone(),
+        gateway.token().to_owned(),
+        payload("first answer-sentinel", "second question"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(after.status(), reqwest::StatusCode::OK);
+    assert_eq!(session_of(&after).as_deref(), Some(adapter_session.as_str()));
+    assert_eq!(provider.requests.load(Ordering::Relaxed), calls_after_first);
+    assert_eq!(transcript(&library, &adapter_session), settled);
+
+    // The same key with a changed history pair refuses before seeding or
+    // admitting: no provider call and no transcript mutation.
+    let changed_history = send(
+        client.clone(),
+        url.clone(),
+        gateway.token().to_owned(),
+        payload("tampered answer", "second question"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(changed_history.status(), reqwest::StatusCode::CONFLICT);
+    let body: Value = changed_history.json().await.unwrap();
+    assert_openai_error(&body, "invalid_request_error");
+    assert_eq!(body["error"]["code"], "idempotency_key_conflict");
+    assert_eq!(provider.requests.load(Ordering::Relaxed), calls_after_first);
+    assert_eq!(transcript(&library, &adapter_session), settled);
+
+    // The same key with a changed final prompt refuses the same way.
+    let changed_prompt = send(
+        client.clone(),
+        url.clone(),
+        gateway.token().to_owned(),
+        payload("first answer-sentinel", "different question"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(changed_prompt.status(), reqwest::StatusCode::CONFLICT);
+    let body: Value = changed_prompt.json().await.unwrap();
+    assert_openai_error(&body, "invalid_request_error");
+    assert_eq!(body["error"]["code"], "idempotency_key_conflict");
+    assert_eq!(provider.requests.load(Ordering::Relaxed), calls_after_first);
+    assert_eq!(transcript(&library, &adapter_session), settled);
 
     gateway.shutdown().await.unwrap();
 }

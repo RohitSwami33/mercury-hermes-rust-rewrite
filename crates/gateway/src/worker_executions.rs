@@ -1143,14 +1143,20 @@ impl Shared {
         let (sid_after, operation_after) = (sid.clone(), operation.clone());
         let registry_session = session.clone();
         let result = worker_blocking(move || {
-            // Generation, history snapshot, and epoch are read here, after
-            // the handler's awaits: the registry fences must compare live
-            // state, not a pre-await snapshot.
+            // The claim check comes first, outside the admissions lock: a
+            // prompt admitted while this call waits on the registry still
+            // advances the generation, and the snapshot below then refuses
+            // the claim as stale instead of settling against the old one.
+            registry.verify_claim(&eid, &sid, claim_gen, &digest)?;
+            // Serialize the generation snapshot and the whole effect with
+            // admission (admissions lock, then the session view, matching
+            // `admit`): no new prompt can advance the generation between
+            // the check and the write.
+            let _admissions = lock(&shared.admissions);
             let (session_generation, turns) = {
                 let view = lock(&registry_session.view);
                 (view.generation, view.history.turns.clone())
             };
-            registry.verify_claim(&eid, &sid, claim_gen, &digest)?;
             let mut effect = |ctx: &EffectContext, op: &str, body: &Value| {
                 worker_effect(&library, &sid, &turns, ctx, op, body)
             };
