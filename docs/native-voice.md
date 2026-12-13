@@ -18,11 +18,11 @@ Windows and Linux use Mercury's Rust recognizer for dictation and conversation i
 
 For dictation, leave Language blank for language detection, or set a code such as `fr`. For wake detection, blank uses English; set the language explicitly for a phrase in another language.
 
-If a microphone disconnects, cannot open, or loses permission, Mercury turns off wake listening. **Voice & Audio** shows the reason. Reconnect the device or grant permission, then choose **Retry wake listening** or enter `/wake on`. Changing chats and restarting the app leave listening off. A quiet recording or a temporary recognizer error can still rearm automatically.
+If a microphone disconnects, cannot open, or loses permission, Mercury turns off wake listening. **Voice & Audio** shows the reason. Reconnect the device or grant permission, then choose **Retry wake listening** or enter `/wake on`. Changing chats and restarting the app leave listening off. A quiet recording or a temporary recognizer error can still rearm automatically. If this app build cannot start dictation, automatic listening pauses for this launch and your saved preference stays intact.
 
 The recognizer works in memory. Only the model files are downloaded. Audio is not uploaded by the recognizer. Once you submit a transcribed command, its text is handled like any other message and may be sent to your configured model provider.
 
-Turn off **Read replies aloud** to stop automatic playback and clear a reply waiting for dictation to finish. The read button on an individual message remains available. **Stop speaking** cancels the current and queued audio. In a voice conversation, starting another spoken turn interrupts the previous reply. Switching chats or signing out ends playback.
+Turn off **Read replies aloud** to stop automatic playback and clear a reply waiting for dictation to finish. The read button on an individual message remains available. **Stop speaking** cancels the current and queued audio. In a voice conversation, starting another spoken turn interrupts the previous reply. Switching chats or signing out ends playback. Turning off automatic reading during a spoken reply ends the conversation so the microphone stays off.
 
 ## Offline setup
 
