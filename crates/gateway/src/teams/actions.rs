@@ -41,6 +41,10 @@ pub enum ClassificationError {
     UnknownAction,
 }
 
+pub(crate) fn trimmed_action<'a>(params: &'a Value, field: &str) -> Option<&'a str> {
+    params.get(field)?.as_str().map(str::trim)
+}
+
 pub fn classify(method: &str, params: &Value) -> Result<Operation, ClassificationError> {
     use ClassificationError::{UnknownAction, UnknownMethod};
     use Target::*;
@@ -142,6 +146,16 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "approval.pending" | "approval.received" => on(Session, &["view_approvals"]),
         "approval.respond" => on(Session, &["respond_to_approval"]),
         "file.attach" => on(Session, &["attach_files"]),
+        "pdf.attach" => {
+            let has_bytes = ["content_base64", "data"]
+                .iter()
+                .any(|field| trimmed_action(params, field).is_some_and(|value| !value.is_empty()));
+            if has_bytes {
+                on(Session, &["attach_files"])
+            } else {
+                on(UnscopedProfile, &[])
+            }
+        }
         "complete.path" => on(Workspace, &["browse_workspace_paths"]),
         "shell.exec" => on(Workspace, &["run_shell"]),
         "process.list" => on(Session, &["list_processes"]),
@@ -396,6 +410,12 @@ mod tests {
         let session_diff = classify("rollback.session_diff", &json!({"session_id":"s"})).unwrap();
         assert_eq!(session_diff.target, Target::Session);
         assert_eq!(session_diff.actions, &["view_session"]);
+        let pdf_bytes = classify("pdf.attach", &json!({"session_id":"s", "content_base64":"AAAA"})).unwrap();
+        assert_eq!(pdf_bytes.target, Target::Session);
+        assert_eq!(pdf_bytes.actions, &["attach_files"]);
+        let pdf_host = classify("pdf.attach", &json!({"session_id":"s", "path":"/tmp/doc.pdf"})).unwrap();
+        assert_eq!(pdf_host.target, Target::UnscopedProfile);
+        assert!(pdf_host.actions.is_empty());
         assert_eq!(
             classify("unknown.operation", &json!({})),
             Err(ClassificationError::UnknownMethod)

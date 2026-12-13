@@ -650,6 +650,42 @@ struct SubmissionFence {
     generation: u64,
 }
 
+/// The staged-set refusal for one candidate, shared by `file.attach` and
+/// the `image.*` / `pdf.attach` verbs: re-staging the identical snapshot
+/// is a no-op, a new snapshot must fit the part count and the combined
+/// size. Callers check the previewed (not yet captured) attachment so a
+/// refusal writes no blob. Sums saturate: persisted entries are
+/// client-shaped data.
+pub(super) fn staged_cap_error(
+    staged: &BTreeMap<String, Attachment>,
+    key: &str,
+    attachment: &Attachment,
+) -> Option<RpcError> {
+    if staged.contains_key(key)
+        || staged
+            .values()
+            .any(|entry| entry.content_digest() == attachment.content_digest())
+    {
+        return None;
+    }
+    if staged.len() >= mercury_engine::MAX_ATTACHMENTS {
+        return Some(RpcError::invalid(format!(
+            "too many staged attachments (cap is {}); detach one first",
+            mercury_engine::MAX_ATTACHMENTS
+        )));
+    }
+    let staged_bytes = staged
+        .values()
+        .fold(0usize, |total, entry| total.saturating_add(entry.byte_len()));
+    if staged_bytes.saturating_add(attachment.byte_len()) > mercury_engine::MAX_ATTACHMENT_TOTAL_BYTES {
+        return Some(RpcError::invalid(format!(
+            "staged attachments exceed the {} MiB combined limit; detach one first",
+            mercury_engine::MAX_ATTACHMENT_TOTAL_BYTES / (1024 * 1024)
+        )));
+    }
+    None
+}
+
 impl Shared {
     pub(super) async fn attach_file(&self, params: &Value, peer: &Peer) -> RpcResult {
         let session = self.attached(params, peer).await?;

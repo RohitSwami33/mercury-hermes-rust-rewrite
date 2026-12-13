@@ -43,6 +43,7 @@ pub(super) const METHODS: &[&str] = &[
     "mcp.servers.list",
     "model.options",
     "onboarding.state",
+    "pdf.attach",
     "plugins.list",
     "profiles.configure",
     "profiles.create",
@@ -1314,6 +1315,7 @@ fn unlink_profile_assets(dir: &Path, asset: &str) -> Result<usize> {
 }
 
 mod dispatch;
+mod pdf_attach;
 
 /// One `cron.manage` list row, shared with the native cron methods.
 fn cron_job_row(job: &cron::Job) -> Value {

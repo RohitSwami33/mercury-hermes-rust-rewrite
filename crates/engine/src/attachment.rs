@@ -83,7 +83,15 @@ fn blob_dir(session: &Path) -> Result<PathBuf> {
 }
 
 impl Attachment {
-    pub(crate) fn byte_len(&self) -> usize { self.bytes }
+    pub fn byte_len(&self) -> usize { self.bytes }
+
+    pub fn content_digest(&self) -> &str { &self.digest }
+
+    /// Where this attachment's blob lives (or will live once captured),
+    /// without creating the blob directory or reading the blob.
+    pub fn blob_path(&self, session: &Path) -> PathBuf {
+        session.join("attachments").join(&self.digest)
+    }
 
     /// Retained request size: about four bytes per text token, or a fixed image allowance.
     pub fn estimated_tokens(&self) -> usize {
@@ -91,6 +99,19 @@ impl Attachment {
     }
 
     pub fn capture(session: &Path, selected: &Path) -> Result<Self> {
+        let (name, data) = Self::read_selected(selected)?;
+        Self::capture_bytes(session, name, &data)
+    }
+
+    /// Read and validate a selected file exactly like `capture`, but
+    /// without writing its blob: the identity a later `capture` of the
+    /// same file produces. Lets callers check size caps first.
+    pub fn preview_capture(selected: &Path) -> Result<Self> {
+        let (name, data) = Self::read_selected(selected)?;
+        Self::preview_bytes(name, &data)
+    }
+
+    fn read_selected(selected: &Path) -> Result<(String, Vec<u8>)> {
         ensure!(fs::metadata(selected)?.is_file(), "Select a regular file");
         let file = fs::File::open(selected).context("Could not read the selected file")?;
         let meta = file.metadata()?;
@@ -112,15 +133,26 @@ impl Attachment {
             data.len() as u64 <= MAX_ATTACHMENT_BYTES,
             "Attachment grew past 4 MiB while reading"
         );
-        Self::capture_bytes(session, name, &data)
+        Ok((name, data))
     }
 
     pub fn capture_data_url(session: &Path, name: String, url: &str) -> Result<Self> {
+        let data = Self::decode_data_url(url)?;
+        Self::capture_bytes(session, name, &data)
+    }
+
+    /// Decode and validate a data URL exactly like `capture_data_url`,
+    /// but without writing its blob. Lets callers check size caps first.
+    pub fn preview_data_url(name: String, url: &str) -> Result<Self> {
+        let data = Self::decode_data_url(url)?;
+        Self::preview_bytes(name, &data)
+    }
+
+    fn decode_data_url(url: &str) -> Result<Vec<u8>> {
         let (header, encoded) = url.split_once(',').context("Invalid data URL")?;
         ensure!(header.starts_with("data:") && header.ends_with(";base64"), "Expected a base64 data URL");
         ensure!(encoded.len() <= 4 * (MAX_ATTACHMENT_BYTES as usize).div_ceil(3), "File exceeds the attachment limit");
-        let data = STANDARD.decode(encoded).context("Invalid attachment encoding")?;
-        Self::capture_bytes(session, name, &data)
+        STANDARD.decode(encoded).context("Invalid attachment encoding")
     }
 
     pub fn validate_bytes(name: &str, data: &[u8]) -> Result<&'static str> {
@@ -137,8 +169,21 @@ impl Attachment {
     }
 
     pub fn capture_bytes(session: &Path, name: String, data: &[u8]) -> Result<Self> {
+        let preview = Self::preview_bytes(name.clone(), data)?;
+        Self::store(session, name, preview.media_type, data)
+    }
+
+    /// Validate bytes and name exactly like `capture_bytes`, but without
+    /// writing the blob: the identity a later `capture_bytes` of the
+    /// same input produces. Lets callers check size caps first.
+    pub fn preview_bytes(name: String, data: &[u8]) -> Result<Self> {
         let media_type = Self::validate_bytes(&name, data)?.to_owned();
-        Self::store(session, name, media_type, data)
+        Ok(Self {
+            name,
+            digest: hash(data),
+            media_type,
+            bytes: data.len(),
+        })
     }
 
     pub(crate) fn capture_tool_media(session: &Path, mime: &str, data: &[u8]) -> Result<Self> {
@@ -349,6 +394,21 @@ mod tests {
         data.push(0);
         let error = Attachment::read_validated("large.png", data.as_slice()).unwrap_err();
         assert_eq!(error.to_string(), "Attachments must be 4 MiB or smaller");
+    }
+
+    #[test]
+    fn previews_identify_without_writing_a_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let preview = Attachment::preview_bytes("notes.txt".into(), b"notes").unwrap();
+        assert!(!dir.path().join("attachments").exists());
+        let captured = Attachment::capture_bytes(dir.path(), "notes.txt".into(), b"notes").unwrap();
+        assert_eq!(preview, captured);
+        assert_eq!(preview.blob_path(dir.path()), captured.snapshot_path(dir.path()).unwrap());
+        let source = dir.path().join("notes.txt");
+        fs::write(&source, b"notes").unwrap();
+        assert_eq!(Attachment::preview_capture(&source).unwrap(), captured);
+        let url = "data:text/plain;base64,bm90ZXM=";
+        assert_eq!(Attachment::preview_data_url("notes.txt".into(), url).unwrap(), captured);
     }
 
     #[test]

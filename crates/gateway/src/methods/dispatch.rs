@@ -343,6 +343,15 @@ impl Shared {
         // `cron.status` and the observatory form of `cron.recover` only read admitted
         // work, so they stay open to any canonical peer; the boot scan settles runs.
         let changes = (method == "cron.manage" && params["action"].as_str().is_some_and(|action| action != "list"))
+            // `pdf.attach` with a host `path` (and no base64 payload,
+            // which wins in the handler) reads a gateway-host file:
+            // trimmed the same way here, in the Teams classifier, and in
+            // the handler, so a padded path cannot slip this gate while
+            // the handler still reads the file.
+            || (method == "pdf.attach"
+                && crate::teams::actions::trimmed_action(params, "path").is_some_and(|path| !path.is_empty())
+                && crate::teams::actions::trimmed_action(params, "content_base64").is_none_or(|value| value.is_empty())
+                && crate::teams::actions::trimmed_action(params, "data").is_none_or(|value| value.is_empty()))
             || matches!(method, "cron.submit" | "cron.cancel")
             || (method == "cron.recover"
                 && params.get("job_id").is_none_or(|value| value.is_null())
@@ -1072,6 +1081,7 @@ impl Shared {
             "cron.manage" => self.manage_cron(params).await,
             "inbox.list" => self.inbox_list(params).await,
             "inbox.read" => self.inbox_read(params).await,
+            "pdf.attach" => self.native_pdf_attach(params, peer).await,
             "cron.submit" => self.native_cron_submit(params).await,
             "cron.status" => self.native_cron_status(params).await,
             "cron.cancel" => self.native_cron_cancel(params).await,
