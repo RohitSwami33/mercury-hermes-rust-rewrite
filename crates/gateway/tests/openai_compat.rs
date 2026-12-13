@@ -25,6 +25,20 @@ struct Provider {
 
 impl Provider {
     async fn start() -> Self {
+        Self::start_with_gate(None).await.0
+    }
+
+    /// A provider that signals each request on `entered` and then blocks
+    /// until `release` is given a permit, so tests can retry mid-inference.
+    async fn start_gated() -> (Self, Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Semaphore>) {
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let (provider, entered) = Self::start_with_gate(Some(release.clone())).await;
+        (provider, entered, release)
+    }
+
+    async fn start_with_gate(
+        gate: Option<Arc<tokio::sync::Semaphore>>,
+    ) -> (Self, Arc<tokio::sync::Semaphore>) {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();
@@ -33,16 +47,24 @@ impl Provider {
         let observed_requests = Arc::clone(&requests);
         let bodies = Arc::new(Mutex::new(Vec::new()));
         let observed_bodies = Arc::clone(&bodies);
+        let entered = Arc::new(tokio::sync::Semaphore::new(0));
+        let observed_entered = Arc::clone(&entered);
         let task = tokio::spawn(async move {
             async fn complete(
-                axum::extract::State((requests, bodies)): axum::extract::State<(
+                axum::extract::State((requests, bodies, entered, gate)): axum::extract::State<(
                     Arc<AtomicUsize>,
                     Arc<Mutex<Vec<Value>>>,
+                    Arc<tokio::sync::Semaphore>,
+                    Option<Arc<tokio::sync::Semaphore>>,
                 )>,
                 Json(request): Json<Value>,
             ) -> Response {
                 requests.fetch_add(1, Ordering::Relaxed);
                 bodies.lock().unwrap().push(request.clone());
+                entered.add_permits(1);
+                if let Some(gate) = &gate {
+                    let _permit = gate.acquire().await;
+                }
                 let joined = request["messages"]
                     .as_array()
                     .map(|messages| {
@@ -87,17 +109,20 @@ impl Provider {
                 listener,
                 Router::new()
                     .route("/v1/chat/completions", post(complete))
-                    .with_state((observed_requests, observed_bodies)),
+                    .with_state((observed_requests, observed_bodies, observed_entered, gate)),
             )
             .await
             .unwrap();
         });
-        Self {
-            address,
-            requests,
-            bodies,
-            task,
-        }
+        (
+            Self {
+                address,
+                requests,
+                bodies,
+                task,
+            },
+            entered,
+        )
     }
 
     fn config(&self) -> Config {
@@ -420,6 +445,160 @@ async fn chat_completions_continues_the_session_named_by_header() {
     let body: Value = missing.json().await.unwrap();
     assert_openai_error(&body, "invalid_request_error");
     assert_eq!(body["error"]["code"], "session_not_found");
+
+    gateway.shutdown().await.unwrap();
+}
+
+/// `(prompt, assistant text)` per saved turn, for transcript assertions.
+fn transcript(home: &std::path::Path, session_id: &str) -> Vec<(String, String)> {
+    let library = Library::open(home).unwrap();
+    let summary = library.session(session_id).unwrap();
+    let (history, _) = mercury_engine::saved_conversation(&summary.directory)
+        .unwrap()
+        .expect("adapter session has a saved conversation");
+    history
+        .turns
+        .iter()
+        .map(|turn| {
+            let reply = turn
+                .entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    mercury_engine::Entry::Assistant { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            (turn.prompt.clone(), reply)
+        })
+        .collect()
+}
+
+fn idempotent_payload() -> Value {
+    json!({
+        "model": MODEL,
+        "messages": [
+            {"role": "user", "content": "seeded question"},
+            {"role": "assistant", "content": "seeded answer"},
+            {"role": "user", "content": "follow-up question"},
+        ],
+    })
+}
+
+#[tokio::test]
+async fn chat_completions_idempotent_retry_after_completion_replays_without_duplicating_history() {
+    let home = TempDir::new().unwrap();
+    let provider = Provider::start().await;
+    let gateway = launch(home.path(), &provider).await;
+    let client = http();
+    let url = format!("{}/v1/chat/completions", gateway.http_url());
+    let send = |payload: Value| {
+        client
+            .post(&url)
+            .bearer_auth(gateway.token())
+            .header("idempotency-key", "retry-after-completion")
+            .json(&payload)
+    };
+
+    let first = send(idempotent_payload()).send().await.unwrap();
+    assert_eq!(first.status(), reqwest::StatusCode::OK);
+    let session_id = first
+        .headers()
+        .get("x-hermes-session-id")
+        .and_then(|value| value.to_str().ok())
+        .unwrap()
+        .to_owned();
+    let completion: Value = first.json().await.unwrap();
+    assert_eq!(completion["choices"][0]["message"]["content"], REPLY);
+    let before = transcript(home.path(), &session_id);
+    assert_eq!(
+        before,
+        vec![
+            ("seeded question".to_owned(), "seeded answer".to_owned()),
+            ("follow-up question".to_owned(), REPLY.to_owned()),
+        ]
+    );
+    let provider_calls = provider.requests.load(Ordering::Relaxed);
+
+    // The identical retry replays the settled submission: same session,
+    // same answer, no second seeded pair and no second provider turn.
+    let retry = send(idempotent_payload()).send().await.unwrap();
+    assert_eq!(retry.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        retry
+            .headers()
+            .get("x-hermes-session-id")
+            .and_then(|value| value.to_str().ok()),
+        Some(session_id.as_str())
+    );
+    let replay: Value = retry.json().await.unwrap();
+    assert_eq!(replay["choices"][0]["message"]["content"], REPLY);
+    assert_eq!(transcript(home.path(), &session_id), before);
+    assert_eq!(provider.requests.load(Ordering::Relaxed), provider_calls);
+
+    // The same key with a changed history is a conflict and mutates
+    // nothing: no seed, no submission, no provider call.
+    let mut changed = idempotent_payload();
+    changed["messages"][1]["content"] = json!("changed seeded answer");
+    let conflict = send(changed).send().await.unwrap();
+    assert_eq!(conflict.status(), reqwest::StatusCode::CONFLICT);
+    let body: Value = conflict.json().await.unwrap();
+    assert_openai_error(&body, "invalid_request_error");
+    assert_eq!(body["error"]["code"], "idempotency_conflict");
+    assert_eq!(body["error"]["param"], "Idempotency-Key");
+    assert_eq!(transcript(home.path(), &session_id), before);
+    assert_eq!(provider.requests.load(Ordering::Relaxed), provider_calls);
+
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn chat_completions_idempotent_retry_during_inference_waits_for_the_same_turn() {
+    let home = TempDir::new().unwrap();
+    let (provider, entered, release) = Provider::start_gated().await;
+    let gateway = launch(home.path(), &provider).await;
+    let client = http();
+    let url = format!("{}/v1/chat/completions", gateway.http_url());
+    let send = || {
+        client
+            .post(&url)
+            .bearer_auth(gateway.token())
+            .header("idempotency-key", "retry-during-inference")
+            .json(&idempotent_payload())
+    };
+
+    let first = tokio::spawn(send().send());
+    entered.acquire().await.unwrap().forget();
+    let retry = tokio::spawn(send().send());
+    // The retry must neither 409 on the busy session nor finish early:
+    // it settles under the in-flight submission and waits for its turn.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!retry.is_finished(), "retry finished during inference");
+    assert_eq!(provider.requests.load(Ordering::Relaxed), 1);
+    release.add_permits(16);
+
+    let first = first.await.unwrap().unwrap();
+    assert_eq!(first.status(), reqwest::StatusCode::OK);
+    let session_id = first
+        .headers()
+        .get("x-hermes-session-id")
+        .and_then(|value| value.to_str().ok())
+        .unwrap()
+        .to_owned();
+    let completion: Value = first.json().await.unwrap();
+    assert_eq!(completion["choices"][0]["message"]["content"], REPLY);
+    let retry = retry.await.unwrap().unwrap();
+    assert_eq!(retry.status(), reqwest::StatusCode::OK);
+    let replay: Value = retry.json().await.unwrap();
+    assert_eq!(replay["choices"][0]["message"]["content"], REPLY);
+    assert_eq!(provider.requests.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        transcript(home.path(), &session_id),
+        vec![
+            ("seeded question".to_owned(), "seeded answer".to_owned()),
+            ("follow-up question".to_owned(), REPLY.to_owned()),
+        ]
+    );
 
     gateway.shutdown().await.unwrap();
 }

@@ -481,6 +481,13 @@ fn rpc_error(error: &RpcError) -> ApiError {
             Some("session_id"),
         ),
         "invalid_params" => ApiError::invalid(error.message.clone(), None),
+        "admission_conflict" => ApiError::coded(
+            StatusCode::CONFLICT,
+            "Idempotency-Key was already used with a different request",
+            "invalid_request_error",
+            "idempotency_conflict",
+            Some("Idempotency-Key"),
+        ),
         _ => ApiError::server(
             StatusCode::INTERNAL_SERVER_ERROR,
             "The gateway could not run this request",
@@ -514,10 +521,50 @@ fn continuation_session(headers: &HeaderMap) -> Result<Option<String>, ApiError>
     Ok(Some(id.to_owned()))
 }
 
+/// Canonical JSON for request fingerprints: object keys sorted recursively,
+/// so a retry that merely reorders JSON keys binds to the same request.
+fn canonical_value(value: &Value) -> Value {
+    match value {
+        Value::Object(fields) => {
+            let mut keys: Vec<&String> = fields.keys().collect();
+            keys.sort();
+            Value::Object(
+                keys.into_iter()
+                    .map(|key| (key.clone(), canonical_value(&fields[key.as_str()])))
+                    .collect(),
+            )
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonical_value).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Bind an Idempotency-Key to the complete request (model, continuation
+/// target, and the raw body including history), as a SHA-256 hex digest.
+fn request_fingerprint(
+    body: &serde_json::Map<String, Value>,
+    model: &str,
+    continuation: Option<&str>,
+) -> String {
+    use std::fmt::Write as _;
+    let encoded = serde_json::to_vec(&json!({
+        "body": canonical_value(&Value::Object(body.clone())),
+        "continuation": continuation,
+        "model": model,
+    }))
+    .unwrap_or_default();
+    let digest = ring::digest::digest(&ring::digest::SHA256, &encoded);
+    let mut hex = String::with_capacity(64);
+    for byte in digest.as_ref() {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
 fn seed_history(
     shared: &Arc<Shared>,
     session: &Arc<LiveSession>,
-    completion_id: &str,
+    seed_namespace: &str,
     model: &str,
     pairs: &[(String, String)],
 ) -> Result<(), ApiError> {
@@ -535,7 +582,7 @@ fn seed_history(
             status: Status::Complete,
             message_times: Vec::new(),
         };
-        let source = format!("openai-seed:{completion_id}:{index}");
+        let source = format!("openai-seed:{seed_namespace}:{index}");
         match shared.try_publish_background_turn(session, &source, &turn, || Ok(())) {
             Ok(true) => {}
             Ok(false) => {
@@ -694,7 +741,12 @@ async fn chat_completions_inner(
     // Idempotency-Key makes retries safe: the same key resumes the same
     // adapter session (deterministic request key) and settles under the
     // same submission id, so the admission layer replays the receipt
-    // instead of running (and billing) the turn twice.
+    // instead of running (and billing) the turn twice. The key is bound
+    // to the complete request fingerprint: reusing it with a different
+    // request (history included) is a conflict, checked before seeding
+    // or submitting anything, and seed turns publish under identities
+    // derived from the key so a retry replays them instead of appending
+    // a second copy (or hitting the busy session during generation).
     let idempotency_key = match headers.get("idempotency-key") {
         None => None,
         Some(value) => {
@@ -711,6 +763,9 @@ async fn chat_completions_inner(
             Some(key.to_owned())
         }
     };
+    let request_fingerprint = idempotency_key
+        .as_ref()
+        .map(|_| request_fingerprint(body, &model, continuation.as_deref()));
     let completion_id = format!("chatcmpl-{}", &new_id()[..29]);
     let created = now() as u64;
     let (session, session_id) = match &continuation {
@@ -750,19 +805,29 @@ async fn chat_completions_inner(
             (session, id.clone())
         }
         None => {
-            let settings = Settings {
-                source: "api".into(),
-                model: Some(model.clone()),
-                ..Default::default()
-            };
             let key = match &idempotency_key {
                 Some(key) => format!("openai-chat:idem:{key}"),
                 None => format!("openai-chat:{completion_id}"),
             };
+            let bound = request_fingerprint.is_some();
+            let settings = Settings {
+                source: "api".into(),
+                model: Some(model.clone()),
+                creation_key: bound.then(|| key.clone()),
+                creation_fingerprint: request_fingerprint.clone(),
+                ..Default::default()
+            };
             let summary = shared
                 .library
                 .create_background_session("OpenAI chat", &key, |summary| {
-                    settings.save(&summary.directory)
+                    // Creation runs this initializer for an existing
+                    // session too; a bound session's settings (and its
+                    // fingerprint) must never be overwritten by a retry.
+                    if bound && summary.directory.join("gateway.json").exists() {
+                        Ok(())
+                    } else {
+                        settings.save(&summary.directory)
+                    }
                 })
                 .map_err(|error| {
                     eprintln!("OpenAI adapter: could not create a chat session: {error:#}");
@@ -777,7 +842,23 @@ async fn chat_completions_inner(
                 .session(&session_id)
                 .await
                 .map_err(|error| rpc_error(&error))?;
-            seed_history(&shared, &session, &completion_id, &model, &parsed.pairs)?;
+            if let Some(fingerprint) = &request_fingerprint {
+                let recorded = lock(&session.settings).creation_fingerprint.clone();
+                if recorded.as_deref() != Some(fingerprint.as_str()) {
+                    return Err(ApiError::coded(
+                        StatusCode::CONFLICT,
+                        "Idempotency-Key was already used with a different request",
+                        "invalid_request_error",
+                        "idempotency_conflict",
+                        Some("Idempotency-Key"),
+                    ));
+                }
+            }
+            let seed_namespace = match &idempotency_key {
+                Some(key) => format!("openai-idem:{key}"),
+                None => completion_id.clone(),
+            };
+            seed_history(&shared, &session, &seed_namespace, &model, &parsed.pairs)?;
             (session, session_id)
         }
     };
@@ -939,6 +1020,58 @@ mod tests {
         ]))
         .unwrap_err();
         assert_eq!(leading_assistant.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn request_fingerprint_binds_the_complete_request() {
+        let object = |value: Value| value.as_object().unwrap().clone();
+        let request = object(json!({
+            "model": "fixture",
+            "messages": [
+                {"role": "user", "content": "first"},
+                {"role": "assistant", "content": "answer one"},
+                {"role": "user", "content": "second"},
+            ],
+        }));
+        let fingerprint = request_fingerprint(&request, "fixture", None);
+        // Key order in the raw body does not change the bound request.
+        let reordered = object(json!({
+            "messages": [
+                {"content": "first", "role": "user"},
+                {"content": "answer one", "role": "assistant"},
+                {"content": "second", "role": "user"},
+            ],
+            "model": "fixture",
+        }));
+        assert_eq!(request_fingerprint(&reordered, "fixture", None), fingerprint);
+        // A changed history (or prompt, model, or continuation) does.
+        let changed_history = object(json!({
+            "model": "fixture",
+            "messages": [
+                {"role": "user", "content": "first"},
+                {"role": "assistant", "content": "answer changed"},
+                {"role": "user", "content": "second"},
+            ],
+        }));
+        assert_ne!(
+            request_fingerprint(&changed_history, "fixture", None),
+            fingerprint
+        );
+        assert_ne!(request_fingerprint(&request, "fixture", Some("s-1")), fingerprint);
+        assert_ne!(request_fingerprint(&request, "other", None), fingerprint);
+    }
+
+    #[test]
+    fn admission_conflict_maps_to_a_409_idempotency_error() {
+        let error = rpc_error(&RpcError::new(
+            4001,
+            "admission_conflict",
+            "Submission identity was reused with a different payload",
+        ));
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert_eq!(error.code.as_deref(), Some("idempotency_conflict"));
+        assert_eq!(error.param.as_deref(), Some("Idempotency-Key"));
+        assert_eq!(error.err_type, "invalid_request_error");
     }
 
     #[test]
