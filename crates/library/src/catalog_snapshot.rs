@@ -84,7 +84,8 @@ impl CatalogSnapshot {
             b.pinned
                 .cmp(&a.pinned)
                 .then_with(|| {
-                    if a.pinned && b.pinned {
+                    // The first comparison already established equal pin status.
+                    if a.pinned {
                         rank(a).cmp(&rank(b))
                     } else {
                         std::cmp::Ordering::Equal
