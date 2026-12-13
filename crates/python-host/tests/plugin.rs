@@ -740,3 +740,69 @@ def register(ctx):
     assert!(dir.path().join("mercury-home/plugin-data/gwscli-workspace/data.db").is_file());
     host.expect_exit();
 }
+
+#[test]
+fn plugins_plugin_storage_rejects_redirected_parent_without_creating_outside_dirs() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let home = std::path::absolute(dir.path()).unwrap().join("mercury-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let redirected = home.join("plugin-data");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside.path(), &redirected).unwrap();
+    #[cfg(windows)]
+    {
+        let status = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&redirected)
+            .arg(outside.path())
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "mklink /J failed: {:?}", status);
+    }
+
+    let plugin = dir.path().join("redirect-test");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(plugin.join("plugin.yaml"), "name: redirect-test\n").unwrap();
+    std::fs::write(plugin.join("__init__.py"), r#"
+from plugins.plugin_storage import plugin_data_dir, plugin_db
+
+def check_redirect(args, **_):
+    results = {}
+    try:
+        plugin_data_dir("example")
+        results["dir"] = "allowed"
+    except ValueError:
+        results["dir"] = "rejected"
+    try:
+        plugin_db("example")
+        results["db"] = "allowed"
+    except ValueError:
+        results["db"] = "rejected"
+    return results
+
+def register(ctx):
+    ctx.register_tool(
+        "check_redirect",
+        "storage",
+        {"name": "check_redirect", "description": "", "parameters": {"type": "object"}},
+        check_redirect,
+    )
+"#).unwrap();
+
+    let mut host = Host::spawn(fixture_command(&dir, &plugin));
+    let hello = host.request("initialize", json!({"protocolVersion": "2025-06-18"}));
+    assert!(hello.get("result").is_some(), "plugin failed to initialize: {hello}");
+
+    let reply = host.request("tools/call", json!({"name": "check_redirect", "arguments": {}}));
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap_or_else(|| panic!("{reply}"));
+    let body: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(body["dir"], "rejected");
+    assert_eq!(body["db"], "rejected");
+    assert_eq!(
+        std::fs::read_dir(outside.path()).unwrap().count(),
+        0,
+        "outside destination must remain completely empty after rejected calls"
+    );
+    host.expect_exit();
+}

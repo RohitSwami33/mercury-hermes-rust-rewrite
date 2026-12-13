@@ -109,8 +109,16 @@ def plugin_data_dir(name):
     segment = _safe_storage_segment(name, "plugin name")
     if _HOME is None:
         raise RuntimeError("No Mercury profile is bound to the plugin host")
-    target = _HOME / "plugin-data" / segment
-    target.mkdir(parents=True, exist_ok=True)
+    base = _HOME / "plugin-data"
+    if os.path.lexists(base):
+        _profile_path(base)
+    else:
+        base.mkdir(exist_ok=True)
+        _profile_path(base)
+    target = base / segment
+    if os.path.lexists(target):
+        _profile_path(target)
+    target.mkdir(exist_ok=True)
     return _profile_path(target)
 
 
