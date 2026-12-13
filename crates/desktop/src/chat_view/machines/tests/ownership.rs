@@ -23,6 +23,7 @@ async fn local_lists_skip_unstarted_chats_and_ignore_refresh_after_leaving_the_l
         return;
     }
     let (mut app, row) = local();
+    assert!(!app.has_other_machines());
     app.library
         .as_ref()
         .unwrap()
@@ -31,6 +32,7 @@ async fn local_lists_skip_unstarted_chats_and_ignore_refresh_after_leaving_the_l
     let _ = app.machine_event(Event::Refresh);
     assert!(!app.show_machine_chats());
     let task = app.machine_event(Event::Toggle);
+    assert!(app.has_other_machines());
     assert!(
         labels(&app)
             .iter()
@@ -44,6 +46,7 @@ async fn local_lists_skip_unstarted_chats_and_ignore_refresh_after_leaving_the_l
     assert_eq!(app.machines.filtered_rows(&app)[0].1.id, row.id);
     let _ = app.machine_event(Event::Toggle);
     assert!(!app.show_machine_chats());
+    assert!(!app.has_other_machines());
     let _ = app.machine_event(Event::Refresh);
     assert!(!app.show_machine_chats());
 }
@@ -229,7 +232,7 @@ async fn moved_or_archived_local_rows_require_a_refresh_and_project_selection_is
 }
 
 #[tokio::test]
-async fn selecting_local_clears_remote_address_and_tls_pin() {
+async fn selecting_local_clears_remote_address_tunnel_and_tls_pin() {
     if !in_isolated_profile() {
         return;
     }
@@ -237,12 +240,16 @@ async fn selecting_local_clears_remote_address_and_tls_pin() {
     let root = app.library.as_ref().unwrap().root().to_owned();
     app.connections.config.mode = connections::Mode::Remote;
     app.connections.config.url = "https://remote.invalid".into();
+    app.connections.config.ssh.host = "old.invalid".into();
+    app.connections.config.ssh.user = "fixture".into();
     app.connections.config.tls_ca = "old-trust.pem".into();
     app.connections
         .choose_chat_owner(&root, None, &remote::Route::Local)
         .unwrap();
     assert_eq!(app.connections.config.mode, connections::Mode::Local);
     assert!(app.connections.config.url.is_empty());
+    assert!(app.connections.config.ssh.host.is_empty());
+    assert!(app.connections.config.ssh.user.is_empty());
     assert!(app.connections.config.tls_ca.is_empty());
 }
 
