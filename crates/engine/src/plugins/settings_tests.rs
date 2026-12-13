@@ -189,25 +189,6 @@ fn plugin_config_validates_schema_types_rejects_malformed_and_handles_secrets() 
         "re-entering the same legacy credential only migrates its representation",
     );
 
-    // 8. merge_config patches non-secret values over the saved map and
-    //    preserves secret entries untouched at the sealed level: a
-    //    non-secret update must not wipe a readable sealed secret that
-    //    was not re-supplied, and a supplied secret value is ignored.
-    let sealed_before_merge = saved_config(root.path(), "kit")["api_key"].clone();
-    merge_config(root.path(), "kit", serde_json::json!({"label": "merged"}).as_object().unwrap(), None).unwrap();
-    assert_eq!(saved_config(root.path(), "kit")["api_key"], sealed_before_merge,
-        "merge keeps the sealed secret ciphertext verbatim");
-    assert_eq!(secret_states(root.path(), "kit")["api_key"], SecretState::Saved);
-    assert_eq!(config(root.path(), "kit")["api_key"], Value::String("rotated-secret".into()));
-    assert_eq!(config(root.path(), "kit")["label"], serde_json::json!("merged"));
-    // An empty merge changes nothing, and a supplied secret is not applied.
-    merge_config(root.path(), "kit", &serde_json::Map::new(), None).unwrap();
-    assert_eq!(config(root.path(), "kit")["api_key"], Value::String("rotated-secret".into()));
-    merge_config(root.path(), "kit", serde_json::json!({"api_key": "attacker-value", "label": "merged-2"}).as_object().unwrap(), None).unwrap();
-    assert_eq!(saved_config(root.path(), "kit")["api_key"], sealed_before_merge,
-        "merge ignores supplied secret values");
-    assert_eq!(config(root.path(), "kit")["label"], serde_json::json!("merged-2"));
-
     // Leaving the same legacy credential blank in the form also upgrades it without
     // invalidating the selected memory provider.
     fs::write(config_path(root.path(), "kit"), r#"{"api_key":"rotated-secret","label":"b"}"#).unwrap();
@@ -222,6 +203,27 @@ fn plugin_config_validates_schema_types_rejects_malformed_and_handles_secrets() 
         before_migration_revision,
         "blank form save only migrates the stored representation",
     );
+
+    // 8. merge_config patches non-secret values over the saved map and
+    //    preserves secret entries untouched at the sealed level: a
+    //    non-secret update must not wipe a readable sealed secret that
+    //    was not re-supplied, and a supplied secret value is ignored.
+    //    (Kept last: merges change effective config, unlike the
+    //    representation-only migrations asserted above.)
+    let sealed_before_merge = saved_config(root.path(), "kit")["api_key"].clone();
+    merge_config(root.path(), "kit", serde_json::json!({"label": "merged"}).as_object().unwrap(), None).unwrap();
+    assert_eq!(saved_config(root.path(), "kit")["api_key"], sealed_before_merge,
+        "merge keeps the sealed secret ciphertext verbatim");
+    assert_eq!(secret_states(root.path(), "kit")["api_key"], SecretState::Saved);
+    assert_eq!(config(root.path(), "kit")["api_key"], Value::String("rotated-secret".into()));
+    assert_eq!(config(root.path(), "kit")["label"], serde_json::json!("merged"));
+    // An empty merge changes nothing, and a supplied secret is not applied.
+    merge_config(root.path(), "kit", &serde_json::Map::new(), None).unwrap();
+    assert_eq!(config(root.path(), "kit")["api_key"], Value::String("rotated-secret".into()));
+    merge_config(root.path(), "kit", serde_json::json!({"api_key": "attacker-value", "label": "merged-2"}).as_object().unwrap(), None).unwrap();
+    assert_eq!(saved_config(root.path(), "kit")["api_key"], sealed_before_merge,
+        "merge ignores supplied secret values");
+    assert_eq!(config(root.path(), "kit")["label"], serde_json::json!("merged-2"));
 }
 
 #[test]
