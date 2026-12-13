@@ -65,6 +65,14 @@ pub fn row_prompt(state: &str, count: u32, concept: &str, style: &str) -> String
 // ---------------------------------------------------------------- image model
 /// One image from an image-capable chat model, optionally grounded on `reference` (PNG bytes).
 pub async fn generate_image(config: &Config, model: &str, prompt: &str, reference: Option<&[u8]>) -> Result<Vec<u8>> {
+    Ok(generate_image_linked(config, model, prompt, reference).await?.1)
+}
+
+/// Like [`generate_image`], but also keeps the remote link when the model
+/// answers with an `https://` image URL instead of inline bytes: the
+/// gateway's `image.generate` hands that URL back as `image` and falls
+/// back to it when the inline data URL would exceed the caller's cap.
+pub async fn generate_image_linked(config: &Config, model: &str, prompt: &str, reference: Option<&[u8]>) -> Result<(Option<String>, Vec<u8>)> {
     let mut content = vec![json!({"type":"text","text":prompt})];
     if let Some(png) = reference {
         content.push(json!({"type":"image_url","image_url":{"url":format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png))}}));
@@ -84,9 +92,9 @@ pub async fn generate_image(config: &Config, model: &str, prompt: &str, referenc
     let url = message["images"].as_array().and_then(|i| i.first()).and_then(|i| i.pointer("/image_url/url").and_then(Value::as_str))
         .or_else(|| message["content"].as_array().and_then(|parts| parts.iter().find_map(|p| p.pointer("/image_url/url").and_then(Value::as_str))))
         .context("The image model returned no image (it may have declined the prompt)")?;
-    if let Some(data) = url.split_once("base64,").map(|(_, d)| d) { return Ok(base64::engine::general_purpose::STANDARD.decode(data.trim())?); }
+    if let Some(data) = url.split_once("base64,").map(|(_, d)| d) { return Ok((None, base64::engine::general_purpose::STANDARD.decode(data.trim())?)); }
     ensure!(url.starts_with("https://"), "The image model returned an unusable image link");
-    Ok(client.get(url).send().await?.error_for_status()?.bytes().await?.to_vec())
+    Ok((Some(url.to_owned()), client.get(url).send().await?.error_for_status()?.bytes().await?.to_vec()))
 }
 
 /// Resolve the user's Nous Portal sign-in into a chat endpoint for image models.
@@ -285,6 +293,18 @@ mod tests {
         let config = Config { base_url: format!("http://{}", listener.local_addr().unwrap()), ..Default::default() };
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         assert_eq!(generate_image(&config, "model", "draw a pet", None).await.unwrap(), b"\x89PNG");
+    }
+
+    #[tokio::test]
+    async fn linked_generation_keeps_inline_bytes_without_a_url() {
+        use axum::{Json, Router, routing::post};
+        let app = Router::new().route("/chat/completions", post(|| async {
+            Json(json!({"choices":[{"message":{"content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw=="}}]}}]}))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = Config { base_url: format!("http://{}", listener.local_addr().unwrap()), ..Default::default() };
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        assert_eq!(generate_image_linked(&config, "model", "draw a pet", None).await.unwrap(), (None, b"\x89PNG".to_vec()));
     }
 
     #[test]

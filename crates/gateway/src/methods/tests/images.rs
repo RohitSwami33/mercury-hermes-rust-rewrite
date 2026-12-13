@@ -443,3 +443,254 @@ async fn image_render_lays_out_unicode_and_kitty_or_answers_off() {
 
     gateway.shutdown().await.unwrap();
 }
+
+#[derive(Clone)]
+struct ImageStub {
+    hits: Arc<std::sync::atomic::AtomicUsize>,
+    mode: Arc<std::sync::atomic::AtomicUsize>,
+    seen: Arc<std::sync::Mutex<Vec<(String, String, String)>>>,
+    inline_url: String,
+}
+
+#[tokio::test]
+async fn image_generate_probes_and_generates_through_a_loopback_provider() {
+    use axum::{
+        Json, Router,
+        extract::State,
+        http::{HeaderMap, StatusCode},
+        response::IntoResponse,
+        routing::post,
+    };
+    use base64::Engine as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // One real PNG (the petgen substrate sniffs magic bytes for the data
+    // URL's media type, so stub bytes must be an honest image).
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgba8(image::RgbaImage::new(1, 1))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let inline_url = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&png)
+    );
+    let hits = Arc::new(AtomicUsize::new(0));
+    let mode = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let stub = ImageStub {
+        hits: hits.clone(),
+        mode: mode.clone(),
+        seen: seen.clone(),
+        inline_url: inline_url.clone(),
+    };
+    let app = Router::new()
+        .route(
+            "/chat/completions",
+            post(
+                |State(stub): State<ImageStub>,
+                 headers: HeaderMap,
+                 Json(body): Json<Value>| async move {
+                    stub.hits.fetch_add(1, Ordering::SeqCst);
+                    stub.seen.lock().unwrap().push((
+                        headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default()
+                            .to_owned(),
+                        body["model"].as_str().unwrap_or_default().to_owned(),
+                        body["messages"][0]["content"][0]["text"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned(),
+                    ));
+                    match stub.mode.load(Ordering::SeqCst) {
+                        1 => Json(json!({"choices":[{"message":{"images":[{"image_url":{"url":"http://127.0.0.1:1/drawn.png"}}]}}]})).into_response(),
+                        2 => (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({"error":{"message":"provider exploded"}})),
+                        )
+                            .into_response(),
+                        _ => Json(json!({"choices":[{"message":{"content":[{"type":"image_url","image_url":{"url":stub.inline_url}}]}}]})).into_response(),
+                    }
+                },
+            ),
+        )
+        .with_state(stub);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        base_url,
+        model: "fixture-image-model".into(),
+        api_key: "fixture-key".into(),
+        ..Default::default()
+    };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config.clone()))
+        .await
+        .unwrap();
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let remote = peer(false);
+
+    let probe = shared
+        .dispatch("image.generate", &json!({"probe": true}), &local)
+        .await
+        .unwrap();
+    assert_eq!(probe["available"], true, "{probe}");
+    assert_eq!(probe["success"], Value::Null, "{probe}");
+    assert_eq!(probe["image"], Value::Null, "{probe}");
+    assert_eq!(probe["image_data"], Value::Null, "{probe}");
+    assert_eq!(probe["error"], Value::Null, "{probe}");
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "probe must not generate");
+
+    let generated = shared
+        .dispatch(
+            "image.generate",
+            &json!({"prompt": "a teal owl", "aspect_ratio": "square"}),
+            &local,
+        )
+        .await
+        .unwrap();
+    assert_eq!(generated["available"], true, "{generated}");
+    assert_eq!(generated["success"], true, "{generated}");
+    assert_eq!(generated["image"], Value::Null, "{generated}");
+    assert_eq!(generated["image_data"], inline_url, "{generated}");
+    assert_eq!(generated["error"], Value::Null, "{generated}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!(seen[0].0, "Bearer fixture-key", "{seen:?}");
+        assert_eq!(seen[0].1, "fixture-image-model", "{seen:?}");
+        assert!(
+            seen[0].2.contains("a teal owl") && seen[0].2.contains("aspect ratio: square"),
+            "{seen:?}"
+        );
+    }
+
+    let capped = shared
+        .dispatch(
+            "image.generate",
+            &json!({"prompt": "a teal owl", "max_bytes": 1}),
+            &local,
+        )
+        .await
+        .unwrap();
+    assert_eq!(capped["success"], true, "{capped}");
+    assert_eq!(capped["image_data"], Value::Null, "{capped}");
+    assert_eq!(capped["image"], Value::Null, "{capped}");
+    assert!(
+        capped["error"].as_str().unwrap().contains("max_bytes"),
+        "{capped}"
+    );
+
+    // A missing prompt never reaches the provider.
+    let promptless = shared
+        .dispatch("image.generate", &json!({}), &local)
+        .await
+        .unwrap();
+    assert_eq!(promptless["available"], true, "{promptless}");
+    assert_eq!(promptless["success"], false, "{promptless}");
+    assert_eq!(
+        promptless["error"].as_str().unwrap(),
+        "prompt required",
+        "{promptless}"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 2, "promptless must not generate");
+
+    // A plain-http result link refuses (the substrate only follows
+    // https), and a provider failure answers success:false — neither
+    // error text ever carries the provider key.
+    mode.store(1, Ordering::SeqCst);
+    let insecure = shared
+        .dispatch("image.generate", &json!({"prompt": "a teal owl"}), &local)
+        .await
+        .unwrap();
+    assert_eq!(insecure["success"], false, "{insecure}");
+    assert_eq!(insecure["image_data"], Value::Null, "{insecure}");
+    let insecure_error = insecure["error"].as_str().unwrap();
+    assert!(insecure_error.contains("unusable image link"), "{insecure}");
+    assert!(!insecure_error.contains("fixture-key"), "{insecure}");
+    mode.store(2, Ordering::SeqCst);
+    let refused = shared
+        .dispatch("image.generate", &json!({"prompt": "a teal owl"}), &local)
+        .await
+        .unwrap();
+    assert_eq!(refused["success"], false, "{refused}");
+    let refused_error = refused["error"].as_str().unwrap();
+    assert!(refused_error.contains("500"), "{refused}");
+    assert!(!refused_error.contains("fixture-key"), "{refused}");
+    mode.store(0, Ordering::SeqCst);
+
+    // Private-local only, like image.render: remote peers refuse at
+    // dispatch, before any generation.
+    let remote_error = shared
+        .dispatch(
+            "image.generate",
+            &json!({"prompt": "a teal owl"}),
+            &remote,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(remote_error.code, 4403, "{remote_error:?}");
+    for params in [
+        json!({"prompt": "x", "surprise": true}),
+        json!({"probe": "yes"}),
+        json!({"prompt": "x", "max_bytes": 0}),
+        json!({"prompt": "x", "max_bytes": -1}),
+    ] {
+        let error = shared
+            .dispatch("image.generate", &params, &local)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, -32602, "{params} {error:?}");
+    }
+    // The shared `profile` contract key is accepted like every other verb.
+    let profiled = shared
+        .dispatch("image.generate", &json!({"probe": true, "profile": null}), &local)
+        .await
+        .unwrap();
+    assert_eq!(profiled["available"], true, "{profiled}");
+
+    gateway.shutdown().await.unwrap();
+
+    // Without a provider key the verb answers unavailable with the
+    // configuration text and never dials the endpoint.
+    let bare_dir = tempfile::tempdir().unwrap();
+    let bare = Gateway::start(GatewayConfig::new(
+        bare_dir.path(),
+        Config {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            model: "fixture".into(),
+            api_key: String::new(),
+            ..Default::default()
+        },
+    ))
+    .await
+    .unwrap();
+    let bare_probe = bare
+        .shared
+        .dispatch("image.generate", &json!({"probe": true}), &local)
+        .await
+        .unwrap();
+    assert_eq!(bare_probe["available"], false, "{bare_probe}");
+    assert_eq!(bare_probe["success"], Value::Null, "{bare_probe}");
+    assert!(
+        bare_probe["error"]
+            .as_str()
+            .unwrap()
+            .contains("No image provider"),
+        "{bare_probe}"
+    );
+    let bare_attempt = bare
+        .shared
+        .dispatch("image.generate", &json!({"prompt": "a teal owl"}), &local)
+        .await
+        .unwrap();
+    assert_eq!(bare_attempt["available"], false, "{bare_attempt}");
+    assert_eq!(bare_attempt["success"], false, "{bare_attempt}");
+    assert_eq!(bare_attempt["image_data"], Value::Null, "{bare_attempt}");
+    bare.shutdown().await.unwrap();
+}

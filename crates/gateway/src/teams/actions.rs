@@ -260,8 +260,11 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         // image.attach names a file on the gateway host: local-native only
         // (the handler refuses non-local-native peers again); the bytes and
         // detach variants above stage through the session like file.attach.
+        // image.generate spends the account's image credits through the
+        // active provider: private-local only, like image.render.
         | "kanban.run"
         | "image.attach"
+        | "image.generate"
         | "image.render" => on(UnscopedProfile, &[]),
         // Worker verbs settle durable writes on a producer claim over host
         // processes; no member resource boundary exists for them.

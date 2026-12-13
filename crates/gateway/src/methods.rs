@@ -53,6 +53,7 @@ pub(super) const METHODS: &[&str] = &[
     "image.attach",
     "image.attach_bytes",
     "image.detach",
+    "image.generate",
     "image.render",
     "inbox.list",
     "inbox.read",
