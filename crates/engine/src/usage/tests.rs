@@ -128,9 +128,17 @@ fn a_new_request_replaces_only_the_incomplete_tail_even_inside_a_utf8_character(
         .append(true)
         .open(&ledger)
         .unwrap()
-        .write_all(b"{\"turn\":1")
+        .write_all(&[0xc3; 20_000])
         .unwrap();
     append(dir.path(), &next).unwrap();
+    // A reader ignores partial records. Inspect the bytes as well so a
+    // shorter replacement cannot leave a hidden tail on disk.
+    let expected = format!(
+        "{}\n{}\n",
+        serde_json::to_string(&first).unwrap(),
+        serde_json::to_string(&next).unwrap()
+    );
+    assert_eq!(fs::read(&ledger).unwrap(), expected.as_bytes());
     assert_eq!(read(dir.path()).unwrap(), [first, next]);
 }
 
@@ -299,7 +307,6 @@ fn concurrent_profiles_keep_independent_usage_without_lost_appends() {
         total(&read(a.path()).unwrap())
     );
 }
-
 
 #[test]
 fn rewriting_the_last_timestamp_in_place_invalidates_idle_time_at_the_same_file_time() {

@@ -137,7 +137,7 @@ fn complete_end(file: &mut File, len: u64) -> std::io::Result<u64> {
     // block too, so all blocks are anchored at the original length.
     let mut end = len;
     let mut buf = [0u8; 8192];
-    while end > 0 {
+    while end != 0 {
         let start = end.saturating_sub(buf.len() as u64);
         file.seek(SeekFrom::Start(start))?;
         let block = &mut buf[..(end - start) as usize];
