@@ -61,6 +61,7 @@ mod status_report;
 pub use status_report::capture_report_environment;
 mod socket_events;
 mod turn_control;
+mod client_hello;
 mod worker_executions;
 use authority::{Authority, Receipt};
 pub use host::GatewayHost;
@@ -124,6 +125,7 @@ pub const METHODS: &[&str] = &[
     "runtime.describe",
     "gateway.capabilities",
     "client.capabilities",
+    "client.hello",
     "session.create",
     "session.route",
     "session.handoff",
@@ -189,6 +191,7 @@ pub const METHODS: &[&str] = &[
     "delegation.cancel",
     "prompt.resolve_unknown",
     "prompt.resume_parked",
+    "prompt.resume_queue",
     "prompt.steer_queued",
     "file.attach",
     "shell.exec",
@@ -1871,6 +1874,7 @@ impl Shared {
             "client.capabilities" => Ok(
                 json!({"server_requests":[],"declines_not_shown":false,"canonical_clarify_batch":false}),
             ),
+            "client.hello" => self.client_hello(params, peer).await,
             "cron.chat" => {
                 if !peer.canonical { return Err(RpcError::unsupported("A native session is required")); }
                 let id = required_string(params, "job_id")?;
@@ -1988,6 +1992,7 @@ impl Shared {
             "prompt.submit" => self.submit(params, peer).await,
             "prompt.background" => self.submit_background_rpc(params, peer).await,
             "prompt.resume_parked" => self.resume_parked(params, peer).await,
+            "prompt.resume_queue" => self.resume_queue(params, peer).await,
             "prompt.resolve_unknown" => self.resolve_unknown(params, peer).await,
             "prompt.replace_queued" | "prompt.steer_queued" | "session.steer" | "session.redirect" | "clarify.respond" => {
                 self.native_turn_control(method, params, peer).await

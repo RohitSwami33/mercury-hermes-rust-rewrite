@@ -57,7 +57,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
 
     let operation = match method {
         "ping" | "gateway.ping" | "i18n.languages" | "i18n.catalog" => on(Public, &[]),
-        "rpc.discover" | "runtime.describe" | "gateway.capabilities" | "client.capabilities" => {
+        "rpc.discover" | "runtime.describe" | "gateway.capabilities" | "client.capabilities" | "client.hello" => {
             on(Admission, &[])
         }
         "session.create" => on(SessionCreate, &["create_session", "view_session"]),
@@ -108,7 +108,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "request.answer" => on(UnscopedProfile, &[]),
         "session.control" => on(Session, &["control_session"]),
         "prompt.resolve_unknown" => on(Session, &["resolve_unknown_turn"]),
-        "prompt.resume_parked" => on(Session, &["resume_parked_turn"]),
+        "prompt.resume_parked" | "prompt.resume_queue" => on(Session, &["resume_parked_turn"]),
         "session.title" => on(Session, &["rename_session"]),
         "message.react" => on(Session, &["react_to_message"]),
         "session.cwd.set" => on(Session, &["set_session_cwd"]),

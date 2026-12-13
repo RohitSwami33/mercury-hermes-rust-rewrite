@@ -1220,6 +1220,7 @@ fn member_session_effect(method: &str, params: &Value) -> bool {
         | "prompt.cancel"
         | "prompt.resolve_unknown"
         | "prompt.resume_parked"
+        | "prompt.resume_queue"
         | "session.interrupt"
         | "subagent.list"
         | "subagent.interrupt"
