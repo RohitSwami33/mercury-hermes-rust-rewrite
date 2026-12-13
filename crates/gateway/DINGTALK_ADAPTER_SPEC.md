@@ -1,10 +1,16 @@
-# DingTalk stock plugin implementation spec
+# DingTalk protocol reference
 
-Register DingTalk as a bundled Rust adapter with platform key `dingtalk`. Start after Feishu/Lark and the shared contract pass their gates. A headless installed enterprise robot serves authorized DMs and groups through DingTalk Stream Mode, processes attachments, and uses session Markdown or configured AI Cards for replies. Keep current approved scheduled delivery under the same gateway. [Shared gateway contract](ADAPTER_CONTRACT.md#shared-requirements-for-stock-plugins) · [Feishu/Lark spec](FEISHU_ADAPTER_SPEC.md) · [Hermes DingTalk guide](https://github.com/NousResearch/hermes-agent/blob/v0.23.4/website/docs/user-guide/messaging/dingtalk.md) · [Next adapter, WeCom](WECOM_ADAPTER_SPEC.md)
+**Unsupported Labs integration.** [#321](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/321) supersedes this bundled adapter proposal. Keep DingTalk inactive and retain only nonsecret settings for review. See [migration rules](ADAPTER_CONTRACT.md#package-migration-and-labs).
+
+## Superseded transport design
+
+The design and acceptance tests below are historical. They do not describe a registered Mercury transport or block the [adapter sequence](../../BACKEND_PARITY_PLAN.md#messaging-implementation-order).
+
+The original proposal would register DingTalk as a bundled Rust adapter with platform key `dingtalk`. A headless installed enterprise robot serves authorized DMs and groups through DingTalk Stream Mode, processes attachments, and uses session Markdown or configured AI Cards for replies. Keep current approved scheduled delivery under the same gateway. [Shared gateway contract](ADAPTER_CONTRACT.md#shared-requirements-for-stock-plugins) · [Hermes DingTalk guide](https://github.com/NousResearch/hermes-agent/blob/v0.23.4/website/docs/user-guide/messaging/dingtalk.md)
 
 ## Registration and durable Stream Mode
 
-Put the factory and wire client in `mercury_gateway::messaging::dingtalk`. Configure and verify an enterprise application ID, client credential, corporation and robot code. Bind the Stream Mode connection and REST token to that installation and profile. Use DingTalk's authenticated connection discovery, WebSocket system messages and chatbot callback topic. Restrict discovery URLs and token-bearing requests to qualified provider origins. Preserve one leased connection per installation, fence old sockets on rotation, and expose handshake, heartbeat, authorization and degraded capability status. Rebuild disconnected sockets with bounded backoff and a stable-period reset. Repeated credential denial requires owner attention. [Mercury adapter types](src/messaging/types.rs) · [Official DingTalk Stream SDK](https://github.com/open-dingtalk/dingtalk-stream-sdk-python)
+The proposal placed the factory and wire client in a gateway module. Configure and verify an enterprise application ID, client credential, corporation and robot code. Bind the Stream Mode connection and REST token to that installation and profile. Use DingTalk's authenticated connection discovery, WebSocket system messages and chatbot callback topic. Restrict discovery URLs and token-bearing requests to qualified provider origins. Preserve one leased connection per installation, fence old sockets on rotation, and expose handshake, heartbeat, authorization and degraded capability status. Rebuild disconnected sockets with bounded backoff and a stable-period reset. Repeated credential denial requires owner attention. [Mercury adapter types](src/messaging/types.rs) · [Official DingTalk Stream SDK](https://github.com/open-dingtalk/dingtalk-stream-sdk-python)
 
 Validate bounded callback envelopes and match their scope before interpreting content. Distinguish the Stream callback acknowledgement ID from the chatbot message ID. Bind each logical message to the verified robot and corporation, with immutable conversation and sender evidence. Persist an event disposition or admitted handoff before sending a success acknowledgement. Return a retryable disposition when a transient write fails and allow a repeated callback to read the first outcome. Keep model work and download resolution off the acknowledgement path. A reconnect resumes durable local preparation. Stream reconnect does not prove provider replay. Explicitly surface any unfilled intake period when a resume cannot be verified. [DingTalk Stream frame handling](https://github.com/open-dingtalk/dingtalk-stream-sdk-python/blob/main/dingtalk_stream/frames.py) · [Hermes DingTalk callback](https://github.com/NousResearch/hermes-agent/blob/v0.23.4/plugins/platforms/dingtalk/adapter.py#L723)
 
@@ -24,11 +30,11 @@ Normalize text, rich text and recognized incoming card summaries. Preserve embed
 
 **Unattended delivery.** Provision an explicitly approved home target on the bound enterprise app robot through DingTalk's current OpenAPI. Verify the application token scope, robot identity and exact eligible DM user or installed group before enabling the target. Keep eligibility distinct from the transient session URL, and persist the provider's effect evidence under the native outbox. A deployment without the required permission reports that capability unavailable. [DingTalk application robot message API](https://open-dingtalk.github.io/developerpedia/docs/learn/bot/appbot/reply/)
 
-## Implementation and acceptance
+## Historical acceptance tests
 
 | Step | Prerequisite | Evidence |
 | --- | --- | --- |
-| App and Stream Mode | Shared gate and Feishu/Lark live acceptance | Verified leased connection and durable callback acknowledgement with duplicate and restart fixtures. |
+| App and Stream Mode | Shared contract (historical) | Verified leased connection and durable callback acknowledgement with duplicate and restart fixtures. |
 | Routing and effects | Durable intake | DM/group policy, typed controls, scoped media, Markdown replies and reaction lifecycle. |
 | Cards and proactive targets | Verified delivery and current provider scopes | Multi-stage card recovery, expired reply grants and owner-bound scheduled delivery. |
 | Live acceptance | Completed transport checks and shared conformance | Real enterprise robot, DM and group clients prove qualified reply and notification modes. |

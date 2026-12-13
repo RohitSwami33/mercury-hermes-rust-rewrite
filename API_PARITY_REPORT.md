@@ -1,10 +1,10 @@
-# Hermes gateway and storage parity report
+# Mercury gateway and storage parity report
 
-The method inventory compares Mercury's scoped roster and Teams with the pinned stock Hermes Agent v0.23.5 contract. The historical storage and profile comparison below uses Mercury `1ac307f5427405a6ae571f188d6a7ea5c6bec4d0` and upstream `caafe5389ae585ef77387a962aee05b1bcf17029`. [Full method inventory](FEATURE_PARITY.md#gateway-contract-inventory) · [Pinned stock OpenRPC contract](https://github.com/NousResearch/hermes-agent/blob/a428f5344f777ccafe389c79d5b09384abef1437/apps/shared/src/gateway-contract.openrpc.json)
+Mercury v0.3.1 at `e2fef0cd094131d88420f9357e7dacefcb65ad79` is the source baseline. The [method inventory](FEATURE_PARITY.md#gateway-contract-inventory) compares it with the [Hermes Agent v0.23.5 OpenRPC contract](https://github.com/NousResearch/hermes-agent/blob/a428f5344f777ccafe389c79d5b09384abef1437/apps/shared/src/gateway-contract.openrpc.json). Historical dispatch, storage and Windows comparisons retain their original revisions.
 
 ## Current headless contract
 
-The runtime behavior here describes Mercury `bbc9687ba529723997040aa1f94ac266d5e67b30`.
+This section describes source behavior and points to existing fixtures. The [Windows observations](#windows-observations) record separate runs against earlier binaries.
 
 `rpc.discover` lists registered names. `runtime.describe` reports the profile, owner epoch and runtime capabilities. Calls enforce the method's transport, attachment and private owner requirements. Profile-level methods require the native protocol, and selected profile operations require the private local client. Native session controls and receipt lookup require attachment to the session on that socket. Reconnect replay can be requested before resume. Legacy submission returns `status: "streaming"` and accepts idle sessions. An unknown method on an unscoped connection returns `-32601`. [Gateway dispatch and attachment](crates/gateway/src/lib.rs) · [Profile method roles](crates/gateway/src/methods.rs) · [Owner fixture](crates/gateway/tests/owner.rs)
 
@@ -14,23 +14,27 @@ A retry with the same identity, originally submitted text, attachments and unatt
 
 The owner marks a previously started receipt `unknown` when it loads the session after restart. The first nonterminal receipt controls queue progress, so an unknown or parked head holds later work. An attached native caller can resolve an unknown receipt with its execution generation. Resolution records an interrupted outcome with `unknown_execution` and permits the queue to advance. Startup recovers eligible queued heads through the owning producer's path. The general startup pass skips channel and Telegram sessions. Legacy in-flight queue entries import as unknown and waiting entries as parked, which need explicit native resume. A crash can leave the effect of a started turn uncertain. [Authority loading and queue recovery](crates/gateway/src/authority.rs) · [Recovery fixtures](crates/gateway/tests/websocket.rs)
 
-The transcript and gateway authority are committed in Mercury's SQLite store. Live event replay uses an in-memory buffer limited to 512 events and 512 KiB per loaded session. An oversized event can create a gap. An epoch mismatch, a cursor outside the retained range or a cursor ahead of the live sequence requires a snapshot. Reconcile using session history and retained receipts after a gap, restart or uncertain reconnect. The baseline has known races between replay and attachment and when reopening or switching a session. [Replay issue #75](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/75) · [Replay implementation](crates/gateway/src/lib.rs) · [Client replay vectors](crates/gateway/tests/replay_vectors.rs)
+The transcript and gateway authority are committed in Mercury's SQLite store. Live event replay uses an in-memory buffer limited to 512 events and 512 KiB per loaded session. An oversized event can create a gap. An epoch mismatch, a cursor outside the retained range or a cursor ahead of the live sequence requires a snapshot. Reconcile using session history and retained receipts after a gap, restart or uncertain reconnect. Resume on the same socket can use the saved replay cutoff. Apply the returned snapshot or consume the catch-up tail from `replay_from_sequence`. When `snapshot_required` is set, rebuild state from the snapshot. [Replay and attachment](crates/gateway/README.md) · [Client replay vectors](crates/gateway/tests/replay_vectors.rs)
 
 Attached native callers can replace a queued prompt, steer or redirect an active turn, answer clarification and resolve or resume recovery items, subject to each operation's state and generation checks. Native approvals require a prompt identity and execution generation and offer `once` and `deny`. A pending approval can be recovered after a disconnect while the owner remains live. Restart recovery of a started turn follows the unknown-outcome path above. [Turn controls](crates/gateway/src/turn_control.rs) · [Approval handler](crates/gateway/src/lib.rs) · [Approval and reconnect fixture](crates/gateway/tests/websocket.rs)
 
-Mercury stores its own catalog, turns, receipts and routines in `mercury.db`. The manual Hermes importer reads a snapshot of the selected stock database and WAL and creates a native copy, leaving the source unchanged. Import covers conversation text and metadata. Native backup restore creates detached chats with new IDs and preserves queued work as inactive recovery copies. A restored chat starts without the original gateway receipts. [Manual import](crates/library/README.md#manual-hermes-import) · [Backup restore](crates/library/src/native_backup.rs)
+Mercury stores its catalog, turns, receipts and routines in `mercury.db`. A [manual import](crates/library/README.md#manual-hermes-import) copies a selected stock conversation from a read-only snapshot. [Reviewed profile import](crates/library/README.md#import-a-reviewed-profile) can also transfer project links, supported attachments, settings, notes, skills for review and paused routines. [Native backup restore](crates/library/src/native_backup.rs) creates detached chats with new IDs and keeps queued work as inactive recovery copies. A restored chat starts without the original gateway receipts.
+
+The [HTTP Runs API](crates/gateway/src/http_runs.rs) accepts submissions, approvals and clarifications. Follow a run by polling its snapshot with `last_sequence` and `replay_epoch`. Continuous HTTP event streaming and the stock OpenAI-compatible gateway routes remain [parity work](BACKEND_PARITY_PLAN.md#native-gateway-and-service-parity). The [signed-in landing page](crates/gateway/src/auth.rs) confirms identity. The browser workspace remains a separate deliverable.
 
 ## Advertised methods
 
 Mercury declares **258** static methods in its gateway, profile, Teams, and roster dispatch tables. It also advertises methods from registered stock adapters. Request schemas, transport requirements, and effect authorization govern use of each method. [Gateway discovery](crates/gateway/src/lib.rs) · [Mercury operation catalog](crates/gateway/src/teams/actions.rs)
 
-| Stock list | Stock names | Advertised by Mercury | Absent |
+| Stock set | Distinct names | In Mercury’s four tables | Absent from those tables |
 | --- | ---: | ---: | ---: |
 | `methods` | 265 | 151 | 114 |
 | `x-canonical-methods` | 54 | 42 | 12 |
 | Either list | 294 | 177 | 117 |
 
-`rpc.discover` filters scoped members' results. The gateway resolves the actual session, project, bot registration, or group ID at its effect boundary. Profile methods and the Teams roster require the native protocol. Global host operations retain their private local checks. Scoped team members cannot use the gateway provider settings methods. [Gateway API](crates/gateway/README.md) · [Teams authorization](crates/gateway/src/teams.rs)
+To reproduce the comparison, take the exact, case-sensitive `name` values from each OpenRPC array. At `e2fef0cd09`, combine the strings from the `METHODS` constants in [gateway](crates/gateway/src/lib.rs) (94), [profile](crates/gateway/src/methods.rs) (98), [Teams](crates/gateway/src/teams.rs) (6) and [roster](crates/gateway/src/roster_sessions.rs) (11). Intersect each stock set with that union. The final row uses the union of the two stock lists so that a method shared by both contributes once.
+
+For actual availability, call `rpc.discover` on the intended connection. Discovery can add [governed memory](crates/gateway/src/governed_memory.rs) and [registered adapter methods](crates/gateway/src/bundled.rs) and filters by client role and scope. Those conditional entries are outside the four-table count. The gateway checks the resolved session, project, bot registration or group at the effect boundary. [Gateway API](crates/gateway/README.md) · [Mercury operation catalog](crates/gateway/src/teams/actions.rs)
 
 ## Historical dispatch comparison
 
@@ -63,9 +67,9 @@ At the historical baseline, discovery returned the same list on every connection
 
 ## Storage and profile compatibility
 
-**Direction.** Mercury keeps its own data folder and does not write to a Hermes profile. Its chats, gateway turn records, catalog and routines are in Mercury's own SQLite database, `mercury.db`. Opening an existing Hermes profile under `HERMES_HOME` and writing the stock stores directly is an [option for later](#option-share-the-stock-stores), not a requirement. It would be off unless a user turned it on.
+**Direction.** Mercury keeps native data in its own profile. The [backend plan](BACKEND_PARITY_PLAN.md#scope) excludes shared writes to stock databases. The [shared-store option](#option-share-the-stock-stores) below records an earlier design alternative. No such mode is available.
 
-The stock comparison in this section uses the historical pinned revisions above. Mercury storage descriptions reflect the current SQLite implementation. Paths are relative to the selected profile unless noted. Stock resolves its home through `HERMES_HOME`. Mercury's native data directory can be set with `MERCURY_DATA_DIR`. [Stock profile paths](https://github.com/NousResearch/hermes-agent/blob/caafe5389ae585ef77387a962aee05b1bcf17029/hermes_constants.py) · [Mercury library root](crates/library/README.md#storage-and-concurrency)
+The storage comparison uses stock `caafe5389ae585ef77387a962aee05b1bcf17029` and describes Mercury’s native SQLite implementation. Paths are relative to the selected profile unless noted. Stock resolves its home through `HERMES_HOME`. Mercury’s native data directory can be set with `MERCURY_DATA_DIR`. [Stock profile paths](https://github.com/NousResearch/hermes-agent/blob/caafe5389ae585ef77387a962aee05b1bcf17029/hermes_constants.py) · [Mercury library root](crates/library/README.md#storage-and-concurrency)
 
 | Data | Stock Hermes | Mercury |
 | --- | --- | --- |
@@ -76,7 +80,7 @@ The stock comparison in this section uses the historical pinned revisions above.
 | Scheduled jobs | Job definitions use `cron/jobs.json`. [Cron store](https://github.com/NousResearch/hermes-agent/blob/caafe5389ae585ef77387a962aee05b1bcf17029/cron/jobs.py) | The native scheduler keeps routines and their runs in `mercury.db`. At `1ac307f` it used `cron/jobs.json` in its own format. Test schedule parsing, ownership, and next-run state before moving jobs between the two. [Native cron store](crates/engine/src/cron/store.rs) |
 | Bots, groups, and plugins | Not compared here. | `bots.json`, `groups.json`, `webhooks.json`, `plugins/installed.json`, and `plugin-data/<plugin>/config.json`. [Bots and groups](crates/library/src/bots.rs) · [Plugins](crates/engine/src/plugins.rs) |
 
-Mercury's manual history importer copies the SQLite database and any WAL into a private read-only snapshot. It imports a selected conversation as a new native chat, converts text and recorded tool turns, and retains stock IDs and source rows in `upstream-source.json`. Reimporting returns the existing native copy. Attachment bytes, provider settings, and stock prompt context each need a migration check of their own. [Import behavior](crates/library/README.md#manual-hermes-import) · [Importer](crates/library/src/import.rs)
+Mercury's manual history importer copies the SQLite database and any WAL into a private read-only snapshot. It imports a selected conversation as a new native chat, converts text and recorded tool turns, and retains stock IDs and source rows in `upstream-source.json`. Reimporting returns the existing native copy. For supported attachment bytes and workspace remapping, use [reviewed profile import](crates/library/README.md#import-a-reviewed-profile). Provider sign-ins stay behind. [Import behavior](crates/library/README.md#manual-hermes-import) · [Importer](crates/library/src/import.rs)
 
 The native backup uses a versioned JSON archive. Restore creates detached chats with new IDs and keeps settings, memory, and queued work as recovery copies. Credentials and workspace files are not in the archive. [Native backup and restore](crates/library/src/native_backup.rs)
 
