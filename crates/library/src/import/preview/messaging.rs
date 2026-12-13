@@ -1,0 +1,246 @@
+//! Inventory platform bindings without loading source plugins or copying credentials.
+use super::*;
+use mercury_engine::plugins::{self, PluginSource, ProvenanceState};
+use serde_yaml::Value as Yaml;
+
+const CATALOG: [(&str, &str, &[&str]); 3] = [
+    ("feishu", "Feishu/Lark", &["FEISHU_", "LARK_"]),
+    ("weixin", "Weixin", &["WEIXIN_"]),
+    ("qqbot", "QQ Bot", &["QQ_", "QQBOT_"]),
+];
+
+const LABS: [(&str, &str, &str); 4] = [
+    ("dingtalk", "DingTalk", "DINGTALK_"),
+    ("wecom", "WeCom", "WECOM_"),
+    ("wecom_callback", "WeCom", "WECOM_CALLBACK_"),
+    ("yuanbao", "Yuanbao", "YUANBAO_"),
+];
+
+fn labs_reason(platform: &str) -> String {
+    format!(
+        "{platform} is an upstream Labs integration that Mercury does not support. It stays inactive."
+    )
+}
+
+fn keys(key: &str) -> impl Iterator<Item = &str> {
+    std::iter::once(key).chain((key == "feishu").then_some("lark"))
+}
+
+pub(super) fn installed_dirs(root: &Path) -> BTreeSet<&'static str> {
+    let dir = root.join("plugins");
+    if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+        return BTreeSet::new();
+    }
+    CATALOG
+        .iter()
+        .map(|p| p.0)
+        .chain(LABS.iter().map(|p| p.0))
+        .flat_map(keys)
+        .filter(|name| fs::symlink_metadata(dir.join(name)).is_ok_and(|m| m.is_dir()))
+        .collect()
+}
+
+pub(super) fn items(root: &Path, config: &Yaml) -> Result<Vec<PreviewItem>> {
+    let mut items = vec![];
+    let mut present = BTreeSet::new();
+    for name in env_keys(&root.join(".env"))? {
+        let (disposition, reason) = if let Some(&(key, label, _)) = LABS
+            .iter()
+            .rev()
+            .find(|(_, _, prefix)| name.starts_with(prefix))
+        {
+            present.insert(key);
+            (Disposition::Skip, labs_reason(label))
+        } else if let Some(&(key, label, _)) = CATALOG
+            .iter()
+            .find(|(_, _, prefixes)| prefixes.iter().any(|prefix| name.starts_with(prefix)))
+        {
+            present.insert(key);
+            (
+                Disposition::SignIn,
+                format!(
+                    "{label} stays inactive. Review the {key} package and its binding before reauthorizing in this profile. No value transfers."
+                ),
+            )
+        } else {
+            (
+                Disposition::SignIn,
+                "The preview never reads secret values. Add this secret to the Mercury profile."
+                    .into(),
+            )
+        };
+        items.push(PreviewItem {
+            folders: vec![],
+            workspace: None,
+            kind: PreviewKind::Credential,
+            origin: format!("upstream:secret:{name}"),
+            label: name,
+            disposition,
+            destination: None,
+            reason,
+        });
+    }
+    let legacy = match read_small(&root.join("gateway.json"))?
+        .map(|bytes| serde_json::from_slice::<Yaml>(&bytes))
+        .transpose()
+    {
+        Ok(None) => Yaml::Null,
+        Ok(Some(value)) if value.is_mapping() && value.get("platforms").is_none_or(Yaml::is_mapping) => value,
+        Ok(Some(_)) | Err(_) => {
+            items.push(PreviewItem {
+                folders: vec![], workspace: None, kind: PreviewKind::Other,
+                origin: "upstream:file:gateway.json".into(), label: "gateway.json".into(),
+                disposition: Disposition::Skip, destination: None,
+                reason: "Cannot read the legacy messaging configuration. Correct gateway.json and preview again.".into(),
+            });
+            Yaml::Null
+        }
+    };
+    let installed = installed_dirs(root);
+    let platforms = CATALOG
+        .iter()
+        .map(|&(key, label, _)| (key, label, true))
+        .chain(LABS.iter().map(|&(key, label, _)| (key, label, false)));
+    for (key, label, catalog) in platforms {
+        let mut sources = vec![];
+        if present.contains(key) {
+            sources.push(".env".to_owned());
+        }
+        for name in keys(key) {
+            if installed.contains(name) {
+                sources.push(format!("plugins/{name}"));
+            }
+            let aliases = [format!("platforms/{name}"), format!("{name}-platform")];
+            for list in ["enabled", "disabled"] {
+                if config["plugins"][list].as_sequence().is_some_and(|names| {
+                    names
+                        .iter()
+                        .any(|v| v == name || aliases.iter().any(|alias| v == alias))
+                }) {
+                    sources.push(format!("plugins.{list}"));
+                }
+            }
+            // Never echo arbitrary source values, including account or channel IDs.
+            for (path, block) in [
+                ("gateway.json platforms", &legacy["platforms"][name]),
+                ("gateway.platforms", &config["gateway"]["platforms"][name]),
+                ("platforms", &config["platforms"][name]),
+                ("gateway", &config["gateway"][name]),
+            ] {
+                if block.is_null() {
+                    continue;
+                }
+                let mut fields = vec![];
+                if let Some(on) = block["enabled"].as_bool() {
+                    fields.push(if on { "enabled" } else { "disabled" }.to_owned());
+                }
+                for field in [
+                    "home_channel",
+                    "allowed_users",
+                    "group_allowed_users",
+                    "dm_policy",
+                    "group_policy",
+                    "account_id",
+                    "app_id",
+                    "domain",
+                ] {
+                    let Some(value) = block.get(field).or_else(|| block["extra"].get(field)) else {
+                        continue;
+                    };
+                    fields.push(match (field, value) {
+                        ("dm_policy" | "group_policy", Yaml::String(policy))
+                            if matches!(
+                                policy.as_str(),
+                                "allowlist" | "open" | "disabled" | "pairing"
+                            ) =>
+                        {
+                            format!("{field}={policy}")
+                        }
+                        ("allowed_users" | "group_allowed_users", Yaml::Sequence(ids)) => {
+                            format!("{field} count={}", ids.len())
+                        }
+                        _ => field.to_owned(),
+                    });
+                }
+                let mut source = format!("{path}.{name}");
+                if !fields.is_empty() {
+                    source.push_str(&format!(" ({})", fields.join(", ")));
+                }
+                sources.push(source);
+            }
+        }
+        if sources.is_empty() {
+            continue;
+        }
+        let action = if catalog {
+            format!(
+                "{label} stays inactive. Review the {key} catalog package and confirm the account and routing before reauthorizing in this profile. Mercury has no live adapter for it."
+            )
+        } else {
+            labs_reason(label)
+        };
+        items.push(PreviewItem {
+            folders: vec![],
+            workspace: None,
+            kind: PreviewKind::Settings,
+            origin: format!("upstream:platform:{key}"),
+            label: format!("platforms.{key}"),
+            disposition: Disposition::Skip,
+            destination: None,
+            reason: format!("{action} Source settings in {}.", sources.join(", ")),
+        });
+    }
+    Ok(items)
+}
+
+/// Only the applying library knows the destination profile. Inspect its own
+/// installed package and policy without installing, enabling or invoking it.
+pub(in crate::import) fn report(
+    root: &Path,
+    preview: &ImportPreview,
+    pending: &mut Vec<PreviewItem>,
+) {
+    let mut catalog = None;
+    let mut installed = None;
+    for item in &preview.items {
+        if item.origin == "upstream:file:gateway.json" {
+            pending.push(item.clone());
+            continue;
+        }
+        let Some(key) = item.origin.strip_prefix("upstream:platform:") else {
+            continue;
+        };
+        let mut row = item.clone();
+        if CATALOG.iter().any(|p| p.0 == key) {
+            let entries = catalog.get_or_insert_with(|| plugins::updates::catalog(root));
+            let index = installed.get_or_insert_with(|| plugins::installed(root));
+            let source = entries
+                .iter()
+                .find(|entry| entry.name == key && entry.category == "platform")
+                .and_then(|entry| PluginSource::from_catalog(&entry.entry).ok());
+            let status = match (source, index) {
+                (None, _) => "Package unavailable in this profile's catalog.",
+                (_, Err(_)) => {
+                    "Cannot verify the installed package index. Repair it before review."
+                }
+                (Some(source), Ok(packages)) => match packages.iter().find(|p| p.name == key) {
+                    None => "Package not installed in this profile.",
+                    Some(p)
+                        if p.provenance.as_ref().map(|v| &v.source) != Some(&source)
+                            || plugins::provenance_status(root, p).state
+                                != ProvenanceState::Trusted =>
+                    {
+                        "Package unavailable for use. Check the catalog pin, provenance and profile policy."
+                    }
+                    Some(p) if p.enabled => {
+                        "Reviewed package already enabled. No messaging connection was restored."
+                    }
+                    Some(_) => "Reviewed package installed and disabled. It stays disabled.",
+                },
+            };
+            row.reason.push(' ');
+            row.reason.push_str(status);
+        }
+        pending.push(row);
+    }
+}

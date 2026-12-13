@@ -1,8 +1,7 @@
 //! Messaging platform catalog (hermes_cli/web_server_messaging.py + every
 //! plugins/platforms/*/plugin.yaml): name, description, required and optional
 //! fields. Settings are kept per library; secret fields go to a 0600 file and
-//! are never shown again. Telegram has its own live native adapter
-//! (messaging.rs); these settings do not start other adapters.
+//! are never shown again. Native adapters run separately from this catalog.
 use super::{credential_files, messaging::Message};
 use crate::appearance::text;
 use iced::{Alignment, Border, Color, Element, Fill, Padding, widget::{Space, button, column, container, row, rule, scrollable, text_input}};
@@ -13,7 +12,14 @@ use std::{collections::{BTreeMap, BTreeSet}, path::{Path, PathBuf}, sync::LazyLo
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct Field { pub name: String, pub label: String, #[serde(default)] pub description: String, #[serde(default)] pub secret: bool, #[serde(default)] pub url: String, #[serde(default)] pub required: bool }
 #[derive(Clone, Debug, Deserialize)]
-pub(super) struct Platform { pub id: String, pub name: String, #[serde(default)] pub description: String, #[serde(default)] pub fields: Vec<Field> }
+pub(super) struct Platform {
+    pub id: String,
+    pub name: String,
+    #[serde(default)] pub description: String,
+    #[serde(default)] pub fields: Vec<Field>,
+    // Informational rows retain old settings on disk without exposing setup controls.
+    notice: Option<String>,
+}
 
 pub(super) static CATALOG: LazyLock<Vec<Platform>> = LazyLock::new(|| {
     let mut all: Vec<Platform> = serde_json::from_str(include_str!("../assets/messaging-platforms.json")).unwrap_or_default();
@@ -91,13 +97,15 @@ impl State {
     fn platform(&self) -> Option<&'static Platform> { let id = self.selected.as_deref()?; CATALOG.iter().find(|p| p.id == id) }
     /// Every required field has a saved value (or a saved secret).
     pub fn configured(&self, platform: &Platform) -> bool {
-        platform.fields.iter().filter(|f| f.required).all(|f| self.has_value(&platform.id, f))
+        platform.notice.is_none() && platform.fields.iter().filter(|f| f.required).all(|f| self.has_value(&platform.id, f))
     }
     fn has_value(&self, platform: &str, field: &Field) -> bool {
         if field.secret { self.secrets.get(platform).is_some_and(|s| s.contains(&field.name)) }
         else { self.saved.values.get(platform).and_then(|m| m.get(&field.name)).is_some_and(|v| !v.trim().is_empty()) }
     }
-    pub fn enabled(&self, id: &str) -> bool { self.saved.enabled.contains(id) }
+    fn enabled(&self, platform: &Platform) -> bool {
+        platform.notice.is_none() && self.saved.enabled.contains(&platform.id)
+    }
     fn persist(&mut self, enabled: Option<bool>) -> Result<(), String> {
         let Some(root) = self.root.as_deref() else { return Err("The chat library is unavailable.".into()) };
         let Some(platform) = self.platform() else { return Ok(()) };
@@ -135,6 +143,7 @@ impl State {
     pub fn update(&mut self, action: Action) {
         match action {
             Action::Select(id) => { self.selected = Some(id); self.draft.clear(); self.dirty = false; self.note = None; }
+            _ if self.platform().is_some_and(|p| p.notice.is_some()) => return,
             Action::Field(name, value) => { self.draft.insert(name, value); self.dirty = true; self.note = None; }
             Action::Save => self.note = Some(self.persist(None).map(|_| "Saved.".into())),
             Action::Toggle => {
@@ -142,16 +151,15 @@ impl State {
                 if self.dirty && let Err(e) = self.persist(None) { self.note = Some(Err(e)); return; }
                 if !self.configured(platform) { self.note = Some(Err("Fill in the required fields first.".into())); return; }
                 let on = !self.saved.enabled.contains(&platform.id);
-                // Only Telegram has a native adapter in this gateway. Saying the channel starts would
-                // promise replies nothing here delivers.
                 self.note = Some(self.persist(Some(on)).map(|_| if on { "Settings saved. This channel needs a running adapter before it can reply.".into() } else { "Disabled.".into() }));
             }
         }
     }
 }
 
-fn status_label(state: &State, platform: &Platform) -> &'static str {
-    if state.enabled(&platform.id) { "Enabled · not run here" } else if state.configured(platform) { "Ready" } else { "Needs setup" }
+fn status_label(state: &State, platform: &'static Platform) -> &'static str {
+    if let Some(label) = &platform.notice { return label; }
+    if state.enabled(platform) { "Enabled · not run here" } else if state.configured(platform) { "Ready" } else { "Needs setup" }
 }
 
 /// Rail rows for every catalog platform matching the search.
@@ -162,7 +170,7 @@ pub(super) fn rail_rows<'a>(state: &'a State, query: &str, p: super::ui::Palette
         let initial = platform.name.chars().next().unwrap_or('?').to_uppercase().to_string();
         let tile = container(text(initial).size(11).font(super::ui::medium()).color(p.muted)).width(20).height(20).center_x(20).center_y(20)
             .style(move |_| super::ui::panel(p.ink(0.08), 5.0, None));
-        rail_row(tile.into(), &platform.name, state.enabled(&platform.id), selected, Message::Platform(Action::Select(platform.id.clone())), p)
+        rail_row(tile.into(), &platform.name, state.enabled(platform), selected, Message::Platform(Action::Select(platform.id.clone())), p)
     }).collect()
 }
 
@@ -190,6 +198,9 @@ pub(super) fn detail<'a>(state: &'a State, dark: bool) -> Element<'a, Message> {
         row![text(platform.name.clone()).size(15).font(super::ui::medium()), chip(status_label(state, platform))].spacing(10).align_y(Alignment::Center),
         text(platform.description.clone()).size(12).color(p.muted),
     ].spacing(14);
+    if platform.notice.is_some() {
+        return scrollable(container(body).padding(20).max_width(720).width(Fill)).height(Fill).into();
+    }
     if let Some(guide) = platform.fields.iter().find(|f| !f.url.is_empty()) {
         body = body.push(heading("GET YOUR CREDENTIALS")).push(button(row![text("Open setup guide").size(12), super::ui::icon("link-external", 11, p.muted)].spacing(6))
             .padding(0).style(button::text).on_press(Message::OpenLink(guide.url.clone())));
@@ -214,7 +225,7 @@ pub(super) fn detail<'a>(state: &'a State, dark: bool) -> Element<'a, Message> {
     if let Some(note) = &state.note {
         body = body.push(text(match note { Ok(s) | Err(s) => s.as_str() }).size(12).color(if note.is_ok() { p.muted } else { Color::from_rgb8(232, 98, 98) }));
     }
-    let enabled = state.enabled(&platform.id);
+    let enabled = state.enabled(platform);
     let actions = row![text(status_label(state, platform)).size(12).color(p.muted), Space::new().width(Fill),
         button(text("Save changes").size(12)).padding([7, 12]).on_press_maybe(state.dirty.then_some(Message::Platform(Action::Save))),
         button(text(if enabled { "Disable" } else { "Enable" }).size(12)).padding([7, 12]).on_press(Message::Platform(Action::Toggle))].spacing(10).align_y(Alignment::Center);
@@ -270,18 +281,58 @@ mod tests {
     }
 
     #[test]
+    fn migration_notices_ignore_saved_connections_and_leave_existing_settings_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let values = values_path(dir.path());
+        let secrets = secrets_path(dir.path());
+        let mut state = State::default();
+        for (ids, label) in [
+            (["feishu", "weixin", "qqbot"], "Catalog package only"),
+            (["dingtalk", "wecom", "yuanbao"], "Unsupported Labs integration"),
+        ] {
+            for id in ids {
+                write_json(&values, &serde_json::json!({"enabled":[id],"values":{(id):{"old":"keep"}}})).unwrap();
+                state.load(dir.path());
+                state.update(Action::Select(id.into()));
+                let platform = state.platform().unwrap();
+                assert_eq!(rail_rows(&state, id, crate::ui::palette(false)).len(), 1);
+                let texts = crate::interaction_tests::element_texts(detail(&state, false).map(crate::Message::Messaging));
+                assert!(texts.iter().any(|text| text == label));
+                assert!(!texts.iter().any(|text| matches!(text.as_str(), "Save changes" | "Enable" | "Disable")));
+                assert!(platform.fields.is_empty());
+                assert_eq!(status_label(&state, platform), label);
+                assert!(!state.enabled(platform));
+                assert!(!state.configured(platform));
+                let before = std::fs::read(&values).unwrap();
+                state.update(Action::Field("old".into(), "replace".into()));
+                state.update(Action::Save);
+                state.update(Action::Toggle);
+                assert!(state.draft.is_empty() && !state.dirty && state.note.is_none());
+                assert_eq!(std::fs::read(&values).unwrap(), before);
+                assert!(!secrets.exists());
+            }
+        }
+    }
+
+    #[test]
     fn catalog_lists_the_mercury_platforms_and_saves_privately() {
         assert!(CATALOG.len() >= 25 && CATALOG.iter().any(|p| p.id == "discord") && CATALOG.iter().any(|p| p.id == "slack"));
         let dir = tempfile::tempdir().unwrap();
         let mut state = State::default(); state.load(dir.path());
         state.update(Action::Select("discord".into()));
         state.update(Action::Toggle);
-        assert!(!state.enabled("discord"), "cannot enable without the required token");
+        let discord = state.platform().unwrap();
+        assert!(!state.enabled(discord), "cannot enable without the required token");
+        assert_eq!(status_label(&state, discord), "Needs setup");
         state.update(Action::Field("DISCORD_BOT_TOKEN".into(), "secret-token".into()));
         state.update(Action::Toggle);
-        assert!(state.enabled("discord"));
+        assert!(state.enabled(discord));
+        assert_eq!(status_label(&state, discord), "Enabled · not run here");
         assert!(!std::fs::read_to_string(dir.path().join("messaging-platforms.json")).unwrap().contains("secret-token"));
         let mut reopened = State::default(); reopened.load(dir.path());
-        assert!(reopened.enabled("discord") && reopened.configured(CATALOG.iter().find(|p| p.id == "discord").unwrap()));
+        assert!(reopened.enabled(discord) && reopened.configured(discord));
+        reopened.update(Action::Select("discord".into()));
+        reopened.update(Action::Toggle);
+        assert_eq!(status_label(&reopened, discord), "Ready");
     }
 }
