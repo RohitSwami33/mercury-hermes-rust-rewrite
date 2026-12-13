@@ -211,7 +211,11 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "verification.status" => on(Profile, &["view_setup"]),
         "setup.runtime_check" => on(Profile, &["check_runtime"]),
         "system.battery" => on(Profile, &["view_system_status"]),
-        "commands.catalog" | "command.resolve" | "command.complete" | "complete.slash" => {
+        // command.dispatch shares command.resolve's classification, but it
+        // executes: the handler keeps every underlying gate (private access,
+        // session attachment, local-chat scope), and dispatch stays off
+        // member_profile_read, so members neither discover nor call it.
+        "commands.catalog" | "command.resolve" | "command.dispatch" | "command.complete" | "complete.slash" => {
             on(Profile, &["discover_commands"])
         }
         "tools.list" | "tools.show" | "toolsets.list" => on(Profile, &["discover_tools"]),

@@ -13,6 +13,7 @@ pub(super) const METHODS: &[&str] = &[
     "bot_relay.roster.sync",
     "bot_relay.settle",
     "command.complete",
+    "command.dispatch",
     "command.resolve",
     "complete.path",
     "complete.slash",
@@ -1314,6 +1315,7 @@ fn unlink_profile_assets(dir: &Path, asset: &str) -> Result<usize> {
 }
 
 mod dispatch;
+mod native_cron;
 
 /// One `cron.manage` list row, shared with the native cron methods.
 fn cron_job_row(job: &cron::Job) -> Value {
