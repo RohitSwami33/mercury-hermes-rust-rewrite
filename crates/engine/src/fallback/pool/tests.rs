@@ -213,3 +213,86 @@ async fn a_pool_cannot_substitute_a_different_destination_or_drop_required_capab
     assert!(chain.next(dir.path(), &mut HashSet::new()).await.is_none());
     task.abort();
 }
+
+#[tokio::test]
+async fn out_of_scope_seen_and_cooling_members_make_no_catalog_requests() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let app = Router::new().fallback(get(move || {
+        let observed = observed.clone();
+        async move {
+            observed.fetch_add(1, Ordering::SeqCst);
+            Json(json!({"data":[{"id":"selected"},{"id":"different"}]}))
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let base = format!("{origin}/v1");
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let home = tempfile::tempdir().unwrap();
+    let profile = home.path();
+    enable(profile, &base);
+    let pool = ProfileSettings::load(profile)
+        .unwrap()
+        .credential_pool
+        .unwrap();
+    let primary = Config {
+        base_url: base.clone(),
+        model: "selected".into(),
+        api_key: "fixture-default".into(),
+        ..Default::default()
+    };
+    let new_chain = || {
+        let mut chain = Chain::new(primary.clone(), GenerationOptions::default(), vec![]);
+        chain.use_pool(&pool);
+        chain
+    };
+
+    save(
+        profile,
+        &format!("{origin}/other/v1"),
+        "first",
+        "fixture-elsewhere",
+    );
+    let endpoints = EndpointStore::open(&profile.join("providers")).unwrap();
+    let other_model = Config {
+        model: "different".into(),
+        api_key: "fixture-model".into(),
+        ..primary.clone()
+    };
+    endpoints
+        .save(Some("second"), "second", &other_model)
+        .unwrap();
+    assert!(
+        new_chain()
+            .next(profile, &mut HashSet::new())
+            .await
+            .is_none()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // Rebuild the profile from saved endpoints. Each route now has exactly
+    // one exclusion, so neither can be probed to discover the catalog.
+    endpoints.remove("first").unwrap();
+    endpoints.remove("second").unwrap();
+    let first = Provider::new(save(profile, &base, "first", "fixture-seen")).unwrap();
+    let second = Provider::new(save(profile, &base, "second", "fixture-cooling")).unwrap();
+    let mut seen = HashSet::from([first.route_identity()]);
+    let cooling_id = second.cooldown_identity();
+    COOLDOWNS.lock().unwrap().insert(
+        cooling_id,
+        Instant::now() + std::time::Duration::from_secs(60),
+    );
+    let none = new_chain().next(profile, &mut seen).await;
+    COOLDOWNS.lock().unwrap().remove(&cooling_id);
+    assert!(none.is_none());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(seen.len(), 1);
+    let selected = new_chain().next(profile, &mut seen).await.unwrap();
+    assert_eq!(selected.route_identity(), second.route_identity());
+    assert_eq!(seen.len(), 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    server.abort();
+}
