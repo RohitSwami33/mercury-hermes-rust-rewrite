@@ -6,7 +6,13 @@ use serde::{Deserialize,Serialize};
 use serde_json::{Value,json};
 use std::{collections::{BTreeMap,BTreeSet},fs,io::Write,path::Path,sync::LazyLock};
 
-static DOCUMENTS:LazyLock<BTreeMap<String,String>>=LazyLock::new(||serde_json::from_reader(GzDecoder::new(include_bytes!("../assets/catalog/documents.json.gz").as_slice())).expect("bundled Mercury skills"));
+mod workspace;
+pub use workspace::WORKSPACE_ID;
+
+static DOCUMENTS:LazyLock<BTreeMap<String,String>>=LazyLock::new(||{
+    let docs=serde_json::from_reader(GzDecoder::new(include_bytes!("../assets/catalog/documents.json.gz").as_slice())).expect("bundled Mercury skills");
+    workspace::documents(docs)
+});
 #[derive(Clone,Default,Deserialize,Serialize,PartialEq)]
 #[serde(default)]
 struct Store{disabled:BTreeSet<String>,installed:BTreeMap<String,String>}
@@ -19,7 +25,8 @@ fn read(root:&Path)->Result<Store>{
         Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(Store::default()),Err(e)=>Err(e.into())
     }
 }
-fn is_builtin(id:&str)->bool{id.starts_with("NousResearch/hermes-agent/skills/") && DOCUMENTS.contains_key(id)}
+const BUILTIN_PREFIX: &str = "NousResearch/hermes-agent/skills/";
+fn is_builtin(id:&str)->bool{id.starts_with(BUILTIN_PREFIX) && DOCUMENTS.contains_key(id)}
 pub fn can_install(id:&str)->bool{DOCUMENTS.contains_key(id)||raw_url(id).is_some()}
 
 /// One row of the published skills snapshot (`docs/api/skills.json`).
@@ -28,7 +35,7 @@ pub struct Entry{pub id:String,pub name:String,pub description:String,pub catego
 static ENTRIES:LazyLock<Vec<Entry>>=LazyLock::new(||{
     let rows:Vec<Vec<Value>>=serde_json::from_reader(GzDecoder::new(include_bytes!("../assets/catalog/skills.json.gz").as_slice())).unwrap_or_default();
     let text=|v:Option<&Value>|v.and_then(Value::as_str).unwrap_or_default().to_owned();
-    rows.into_iter().filter(|r|r.len()>=5).map(|r|{
+    workspace::entries(rows).into_iter().map(|r|{
         let id=text(r.first());
         let featured=FEATURED.iter().position(|key|id==format!("NousResearch/hermes-agent/skills/{key}")).map_or(0,|i|i+1);
         Entry{name:text(r.get(1)),description:text(r.get(2)),category:text(r.get(3)),source:text(r.get(4)),author:text(r.get(5)),version:text(r.get(6)),docs:text(r.get(7)),
@@ -44,6 +51,7 @@ pub fn is_official(source:&str)->bool{matches!(source,"built-in"|"optional")}
 /// Where a skill's SKILL.md is published, for sources that are plain GitHub repositories.
 /// Hub-only sources (ClawHub, LobeHub, skills.sh, browse.sh) return `None`.
 fn raw_url(id:&str)->Option<String>{
+    let id=workspace::canonical(id);
     let safe=|part:&str|!part.is_empty()&&part!=".."&&part.chars().all(|c|c.is_ascii_alphanumeric()||"-_.".contains(c));
     let parts:Vec<&str>=id.split('/').collect();
     if !parts.iter().all(|p|safe(p)){return None}
@@ -67,9 +75,12 @@ fn state(store: &Store, owners: &[crate::plugins::Installed]) -> Status {
     let installed: BTreeSet<String> = DOCUMENTS.keys()
         .filter(|id| is_builtin(id))
         .cloned()
-        .chain(store.installed.keys().cloned())
+        .chain(store.installed.keys().map(|key| workspace::canonical(key).to_owned()))
         .collect();
-    let mut disabled = store.disabled.clone();
+    let mut disabled: BTreeSet<String> = store.disabled.iter().map(|key|workspace::canonical(key).to_owned()).collect();
+    if workspace::conflict(store) {
+        disabled.insert(WORKSPACE_ID.into());
+    }
     for id in &installed {
         if let Some(rest) = id.strip_prefix("plugin/") {
             let declared = rest.split_once('/').is_some_and(|(name, skill)| {
@@ -135,9 +146,34 @@ pub(crate) fn commit_plugin_enable(
     }
     write_with_rollback(root, &previous, &current, commit)
 }
-pub fn enable(root:&Path,id:&str,on:bool)->Result<Status>{modify(root,|s|{ensure!(is_builtin(id)||s.installed.contains_key(id),"Install this skill first");if on{s.disabled.remove(id);}else{s.disabled.insert(id.to_owned());}Ok(())})}
-pub fn remove(root:&Path,id:&str)->Result<Status>{modify(root,|s|{ensure!(!is_builtin(id),"Built-in skills can be switched off");s.installed.remove(id);s.disabled.remove(id);Ok(())})}
+pub fn enable(root: &Path, id: &str, on: bool) -> Result<Status> {
+    let id = workspace::canonical(id);
+    modify(root, |s| {
+        let saved = workspace::storage_key(s, id).to_owned();
+        ensure!(is_builtin(id) || s.installed.contains_key(&saved), "Install this skill first");
+        if on {
+            workspace::check_edit(s, id)?;
+            workspace::clear_disabled(s, id);
+        } else {
+            s.disabled.insert(saved);
+        }
+        Ok(())
+    })
+}
+pub fn remove(root: &Path, id: &str) -> Result<Status> {
+    let id = workspace::canonical(id);
+    modify(root, |s| {
+        ensure!(!is_builtin(id), "Built-in skills can be switched off");
+        workspace::check_edit(s, id)?;
+        workspace::clear_disabled(s, id);
+        let saved = workspace::storage_key(s, id).to_owned();
+        s.installed.remove(&saved);
+        s.installed.remove(id);
+        Ok(())
+    })
+}
 pub async fn install(root:&Path,id:&str)->Result<Status>{
+    let id=workspace::canonical(id);
     let doc=if let Some(doc)=DOCUMENTS.get(id){doc.clone()}else{
         let url=raw_url(id).context("This skill installs from its publisher's hub; open its page to add it")?;
         let mut resp=reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(std::time::Duration::from_secs(25)).build()?
@@ -145,7 +181,19 @@ pub async fn install(root:&Path,id:&str)->Result<Status>{
         let mut bytes=vec![];while let Some(chunk)=resp.chunk().await?{ensure!(bytes.len()+chunk.len()<=512*1024,"Skill document too large");bytes.extend_from_slice(&chunk);}
         let doc=String::from_utf8(bytes)?;ensure!(doc.starts_with("---"),"Publisher returned an invalid skill document");doc
     };
-    modify(root,|s|{if !is_builtin(id){s.installed.insert(id.into(),doc);}s.disabled.remove(id);Ok(())})
+    modify(root,|s|{
+        if id == WORKSPACE_ID {
+            workspace::check_edit(s, id)?;
+            // Installing the optional copy must not replace local edits or undo a saved disable.
+            if !s.installed.contains_key(workspace::storage_key(s, id)) {
+                s.installed.insert(id.into(),doc);
+            }
+        } else {
+            if !is_builtin(id){s.installed.insert(id.into(),doc);}
+            s.disabled.remove(id);
+        }
+        Ok(())
+    })
 }
 /// Replace every installed document under `prefix` with `docs` (plugin skills).
 pub fn put_documents(root:&Path,prefix:&str,docs:Vec<(String,String)>)->Result<Status>{modify(root,|s|{s.installed.retain(|id,_|!id.starts_with(prefix));s.disabled.retain(|id|!id.starts_with(prefix));for (id,doc) in docs{s.installed.insert(id,doc);}Ok(())})}
@@ -178,7 +226,8 @@ fn write_with_rollback(root: &Path, previous: &Store, next: &Store, publish: imp
     Ok(())
 }
 pub fn document(root:&Path,id:&str)->Result<Option<String>>{
-    let s=read(root)?;Ok(s.installed.get(id).or_else(||DOCUMENTS.get(id)).cloned())
+    let s=read(root)?;
+    Ok(workspace::document(&s, workspace::canonical(id)).cloned())
 }
 pub(crate) fn fingerprint(bytes: &[u8]) -> String {
     ring::digest::digest(&ring::digest::SHA256, bytes).as_ref().iter().map(|b| format!("{b:02x}")).collect()
@@ -191,8 +240,9 @@ pub fn installed_skills(root: &Path) -> Result<Vec<crate::managed_skills::SkillU
     let store = read(root)?;
     let status = state(&store, &owners);
     Ok(status.installed.difference(&status.disabled).filter_map(|id| {
-        let doc = store.installed.get(id).or_else(|| DOCUMENTS.get(id))?;
-        Some(SkillUse { source: SkillSource::Installed, id: format!("catalog:{id}"), name: id.rsplit('/').next().unwrap_or(id).to_owned(), revision: fingerprint(doc.as_bytes()) })
+        let doc = workspace::document(&store, id)?;
+        let source = workspace::storage_key(&store, id);
+        Some(SkillUse { source: SkillSource::Installed, id: format!("catalog:{source}"), name: id.rsplit('/').next().unwrap_or(id).to_owned(), revision: fingerprint(doc.as_bytes()) })
     }).collect())
 }
 
@@ -204,7 +254,7 @@ pub(crate) fn merge(root:&Path,name:&str,args:&Value,local:Result<Value>)->Resul
             let parts:Vec<_>=id.split('/').collect();let slug=*parts.last().unwrap_or(&"");
             let category=parts.iter().rev().nth(1).unwrap_or(&"general");
             if args["category"].as_str().is_some_and(|c|!c.eq_ignore_ascii_case(category)){continue;}
-            let doc=s.installed.get(id).or_else(||DOCUMENTS.get(id));let description=doc.and_then(|d|d.lines().take(18).find_map(|l|l.strip_prefix("description:"))).map(|v|v.trim().trim_matches('"')).unwrap_or("");
+            let doc=workspace::document(&s,id);let description=doc.and_then(|d|d.lines().take(18).find_map(|l|l.strip_prefix("description:"))).map(|v|v.trim().trim_matches('"')).unwrap_or("");
             rows.push(json!({"id":format!("catalog:{id}"),"name":slug,"category":category,"description":description}));
         }
         return Ok(result)
@@ -217,12 +267,14 @@ pub(crate) fn merge(root:&Path,name:&str,args:&Value,local:Result<Value>)->Resul
             let first=matches.next().map(String::as_str);if matches.next().is_some(){None}else{first}
         }else{None};
         if let Some(id)=id{
+            let id = workspace::canonical(id);
             ensure!(st.installed.contains(id)&&!st.disabled.contains(id),"This skill is disabled or missing");
             ensure!(args["file_path"].is_null(),"A supporting file for this catalog document is unavailable");
-            let doc=s.installed.get(id).or_else(||DOCUMENTS.get(id)).context("Missing installed document")?;
+            let doc=workspace::document(&s,id).context("Missing installed document")?;
+            let source=workspace::storage_key(&s,id);
             let offset=args["offset"].as_u64().unwrap_or(1).max(1) as usize;let limit=(args["limit"].as_u64().unwrap_or(160) as usize).clamp(1,1000);
             let lines=doc.lines().collect::<Vec<_>>();let start=offset.saturating_sub(1).min(lines.len());let end=start.saturating_add(limit).min(lines.len());
-            return Ok(json!({"id":id,"_skill_id":format!("catalog:{id}"),"name":id.rsplit('/').next().unwrap_or(id),"_skill_revision":fingerprint(doc.as_bytes()),"lines_returned":end-start,"total_lines":lines.len(),"content":lines[start..end].join("\n"),"next_offset":(end<lines.len()).then_some(end+1)}))
+            return Ok(json!({"id":id,"_skill_id":format!("catalog:{source}"),"name":id.rsplit('/').next().unwrap_or(id),"_skill_revision":fingerprint(doc.as_bytes()),"lines_returned":end-start,"total_lines":lines.len(),"content":lines[start..end].join("\n"),"next_offset":(end<lines.len()).then_some(end+1)}))
         }
     }
     local

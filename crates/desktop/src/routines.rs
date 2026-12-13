@@ -11,7 +11,41 @@ pub(super) struct Slot { pub name: String, #[serde(rename = "type")] pub kind: S
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct Template { #[cfg_attr(not(test), allow(dead_code))] pub key: String, pub title: String, pub description: String, pub category: String, pub schedule: String, pub prompt: String, pub slots: Vec<Slot>, pub skills: Vec<String> }
 
-pub(super) static TEMPLATES: LazyLock<Vec<Template>> = LazyLock::new(|| serde_json::from_slice(include_bytes!("../assets/routine-templates.json")).unwrap_or_default());
+pub(super) static TEMPLATES: LazyLock<Vec<Template>> = LazyLock::new(|| {
+    let mut templates: Vec<Template> = serde_json::from_slice(include_bytes!("../assets/routine-templates.json")).unwrap_or_default();
+    // Keep the pinned schedule and slots. A catalog install provides a reviewed
+    // document, so the prompt must not depend on a missing reference file.
+    if let Some(brief) = templates.iter_mut().find(|t| t.key == "morning-brief") {
+        brief.description = "A daily summary of your calendar, weather and urgent items. Requires the optional Google Workspace skill.".into();
+        brief.prompt = format!(
+            "Prepare a short morning briefing using catalog:{} and only the data sources already connected for this user. Check today's calendar in local time, flag conflicts and meeting preparation, and link relevant mail. Include local weather if available. If a source is unavailable, say which information is missing. Do not change mail or calendar entries.",
+            mercury_engine::skill_catalog::WORKSPACE_ID
+        );
+        brief.skills.retain(|skill| skill != "google-workspace");
+    }
+    templates
+});
+
+pub(super) fn needs_workspace(prompt: &str) -> bool {
+    prompt.contains(&format!("catalog:{}", mercury_engine::skill_catalog::WORKSPACE_ID))
+        || prompt.contains("google-workspace skill's references/daily-brief.md")
+}
+
+pub(super) fn check_setup(profile: Option<&std::path::Path>, prompt: &str) -> Result<(), String> {
+    use mercury_engine::skill_catalog::{WORKSPACE_ID, status};
+    if !needs_workspace(prompt) {
+        return Ok(());
+    }
+    let root = profile.ok_or("Select a profile to check Google Workspace.")?;
+    let skills = status(root).map_err(|_| "Could not check the Google Workspace skill in this profile.")?;
+    if !skills.installed.contains(WORKSPACE_ID) {
+        return Err("Install Google Workspace in Skills before scheduling this briefing, or remove its dependency from the prompt.".into());
+    }
+    if skills.disabled.contains(WORKSPACE_ID) {
+        return Err("Google Workspace is disabled. Review and enable it in Skills before scheduling this briefing.".into());
+    }
+    Ok(())
+}
 
 /// The values a template starts with.
 /// The catalog's own categories first, in this order; any other follows by name.

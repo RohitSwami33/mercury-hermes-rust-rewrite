@@ -511,12 +511,14 @@ impl Scheduled {
                     draft.provider = None;
                 }
                 let id = editor.id.clone();
+                let profile = self.profile.clone();
                 let scope = self.scope;
                 self.busy = true;
                 self.error = None;
                 return Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
+                            super::routines::check_setup(profile.as_deref(), &draft.prompt)?;
                             if let Some(id) = id {
                                 store.update(&id, draft, Utc::now())
                             } else {
@@ -612,6 +614,9 @@ impl Scheduled {
         use super::routines::TEMPLATES;
         if let Some((i, values)) = &self.template && let Some(t) = TEMPLATES.get(*i) {
             let mut form = column![text(t.title.clone()).size(15).font(semibold()), text(t.description.clone()).size(12).style(muted)].spacing(10);
+            if super::routines::needs_workspace(&t.prompt) {
+                form = form.push(text("In Skills, install and enable Google Workspace for this profile. Connect your calendar and mail separately. Installing a skill grants no account access.").size(12));
+            }
             for slot in t.slots.iter().filter(|s| s.name != "deliver") {
                 let value = values.get(&slot.name).cloned().unwrap_or_default();
                 let name = slot.name.clone();
@@ -1304,6 +1309,46 @@ mod trigger_tests {
         assert_eq!(scheduled.recent_runs(&first.id, 5), vec![(first_run.run.id, cron::stamp(now))]);
         assert_eq!(scheduled.runs_for(&first.id).len(), 1);
         assert_eq!(scheduled.runs_for(&second.id).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn morning_briefing_checks_the_current_profiles_optional_skill_at_save_time() {
+        use mercury_engine::skill_catalog::{self, WORKSPACE_ID};
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let other = tempfile::tempdir().unwrap();
+        let store = Store::open_gateway(root).unwrap();
+        let mut scheduled = Scheduled::new();
+        scheduled.store = Some(Store::open_view(root).unwrap());
+        scheduled.profile = Some(root.to_owned());
+        let i = crate::routines::TEMPLATES.iter().position(|t| t.key == "morning-brief").unwrap();
+        let _ = scheduled.update(Action::New, config());
+        let _ = scheduled.update(Action::TemplatePick(i), config());
+        let _ = scheduled.update(Action::TemplateUse, config());
+        let prompt = scheduled.editor.as_ref().unwrap().prompt.text();
+        assert!(prompt.contains(WORKSPACE_ID));
+        assert!(!prompt.contains("references/daily-brief.md"));
+        skill_catalog::install(other.path(), WORKSPACE_ID).await.unwrap();
+        apply(&mut scheduled, Action::Save).await;
+        assert!(scheduled.error.as_deref().unwrap().contains("Install Google Workspace"));
+        assert!(store.jobs().unwrap().is_empty());
+        assert!(scheduled.editor.is_some());
+        skill_catalog::install(root, WORKSPACE_ID).await.unwrap();
+        skill_catalog::enable(root, WORKSPACE_ID, false).unwrap();
+        apply(&mut scheduled, Action::Save).await;
+        assert!(scheduled.error.as_deref().unwrap().contains("disabled"));
+        assert!(store.jobs().unwrap().is_empty());
+        skill_catalog::enable(root, WORKSPACE_ID, true).unwrap();
+        apply(&mut scheduled, Action::Save).await;
+        assert!(scheduled.error.is_none(), "{:?}", scheduled.error);
+        assert!(scheduled.editor.is_none());
+        let jobs = store.jobs().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert!(jobs[0].prompt.contains(WORKSPACE_ID));
+        skill_catalog::remove(root, WORKSPACE_ID).unwrap();
+        assert!(crate::routines::check_setup(Some(root), &jobs[0].prompt).is_err());
+        assert!(crate::routines::check_setup(None, "Review today's notes").is_ok());
+        assert!(crate::routines::check_setup(Some(root), "follow the google-workspace skill's references/daily-brief.md procedure").is_err());
     }
 
     #[tokio::test]
