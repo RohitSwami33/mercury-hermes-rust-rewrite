@@ -1196,4 +1196,86 @@ mod billing_fetch_tests {
             _ => panic!("expected Failed past the size limit"),
         }
     }
+
+    /// Restores the env vars a test overwrites, on drop (panic included).
+    struct PortalEnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
+    impl PortalEnvGuard {
+        fn capture(names: [&'static str; 3]) -> Self {
+            Self(names.iter().map(|name| (*name, std::env::var_os(name))).collect())
+        }
+    }
+    impl Drop for PortalEnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: MERCURY_HOME_SERIAL serializes every test that
+            // mutates these variables; the guard restores the values
+            // observed before the test set them.
+            unsafe {
+                for (name, value) in &self.0 {
+                    match value {
+                        Some(value) => std::env::set_var(name, value),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn portal_base_url_honors_only_valid_overrides() {
+        let _serial = MERCURY_HOME_SERIAL.lock().await;
+        let _guard = PortalEnvGuard::capture(["MERCURY_PORTAL_BASE_URL", "MERCURY_DATA_DIR", "HERMES_HOME"]);
+        let set = |value: Option<&str>| {
+            // SAFETY: MERCURY_HOME_SERIAL above serializes every test
+            // that reads or mutates MERCURY_PORTAL_BASE_URL.
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var("MERCURY_PORTAL_BASE_URL", value),
+                    None => std::env::remove_var("MERCURY_PORTAL_BASE_URL"),
+                }
+            }
+        };
+        set(None);
+        assert_eq!(portal_base_url(), PORTAL, "unset override is the production Portal");
+        set(Some("https://staging.example.com/"));
+        assert_eq!(portal_base_url(), "https://staging.example.com", "a valid https override wins, sans trailing slash");
+        set(Some("http://127.0.0.1:9999"));
+        assert_eq!(portal_base_url(), "http://127.0.0.1:9999", "a loopback http override wins");
+        set(Some("http://staging.example.com"));
+        assert_eq!(portal_base_url(), PORTAL, "an http off-loopback override is ignored");
+        set(Some("https://user:pass@staging.example.com"));
+        assert_eq!(portal_base_url(), PORTAL, "a userinfo-bearing override is ignored");
+        set(Some("not a url"));
+        assert_eq!(portal_base_url(), PORTAL, "an unparsable override is ignored");
+    }
+
+    #[tokio::test]
+    async fn billing_overview_summarizes_the_billing_payload() {
+        let _serial = MERCURY_HOME_SERIAL.lock().await;
+        let _guard = PortalEnvGuard::capture(["MERCURY_PORTAL_BASE_URL", "MERCURY_DATA_DIR", "HERMES_HOME"]);
+        let dir = tempfile::tempdir().unwrap();
+        write_session(dir.path());
+        let (base, seen) = stub_portal(200, r#"{"org":{"name":"Acme Corp","role":"OWNER"},"balanceUsd":12.5,"monthlyCap":{"limitUsd":100},"autoReload":{"enabled":true,"thresholdUsd":5,"reloadToUsd":20},"keepGoingOnCredits":{"enabled":false},"card":{"brand":"Visa","last4":"4242"}}"#).await;
+        // SAFETY: MERCURY_HOME_SERIAL above serializes every test that
+        // reads or mutates these variables (see the guard).
+        unsafe {
+            std::env::set_var("MERCURY_DATA_DIR", dir.path());
+            std::env::set_var("HERMES_HOME", dir.path());
+            std::env::set_var("MERCURY_PORTAL_BASE_URL", &base);
+        }
+        let rows = billing_overview().await.unwrap();
+        assert_eq!(rows, vec![
+            ("Organization".into(), "Acme Corp".into()),
+            ("Role".into(), "OWNER".into()),
+            ("Credit balance (USD)".into(), "12.5".into()),
+            ("Monthly spending cap (USD)".into(), "100".into()),
+            ("Auto-reload".into(), "On".into()),
+            ("Reload threshold (USD)".into(), "5".into()),
+            ("Reload to (USD)".into(), "20".into()),
+            ("Keep going on credits".into(), "Off".into()),
+            ("Payment method".into(), "Visa •••• 4242".into()),
+        ]);
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("GET /api/billing/state "), "{}", requests[0]);
+    }
 }
