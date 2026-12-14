@@ -225,6 +225,12 @@ impl Route {
         Self::Local => None,
     }
     }
+
+    /// The key an unsolicited, route-scoped event is addressed by. The local gateway has no view
+    /// key, so its events all carry one name.
+    pub fn event_key(&self) -> String {
+        self.view_key().unwrap_or_else(|| "local".into())
+    }
 }
 
 pub(super) struct Connection {
@@ -296,6 +302,27 @@ impl Connection {
             }
         });
         Task::run(stream, move |event| match event {Some(withdrawn)=>Message::GatewayPolicy(route.clone(), withdrawn),None=>Message::GatewayOffline(source.clone())})
+    }
+    /// Watches this connection's gateway for `model_catalog.changed`, so an open model picker can
+    /// re-read the list it shows. Subscribing is local: a route nobody connected publishes
+    /// nothing, and opening the picker never dials a gateway or wakes another machine.
+    pub fn watch_catalog(self: Arc<Self>) -> Task<Message> {
+        let mut events = self.client.subscribe();
+        let stop = self.stop.clone();
+        let key = self.route.event_key();
+        let stream = iced::stream::channel::<()>(4, async move |mut out| loop {
+            let message = tokio::select! { _ = stop.cancelled() => return, result = events.recv() => result };
+            match message {
+                Ok(ClientMessage::Event(frame)) => {
+                    let event = frame.get("params").unwrap_or(&frame);
+                    if event["type"] == "model_catalog.changed" && out.send(()).await.is_err() { return; }
+                }
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            }
+        });
+        Task::run(stream, move |()| Message::Models(crate::models::Action::CatalogChanged(key.clone())))
     }
     pub fn matches(&self, root: &Path, route: &Route) -> bool {
         self.root == root && self.route == *route

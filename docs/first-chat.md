@@ -11,6 +11,8 @@
 
 You can choose a different model or reasoning effort during a reply for your next message.
 
+The model picker keeps the list it last showed. Opening it draws that list immediately and, once the list is five minutes old, asks the selected provider once for a newer one without moving the current model, the search text or the keyboard focus. A gateway that reports a replaced catalog (`model_catalog.changed`) makes an open picker re-read its list in place and marks a closed picker's list stale so the next open refreshes it. A failed refresh keeps the cached rows, waits five minutes before the next open tries again, and the **Refresh** control asks again immediately. Mercury only asks the desktop's own provider connection, so opening the picker never dials a gateway or wakes another machine.
+
 ![Mercury welcome screen on Windows](../assets/docs/first-launch.png)
 
 ![An example prompt and reply above the desktop composer](../assets/docs/first-chat.png)

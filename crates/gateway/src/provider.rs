@@ -250,6 +250,8 @@ async fn apply(shared: &Shared, body: Configure) -> std::result::Result<(), Erro
         .set_route(ACTIVE, (!route.is_empty()).then_some(&route))
         .map_err(invalid)?;
     let (old, _) = shared.replace_provider(config.clone(), route.clone());
+    // The list a picker shows belonged to the replaced provider, profile and gateway record.
+    shared.announce_catalog_change();
     for session in sessions.values() {
         // Match the lock order used by info(): settings, config, view.
         let mut settings = lock(&session.settings);

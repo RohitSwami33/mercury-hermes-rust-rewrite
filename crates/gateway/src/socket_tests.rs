@@ -769,3 +769,48 @@ async fn session_cwd_set_on_a_project_session_survives_resume() {
     client.close();
     gateway.shutdown().await.unwrap();
 }
+
+/// Replacing the profile's provider record tells every connected client that the model catalog it
+/// may be showing is stale, with the empty payload an older client ignores.
+#[tokio::test]
+async fn replacing_the_provider_announces_a_stale_model_catalog() {
+    use super::client::{ClientMessage, ClientOptions, GatewayClient};
+
+    let profile = tempfile::tempdir().unwrap();
+    let gateway = Gateway::start(GatewayConfig::new(profile.path(), Config::from_env()))
+        .await
+        .unwrap();
+    let client = GatewayClient::new(ClientOptions::default());
+    let mut events = client.subscribe();
+    let ticket = gateway.shared.issue_ticket().unwrap();
+    client.connect_local_grant(&gateway.http_url(), &ticket).await.unwrap();
+
+    let applied = client
+        .request(
+            "provider.set",
+            json!({"base_url":"https://openrouter.ai/api/v1","model":"anthropic/claude-sonnet-4",
+                "api_key":"fixture-key","kind":"auto"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(applied["model"], "anthropic/claude-sonnet-4");
+
+    // The client hands back the event's params object, so the notice is the `type`/`payload` pair
+    // the socket published.
+    let event = timeout(Duration::from_secs(5), async {
+        loop {
+            match events.recv().await {
+                Ok(ClientMessage::Event(event)) if event["type"] == "model_catalog.changed" => return event,
+                Ok(_) => {}
+                Err(error) => panic!("the client stopped receiving: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("provider.set must announce the replaced model catalog");
+    assert_eq!(event["payload"], json!({}), "the payload names nothing a client must trust");
+    assert!(event["session_id"].is_null(), "the notice belongs to the gateway, not one session");
+
+    client.close();
+    gateway.shutdown().await.unwrap();
+}

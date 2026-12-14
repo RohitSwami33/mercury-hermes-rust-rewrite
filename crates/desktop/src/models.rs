@@ -12,7 +12,13 @@ use iced::{
     widget::{Space, button, column, container, responsive, row, scrollable, text_input, toggler},
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, io::Write, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    hash::{Hash, Hasher},
+    io::Write,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 
 pub(super) mod cliproxyapi;
 pub(super) mod fallbacks;
@@ -27,7 +33,10 @@ pub(super) enum Action {
     Close,
     Query(String),
     Refresh,
-    Loaded(u64, String, Result<(String, Vec<Model>), String>),
+    /// A gateway reported that the selected profile's model catalog was replaced. The key names
+    /// the route it arrived on, so an event for another machine, endpoint or profile is ignored.
+    CatalogChanged(String),
+    Loaded(CatalogRequest, Result<(String, Vec<Model>), String>),
     Select(String, Option<String>),
     CliproxyApi(cliproxyapi::Action),
     Fallback(fallbacks::Action),
@@ -109,6 +118,45 @@ struct OptionEntry {
     endpoint: Option<String>,
 }
 
+/// A cached model list is revalidated on the next open once it is this old, so a reopened
+/// picker shows the last list at once and then quietly asks the owner for a newer one.
+const CATALOG_FRESH_FOR: Duration = Duration::from_secs(300);
+/// A failed refresh waits this long before another open asks the owner again: an offline
+/// provider must not be dialled once per open.
+const CATALOG_RETRY_AFTER: Duration = Duration::from_secs(300);
+
+fn catalog_is_stale(loaded: Option<Instant>, now: Instant) -> bool {
+    loaded.is_none_or(|at| now.saturating_duration_since(at) >= CATALOG_FRESH_FOR)
+}
+
+fn catalog_backoff_active(retry_at: Option<Instant>, now: Instant) -> bool {
+    retry_at.is_some_and(|at| now < at)
+}
+
+/// The identity a catalog reply belongs to: the profile, provider, endpoint and credential that
+/// asked for it. A reply carrying another owner's key is a late answer to someone else's request.
+fn catalog_key(profile: Option<&Path>, endpoint: Option<&str>, config: &Config) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    profile.hash(&mut hasher);
+    config.kind.as_str().hash(&mut hasher);
+    config.base_url.hash(&mut hasher);
+    config.api_key.hash(&mut hasher);
+    endpoint.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// One catalog request, kept with the reply so a late answer can be matched to the owner that
+/// asked for it instead of replacing a newer list.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct CatalogRequest {
+    /// Bumped for every request; an older generation is a superseded answer.
+    pub generation: u64,
+    /// The provider scope the request was issued for.
+    pub scope: String,
+    /// Profile, provider, endpoint and credential that own the answer.
+    pub owner: u64,
+}
+
 pub(super) struct State {
     pub picker: bool,
     pub return_focus: Option<&'static str>,
@@ -132,6 +180,12 @@ pub(super) struct State {
     generation: u64,
     catalog_scope: Option<String>,
     catalog_endpoint: Option<String>,
+    /// When the cached list was last confirmed by its owner; `None` means unknown or stale.
+    catalog_at: Option<Instant>,
+    /// A failed refresh waits until this instant before another open asks the owner again.
+    catalog_retry_at: Option<Instant>,
+    /// A catalog notification arrived while a refresh was in flight; one more follows its reply.
+    catalog_pending: bool,
     vault: Option<EndpointStore>,
     dir: Option<PathBuf>,
     saved: SavedOptions,
@@ -162,6 +216,9 @@ impl Default for State {
             generation: 0,
             catalog_scope: None,
             catalog_endpoint: None,
+            catalog_at: None,
+            catalog_retry_at: None,
+            catalog_pending: false,
             vault: None,
             dir: None,
             saved: SavedOptions::default(),
@@ -350,6 +407,9 @@ impl State {
             self.catalog = models;
             self.catalog_scope = scope_for(&config.base_url, config.kind).ok();
             self.catalog_endpoint.clone_from(&self.catalog_scope);
+            // A list restored from the provider's own disk cache has no known age: show it, and
+            // revalidate it once when the picker next opens.
+            self.catalog_at = None;
         }
     }
 
@@ -359,6 +419,9 @@ impl State {
         self.catalog.clear();
         self.catalog_scope = None;
         self.catalog_endpoint = None;
+        self.catalog_at = None;
+        self.catalog_retry_at = None;
+        self.catalog_pending = false;
         self.error = None;
     }
     pub fn load_options(&mut self, config: &Config) {
@@ -504,9 +567,13 @@ impl Mercury {
             }
         };
         self.models.generation = self.models.generation.wrapping_add(1);
-        let generation = self.models.generation;
         self.models.loading = true;
         self.models.error = None;
+        let request = CatalogRequest {
+            generation: self.models.generation,
+            scope: key,
+            owner: self.catalog_owner(),
+        };
         let config = self.config.clone();
         Task::perform(
             async move {
@@ -514,8 +581,38 @@ impl Mercury {
                     .await
                     .map_err(|e| format!("{e:#}"))
             },
-            move |result| Message::Models(Action::Loaded(generation, key.clone(), result)),
+            move |result| Message::Models(Action::Loaded(request.clone(), result)),
         )
+    }
+    /// The profile, provider, endpoint and credential a catalog is listed for. A reply to another
+    /// owner's request must not replace this picker's list.
+    pub(super) fn catalog_owner(&self) -> u64 {
+        catalog_key(
+            self.library.as_ref().map(|library| library.root()),
+            self.models.selected_endpoint.as_deref(),
+            &self.config,
+        )
+    }
+    /// What this picker's in-flight catalog request would be now, so a reply can be matched to it.
+    pub(super) fn catalog_request(&self) -> CatalogRequest {
+        CatalogRequest {
+            generation: self.models.generation,
+            scope: scope_for(&self.config.base_url, self.config.kind).unwrap_or_default(),
+            owner: self.catalog_owner(),
+        }
+    }
+    /// A cached list is shown at once; a missing or stale one asks the owner, once, unless the
+    /// last attempt failed recently. Opening the picker never dials a gateway or another machine.
+    fn revalidate_catalog_if_due(&mut self, now: Instant) -> Task<Message> {
+        if self.models.loading {
+            return Task::none();
+        }
+        let stale = self.models.catalog.is_empty()
+            || catalog_is_stale(self.models.catalog_at, now);
+        if !stale || catalog_backoff_active(self.models.catalog_retry_at, now) {
+            return Task::none();
+        }
+        self.load_model_catalog(false)
     }
     /// Saving or selecting a provider while connected remotely also applies it
     /// to the gateway that is actually running the chats.
@@ -632,12 +729,10 @@ impl Mercury {
                         .map(move |focused| Message::Models(Action::CapturedFocus(id, focused)))
                 }));
                 let capture_then_focus = probe.chain(iced::widget::operation::focus(SEARCH_INPUT));
-                if !self.models.loading
-                    && (self.models.catalog.is_empty() || self.config.kind == ProviderKind::CliProxyApi)
-                {
-                    return Task::batch([self.load_model_catalog(false), capture_then_focus]);
-                }
-                return capture_then_focus;
+                // The cached list is drawn immediately; a cold or stale one revalidates once
+                // without touching the current model, the search or the focus.
+                let revalidate = self.revalidate_catalog_if_due(Instant::now());
+                return Task::batch([revalidate, capture_then_focus]);
             }
             Action::CapturedFocus(id, true) if self.models.picker => {
                 self.models.return_focus = Some(id);
@@ -645,19 +740,51 @@ impl Mercury {
             Action::CapturedFocus(_, _) => {}
             Action::Close => return self.close_model_picker(),
             Action::Query(value) => self.models.query = value,
-            Action::Refresh => return self.discover_models(),
-            Action::Loaded(generation, source, result) => {
-                if generation != self.models.generation
-                    || scope_for(&self.config.base_url, self.config.kind).ok().as_ref() != Some(&source)
-                {
+            Action::Refresh => {
+                // The explicit control asks again now, even after a failed refresh.
+                self.models.catalog_retry_at = None;
+                return self.discover_models();
+            }
+            Action::CatalogChanged(route) => {
+                // A notification for another machine, endpoint or profile owns another list.
+                if route != self.chat.route_event_key() {
+                    return Task::none();
+                }
+                // The list this picker holds is stale now. An open picker revalidates it in
+                // place; a closed one does so on its next open, so a notification never wakes
+                // anything or spends a request on a picker nobody is looking at.
+                self.models.catalog_at = None;
+                if !self.models.picker {
+                    return Task::none();
+                }
+                if self.models.loading {
+                    // One trailing revalidation covers every notification that landed mid-flight.
+                    self.models.catalog_pending = true;
+                    return Task::none();
+                }
+                let now = Instant::now();
+                if catalog_backoff_active(self.models.catalog_retry_at, now) {
+                    return Task::none();
+                }
+                self.models.catalog_retry_at = None;
+                return self.load_model_catalog(false);
+            }
+            Action::Loaded(request, result) => {
+                // A late answer for another profile, endpoint or account, or for a request this
+                // picker already superseded, must not replace the newer list or its loading state.
+                if request != self.catalog_request() {
                     return Task::none();
                 }
                 self.models.loading = false;
+                let coalesced = std::mem::take(&mut self.models.catalog_pending);
+                let mut next = Task::none();
                 match result {
                     Ok((endpoint, catalog)) => {
                         self.models.catalog = catalog;
-                        self.models.catalog_scope = Some(source);
+                        self.models.catalog_scope = Some(request.scope.clone());
                         self.models.catalog_endpoint = scope_for(&endpoint, self.config.kind).ok();
+                        self.models.catalog_at = Some(Instant::now());
+                        self.models.catalog_retry_at = None;
                         self.models.error = None;
                         self.portal_connected = portal::is_available();
                         if self.config.kind.uses_catalog_route() {
@@ -689,11 +816,11 @@ impl Mercury {
                             let usage = self.refresh_opencode_usage();
                             // A refreshed catalog can change `recommended_api`; push the new
                             // route so the gateway's endpoint record is not left stale.
-                            if should_push_provider_route(route_changed, self.models.selected_endpoint.is_some()) {
-                                let push = self.push_provider_to_remote();
-                                return Task::batch([usage, push]);
-                            }
-                            return usage;
+                            next = if should_push_provider_route(route_changed, self.models.selected_endpoint.is_some()) {
+                                Task::batch([usage, self.push_provider_to_remote()])
+                            } else {
+                                usage
+                            };
                         }
                     }
                     Err(error) => {
@@ -702,18 +829,32 @@ impl Mercury {
                         {
                             self.portal_connected = false;
                         }
+                        // The cached list stays on screen; the next open waits out the backoff
+                        // instead of dialling an offline provider again.
+                        self.models.catalog_retry_at = Some(Instant::now() + CATALOG_RETRY_AFTER);
                         self.models.error = Some(error);
                     }
                 }
+                if coalesced && self.models.error.is_none() {
+                    next = Task::batch([next, self.load_model_catalog(false)]);
+                }
+                return next;
             }
             Action::Select(id, group) => {
                 let listed = self.models.catalog.iter().any(|model| model.id == id
                     && group.as_ref().map_or(!model.group_only, |group| model.provider_groups.contains(group)));
                 if listed || (self.is_portal() && id == portal::AUTO_MODEL && group.is_none()) {
+                    // Enter on the row that is already chosen keeps the options the catalog gives
+                    // it and changes nothing this picker has to persist or push.
+                    let unchanged = id == self.config.model
+                        && group.as_deref() == self.models.options.provider_group.as_deref();
                     self.config.model = id;
                     self.models.load_options(&self.config);
                     self.models.options.provider_group = group;
                     let restore = self.close_model_picker();
+                    if unchanged {
+                        return restore;
+                    }
                     let result = self.persist_provider(false).and_then(|()| {
                         if matches!(self.config.kind, ProviderKind::CliProxyApi) || self.config.kind.uses_catalog_route() {
                             self.models.save_options(&self.config)?;
@@ -2101,10 +2242,9 @@ mod tests {
             app.models.selected_endpoint = Some(saved.id.clone());
             app.models.vault = Some(vault.clone());
             let source = scope_for(&app.config.base_url, app.config.kind).unwrap();
-            let generation = app.models.generation;
+            let request = CatalogRequest { generation: app.models.generation, scope: source.clone(), owner: app.catalog_owner() };
             let _ = app.update(Message::Models(Action::Loaded(
-                generation,
-                source.clone(),
+                request,
                 Ok((source, vec![route_model("other", "messages", &[]), route_model("kimi-k3", "responses", &[])])),
             )));
             assert_eq!(app.models.catalog.len(), 2);
@@ -2123,10 +2263,9 @@ mod tests {
             let (mut app, _) = crate::Mercury::new();
             app.config = Config { kind: ProviderKind::Auto, base_url: "https://example.test/v1".into(), model: "kimi-k3".into(), api_key: "fixture-key".into(), commandcode_env_zdr: None, cliproxyapi: None };
             let source = scope_for(&app.config.base_url, app.config.kind).unwrap();
-            let generation = app.models.generation;
+            let request = CatalogRequest { generation: app.models.generation, scope: source.clone(), owner: app.catalog_owner() };
             let _ = app.update(Message::Models(Action::Loaded(
-                generation,
-                source.clone(),
+                request,
                 Ok((source, vec![route_model("kimi-k3", "responses", &[])])),
             )));
             assert_eq!(app.models.options.api_protocol, None);
@@ -2545,6 +2684,271 @@ mod tests {
         assert!(!should_refresh_go_usage(ProviderKind::OpenCodeGo, false));
         assert!(!should_refresh_go_usage(ProviderKind::Auto, true));
         assert!(!should_refresh_go_usage(ProviderKind::Auto, false));
+    }
+
+
+    /// The freshness windows are the whole on-open policy: a list younger than the window is not
+    /// asked again, and a failed attempt holds the next one back for its own window.
+    #[test]
+    fn catalog_freshness_and_backoff_have_fixed_windows() {
+        let now = Instant::now();
+        assert!(catalog_is_stale(None, now), "an unknown age is stale");
+        assert!(!catalog_is_stale(Some(now), now));
+        assert!(!catalog_is_stale(Some(now - CATALOG_FRESH_FOR + Duration::from_secs(1)), now));
+        assert!(catalog_is_stale(Some(now - CATALOG_FRESH_FOR), now));
+        assert!(!catalog_backoff_active(None, now));
+        assert!(!catalog_backoff_active(Some(now), now));
+        assert!(catalog_backoff_active(Some(now + Duration::from_secs(1)), now));
+    }
+
+    /// A reply belongs to the profile, provider, endpoint and credential that asked for it.
+    #[test]
+    fn a_catalog_identity_separates_profile_endpoint_and_account() {
+        let config = Config {
+            kind: ProviderKind::Auto,
+            base_url: "https://example.test/v1".into(),
+            model: "shared".into(),
+            api_key: "first".into(),
+            ..Default::default()
+        };
+        let owner = catalog_key(Some(Path::new("one")), None, &config);
+        assert_eq!(owner, catalog_key(Some(Path::new("one")), None, &config));
+        assert_ne!(owner, catalog_key(Some(Path::new("two")), None, &config));
+        assert_ne!(owner, catalog_key(None, None, &config));
+        assert_ne!(owner, catalog_key(Some(Path::new("one")), Some("saved-endpoint"), &config));
+        assert_ne!(owner, catalog_key(Some(Path::new("one")), None, &Config {
+            api_key: "second".into(),
+            ..config.clone()
+        }));
+        assert_ne!(owner, catalog_key(Some(Path::new("one")), None, &Config {
+            base_url: "https://other.test/v1".into(),
+            ..config.clone()
+        }));
+    }
+
+    fn plain_config() -> Config {
+        Config {
+            kind: ProviderKind::Auto,
+            base_url: "https://example.test/v1".into(),
+            model: "chosen".into(),
+            api_key: "fixture-key".into(),
+            commandcode_env_zdr: None,
+            cliproxyapi: None,
+        }
+    }
+
+    fn plain_catalog() -> Vec<Model> {
+        vec![Model { id: "chosen".into(), ..Default::default() }]
+    }
+
+    /// A reopened picker draws the list it already has and asks the owner once for a newer one,
+    /// keeping the model, the search and the focus where the person left them.
+    #[test]
+    fn reopening_a_picker_shows_its_cached_list_and_revalidates_a_stale_one_once() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Mercury::new();
+            app.config = plain_config();
+            app.models.catalog = plain_catalog();
+            app.models.catalog_at = Some(Instant::now());
+            let generation = app.models.generation;
+
+            let _ = app.update(Message::Models(Action::Open));
+            assert!(app.models.picker);
+            assert!(!app.models.loading, "a fresh list is not asked again");
+            assert_eq!(app.models.generation, generation);
+
+            let _ = app.update(Message::Models(Action::Close));
+            app.models.catalog_at = Some(Instant::now() - CATALOG_FRESH_FOR);
+            let _ = app.update(Message::Models(Action::Open));
+            assert!(app.models.loading, "a stale list is revalidated on open");
+            assert_eq!(app.models.generation, generation + 1, "exactly one request");
+            assert_eq!(app.models.catalog.iter().map(|model| model.id.as_str()).collect::<Vec<_>>(), ["chosen"],
+                "the cached rows are still shown");
+            assert!(app.chat.route_key().is_none(), "opening the picker never dials a gateway");
+            assert!(app.chat.tasks.is_empty(), "and never starts a machine to answer");
+
+            let _ = app.update(Message::Models(Action::Open));
+            assert_eq!(app.models.generation, generation + 1, "no second request while one is in flight");
+        });
+    }
+
+    /// The reply to that revalidation lands in place: the current model, the typed search and the
+    /// keyboard focus survive it.
+    #[test]
+    fn a_background_refresh_keeps_the_current_model_the_search_and_the_focus() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Mercury::new();
+            app.config = plain_config();
+            app.models.catalog = plain_catalog();
+            app.models.catalog_at = None;
+            let _ = app.update(Message::Models(Action::Open));
+            assert!(app.models.loading);
+            app.models.query = "cho".into();
+            let return_focus = app.models.return_focus;
+
+            let source = scope_for(&app.config.base_url, app.config.kind).unwrap();
+            let request = app.catalog_request();
+            let _ = app.update(Message::Models(Action::Loaded(
+                request,
+                Ok((source, vec![
+                    Model { id: "chosen".into(), ..Default::default() },
+                    Model { id: "newer".into(), ..Default::default() },
+                ])),
+            )));
+            assert_eq!(app.config.model, "chosen", "the current model is not replaced by the refresh");
+            assert_eq!(app.models.query, "cho", "the search the person typed is kept");
+            assert!(app.models.picker, "the picker stays open");
+            assert!(!app.models.loading);
+            assert_eq!(app.models.catalog.len(), 2);
+            assert_eq!(app.models.return_focus, return_focus, "the dismissal focus is not re-targeted");
+            assert!(app.models.error.is_none());
+        });
+    }
+
+    /// Notifications that arrive while a picker is open revalidate it once: the request already in
+    /// flight absorbs them and at most one trailing request follows.
+    #[test]
+    fn catalog_notifications_while_the_picker_is_open_coalesce_into_one_more_refresh() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Mercury::new();
+            app.config = plain_config();
+            app.models.catalog = plain_catalog();
+            app.models.catalog_at = Some(Instant::now());
+            let _ = app.update(Message::Models(Action::Open));
+            let generation = app.models.generation;
+
+            for _ in 0..3 {
+                let _ = app.update(Message::Models(Action::CatalogChanged("local".into())));
+            }
+            assert_eq!(app.models.generation, generation + 1, "three notifications, one request");
+            assert!(app.models.loading);
+            assert!(app.models.catalog_pending, "the two late ones wait for the reply");
+
+            let source = scope_for(&app.config.base_url, app.config.kind).unwrap();
+            let request = app.catalog_request();
+            let _ = app.update(Message::Models(Action::Loaded(request, Ok((source.clone(), plain_catalog())))));
+            assert_eq!(app.models.generation, generation + 2, "one trailing refresh covers them");
+            assert!(!app.models.catalog_pending);
+            assert!(app.models.catalog_at.is_some(), "the list that just landed is fresh");
+
+            let request = app.catalog_request();
+            let _ = app.update(Message::Models(Action::Loaded(request, Ok((source, plain_catalog())))));
+            assert!(!app.models.loading);
+            assert_eq!(app.models.generation, generation + 2, "and it coalesced into no third request");
+        });
+    }
+
+    /// A notification for a closed picker spends no request and another machine's notification is
+    /// not this list's business.
+    #[test]
+    fn catalog_notifications_wait_for_the_next_open_and_ignore_other_routes() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Mercury::new();
+            app.config = plain_config();
+            app.models.catalog = plain_catalog();
+            app.models.catalog_at = Some(Instant::now());
+            let generation = app.models.generation;
+
+            let _ = app.update(Message::Models(Action::CatalogChanged("local".into())));
+            assert_eq!(app.models.generation, generation, "a closed picker asks nothing now");
+            assert!(app.models.catalog_at.is_none(), "but its cached list is known stale");
+            let _ = app.update(Message::Models(Action::Open));
+            assert_eq!(app.models.generation, generation + 1, "the next open revalidates it once");
+
+            let source = scope_for(&app.config.base_url, app.config.kind).unwrap();
+            let request = app.catalog_request();
+            let _ = app.update(Message::Models(Action::Loaded(request, Ok((source, plain_catalog())))));
+            let generation = app.models.generation;
+            let _ = app.update(Message::Models(Action::CatalogChanged("elsewhere:9:other".into())));
+            assert_eq!(app.models.generation, generation, "another route's catalog is not this list");
+            assert!(app.models.catalog_at.is_some(), "and it does not mark this list stale");
+        });
+    }
+
+    /// A failed refresh keeps the rows on screen and holds the next attempt back; the explicit
+    /// Refresh control still asks at once.
+    #[test]
+    fn a_failed_refresh_keeps_the_cached_rows_and_waits_before_the_next_attempt() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Mercury::new();
+            app.config = plain_config();
+            app.models.catalog = plain_catalog();
+            app.models.catalog_at = None;
+            let _ = app.update(Message::Models(Action::Open));
+            let request = app.catalog_request();
+            let _ = app.update(Message::Models(Action::Loaded(request, Err("Catalog is offline".into()))));
+            assert_eq!(app.models.catalog.iter().map(|model| model.id.as_str()).collect::<Vec<_>>(), ["chosen"],
+                "the cached rows are untouched");
+            assert_eq!(app.models.error.as_deref(), Some("Catalog is offline"));
+            assert!(!app.models.loading);
+            assert!(app.models.catalog_retry_at.is_some(), "the failed attempt armed its backoff");
+
+            let _ = app.update(Message::Models(Action::Close));
+            let generation = app.models.generation;
+            let _ = app.update(Message::Models(Action::Open));
+            assert_eq!(app.models.generation, generation, "an offline owner is not dialled once per open");
+            assert!(!app.models.loading);
+
+            let _ = app.update(Message::Models(Action::Refresh));
+            assert_eq!(app.models.generation, generation + 1, "the Refresh control asks now");
+            assert!(app.models.catalog_retry_at.is_none());
+        });
+    }
+
+    /// A reply this picker did not ask for - another account, endpoint, profile or an older
+    /// generation - never replaces the list or the loading state of the request in flight.
+    #[test]
+    fn a_late_reply_from_another_owner_is_dropped() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Mercury::new();
+            app.config = plain_config();
+            app.models.catalog = plain_catalog();
+            app.models.catalog_at = None;
+            let _ = app.update(Message::Models(Action::Open));
+            let source = scope_for(&app.config.base_url, app.config.kind).unwrap();
+            let current = app.catalog_request();
+            let other = Model { id: "theirs".into(), ..Default::default() };
+
+            for request in [
+                CatalogRequest { owner: current.owner ^ 1, ..current.clone() },
+                CatalogRequest { generation: current.generation.wrapping_sub(1), ..current.clone() },
+                CatalogRequest { scope: "https://other.test/v1".into(), ..current.clone() },
+            ] {
+                let _ = app.update(Message::Models(Action::Loaded(request, Ok((source.clone(), vec![other.clone()])))));
+                assert!(app.models.loading, "the request in flight still owns the state");
+                assert_eq!(app.models.catalog.iter().map(|model| model.id.as_str()).collect::<Vec<_>>(), ["chosen"],
+                    "a late reply never replaces this list");
+            }
+
+            let _ = app.update(Message::Models(Action::Loaded(current, Ok((source, vec![other.clone()])))));
+            assert!(!app.models.loading);
+            assert_eq!(app.models.catalog.iter().map(|model| model.id.as_str()).collect::<Vec<_>>(), ["theirs"],
+                "the answer to the request in flight lands");
+        });
+    }
+
+    /// Enter on the model that is already chosen closes the picker and changes nothing else.
+    #[test]
+    fn choosing_the_selected_model_again_only_closes_the_picker() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Mercury::new();
+            app.config = plain_config();
+            app.models.catalog = plain_catalog();
+            app.models.catalog_at = Some(Instant::now());
+            app.models.options.provider_group = None;
+            let _ = app.update(Message::Models(Action::Open));
+            assert!(app.models.picker);
+            app.models.return_focus = None;
+
+            let task = app.update(Message::Models(Action::Select("chosen".into(), None)));
+            assert!(!app.models.picker, "the unchanged selection closes the picker");
+            assert_eq!(app.config.model, "chosen");
+            assert!(app.models.options.api_protocol.is_none() && app.models.options.provider_group.is_none(),
+                "its options are not recalculated");
+            assert!(app.models.saved.entries.is_empty(), "and nothing is re-persisted");
+            assert!(app.models.error.is_none(), "a close is never a storage error");
+            let _ = task;
+        });
     }
 
 }
