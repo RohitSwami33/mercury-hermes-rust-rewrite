@@ -185,6 +185,7 @@ impl Mercury {
         let route = match self.voice.devices.output() {
             Ok(route) => route,
             Err(reason) => {
+                self.voice.conversation = false;
                 self.voice.error = Some(reason.into());
                 return Task::none();
             }
@@ -196,6 +197,7 @@ impl Mercury {
                 poll(self.voice.speech_epoch)
             }
             Err(error) => {
+                self.voice.conversation = false;
                 self.voice.error = Some(error);
                 Task::none()
             }
@@ -220,6 +222,7 @@ impl Mercury {
                 Ok(true) => return poll(epoch),
                 Err(error) => {
                     self.voice.error = Some(error);
+                    self.voice.conversation = false;
                     self.voice.stop_output();
                     return Task::none();
                 }

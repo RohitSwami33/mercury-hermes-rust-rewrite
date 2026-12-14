@@ -311,6 +311,10 @@ impl Mercury {
                     }
                 }
                 if changed_output {
+                    // The old playback poll can no longer resume this conversation.
+                    if self.voice.speaking.is_some() {
+                        self.voice.conversation = false;
+                    }
                     self.voice.interrupt_speech();
                 }
             }

@@ -17,6 +17,9 @@ struct Fake(Rc<RefCell<OutputLog>>);
 impl Sink for Fake {
     fn play(&self, body: &str, _: &Preferences, output: &devices::Choice) -> Result<(), String> {
         let mut log = self.0.borrow_mut();
+        if log.failed {
+            return Err("Speaker unavailable".into());
+        }
         log.outputs.push(output.clone());
         log.playing = true;
         log.messages.push(body.into());
@@ -84,10 +87,15 @@ fn changing_speakers_stops_the_old_sink_and_routes_the_next_message() {
             Action::Devices(devices::Change::Output(devices::Choice::Named(name.into())))
         };
         let _ = app.voice_update(select("Laptop"));
+        app.voice.conversation = true;
         let _ = app.read_finished_reply();
         let epoch = app.voice.speech_epoch;
         let _ = app.voice_update(select("Headset"));
         assert_eq!(fake.0.borrow().stops, 1);
+        assert!(!app.voice.conversation && !app.voice.has_active_input());
+        let _ = app.voice_update(Action::PollSpeech(epoch));
+        assert!(!app.voice.conversation && !app.voice.has_active_input());
+        assert_eq!(fake.0.borrow().polls, 0);
         let _ = app.voice_update(Action::Speak("manual".into(), "Here".into()));
         let _ = app.voice_update(Action::PollSpeech(epoch));
         let log = fake.0.borrow();
@@ -240,6 +248,7 @@ fn completed_or_failed_playback_is_retired_only_once() {
     isolated_ui_test(|| {
         for failed in [false, true] {
             let (mut app, fake) = fixture();
+            app.voice.conversation = failed;
             let _ = app.read_finished_reply();
             let epoch = app.voice.speech_epoch;
             fake.0.borrow_mut().failed = failed;
@@ -247,9 +256,18 @@ fn completed_or_failed_playback_is_retired_only_once() {
             let _ = app.voice_update(Action::PollSpeech(epoch));
             assert!(app.voice.speaking.is_none() && app.voice.speech_owner.is_none());
             assert_eq!(app.voice.error.is_some(), failed);
+            assert!(!app.voice.conversation && !app.voice.has_active_input());
             let _ = app.voice_update(Action::PollSpeech(epoch));
             assert_eq!(fake.0.borrow().polls, 1);
+            assert!(!app.voice.conversation && !app.voice.has_active_input());
         }
+        let (mut app, fake) = fixture();
+        app.voice.conversation = true;
+        fake.0.borrow_mut().failed = true;
+        let _ = app.read_finished_reply();
+        assert_eq!(app.voice.error.as_deref(), Some("Speaker unavailable"));
+        assert!(!app.voice.conversation && !app.voice.has_active_input());
+        assert!(app.voice.speaking.is_none());
     });
 }
 
