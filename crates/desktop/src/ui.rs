@@ -268,7 +268,7 @@ impl Mercury {
                 .padding(Padding { top: 0.0, right: 6.0, bottom: 22.0 - self.reveal.rise(), left: 6.0 })).on_press(Message::Statusbar(statusbar::Action::Close)));
         }
         if self.onboarding.open { layers = layers.push(onboarding::view(self)); }
-        if self.commands.is_open() { layers = layers.push(self.commands.view(self.dark).map(Message::Commands)); }
+        if self.commands.is_open() { layers = layers.push(self.commands.view(self.dark, portal).map(Message::Commands)); }
         if self.models.picker {
             let scrim = self.reveal.scrim(0.22);
             layers=layers.push(container(Space::new().width(Fill).height(Fill)).style(move |_|container::Style {background:Some(Color {a:scrim,..Color::BLACK}.into()),..Default::default()}))
@@ -898,7 +898,7 @@ impl Mercury {
             .style(move |_| panel(tint, 12.0, Some(p.border)));
         // The composer's pickers live in this window while the HUD is up (the app window is hidden).
         let mut layers = stack![band];
-        if self.commands.is_open() { layers = layers.push(self.commands.view(self.dark).map(Message::Commands)); }
+        if self.commands.is_open() { layers = layers.push(self.commands.view(self.dark, self.artwork.is_some()).map(Message::Commands)); }
         if self.models.picker {
             layers = layers.push(container(Space::new().width(Fill).height(Fill)).style(|_| container::Style { background: Some(Color { a: 0.22, ..Color::BLACK }.into()), border: iced::Border { radius: 12.0.into(), ..Default::default() }, ..Default::default() }))
                 .push(container(models::picker(self)).width(Fill).height(Fill).center_x(Fill).padding(10));
