@@ -235,6 +235,29 @@ async fn control(command: &str, mut args: impl Iterator<Item = String>) -> Resul
     Ok(())
 }
 
+fn install_host_plugins(config: &mut GatewayConfig, plugins: &GatewayConfig) {
+    config.stock_adapters.clone_from(&plugins.stock_adapters);
+    config.teams_plugin = plugins.teams_plugin.clone();
+    config.optimization_plugin = plugins.optimization_plugin;
+}
+
+#[test]
+fn hosted_profiles_inherit_only_the_configured_optimization_plugin() {
+    let mut plugins = GatewayConfig::new("first", Config::default());
+    plugins.optimization_plugin = Some(crate::OptimizationPlugin {
+        refresh: |_, _, _, _| (0.0, 0.0, "fixture"),
+    });
+    for home in ["first", "second"] {
+        let mut profile = GatewayConfig::new(home, Config::default());
+        assert!(profile.optimization_plugin.is_none());
+        install_host_plugins(&mut profile, &plugins);
+        assert_eq!((profile.optimization_plugin.unwrap().refresh)([0; 2], [0.0; 4], 0, 0).2, "fixture");
+        let bare = GatewayConfig::new(home, Config::default());
+        install_host_plugins(&mut profile, &bare);
+        assert!(profile.optimization_plugin.is_none());
+    }
+}
+
 async fn serve_host(
     mut args: impl Iterator<Item = String>,
     configure_stock_plugins: impl FnOnce(&mut GatewayConfig),
@@ -274,8 +297,7 @@ async fn serve_host(
     for home in homes {
         let mut config = GatewayConfig::new(&home, Config::from_env());
         config.hosted_rooms = hosted_rooms;
-        config.stock_adapters.clone_from(&plugins.stock_adapters);
-        config.teams_plugin = plugins.teams_plugin.clone();
+        install_host_plugins(&mut config, &plugins);
         profiles.push(match gateway.start_profile(config).await {
             Ok(owner) => {
                 served += 1;

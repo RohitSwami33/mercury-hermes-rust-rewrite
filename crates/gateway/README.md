@@ -328,6 +328,8 @@ When a turn reaches inference, `message.complete` and its durable receipt includ
 
 ## Prompt cache maintenance
 
+Each profile served by `gateway host` inherits the host's optional optimization plugin. Before a paid refresh the engine reloads the selected profile. A change to the model's routing rule or secret redaction makes the previous prompt ineligible.
+
 `session.usage` reports `prompt_cache` for the selected account, endpoint and model. Its `state`, `remaining_ms`, eligibility and USD estimates describe the last metered prefix held by this owner. An unsupported route, an account switch or an owner restart cannot replay it. The existing `cache_ttl` field still describes the last request that carried cache marks. The total `keep_alives` and token counts include metered refreshes. Per-request ledger rows retain their original model, route, tier and `keep_alive` flag.
 
 The bundled gateway includes the optional Rust optimization plugin. A gateway built without the `optimization` feature reports usage normally and retains no prompt for a paid refresh. Each route also requires explicit permission in its rate card. Only counts, prices and timing reach the plugin. The host keeps credentials and prompts private.

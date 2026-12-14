@@ -245,6 +245,11 @@ fn settings_retained(want: &serde_json::Value, got: &serde_json::Value) -> bool 
 }
 
 impl ProfileSettings {
+    /// Use the same model-specific routing rule as a foreground turn.
+    pub(crate) fn openrouter_provider_for(&self, model: &str) -> Option<serde_json::Value> {
+        self.provider_routing.as_ref()?.openrouter_provider_json(model)
+    }
+
     pub fn load(root:&Path)->Result<Self>{
         match fs::File::open(root.join("agent-settings.json")) {
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(Self::default()),
