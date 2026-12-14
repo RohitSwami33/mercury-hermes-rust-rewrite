@@ -589,6 +589,7 @@ impl Gateway {
             skill_curator: skill_curator::SkillCurator::new(),
             webhook_watches: Mutex::new(std::collections::HashSet::new()),
             webhook_coalescer: Mutex::new(webhooks::Coalescer::default()),
+            mcp_oauth_flows: Arc::new(mercury_engine::mcp_oauth::Flows::default()),
         });
         let restored: Result<()> = async {
             shared.recover_queued().await?;
@@ -809,6 +810,7 @@ struct Shared {
     skill_curator: skill_curator::SkillCurator,
     webhook_watches: Mutex<std::collections::HashSet<(String, String)>>,
     webhook_coalescer: Mutex<webhooks::Coalescer>,
+    mcp_oauth_flows: Arc<mercury_engine::mcp_oauth::Flows>,
     // Drop the scheduler and other owned resources before the profile becomes available.
     _owner_lock: owner::ProfileLock,
     // Fields drop in declaration order. Notify shutdown only after releasing the lock.

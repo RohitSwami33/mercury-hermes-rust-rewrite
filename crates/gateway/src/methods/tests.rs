@@ -735,6 +735,10 @@ async fn every_advertised_method_answers_in_its_published_shape() {
         "skill.protect", "skill.review.get", "skill.review.approve", "skill.review.reject",
         "spawn_tree.load", "spawn_tree.save",
         "inbox.read", "skill.rollback",
+        // Covered with real arguments and a local HTTP fixture in `mcp`.
+        "mcp.servers.add", "mcp.servers.remove", "mcp.servers.set_api_key", "mcp.servers.test",
+        "mcp.servers.oauth.start", "mcp.servers.oauth.callback",
+        "mcp.servers.oauth.poll", "mcp.servers.oauth.cancel",
     ];
     for method in METHODS.iter().filter(|name| !name.starts_with("session.") && !name.starts_with("rollback.") && !unanswered.contains(name)
         && !exercised_with_arguments.contains(name))
@@ -1293,3 +1297,5 @@ async fn a_failed_prompt_refresh_aborts_the_move_and_a_retry_repairs_it() {
     drop(shared);
     gateway.shutdown().await.unwrap();
 }
+
+mod mcp;
