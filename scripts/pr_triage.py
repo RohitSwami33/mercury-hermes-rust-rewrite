@@ -1,14 +1,16 @@
 """Summarize PR metadata without reading or executing files from the PR."""
 
 import json
+import os
+import re
 import subprocess
-import sys
 
 MARKER = "<!-- mercury-pr-triage -->"
 
 
 def api(path, *args):
-    return json.loads(subprocess.check_output(["gh", "api", path, *args]))
+    data = subprocess.check_output(["gh", "api", path, *args])
+    return json.loads(data) if data else None
 
 
 def rows(path):
@@ -49,12 +51,36 @@ def summary(pr, files):
     ])
 
 
-def triage(repo, number):
+def handle(repo, event):
+    run = event.get("workflow_run")
+    if run is None:
+        number = int(event["inputs"]["pr"])
+    else:
+        # Treat the run name as a hint. A fork may edit its own workflow.
+        match = re.fullmatch(r"PR ([1-9][0-9]{0,9})", run["display_title"])
+        if not match:
+            return
+        number = int(match[1])
+        if run.get("pull_requests") and not any(p["number"] == number for p in run["pull_requests"]):
+            return
+    triage(repo, number, run)
+
+
+def triage(repo, number, run=None):
     pull = f"repos/{repo}/pulls/{number}"
     issue = f"repos/{repo}/issues/{number}"
     pr = api(pull)
     if pr["state"] != "open":
         return
+    head = pr["head"]
+    if run and (not head["repo"] or not run["head_repository"]
+                or head["repo"]["id"] != run["head_repository"]["id"]
+                or head["ref"] != run["head_branch"]
+                or head["sha"] != run["head_sha"]):
+        return
+    # CI uses the label event itself. Removing the label permits another request.
+    if any(label["name"] == "run-ci" for label in pr["labels"]):
+        api(issue + "/labels/run-ci", "--method", "DELETE")
     body = summary(pr, list(rows(pull + "/files")))
     comment = next((c for c in rows(issue + "/comments")
                     if c["user"]["login"] == "github-actions[bot]" and c["body"].startswith(MARKER)), None)
@@ -71,4 +97,5 @@ def triage(repo, number):
 
 
 if __name__ == "__main__":
-    triage(sys.argv[1], int(sys.argv[2]))
+    with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as stream:
+        handle(os.environ["GITHUB_REPOSITORY"], json.load(stream))
