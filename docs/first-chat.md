@@ -59,6 +59,8 @@ Command Code publishes no usage or balance API, so the Go-style meters are not s
 
 ## Find your chats
 
+Choose **Search chats** in the sidebar and type a few words. Local matches update immediately. On a hosted gateway, Mercury waits for a brief pause in typing and combines matching pages without repeating a chat. Select **Search chats** again to close the box and restore the list for your current archive filter.
+
 The sidebar keeps pinned chats in their own **Pinned** section above your agents; select **Pinned** to fold it away. Under **Agents**, the open agent's card lists its chats. Select the card to fold or show them; the fold stays with that agent. While you search, matches show even in a folded section, and the folds return when the search clears. Use **⋯** beside **Agents** to manage agents. A green dot marks the chat you have open, and each row shows how long ago it changed, with **Now** for the last minute.
 
 ## Follow what a tool did

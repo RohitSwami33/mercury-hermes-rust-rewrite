@@ -94,6 +94,20 @@ sessions appear first in durable pin order, followed by recent conversations.
 `session(id)` remains available for direct lookup of an archived conversation.
 Version-one catalogs written before these fields existed upgrade additively.
 
+`Library::catalog_snapshot()` reads and validates the catalog once for related
+views. A snapshot owns its metadata and releases the catalog lock before
+filtering or sorting. Use `has_sessions` for an existence check, `list_sessions`
+for ordered results and `session` for a specific ID. A new refresh takes a new
+snapshot so another window's changes become visible. Writes and recovery still
+go through the live library.
+
+Run `cargo test --locked -p mercury-library --lib catalog_snapshot::tests`
+for selection, filter and missing-folder checks. To compare six separate
+reads with one snapshot over 1,000 local conversation folders, run
+`cargo test --locked -p mercury-library --lib compare_startup_catalog_reads -- --ignored --nocapture`.
+The measurement covers catalog I/O, validation and projection. It excludes
+gateway startup and window rendering.
+
 An original one-conversation Rust `conversation.json` at the library root is
 copied into the catalog once. Its source file is retained unchanged.
 

@@ -367,6 +367,9 @@ async fn each_stock_dialect_gets_the_payload_its_contract_declares() {
     let mut search = json!({"scope":"stored","query":"  inbox  ","limit":5000});
     conn.prepare_stock_request("session.list", &mut search).await.unwrap();
     assert_eq!(search, json!({"scope":"stored","limit":200,"query":"inbox","picker":true}));
+    let mut continued = json!({"scope":"stored","query":"  inbox  ","limit":40,"cursor":"opaque+/"});
+    conn.prepare_stock_request("session.list", &mut continued).await.unwrap();
+    assert_eq!(continued, json!({"scope":"stored","limit":40,"query":"inbox","picker":true,"cursor":"opaque+/"}));
     let mut titled = json!({"scope":"stored","title":"Saved chat","limit":10});
     conn.prepare_stock_request("session.list", &mut titled).await.unwrap();
     assert_eq!(titled, json!({"title":"Saved chat","limit":10}), "a title lookup takes no scope");
@@ -420,6 +423,8 @@ async fn each_stock_dialect_gets_the_payload_its_contract_declares() {
     let mut polling = list();
     conn.prepare_stock_request("session.list", &mut polling).await.unwrap();
     assert_eq!(polling, json!({"limit":1000}), "the polling dialect has no picker and pages to 1,000");
+    assert!(conn.prepare_stock_request("session.list", &mut continued).await.is_err(),
+        "a resumed read must not silently replay the first page");
     let mut legacy = json!({"title":"New chat","source":"gui","request_id":"r","project_id":"p"});
     conn.prepare_stock_request("session.create", &mut legacy).await.unwrap();
     assert_eq!(legacy, json!({"title":"New chat","source":"gui","idempotency_key":"r"}));
@@ -1115,6 +1120,27 @@ fn stock_snapshot_preserves_tool_identity() {
 }
 
 #[tokio::test]
+async fn a_terminal_page_never_needs_a_socket_or_returns_an_invalid_continuation() {
+    let root = tempfile::tempdir().unwrap();
+    let conn = Connection::new(root.path().to_owned(), Route::Local, Config::default());
+    for (rows, cursor, expected) in [
+        (json!([]), json!("empty"), json!([])),
+        (json!([{"id":"a"}]), json!("  "), json!([{"id":"a"}])),
+        (json!([{"id":"a"}]), json!(3), json!([{"id":"a"}])),
+        (json!([{"id":"a"}]), json!("same"), json!([{"id":"a"}])),
+        (json!([{"session_id":"a","title":"old"},{"id":"a","title":"new"}]), Value::Null,
+            json!([{"session_id":"a","title":"old"}])),
+    ] {
+        let page = json!({"sessions":rows,"next_cursor":cursor,"scope":"stored"});
+        let listing = conn.rest_of_stock_listing(page, &json!({"cursor":"same"}), 5).await.unwrap();
+        assert_eq!(listing, json!({"sessions":expected,"next_cursor":null,"scope":"stored"}));
+    }
+    let page = json!({"sessions":[{"id":"one"},{"id":"two"}],"next_cursor":"next"});
+    let listing = conn.rest_of_stock_listing(page, &json!({}), 1).await.unwrap();
+    assert_eq!(listing["sessions"], json!([{"id":"one"}]));
+}
+
+#[tokio::test]
 async fn a_hosted_agent_lists_past_the_gateways_page_cap() {
     use axum::{Json, Router, extract::{WebSocketUpgrade, ws::Message as WsMessage}, routing::{get, post}};
     // The canonical gateway: stored scope, at most 200 rows a call, a cursor for the rest.
@@ -1126,8 +1152,35 @@ async fn a_hosted_agent_lists_past_the_gateways_page_cap() {
                     let request: Value = serde_json::from_str(&text).unwrap();
                     let params = &request["params"];
                     let limit = params["limit"].as_u64().unwrap_or(200);
-                    let reply = if request["method"] != "session.list" || params["scope"] != "stored" || !(1..=200).contains(&limit) {
+                    let reply = if request["method"] == "session.search" {
+                        json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                            "sessions":[{"id":"hit"}],"next_cursor":"10"}})
+                    } else if request["method"] != "session.list" || params["scope"] != "stored" || !(1..=200).contains(&limit) {
                         json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":4001,"message":"invalid_params"}})
+                    } else if params["query"] == "cycle" {
+                        assert_eq!(params["picker"], true);
+                        assert_eq!(params["include_hidden"], true);
+                        let (rows, cursor) = match params["cursor"].as_str() {
+                            None => (json!([{"id":"first"},{"id":"second"}]), "page-a"),
+                            Some("page-a") => (json!([{"id":"second"},{"id":"third"}]), "page-b"),
+                            Some("page-b") => (json!([{"id":"fourth"}]), "page-a"),
+                            other => panic!("unexpected cursor {other:?}"),
+                        };
+                        json!({"jsonrpc":"2.0","id":request["id"],"result":{"sessions":rows,"next_cursor":cursor}})
+                    } else if matches!(params["query"].as_str(), Some("shift" | "overlap" | "moving" | "empty")) {
+                        let page = params["cursor"].as_str().unwrap_or("0").parse::<usize>().unwrap();
+                        assert!(page < 6, "unbounded overlap");
+                        let (rows, next) = match (params["query"].as_str().unwrap(), page) {
+                            ("shift", 2) => (json!([{"id":"B"}]), Value::Null),
+                            ("empty", 1) => (json!([]), json!("2")),
+                            ("moving", 2 | 3) => (json!([{"id":"B"}]), json!((page + 1).to_string())),
+                            ("moving", 4) => (json!([{"id":"C"}]), Value::Null),
+                            _ => (json!([{"id":"A"}]), json!((page + 1).to_string())),
+                        };
+                        json!({"jsonrpc":"2.0","id":request["id"],"result":{"sessions":rows,"next_cursor":next}})
+                    } else if params["query"] == "duplicate" {
+                        let cursor = if params["cursor"].is_null() { "next" } else { "different" };
+                        json!({"jsonrpc":"2.0","id":request["id"],"result":{"sessions":[{"id":"same"}],"next_cursor":cursor}})
                     } else {
                         if params["cursor"] == "stuck" || limit == 3 {
                             // A gateway whose cursor never advances: one row, then empty pages.
@@ -1157,9 +1210,35 @@ async fn a_hosted_agent_lists_past_the_gateways_page_cap() {
         .map(|row| row["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
     let all = ids(&agent.request("session.list", json!({"scope":"stored","query":"","archive":"active","limit":1000})).await.unwrap());
     assert_eq!(all.len(), 250, "the sidebar's 1,000-row window reaches past the first page");
+    // Similar response fields do not authorize a follow-up session.list call.
+    let search = agent.request("session.search", json!({"query":"notes","limit":2})).await.unwrap();
+    assert_eq!(ids(&search), ["hit"]);
+    assert_eq!(search["next_cursor"], "10");
     assert_eq!((all[0].as_str(), all[249].as_str()), ("chat-0", "chat-249"));
-    let some = ids(&agent.request("session.list", json!({"scope":"stored","limit":220})).await.unwrap());
+    let cycle = agent.request("session.list", json!({"scope":"stored","query":"cycle","include_hidden":true,"limit":12})).await.unwrap();
+    assert_eq!(ids(&cycle), ["first","second","third","fourth"]);
+    assert!(cycle["next_cursor"].is_null(), "a cycle never becomes a continuation");
+    let repeated = agent.request("session.list", json!({"query":"duplicate","limit":8})).await.unwrap();
+    assert_eq!(ids(&repeated), ["same"]);
+    assert!(repeated["next_cursor"].is_null());
+    let shifted = agent.request("session.list", json!({"query":"shift","limit":2})).await.unwrap();
+    assert_eq!(ids(&shifted), ["A", "B"]);
+    assert!(shifted["next_cursor"].is_null());
+    let bounded = agent.request("session.list", json!({"query":"overlap","limit":8})).await.unwrap();
+    assert_eq!(ids(&bounded), ["A"]);
+    assert_eq!(bounded["next_cursor"], "3");
+    let moving = agent.request("session.list", json!({"query":"moving","limit":3})).await.unwrap();
+    assert_eq!(ids(&moving), ["A", "B", "C"]);
+    let empty = agent.request("session.list", json!({"query":"empty","limit":2})).await.unwrap();
+    assert_eq!(ids(&empty), ["A"]);
+    assert!(empty["next_cursor"].is_null());
+    let partial = agent.request("session.list", json!({"scope":"stored","limit":220})).await.unwrap();
+    let some = ids(&partial);
     assert_eq!(some.len(), 220, "the next page asks only for what is still missing");
+    assert_eq!(partial["next_cursor"], "220");
+    let last = agent.request("session.list", json!({"scope":"stored","cursor":partial["next_cursor"],"limit":50})).await.unwrap();
+    assert_eq!(ids(&last), all[220..]);
+    assert!(last["next_cursor"].is_null());
     let one = ids(&agent.request("session.list", json!({"scope":"stored","limit":1})).await.unwrap());
     assert_eq!(one, ["chat-0"], "a page that meets the limit stops there");
     let stuck = ids(&agent.request("session.list", json!({"scope":"stored","limit":3})).await.unwrap());

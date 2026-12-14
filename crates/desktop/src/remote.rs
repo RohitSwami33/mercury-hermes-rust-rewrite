@@ -5,7 +5,7 @@ use mercury_gateway::client::{ClientError, ClientMessage, ClientOptions, Connect
 use iced::{Task, futures::SinkExt};
 use serde_json::{Map, Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}},
     time::Duration,
@@ -401,7 +401,7 @@ impl Connection {
         // The caller's own page size, before the canonical clamp narrows it: a replay on the
         // polling dialect must not hand the sidebar a 200-row page it never asked for.
         let asked_limit = params.get("limit").and_then(Value::as_i64);
-        let asked = params.clone();
+        let listing = (method == "session.list" && asked_limit.is_some()).then(|| params.clone());
         if stock {
             self.prepare_stock_request_for(method, &mut params, polling).await?;
         }
@@ -410,8 +410,8 @@ impl Connection {
                 self.replay_stock_shape(method, &params, polling, asked_limit).await.unwrap_or(Err(error)),
             reply => reply,
         }.map_err(|e| describe_error(method, &e))?;
-        let result = match (method, asked_limit) {
-            ("session.list", Some(wanted)) if self.uses_canonical_stock() =>
+        let result = match (listing, asked_limit) {
+            (Some(asked), Some(wanted)) if self.uses_canonical_stock() =>
                 self.rest_of_stock_listing(result, &asked, wanted).await.map_err(|e| describe_error(method, &e))?,
             _ => result,
         };
@@ -426,26 +426,62 @@ impl Connection {
     pub(super) fn uses_canonical_stock(&self) -> bool {
         self.is_stock() && !self.legacy.load(Ordering::SeqCst)
     }
-    /// The canonical gateway serves a stored listing at most 200 rows a call and hands back a
-    /// `next_cursor` for the rest: follow it until the caller's own limit is met.
+    /// Canonical stored listings have at most 200 rows per call. Preserve a usable
+    /// continuation at the requested limit and stop if the gateway stops advancing.
     async fn rest_of_stock_listing(&self, mut listing: Value, asked: &Value, wanted: i64) -> Result<Value, ClientError> {
-        let Some(sessions) = listing["sessions"].as_array().cloned() else { return Ok(listing) };
-        let mut sessions = sessions;
+        let Some(first) = listing.get_mut("sessions").and_then(Value::as_array_mut) else {
+            return Ok(listing);
+        };
+        if first.is_empty() {
+            listing["next_cursor"] = Value::Null;
+            return Ok(listing);
+        }
+        let wanted = usize::try_from(wanted.max(1)).unwrap_or(usize::MAX);
+        let mut sessions = std::mem::take(first);
+        let mut seen_ids = HashSet::new();
+        let mut unseen = |row: &Value| {
+            row["session_id"].as_str().or_else(|| row["id"].as_str())
+                .is_none_or(|id| seen_ids.insert(id.to_owned()))
+        };
+        sessions.retain(&mut unseen);
+        sessions.truncate(wanted);
+        let mut seen_cursors = HashSet::new();
+        if let Some(initial) = asked["cursor"].as_str() {
+            seen_cursors.insert(initial.to_owned());
+        }
         let mut cursor = listing["next_cursor"].take();
-        while let Value::String(next) = cursor
-            && (sessions.len() as i64) < wanted
-        {
+        // Inserts can shift a page entirely onto rows we already have.
+        // Return the next validated cursor if two pages in a row overlap.
+        let mut overlaps = 0;
+        while let Value::String(next) = &cursor {
+            if next.trim().is_empty() || !seen_cursors.insert(next.clone()) {
+                cursor = Value::Null;
+                break;
+            }
+            let remaining = wanted - sessions.len();
+            if remaining == 0 || overlaps == 2 { break; }
             let mut page = asked.clone();
-            if self.prepare_stock_request_for("session.list", &mut page, false).await.is_err() { break; }
-            page["limit"] = json!((wanted - sessions.len() as i64).clamp(1, 200));
-            page["cursor"] = json!(next);
+            if self.prepare_stock_request_for("session.list", &mut page, false).await.is_err() {
+                cursor = Value::Null;
+                break;
+            }
+            page["limit"] = json!(remaining.min(200));
+            page["cursor"] = cursor.take();
             let mut reply = self.client.request("session.list", page).await?;
-            let rows = reply["sessions"].as_array_mut().map(std::mem::take).unwrap_or_default();
-            if rows.is_empty() { break; } // a cursor that brings nothing must not loop forever
-            sessions.extend(rows);
+            let rows = reply.get_mut("sessions").and_then(Value::as_array_mut)
+                .map(std::mem::take).unwrap_or_default();
+            if rows.is_empty() { break; }
+            let before = sessions.len();
+            sessions.extend(rows.into_iter().filter(&mut unseen).take(remaining));
+            if sessions.len() == before {
+                overlaps += 1;
+            } else {
+                overlaps = 0;
+            }
             cursor = reply["next_cursor"].take();
         }
         listing["sessions"] = Value::Array(sessions);
+        listing["next_cursor"] = if cursor.is_string() { cursor } else { Value::Null };
         Ok(listing)
     }
     /// Older stock gateways can create a chat without a key after explicitly rejecting the field.
@@ -507,6 +543,7 @@ impl Connection {
         });
         Ok(())
     }
+    #[cfg(test)]
     async fn prepare_stock_request(&self, method: &str, params: &mut Value) -> Result<(), String> {
         self.prepare_stock_request_for(method, params, self.legacy.load(Ordering::SeqCst)).await
     }
@@ -526,6 +563,11 @@ impl Connection {
                     .map(|text| text.chars().take(200).collect::<String>());
                 let title = input.get("title").filter(|value| value.is_string()).cloned();
                 let hidden = input.get("include_hidden").filter(|value| value.is_boolean()).cloned();
+                let cursor = input.get("cursor").and_then(Value::as_str)
+                    .filter(|cursor| !cursor.trim().is_empty()).map(str::to_owned);
+                if cursor.is_some() && (legacy || title.is_some()) {
+                    return Err("This gateway lookup cannot resume a stored listing.".into());
+                }
                 input.clear();
                 match (title, legacy) {
                     // A title is an identity lookup on both dialects, and the canonical one refuses
@@ -541,6 +583,7 @@ impl Connection {
                         // Per-row `workspace`/`cwd`: the sidebar groups chats by project folder.
                         input.insert("picker".into(), json!(true));
                         if let Some(query) = query { input.insert("query".into(), json!(query)); }
+                        if let Some(cursor) = cursor { input.insert("cursor".into(), Value::String(cursor)); }
                     }
                 }
                 if let Some(hidden) = hidden { input.insert("include_hidden".into(), hidden); }

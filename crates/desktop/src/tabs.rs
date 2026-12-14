@@ -28,9 +28,10 @@ pub(super) enum Action {
 }
 
 impl State {
-    pub fn load(library:&Library)->Self {
-        let saved:Saved=fs::read(library.root().join("desktop-tabs.json")).ok().and_then(|bytes|serde_json::from_slice(&bytes).ok()).unwrap_or_default();
-        let summaries=library.list_sessions(&SessionQuery{archive:ArchiveFilter::All,..Default::default()}).unwrap_or_default();
+    pub fn load(catalog:&mercury_library::CatalogSnapshot)->Self {
+        let saved:Saved=fs::read(catalog.root().join("desktop-tabs.json")).ok().and_then(|bytes|serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+        if saved.order.is_empty() && saved.closed.is_empty() { return Self::default(); }
+        let summaries=catalog.list_sessions(&SessionQuery{archive:ArchiveFilter::All,..Default::default()}).unwrap_or_default();
         let summaries:HashMap<_,_>=summaries.into_iter().map(|summary|(summary.id.clone(),summary)).collect();
         let mut state=Self::default();let mut seen=HashSet::new();
         for id in saved.order {
@@ -169,7 +170,7 @@ mod tests {
         fs::write(root.path().join("desktop-tabs.json"), serde_json::to_vec(&Saved {
             order, active:Some(active.id.clone()), closed:vec![],
         }).unwrap()).unwrap();
-        let restored = State::load(&library);
+        let restored = State::load(&library.catalog_snapshot().unwrap());
         assert_eq!(restored.active.as_deref(), Some(active.id.as_str()));
         assert_eq!(restored.entries[0].id, active.id);
     }
