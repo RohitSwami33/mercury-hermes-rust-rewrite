@@ -169,13 +169,30 @@ async fn session_for(shared: &Arc<Shared>, store: &Store, claim: &Claim, workspa
     };
     let session = shared.session(&id).await.map_err(|error| anyhow::anyhow!(error.message))?;
     if let Some(expected) = pinned {
-        let settings = lock(&session.settings);
+        let _admissions = lock(&shared.admissions);
+        let mut settings = lock(&session.settings);
         let config = lock(&session.config);
-        ensure!(settings.model_endpoint.as_ref() == Some(&expected)
-            && settings.generation_options.provider_group == route.group
+        ensure!(settings.generation_options.provider_group == route.group
             && config.model == route.config.model
             && provider_catalog::ModelEndpoint::new(expected.id.clone(), &config)? == expected,
             "The scheduled provider changed after preparation");
+        if let Some(saved) = &settings.model_endpoint {
+            ensure!(saved == &expected, "The scheduled provider changed after preparation");
+        } else {
+            // Older gateways could bind the chat before saving a provider
+            // endpoint. Only upgrade the untouched chat for this occurrence.
+            let view = lock(&session.view);
+            ensure!(settings.source == "scheduled"
+                && settings.cwd.as_deref() == Some(workspace)
+                && settings.model.as_ref() == Some(&route.config.model)
+                && view.authority.receipts.is_empty()
+                && view.history.turns.is_empty(),
+                "Cannot recover the original scheduled chat");
+            let mut upgraded = settings.clone();
+            upgraded.model_endpoint = Some(expected);
+            upgraded.save(&session.dir)?;
+            *settings = upgraded;
+        }
     }
     Ok(session)
 }
@@ -815,6 +832,65 @@ mod tests {
         store.begin(&claim, chrono::Utc::now()).unwrap();
         let claim = store.gateway_claims().unwrap().into_iter().find(|saved| saved.run.id == claim.run.id).unwrap();
         (claim, session)
+    }
+
+    #[tokio::test]
+    async fn a_legacy_pinned_chat_is_bound_only_before_admission_on_the_original_route() {
+        for case in ["unchanged", "provider", "model", "source", "workspace", "missing model", "admitted"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (gateway, server) = isolated_gateway(dir.path()).await;
+            let shared = &gateway.shared;
+            let store = &shared.scheduler;
+            let route = shared.profile_model();
+            let now = chrono::Utc::now();
+            let job = store.create(cron::Draft {
+                provider: Some(route.config.base_url.clone()), model: Some(route.config.model.clone()),
+                prompt: "scheduled".into(), paused: true, ..Default::default()
+            }, now).unwrap();
+            let claim = store.claim_gateway_now(&job.id, "manual", now).unwrap();
+            let workspace = prepare_workspace(store, &claim, &mut route.config.clone()).unwrap();
+            let settings = Settings {
+                source: if case == "source" { "desktop" } else { "scheduled" }.into(),
+                cwd: Some(if case == "workspace" { dir.path().to_owned() } else { workspace }),
+                model: match case {
+                    "model" => Some("different".into()),
+                    "missing model" => None,
+                    _ => Some(route.config.model.clone()),
+                },
+                ..Default::default()
+            };
+            let chat = shared.library.create_background_session("Run", &format!("scheduled-run:{}", claim.run.id),
+                |summary| settings.save(&summary.directory)).unwrap();
+            store.bind_gateway_session(&claim.run.id, &chat.id).unwrap();
+            let replacement = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            if case == "admitted" {
+                store.begin(&claim, now).unwrap();
+                let session = shared.session(&chat.id).await.unwrap();
+                let submission = format!("cron:{}", claim.run.id);
+                shared.submit_background(session.clone(), job.prompt.clone(), submission.clone(), false, true).await.unwrap();
+                wait_for_receipt(shared, &session, &submission, "terminal").await;
+            }
+            if matches!(case, "provider" | "admitted") {
+                lock(&shared.provider).config.base_url = format!("http://{}/v1", replacement.local_addr().unwrap());
+            }
+            let recovered = store.gateway_claims().unwrap().pop().unwrap();
+            run(shared.clone(), store.clone(), recovered).await.unwrap();
+            let saved = Settings::read(&chat.directory).unwrap();
+            let result = &store.runs(&job.id).unwrap()[0];
+            assert_eq!(result.status, if matches!(case, "unchanged" | "admitted") {
+                RunStatus::Completed
+            } else { RunStatus::Failed }, "{case}");
+            assert_eq!(saved.model_endpoint.is_some(), case == "unchanged", "{case}");
+            if case == "unchanged" {
+                assert!(saved.model_endpoint == Some(provider_catalog::ModelEndpoint::new(None, &route.config).unwrap()));
+            }
+            let record = read_record(&chat.directory).unwrap();
+            let count = usize::from(matches!(case, "unchanged" | "admitted"));
+            assert_eq!(record.history.turns.len(), count, "{case}");
+            assert_eq!(record.authority.map_or(0, |a| a.receipts.len()), count, "{case}");
+            assert!(timeout(Duration::from_millis(50), replacement.accept()).await.is_err());
+            server.abort();
+        }
     }
 
     #[tokio::test]

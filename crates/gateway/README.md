@@ -437,6 +437,11 @@ when the owner saves the schedule. The returned `job` includes the destination
 and `next_run_at`. A stale review or repeated request leaves the job unchanged.
 No API key belongs in this action.
 
+On restart, an older scheduled chat without an endpoint binding can resume
+before its first submission if its saved model and workspace match and the
+prepared provider still matches the job. An existing admission receipt takes
+precedence, so recovery never submits that occurrence twice.
+
 ### Profile Inbox consumer contract
 
 Set `deliver: "inbox"` when creating a scheduled routine (for example via `cron.manage` or `gateway admin routines create`) to publish completed results into the owning profile's durable Inbox in `mercury.db` without sending to external messaging channels. Explicit `channel:<route>` jobs continue to deliver only to their selected channel.
