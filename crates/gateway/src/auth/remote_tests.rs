@@ -1,5 +1,6 @@
 use super::*;
 
+const SESSION_HEADER: &str = "x-hermes-session-token";
 const LOCAL_TOKEN: &str = "local-owner-token-0123456789abcdef";
 const DEPLOYMENT_TOKEN: &str = "deployment-token-0123456789abcdef";
 
@@ -155,7 +156,7 @@ fn multi_credential_guesses_count_against_the_token_throttle() {
     let auth = auth(true, Some(DEPLOYMENT_TOKEN));
     let mut headers = headers("192.168.1.10:6969", Some("guessed-token-0123456789abcdef"));
     headers.insert(
-        "x-hermes-session-token",
+        SESSION_HEADER,
         "dummy-second-credential".parse().unwrap(),
     );
     for _ in 0..LOGIN_ATTEMPT_LIMIT {
@@ -220,7 +221,7 @@ fn local_multi_credential_guesses_count_against_the_token_throttle() {
     let auth = auth(false, Some(DEPLOYMENT_TOKEN));
     let mut headers = headers("127.0.0.1:6969", Some("guessed-token-0123456789abcdef"));
     headers.insert(
-        "x-hermes-session-token",
+        SESSION_HEADER,
         "dummy-second-credential".parse().unwrap(),
     );
     for _ in 0..LOGIN_ATTEMPT_LIMIT {
@@ -422,7 +423,7 @@ fn native_sessions_require_authorization_with_or_without_a_deployment_token() {
         assert_eq!(access.identity.provider, "basic");
 
         let mut custom = headers("192.168.1.10:6969", None);
-        custom.insert("x-hermes-session-token", session.parse().unwrap());
+        custom.insert(SESSION_HEADER, session.parse().unwrap());
         assert_eq!(
             status(auth.authorize(LOCAL_TOKEN, loopback(), &custom, remote_peer())),
             StatusCode::UNAUTHORIZED
@@ -433,7 +434,7 @@ fn native_sessions_require_authorization_with_or_without_a_deployment_token() {
             StatusCode::UNAUTHORIZED
         );
         if let Some(token) = deployment {
-            custom.insert("x-hermes-session-token", token.parse().unwrap());
+            custom.insert(SESSION_HEADER, token.parse().unwrap());
             assert!(
                 auth.authorize(LOCAL_TOKEN, loopback(), &custom, remote_peer())
                     .is_ok()
