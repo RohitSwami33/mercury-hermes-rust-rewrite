@@ -434,3 +434,39 @@ async fn a_pending_read_is_unique_and_dropping_the_owner_retires_even_an_unpolle
     assert_eq!(app.approval_mode(), "unknown");
     conn.close();
 }
+
+#[tokio::test]
+async fn a_snapshot_revoking_edits_or_losing_policy_retires_a_queued_write() {
+    if !in_isolated_profile() {
+        return;
+    }
+    let (mut app, row) = local();
+    let mut remote = Fixture::new().await;
+    let conn = saved(&mut app, &remote.addr, "Office");
+    conn.connect().await.unwrap();
+    let sid = row.id.as_str();
+    let mut missing = info(sid, "manual", true);
+    missing.as_object_mut().unwrap().remove("approval_mode");
+    for (next, expected) in [
+        (info(sid, "manual", false), "manual"),
+        (info(sid, "future", true), "unknown"),
+        (missing, "unknown"),
+    ] {
+        select(&mut app, &conn, sid, info(sid, "manual", true));
+        let write = app.change_approval("off");
+        assert_ne!(write.units(), 0);
+        app.chat
+            .approval
+            .snapshot(Some(sid), &json!({"stored_session_id":sid, "info":next}));
+        assert!(!app.approval_unavailable().unwrap().contains("Waiting"));
+        let messages = tokio::select! {
+            result = outputs(write) => result,
+            _ = remote.incoming.recv() => panic!("a retired write reached the gateway"),
+        };
+        assert!(remote.incoming.try_recv().is_err());
+        let _ = apply(&mut app, messages);
+        assert_eq!(app.approval_mode(), expected);
+        assert_eq!(app.change_approval("off").units(), 0);
+    }
+    conn.close();
+}

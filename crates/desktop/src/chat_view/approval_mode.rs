@@ -77,12 +77,14 @@ impl State {
             *self = Self::default();
             return;
         }
-        // A new snapshot supersedes a pending read. A write to this very
-        // session still needs its acknowledgement and a subsequent read.
-        if !self
-            .pending
-            .as_ref()
-            .is_some_and(|r| r.change.is_some() && Some(r.sid.as_str()) == sid)
+        // Only a still-authorized write needs an acknowledgement and reread.
+        // Archiving a chat can revoke edits without changing its identity.
+        if !next.editable
+            || next.value.is_none()
+            || !self
+                .pending
+                .as_ref()
+                .is_some_and(|r| r.change.is_some() && Some(r.sid.as_str()) == sid)
             || !self
                 .observed
                 .as_ref()
