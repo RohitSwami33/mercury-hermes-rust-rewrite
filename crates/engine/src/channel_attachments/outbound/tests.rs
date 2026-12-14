@@ -280,3 +280,24 @@ fn large_ignore_lists_still_distinguish_public_and_private_reports() {
     assert!(rules.ignored(&["reports", "0639", "private-march.txt"], false));
     assert!(!rules.ignored(&["reports", "0639", "public-march.txt"], false));
 }
+
+#[test]
+fn child_globs_cannot_reopen_or_exclude_the_parent_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = Dir::open_ambient_dir(root.path(), cap_std::ambient_authority()).unwrap();
+    for wildcard in ["*", "**"] {
+        let pattern = format!(
+            "reports/\n!reports/{wildcard}\nshared/{wildcard}\n!shared/summary.csv\narchive\n!archive/\n"
+        );
+        fs::write(root.path().join(".gitignore"), pattern).unwrap();
+        let mut rules = ignore::Rules::default();
+        rules.extend(&dir, 0).unwrap();
+        assert!(rules.ignored(&["reports"], true));
+        assert!(!rules.ignored(&["reports"], false));
+        assert!(!rules.ignored(&["shared"], true));
+        assert!(!rules.ignored(&["shared", "summary.csv"], false));
+        assert!(rules.ignored(&["shared", "other.csv"], false));
+        assert!(!rules.ignored(&["archive"], true));
+        assert!(rules.ignored(&["archive"], false));
+    }
+}

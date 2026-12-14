@@ -18,12 +18,14 @@ struct Level {
     depth: usize,
     patterns: RegexSet,
     exclude: Vec<bool>,
+    directory_only: Vec<bool>,
 }
 
 impl Rules {
     pub(super) fn extend(&mut self, dir: &Dir, depth: usize) -> Result<()> {
         let mut patterns = Vec::new();
         let mut exclude = Vec::new();
+        let mut directory_only = Vec::new();
         for name in [".gitignore", ".hermesignore"] {
             match dir.symlink_metadata(name) {
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
@@ -49,6 +51,7 @@ impl Rules {
                 }
                 patterns.push(pattern(rule)?);
                 exclude.push(rule == line);
+                directory_only.push(rule.ends_with('/'));
             }
         }
         if !patterns.is_empty() {
@@ -60,6 +63,7 @@ impl Rules {
                 depth,
                 patterns,
                 exclude,
+                directory_only,
             });
         }
         Ok(())
@@ -67,11 +71,16 @@ impl Rules {
 
     pub(super) fn ignored(&self, parts: &[&str], directory: bool) -> bool {
         for level in self.levels.iter().rev() {
-            let mut path = parts[level.depth..].join("/");
-            if directory {
-                path.push('/');
-            }
-            if let Some(i) = level.patterns.matches(&path).into_iter().last() {
+            // A synthetic trailing slash would give a child glob an empty
+            // filename to match, potentially reopening an excluded parent.
+            let path = parts[level.depth..].join("/");
+            if let Some(i) = level
+                .patterns
+                .matches(&path)
+                .into_iter()
+                .filter(|&i| directory || !level.directory_only[i])
+                .last()
+            {
                 return level.exclude[i];
             }
         }
@@ -82,7 +91,6 @@ impl Rules {
 // Compile bounded wildcard patterns to the linear-time matcher. Fail closed
 // on unsupported syntax instead of treating an unreadable policy as empty.
 fn pattern(rule: &str) -> Result<String> {
-    let directory = rule.ends_with('/');
     let rule = rule.strip_suffix('/').unwrap_or(rule);
     let mut re = String::from("^");
     if !rule.contains('/') {
@@ -130,7 +138,7 @@ fn pattern(rule: &str) -> Result<String> {
         }
         at_start = c == '/';
     }
-    re.push_str(if directory { "/$" } else { "/?$" });
+    re.push('$');
     Ok(re)
 }
 

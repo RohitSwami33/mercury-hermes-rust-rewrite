@@ -167,3 +167,55 @@ async fn outbound_file_limit_and_the_connection_capability_still_apply() {
         gateway.shutdown().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn only_the_reincluded_csv_reaches_storage_outbox_and_delivery() {
+    for wildcard in ["*", "**"] {
+        let root = TempDir::new().unwrap();
+        let model = Model::new().await;
+        let (gateway, push, ingress, workspace) = fixture(root.path(), &model, true, true).await;
+        for dir in ["reports", "shared"] {
+            fs::create_dir(workspace.join(dir)).unwrap();
+        }
+        fs::write(
+            workspace.join(".gitignore"),
+            format!("reports/\n!reports/{wildcard}\nshared/{wildcard}\n!shared/summary.csv\n"),
+        )
+        .unwrap();
+        let approved = b"total\n25";
+        fs::write(workspace.join("reports/draft.csv"), b"draft\n10").unwrap();
+        fs::write(workspace.join("shared/summary.csv"), approved).unwrap();
+        fs::write(workspace.join("shared/other.csv"), b"other\n5").unwrap();
+        let sent = respond(
+            &model,
+            &push,
+            "MEDIA:reports/draft.csv\nMEDIA:shared/summary.csv\nMEDIA:shared/other.csv",
+        )
+        .await;
+        let files = &message(&sent).attachments;
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name(), "summary.csv");
+        assert_eq!(
+            ingress
+                .reply_artifact(&sent.attempt, &files[0])
+                .await
+                .unwrap(),
+            approved
+        );
+        assert_eq!(stored(&ingress), [approved.to_vec()]);
+        let outbox: String = ingress
+            .store
+            .read(|tx| {
+                Ok(tx.query_row(
+                    "SELECT intent FROM messaging_deliveries WHERE id=?1",
+                    [&sent.attempt.delivery_id],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        assert!(outbox.contains("summary.csv"));
+        assert!(!outbox.contains("draft.csv") && !outbox.contains("other.csv"));
+        sent.finish(confirmed("summary"));
+        gateway.shutdown().await.unwrap();
+    }
+}
