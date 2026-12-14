@@ -24,6 +24,8 @@ The Simplified and Traditional Chinese interfaces default to `zh-CN` and `zh-TW`
 
 Whisper uses the same Chinese model token for both locales and may transcribe either script. For macOS, install the appropriate on-device dictation language. Read-aloud prefers an installed Mandarin voice for the selected region, then another Mandarin voice, then the system default. Choosing a specific voice overrides this selection.
 
+If a microphone disconnects, cannot open, or loses permission, Mercury turns off wake listening. **Voice & Audio** shows the reason. Reconnect the device or grant permission, then choose **Retry wake listening** or enter `/wake on`. Changing chats and restarting the app leave listening off. A quiet recording or a temporary recognizer error can still rearm automatically. If this app build cannot start dictation, automatic listening pauses for this launch and your saved preference stays intact.
+
 The recognizer works in memory. Only the model files are downloaded. Audio is not uploaded by the recognizer. Once you submit a transcribed command, its text is handled like any other message and may be sent to your configured model provider.
 
 ## Offline setup

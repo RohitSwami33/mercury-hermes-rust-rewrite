@@ -237,9 +237,11 @@ mod tests {
             ] {
                 let draft = app.composer.text();
                 app.voice.wake_listening = true;
+                app.voice.preferences.wake_word = true;
                 app.voice.preferences.locale = if language == Language::Traditional { "zh-CN".into() } else { String::new() };
                 let _ = app.update(Message::Appearance(Appearance::Language(InterfaceLanguage(Some(language)))));
                 assert_eq!(app.voice.wake_listening, language == Language::Traditional);
+                assert!(app.voice.preferences.wake_word, "changing language must preserve the wake preference");
                 assert_eq!(app.composer.text(), draft);
                 assert!(matches!(click(&app, &mut renderer, Some(button)).as_slice(),
                     [Message::Onboarding(Action::Next)]));

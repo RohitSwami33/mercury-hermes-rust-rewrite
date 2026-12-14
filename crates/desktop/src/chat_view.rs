@@ -2,6 +2,8 @@ use crate::i18n::tr;
 use super::*;
 use serde_json::{Value, json};
 
+pub(super) mod listing;
+pub(super) mod machines;
 #[cfg(test)]
 mod plugin_command_tests;
 #[cfg(test)]
@@ -55,6 +57,7 @@ fn has_workspace(path: &str) -> bool {
 #[derive(Default)]
 pub(super) struct View {
     connection: Option<Arc<remote::Connection>>,
+    listing_revision: u64,
     sid: Option<String>,
     pub detach: Option<CancellationToken>,
     pub ready: bool,
@@ -153,6 +156,7 @@ impl Mercury {
             self.draft_files = attachments::DraftFiles::default(); self.approvals.clear(); self.subagents.clear();
             self.running = false; self.stopping = false; self.rebuild_markdown(); self.terminal.clear_context(); self.slash.invalidate();
         }
+        self.machines.invalidate(route);
         if let Some(connection) = self.gateway_pool.remove(route) { connection.close(); }
         Ok(())
     }
@@ -184,6 +188,7 @@ impl Mercury {
     pub(super) fn gateway_policy(&mut self, route: remote::Route, withdrawn: bool) -> Task<Message> {
         if !self.gateway_pool.contains_key(&route) { return Task::none(); }
         let selected = self.chat.connection.as_ref().is_some_and(|connection| connection.route == route);
+        if !selected { self.machines.invalidate(&route); }
         if withdrawn {
             if let (Some(library), remote::Route::Remote { origin, stock_base, binding, token, .. }) = (&self.library, &route) && token.is_empty() {
                 if let Err(error) = gateway_oauth::forget_withdrawn(library.root(), stock_base.as_deref().unwrap_or(origin), binding) { self.error(error); }
@@ -300,11 +305,15 @@ impl Mercury {
         Task::none()
     }
     pub fn refresh_gateway_route(&mut self) {
+        self.route_to_chat(None);
+    }
+
+    fn route_to_chat(&mut self, requested: Option<SessionSummary>) {
         let Some(root) = self.library.as_ref().map(|l| l.root().to_owned()) else {
             return;
         };
         let route = remote::Route::selected(&root, &self.connections);
-        if let Ok(route) = &route
+        if requested.is_none() && let Ok(route) = &route
             && self
                 .chat
                 .connection
@@ -313,10 +322,12 @@ impl Mercury {
         {
             return;
         }
-        if let Err(e) = self.save_draft() {
+        if requested.is_none() && let Err(e) = self.save_draft() {
             self.error(e);
             return;
         }
+        if let Some(detach) = self.chat.detach.take() { detach.cancel(); }
+        self.machines = machines::List::default();
         self.bots.clear_remote();
         self.chat = View::default();
         self.slash.invalidate();
@@ -337,16 +348,20 @@ impl Mercury {
             self.error(e);
             return;
         }
-        if self.connections.config.mode == connections::Mode::Local {
-            if let Some(library) = &self.library { self.tabs = tabs::State::load(library); }
-            self.refresh_sessions();
+        let prior = if self.connections.config.mode == connections::Mode::Local {
+            self.restore_local_sidebar(requested.as_ref())
+        } else {
+            None
+        };
+        if let Some(summary) = requested {
+            if self.connections.config.mode != connections::Mode::Local {
+                self.chat.scope = summary.project_id.clone();
+                self.chat.scopes_available = self.chat.scope.is_some();
+            }
+            self.open_gateway_chat(summary);
+        } else {
+            self.restore_gateway_chat(prior);
         }
-        let prior = self
-            .library
-            .as_ref()
-            .and_then(|l| l.active_session().ok())
-            .flatten();
-        self.restore_gateway_chat(prior);
         if self.bots.roster && self.chat.is_remote() {
             let task = super::bots::update_remote(self, super::bots::Action::RemoteRefresh);
             self.chat.tasks.push(task);
@@ -681,34 +696,6 @@ impl Mercury {
             move |result| Message::Gateway(epoch, remote::Update::Created(result)),
         ));
     }
-    pub fn list_gateway_chats(&mut self) {
-        let Some(conn) = self.chat.connection.clone() else {
-            return;
-        };
-        let archive = match self.archive_filter {
-            ArchiveFilter::Active => "active",
-            ArchiveFilter::Archived => "archived",
-            ArchiveFilter::All => "all",
-        };
-        let query = json!({"scope":"stored","query":self.search,"archive":archive,"limit":1000});
-        let epoch = self.run_id;
-        if conn.is_stock() {
-            if self.connections.stock_profiles.is_empty() {
-                let profiles = conn.clone();
-                self.chat.tasks.push(Task::perform(
-                    async move { profiles.stock_profiles().await },
-                    move |result| Message::Gateway(epoch, remote::Update::StockProfiles(result)),
-                ));
-            }
-        } else if matches!(&conn.route, remote::Route::Remote { .. }) {
-            let projects = conn.clone();
-            self.chat.tasks.push(Task::perform(async move { projects.request("projects.list", json!({})).await }, move |result| Message::Gateway(epoch, remote::Update::Projects(result))));
-        }
-        self.chat.tasks.push(Task::perform(
-            async move { conn.request("session.list", query).await },
-            move |result| Message::Gateway(epoch, remote::Update::Listed(result)),
-        ));
-    }
     fn gateway_control(&self, method: &'static str, mut params: Value) -> Task<Message> {
         let (Some(conn), Some(sid)) = (self.chat.connection.clone(), self.chat.sid.as_ref()) else {
             return Task::none();
@@ -977,6 +964,9 @@ impl Mercury {
         let mut followup = Task::none();
         match update {
             Update::PolicyChanged | Update::AccessWithdrawn | Update::SignedOut => {
+                if let Some(connection) = &self.chat.connection {
+                    self.machines.invalidate(&connection.route);
+                }
                 let signed_out = matches!(update, Update::SignedOut);
                 let withdrawn = matches!(update, Update::AccessWithdrawn | Update::SignedOut);
                 let draft_error = if withdrawn { None } else { self.save_draft().err() };
@@ -1084,9 +1074,7 @@ impl Mercury {
                 let Some(library) = &self.library else {
                     return Task::none();
                 };
-                if let Some(remote::Route::Remote { .. }) =
-                    self.chat.connection.as_ref().map(|c| &c.route)
-                {
+                if let Some(view_key) = self.chat.route_key() {
                     let (audience_available, scopes_available) = scope_flags(&rows);
                     self.chat.audience_available = audience_available;
                     self.chat.scopes_available = scopes_available;
@@ -1108,7 +1096,7 @@ impl Mercury {
                                 .into_iter().flatten().any(|text| text.to_lowercase().contains(query)),
                             _ => true,
                         })
-                        .filter_map(|row| remote::remote_summary(library.root(), &self.chat.connection.as_ref().unwrap().route.view_key().unwrap(), row))
+                        .filter_map(|row| remote::remote_summary(library.root(), &view_key, row))
                         .collect();
                     self.chat.remote_workspaces = match stock {
                         true => rows["sessions"].as_array().into_iter().flatten()

@@ -242,7 +242,7 @@ Issue a hosted lease ticket with `OwnerConnection::mint_hosted_room`. Use `peer.
 | `rpc.discover`, `runtime.describe`, `gateway.capabilities`, `client.capabilities` | Honest subset discovery. Server-request RPCs and batch clarify are not advertised. |
 | `session.create` | New durable native catalog session. Supports title, model, configured-provider label and an existing `cwd`; source/cols are presentation metadata. Explicit unsupported policies are refused. Creation request IDs are saved for retry deduplication across restarts. |
 | `session.resume`, `session.activate` | Attach this socket to a native/imported catalog session by exact Rust ID. Return transcript, live state and pending approvals. `omit_messages` skips the transcript while retaining its count. `detach_others` releases this socket's other attachments after the target is ready. |
-| `session.list`, `session.active_list` | List stored/live catalog sessions, with title/query/limit and workspace filtering. No cursor pagination. Native `session.list` defaults to live scope; request `scope: "stored"` for saved sessions. |
+| `session.list`, `session.active_list` | List stored/live catalog sessions, with title/query/limit and workspace filtering. No cursor pagination. Native `session.list` defaults to live scope. Request `scope: "stored"` for saved sessions. Canonical replies include the serving gateway's `profile_name` for display. Clients must retain the originating connection to distinguish machines sharing a profile name. |
 | `session.history`, `session.info`, `session.status` | Native transcript projection and current engine state. Row IDs identify projected rows and are stable while the append-only transcript is unchanged. |
 | `prompt.submit` | Admit a turn and stream model deltas. Native clients use an attached session and receive an admission receipt. Legacy replies have `status: "streaming"`. Supply a stable `submission_id` or `input_id` for retries. Busy sessions require explicit native queueing with `queued: true`; a busy submission without it returns `session_busy`, and legacy clients get an unsupported-operation error for explicit queueing. The 51-receipt limit counts active work and each queued group member. |
 | `prompt.receipt`, `prompt.cancel` | On an attached session, read an admission by ID, cancel queued or parked work, or request interruption of its active turn. Cancellation ACKs describe current state; wait for a terminal receipt/event to observe completion. |
@@ -382,7 +382,11 @@ Wakeups use the conversation’s durable queue and unattended approval policy. A
 
 After each wakeup a judge reads the reply against the goal's criteria and records evidence, with the wakeup number, for each criterion the reply proves met. The goal completes only when every criterion has evidence. Each criteria edit advances the goal's `revision`. A judgment made against an older revision records nothing, and a wakeup of a replaced goal cannot settle its replacement. Adding a criterion to an achieved goal reopens it with a fresh budget.
 
-The judge can park the goal while the reply waits on a background operation. A parked goal shows its reason and wakes after one minute to one hour. A `blocked` judgment pauses the goal, and so do an interrupted wakeup or one with an unknown outcome; settle its receipt before resuming. The goal pauses after 20 wakeups, and `/goal resume` grants another 20. The criteria, evidence and parked state are saved with the conversation, so every attached client and a restarted gateway see the same goal.
+The judge can park a goal for one minute to one hour while it waits on a background operation. A blocked judgment, an interrupted wakeup or an unknown outcome pauses the goal. Settle any unknown receipt before resuming. The goal pauses after 20 wakeups. At that limit, an explicit `/goal resume` grants another 20.
+
+If the only missing input is an attachment named in the objective and the latest reply, the judge can return `needs_user` with `missing_attachment` set to that exact filename. The private owner checks after 2 minutes, then 5 minutes, then 10 minutes. Each check costs one remaining wakeup. The gateway looks only for a new completed operator turn with that file in this conversation and verifies the stored snapshot. It makes no model or tool call during the check. A successful check lets the next normal wakeup continue with the remaining budget. The file grants no permission and supplies no approval.
+
+`/goal status` shows the blocker, count and time to the next check. The session control goal includes `blocker`, `blocker_checks` and `next_blocker_check_at` in Unix seconds. A restart keeps the count and next deadline. Pausing explicitly, clearing or editing the goal retires outstanding checks. If all three checks miss, or the budget runs out, use `/goal resume` when ready.
 
 ## Persistence and limits
 
@@ -417,6 +421,10 @@ Check [native operations](#supported-operations) and the [parity inventory](../.
 ## Scheduled output
 
 The gateway commits a successful script or agent result to run history before publishing it to the saved channel or profile Inbox. The scheduler can resume publication after restart from that record and reuse its outbox intent or Inbox item by run ID.
+
+A private local scheduler adapter can request one wakeup through `cron.manage`. Send `action: "arm"` with the owner's exact `profile_id` and `job_id`. Keep the returned `token` private. At the returned UTC `fire_at`, send the same fields and token with `action: "fire"` to the same owner. The window ends at `expires_at` (the routine grace period, capped at five minutes). Re-arming that slot, pausing, editing or deleting the routine revokes the ticket. Early, stale, wrong-profile and expired requests cannot start work. A busy or draining owner can be retried within the window.
+
+The native timer stays active. An accepted fire and every valid duplicate share one scheduled `run_id`, even across an owner restart. The ticket retains the winning ID through expiry if run history is pruned. Check `status` for `accepted` or `duplicate` and use `cron.status` for the outcome. Manual Run now has a separate claim, consumes no scheduled repeat and leaves the slot available after the manual run finishes. No public webhook is installed.
 
 Run history and native `cron.trigger` results expose `delivery` separately from the computation's `status`. A channel delivery can be `pending`, `queued`, `held`, or `missing_route`; a profile Inbox delivery moves from `pending` to `delivered`. The record includes the route and the outbox intent ID (or Inbox item ID) when one exists. Use a channel intent ID in `messaging.status` to inspect later transport outcomes.
 
@@ -589,6 +597,12 @@ session.search {"query":"amber checklist","limit":20}
 
 The index is derived from saved transcript text. Opening a profile adds a missing index and backfills it from the transcript, including for profiles created by the version 2 skill preview. The index follows saved writes, rewinds and deletions. A private owner client can send `session.search.rebuild {}` to rebuild it for the current profile. [Native storage](../engine/src/history_search.rs) · [Catalog visibility](../library/src/lifecycle.rs)
 
+## Compaction and archived tool results
+
+When a manual summary is in progress, another client can still submit a prompt. The owner holds the engine while it summarizes. If the transcript and route are unchanged, the summary commits with the current admission receipts before the new turn starts inference. Conflicting edits or handoffs discard the stale summary.
+
+After compression, use `session.transcript` with `archived_tools: true`, `offset` and `limit` (1 to 100). Each entry names the tool and includes its byte length and a `tool_result_ref` scoped to that profile, session, entry and content. To read the stored text, call the same method with the reference and follow `next_byte_offset` as `byte_offset` until it is null. Chunks are at most 64 KiB and never split a UTF-8 character. A reference stops working when the conversation no longer contains that archived result.
+
 ## Bot screen
 
 On a Linux profile host, `display.status` reports whether the bot desktop is installed and running and who holds its input lease. The private profile client also receives the host display, PID, and socket when it is running. Profile-wide access is required.
@@ -620,6 +634,24 @@ Obsolete generic body-only signatures (`X-Webhook-Signature` or `X-Hermes-Signat
 4. For GitHub, GitLab, or Linear senders, open **Connections → Webhooks → Edit signature** on the existing subscription and choose its provider. The route keeps its secret, chat, and delivery history.
 
 ## Verification
+
+For long chats, `session.transcript` and `GET /api/sessions/{id}/messages` turn only the selected rows into message JSON. A REST request with `before_cursor` also projects the cursor row to verify its content. Hidden turns keep their original row numbers. Reads of a closed chat still load the saved history from disk. Native pages use decimal offsets and reverse the rows for `order=latest`. REST pages keep chronological order within each page.
+
+`session.stats` counts stored prompts and entries, including compacted turns. It borrows the history without copying message text, attachments or tool results into JSON. Its timestamps follow the same rules as the transcript. Per-session token information remains unavailable.
+
+Run the paging and statistics checks with the following commands.
+
+```sh
+cargo test --locked -p mercury-gateway-core --lib transcript_page::tests
+cargo test --locked -p mercury-gateway-core --lib session_stats::tests
+cargo test --locked -p mercury-gateway-core --lib rest::listing_tests
+cargo test --locked -p mercury-gateway --test websocket session_transcript_and_stats_match_history_and_refuse_unknown_sessions
+cargo test --locked -p mercury-gateway --test http_runs evicted_active_run_replay_returns_its_native_transcript_snapshot
+```
+
+To compare full and paged JSON projection for the latest 120 rows of a 30,000-row in-memory fixture, run `cargo test --locked -p mercury-gateway-core --lib compare_transcript_projection -- --ignored --nocapture`. The benchmark checks that both paths return the same rows and cursor before timing them. It excludes SQLite reads, network transfer and rendering.
+
+Run `cargo test --locked -p mercury-gateway-core --lib compare_session_stats -- --ignored --nocapture` to compare the full transcript calculation with direct counting. This fixture has 30,000 messages, 10,000 receipts and a 1 KiB tool result per turn. It checks the entire statistics response before timing either calculation.
 
 The launcher integration test allows a discovery probe to time out while the local owner starts. Subsequent probes share the original startup deadline. A permanent discovery error ends the test immediately. [Launcher integration tests](../providers/cliproxyapi-launcher/tests/gateway.rs)
 

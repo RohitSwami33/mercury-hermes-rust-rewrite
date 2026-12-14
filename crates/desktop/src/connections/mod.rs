@@ -1819,5 +1819,6 @@ fn cloud_agents(state: &State, dark: bool) -> Element<'_, Message> {
     col.into()
 }
 
+mod chat_owner;
 #[cfg(test)]
 mod registry_tests;

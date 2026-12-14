@@ -3,6 +3,7 @@ mod i18n;
 use i18n::tr;
 pub(crate) use i18n::tr_format;
 mod ui;
+mod session_catalog;
 mod session_order;
 mod motion;
 mod free_tier;
@@ -454,7 +455,9 @@ enum PinSlot { Before(String), End }
 enum Message {
     Hud(hud::Action), SyncTick, #[cfg(feature = "ui-test")] HudTestInput, WindowClose(iced::window::Id), WindowFrame(window_frame::Action), Account(accounts::Action), OpenInWindow(String), SubagentOpen(Option<String>), QuickEntry(quick_entry::Action), Overlay(overlays::Action), Pet(pets::Action), OpenRoutineChat(String), Cron(CronUi), Webhook(webhooks::Action), Profile(profiles::Action), Starmap(starmap::Action), WindowId(Option<iced::window::Id>), WebviewBounds(Option<iced::Rectangle>), WebviewTick, Slash(slash::Action), Onboarding(onboarding::Action), PortalAccent(shell_art::Accent), PortalBackground(shell_art::Ground), PortalArtwork(shell_art::Artwork), PortalLayout { classic: bool }, ColorPicker(color_picker::Action), Connection(connections::Action), Tls(tls_prompt::Action), Bot(bots::Action), Reasoning(reasoning::Action), Notification(notifications::Action), Billing(billing::Action), Capability(capabilities::Action), Tray(tray::Action), Starter(starter::Action), UsageStats(usage_stats::Action), UsageFrames(usage_frames::Action), BotScreen(bot_screen::Action),
     Edit(text_editor::Action), Send, Stop,
-    Approve(String, u64, bool), Gateway(u64, remote::Update), GatewayPolicy(remote::Route, bool), GatewayOffline(remote::Route), Teams(teams::Action),
+    GatewayListing(chat_view::listing::Event),
+    MachineChats(chat_view::machines::Event),
+    Approve(String, u64, bool), Gateway(u64, remote::Update), GatewayPolicy(remote::Route, bool), GatewayOffline(std::sync::Weak<remote::Connection>), Teams(teams::Action),
     NewChat, SelectChat(String), Search(String), Navigate(Screen), GatewayScope(Option<String>), GatewayQueue(String, String, chat_view::QueueAction),
     ChoosePortal(bool), BaseUrl(String), Model(String), ApiKey(String), SaveProvider,
     Models(models::Action),
@@ -507,6 +510,8 @@ impl fmt::Debug for Message {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::ApiKey(_) => "ApiKey([redacted])", Self::SyncTick => "SyncTick", #[cfg(feature = "ui-test")] Self::HudTestInput => "HudTestInput", Self::Edit(_) => "Edit", Self::Send => "Send", Self::Stop => "Stop",
+            Self::GatewayListing(_) => "GatewayListing",
+            Self::MachineChats(_) => "MachineChats",
             Self::Approve(..) => "Approve", Self::Gateway(..) => "Gateway", Self::GatewayPolicy(..) => "GatewayPolicy", Self::GatewayOffline(_) => "GatewayOffline", Self::Teams(_) => "Teams",
             Self::NewChat => "NewChat", Self::SelectChat(_) => "SelectChat", Self::Search(_) => "Search", Self::GatewayScope(_) => "GatewayScope", Self::GatewayQueue(..) => "GatewayQueue",
             Self::Navigate(_) => "Navigate", Self::ChoosePortal(_) => "ChoosePortal", Self::BaseUrl(_) => "BaseUrl",
@@ -613,6 +618,7 @@ struct Mercury {
     vault: vault::State,
     scheduled: scheduled::Scheduled,
     gateway_pool: std::collections::HashMap<remote::Route, Arc<remote::Connection>>,
+    machines: chat_view::machines::List,
     teams: teams::State,
     local_gateway: local_gateway::State,
     checkpoints: checkpoint_ui::State,
@@ -650,6 +656,7 @@ impl Mercury {
             vault: vault::State::default(),
             scheduled: scheduled::Scheduled::new(),
             gateway_pool: std::collections::HashMap::new(),
+            machines: chat_view::machines::List::default(),
             teams: teams::State::default(),
             local_gateway: local_gateway::State::default(),
             checkpoints: checkpoint_ui::State::default(),
@@ -669,25 +676,17 @@ impl Mercury {
                 app.connections = connections::State::load(library.root());
                 // A launch request in the same arguments outranks a sign-in link (handoff_ipc).
                 app.connections.handoff_uri = handoff_ipc::sign_in_argument(std::env::args());
-                app.onboarding = onboarding::State::load(library.root(), library.list_sessions(&SessionQuery { hide_empty: true, ..SessionQuery::default() }).is_ok_and(|chats| !chats.is_empty()));
                 app.appearance = appearance::State::load(library.root());
                 app.dark = app.appearance.preferences.dark(app.system_dark);
                 app.shortcuts = shortcuts::State::load(library.root());
                 app.profile_settings=profile_settings::State::load(library.root());
                 app.project_discovery=project_discovery::State::load(library.root());
                 app.notifications=notifications::State::load(library.root());
-                app.project = library.selected_project().unwrap_or_default();
-                app.projects = library.projects().unwrap_or_default();
-                app.tabs = tabs::State::load(&library);
-                // `--open-session <id>`: a second window ("Open in new window") on one chat.
-                let requested = secondary_session().and_then(|id| library.session(&id).ok());
-                app.secondary = secondary_session().is_some();
-                let active = if let Some(summary) = requested { Some(summary) } else if app.appearance.preferences.reopen_last_chat {
-                    app.tabs.active.as_ref().and_then(|id| library.session(id).ok()).or_else(|| library.active_session().ok().flatten())
-                } else { None };
+                let requested = secondary_session();
+                app.secondary = requested.is_some();
                 app.pets.load_active(library.root());
                 app.library = Some(library);
-                app.refresh_sessions();
+                let active = app.startup_catalog(requested.as_deref());
                 app.restore_gateway_chat(active);
             }
             Err(error) => app.error(crate::tr_format!("Could not open your chat library: {error:#}", "无法打开聊天库：{error:#}", "無法開啟聊天資料庫：{error:#}")),
@@ -930,41 +929,6 @@ impl Mercury {
     fn visible_session(&self, summary: &SessionSummary) -> bool {
         !hides_as_draft(self.fresh_draft, self.chat.is_remote(),
             self.current.as_ref().is_some_and(|current| current.id == summary.id))
-    }
-    fn refresh_archived_availability(&mut self) {
-        self.has_archived_sessions = self.connections.config.mode == connections::Mode::Local
-            && self.archive_filter == ArchiveFilter::Active
-            && self.sessions.iter().all(|s| !self.visible_session(s))
-            && self.library.as_ref().is_some_and(|library| {
-                library.list_sessions(&SessionQuery { project_id: self.project.as_ref().map(|p| p.id.clone()), archive: ArchiveFilter::Archived, hide_empty: true, ..Default::default() })
-                    .is_ok_and(|archived| !archived.is_empty())
-            });
-    }
-    fn refresh_sessions(&mut self) {
-        if self.connections.config.mode != connections::Mode::Local {
-            self.has_archived_sessions = false;
-            self.list_gateway_chats();
-            return;
-        }
-        if let Some(library) = &self.library {
-            match library.list_sessions(&SessionQuery { project_id: self.project.as_ref().map(|p| p.id.clone()), archive: self.archive_filter, pinned: None, search: self.search.clone(), hide_empty: true }) {
-                Ok(sessions) => self.sessions = sessions,
-                Err(error) => self.error(crate::tr_format!("Could not list chats: {error:#}", "无法列出聊天：{error:#}", "無法列出聊天：{error:#}")),
-            }
-        }
-        self.refresh_archived_availability();
-        for summary in &self.sessions { self.tabs.summary(summary); }
-        if let Some(current) = &self.current { self.tabs.summary(current); }
-        if matches!(self.screen, Screen::CommandCenter | Screen::Agents) { self.refresh_command_center(); }
-    }
-    fn refresh_command_center(&mut self) {
-        if self.chat.is_remote() { self.command_sessions.clear(); self.command_error = None; return; }
-        let result = self.library.as_ref().ok_or_else(|| tr("Local library is unavailable").to_owned())
-            .and_then(|library| library.list_sessions(&SessionQuery { archive: ArchiveFilter::All, ..Default::default() }).map_err(|error| crate::tr_format!("Could not list local sessions: {error:#}", "无法列出本地会话：{error:#}", "無法列出本機工作階段：{error:#}")));
-        match result {
-            Ok(sessions) => { self.command_sessions = sessions; self.command_error = None; }
-            Err(error) => self.command_error = Some(error),
-        }
     }
     fn open_chat(&mut self, summary: SessionSummary) {
         self.open_gateway_chat(summary);
@@ -1457,6 +1421,8 @@ impl Mercury {
             Message::Attachment(action) => return self.attachment_action(action),
             Message::Send => return self.send(),
             Message::Gateway(epoch, update) => { if epoch == self.run_id { return self.gateway_update(update); } }
+            Message::GatewayListing(event) => return self.update_listing(event),
+            Message::MachineChats(event) => return self.machine_event(event),
             Message::GatewayPolicy(route, withdrawn) => {
                 teams::invalidate(self, &route);
                 let selected = route.view_key().is_some_and(|key| self.chat.route_key().as_deref()==Some(key.as_str()));
@@ -1465,9 +1431,16 @@ impl Mercury {
                 let roster=if selected && !withdrawn && self.bots.roster && self.chat.is_remote() { bots::update_remote(self,bots::Action::RemoteRefresh) } else { Task::none() };
                 return Task::batch([policy,roster]);
             }
-            Message::GatewayOffline(route) => {
-                if self.gateway_pool.contains_key(&route) && route.view_key().is_some_and(|key|self.chat.route_key().as_deref()==Some(key.as_str())) {
-                    self.bots.clear_remote(); teams::disconnected(self,&route);
+            Message::GatewayOffline(source) => {
+                let Some(conn) = source.upgrade() else { return Task::none() };
+                let route = &conn.route;
+                if !self.gateway_pool.get(route).is_some_and(|live| Arc::ptr_eq(live, &conn)) {
+                    return Task::none();
+                }
+                // Retire outstanding rows, but keep the pooled connection for Retry.
+                self.machines.invalidate(route);
+                if self.chat.connection().as_ref().is_some_and(|active| Arc::ptr_eq(active, &conn)) {
+                    self.bots.clear_remote(); teams::disconnected(self,route);
                     return self.gateway_update(remote::Update::Offline(tr("Gateway disconnected").into()));
                 }
             }
@@ -1494,7 +1467,7 @@ impl Mercury {
                 return widget::operation::snap_to_end(SCROLL_ID);
             }
             Message::NewChat => {},
-            Message::Search(value) => { self.search = value; self.refresh_sessions(); self.list_gateway_chats(); }
+            Message::Search(value) => self.search_chats(value),
             Message::CommandSearch(value) => self.command_search = value,
             Message::CommandSource(source) => self.command_source = source,
             Message::CommandRefresh => self.refresh_command_center(),
@@ -2220,11 +2193,7 @@ impl Mercury {
             Message::ToggleFolder(key) => {
                 if !self.folded_folders.remove(&key) { self.folded_folders.insert(key); }
             }
-            Message::ToggleChatSearch => {
-                self.chat_search = !self.chat_search;
-                if !self.chat_search { self.search.clear(); }
-                else { return widget::operation::focus("mercury-session-search"); }
-            }
+            Message::ToggleChatSearch => return self.toggle_chat_search(),
             Message::FlipPanes => self.flipped = !self.flipped,
             Message::ToggleLayout => self.layout_menu = !self.layout_menu,
             Message::ToggleAttach => self.attach_menu = !self.attach_menu,
@@ -2435,7 +2404,7 @@ impl Mercury {
                 self.dark = self.appearance.preferences.dark(self.system_dark);
                 // Re-arm the existing listener with the new locale on the next wake tick.
                 if language != i18n::language() && self.voice.wake_listening && self.voice.preferences.locale.trim().is_empty() {
-                    let _ = self.voice_update(voice::Action::CancelRecord);
+                    self.voice.cancel_input();
                 }
                 return match result { Ok(task) => task.map(Message::Appearance), Err(error) => { self.error(crate::tr_format!("Could not save appearance settings: {error}", "无法保存外观设置：{error}", "無法儲存外觀設定：{error}")); Task::none() } };
             }
