@@ -358,7 +358,7 @@ A failure after assistant output preserves the partial reply and settles the tur
 
 Set `subscription_compaction` to `true` in the profile to allow server-side compaction on the signed-in ChatGPT subscription Responses route. It defaults to `false`. Mercury checks the catalog endpoint, managed grant and active route before sending a bounded threshold. A custom endpoint, proxy, fallback account or manually entered key cannot opt in by model name.
 
-Mercury keeps the readable transcript and tool outputs. A later request can resume from the newest sealed checkpoint on that route, carrying forward the remaining messages and paired tool results. Changing credentials, switching routes, rewinding or opting out prevents replay. A rejected option or checkpoint before streaming can be retried once with the readable input on the same credential. Normal local compression remains available when no usable checkpoint exists.
+Mercury keeps the readable transcript and tool outputs. A later request can resume from the newest sealed checkpoint on that route, carrying forward the remaining messages and paired tool results. Changing credentials, switching routes, rewinding or opting out prevents replay. A rejected option or checkpoint before streaming can be retried once with the readable input on the same credential. Normal local compression remains available when no usable checkpoint exists. Mercury removes a rejected checkpoint from that route and fits the readable transcript to the context budget before retrying. If the transcript still exceeds the limit, the request stops.
 
 ## Native slash commands
 

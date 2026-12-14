@@ -168,10 +168,14 @@ fn rejection_is_limited_to_uncommitted_protocol_errors_and_restores_readable_inp
     );
     err.status = Some(reqwest::StatusCode::BAD_REQUEST);
     assert!(attempt.rejected(&err));
+    assert_eq!(attempt.check_rejection(&err), Err(RefitRequired::Rejected));
+    assert_eq!(attempt.discard_reasoning(), Err(RefitRequired::Rejected));
     assert_eq!(body, saved);
     err.message = "invalid encrypted_content".into();
     assert!(attempt.rejected(&err));
-    assert!(!prepare(&p, &mut saved).unwrap().rejected(&err));
+    let first = prepare(&p, &mut saved).unwrap();
+    assert!(first.check_rejection(&err).is_ok());
+    assert!(first.discard_reasoning().is_ok());
     err.committed = true;
     assert!(!attempt.rejected(&err));
     err.committed = false;
@@ -291,7 +295,7 @@ async fn recording_server_replays_only_one_checkpoint_after_reopen_and_keeps_the
             && plain.contains("Next question")
     );
     assert!(!plain.contains("recent-seal"));
-    let other = provider("fixture-b");
+    let mut other = provider("fixture-b");
     assert!(!other.can_replay_checkpoint(&reopened));
     let after_switch =
         provider::conversation_messages(&reopened, &path, other.continuation_route().as_deref())
@@ -322,16 +326,31 @@ async fn recording_server_replays_only_one_checkpoint_after_reopen_and_keeps_the
     let mut renewed = RequestCredential::borrowed("fixture-b".into());
     renewed.grant = Some("fixture-grant".into());
     let next = other.continuation_route().unwrap();
-    same.revalidate_replay(&mut raw, &mut attempt, Some(&scope), &next, &renewed)
+    let reason = same
+        .revalidate_replay(&mut raw, &mut attempt, Some(&scope), &next, &renewed)
         .unwrap_err();
+    assert_eq!(reason, RefitRequired::CredentialChanged);
     assert!(attempt.is_none());
     let mut session = crate::Session::open(root.path().join("renewed").as_path()).unwrap();
     session.history = reopened.clone();
     let (events, _rx) = async_channel::unbounded();
+    let mut route = Some(scope.clone());
     session
-        .refit_checkpoint(1, &other, &mut large, &[], budget, &events, true)
+        .refit_checkpoint(
+            reason,
+            &mut route,
+            1,
+            &mut other,
+            &mut large,
+            &[],
+            budget,
+            &events,
+            true,
+        )
         .await
         .unwrap();
+    assert!(route.is_none());
+    assert!(same.can_replay_checkpoint(&session.history));
     let fitted = other.stream_body(&large, &[]).unwrap();
     other
         .post(&local, &fitted, "text/event-stream", "fixture-b")
@@ -347,6 +366,7 @@ async fn recording_server_replays_only_one_checkpoint_after_reopen_and_keeps_the
         assert!(sent.to_string().contains("Next question"));
         assert!(crate::context::estimate(sent["input"].as_array().unwrap(), &[]) <= budget);
     }
+    turn::rejected_replay_is_refitted_before_the_next_post(reopened.clone()).await;
     let mut rewind = reopened.clone();
     rewind.clear_provider_continuations();
     assert!(!same.can_replay_checkpoint(&rewind));

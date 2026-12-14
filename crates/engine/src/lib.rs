@@ -1201,26 +1201,28 @@ impl Session {
                     }
                     continue 'round;
                 };
+                if let Some(reason) = provider::RefitRequired::pending(&reply, streamed, retried) {
+                    hosted_effects::check()?;
+                    if let (Some(query), Some(handoff)) = (context_query, handoff.as_ref()) {
+                        native_memory::settle_context(query, handoff, false).await;
+                    }
+                    retried = true;
+                    self.refit_checkpoint(reason, &mut continuation_route, index, &mut provider, &mut messages, advertised, budget, events, controls.restricted).await?;
+                    continue;
+                }
                 if let (Some(query), Some(handoff)) = (context_query, handoff.as_ref()) {
                     match &reply {
                         Ok(_) => {
                             native_memory::settle_context(query, handoff, true).await;
                             native_tools = query.tools();
                         }
-                        Err(error) if !streamed && (context::is_overflow(error) || provider::can_fallback(error) || error.is::<provider::RefitRequired>()) => {
+                        Err(error) if !streamed && (context::is_overflow(error) || provider::can_fallback(error)) => {
                             native_memory::settle_context(query, handoff, false).await;
                         }
                         _ => {}
                     }
                 }
                 match reply {
-                    Err(error) if error.is::<provider::RefitRequired>() && !streamed && !retried => {
-                        hosted_effects::check()?;
-                        retried = true;
-                        continuation_route = None;
-                        provider.configure_compaction(false, 0);
-                        self.refit_checkpoint(index, &provider, &mut messages, advertised, budget, events, controls.restricted).await?;
-                    }
                     Err(error) if context::is_overflow(&error) && !streamed && !std::mem::replace(&mut retried, true) => {
                         // The window is smaller than it was thought to be. Fit this request and send it again.
                         hosted_effects::check()?;
@@ -1287,9 +1289,6 @@ impl Session {
                         history::ProviderContinuation::clear_reasoning(continuation);
                     }
                 }
-            }
-            if output.rejected_compaction {
-                provider.reject_compaction(&mut self.history, continuation_route.as_deref());
             }
             continuation_route = output.replay_route.clone();
             if let Some(Entry::Assistant { continuation, .. }) = self.history.turns[index].entries.last_mut() {

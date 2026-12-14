@@ -2476,7 +2476,6 @@ impl Provider {
             None => RequestCredential::borrowed(self.key()),
         };
         let mut compact = checkpoints::Attempt::prepare(self, body, replay);
-        let mut rejected_compaction = false;
         let mut transient_retry = false;
         let mut rejected_reasoning = false;
         let (accept, timeout) = match format {
@@ -2512,7 +2511,6 @@ impl Provider {
                     RequestFormat::Stream { keep_items, .. } => {
                         let mut output = self.read_stream_with_items(response, &mut emit, keep_items, &scope).await?;
                         output.rejected_reasoning = rejected_reasoning;
-                        output.rejected_compaction = rejected_compaction;
                         if compact.is_none() {
                             output.response_items.retain(|item| item["type"] != "compaction");
                         }
@@ -2528,12 +2526,9 @@ impl Provider {
                 Ok(failure) => failure,
                 Err(error) => ProviderFailure::new(FailureKind::Permanent, format!("{error:#}")),
             };
-            if compact.as_ref().is_some_and(|attempt| attempt.rejected(&failure)) {
-                // One retry with the readable input on this credential. A
-                // protocol retry cannot dispatch a tool.
-                compact = None;
-                rejected_compaction = true;
-                continue;
+            if let Some(attempt) = &compact {
+                // Only the turn has the budget and readable history needed for a retry.
+                attempt.check_rejection(&failure)?;
             }
             failure.cooldown_route = Some(cooldown_route);
             if !failure.committed {
@@ -2554,7 +2549,9 @@ impl Provider {
                     && failure.status == Some(reqwest::StatusCode::BAD_REQUEST)
                     && responses_reasoning::discard_rejected_items(&anyhow!("{}", failure.message), body)
                 {
-                    compact = None;
+                    if let Some(attempt) = compact.take() {
+                        attempt.discard_reasoning()?;
+                    }
                     self.discard_wire_continuation(body);
                     rejected_reasoning = true;
                     continue;
@@ -2682,7 +2679,6 @@ impl Provider {
                 Protocol::Responses => responses.finish(),
             }?;
             Ok(ProviderOutput {
-                rejected_compaction: false,
                 usage, calls, reasoning_summary, response_items, continuation,
                 rejected_reasoning: false, replay_route: None,
             })
@@ -2825,7 +2821,6 @@ pub(crate) struct ProviderOutput {
     pub calls: Vec<ToolCall>,
     pub reasoning_summary: String,
     response_items: Vec<Value>,
-    pub rejected_compaction: bool,
     pub rejected_reasoning: bool,
     pub replay_route: Option<String>,
 }

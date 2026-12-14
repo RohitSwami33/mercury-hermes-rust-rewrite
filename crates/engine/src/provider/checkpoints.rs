@@ -17,12 +17,32 @@ const MAX_THRESHOLD: usize = 200_000;
 
 /// The turn skipped local fitting because a checkpoint covered its prefix.
 /// Never send the original body if that checkpoint becomes unusable.
-#[derive(Debug)]
-pub(crate) struct RefitRequired;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RefitRequired {
+    CredentialChanged,
+    Rejected,
+}
+
+impl RefitRequired {
+    /// Only an uncommitted first attempt may restart the turn request.
+    pub(crate) fn pending<T>(
+        reply: &anyhow::Result<T>,
+        streamed: bool,
+        retried: bool,
+    ) -> Option<Self> {
+        let (Err(error), false, false) = (reply, streamed, retried) else {
+            return None;
+        };
+        error.downcast_ref::<Self>().copied()
+    }
+}
 
 impl std::fmt::Display for RefitRequired {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Checkpoint no longer matches the active credential")
+        f.write_str(match self {
+            Self::CredentialChanged => "Checkpoint no longer matches the active credential",
+            Self::Rejected => "Provider rejected subscription compaction",
+        })
     }
 }
 
@@ -65,7 +85,7 @@ impl Provider {
             let replayed = attempt.take().is_some_and(|attempt| attempt.replayed);
             self.discard_wire_continuation(body);
             if replayed {
-                return Err(RefitRequired);
+                return Err(RefitRequired::CredentialChanged);
             }
         }
         Ok(())
@@ -272,7 +292,21 @@ impl Attempt {
         self.scope == scope && credential.grant.as_deref() == Some(self.grant.as_str())
     }
 
-    pub(super) fn rejected(&self, failure: &ProviderFailure) -> bool {
+    pub(super) fn check_rejection(&self, failure: &ProviderFailure) -> Result<(), RefitRequired> {
+        if self.rejected(failure) {
+            return Err(RefitRequired::Rejected);
+        }
+        Ok(())
+    }
+
+    pub(super) fn discard_reasoning(&self) -> Result<(), RefitRequired> {
+        if self.replayed {
+            return Err(RefitRequired::Rejected);
+        }
+        Ok(())
+    }
+
+    fn rejected(&self, failure: &ProviderFailure) -> bool {
         if failure.committed || !matches!(failure.status.map(|s| s.as_u16()), Some(400 | 422)) {
             return false;
         }

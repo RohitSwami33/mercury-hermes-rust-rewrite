@@ -166,3 +166,131 @@ fn retry_or_opt_out_requires_readable_input_and_disables_server_compaction() {
         assert_eq!(prepare(&owner, &mut readable).is_some(), expected == Replay);
     }
 }
+
+#[test]
+fn only_the_first_unstreamed_checkpoint_failure_can_restart_a_request() {
+    use RefitRequired::{CredentialChanged, Rejected};
+    assert_eq!(
+        CredentialChanged.to_string(),
+        "Checkpoint no longer matches the active credential"
+    );
+    assert_eq!(
+        Rejected.to_string(),
+        "Provider rejected subscription compaction"
+    );
+    for reason in [Rejected, CredentialChanged] {
+        let reply: anyhow::Result<()> = Err(reason.into());
+        assert_eq!(RefitRequired::pending(&reply, false, false), Some(reason));
+        for (streamed, retried) in [(true, false), (false, true), (true, true)] {
+            assert_eq!(RefitRequired::pending(&reply, streamed, retried), None);
+        }
+    }
+    assert_eq!(RefitRequired::pending(&Ok(()), false, false), None);
+    let other: anyhow::Result<()> = Err(anyhow::anyhow!("unrelated"));
+    assert_eq!(RefitRequired::pending(&other, false, false), None);
+}
+
+pub(super) async fn rejected_replay_is_refitted_before_the_next_post(mut history: History) {
+    let budget = 8192;
+    let mut owner = provider("fixture-a");
+    owner.configure_compaction(true, budget);
+    let mut route = owner.continuation_route();
+    let root = tempfile::tempdir().unwrap();
+    let mut session = Session::open(root.path()).unwrap();
+    let entries = &mut history.turns[0].entries;
+    let Entry::Tool { result, .. } = &mut entries[1] else {
+        panic!()
+    };
+    *result = "long".repeat(48_000);
+    let Entry::Assistant { continuation, .. } = &mut entries[2] else {
+        panic!()
+    };
+    *continuation = responses_reasoning::capture(
+        route.as_deref().unwrap(),
+        vec![
+            item("covering-seal"),
+            json!({"type":"message","content":[{"type":"output_text","text":"It was noon."}]}),
+        ],
+    );
+    session.history = history;
+    let mut messages =
+        provider::conversation_messages(&session.history, root.path(), route.as_deref()).unwrap();
+    assert!(crate::context::estimate(&messages, &[]) > budget);
+    let mut raw = owner.stream_body(&messages, &[]).unwrap();
+    let attempt = prepare(&owner, &mut raw).unwrap();
+    assert!(attempt.replayed);
+
+    let log = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let seen = Arc::clone(&log);
+    let app = Router::new().route(
+        "/responses",
+        post(move |Json(body): Json<Value>| {
+            let seen = Arc::clone(&seen);
+            async move {
+                let mut requests = seen.lock().unwrap();
+                requests.push(body);
+                if requests.len() == 1 {
+                    (
+                        reqwest::StatusCode::BAD_REQUEST,
+                        Json(json!({"error":{"message":"unsupported context_management"}})),
+                    )
+                } else {
+                    (reqwest::StatusCode::OK, Json(json!({})))
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = format!("http://{}/responses", listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+    let request = owner.post(&local, &attempt.wire, "text/event-stream", "fixture-a");
+    let failure = Provider::send_request(request, true, owner.config.kind)
+        .await
+        .unwrap_err()
+        .downcast::<ProviderFailure>()
+        .unwrap();
+    let reply = attempt
+        .check_rejection(&failure)
+        .map_err(anyhow::Error::from);
+    let reason = RefitRequired::pending(&reply, false, false).unwrap();
+    assert_eq!(reason, RefitRequired::Rejected);
+    assert_eq!(RefitRequired::pending(&reply, false, true), None);
+    let (events, _rx) = async_channel::unbounded();
+    session
+        .refit_checkpoint(
+            reason,
+            &mut route,
+            1,
+            &mut owner,
+            &mut messages,
+            &[],
+            budget,
+            &events,
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(route.is_none());
+    assert!(!provider("fixture-a").can_replay_checkpoint(&session.history));
+    owner.configure_compaction(true, budget);
+    let mut body = owner.stream_body(&messages, &[]).unwrap();
+    assert!(prepare(&owner, &mut body).is_none());
+    let request = owner.post(&local, &body, "text/event-stream", "fixture-a");
+    Provider::send_request(request, true, owner.config.kind)
+        .await
+        .unwrap();
+    let requests = log.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0]["context_management"].is_array());
+    assert_eq!(requests[0]["input"][0], item("covering-seal"));
+    for sent in requests.iter() {
+        assert!(crate::context::estimate(sent["input"].as_array().unwrap(), &[]) <= budget);
+    }
+    let retry = &requests[1];
+    assert!(retry.get("context_management").is_none());
+    assert!(!retry.to_string().contains("encrypted_content"));
+    assert!(retry.to_string().contains("Next question"));
+    server.abort();
+}

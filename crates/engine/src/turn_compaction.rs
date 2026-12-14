@@ -50,17 +50,24 @@ impl TurnCompaction {
 impl Session {
     pub(super) async fn refit_checkpoint(
         &mut self,
+        reason: crate::provider::RefitRequired,
+        route: &mut Option<String>,
         index: usize,
-        provider: &Provider,
+        provider: &mut Provider,
         messages: &mut Vec<serde_json::Value>,
         tools: &[serde_json::Value],
         budget: usize,
         events: &async_channel::Sender<crate::Event>,
         defer: bool,
     ) -> anyhow::Result<()> {
+        if let crate::provider::RefitRequired::Rejected = reason {
+            provider.reject_compaction(&mut self.history, route.as_deref());
+        }
+        *route = None;
+        provider.configure_compaction(false, 0);
         crate::provider::clear_replay(messages);
         crate::context::shorten_tool_results(messages, tools, budget);
-        if crate::context::estimate(messages, tools) > budget {
+        if TurnCompaction::Local.needs_summary(crate::context::estimate(messages, tools), budget) {
             self.fit_model_messages(
                 index, provider, messages, tools, budget, None, events, defer,
             )
@@ -68,7 +75,7 @@ impl Session {
         }
         anyhow::ensure!(
             crate::context::estimate(messages, tools) <= budget,
-            "The readable turn exceeds the context budget after credential renewal"
+            "The readable turn exceeds the context budget after losing checkpoint replay"
         );
         Ok(())
     }
