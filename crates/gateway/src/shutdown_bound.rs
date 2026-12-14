@@ -201,6 +201,76 @@ mod tests {
     use super::*;
     use std::time::Instant;
 
+    use crate::{Config, Gateway, GatewayConfig, RunningGateway, lock};
+
+    async fn gateway_with_stalled_turn()
+    -> (tempfile::TempDir, RunningGateway, tokio::task::AbortHandle) {
+        let profile = tempfile::tempdir().unwrap();
+        let gateway = Gateway::start(GatewayConfig::new(profile.path(), Config::from_env()))
+            .await
+            .unwrap();
+        let shared = gateway.shared.clone();
+        let stalled = tokio::spawn(async move {
+            let _owner = shared;
+            std::future::pending::<()>().await;
+        });
+        let handle = stalled.abort_handle();
+        lock(&gateway.shared.turns).push(stalled);
+        (profile, gateway, handle)
+    }
+
+    #[tokio::test]
+    async fn stop_turns_consumes_finished_results_once_and_aborts_stalled_turns() {
+        let (_profile, gateway, stalled) = gateway_with_stalled_turn().await;
+        let finished = tokio::spawn(async {});
+        while !finished.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        lock(&gateway.shared.turns).insert(0, finished);
+        gateway.shared.stop_turns().await;
+        gateway.shutdown().await.unwrap();
+        assert!(stalled.is_finished());
+    }
+
+    #[tokio::test]
+    async fn shutdown_releases_profile_after_delayed_session_lock_and_stalled_turn() {
+        let (profile, gateway, stalled) = gateway_with_stalled_turn().await;
+        let shared = gateway.shared.clone();
+        let sessions = shared.sessions.lock().await;
+        let shutdown = tokio::spawn(gateway.shutdown());
+        shared.shutdown.cancelled().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(sessions);
+        drop(shared);
+        shutdown.await.unwrap().unwrap();
+        assert!(stalled.is_finished());
+        assert!(
+            crate::owner::try_profile_lock(profile.path())
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_stop_turns_while_waiting_for_sessions_aborts_owned_turns() {
+        let (_profile, gateway, stalled) = gateway_with_stalled_turn().await;
+        let sessions = gateway.shared.sessions.lock().await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), gateway.shared.stop_turns(),)
+                .await
+                .is_err()
+        );
+        drop(sessions);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !stalled.is_finished() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("cancelled supervisor left the turn running");
+        gateway.shutdown().await.unwrap();
+    }
+
     #[tokio::test]
     async fn shutdown_task_timeout_aborts_the_task() {
         let mut task = tokio::spawn(std::future::pending::<()>());

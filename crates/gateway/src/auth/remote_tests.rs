@@ -390,35 +390,56 @@ fn dashboard_token_file_must_be_owner_only() {
 }
 
 #[test]
-fn remote_requests_accept_password_derived_sessions() {
-    let auth = auth(true, Some(DEPLOYMENT_TOKEN));
-    let session = "native-session-token-0123456789";
-    lock(&auth.sign_ins).native.insert(
-        session.into(),
-        LoginSession {
-            identity: Identity {
-                provider: "basic",
-                user: "fixture".into(),
-                label: "fixture".into(),
-                expires_at: unix_seconds() + 3_600,
-                verified: None,
-                member: None,
+fn native_sessions_require_authorization_with_or_without_a_deployment_token() {
+    for deployment in [None, Some(DEPLOYMENT_TOKEN)] {
+        let auth = auth(true, deployment);
+        let session = "native-session-token-0123456789";
+        lock(&auth.sign_ins).native.insert(
+            session.into(),
+            LoginSession {
+                identity: Identity {
+                    provider: "basic",
+                    user: "fixture".into(),
+                    label: "fixture".into(),
+                    expires_at: unix_seconds() + 3_600,
+                    verified: None,
+                    member: None,
+                },
+                audience: Audience::Remote,
+                expires: Instant::now() + Duration::from_secs(3_600),
+                revoked: CancellationToken::new(),
             },
-            audience: Audience::Remote,
-            expires: Instant::now() + Duration::from_secs(3_600),
-            revoked: CancellationToken::new(),
-        },
-    );
-    let access = auth
-        .authorize(
-            LOCAL_TOKEN,
-            loopback(),
-            &headers("192.168.1.10:6969", Some(session)),
-            remote_peer(),
-        )
-        .expect("password-derived session authenticates a remote peer");
-    assert_eq!(access.audience, Audience::Remote);
-    assert_eq!(access.identity.provider, "basic");
+        );
+        let access = auth
+            .authorize(
+                LOCAL_TOKEN,
+                loopback(),
+                &headers("192.168.1.10:6969", Some(session)),
+                remote_peer(),
+            )
+            .expect("password-derived session authenticates a remote peer");
+        assert_eq!(access.audience, Audience::Remote);
+        assert_eq!(access.identity.provider, "basic");
+
+        let mut custom = headers("192.168.1.10:6969", None);
+        custom.insert("x-hermes-session-token", session.parse().unwrap());
+        assert_eq!(
+            status(auth.authorize(LOCAL_TOKEN, loopback(), &custom, remote_peer())),
+            StatusCode::UNAUTHORIZED
+        );
+        custom.insert(header::AUTHORIZATION, "Basic Zm9vOmJhcg==".parse().unwrap());
+        assert_eq!(
+            status(auth.authorize(LOCAL_TOKEN, loopback(), &custom, remote_peer())),
+            StatusCode::UNAUTHORIZED
+        );
+        if let Some(token) = deployment {
+            custom.insert("x-hermes-session-token", token.parse().unwrap());
+            assert!(
+                auth.authorize(LOCAL_TOKEN, loopback(), &custom, remote_peer())
+                    .is_ok()
+            );
+        }
+    }
 }
 
 #[test]

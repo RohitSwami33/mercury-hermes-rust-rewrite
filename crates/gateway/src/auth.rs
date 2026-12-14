@@ -686,30 +686,25 @@ impl Auth {
         if credentials == 1
             && let Some(token) = header_token(headers)
         {
-            if audience == Audience::Remote && self.deployment_token.is_some() {
-                if let Some(access) = self.deployment_access(token) {
-                    self.clear_token_attempts();
-                    return Ok(access);
-                }
-                if let Some(access) = self.native_session_access(token, audience) {
-                    self.require_session(&access.identity)?;
-                    return Ok(access);
-                }
-                if self.token_attempt() {
-                    return Err(error(
-                        StatusCode::TOO_MANY_REQUESTS,
-                        "Too many authentication attempts. Try again shortly.",
-                    ));
-                }
-                return Err(unauthorized());
+            let remote_deployment = audience == Audience::Remote && self.deployment_token.is_some();
+            if remote_deployment && let Some(access) = self.deployment_access(token) {
+                self.clear_token_attempts();
+                return Ok(access);
             }
-            if headers.contains_key(header::AUTHORIZATION)
-                && let Some(session) = lock(&self.sign_ins).native.get(token)
-                && session.audience == audience
-                && session.live()
+            // A proxy may supply Basic authorization alongside a deployment
+            // header. Only a bearer credential can carry a native session.
+            if headers.get(header::AUTHORIZATION)
+                .is_some_and(|value| value.as_bytes().starts_with(b"Bearer "))
+                && let Some(access) = self.native_session_access(token, audience)
             {
-                self.require_session(&session.identity)?;
-                return Ok(session.access());
+                self.require_session(&access.identity)?;
+                return Ok(access);
+            }
+            if remote_deployment && self.token_attempt() {
+                return Err(error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Too many authentication attempts. Try again shortly.",
+                ));
             }
         } else if credentials == 0
             && audience == Audience::Remote

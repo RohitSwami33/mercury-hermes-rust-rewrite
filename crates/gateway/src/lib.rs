@@ -1331,6 +1331,17 @@ impl Shared {
     }
 
     async fn stop_turns(&self) {
+        use futures_util::stream::{FuturesUnordered, StreamExt};
+        use tokio_util::task::AbortOnDropHandle;
+
+        // Take ownership before the first await, including contention on
+        // sessions. Reserve two seconds of the services budget for cleanup.
+        let turn_budget = SHUTDOWN_PHASE_TIMEOUT - Duration::from_secs(2);
+        let deadline = tokio::time::Instant::now() + turn_budget;
+        let mut tasks: FuturesUnordered<_> = std::mem::take(&mut *lock(&self.turns))
+            .into_iter()
+            .map(AbortOnDropHandle::new)
+            .collect();
         let mut delegations = Vec::new();
         for session in self.sessions.lock().await.values() {
             if let Some(cancel) = &lock(&session.view).cancel {
@@ -1342,52 +1353,20 @@ impl Shared {
             session.delegations.interrupt_all();
             delegations.push(session.delegations.clone());
         }
-        let mut tasks = std::mem::take(&mut *lock(&self.turns));
-        if !tasks.is_empty() {
-            use futures_util::future::FutureExt;
-            match tokio::time::timeout(
-                SHUTDOWN_PHASE_TIMEOUT,
-                futures_util::future::join_all(tasks.iter_mut()),
-            )
-            .await
-            {
-                Ok(results) => {
-                    for result in results {
-                        if let Err(error) = result {
-                            eprintln!(
-                                "gateway shutdown phase turns task failed: {error}"
-                            );
-                        }
-                    }
-                }
+        // Consume each completion once. Dropping the remaining handles on
+        // timeout or supervisor cancellation aborts every unfinished turn.
+        loop {
+            match tokio::time::timeout_at(deadline, tasks.next()).await {
+                Ok(Some(Ok(()))) => {}
+                Ok(Some(Err(error))) => eprintln!("gateway shutdown phase turns task failed: {error}"),
+                Ok(None) => break,
                 Err(_) => {
-                    for task in tasks.iter_mut() {
-                        if task.is_finished() {
-                            if let Some(Err(error)) = (&mut *task).now_or_never() {
-                                eprintln!(
-                                    "gateway shutdown phase turns task failed: {error}"
-                                );
-                            }
-                        } else {
-                            task.abort();
-                        }
-                    }
-                    // An aborted turn is dropped at its current await point.
-                    // Processes the turn itself spawned (shell capture,
-                    // cron scripts) are killed on drop, including their
-                    // process-group grandchildren. Plugin workers and MCP
-                    // stdio servers are runtime-owned: they survive the
-                    // abort and die at plugins close or process exit.
-                    // External effects already performed are not rolled
-                    // back. On next start a turn that was still `queued`
-                    // replays, while a turn that had `started` recovers
-                    // with receipt status `unknown`.
-                    eprintln!(
-                        "gateway shutdown phase turns did not finish within {SHUTDOWN_PHASE_TIMEOUT:?}; aborting unfinished turn tasks"
-                    );
+                    eprintln!("gateway shutdown phase turns timed out; aborting unfinished turn tasks");
+                    break;
                 }
             }
         }
+        drop(tasks);
         let delegation_items: Vec<(String, ShutdownFuture)> = delegations
             .into_iter()
             .enumerate()
