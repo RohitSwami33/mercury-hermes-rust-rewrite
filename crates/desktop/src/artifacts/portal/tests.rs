@@ -26,6 +26,52 @@ fn a_row_wears_its_extension_else_its_kind() {
 }
 
 #[test]
+fn the_lightbox_localizes_actions_and_source_but_keeps_the_chat_title() {
+    use crate::i18n::{Language, activate};
+    use crate::interaction_tests::element_texts;
+
+    let images = vec![item(Kind::Image, "first.png"), item(Kind::Image, "風景")];
+    let index = model::Index { artifacts: images, ..Default::default() };
+    let mut library = Artifacts { index: Some(index.into()), ..Default::default() };
+    let _ = update(&mut library, Msg::View("風景".into()));
+    assert!(lightbox(&library).is_none());
+    let _ = update(&mut library, Msg::Enlarge);
+    for (language, open, download, source) in [
+        (Language::Simplified, "打开聊天", "下载", "图片 · 来自“Chat” · "),
+        (Language::Traditional, "開啟聊天", "下載", "圖片 · 來自「Chat」 · "),
+    ] {
+        activate(Some(language));
+        let labels = element_texts(lightbox(&library).unwrap().map(crate::Message::Artifacts));
+        for expected in [open, download, "2 / 2"] {
+            assert!(labels.iter().any(|label| label == expected), "{expected} missing from {labels:?}");
+        }
+        assert!(labels.iter().any(|label| label.starts_with(source)), "{labels:?}");
+    }
+    let _ = update(&mut library, Msg::CloseLightbox);
+    assert!(lightbox(&library).is_none());
+}
+
+#[test]
+fn chinese_badges_keep_file_extensions_and_download_names_intact() {
+    use crate::i18n::{Language, activate};
+    let inline = item(Kind::Image, "data:image/webp;base64,AAAA");
+    for (language, file, link) in [
+        (Language::Simplified, "文件", "链接"),
+        (Language::Traditional, "檔案", "連結"),
+    ] {
+        activate(Some(language));
+        assert_eq!(type_badge(&item(Kind::File, "草稿")), file);
+        assert_eq!(type_badge(&item(Kind::Link, "https://example.com/a.pdf")), link);
+        assert_eq!(type_badge(&inline), "WEBP");
+        let saved = save_with(&inline, |_, name| {
+            assert_eq!(name, "image.webp");
+            Ok(None)
+        }).unwrap();
+        assert!(saved.is_none());
+    }
+}
+
+#[test]
 fn a_long_path_keeps_its_start_and_its_file_name_on_one_line() {
     assert_eq!(path_label("/tmp/a.md", 34), "/tmp/a.md");
     let long = path_label("/var/folders/xy/some/deeply/nested/output/folder/itinerary.md", 34);

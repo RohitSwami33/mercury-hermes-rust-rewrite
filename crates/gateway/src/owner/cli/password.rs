@@ -23,7 +23,12 @@ pub(super) async fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             "--username" => username = Some(args.next().context("--username requires a name")?),
             "--password-stdin" => stdin = true,
             "--help" | "-h" => {
-                println!("{HELP}");
+                let title = super::Language::detect().select(
+                    "",
+                    "通过重定向的标准输入设置登录密码。\n",
+                    "透過重新導向的標準輸入設定登入密碼。\n",
+                );
+                println!("{title}{HELP}");
                 return Ok(());
             }
             _ => bail!("Unknown password option. Usage: {HELP}"),

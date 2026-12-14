@@ -5,6 +5,7 @@
 //! file and an owner nonce, read the port from its HERMES_*_READY log line,
 //! then forward a local port to it with `ssh -L`. Chats then use the remote
 //! gateway path (remote.rs) over http://127.0.0.1:<local port>.
+use crate::i18n::tr;
 use super::connections::Ssh;
 use std::{io::Write, path::Path, process::{Child, Command, Stdio}, sync::{Arc, Mutex}, time::{Duration, Instant}};
 
@@ -38,7 +39,7 @@ pub(super) fn profile_flag(profile: &str) -> Result<String, String> {
     if name != "default" && (!mercury_library::profiles::valid_name(&name)
         || matches!(name.as_str(), "hermes" | "test" | "tmp" | "root" | "sudo"))
     {
-        return Err(format!("“{name}” is not a profile name. Use up to 64 letters, digits, - or _, starting with a letter or digit. Avoid reserved names."));
+        return Err(crate::tr_format!("“{name}” is not a profile name. Use up to 64 letters, digits, - or _, starting with a letter or digit. Avoid reserved names.", "「{name}」不是有效的配置文件名。请使用最多 64 个字母、数字、- 或 _，以字母或数字开头，避免使用保留名称。", "「{name}」不是有效的設定檔名稱。請使用最多 64 個字母、數字、- 或 _，以字母或數字開頭，避免使用保留名稱。"));
     }
     Ok(format!("-p {} ", quoted(&name)))
 }
@@ -67,8 +68,8 @@ fn getrandom(buf: &mut [u8]) {
 /// mode never prompts; the first host key is pinned (accept-new).
 fn base(ssh: &Ssh) -> Result<Command, String> {
     let host = ssh.host.trim();
-    if host.is_empty() { return Err("Enter an SSH host before connecting.".into()); }
-    if host.starts_with('-') || ssh.user.starts_with('-') || ssh.key.starts_with('-') { return Err("That host is not valid.".into()); }
+    if host.is_empty() { return Err(tr("Enter an SSH host before connecting.").into()); }
+    if host.starts_with('-') || ssh.user.starts_with('-') || ssh.key.starts_with('-') { return Err(tr("That host is not valid.").into()); }
     let mut command = Command::new("ssh");
     command.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=accept-new", "-o", "ServerAliveInterval=15"]);
     #[cfg(test)]
@@ -83,15 +84,15 @@ fn target(ssh: &Ssh) -> String {
 fn run(ssh: &Ssh, script: &str, stdin: Option<&str>) -> Result<String, String> {
     let mut command = base(ssh)?;
     command.arg("--").arg(target(ssh)).arg(script).stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(|_| "ssh is not available on this computer.".to_owned())?;
+    let mut child = command.spawn().map_err(|_| tr("ssh is not available on this computer.").to_owned())?;
     if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) { let _ = pipe.write_all(input.as_bytes()); }
     let output = child.wait_with_output().map_err(|e| e.to_string())?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
-        return Err(if stderr.contains("timed out") { "SSH connection timed out. The host may be unreachable or asleep.".into() }
-            else if stderr.contains("permission denied") { "The host refused this key. Check the user and identity file.".into() }
-            else if stderr.contains("could not resolve") { "That host name could not be found.".into() }
-            else { format!("The remote command failed: {}", String::from_utf8_lossy(&output.stderr).trim()) });
+        return Err(if stderr.contains("timed out") { tr("SSH connection timed out. The host may be unreachable or asleep.").into() }
+            else if stderr.contains("permission denied") { tr("The host refused this key. Check the user and identity file.").into() }
+            else if stderr.contains("could not resolve") { tr("That host name could not be found.").into() }
+            else { crate::tr_format!("The remote command failed: {}", "远程命令失败：{}", "遠端命令失敗：{}", String::from_utf8_lossy(&output.stderr).trim()) });
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
@@ -112,15 +113,15 @@ pub(super) fn ready_port(log: &str) -> Option<u16> {
 fn startup_port(log: &str, now: Instant, deadline: Instant) -> Result<Option<u16>, String> {
     if let Some(port) = ready_port(log) { return Ok(Some(port)); }
     if log.contains("MERCURY_SERVE_EXITED") {
-        let last = log.lines().rev().find(|l| !l.trim().is_empty() && !l.contains("MERCURY_SERVE_EXITED")).unwrap_or("no output");
-        return Err(format!("The remote agent exited before announcing its port: {last}"));
+        let last = log.lines().rev().find(|l| !l.trim().is_empty() && !l.contains("MERCURY_SERVE_EXITED")).unwrap_or(tr("no output"));
+        return Err(crate::tr_format!("The remote agent exited before announcing its port: {last}", "远程智能体在报告端口前已退出：{last}", "遠端代理程式在回報連接埠前已結束：{last}"));
     }
-    if now > deadline { return Err("Timed out waiting for the remote agent to announce its port (120s).".into()); }
+    if now > deadline { return Err(tr("Timed out waiting for the remote agent to announce its port (120s).").into()); }
     Ok(None)
 }
 
 fn check_pid(pid: &str) -> Result<(), String> {
-    if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) { return Err("The remote agent did not start.".into()); }
+    if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) { return Err(tr("The remote agent did not start.").into()); }
     Ok(())
 }
 
@@ -164,11 +165,11 @@ pub(super) fn connect(root: &Path, ssh: Ssh) -> Result<Tunnel, String> {
     let mut forward = base(&ssh)?;
     forward.args(["-N", "-o", "ExitOnForwardFailure=yes", "-L", &format!("127.0.0.1:{local}:127.0.0.1:{remote_port}"), "--", &target(&ssh)])
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    let child = forward.spawn().map_err(|_| "Could not start the SSH port forward.".to_owned())?;
+    let child = forward.spawn().map_err(|_| tr("Could not start the SSH port forward.").to_owned())?;
     if let Ok(mut slot) = guard.forward.lock() { *slot = Some(child); }
     let deadline = Instant::now() + Duration::from_secs(15);
     while std::net::TcpStream::connect(("127.0.0.1", local)).is_err() {
-        if Instant::now() > deadline { return Err("The SSH port forward did not come up.".into()); }
+        if Instant::now() > deadline { return Err(tr("The SSH port forward did not come up.").into()); }
         std::thread::sleep(Duration::from_millis(200));
     }
     let host = ssh.host.clone();

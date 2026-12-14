@@ -9,7 +9,7 @@ mod password;
 use super::{default_dir, discover, migration::existing_dir, serve_control, transport};
 use crate::{Gateway, GatewayConfig, GatewayHost, TlsConfig};
 use anyhow::{Context, Result, bail, ensure};
-use mercury_engine::Config;
+use mercury_engine::{Config, language::Language};
 use std::{
     fs::{self, OpenOptions},
     io::Write,
@@ -31,6 +31,75 @@ pub fn dispatch_role() -> Option<i32> {
         return Some(mercury_engine::herdr::dispatch_role().unwrap_or(0));
     }
     mercury_engine::herdr::dispatch_role()
+}
+
+fn help(language: Language) -> String {
+    [
+        language.select("Mercury gateway", "Mercury 网关", "Mercury 閘道"),
+        "\n\n",
+        language.select("Usage: ", "用法：", "用法："),
+        "mercury-gateway [--host 127.0.0.1] [--port 8765] [--data-dir PATH] [--token-file PATH] [--allow-remote --tls-cert PATH --tls-key PATH] [--hosted-rooms]
+       mercury-gateway client --url URL [--token TOKEN] [--token-file PATH] [--tls-ca PATH | --accept-cert] [--method NAME] [--params JSON]\n\n",
+        language.select("Provider: ", "提供商：", "供應商："),
+        "MERCURY_BASE_URL, MERCURY_MODEL, MERCURY_API_KEY\n",
+        language.select(
+            "Set MERCURY_PROVIDER_KIND=cliproxyapi for a CLIProxyAPI endpoint. Optional settings use MERCURY_CLIPROXYAPI_SETTINGS JSON.",
+            "使用 CLIProxyAPI 端点时，请设置 MERCURY_PROVIDER_KIND=cliproxyapi。可选设置通过 MERCURY_CLIPROXYAPI_SETTINGS 传入 JSON。",
+            "使用 CLIProxyAPI 端點時，請設定 MERCURY_PROVIDER_KIND=cliproxyapi。可選設定透過 MERCURY_CLIPROXYAPI_SETTINGS 傳入 JSON。",
+        ),
+        "\n",
+        language.select(
+            "Authentication: MERCURY_GATEWAY_SERVER_TOKEN or a private generated token file",
+            "身份验证：MERCURY_GATEWAY_SERVER_TOKEN 或自动生成的私有令牌文件",
+            "身分驗證：MERCURY_GATEWAY_SERVER_TOKEN 或自動產生的私人權杖檔案",
+        ),
+        "\n",
+        language.select(
+            "Remote mode: --allow-remote requires a non-loopback --host, --tls-cert, --tls-key, and MERCURY_DASHBOARD_SESSION_TOKEN or dashboard basic auth",
+            "远程模式：使用 --allow-remote 时需设置非回环地址 --host、--tls-cert 和 --tls-key，并使用 MERCURY_DASHBOARD_SESSION_TOKEN 或控制面板的基本身份验证。",
+            "遠端模式：使用 --allow-remote 時需設定非迴路位址 --host、--tls-cert 和 --tls-key，並使用 MERCURY_DASHBOARD_SESSION_TOKEN 或控制台的基本身分驗證。",
+        ),
+        "\n",
+        language.select(
+            "Client token: MERCURY_DASHBOARD_SESSION_TOKEN or MERCURY_GATEWAY_TOKEN",
+            "客户端令牌：MERCURY_DASHBOARD_SESSION_TOKEN 或 MERCURY_GATEWAY_TOKEN",
+            "用戶端權杖：MERCURY_DASHBOARD_SESSION_TOKEN 或 MERCURY_GATEWAY_TOKEN",
+        ),
+        "\n",
+        language.select("Hosted rooms require --hosted-rooms.", "托管聊天室需要 --hosted-rooms。", "託管聊天室需要 --hosted-rooms。"),
+        "\n",
+        language.select("Supports a documented subset of the upstream legacy and ", "支持文档列出的部分上游旧版协议和 ", "支援文件列出的部分上游舊版協定和 "),
+        "hermes-gateway-v1 WebSocket",
+        language.select(" protocols.", " 协议。", " 協定。"),
+        "\n",
+        language.select("Use rpc.discover for the supported method list.", "使用 rpc.discover 查看支持的方法。", "使用 rpc.discover 查看支援的方法。"),
+        "\n",
+        language.select("Use ", "审核托管技能：", "檢閱受管理的技能："),
+        "mercury-gateway gateway skills --help",
+        language.select(" for managed skill reviews.", "", ""),
+        "\n",
+        language.select("Use ", "无界面 Telegram：", "無介面 Telegram："),
+        "mercury-gateway gateway telegram --help",
+        language.select(" for headless Telegram.", "", ""),
+        "\n",
+        language.select("Use ", "对外服务登录：", "對外服務登入："),
+        "mercury-gateway gateway password --help",
+        language.select(" for published sign-in.", "", ""),
+        "\n",
+        language.select(
+            "Use mercury-gateway gateway status for private readiness and mercury-gateway gateway drain to settle work before restart. Ctrl-C or SIGTERM shuts down immediately.",
+            "使用 mercury-gateway gateway status 检查本地就绪状态，使用 mercury-gateway gateway drain 在重启前完成在途任务。按 Ctrl-C 或发送 SIGTERM 将立即关闭网关。",
+            "使用 mercury-gateway gateway status 檢查本機就緒狀態，使用 mercury-gateway gateway drain 在重新啟動前完成進行中的工作。按 Ctrl-C 或傳送 SIGTERM 會立即關閉閘道。",
+        ),
+        "\n\n",
+        language.select("Use ", "终端聊天：", "終端機聊天："),
+        "mercury-gateway [gateway] chat --help",
+        language.select(" for terminal chat.", "", ""),
+        "\n",
+        language.select("Use ", "网关管理：", "閘道管理："),
+        "mercury-gateway [gateway] admin --help",
+        language.select(" for owner administration.", "", ""),
+    ].concat()
 }
 
 pub async fn serve(
@@ -122,12 +191,7 @@ pub async fn serve(
                 ))
             }
             "--help" | "-h" => {
-                println!(
-                    "Mercury gateway\n\nUsage: mercury-gateway [--host 127.0.0.1] [--port 8765] [--data-dir PATH] [--token-file PATH] [--allow-remote --tls-cert PATH --tls-key PATH] [--hosted-rooms]\n       mercury-gateway client --url URL [--token TOKEN] [--token-file PATH] [--tls-ca PATH | --accept-cert] [--method NAME] [--params JSON]\n\nProvider: MERCURY_BASE_URL, MERCURY_MODEL, MERCURY_API_KEY\nSet MERCURY_PROVIDER_KIND=cliproxyapi for a CLIProxyAPI endpoint. Optional settings use MERCURY_CLIPROXYAPI_SETTINGS JSON.\nAuthentication: MERCURY_GATEWAY_SERVER_TOKEN or a private generated token file\nRemote mode: --allow-remote requires a non-loopback --host, --tls-cert, --tls-key, and MERCURY_DASHBOARD_SESSION_TOKEN or dashboard basic auth\nClient token: MERCURY_DASHBOARD_SESSION_TOKEN or MERCURY_GATEWAY_TOKEN\nHosted rooms require --hosted-rooms.\nSupports a documented subset of the upstream legacy and hermes-gateway-v1 WebSocket protocols.\nUse rpc.discover for the supported method list.\nUse mercury-gateway gateway skills --help for managed skill reviews.\nUse mercury-gateway gateway telegram --help for headless Telegram.\nUse mercury-gateway gateway password --help for published sign-in.\nUse mercury-gateway gateway status for private readiness and mercury-gateway gateway drain to settle work before restart. Ctrl-C or SIGTERM shuts down immediately."
-                );
-                println!(
-                    "\nUse mercury-gateway [gateway] chat --help for terminal chat.\nUse mercury-gateway [gateway] admin --help for owner administration."
-                );
+                println!("{}", help(Language::detect()));
                 return Ok(());
             }
             _ => bail!("Unknown option: {arg}. Use --help"),
@@ -218,7 +282,12 @@ async fn control(command: &str, mut args: impl Iterator<Item = String>) -> Resul
             }
             "--help" | "-h" => {
                 let options = if drain { " [--grace-seconds 0-60]" } else { "" };
-                println!("mercury-gateway gateway {command} [--data-dir PATH]{options}");
+                let title = if drain {
+                    Language::detect().select("", "等待当前任务完成后停止网关。\n", "等待目前工作完成後停止閘道。\n")
+                } else {
+                    Language::detect().select("", "查看网关就绪状态。\n", "檢視閘道就緒狀態。\n")
+                };
+                println!("{title}mercury-gateway gateway {command} [--data-dir PATH]{options}");
                 return Ok(());
             }
             _ => bail!("Unknown {command} option {arg}. Use --help"),
@@ -228,7 +297,7 @@ async fn control(command: &str, mut args: impl Iterator<Item = String>) -> Resul
     let owner = discover(&root).await?.context("No gateway owns this profile")?;
     if drain {
         owner.drain(grace).await?;
-        println!("Gateway stopped and released the profile");
+        println!("{}", Language::detect().select("Gateway stopped and released the profile", "网关已停止，配置已释放。", "閘道已停止，設定檔已釋出。"));
     } else {
         println!("{}", serde_json::to_string_pretty(&owner.readiness().await?)?);
     }
@@ -258,7 +327,8 @@ async fn serve_host(
             )),
             "--hosted-rooms" => hosted_rooms = true,
             "--help" | "-h" => {
-                println!("mercury-gateway gateway host [--host 127.0.0.1] [--port 8765] [--hosted-rooms] --profile PATH [--profile PATH ...]");
+                let title = Language::detect().select("", "托管一个或多个配置。\n", "託管一或多個設定檔。\n");
+                println!("{title}mercury-gateway gateway host [--host 127.0.0.1] [--port 8765] [--hosted-rooms] --profile PATH [--profile PATH ...]");
                 return Ok(());
             }
             _ => bail!("Unknown host option {arg}. Use --help"),
@@ -354,5 +424,32 @@ fn read_or_create_token(path: &Path) -> Result<String> {
             Ok(token)
         }
         Err(error) => Err(error).context("Could not inspect token file"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chinese_help_preserves_command_syntax_and_protocol_names() {
+        for (language, gateway, client, chat, session) in [
+            (Language::English, "Mercury gateway", "gateway client", "Target: ", "Inspect one session"),
+            (Language::Simplified, "Mercury 网关", "网关客户端", "目标：", "查看会话"),
+            (Language::Traditional, "Mercury 閘道", "閘道用戶端", "目標：", "檢視工作階段"),
+        ] {
+            for (page, prose, syntax) in [
+                (help(language), gateway, "mercury-gateway [--host 127.0.0.1]"),
+                (client::help(language), client, "--params JSON"),
+                (chat::help(language), chat, "--session ID --respond PROMPT_ID --generation N --choice once|deny"),
+                (admin::help(language), session, "sessions get --params JSON"),
+            ] {
+                assert!(page.contains(prose), "{language:?}: {prose}");
+                assert!(page.contains(syntax), "{language:?}: {syntax}");
+            }
+            assert!(help(language).contains("rpc.discover"));
+            assert!(chat::help(language).contains("replay_epoch"));
+            assert!(admin::help(language).contains("session_id"));
+        }
     }
 }

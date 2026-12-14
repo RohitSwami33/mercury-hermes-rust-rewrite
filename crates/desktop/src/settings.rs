@@ -4,6 +4,7 @@
 //! app/overlays/overlay-{view,split-layout,breadcrumb-header}.tsx,
 //! components/onboarding/{providers,flow}.tsx and i18n/en{,_onboarding}.ts.
 //! Tabler outline icon paths are from tabler/tabler-icons (MIT).
+use crate::i18n::tr;
 use crate::appearance::text;
 use super::{Mercury, Message, Screen, ui};
 use iced::{
@@ -39,29 +40,29 @@ pub(super) fn imports(app: &Mercury) -> Element<'_, Message> {
 pub(super) fn page(app: &Mercury, view: View, compact: bool) -> (&'static str, Element<'_, Message>) {
     match view {
         View::Models => (
-            "Model",
+            tr("Model"),
             settings_content(column![
                 super::models::model_rows(app, compact),
                 super::models::fallbacks::view(app),
             ].spacing(16).into()),
         ),
-        View::About=>("About",about(app)),
-        View::Billing=>("Billing",super::billing::view(app)),
-        View::Vault=>("Credential Vault",super::vault::view(app)),
-        View::Voice=>("Voice",super::voice::view(app)),
-        View::Notifications=>("Notifications",super::notifications::view(app)),
-        View::Gateways=>("Gateways",super::connections::view(app)),
-        View::Teams=>("Teams",super::teams::view(app)),
-        View::Backup=>("Backup",super::backup::view(app)),
-        View::Appearance=>("Appearance",super::appearance::view(app)),
-        View::Shortcuts=>("Keyboard Shortcuts",super::shortcuts::view(app)),
+        View::About=>(tr("About"),about(app)),
+        View::Billing=>(tr("Billing"),super::billing::view(app)),
+        View::Vault=>(tr("Credential Vault"),super::vault::view(app)),
+        View::Voice=>(tr("Voice"),super::voice::view(app)),
+        View::Notifications=>(tr("Notifications"),super::notifications::view(app)),
+        View::Gateways=>(tr("Gateways"),super::connections::view(app)),
+        View::Teams=>(tr("Teams"),super::teams::view(app)),
+        View::Backup=>(tr("Backup"),super::backup::view(app)),
+        View::Appearance=>(tr("Appearance"),super::appearance::view(app)),
+        View::Shortcuts=>(tr("Keyboard Shortcuts"),super::shortcuts::view(app)),
         page @ (View::Chat|View::Workspace|View::Safety|View::Memory|View::Advanced|View::Sessions) =>{
-            let title=match page{View::Chat=>"Chat",View::Workspace=>"Workspace",View::Safety=>"Safety",View::Memory=>"Memory & Context",View::Advanced=>"Advanced",_=>"Sessions"};
+            let title=match page{View::Chat=>tr("Chat"),View::Workspace=>tr("Workspace"),View::Safety=>tr("Safety"),View::Memory=>tr("Memory & Context"),View::Advanced=>tr("Advanced"),_=>tr("Sessions")};
             (title, super::profile_settings::view(app,page))
         }
-        View::Accounts => ("Accounts", accounts(app)),
-        View::ApiKeys => ("API keys", api_keys(app)),
-        View::CustomEndpoints => ("Custom Endpoints", endpoints(app)),
+        View::Accounts => (tr("Accounts"), accounts(app)),
+        View::ApiKeys => (tr("API keys"), api_keys(app)),
+        View::CustomEndpoints => (tr("Custom Endpoints"), endpoints(app)),
     }
 }
 
@@ -103,9 +104,9 @@ fn shell(app: &Mercury, width: f32, importing: bool) -> Element<'_, Message> {
     };
     let nav_button: Element<'_, Message> = if compact {
         let (glyph, label) = if show_navigation {
-            ("arrow-left", "Back")
+            ("arrow-left", tr("Back"))
         } else {
-            ("layout-sidebar-left", "Settings")
+            ("layout-sidebar-left", tr("Settings"))
         };
         button(
             row![
@@ -131,7 +132,7 @@ fn shell(app: &Mercury, width: f32, importing: bool) -> Element<'_, Message> {
     } else {
         let (title, content) = if importing {
             (
-                "Import",
+                tr("Import"),
                 app.imports
                     .view(app.project.as_ref(), app.running)
                     .map(Message::Import),
@@ -188,19 +189,46 @@ fn shell(app: &Mercury, width: f32, importing: bool) -> Element<'_, Message> {
         .into()
 }
 
+#[cfg(test)]
+#[test]
+fn import_is_visible_under_sessions_and_searchable_from_other_settings() {
+    use crate::i18n::{Language, activate};
+    use crate::interaction_tests::{element_texts, isolated_ui_test};
+    isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        for (language, label) in [(Language::Simplified, "导入"), (Language::Traditional, "匯入")] {
+            activate(Some(language));
+            for (view, importing, search, visible) in [
+                (View::Appearance, false, "", false),
+                (View::Sessions, false, "", true),
+                (View::Appearance, true, "", true),
+                (View::Appearance, false, label, true),
+                (View::Appearance, false, "import", true),
+                (View::Sessions, false, "unrelated", false),
+            ] {
+                app.settings_query = search.into();
+                let labels = element_texts(navigation(&app, view, importing));
+                assert_eq!(labels.iter().any(|s| s == label), visible, "{view:?} {search}");
+            }
+        }
+    });
+}
+
 fn navigation<'a>(app: &'a Mercury, view: View, importing: bool) -> Element<'a, Message> {
     let p = ui::palette(app.dark);
     let query = app.settings_query.trim().to_lowercase();
     let visible = |label: &str| query.is_empty() || label.to_lowercase().contains(&query);
     let mut nav = column![].spacing(4);
     let push = |nav: iced::widget::Column<'a, Message>, glyph: &'static str, name: &'static str, keywords: &str, active: bool, nested: bool, message: Message| {
-        if visible(&format!("{name} {keywords}")) { nav.push(nav_item(glyph, name, active, nested, message, app.dark)) } else { nav }
+        if [name, keywords, tr(name), tr(keywords)].into_iter().any(visible) {
+            nav.push(nav_item(glyph, tr(name), active, nested, message, app.dark))
+        } else { nav }
     };
     // Section order of SECTIONS + navGroups in settings/index.tsx.
     nav = push(nav, "cpu", "Model", "models provider", !importing && view == View::Models, false, Message::SettingsView(View::Models));
     for (page, name, glyph, keywords) in [
         (View::Chat, "Chat", "comment", "behavior personality timezone"),
-        (View::Appearance, "Appearance", "palette", "display color light dark system theme typeface backdrop font size zoom reopen"),
+        (View::Appearance, "Appearance", "palette", "display color light dark system theme typeface backdrop font size zoom reopen language"),
         (View::Workspace, "Workspace", "folder", "files projects working directory"),
         (View::Safety, "Safety", "shield", "approval timeout permissions"),
         (View::Memory, "Memory & Context", "brain", "memory provider Reliquary Markdown notes external MCP user profile character limit"),
@@ -222,20 +250,20 @@ fn navigation<'a>(app: &'a Mercury, view: View, importing: bool) -> Element<'a, 
     nav = push(nav, "account", "Teams", "members roles permissions audit", !importing && view == View::Teams, false, Message::SettingsView(View::Teams));
     nav = push(nav, "keyboard", "Keyboard Shortcuts", "keybinds hotkeys", !importing && view == View::Shortcuts, false, Message::SettingsView(View::Shortcuts));
     nav = push(nav, "archive", "Sessions", "archived import", !importing && view == View::Sessions, false, Message::SettingsView(View::Sessions));
-    if importing || view == View::Sessions || query.contains("import") {
+    if importing || view == View::Sessions || !query.is_empty() {
         nav = push(nav, "archive", "Import", "sessions", importing, true, Message::Navigate(Screen::Import));
     }
     nav = push(nav, "archive", "Backup", "export restore data transfer", !importing && view == View::Backup, false, Message::SettingsView(View::Backup));
     nav = push(nav, "info", "About", "version updates", !importing && view == View::About, false, Message::SettingsView(View::About));
     let search = row![
         icon("search", 14.0, p.muted),
-        text_input("Search settings...", &app.settings_query).id(SEARCH_INPUT).on_input(Message::SettingsSearch).size(13).padding([6, 0])
+        text_input(tr("Search settings..."), &app.settings_query).id(SEARCH_INPUT).on_input(Message::SettingsSearch).size(13).padding([6, 0])
             .style(move |theme, status| { let mut style = text_input::default(theme, status); style.background = Color::TRANSPARENT.into();
                 style.border.width = 0.0; style.value = p.foreground; style.placeholder = p.muted; style }),
     ].spacing(8).align_y(Alignment::Center);
     // Title 30px in and down, rows on the 20px inset, 56px from the title row.
     let head = column![
-        container(text("Settings").size(30).font(super::appearance::DISPLAY_FONT).line_height(1.2)).padding(Padding { left: 10.0, ..Padding::ZERO }),
+        container(text(tr("Settings")).size(30).font(super::appearance::DISPLAY_FONT).line_height(1.2)).padding(Padding { left: 10.0, ..Padding::ZERO }),
         container(search).padding([0, 12]),
     ].spacing(14);
     let nav = scrollable(nav).height(Fill).direction(scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(3).scroller_width(3).margin(0)))
@@ -252,16 +280,16 @@ fn accounts(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark);
     let connected = app.portal_connected;
     let mut content = column![
-        row![section_heading("key", "Connect an account", app.dark), Space::new().width(Fill), button(text("Have an API key instead?").size(12)).on_press(Message::SettingsView(View::ApiKeys)).style(button::text)].align_y(Alignment::Center),
-        text("Sign in with a subscription — no API key to copy. Mercury runs the browser sign-in for you, right here in the app.").size(12).color(p.muted).line_height(1.5),
+        row![section_heading("key", tr("Connect an account"), app.dark), Space::new().width(Fill), button(text(tr("Have an API key instead?")).size(12)).on_press(Message::SettingsView(View::ApiKeys)).style(button::text)].align_y(Alignment::Center),
+        text(tr("Sign in with a subscription — no API key to copy. Mercury runs the browser sign-in for you, right here in the app.")).size(12).color(p.muted).line_height(1.5),
         Space::new().height(1),
     ].spacing(10);
     if let Some(banner)=&app.banner{content=content.push(text(banner.text.as_str()).size(13).color(if banner.error{Color::from_rgb8(192,71,72)}else{p.muted}));}
     let badge = container(
         text(if connected {
-            "✓ Connected"
+            tr("✓ Connected")
         } else {
-            "RECOMMENDED"
+            tr("RECOMMENDED")
         })
         .size(if connected { 11 } else { 10 })
         .font(semibold())
@@ -296,7 +324,7 @@ fn accounts(app: &Mercury) -> Element<'_, Message> {
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
-                text("One subscription, 300+ frontier models — the recommended way to run Mercury")
+                text(tr("One subscription, 300+ frontier models — the recommended way to run Mercury"))
                     .size(12)
                     .color(p.muted)
                     .line_height(1.5),
@@ -345,9 +373,9 @@ fn accounts(app: &Mercury) -> Element<'_, Message> {
     content = content.push(featured);
     if let Some(login) = &app.portal_login {
         content = content.push(Space::new().height(15));
-        content = content.push(text("Sign in with Nous Portal").size(14).font(semibold()));
+        content = content.push(text(tr("Sign in with Nous Portal")).size(14).font(semibold()));
         content = content.push(
-            text("We opened Nous Portal in your browser. Enter this code there:")
+            text(tr("We opened Nous Portal in your browser. Enter this code there:"))
                 .size(13)
                 .color(p.muted),
         );
@@ -384,14 +412,14 @@ fn accounts(app: &Mercury) -> Element<'_, Message> {
         );
         content = content.push(
             row![
-                button(text("Re-open verification page").size(12))
+                button(text(tr("Re-open verification page")).size(12))
                     .on_press(Message::Link(login.verification_url.clone()))
                     .style(button::text),
                 Space::new().width(Fill),
-                text("Waiting for you to authorize...")
+                text(tr("Waiting for you to authorize..."))
                     .size(12)
                     .color(p.muted),
-                button(text("Cancel").size(12))
+                button(text(tr("Cancel")).size(12))
                     .on_press(Message::PortalCancel)
                     .style(button::text),
             ]
@@ -400,21 +428,21 @@ fn accounts(app: &Mercury) -> Element<'_, Message> {
         );
     } else if app.portal_starting {
         content = content.push(
-            text("Starting sign-in for Nous Portal...")
+            text(tr("Starting sign-in for Nous Portal..."))
                 .size(13)
                 .color(p.muted),
         );
     } else if connected && app.is_portal() {
         content = content.push(Space::new().height(12));
-        content = content.push(text("Nous Portal connected").size(14).font(semibold()));
-        content = content.push(text("Default model").size(12).color(p.muted));
+        content = content.push(text(tr("Nous Portal connected")).size(14).font(semibold()));
+        content = content.push(text(tr("Default model")).size(12).color(p.muted));
         content = content.push(text(&app.config.model).size(14).font(Font::MONOSPACE));
         content = content.push(
             row![
-                button(text("Change").size(12))
+                button(text(tr("Change")).size(12))
                     .on_press(Message::SettingsView(View::Models))
                     .style(button::text),
-                button(text("Begin").size(13))
+                button(text(tr("Begin")).size(13))
                     .on_press(Message::SaveProvider)
                     .padding([7, 16])
             ]
@@ -424,7 +452,7 @@ fn accounts(app: &Mercury) -> Element<'_, Message> {
     content = content.push(Space::new().height(10));
     content = content.push(super::accounts::view(app));
     if connected {
-        content=content.push(button(text(if app.models.disconnecting {"Disconnecting…"} else {"Disconnect Nous Portal"}).size(12)).on_press_maybe((!app.running && !app.models.disconnecting).then_some(Message::Models(super::models::Action::Disconnect))).padding([7,10]).style(button::text));
+        content=content.push(button(text(if app.models.disconnecting {tr("Disconnecting…")} else {tr("Disconnect Nous Portal")}).size(12)).on_press_maybe((!app.running && !app.models.disconnecting).then_some(Message::Models(super::models::Action::Disconnect))).padding([7,10]).style(button::text));
     }
     if let Some(error)=&app.models.error {content=content.push(text(error).size(12).color(p.muted));}
     settings_content(content.into())
@@ -433,48 +461,48 @@ fn accounts(app: &Mercury) -> Element<'_, Message> {
 fn api_keys(app: &Mercury) -> Element<'_, Message> {
     use super::models::{Action, Preset};
     let p=ui::palette(app.dark);
-    let mut content=column![section_heading("key","API keys",app.dark)].spacing(12);
+    let mut content=column![section_heading("key",tr("API keys"),app.dark)].spacing(12);
     for preset in [Preset::OpenRouter,Preset::OpenAi,Preset::Anthropic,Preset::OpenCodeGo,Preset::CommandCode] {
-        content=content.push(button(row![text(preset.name()).size(14).font(semibold()),Space::new().width(Fill),icon("chevron",16.0,p.muted)].spacing(10)).on_press_maybe((!app.running).then_some(Message::Models(Action::Preset(preset)))).padding([10,12]).width(Fill).style(button::text));
+        content=content.push(button(row![text(tr(preset.name())).size(14).font(semibold()),Space::new().width(Fill),icon("chevron",16.0,p.muted)].spacing(10)).on_press_maybe((!app.running).then_some(Message::Models(Action::Preset(preset)))).padding([10,12]).width(Fill).style(button::text));
     }
     content=content.push(super::models::endpoint_rows(app));
     if !app.is_portal() {
-        let mut key=text_input("Paste API key",&app.config.api_key).id(PROVIDER_API_KEY_INPUT).secure(true).padding(9).size(13);
-        let mut model=text_input("Model ID",&app.config.model).id(PROVIDER_MODEL_INPUT).padding(9).size(13);
-        let mut name=text_input("Endpoint name",&app.models.endpoint_name).id(PROVIDER_ENDPOINT_NAME_INPUT).padding(9).size(13);
+        let mut key=text_input(tr("Paste API key"),&app.config.api_key).id(PROVIDER_API_KEY_INPUT).secure(true).padding(9).size(13);
+        let mut model=text_input(tr("Model ID"),&app.config.model).id(PROVIDER_MODEL_INPUT).padding(9).size(13);
+        let mut name=text_input(tr("Endpoint name"),&app.models.endpoint_name).id(PROVIDER_ENDPOINT_NAME_INPUT).padding(9).size(13);
         if !app.running {key=key.on_input(Message::ApiKey);model=model.on_input(Message::Model);name=name.on_input(|value|Message::Models(Action::Name(value)));}
         content=content.push(Space::new().height(8)).push(text(super::models::provider_label(app)).size(14).font(semibold())).push(name).push(key).push(model)
-            .push(text("Saved privately for this endpoint. Changing the endpoint never forwards this key to another host.").size(12).color(p.muted))
-            .push(row![button(text("Discover models").size(12)).on_press_maybe((!app.running && !app.models.loading).then_some(Message::Models(Action::Refresh))).padding([7,10]).style(button::secondary),
-                button(text("Choose model").size(12)).on_press_maybe((!app.running).then_some(Message::Models(Action::Open))).padding([7,10]).style(button::secondary),Space::new().width(Fill),
-                button(text("Save").size(13)).on_press_maybe((!app.running).then_some(Message::Models(Action::ApplyProvider(false)))).padding([7,14])].spacing(8));
+            .push(text(tr("Saved privately for this endpoint. Changing the endpoint never forwards this key to another host.")).size(12).color(p.muted))
+            .push(row![button(text(tr("Discover models")).size(12)).on_press_maybe((!app.running && !app.models.loading).then_some(Message::Models(Action::Refresh))).padding([7,10]).style(button::secondary),
+                button(text(tr("Choose model")).size(12)).on_press_maybe((!app.running).then_some(Message::Models(Action::Open))).padding([7,10]).style(button::secondary),Space::new().width(Fill),
+                button(text(tr("Save")).size(13)).on_press_maybe((!app.running).then_some(Message::Models(Action::ApplyProvider(false)))).padding([7,14])].spacing(8));
     }
     if let Some(error)=&app.models.error {content=content.push(text(error).size(12).color(p.muted));}
-    if app.models.loading {content=content.push(text("Loading models…").size(12).color(p.muted));}
+    if app.models.loading {content=content.push(text(tr("Loading models…")).size(12).color(p.muted));}
     settings_content(content.into())
 }
 
 fn endpoint_heading(kind: mercury_engine::ProviderKind) -> &'static str {
     if kind == mercury_engine::ProviderKind::CliProxyApi {
-        "CLIProxyAPI endpoint"
+        tr("CLIProxyAPI endpoint")
     } else if kind == mercury_engine::ProviderKind::OpenCodeGo {
-        "OpenCode Go endpoint"
+        tr("OpenCode Go endpoint")
     } else if kind.is_commandcode() {
-        "Command Code endpoint"
+        tr("Command Code endpoint")
     } else {
-        "Local / custom endpoint"
+        tr("Local / custom endpoint")
     }
 }
 
 fn endpoint_description(kind: mercury_engine::ProviderKind) -> &'static str {
     if kind == mercury_engine::ProviderKind::CliProxyApi {
-        "Enter the proxy URL and its client API key, then discover its models."
+        tr("Enter the proxy URL and its client API key, then discover its models.")
     } else if kind == mercury_engine::ProviderKind::OpenCodeGo {
-        "OpenCode Go uses Bearer auth and a stable session header. Paste your key, then discover models."
+        tr("OpenCode Go uses Bearer auth and a stable session header. Paste your key, then discover models.")
     } else if kind.is_commandcode() {
-        "Paste your Command Code API key, then discover models. Zero Data Retention is on by default; billing is in Command Code Studio."
+        tr("Paste your Command Code API key, then discover models. Zero Data Retention is on by default; billing is in Command Code Studio.")
     } else {
-        "Point Mercury at an OpenAI-compatible endpoint (vLLM, llama.cpp, Ollama) or a native Anthropic Messages endpoint."
+        tr("Point Mercury at an OpenAI-compatible endpoint (vLLM, llama.cpp, Ollama) or a native Anthropic Messages endpoint.")
     }
 }
 
@@ -484,9 +512,9 @@ fn endpoints(app: &Mercury) -> Element<'_, Message> {
     use super::models::{Action,Preset};
     let p=ui::palette(app.dark);
     let mut endpoint=text_input("https://example.com/v1",&app.config.base_url).id(PROVIDER_BASE_URL_INPUT).padding(9).size(13);
-    let mut model=text_input("Model ID",&app.config.model).id(PROVIDER_MODEL_INPUT).padding(9).size(13);
-    let mut key=text_input("API key (optional)",&app.config.api_key).id(PROVIDER_API_KEY_INPUT).secure(true).padding(9).size(13);
-    let mut name=text_input("Endpoint name",&app.models.endpoint_name).id(PROVIDER_ENDPOINT_NAME_INPUT).padding(9).size(13);
+    let mut model=text_input(tr("Model ID"),&app.config.model).id(PROVIDER_MODEL_INPUT).padding(9).size(13);
+    let mut key=text_input(tr("API key (optional)"),&app.config.api_key).id(PROVIDER_API_KEY_INPUT).secure(true).padding(9).size(13);
+    let mut name=text_input(tr("Endpoint name"),&app.models.endpoint_name).id(PROVIDER_ENDPOINT_NAME_INPUT).padding(9).size(13);
     if endpoint_inputs_editable(app.running) {endpoint=endpoint.on_input(Message::BaseUrl);model=model.on_input(Message::Model);key=key.on_input(Message::ApiKey);name=name.on_input(|value|Message::Models(Action::Name(value)));}
     let heading = endpoint_heading(app.config.kind);
     let description = endpoint_description(app.config.kind);
@@ -494,13 +522,13 @@ fn endpoints(app: &Mercury) -> Element<'_, Message> {
         text(description).size(12).color(p.muted),
         super::models::endpoint_rows(app),
         row![
-            button(text("Add local endpoint").size(12)).on_press_maybe((!app.running).then_some(Message::Models(Action::Preset(Preset::Local)))).padding([6,10]).style(button::secondary),
-            button(text("Add CLIProxyAPI endpoint").size(12)).on_press_maybe((!app.running).then_some(Message::Models(Action::Preset(Preset::CliProxyApi)))).padding([6,10]).style(button::secondary),
+            button(text(tr("Add local endpoint")).size(12)).on_press_maybe((!app.running).then_some(Message::Models(Action::Preset(Preset::Local)))).padding([6,10]).style(button::secondary),
+            button(text(tr("Add CLIProxyAPI endpoint")).size(12)).on_press_maybe((!app.running).then_some(Message::Models(Action::Preset(Preset::CliProxyApi)))).padding([6,10]).style(button::secondary),
         ].spacing(8),
-        Space::new().height(8),text("Name").size(12),name,text("Base URL").size(12),endpoint,text("Model").size(12),model,text("API key").size(12),key,
-        row![button(text("Discover models").size(12)).on_press_maybe((!app.running && !app.models.loading).then_some(Message::Models(Action::Refresh))).padding([7,10]).style(button::secondary),
-            button(text("Choose model").size(12)).on_press_maybe((!app.running).then_some(Message::Models(Action::Open))).padding([7,10]).style(button::secondary),Space::new().width(Fill),
-            button(text("Save").size(13)).on_press_maybe((!app.running).then_some(Message::Models(Action::SaveEndpoint))).padding([7,14])].spacing(8),
+        Space::new().height(8),text(tr("Name")).size(12),name,text(tr("Base URL")).size(12),endpoint,text(tr("Model")).size(12),model,text(tr("API key")).size(12),key,
+        row![button(text(tr("Discover models")).size(12)).on_press_maybe((!app.running && !app.models.loading).then_some(Message::Models(Action::Refresh))).padding([7,10]).style(button::secondary),
+            button(text(tr("Choose model")).size(12)).on_press_maybe((!app.running).then_some(Message::Models(Action::Open))).padding([7,10]).style(button::secondary),Space::new().width(Fill),
+            button(text(tr("Save")).size(13)).on_press_maybe((!app.running).then_some(Message::Models(Action::SaveEndpoint))).padding([7,14])].spacing(8),
     ].spacing(12);
     if app.config.kind == mercury_engine::ProviderKind::CliProxyApi {
         content = content.push(super::models::cliproxyapi::view(app));
@@ -701,7 +729,7 @@ fn about(app:&Mercury)->Element<'_,Message>{
     let brand=iced::widget::image(ui::static_image(include_bytes!("../../../assets/icon.png").as_slice()))
         .width(Length::Fixed(64.0)).height(Length::Fixed(64.0));
     let hero=column![brand,
-        column![text("Mercury").size(18).font(ui::medium()),text(format!("Version {version} · Native (Rust)")).size(12).color(p.muted)].spacing(4).align_x(Alignment::Center)]
+        column![text("Mercury").size(18).font(ui::medium()),text(crate::tr_format!("Version {version} · Native (Rust)", "版本 {version} · 原生（Rust）", "版本 {version} · 原生（Rust）")).size(12).color(p.muted)].spacing(4).align_x(Alignment::Center)]
         .spacing(12).align_x(Alignment::Center).width(Fill).padding(Padding{top:24.0,bottom:8.0,..Padding::ZERO});
     let card=|content:Element<'static,Message>|container(content).padding([12,12]).width(Fill)
         // The card surface every other settings page uses, so text and links keep their contrast.
@@ -710,13 +738,13 @@ fn about(app:&Mercury)->Element<'_,Message>{
     let state=&app.updates;
     let act=|action|Message::Updates(action);
     let mut buttons=row![].spacing(8);
-    if state.update.is_some()&&state.saved.is_none() {buttons=buttons.push(button(text("Download update").size(12)).padding([5,10]).on_press_maybe((!state.busy).then(||act(super::updates::Action::Download))));}
-    if state.saved.is_some() {buttons=buttons.push(button(text(if cfg!(target_os="linux") {"Show in folder"} else {"Quit and install"}).size(12)).padding([5,10]).on_press_maybe((!state.busy).then(||act(super::updates::Action::Install))));}
-    buttons=buttons.push(button(text(if state.busy {"Working…"} else {"Check for updates"}).size(12)).padding([5,10]).style(ui::quiet_button).on_press_maybe((!state.busy).then(||act(super::updates::Action::Check))))
-        .push(button(text("Release notes").size(12)).padding([5,10]).style(ui::quiet_button).on_press(Message::Link(super::updates::RELEASES.into())));
+    if state.update.is_some()&&state.saved.is_none() {buttons=buttons.push(button(text(tr("Download update")).size(12)).padding([5,10]).on_press_maybe((!state.busy).then(||act(super::updates::Action::Download))));}
+    if state.saved.is_some() {buttons=buttons.push(button(text(if cfg!(target_os="linux") {tr("Show in folder")} else {tr("Quit and install")}).size(12)).padding([5,10]).on_press_maybe((!state.busy).then(||act(super::updates::Action::Install))));}
+    buttons=buttons.push(button(text(if state.busy {tr("Working…")} else {tr("Check for updates")}).size(12)).padding([5,10]).style(ui::quiet_button).on_press_maybe((!state.busy).then(||act(super::updates::Action::Check))))
+        .push(button(text(tr("Release notes")).size(12)).padding([5,10]).style(ui::quiet_button).on_press(Message::Link(super::updates::RELEASES.into())));
     let updates=card(column![
-        row![text(state.note.clone().unwrap_or_else(||"Check GitHub for a newer Mercury release.".into())).size(13).width(Fill),buttons].spacing(12).align_y(Alignment::Center),
-        iced::widget::checkbox(state.at_startup).label("Check when Mercury starts").on_toggle(move|on|act(super::updates::Action::AtStartup(on))).size(14).text_size(12),
+        row![text(state.note.clone().unwrap_or_else(||tr("Check GitHub for a newer Mercury release.").into())).size(13).width(Fill),buttons].spacing(12).align_y(Alignment::Center),
+        iced::widget::checkbox(state.at_startup).label(tr("Check when Mercury starts")).on_toggle(move|on|act(super::updates::Action::AtStartup(on))).size(14).text_size(12),
     ].spacing(10).into());
     let row_item=|label:&'static str,value:Element<'static,Message>|row![text(label).size(13).color(p.muted),Space::new().width(Fill),value].spacing(16).align_y(Alignment::Center);
     let plain=|value:String|->Element<'static,Message>{text(value).size(13).into()};
@@ -724,32 +752,32 @@ fn about(app:&Mercury)->Element<'_,Message>{
         let repo=super::updates::RELEASES.trim_end_matches("/releases");
         button(text(revision[..revision.len().min(14)].to_owned()).size(12).font(iced::Font::MONOSPACE).color(p.accent))
             .padding(0).style(ui::quiet_button).on_press(Message::Link(format!("{repo}/commit/{revision}"))).into()
-    } else { plain("Unavailable".into()) };
-    let revision=revision.unwrap_or("Unavailable");
+    } else { plain(tr("Unavailable").into()) };
+    let revision=revision.unwrap_or(tr("Unavailable"));
     let mut details=column![
-        row_item("Version",plain(format!("v{version}"))),
-        row_item("Commit",commit),
-        row_item("Distribution",plain(if cfg!(target_os="macos"){"Desktop app (macOS)".into()}else{"Desktop app".into()})),
-        row_item("Runtime",plain("Embedded runtime (Rust)".into())),
-        row_item("Platform",plain(format!("{} · {}",std::env::consts::OS,std::env::consts::ARCH))),
+        row_item(tr("Version"),plain(format!("v{version}"))),
+        row_item(tr("Commit"),commit),
+        row_item(tr("Distribution"),plain(if cfg!(target_os="macos"){tr("Desktop app (macOS)").into()}else{tr("Desktop app").into()})),
+        row_item(tr("Runtime"),plain(tr("Embedded runtime (Rust)").into())),
+        row_item(tr("Platform"),plain(format!("{} · {}",std::env::consts::OS,std::env::consts::ARCH))),
     ].spacing(8);
     let mut copy=format!("Mercury v{version} (native Rust)\nCommit {revision}\n{} / {}",std::env::consts::OS,std::env::consts::ARCH);
     if let Some(library)=&app.library{
         let folder=library.root().display().to_string();
         copy.push_str(&format!("\nData {folder}"));
-        details=details.push(row_item("Data folder",text(folder).size(12).color(p.muted).into()));
+        details=details.push(row_item(tr("Data folder"),text(folder).size(12).color(p.muted).into()));
     }
     let body=column![
         hero,
         column![
-            heading("Updates","refresh"),updates,
-            heading("Machines","cpu"),card(super::machine_versions::view(app)),
-            row![heading("Version details","info"),Space::new().width(Fill),
-                button(row![icon("copy",13.0,p.muted),text("Copy").size(12)].spacing(5).align_y(Alignment::Center)).padding([4,8]).style(ui::quiet_button).on_press(Message::Copy(copy))].align_y(Alignment::Center),
+            heading(tr("Updates"),"refresh"),updates,
+            heading(tr("Machines"),"cpu"),card(super::machine_versions::view(app)),
+            row![heading(tr("Version details"),"info"),Space::new().width(Fill),
+                button(row![icon("copy",13.0,p.muted),text(tr("Copy")).size(12)].spacing(5).align_y(Alignment::Center)).padding([4,8]).style(ui::quiet_button).on_press(Message::Copy(copy))].align_y(Alignment::Center),
             card(details.into()),
-            heading("Usage stats","graph-line"),
-            card(row![column![text("Share usage stats").size(13).font(ui::medium()),
-                text("Once a day: a random ID, your OS, the app version and that Mercury was used. Never chats or files.").size(12).color(p.muted)].spacing(3).width(Fill),
+            heading(tr("Usage stats"),"graph-line"),
+            card(row![column![text(tr("Share usage stats")).size(13).font(ui::medium()),
+                text(tr("Once a day: a random ID, your OS, the app version and that Mercury was used. Never chats or files.")).size(12).color(p.muted)].spacing(3).width(Fill),
                 switch(app.usage_stats.sharing(),|on|Message::UsageStats(super::usage_stats::Action::Toggle(on)),app.dark)].spacing(12).align_y(Alignment::Center).into()),
         ].spacing(12).max_width(672),
     ].spacing(16).align_x(Alignment::Center).width(Fill);

@@ -1,6 +1,7 @@
 //! Settings > Backup, adapted from stock 0284ce17 backup-settings.tsx.
 //! Native snapshots have an explicit, narrower scope than stock whole-home
 //! backups and Cloud transfer. No cloud login or service request is made here.
+use crate::i18n::tr;
 use crate::{Mercury, Message, appearance::text, ui};
 use mercury_library::{
     Library, NativeBackupPlan, NativeBackupSummary, NativeRestoreReport, inspect_native_backup,
@@ -81,7 +82,7 @@ impl State {
                             crate::picker::save(title, &name)
                         })
                             .await
-                            .map_err(|_| "Could not open the backup save panel".to_owned())
+                            .map_err(|_| tr("Could not open the backup save panel").to_owned())
                             .and_then(|result| result)
                     },
                     Action::ExportChosen,
@@ -90,9 +91,9 @@ impl State {
             Action::BrowseSource if !self.busy => {
                 return Task::perform(
                     async {
-                        tokio::task::spawn_blocking(|| crate::picker::choose("Select a native Mercury backup to inspect", false))
+                        tokio::task::spawn_blocking(|| crate::picker::choose(tr("Select a native Mercury backup to inspect"), false))
                             .await
-                            .map_err(|_| "Could not open the backup file picker".to_owned())
+                            .map_err(|_| tr("Could not open the backup file picker").to_owned())
                             .and_then(|result| result)
                     },
                     Action::SourceChosen,
@@ -101,7 +102,7 @@ impl State {
             Action::ExportChosen(result) => match result {
                 Ok(Some(path)) => match path.to_str() {
                     Some(path) => self.export_path = path.into(),
-                    None => self.error = Some("Choose a path with a UTF-8 filename".into()),
+                    None => self.error = Some(tr("Choose a path with a UTF-8 filename").into()),
                 },
                 Ok(None) => {}
                 Err(error) => self.error = Some(error),
@@ -112,21 +113,21 @@ impl State {
                         self.source_path = path.into();
                         self.plan = None;
                     }
-                    None => self.error = Some("Choose a path with a UTF-8 filename".into()),
+                    None => self.error = Some(tr("Choose a path with a UTF-8 filename").into()),
                 },
                 Ok(None) => {}
                 Err(error) => self.error = Some(error),
             },
             Action::Export if !self.busy => {
                 if running {
-                    self.error=Some("Stop the current response and scheduled runs before making a native backup.".into());
+                    self.error=Some(tr("Stop the current response and scheduled runs before making a native backup.").into());
                     return Task::none();
                 }
                 if self.export_path.trim().is_empty() {
                     return self.update(Action::BrowseExport, library, running);
                 }
                 let Some(library) = library else {
-                    self.error = Some("Native profile is unavailable".into());
+                    self.error = Some(tr("Native profile is unavailable").into());
                     return Task::none();
                 };
                 let path = PathBuf::from(self.export_path.trim());
@@ -139,7 +140,7 @@ impl State {
                                 .map_err(|error| format!("{error:#}"))
                         })
                         .await
-                        .map_err(|_| "The backup did not finish".to_owned())
+                        .map_err(|_| tr("The backup did not finish").to_owned())
                         .and_then(|result| result)
                     },
                     Action::Exported,
@@ -149,8 +150,8 @@ impl State {
                 self.busy = false;
                 match result {
                     Ok(summary) => {
-                        self.result = Some(format!(
-                            "Saved {} conversations and {} files to {}.",
+                        self.result = Some(crate::tr_format!(
+                            "Saved {} conversations and {} files to {}.", "已将 {} 条对话和 {} 个文件保存到 {}。", "已將 {} 條對話和 {} 個檔案儲存到 {}。",
                             summary.sessions, summary.files, self.export_path
                         ))
                     }
@@ -172,7 +173,7 @@ impl State {
                                 .map_err(|error| format!("{error:#}"))
                         })
                         .await
-                        .map_err(|_| "Could not inspect native backup".to_owned())
+                        .map_err(|_| tr("Could not inspect native backup").to_owned())
                         .and_then(|result| result)
                     },
                     Action::Inspected,
@@ -188,13 +189,13 @@ impl State {
             Action::Import if !self.busy => {
                 if running {
                     self.error = Some(
-                        "Stop the current response and scheduled runs before importing a backup."
+                        tr("Stop the current response and scheduled runs before importing a backup.")
                             .into(),
                     );
                     return Task::none();
                 }
                 let (Some(library), Some(plan)) = (library, self.plan.clone()) else {
-                    self.error = Some("Inspect a native backup first".into());
+                    self.error = Some(tr("Inspect a native backup first").into());
                     return Task::none();
                 };
                 self.begin("Importing backup…");
@@ -206,7 +207,7 @@ impl State {
                                 .map_err(|error| format!("{error:#}"))
                         })
                         .await
-                        .map_err(|_| "Could not import native backup".to_owned())
+                        .map_err(|_| tr("Could not import native backup").to_owned())
                         .and_then(|result| result)
                     },
                     Action::Imported,
@@ -217,8 +218,8 @@ impl State {
                 match result {
                     Ok(report) => {
                         self.plan = None;
-                        self.result = Some(format!(
-                            "Imported {} conversations as new copies. Recovery files: {}. Your current chat and workspace selection were retained.",
+                        self.result = Some(crate::tr_format!(
+                            "Imported {} conversations as new copies. Recovery files: {}. Your current chat and workspace selection were retained.", "已将 {} 条对话作为新副本导入。恢复文件位于 {}。当前聊天和工作区选择均已保留。", "已將 {} 條對話作為新複本匯入。還原檔案位於 {}。目前聊天和工作區選取均已保留。",
                             report.sessions,
                             report.recovery_directory.display()
                         ));
@@ -243,21 +244,21 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark);
     let running = app.running;
     let mut content=column![
-        heading("archive","Back up this agent",app.dark),
-        row![text("Save the native profile to one private file. Includes conversations, attachment snapshots, imported-history copies, saved drafts, project metadata, and recovery copies of native settings, memory and schedules.").size(12).color(p.muted).width(Fill),
-            button(text(if state.busy&&state.operation=="Backing up…"{"Backing up…"}else{"Back up"}).size(12)).on_press_maybe((!state.busy&&!running).then_some(Message::Backup(Action::Export))).padding([7,12]).style(button::secondary)
+        heading("archive",tr("Back up this agent"),app.dark),
+        row![text(tr("Save the native profile to one private file. Includes conversations, attachment snapshots, imported-history copies, saved drafts, project metadata, and recovery copies of native settings, memory and schedules.")).size(12).color(p.muted).width(Fill),
+            button(text(if state.busy&&state.operation=="Backing up…"{tr("Backing up…")}else{tr("Back up")}).size(12)).on_press_maybe((!state.busy&&!running).then_some(Message::Backup(Action::Export))).padding([7,12]).style(button::secondary)
         ].spacing(16).align_y(Alignment::Start),
-        text("Destination").size(12),
-        row![text_input("Choose a new .mercury-native.json file",&state.export_path).on_input(|path|Message::Backup(Action::ExportPath(path))).padding(8).size(12),
-            button(text("Browse…").size(12)).on_press_maybe((!state.busy).then_some(Message::Backup(Action::BrowseExport))).padding([7,10]).style(button::secondary)
+        text(tr("Destination")).size(12),
+        row![text_input(tr("Choose a new .mercury-native.json file"),&state.export_path).on_input(|path|Message::Backup(Action::ExportPath(path))).padding(8).size(12),
+            button(text(tr("Browse…")).size(12)).on_press_maybe((!state.busy).then_some(Message::Backup(Action::BrowseExport))).padding([7,10]).style(button::secondary)
         ].spacing(8),
-        text("Saved provider keys, Nous logins, Telegram credentials/inbox and workspace files are excluded. Conversation and recovery content can contain private information; the archive is not encrypted. Existing destination files are retained.").size(12).color(p.muted),
+        text(tr("Saved provider keys, Nous logins, Telegram credentials/inbox and workspace files are excluded. Conversation and recovery content can contain private information; the archive is not encrypted. Existing destination files are retained.")).size(12).color(p.muted),
         Space::new().height(14),
-        heading("folder-opened","Import a native backup",app.dark),
-        text("Inspect the file, then add conversations as new copies. Existing sessions, credentials and settings stay in place. Imported conversations use new empty workspaces; reselect a project manually when needed. Settings, memory, schedule definitions and queued prompts are kept as recovery files and never activated.").size(12).color(p.muted),
-        row![text_input("Select a native backup (.json)",&state.source_path).on_input(|path|Message::Backup(Action::SourcePath(path))).padding(8).size(12),
-            button(text("Browse…").size(12)).on_press_maybe((!state.busy).then_some(Message::Backup(Action::BrowseSource))).padding([7,10]).style(button::secondary),
-            button(text("Inspect").size(12)).on_press_maybe((!state.busy).then_some(Message::Backup(Action::Inspect))).padding([7,10]).style(button::secondary)
+        heading("folder-opened",tr("Import a native backup"),app.dark),
+        text(tr("Inspect the file, then add conversations as new copies. Existing sessions, credentials and settings stay in place. Imported conversations use new empty workspaces; reselect a project manually when needed. Settings, memory, schedule definitions and queued prompts are kept as recovery files and never activated.")).size(12).color(p.muted),
+        row![text_input(tr("Select a native backup (.json)"),&state.source_path).on_input(|path|Message::Backup(Action::SourcePath(path))).padding(8).size(12),
+            button(text(tr("Browse…")).size(12)).on_press_maybe((!state.busy).then_some(Message::Backup(Action::BrowseSource))).padding([7,10]).style(button::secondary),
+            button(text(tr("Inspect")).size(12)).on_press_maybe((!state.busy).then_some(Message::Backup(Action::Inspect))).padding([7,10]).style(button::secondary)
         ].spacing(8),
     ].spacing(12);
     if let Some(plan) = &state.plan {
@@ -265,16 +266,16 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
         content = content.push(
             row![
                 column![
-                    text(format!(
-                        "{} conversations · {} files · {:.1} MiB",
+                    text(crate::tr_format!(
+                        "{} conversations · {} files · {:.1} MiB", "{} 条对话 · {} 个文件 · {:.1} MiB", "{} 條對話 · {} 個檔案 · {:.1} MiB",
                         summary.sessions,
                         summary.files,
                         summary.content_bytes as f64 / (1024.0 * 1024.0)
                     ))
                     .size(13)
                     .font(semibold()),
-                    text(format!(
-                        "Created {} · {} project references",
+                    text(crate::tr_format!(
+                        "Created {} · {} project references", "创建于 {} · 引用了 {} 个项目", "建立於 {} · 參照了 {} 個專案",
                         summary.created_at, summary.projects
                     ))
                     .size(12)
@@ -282,7 +283,7 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
                 ]
                 .spacing(4)
                 .width(Fill),
-                button(text("Import copies").size(12))
+                button(text(tr("Import copies")).size(12))
                     .on_press_maybe(
                         (!state.busy && !running).then_some(Message::Backup(Action::Import))
                     )
@@ -293,7 +294,7 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
         );
     }
     if state.busy {
-        content = content.push(text(state.operation).size(12).color(p.muted));
+        content = content.push(text(tr(state.operation)).size(12).color(p.muted));
     }
     if let Some(error) = &state.error {
         content = content.push(
@@ -305,7 +306,7 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     if let Some(result) = &state.result {
         content = content.push(text(result).size(12).color(p.muted));
     }
-    content=content.push(Space::new().height(12)).push(text("Native archive v1 (.mercury-native.json). This covers the files listed above; it is distinct from the upstream whole-profile backup and Hermes Cloud transfer formats.").size(11).color(p.muted));
+    content=content.push(Space::new().height(12)).push(text(tr("Native archive v1 (.mercury-native.json). This covers the files listed above; it is distinct from the upstream whole-profile backup and Hermes Cloud transfer formats.")).size(11).color(p.muted));
     scrollable(
         container(content)
             .padding(Padding {
@@ -338,8 +339,8 @@ fn semibold() -> Font {
 
 fn backup_destination(date: Option<chrono::NaiveDate>) -> (&'static str, String) {
     match date {
-        Some(date) => ("Save a native Mercury profile backup to a new file", format!("mercury-{date}.mercury-native.json")),
-        None => ("Back up Mercury", "Mercury.mercury-native.json".into()),
+        Some(date) => (tr("Save a native Mercury profile backup to a new file"), format!("mercury-{date}.mercury-native.json")),
+        None => (tr("Back up Mercury"), "Mercury.mercury-native.json".into()),
     }
 }
 

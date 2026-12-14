@@ -105,7 +105,7 @@ fn a_machine_that_named_no_version_reads_unknown() {
         let shown = readings(&app);
         assert_eq!(
             (shown[1].version.as_str(), shown[1].note.as_str()),
-            ("Version unknown", "The machine did not answer.")
+            ("Version unknown", "The gateway did not answer within 8 seconds.")
         );
     });
 }

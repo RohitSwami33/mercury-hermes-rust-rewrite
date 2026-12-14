@@ -10,17 +10,20 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const HELP: &str = "Headless Telegram for a native profile
-
-mercury-gateway gateway telegram configure [--data-dir PATH] --bot-token-file PATH --allow-id ID [--allow-id ID ...] [--tools --operator-id ID ... | --cpa-operator-id ID ...]
+const HELP: &str = "mercury-gateway gateway telegram configure [--data-dir PATH] --bot-token-file PATH --allow-id ID [--allow-id ID ...] [--tools --operator-id ID ... | --cpa-operator-id ID ...]
 mercury-gateway gateway telegram status [--data-dir PATH]
 mercury-gateway gateway telegram resolve-delivery [--data-dir PATH] --bot-id ID --update-id ID --attempt N --resolution delivered|discard
 mercury-gateway gateway telegram resolve-execution [--data-dir PATH] --bot-id ID --update-id ID";
 
+fn print_help() {
+    let title = super::Language::detect().select("Headless Telegram for a native profile", "为本地配置管理无界面 Telegram", "為本機設定檔管理無介面 Telegram");
+    println!("{title}\n\n{HELP}");
+}
+
 pub(super) async fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let command = args.next().unwrap_or_else(|| "--help".to_owned());
     if matches!(command.as_str(), "--help" | "-h") {
-        println!("{HELP}");
+        print_help();
         return Ok(());
     }
     ensure!(
@@ -42,7 +45,7 @@ pub(super) async fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut resolution = None;
     while let Some(option) = args.next() {
         if matches!(option.as_str(), "--help" | "-h") {
-            println!("{HELP}");
+            print_help();
             return Ok(());
         }
         if command == "configure" && option == "--tools" {

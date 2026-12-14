@@ -10,6 +10,7 @@
 //! edited or removed row drops the old answer, and a slower probe never overwrites a newer one.
 use super::{Mercury, Message, connections::Mode, remote, ui, updates};
 use crate::appearance::text;
+use crate::i18n::{tr, tr_format};
 use crate::gateway_registry::Gateway;
 use iced::{
     Alignment, Element, Fill, Task,
@@ -228,14 +229,20 @@ fn app_reading(app: &Mercury, local: Option<&Gateway>, window: bool) -> Reading 
     let version = format!("v{}", updates::current());
     let state = &app.updates;
     let note = match &state.update {
-        Some(update) => format!("Update available (v{} → v{})", updates::current(), update.version),
+        Some(update) => tr_format!(
+            "Update available (v{} → v{})",
+            "有可用更新（v{} → v{}）",
+            "有可用更新（v{} → v{}）",
+            updates::current(),
+            update.version
+        ),
         // Only a check that finished cleanly may call this build current.
-        None if state.checked && !state.busy => "Up to date".to_owned(),
+        None if state.checked && !state.busy => tr("Up to date").to_owned(),
         None => String::new(),
     };
     Reading {
-        label: local.map_or_else(|| "This app".to_owned(), |row| row.label.clone()),
-        target: local.map_or_else(|| "This computer".to_owned(), Gateway::target),
+        label: local.map_or_else(|| tr("This app").to_owned(), |row| row.label.clone()),
+        target: local.map_or_else(|| tr("This computer").to_owned(), Gateway::target),
         version,
         note,
         app: true,
@@ -246,9 +253,12 @@ fn app_reading(app: &Mercury, local: Option<&Gateway>, window: bool) -> Reading 
 fn machine_reading(app: &Mercury, row: &Gateway) -> Reading {
     let (version, note) = match app.machine_versions.version(row) {
         Some(Version::Known(found)) => (format!("v{found}"), String::new()),
-        Some(Version::Asking) => ("Checking…".to_owned(), String::new()),
-        Some(Version::Unknown) => ("Version unknown".to_owned(), "The machine did not answer.".to_owned()),
-        None => ("Version unknown".to_owned(), "Not connected.".to_owned()),
+        Some(Version::Asking) => (tr("Checking…").to_owned(), String::new()),
+        Some(Version::Unknown) => (
+            tr("Version unknown").to_owned(),
+            tr("The gateway did not answer within 8 seconds.").to_owned(),
+        ),
+        None => (tr("Version unknown").to_owned(), tr("Not connected.").to_owned()),
     };
     Reading {
         label: row.label.clone(),
@@ -281,10 +291,10 @@ pub(super) fn view(app: &Mercury) -> Element<'static, Message> {
     for reading in readings(app) {
         let mut label = row![text(reading.label).size(13)].spacing(6).align_y(Alignment::Center);
         if reading.app {
-            label = label.push(text("This app").size(11).color(p.muted));
+            label = label.push(text(tr("This app")).size(11).color(p.muted));
         }
         if reading.window {
-            label = label.push(text("This window").size(11).color(p.muted));
+            label = label.push(text(tr("This window")).size(11).color(p.muted));
         }
         let mut right = column![text(reading.version).size(12)].spacing(2).align_x(Alignment::End);
         if !reading.note.is_empty() {
@@ -301,11 +311,11 @@ pub(super) fn view(app: &Mercury) -> Element<'static, Message> {
     }
     body = body.push(
         row![
-            text("Mercury asks a gateway for its version only while it is already connected, so a machine that is asleep or offline reads unknown. Only this app updates itself from here.")
+            text(tr("Mercury asks a gateway for its version only while it is already connected, so a machine that is asleep or offline reads unknown. Only this app updates itself from here."))
                 .size(11)
                 .color(p.muted)
                 .width(Fill),
-            button(text("Check again").size(11))
+            button(text(tr("Check again")).size(11))
                 .style(ui::quiet_button)
                 .padding([4, 8])
                 .on_press(Message::MachineVersions(Action::Refresh)),
