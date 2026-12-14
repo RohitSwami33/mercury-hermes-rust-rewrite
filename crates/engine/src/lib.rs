@@ -888,7 +888,7 @@ impl Session {
                 prompt_snapshot::add_tools(&mut live, "notes", memory_spec.iter().cloned());
             }
             if self.processes.is_some() && self.settings.terminal_tools {
-                prompt_snapshot::add_tools(&mut live, "processes", processes::specs());
+                prompt_snapshot::add_tools(&mut live, "processes", processes::specs(self.settings.checkpoints_enabled));
             }
             #[cfg(feature = "warlock")]
             if let Some(turn) = &warlock {
@@ -1013,6 +1013,7 @@ impl Session {
         // pinned catalog and bind Warlock's live definitions for this turn.
         #[cfg(feature = "warlock")]
         let snapshot = native_warlock::refresh_catalog(snapshot, &live, &provider.failed_credentials());
+        let snapshot = refresh_pinned_terminal(snapshot, &live);
         let with_plugin_prompt = |base: &str| {
             let mut system = base.to_owned();
             if !snapshot.plugin_prompt.is_empty() {
@@ -1624,6 +1625,61 @@ fn pinned_tool_is_current(
         "delegate" => live_spec.is_some(),
         _ => live_spec == Some(spec),
     }
+}
+
+fn refresh_pinned_terminal(
+    mut snapshot: history::PromptSnapshot,
+    live: &history::PromptSnapshot,
+) -> history::PromptSnapshot {
+    if snapshot.owners.get("terminal").map(String::as_str) == Some("processes")
+        && live.owners.get("terminal").map(String::as_str) == Some("processes")
+        && let Some(live_spec) = live.tools.iter().find(|spec| spec["function"]["name"] == "terminal")
+        && let Some(pinned) = snapshot.tools.iter_mut().find(|spec| spec["function"]["name"] == "terminal")
+        && processes::is_recognized_terminal_spec(pinned)
+    {
+        *pinned = live_spec.clone();
+    }
+    snapshot
+}
+
+#[test]
+fn refresh_pinned_terminal_migrates_only_recognized_processes_definitions() {
+    let [disabled, _] = processes::specs(false);
+    let [enabled, _] = processes::specs(true);
+    let mut legacy = enabled.clone();
+    legacy["function"]["parameters"]["properties"]["checkpoint_paths"]["description"] =
+        json!("With workspace checkpoints enabled, select workspace-relative UTF-8 files for a foreground command's rollback.");
+
+    let make = |owner: Option<&str>, spec: Value| {
+        let mut owners = std::collections::BTreeMap::new();
+        if let Some(owner) = owner {
+            owners.insert("terminal".into(), owner.into());
+        }
+        history::PromptSnapshot {
+            system: String::new(),
+            host_system: None,
+            plugin_prompt: String::new(),
+            plugin_references: Vec::new(),
+            tools: vec![spec],
+            owners,
+        }
+    };
+
+    // Legacy -> disabled refreshes cleanly.
+    let refreshed = refresh_pinned_terminal(make(Some("processes"), legacy.clone()), &make(Some("processes"), disabled.clone()));
+    assert_eq!(refreshed.tools[0], disabled);
+
+    // Different owner in snapshot or live is left untouched.
+    let foreign_pinned = refresh_pinned_terminal(make(Some("plugin"), legacy.clone()), &make(Some("processes"), disabled.clone()));
+    assert_eq!(foreign_pinned.tools[0], legacy);
+    let foreign_live = refresh_pinned_terminal(make(Some("processes"), legacy.clone()), &make(Some("plugin"), disabled.clone()));
+    assert_eq!(foreign_live.tools[0], legacy);
+
+    // Unrecognized schema is left untouched.
+    let mut tampered = enabled.clone();
+    tampered["function"]["description"] = json!("tampered");
+    let kept = refresh_pinned_terminal(make(Some("processes"), tampered.clone()), &make(Some("processes"), disabled.clone()));
+    assert_eq!(kept.tools[0], tampered);
 }
 
 #[test]

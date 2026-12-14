@@ -30,23 +30,32 @@ const MAX_OUTPUT: usize = 98_304;
 const MAX_JOBS: usize = 64;
 const MAX_SECONDS: u64 = 3_600;
 
-pub(crate) fn specs() -> [Value; 2] {
+pub(crate) fn specs(checkpoints_enabled: bool) -> [Value; 2] {
     let spec = |name, description, properties, required| {
         json!({
             "type": "function", "function": {"name": name, "description": description,
             "parameters":{"type":"object","properties":properties,"required":required,"additionalProperties":false}}
         })
     };
+    let mut terminal_properties = json!({
+        "command":{"type":"string"},
+        "background":{"type":"boolean","default":false},
+        "timeout":{"type":"integer","minimum":1,"maximum":MAX_SECONDS},
+        "workdir":{"type":"string"},
+        "pty":{"type":"boolean","default":false},
+        "persist_on_release":{"type":"boolean","default":false,"description":"Keep a background job when its agent turn is abandoned; pipe jobs do not survive gateway exit."}
+    });
+    if checkpoints_enabled {
+        terminal_properties["checkpoint_paths"] = json!({
+            "type":"array","items":{"type":"string"},"minItems":1,"maxItems":32,
+            "description":"Optional. Omit unless this foreground command will modify specific workspace-relative UTF-8 files for rollback (never pass empty strings or directory paths like '.')."
+        });
+    }
     [
         spec(
             "terminal",
             "Run a local Bash command. Foreground commands return their output, exit code and working directory. Background commands return a process session_id for process_manage.",
-            json!({"command":{"type":"string"},"background":{"type":"boolean","default":false},
-                "timeout":{"type":"integer","minimum":1,"maximum":MAX_SECONDS},"workdir":{"type":"string"},
-                "checkpoint_paths":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":32,
-                    "description":"With workspace checkpoints enabled, select workspace-relative UTF-8 files for a foreground command's rollback."},
-                "pty":{"type":"boolean","default":false},
-                "persist_on_release":{"type":"boolean","default":false,"description":"Keep a background job when its agent turn is abandoned; pipe jobs do not survive gateway exit."}}),
+            terminal_properties,
             json!(["command"]),
         ),
         spec(
@@ -58,6 +67,15 @@ pub(crate) fn specs() -> [Value; 2] {
             json!(["action"]),
         ),
     ]
+}
+
+pub(crate) fn is_recognized_terminal_spec(spec: &Value) -> bool {
+    let [disabled, _] = specs(false);
+    let [enabled, _] = specs(true);
+    let mut legacy = enabled.clone();
+    legacy["function"]["parameters"]["properties"]["checkpoint_paths"]["description"] =
+        json!("With workspace checkpoints enabled, select workspace-relative UTF-8 files for a foreground command's rollback.");
+    *spec == disabled || *spec == enabled || *spec == legacy
 }
 
 #[derive(Deserialize, serde::Serialize)]
@@ -1488,5 +1506,35 @@ mod tests {
         assert_eq!(retry["session_id"], applied["session_id"]);
         assert_eq!(std::fs::read(dir.path().join("effect"))?, b"oncenext");
         Ok(())
+    }
+
+    #[test]
+    fn terminal_spec_omits_checkpoint_paths_when_checkpoints_are_disabled() {
+        let disabled = specs(false);
+        assert!(
+            disabled[0]["function"]["parameters"]["properties"]
+                .get("checkpoint_paths")
+                .is_none(),
+            "checkpoint_paths must not be advertised when workspace checkpoints are disabled"
+        );
+        let enabled = specs(true);
+        let field = enabled[0]["function"]["parameters"]["properties"]
+            .get("checkpoint_paths")
+            .expect("checkpoint_paths must be advertised when workspace checkpoints are enabled");
+        assert!(
+            field["description"]
+                .as_str()
+                .is_some_and(|desc| desc.contains("Omit")),
+            "description should instruct models to omit checkpoint_paths when not modifying workspace files"
+        );
+        assert!(is_recognized_terminal_spec(&disabled[0]));
+        assert!(is_recognized_terminal_spec(&enabled[0]));
+        let mut legacy = enabled[0].clone();
+        legacy["function"]["parameters"]["properties"]["checkpoint_paths"]["description"] =
+            json!("With workspace checkpoints enabled, select workspace-relative UTF-8 files for a foreground command's rollback.");
+        assert!(is_recognized_terminal_spec(&legacy));
+        let mut unrecognized = enabled[0].clone();
+        unrecognized["function"]["description"] = json!("tampered");
+        assert!(!is_recognized_terminal_spec(&unrecognized));
     }
 }
