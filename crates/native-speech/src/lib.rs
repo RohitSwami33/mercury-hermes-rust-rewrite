@@ -405,13 +405,14 @@ pub fn wake_command<'a>(phrase: &str, transcript: &'a str) -> Option<&'a str> {
         let len = text.len();
         std::iter::from_fn(move || {
             text = text.trim_start_matches(|ch: char| !ch.is_alphanumeric());
-            // Han characters need no delimiter before the next word or command.
-            let first = text.chars().next()?;
+            // Consume one scalar before looking for a boundary, so each step advances.
+            let mut chars = text.char_indices();
+            let (_, first) = chars.next()?;
             let end = if is_han(first) {
                 first.len_utf8()
             } else {
-                text.find(|ch: char| !ch.is_alphanumeric() || is_han(ch))
-                    .unwrap_or(text.len())
+                chars.find(|&(_, ch)| !ch.is_alphanumeric() || is_han(ch))
+                    .map_or(text.len(), |(at, _)| at)
             };
             let (word, rest) = text.split_at(end);
             text = rest;

@@ -189,6 +189,31 @@ fn shell(app: &Mercury, width: f32, importing: bool) -> Element<'_, Message> {
         .into()
 }
 
+#[cfg(test)]
+#[test]
+fn import_is_visible_under_sessions_and_searchable_from_other_settings() {
+    use crate::i18n::{Language, activate};
+    use crate::interaction_tests::{element_texts, isolated_ui_test};
+    isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        for (language, label) in [(Language::Simplified, "导入"), (Language::Traditional, "匯入")] {
+            activate(Some(language));
+            for (view, importing, search, visible) in [
+                (View::Appearance, false, "", false),
+                (View::Sessions, false, "", true),
+                (View::Appearance, true, "", true),
+                (View::Appearance, false, label, true),
+                (View::Appearance, false, "import", true),
+                (View::Sessions, false, "unrelated", false),
+            ] {
+                app.settings_query = search.into();
+                let labels = element_texts(navigation(&app, view, importing));
+                assert_eq!(labels.iter().any(|s| s == label), visible, "{view:?} {search}");
+            }
+        }
+    });
+}
+
 fn navigation<'a>(app: &'a Mercury, view: View, importing: bool) -> Element<'a, Message> {
     let p = ui::palette(app.dark);
     let query = app.settings_query.trim().to_lowercase();

@@ -15,6 +15,17 @@ use std::path::{Path, PathBuf};
 #[serde(rename_all = "lowercase")]
 pub(super) enum Mode { #[default] Local, Remote, Cloud, Ssh }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum HostChoice { Alias(String), Manual }
+impl std::fmt::Display for HostChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Alias(host) => host,
+            Self::Manual => tr("Custom (enter manually)…"),
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Ssh { pub host: String, pub user: String, pub port: String, pub key: String, #[serde(alias = "hermes_path")] pub agent_path: String, pub profile: String }
@@ -37,6 +48,7 @@ pub(super) struct Config {
 
 #[derive(Clone, Debug)]
 pub(super) enum Action {
+    ChooseHost(HostChoice),
     Mode(Mode), Url(String), Token(String), TlsCa(String), Host(String), User(String), Port(String), Key(String), AgentPath(String), RemoteProfile(String),
     Save, TestRemote, TestSsh, ConnectSsh, SshConnected(uuid::Uuid, Result<super::ssh_tunnel::Tunnel, String>), DisconnectSsh, Tested(u64, Result<String, String>), SaveAs(String), SaveNamed,
     UseSaved(String), ConnectSaved(String), DisconnectSaved(String), ConnectedSaved(String, String, Result<(), String>), RemoveSaved(String), TestSaved(String),
@@ -99,6 +111,7 @@ pub(super) struct State {
     selected_mode: Mode,
     draft_url: String,
     draft_ssh: Ssh,
+    manual_host: bool,
     draft_tls_ca: String,
     route_attempt: Option<uuid::Uuid>,
     token: String, has_token: bool, name: String, dirty: bool,
@@ -277,6 +290,16 @@ impl State {
             ..Default::default()
         }
     }
+    fn host_choice(&self) -> Option<HostChoice> {
+        let host = &self.draft_ssh.host;
+        if self.manual_host { return Some(HostChoice::Manual); }
+        if host.is_empty() { return None; }
+        Some(if self.aliases.contains(host) { HostChoice::Alias(host.clone()) } else { HostChoice::Manual })
+    }
+    fn choose_host(&mut self, choice: HostChoice) {
+        self.manual_host = matches!(choice, HostChoice::Manual);
+        self.draft_ssh.host = match choice { HostChoice::Alias(host) => host, HostChoice::Manual => String::new() };
+    }
     fn select_mode(&mut self, root: &Path, mode: Mode) {
         self.cancel_attempt();
         self.selected_mode = mode;
@@ -337,6 +360,7 @@ impl State {
         self.selected_mode = entry.mode;
         self.draft_url = entry.url.clone();
         self.draft_ssh = entry.ssh.clone();
+        self.manual_host = false;
         self.draft_tls_ca = entry.tls_ca.clone();
         self.token.clear();
         self.has_token = token_path(root, &entry.url).is_file();
@@ -725,7 +749,8 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         Action::Url(v) => { if state.draft_url != v { state.token.clear(); } state.draft_url = v; state.has_token = token_path(&root, &state.draft_url).is_file(); }
         Action::Token(v) => state.token = v,
         Action::TlsCa(v) => state.draft_tls_ca = v,
-        Action::Host(v) => state.draft_ssh.host = if v == "Custom (enter manually)…" { String::new() } else { v },
+        Action::ChooseHost(choice) => state.choose_host(choice),
+        Action::Host(v) => state.draft_ssh.host = v,
         Action::User(v) => state.draft_ssh.user = v,
         Action::Port(v) => state.draft_ssh.port = v.chars().filter(char::is_ascii_digit).take(5).collect(),
         Action::Key(v) => state.draft_ssh.key = v,
@@ -812,6 +837,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
                     state.selected_mode = Mode::Local;
                     state.draft_url.clear();
                     state.draft_ssh = Ssh::default();
+                    state.manual_host = false;
                     state.draft_tls_ca.clear();
                     state.has_token = false;
                 }
@@ -1202,12 +1228,17 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
                 text(tr("Read-only")).size(12).color(p.muted).into(), dark)], dark));
         }
         Mode::Ssh => {
-            let mut hosts: Vec<String> = state.aliases.clone(); hosts.push(tr("Custom (enter manually)…").into());
-            let selected = state.aliases.iter().find(|a| **a == state.draft_ssh.host).cloned();
-            let host_control: Element<'_, Message> = if state.aliases.is_empty() || (selected.is_none() && !state.draft_ssh.host.is_empty()) {
-                input(tr("user@host or alias"), &state.draft_ssh.host, Action::Host).into()
+            let host_input = || input(tr("user@host or alias"), &state.draft_ssh.host, Action::Host);
+            let host_control: Element<'_, Message> = if state.aliases.is_empty() {
+                host_input().into()
             } else {
-                pick_list(hosts, selected, |h| Message::Connection(Action::Host(if h == tr("Custom (enter manually)…") { String::new() } else { h }))).placeholder(tr("Select a host…")).text_size(13).padding([7, 10]).width(280).into()
+                let mut hosts: Vec<_> = state.aliases.iter().cloned().map(HostChoice::Alias).collect();
+                hosts.push(HostChoice::Manual);
+                let selected = state.host_choice();
+                let manual = matches!(selected, Some(HostChoice::Manual));
+                let picker = pick_list(hosts, selected, |h| Message::Connection(Action::ChooseHost(h)))
+                    .placeholder(tr("Select a host…")).text_size(13).padding([7, 10]).width(280);
+                if manual { column![picker, host_input()].spacing(6).into() } else { picker.into() }
             };
             body = body.push(Space::new().height(8)).push(settings::card(vec![
                 settings::card_row(tr("Host"), tr("A Host alias from ~/.ssh/config, or Custom to type one."), host_control, dark),
@@ -1310,6 +1341,38 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssh_aliases_are_distinct_from_the_manual_choice_in_every_language() {
+        use crate::i18n::{Language, activate};
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = Mercury::new();
+            app.connections = State::default();
+            assert_eq!(app.connections.host_choice(), None);
+            app.connections.draft_ssh.host = "user@host".into();
+            assert_eq!(app.connections.host_choice(), Some(HostChoice::Manual));
+            for (language, label) in [
+                (Language::English, "Custom (enter manually)…"),
+                (Language::Simplified, "自定义（手动输入）…"),
+                (Language::Traditional, "自訂（手動輸入）…"),
+            ] {
+                activate(Some(language));
+                app.connections.aliases.push(label.into());
+                let alias = HostChoice::Alias(label.into());
+                assert_eq!(HostChoice::Manual.to_string(), label);
+                assert_eq!(alias.to_string(), label);
+                let _ = update(&mut app, Action::ChooseHost(HostChoice::Manual));
+                assert!(app.connections.draft_ssh.host.is_empty());
+                assert_eq!(app.connections.host_choice(), Some(HostChoice::Manual));
+                let _ = update(&mut app, Action::Host(label.into()));
+                assert_eq!(app.connections.host_choice(), Some(HostChoice::Manual));
+                let _ = update(&mut app, Action::ChooseHost(alias.clone()));
+                assert_eq!(app.connections.draft_ssh.host, label);
+                assert_eq!(app.connections.host_choice(), Some(alias));
+            }
+            activate(None);
+        });
+    }
 
     #[test]
     fn legacy_connection_probes_the_saved_agent_and_writes_only_agent_path() {

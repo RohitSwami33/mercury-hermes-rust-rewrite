@@ -230,10 +230,10 @@ mod tests {
             app.onboarding.kind = Kind::Welcome;
             app.onboarding.open = true;
             app.composer = iced::widget::text_editor::Content::with_text("Settings 简体 繁體");
-            for (language, button, search) in [
-                (Language::Simplified, "个性化设置", "/压缩"),
-                (Language::Traditional, "個人化設定", "/壓縮"),
-                (Language::English, "Make it yours", "/compact"),
+            for (language, button, search, description) in [
+                (Language::Simplified, "个性化设置", "/压缩", "压缩当前对话的上下文"),
+                (Language::Traditional, "個人化設定", "/壓縮", "壓縮目前對話的上下文"),
+                (Language::English, "Make it yours", "/compact", "Compress this conversation context"),
             ] {
                 let draft = app.composer.text();
                 app.voice.wake_listening = true;
@@ -244,8 +244,14 @@ mod tests {
                 assert!(matches!(click(&app, &mut renderer, Some(button)).as_slice(),
                     [Message::Onboarding(Action::Next)]));
                 app.composer = iced::widget::text_editor::Content::with_text(search);
-                assert!(crate::slash::items(&app).iter().any(|item| item.name == "/compress"));
+                let labels = crate::interaction_tests::element_texts(crate::slash::popup(&app).unwrap());
+                assert!(labels.iter().any(|s| s == "/compress"));
+                assert!(labels.iter().any(|s| s == description));
+                assert!(!labels.iter().any(|s| s == "/agents"));
             }
+            // ASCII prefixes only match command names and aliases.
+            app.composer = iced::widget::text_editor::Content::with_text("/context");
+            assert!(!crate::slash::items(&app).iter().any(|item| item.name == "/compress"));
         });
     }
 

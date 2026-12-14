@@ -1134,6 +1134,28 @@ impl Mercury {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn portal_composer_shows_the_saved_approval_mode_in_the_current_language() {
+    use crate::i18n::{Language, activate};
+    use crate::interaction_tests::{click_label, isolated_ui_test};
+
+    isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        for (language, mode, label) in [
+            (Language::Simplified, "manual", "手动"),
+            (Language::Traditional, "off", "關閉"),
+            (Language::Simplified, "smart", "智能"),
+            (Language::Traditional, "unknown", "智慧"),
+        ] {
+            activate(Some(language));
+            app.profile_settings.saved.approval_mode = mode.into();
+            let composer = app.portal_composer(Space::new().into(), false, false);
+            assert!(matches!(click_label(composer, label).as_slice(), [Message::Statusbar(statusbar::Action::Approval)]));
+        }
+    });
+}
+
 /// The page column (--portal-column-page): a page's content centres in the stage at this width.
 /// An agent's round avatar (the official sidebar's orb): a two-tone sphere whose hues come from the
 /// agent's name, so each agent keeps its own colour across launches and machines.

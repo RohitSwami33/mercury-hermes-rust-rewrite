@@ -104,6 +104,13 @@ fn core_label(center: Point, color: Color) -> canvas::Text {
         align_x: iced::advanced::text::Alignment::Center, ..Default::default() }
 }
 
+/// Centered 10px labels need about 7px per display column and a 6px gutter.
+fn cluster_label_x(label: &str, x: f32, width: f32) -> f32 {
+    let half = unicode_width::UnicodeWidthStr::width(label) as f32 * 3.5 + 6.0;
+    let margin = half.min(width / 2.0);
+    x.clamp(margin, width - margin)
+}
+
 fn edge_lit(focus: Option<&str>, a: &str, b: &str) -> bool {
     focus.is_some_and(|f| f == a || f == b)
 }
@@ -145,10 +152,7 @@ impl canvas::Program<Message> for Map<'_> {
             let angle = ci as f32 / self.graph.clusters.len().max(1) as f32 * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
             let mut at = center + Vector::new((ring * 1.38) * angle.cos(), (ring * 1.38) * angle.sin());
             let label = format!("{} · {count}", name.to_uppercase());
-            // Centered labels near the left or right edge would run off the canvas: keep the
-            // whole label inside it (uppercase 10px text uses about 7px per column).
-            let half = unicode_width::UnicodeWidthStr::width(label.as_str()) as f32 * 3.5 + 6.0;
-            at.x = at.x.clamp(half.min(frame.width() / 2.0), (frame.width() - half).max(frame.width() / 2.0));
+            at.x = cluster_label_x(&label, at.x, frame.width());
             frame.fill_text(canvas::Text { content: label, position: at, color: hue(name), size: 10.0.into(),
                 align_x: iced::advanced::text::Alignment::Center, align_y: iced::alignment::Vertical::Center, ..Default::default() });
         }
@@ -228,6 +232,19 @@ mod tests {
     use canvas::Program;
     use iced_core::renderer::Headless;
     use iced_core::widget::Tree;
+
+    #[test]
+    fn cluster_labels_reserve_both_columns_of_each_chinese_character() {
+        assert_eq!(cluster_label_x("AB · 3", 0., 200.), 27.);
+        for label in ["设置 · 3", "設定 · 3"] {
+            // Eight columns take 56px. Each edge needs half that plus the gutter.
+            assert_eq!(cluster_label_x(label, 0., 200.), 34.);
+            assert_eq!(cluster_label_x(label, 200., 200.), 166.);
+            assert_eq!(cluster_label_x(label, 80., 200.), 80.);
+            assert_eq!(cluster_label_x(label, 0., 50.), 25.);
+            assert_eq!(cluster_label_x(label, 50., 50.), 25.);
+        }
+    }
 
     fn graph(prefix: &str, count: usize) -> Graph {
         Graph {

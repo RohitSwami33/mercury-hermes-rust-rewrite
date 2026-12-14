@@ -1098,10 +1098,12 @@ mod mac {
                 let utterance =
                     AVSpeechUtterance::speechUtteranceWithString(&NSString::from_str(text));
                 if !voice_id.is_empty() {
-                    let voice = AVSpeechSynthesisVoice::voiceWithIdentifier(&NSString::from_str(
-                        voice_id,
-                    ))
-                    .ok_or(crate::i18n::tr("The selected speech voice is no longer installed"))?;
+                    // voiceWithIdentifier can return a fallback for a missing voice.
+                    let installed = AVSpeechSynthesisVoice::speechVoices();
+                    let voice = (0..installed.count())
+                        .map(|i| installed.objectAtIndex(i))
+                        .find(|v| v.identifier().to_string() == voice_id)
+                        .ok_or(crate::i18n::tr("The selected speech voice is no longer installed"))?;
                     utterance.setVoice(Some(&voice));
                 }
                 utterance.setRate((0.5 * speed).clamp(0.1, 1.0));

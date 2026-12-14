@@ -291,8 +291,7 @@ impl Request {
         mut ui: Sender<Action>,
     ) {
         let result = self.pump(tab, generation, input, &mut ui).await;
-        // end() compares the canonical EXPIRED reason before cleaning up the bookmark.
-        let reason = result.err().map(|error| if error == EXPIRED { tr(EXPIRED).to_owned() } else { error });
+        let reason = result.err().map(display_reason);
         let _ = ui
             .send(Action::Disconnected(tab, generation, reason))
             .await;
@@ -375,6 +374,11 @@ impl Request {
     }
 }
 
+// Keep the canonical expiry reason until end() has finished bookmark cleanup.
+fn display_reason(error: String) -> String {
+    if error == EXPIRED { tr(EXPIRED).to_owned() } else { error }
+}
+
 fn close_reason(frame: Option<&tokio_tungstenite::tungstenite::protocol::CloseFrame>) -> String {
     match frame.map(|f| u16::from(f.code)) {
         Some(4410) => EXPIRED.into(),
@@ -387,6 +391,47 @@ fn close_reason(frame: Option<&tokio_tungstenite::tungstenite::protocol::CloseFr
 #[cfg(test)]
 mod tests {
     use super::origin;
+
+    #[tokio::test]
+    async fn failed_attach_disconnects_the_requested_tab_and_generation() {
+        use super::{Access, Action, Request, Scope};
+        use crate::i18n::{Language, activate};
+        use iced::futures::{StreamExt, channel::mpsc};
+
+        let request = Request {
+            access: Access::Remote {
+                root: Default::default(), url: "invalid".into(), auth_origin: String::new(),
+                token: String::new(), profile: None, tls_ca: None, tls_pin: None,
+            },
+            scope: Scope { route: "remote".into(), workspace: None },
+            bookmark: Default::default(), attach: Some("A1B2".into()), cols: 80, rows: 24,
+        };
+        let (_commands, input) = async_channel::bounded(1);
+        let (ui, mut events) = mpsc::channel(1);
+        activate(Some(Language::Traditional));
+        request.stream(7, 42, input, ui).await;
+        activate(None);
+        assert!(matches!(events.next().await,
+            Some(Action::Disconnected(7, 42, Some(reason))) if reason == "終端機閘道地址無效"));
+        assert!(events.next().await.is_none());
+    }
+
+    #[test]
+    fn expiry_is_localized_only_for_display() {
+        use crate::i18n::{Language, activate};
+        use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+        let frame = CloseFrame { code: 4410.into(), reason: "".into() };
+        for (language, message) in [
+            (Language::Simplified, "终端已退出或过期"),
+            (Language::Traditional, "終端機已退出或過期"),
+        ] {
+            activate(Some(language));
+            let reason = super::close_reason(Some(&frame));
+            assert_eq!(reason, super::EXPIRED);
+            assert_eq!(super::display_reason(reason), message);
+            assert_eq!(super::display_reason("Error 41".into()), "Error 41");
+        }
+    }
 
     #[test]
     fn remote_plain_http_is_refused() {

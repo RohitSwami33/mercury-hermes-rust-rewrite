@@ -637,6 +637,7 @@ fn the_spawn_tree_groups_interleaved_delegations_and_reads_only_local_child_hist
         };
         let mut first = row("a", "First task");
         first.session_dir = profile.path().into();
+        first.tool_count = 2;
         let rows = vec![first, row("b", "Separate task"), row("a", "Later-started task")];
         app.subagents = rows.clone();
         app.subagent_open = Some("First task".into());
@@ -648,6 +649,12 @@ fn the_spawn_tree_groups_interleaved_delegations_and_reads_only_local_child_hist
         assert!(position("Later-started task") < position("DELEGATION 2"));
         assert!(position("DELEGATION 2") < position("Separate task"));
         assert!(visible.iter().any(|line| line.contains("local-fixture-tool")));
+        assert!(visible.iter().any(|line| line.contains("2 tool calls")));
+        crate::i18n::activate(Some(crate::i18n::Language::Traditional));
+        let localized = element_texts(spawn_tree(&app));
+        assert!(localized.iter().any(|line| line.contains("2 次工具呼叫")));
+        assert!(localized.iter().all(|line| !line.contains("0 次工具呼叫")));
+        crate::i18n::activate(None);
 
         let origin = "https://untrusted.example";
         use crate::connections::{Action, Mode};

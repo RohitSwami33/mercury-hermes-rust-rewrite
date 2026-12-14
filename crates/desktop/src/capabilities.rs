@@ -363,12 +363,8 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             state.plugin_busy.insert(name.clone());
             state.error = None; state.notice = Some(crate::tr_format!("Installing {}…", "正在安装 {}…", "正在安裝 {}…", display(plugin)));
             return Task::perform(async move {
-                tokio::task::spawn_blocking(move || prepared.install(&root).map(|p| {
-                    let parts = [(!p.servers.is_empty()).then(|| crate::tr_format!("{} MCP server{}", "{} 台 MCP 服务器{}", "{} 臺 MCP 伺服器{}", p.servers.len(), crate::i18n::plural(p.servers.len()))),
-                        (!p.skills.is_empty()).then(|| crate::tr_format!("{} skill{}", "{} 项技能{}", "{} 項技能{}", p.skills.len(), crate::i18n::plural(p.skills.len())))];
-                    let parts: Vec<String> = parts.into_iter().flatten().collect();
-                    crate::tr_format!("Installed {} at {}{}", "已将 {} 安装到 {}{}", "已將 {} 安裝到 {}{}", p.title, &p.sha[..8], if parts.is_empty() { String::new() } else { format!(" · {}", parts.join(" · ")) })
-                }).map_err(|e| format!("{e:#}"))).await.unwrap_or_else(|e| Err(e.to_string()))
+                tokio::task::spawn_blocking(move || prepared.install(&root).map(|p| install_notice(&p))
+                    .map_err(|e| format!("{e:#}"))).await.unwrap_or_else(|e| Err(e.to_string()))
             }, move |result| pressed(Action::PluginInstalled(name.clone(), result)));
         }
         Action::PluginInstalled(name, result) => {
@@ -825,6 +821,16 @@ fn plugin_review<'a>(app: &'a Mercury, review: &'a PluginReview) -> Element<'a, 
     container(body).padding(14).width(Fill).style(move |_| ui::panel(p.card, 8.0, Some(p.border))).into()
 }
 
+fn install_notice(p: &mercury_engine::plugins::Installed) -> String {
+    let parts = [
+        (!p.servers.is_empty()).then(|| crate::tr_format!("{} MCP server{}", "{} 台 MCP 服务器{}", "{} 臺 MCP 伺服器{}", p.servers.len(), crate::i18n::plural(p.servers.len()))),
+        (!p.skills.is_empty()).then(|| crate::tr_format!("{} skill{}", "{} 项技能{}", "{} 項技能{}", p.skills.len(), crate::i18n::plural(p.skills.len()))),
+    ];
+    let parts: Vec<String> = parts.into_iter().flatten().collect();
+    crate::tr_format!("Installed {} at {}{}", "已将 {} 安装到 {}{}", "已將 {} 安裝到 {}{}", p.title, &p.sha[..8],
+        if parts.is_empty() { String::new() } else { format!(" · {}", parts.join(" · ")) })
+}
+
 fn review_install_label(state: &State, plugin: &Plugin) -> &'static str {
     if state.plugins_installed.iter().any(|installed| installed.name == plugin.name) {
         tr("Update to this revision")
@@ -1123,6 +1129,51 @@ fn toolsets(app: &Mercury) -> Element<'_, Message> {
 #[cfg(test)]
 mod catalog_tests {
     use super::*;
+
+    #[test]
+    fn plugin_install_notice_lists_only_nonempty_counts() {
+        use crate::i18n::{Language, activate};
+        let mut plugin = mercury_engine::plugins::Installed {
+            title: "Kit".into(), sha: "abcdef01".repeat(5), ..Default::default()
+        };
+        assert_eq!(install_notice(&plugin), "Installed Kit at abcdef01");
+        plugin.servers.push("docs".into());
+        assert_eq!(install_notice(&plugin), "Installed Kit at abcdef01 · 1 MCP server");
+        plugin.skills = vec!["search".into(), "summary".into()];
+        assert_eq!(install_notice(&plugin), "Installed Kit at abcdef01 · 1 MCP server · 2 skills");
+        activate(Some(Language::Simplified));
+        assert_eq!(install_notice(&plugin), "已将 Kit 安装到 abcdef01 · 1 台 MCP 服务器 · 2 项技能");
+        plugin.servers.clear();
+        activate(Some(Language::Traditional));
+        assert_eq!(install_notice(&plugin), "已將 Kit 安裝到 abcdef01 · 2 項技能");
+        activate(None);
+    }
+
+    #[test]
+    fn plugin_check_age_uses_localized_units_at_each_cutoff() {
+        use crate::i18n::{Language, activate};
+        let seconds = [-1, 89, 90, 5399, 5400, 129_599, 129_600, 172_800];
+        for (language, labels) in [
+            (Language::English, ["just now", "just now", "1 minute ago", "89 minutes ago", "1 hour ago", "35 hours ago", "1 day ago", "2 days ago"]),
+            (Language::Simplified, ["刚刚", "刚刚", "1 分钟前", "89 分钟前", "1 小时前", "35 小时前", "1 天前", "2 天前"]),
+            (Language::Traditional, ["剛剛", "剛剛", "1 分鐘前", "89 分鐘前", "1 小時前", "35 小時前", "1 天前", "2 天前"]),
+        ] {
+            activate(Some(language));
+            assert_eq!(seconds.map(ago), labels);
+        }
+        activate(None);
+    }
+
+    #[test]
+    fn localized_catalog_counts_preserve_the_source_filter() {
+        use crate::i18n::{Language, activate};
+        activate(Some(Language::Traditional));
+        let source = facet("Official", 12);
+        assert_eq!(source.to_string(), "官方 · 12");
+        assert_eq!(source.value.as_deref(), Some("Official"));
+        assert_eq!([999, 1000, 1_000_001].map(fmt_count), ["999", "1,000", "1,000,001"]);
+        activate(None);
+    }
 
     fn row(name: &str, sha: char, description: &str) -> Plugin {
         let entry = mercury_engine::plugins::CatalogEntry {

@@ -364,7 +364,7 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     let act = Message::Profile;
     let current = current_name();
     let q = state.search.to_lowercase();
-    let plural = if state.list.len() == 1 { "" } else { "s" };
+    let plural = crate::i18n::plural(state.list.len());
     let mut list = column![
         row![text(crate::tr_format!("{} profile{plural}", "{} 个配置", "{} 個設定檔", state.list.len())).size(12).color(p.muted), Space::new().width(Fill),
             button(text(tr("Import…")).size(11)).style(ui::quiet_button).on_press(act(Action::Import))].align_y(Alignment::Center),
@@ -460,7 +460,7 @@ pub(super) fn portal_list(app: &Mercury) -> Element<'_, Message> {
     }
     let q = state.search.to_lowercase();
     let shown: Vec<_> = state.list.iter().filter(|p| q.is_empty() || p.name.contains(&q)).collect();
-    let plural = if shown.len() == 1 { "" } else { "s" };
+    let plural = crate::i18n::plural(shown.len());
     list = list.push(container(text(caption(&crate::tr_format!("{} agent{plural}", "{} 个智能体", "{} 個代理程式", shown.len())))
         .size(10).font(mono()).color(roles::ink(dark, 0.45))).padding(iced::Padding { top: 0.0, right: 10.0, bottom: 6.0, left: 10.0 }));
     for profile in shown {
