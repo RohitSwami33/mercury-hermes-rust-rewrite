@@ -1006,23 +1006,12 @@ pub(crate) fn wrap_process_group(command: &mut CommandWrap) {
 }
 
 #[cfg(windows)]
+#[path = "processes/shell.windows.rs"]
+mod windows_shell;
+
+#[cfg(windows)]
 pub(crate) fn shell() -> Result<PathBuf> {
-    for root in [
-        "ProgramW6432",
-        "ProgramFiles",
-        "ProgramFiles(x86)",
-        "LOCALAPPDATA",
-    ] {
-        if let Some(root) = std::env::var_os(root) {
-            for name in ["Git/bin/bash.exe", "Programs/Git/bin/bash.exe"] {
-                let candidate = Path::new(&root).join(name);
-                if candidate.is_file() {
-                    return Ok(candidate);
-                }
-            }
-        }
-    }
-    bail!("Local agent commands require Git for Windows Bash")
+    windows_shell::shell()
 }
 
 #[cfg(unix)]
