@@ -328,6 +328,8 @@ When a turn reaches inference, `message.complete` and its durable receipt includ
 
 ## Prompt cache maintenance
 
+Each profile served by `gateway host` inherits the host's optional optimization plugin. Before a paid refresh the engine reloads the selected profile. A change to the model's routing rule or secret redaction makes the previous prompt ineligible.
+
 `session.usage` reports `prompt_cache` for the selected account, endpoint and model. Its `state`, `remaining_ms`, eligibility and USD estimates describe the last metered prefix held by this owner. An unsupported route, an account switch or an owner restart cannot replay it. The existing `cache_ttl` field still describes the last request that carried cache marks. The total `keep_alives` and token counts include metered refreshes. Per-request ledger rows retain their original model, route, tier and `keep_alive` flag.
 
 The bundled gateway includes the optional Rust optimization plugin. A gateway built without the `optimization` feature reports usage normally and retains no prompt for a paid refresh. Each route also requires explicit permission in its rate card. Only counts, prices and timing reach the plugin. The host keeps credentials and prompts private.
@@ -342,7 +344,7 @@ The owner keeps at most one 1 MiB replay in memory for a priced, opted-in direct
 
 On a direct Chat Completions route with an explicit API key, set `prepare_summary_budget_micros` on the matching `prompt_cache_prices` entry. The amount is in millionths of a US dollar per attempt. For example, `50000` allows an estimated five cents. The default is zero, and the largest accepted value is 10000000. This choice is independent of `allow_keep_alive`.
 
-The optional optimization plugin decides when to propose this work. Without the plugin or with a zero budget, the gateway schedules no background summary request. A response stopped at its token limit is metered once and discarded.
+The optional optimization plugin decides when to propose this work. Without the plugin or with a zero budget, the gateway schedules no background summary request. A response stopped at its token limit is metered once and discarded. The engine checks the profile's current routing rule for the model before sending, saving or reusing a summary. If that rule changes during a request, the owner records the usage once and discards the reply.
 
 Once reported usage reaches 80% of the chat's compression budget, a completed operator turn can prepare a summary in the background. This requires a known window and an idle native conversation. The owner skips managed logins, native Responses routes, alternate routes, queued work, cancelled turns and unattended runs. It allows one attempt per source window, including across restarts. An attempt has no tools or retries, a 30 second timeout and a maximum of 1024 output tokens. The preflight estimate uses prompt bytes plus framing at the highest configured prompt rate and the full output allowance. Provider billing can differ from that estimate.
 

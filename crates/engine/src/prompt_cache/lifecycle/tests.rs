@@ -203,7 +203,7 @@ async fn refresh_misses_and_transient_failures_disarm_replay_without_retrying() 
     for attempt in 0..3 {
         session.cache_clock = Clock::capture(
             &provider,
-            &session.settings.prompt_cache_prices,
+            &session.settings,
             0,
             attempt,
             Usage {
@@ -257,6 +257,7 @@ fn estimates_require_a_matching_price_and_the_final_tenth_of_the_lifetime() {
     let mut clock = Clock {
         identity: [0; 32],
         routing: None,
+        redact: settings.redact_secrets,
         at_ms: 10,
         turn: 0,
         tier: Tier::FiveMinutes,
@@ -414,7 +415,10 @@ fn disabled_and_oversized_replays_are_never_retained_and_short_only_routes_downg
     let capture = |rates: &[Rates], body: Value| {
         Clock::capture(
             &provider,
-            rates,
+            &ProfileSettings {
+                prompt_cache_prices: rates.to_vec(),
+                ..Default::default()
+            },
             0,
             0,
             Usage {
@@ -484,6 +488,12 @@ async fn tightening_openrouter_policy_prevents_replay_of_a_warm_prompt() {
         api_key: "unused-fixture".into(),
         ..Default::default()
     };
+    ProfileSettings::update_dotted(
+        home.path(),
+        "provider_routing",
+        json!({"data_collection":"allow"}),
+    )
+    .unwrap();
     let policy = |value| GenerationOptions {
         openrouter_provider: Some(json!({"data_collection": value})),
         ..Default::default()
@@ -493,7 +503,7 @@ async fn tightening_openrouter_policy_prevents_replay_of_a_warm_prompt() {
         .unwrap();
     session.cache_clock = Clock::capture(
         &provider,
-        &session.settings.prompt_cache_prices,
+        &ProfileSettings::load(home.path()).unwrap(),
         0,
         0,
         Usage {
@@ -503,6 +513,10 @@ async fn tightening_openrouter_policy_prevents_replay_of_a_warm_prompt() {
         Some(json!({"model":config.model,"messages":[],"provider":{"data_collection":"allow"}})),
     );
     let near = 280_000;
+    assert_eq!(
+        session.prompt_cache_status(config.clone(), GenerationOptions::default(), near)["eligible"],
+        true
+    );
     assert_eq!(
         session.prompt_cache_status(config.clone(), policy("allow"), near)["eligible"],
         true
@@ -576,5 +590,61 @@ async fn ordinary_metered_chat_never_arms_a_refresh_without_both_policy_and_opt_
         session.set_optimization_plugin(None);
         assert!(session.cache_clock.as_ref().unwrap().replay.is_none());
         task.abort();
+    }
+}
+
+#[tokio::test]
+async fn saved_profile_edits_block_refresh_without_changing_the_session_options() {
+    for (key, value) in [
+        ("provider_routing", json!({"data_collection":"deny"})),
+        (
+            "provider_routing",
+            json!({"models":{"claude-fixture":{"data_collection":"deny"}}}),
+        ),
+        ("redact_secrets", json!(true)),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let base = "https://openrouter.ai/api/v1";
+        configure(home.path(), base, 0.3, true);
+        ProfileSettings::update_dotted(home.path(), "redact_secrets", json!(false)).unwrap();
+        let chat = home.path().join("chat");
+        let mut session = Session::open_for_profile(&chat, None, home.path()).unwrap();
+        session.set_optimization_plugin(Some(policy()));
+        let config = Config {
+            base_url: base.into(),
+            model: "claude-fixture".into(),
+            api_key: "unused-fixture".into(),
+            ..Default::default()
+        };
+        let options = GenerationOptions::default();
+        let provider = session
+            .cache_provider(config.clone(), options.clone())
+            .unwrap();
+        session.cache_clock = Clock::capture(
+            &provider,
+            &session.settings,
+            0,
+            0,
+            Usage {
+                cache_read: 4000,
+                ..Default::default()
+            },
+            Some(json!({"model":config.model,"messages":[]})),
+        );
+        let near = 280_000;
+        assert_eq!(
+            session.prompt_cache_status(config.clone(), options.clone(), near)["eligible"],
+            true
+        );
+        ProfileSettings::update_dotted(home.path(), key, value).unwrap();
+        let status = session.prompt_cache_status(config.clone(), options.clone(), near);
+        assert_eq!(status["eligible"], false, "{key}");
+        assert_eq!(status["state"], "cold");
+        let result = session
+            .keep_alive_at(config, options, || near)
+            .await
+            .unwrap();
+        assert_eq!(result["sent"], false);
+        assert!(usage::read(&chat).unwrap().is_empty());
     }
 }

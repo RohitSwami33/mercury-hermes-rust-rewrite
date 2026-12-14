@@ -6,6 +6,7 @@ use crate::{
     credentials::scope_for,
     models::GenerationOptions,
     provider::Provider,
+    settings::ProfileSettings,
     usage::{self, Usage},
 };
 use anyhow::{Context, Result, ensure};
@@ -96,6 +97,7 @@ impl Tier {
 pub(crate) struct Clock {
     identity: [u8; 32],
     routing: Option<Value>,
+    redact: bool,
     tier: Tier,
     at_ms: i64,
     turn: usize,
@@ -119,14 +121,22 @@ impl std::io::Write for Limit {
 }
 
 impl Clock {
-    fn matches(&self, provider: &Provider) -> bool {
+    fn matches(&self, provider: &Provider, settings: &ProfileSettings) -> bool {
+        // Gateway session options omit the routing rule that the foreground
+        // turn applied to its own copy. Check both sources before replay.
         self.identity == provider.route_identity()
-            && self.routing == provider.options().openrouter_provider
+            && self.redact == settings.redact_secrets
+            && self.routing == settings.openrouter_provider_for(&provider.config().model)
+            && provider
+                .options()
+                .openrouter_provider
+                .as_ref()
+                .is_none_or(|rule| self.routing.as_ref() == Some(rule))
     }
 
     pub(crate) fn capture(
         provider: &Provider,
-        rates: &[Rates],
+        settings: &ProfileSettings,
         at_ms: i64,
         turn: usize,
         usage: Usage,
@@ -139,7 +149,8 @@ impl Clock {
         let config = provider.config();
         let replay = body
             .filter(|body| {
-                rates
+                settings
+                    .prompt_cache_prices
                     .iter()
                     .any(|r| r.allow_keep_alive && r.matches(config))
                     && !config.api_key.is_empty()
@@ -156,6 +167,7 @@ impl Clock {
         Some(Self {
             identity: provider.route_identity(),
             routing: provider.options().openrouter_provider.clone(),
+            redact: settings.redact_secrets,
             tier,
             at_ms,
             turn,
@@ -279,7 +291,7 @@ impl Session {
         if provider.cache_marks().is_none() {
             return json!({"state":"unsupported","eligible":false});
         }
-        let Ok(settings) = crate::settings::ProfileSettings::load(&self.profile_root) else {
+        let Ok(settings) = ProfileSettings::load(&self.profile_root) else {
             return json!({"state":"unavailable","eligible":false});
         };
         let rate = settings
@@ -287,7 +299,7 @@ impl Session {
             .iter()
             .find(|r| r.matches(provider.config()));
         let mut status = match &self.cache_clock {
-            Some(clock) if clock.matches(&provider) => {
+            Some(clock) if clock.matches(&provider, &settings) => {
                 clock.estimate(self.optimization_plugin, now_ms, rate)
             }
             _ => json!({"state":"cold","eligible":false}),
@@ -325,7 +337,11 @@ impl Session {
         }
         let provider = self.cache_provider(config.clone(), options.clone())?;
         let mut clock = self.cache_clock.take().context("No warm cache")?;
-        ensure!(clock.matches(&provider), "Provider changed");
+        let settings = ProfileSettings::load(&self.profile_root)?;
+        ensure!(
+            clock.matches(&provider, &settings),
+            "Provider or privacy settings changed"
+        );
         let payload = clock.replay.take().context("No replayable prompt")?;
         let mut body: Value = serde_json::from_slice(&payload)?;
         body["max_tokens"] = json!(1);

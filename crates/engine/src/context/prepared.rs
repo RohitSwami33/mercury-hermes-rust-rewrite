@@ -19,7 +19,12 @@ const MAX_INPUT_BYTES: usize = 512 * 1024;
 const MAX_OUTPUT_BYTES: usize = 8192;
 
 fn rate(settings: &ProfileSettings, provider: &Provider) -> Option<Rates> {
-    if !provider.can_prepare_summary() {
+    // Capture, dispatch, publication and reuse all pass through this check.
+    // The gateway's session revision does not track saved routing edits.
+    if !provider.can_prepare_summary()
+        || settings.openrouter_provider_for(&provider.config().model)
+            != provider.options().openrouter_provider
+    {
         return None;
     }
     settings

@@ -1270,7 +1270,7 @@ impl Session {
             if let Some(usage) = output.usage {
                 usage::record(&self.directory, self.effective_route.as_ref(), index, (usage, provider.cache_marks()), events)?;
                 if self.can_retain_prompt(controls, output.calls.is_empty()) {
-                    self.cache_clock = prompt_cache::Clock::capture(&provider, &self.settings.prompt_cache_prices,
+                    self.cache_clock = prompt_cache::Clock::capture(&provider, &self.settings,
                         chrono::Utc::now().timestamp_millis(), index, usage, output.cache_body.filter(|_| self.optimization_plugin.is_some()));
                     if context::prepared::Plan::eligible_turn(controls.unattended, cancel.is_cancelled(), self.bot_chat.is_some()) {
                         self.summary_plan = context::prepared::Plan::capture(self.optimization_plugin,&provider,&self.settings,usage,budget,index).map(Box::new);

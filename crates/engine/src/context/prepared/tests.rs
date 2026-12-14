@@ -31,6 +31,7 @@ struct Fixture {
     session: PathBuf,
     provider: Provider,
     log: Arc<Mutex<Vec<Value>>>,
+    tighten_on_request: Arc<std::sync::atomic::AtomicBool>,
     server: tokio::task::JoinHandle<std::io::Result<()>>,
 }
 
@@ -56,12 +57,19 @@ impl Fixture {
         tool: bool,
         finish: &'static str,
     ) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().to_owned();
+        let tighten_on_request = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tighten = Arc::clone(&tighten_on_request);
         let log = Arc::new(Mutex::new(Vec::<Value>::new()));
         let seen = Arc::clone(&log);
         let reply = reply.to_owned();
         let app = Router::new().route("/v1/chat/completions", post(move |Json(body):Json<Value>| {
             let mut log = seen.lock().unwrap();
             log.push(body);
+            if tighten.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                ProfileSettings::update_dotted(&home, "provider_routing", json!({"data_collection":"deny"})).unwrap();
+            }
             let text = if log.len() == 1 { &reply } else { "Inline fallback" };
             let mut delta = json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":finish}]});
             if metered { delta["usage"] = json!({"prompt_tokens":1200,"completion_tokens":tokens}); }
@@ -83,7 +91,6 @@ impl Fixture {
             ..Default::default()
         })
         .unwrap();
-        let root = tempfile::tempdir().unwrap();
         let session = root.path().join("sessions/a");
         std::fs::create_dir_all(&session).unwrap();
         let mut history = History::default();
@@ -118,6 +125,7 @@ impl Fixture {
             session,
             provider,
             log,
+            tighten_on_request,
             server,
         };
         fixture.configure(100_000);
@@ -562,7 +570,7 @@ async fn candidate_bounds_exclude_the_unseen_tail_and_count_the_running_turn() {
 async fn authorization_and_pricing_are_rechecked_before_sending_and_before_publishing() {
     use std::cell::Cell;
     for revoke_at in [2, 3] {
-        for change_price in [false, true] {
+        for change in ["authorization", "price", "routing", "redaction"] {
             let f = Fixture::new("Brief", true).await;
             let checks = Cell::new(0);
             let accepted = f
@@ -570,10 +578,26 @@ async fn authorization_and_pricing_are_rechecked_before_sending_and_before_publi
                 .run(CancellationToken::new(), |_| {
                     checks.set(checks.get() + 1);
                     if checks.get() == revoke_at {
-                        if !change_price {
-                            return false;
+                        match change {
+                            "authorization" => return false,
+                            "price" => f.configure(0),
+                            "routing" => {
+                                ProfileSettings::update_dotted(
+                                    f.root.path(),
+                                    "provider_routing",
+                                    json!({"data_collection":"deny"}),
+                                )
+                                .unwrap();
+                            }
+                            _ => {
+                                ProfileSettings::update_dotted(
+                                    f.root.path(),
+                                    "redact_secrets",
+                                    json!(!f.settings().redact_secrets),
+                                )
+                                .unwrap();
+                            }
                         }
-                        f.configure(0);
                     }
                     true
                 })
@@ -581,6 +605,7 @@ async fn authorization_and_pricing_are_rechecked_before_sending_and_before_publi
                 .unwrap();
             assert!(!accepted);
             assert_eq!(f.count(), usize::from(revoke_at == 3));
+            assert_eq!(usage::read(&f.session).unwrap().len(), f.count());
             assert!(storage::read(&f.session).unwrap().is_none());
         }
     }
@@ -722,4 +747,56 @@ async fn no_policy_or_no_budget_leaves_no_background_work() {
     f.configure(0);
     assert!(Plan::capture(Some(policy()), &f.provider, &f.settings(), full, 3000, 2).is_none());
     assert_eq!(f.count(), 0);
+}
+
+#[tokio::test]
+async fn a_routing_change_during_the_request_is_metered_once_and_never_published() {
+    let f = Fixture::new("Brief", true).await;
+    let job = f.job();
+    assert!(job.current());
+    f.tighten_on_request
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(!job.run(CancellationToken::new(), |_| true).await.unwrap());
+    assert_eq!(f.count(), 1);
+    let rows = usage::read(&f.session).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].usage.output, 3);
+    assert!(rows[0].prepared_summary_micros.is_some());
+    assert!(storage::read(&f.session).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn only_the_effective_model_rule_invalidates_a_prepared_summary() {
+    let f = Fixture::new("Brief", true).await;
+    let job = f.job();
+    ProfileSettings::update_dotted(
+        f.root.path(),
+        "provider_routing",
+        json!({"models":{"other":{"data_collection":"deny"}}}),
+    )
+    .unwrap();
+    assert!(job.current());
+    assert!(f.run().await);
+    ProfileSettings::update_dotted(
+        f.root.path(),
+        "provider_routing",
+        json!({"models":{"m":{"data_collection":"deny"}}}),
+    )
+    .unwrap();
+    assert!(!job.current());
+    assert!(
+        !storage::read(&f.session)
+            .unwrap()
+            .unwrap()
+            .apply(
+                &mut f.history(),
+                2,
+                &f.provider,
+                3000,
+                f.settings().redact_secrets,
+                &f.session
+            )
+            .unwrap()
+    );
+    assert_eq!(f.count(), 1);
 }
