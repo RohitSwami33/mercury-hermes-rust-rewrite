@@ -55,7 +55,7 @@ fn has_workspace(path: &str) -> bool {
 
 #[derive(Default)]
 pub(super) struct View {
-    connection: Option<Arc<remote::Connection>>,
+    pub(super) connection: Option<Arc<remote::Connection>>,
     listing_revision: u64,
     sid: Option<String>,
     pub detach: Option<CancellationToken>,

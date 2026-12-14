@@ -67,6 +67,10 @@ When a remote machine is connected, choose **All connected machines** in the sid
 
 **Refresh** updates the combined list. If a machine is unavailable, use **Retry** beside it while the other chats remain usable. **Stop** appears beside the running chat on its own machine. Choose **Back to this machine** to leave the combined view.
 
+## Check which build a machine runs
+
+**Settings → About** lists this app's own build first, then every saved machine once, each with the version that machine reported for itself. A gateway is asked only while Mercury already holds a connection to it, so a machine that is asleep, offline or not connected reads **Version unknown** instead of being woken up to answer; connect to it, or choose **Check again**, to replace that with its version. A version that was never checked is never shown as up to date. Mercury updates only itself from this page — a gateway is updated on the machine it runs on.
+
 ## Follow what a tool did
 
 A reply's tool calls fold into one line above it, such as **Read system clock and 2 more steps**. Select the line to see each call and its result. A run with a failed or refused call starts open and says how many failed or did not run; select the line to fold it like any other.

@@ -274,6 +274,14 @@ impl Connection {
     }
     pub fn close(&self) { self.stop.cancel(); self.client.close(); }
     pub fn is_open(&self) -> bool { self.client.connection_state() == ConnectionState::Open }
+    /// Ask over the socket this connection already holds. Unlike `request`, a closed socket is
+    /// refused rather than dialed: reading a machine's version must never wake it.
+    pub async fn ask_open(&self, method: &str, params: Value) -> Result<Value, String> {
+        if !self.is_open() {
+            return Err("The gateway is not connected".into());
+        }
+        self.client.request(method, params).await.map_err(|error| describe_error(method, &error))
+    }
     /// Whether this connection speaks the stock gateway's dialect: the route recognized one,
     /// or a refused Mercury-shaped call made the gateway prove it.
     pub fn is_stock(&self) -> bool { self.route.is_stock() || self.stock.load(Ordering::SeqCst) }
