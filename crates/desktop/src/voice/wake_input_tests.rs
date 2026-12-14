@@ -164,11 +164,19 @@ fn recognition_errors_and_quiet_endings_can_rearm_but_lose_to_a_manual_stop() {
 fn the_watchdog_only_stops_the_current_listener_and_conversation_stop_is_final() {
     isolated_ui_test(|| {
         let mut app = listening();
+        crate::i18n::activate(Some(crate::i18n::Language::Traditional));
         app.voice.recording = true;
         let _ = app.voice_update(Action::CheckWakeStream(41));
         assert!(app.voice.wake_listening && app.voice.wake_failure.is_none());
         let _ = app.voice_update(Action::CheckWakeStream(42));
         assert!(!app.voice.wake_listening && app.voice.wake_failure.is_some());
+        assert_eq!(app.voice.wake_failure.as_deref(), Some("喚醒監聽已停止。麥克風已中斷連線。"));
+        crate::i18n::activate(Some(crate::i18n::Language::Simplified));
+        app.running = true; // Retry without opening the microphone.
+        let _ = app.voice_update(Action::Wake(true));
+        assert!(app.voice.preferences.wake_word && app.voice.wake_failure.is_none());
+        assert!(app.banner.as_ref().unwrap().text.contains("请说“你好水星”"));
+        crate::i18n::activate(None);
 
         let mut idle = listening();
         idle.voice.wake_listening = false;

@@ -1,4 +1,5 @@
 //! A stock gateway may interrupt a reply and start a hidden continuation after restarting.
+use crate::i18n::tr;
 use std::time::Duration;
 use tokio::{sync::watch, time::Instant};
 use tokio_util::sync::CancellationToken;
@@ -64,11 +65,11 @@ impl ReplyPause {
                     _ = detach.cancelled() => break,
                     changed = state.changed() => if changed.is_err() { break; },
                     _ = tokio::time::sleep_until(deadline) => {
-                        return Err("The reply did not finish continuing. Your message is still a draft.".into());
+                        return Err(tr("The reply did not finish continuing. Your message is still a draft.").into());
                     }
                 }
             }
-            Err("The chat changed before the held message could be sent.".into())
+            Err(tr("The chat changed before the held message could be sent.").into())
         }
     }
 }

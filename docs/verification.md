@@ -15,6 +15,7 @@ The [maintainer map](maintainer-map.md) routes everyday changes. This map record
 | Surface | Current owner | Verification |
 | --- | --- | --- |
 | Desktop windows, profile client, and settings | [Architecture](architecture.md) and [first chat](first-chat.md) | [Desktop interaction tests](../crates/desktop/src/interaction_tests.rs) and packaged startup checks in [Build](../.github/workflows/build.yml) |
+| Simplified and Traditional Chinese | [简体中文](first-chat.zh-CN.md), [繁體中文](first-chat.zh-TW.md) and [language selection](first-chat.md#choose-your-language) | [Catalog and preference tests](../crates/desktop/src/i18n.rs), [welcome screen](../crates/desktop/src/onboarding.rs), [input method](../crates/desktop/src/wayland.rs), [history search](../crates/engine/src/history_search.rs) |
 | Local Rust dictation, wake phrases and voice notes | [Native voice setup](native-voice.md) and [recorder](../crates/desktop/src/voice/recorder.rs) | [Model cache tests](../crates/engine/src/transcribe.rs), [speech crate tests](../crates/native-speech/src/lib.rs) and [wake probe](../crates/native-speech/examples/wake_probe.rs) |
 | Engine turns, tool approvals and model adapters | [Turn ownership](architecture.md#send-run-and-save) and [engine](../crates/engine/src/lib.rs) | [Turn fixtures](../crates/engine/tests/turn.rs) |
 | Warlock native and stdio tools, transport switching, profile approval, and plugin tool blocks | [Warlock setup](warlock.md) and [engine binding](../crates/engine/src/native_warlock.rs) | [Warlock turn fixture](../crates/engine/tests/warlock.rs) |
@@ -26,6 +27,8 @@ The [maintainer map](maintainer-map.md) routes everyday changes. This map record
 | Build, release, and standards | [Development](development.md) and [Pitlord operations](../tools/pitlord/README.md) | [Build workflow](../.github/workflows/build.yml) and [Standards workflow](../.github/workflows/standards.yml) |
 
 ## Durable behavior
+
+For Chinese release testing, start with an empty library in each script. Select a language on the welcome screen, restart, and confirm the selection persists. In chat, Quick Entry and the terminal, use Pinyin and Zhuyin to choose a candidate with Enter. Check that it appears once and that a separate Enter submits it. Cancel a candidate with Escape. In the command palette, confirm that choosing a candidate leaves the palette open and that a separate Enter runs the selected command. Test with a narrow window, an approval request, a custom endpoint and a saved conversation containing mixed Chinese and code. Search the sidebar for part of the chat title. Use [`session.search`](../crates/gateway/README.md#search-saved-session-history) to find a Han character present only in the message body. Repeat on Windows, macOS and Linux with Fcitx or IBus. Test actual microphones, installed voices, offline setup and provider connectivity in the target region separately from headless tests.
 
 | Contract | Focused evidence |
 | --- | --- |

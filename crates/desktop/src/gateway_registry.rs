@@ -15,6 +15,7 @@
 //! `mode`/`url`/`ssh`/`tls_ca` because the rest of the app routes from them; the
 //! registry is written from the same atomic file, so the two cannot disagree
 //! across a crash.
+use crate::i18n::tr;
 use super::connections::{Mode, Ssh};
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -130,9 +131,9 @@ fn ssh_target(ssh: &Ssh) -> String {
 
 fn validate_label(label: &str) -> Result<(), String> {
     let label = label.trim();
-    if label.is_empty() { return Err("Name this connection first.".into()); }
-    if label.chars().count() > MAX_LABEL { return Err(format!("Names are at most {MAX_LABEL} characters.")); }
-    if label.chars().any(char::is_control) { return Err("Names cannot contain control characters.".into()); }
+    if label.is_empty() { return Err(tr("Name this connection first.").into()); }
+    if label.chars().count() > MAX_LABEL { return Err(crate::tr_format!("Names are at most {MAX_LABEL} characters.", "名称最长为 {MAX_LABEL} 个字符。", "名稱最長為 {MAX_LABEL} 個字元。")); }
+    if label.chars().any(char::is_control) { return Err(tr("Names cannot contain control characters.").into()); }
     Ok(())
 }
 
@@ -143,24 +144,24 @@ pub(super) fn validate(gateway: &Gateway) -> Result<(), String> {
     match gateway.mode {
         Mode::Local => {}
         Mode::Remote | Mode::Cloud if gateway.url.trim().is_empty() => {
-            if gateway.mode == Mode::Remote { return Err("Enter a remote URL before saving.".into()) }
+            if gateway.mode == Mode::Remote { return Err(tr("Enter a remote URL before saving.").into()) }
         }
         Mode::Remote | Mode::Cloud => {
             let url = gateway.url.trim();
-            if url.chars().any(char::is_whitespace) { return Err("The remote URL cannot contain spaces.".into()); }
-            let parsed = reqwest::Url::parse(url).map_err(|_| "That is not a URL a gateway can be reached at.".to_owned())?;
-            if !matches!(parsed.scheme(), "http" | "https") { return Err("Remote gateways use http:// or https://.".into()); }
-            if parsed.host_str().is_none_or(str::is_empty) { return Err("The remote URL needs a host.".into()); }
+            if url.chars().any(char::is_whitespace) { return Err(tr("The remote URL cannot contain spaces.").into()); }
+            let parsed = reqwest::Url::parse(url).map_err(|_| tr("That is not a URL a gateway can be reached at.").to_owned())?;
+            if !matches!(parsed.scheme(), "http" | "https") { return Err(tr("Remote gateways use http:// or https://.").into()); }
+            if parsed.host_str().is_none_or(str::is_empty) { return Err(tr("The remote URL needs a host.").into()); }
         }
         Mode::Ssh => {
             super::ssh_tunnel::profile_flag(&gateway.ssh.profile)?;
             let target = ssh_target(&gateway.ssh);
-            let (rest, port) = target.rsplit_once(':').ok_or("Enter the SSH host first.")?;
+            let (rest, port) = target.rsplit_once(':').ok_or(tr("Enter the SSH host first."))?;
             let host = rest.rsplit_once('@').map_or(rest, |(_, host)| host);
-            if host.is_empty() { return Err("Enter the SSH host first.".into()); }
-            if host.chars().any(char::is_whitespace) { return Err("The SSH host cannot contain spaces.".into()); }
-            let port: u32 = port.parse().map_err(|_| "The SSH port is a number between 1 and 65535.".to_owned())?;
-            if port == 0 || port > 65535 { return Err("The SSH port is a number between 1 and 65535.".into()); }
+            if host.is_empty() { return Err(tr("Enter the SSH host first.").into()); }
+            if host.chars().any(char::is_whitespace) { return Err(tr("The SSH host cannot contain spaces.").into()); }
+            let port: u32 = port.parse().map_err(|_| tr("The SSH port is a number between 1 and 65535.").to_owned())?;
+            if port == 0 || port > 65535 { return Err(tr("The SSH port is a number between 1 and 65535.").into()); }
         }
     }
     validate_label(&gateway.label)
@@ -253,9 +254,9 @@ impl Registry {
         if let Err(error) = validate(&gateway) { return Err((error, None)); }
         if let Some(existing) = self.gateways.iter().find(|existing| key(existing) == key(&gateway)) {
             let message = if existing.mode == Mode::Local {
-                "This computer is already saved.".to_owned()
+                tr("This computer is already saved.").to_owned()
             } else {
-                format!("“{}” already saves this gateway. Use or edit that connection instead.", existing.label)
+                crate::tr_format!("“{}” already saves this gateway. Use or edit that connection instead.", "「{}」已保存此网关。请使用或编辑该连接。", "「{}」已儲存此閘道。請使用或編輯該連線。", existing.label)
             };
             return Err((message, Some(existing.id.clone())));
         }
@@ -270,7 +271,7 @@ impl Registry {
     /// rules as an add. Returns the row as it was, so the caller can retire or
     /// re-key the credentials the old target owned.
     pub fn update(&mut self, id: &str, edit: impl FnOnce(&mut Gateway)) -> Result<Gateway, String> {
-        let index = self.index_of(id).ok_or("That gateway is no longer saved.")?;
+        let index = self.index_of(id).ok_or(tr("That gateway is no longer saved."))?;
         let previous = self.gateways[index].clone();
         let mut candidate = previous.clone();
         edit(&mut candidate);
@@ -281,7 +282,7 @@ impl Registry {
         candidate.tls_ca = candidate.tls_ca.trim().to_owned();
         validate(&candidate)?;
         if let Some(other) = self.gateways.iter().find(|gateway| gateway.id != id && key(gateway) == key(&candidate)) {
-            return Err(format!("“{}” already saves this gateway.", other.label));
+            return Err(crate::tr_format!("“{}” already saves this gateway.", "「{}」已保存此网关。", "「{}」已儲存此閘道。", other.label));
         }
         self.gateways[index] = candidate;
         Ok(previous)
@@ -290,8 +291,8 @@ impl Registry {
     pub fn rename(&mut self, id: &str, label: &str) -> Result<(), String> {
         let label = label.trim();
         validate_label(label)?;
-        let index = self.index_of(id).ok_or("That gateway is no longer saved.")?;
-        if self.label_taken(label, Some(id)) { return Err(format!("“{label}” already names another connection.")); }
+        let index = self.index_of(id).ok_or(tr("That gateway is no longer saved."))?;
+        if self.label_taken(label, Some(id)) { return Err(crate::tr_format!("“{label}” already names another connection.", "其他连接已使用名称「{label}」。", "其他連線已使用名稱「{label}」。")); }
         self.gateways[index].label = label.to_owned();
         Ok(())
     }
@@ -307,7 +308,7 @@ impl Registry {
 
     /// Make one row the live selection, touching nothing else.
     pub fn activate(&mut self, id: &str) -> Result<Gateway, String> {
-        let index = self.index_of(id).ok_or("That gateway is no longer saved.")?;
+        let index = self.index_of(id).ok_or(tr("That gateway is no longer saved."))?;
         self.gateways[index].used = Some(now());
         self.active = Some(self.gateways[index].id.clone());
         Ok(self.gateways[index].clone())
@@ -348,7 +349,7 @@ impl Registry {
     /// Replay only this window's edits on the locked registry. An unchanged row
     /// belongs to disk, including when another window removed it.
     pub fn apply_edits(&mut self, before: &Self, after: &Self) -> Result<(), String> {
-        let conflict = "This gateway changed in another window. Reopen Gateways and try again.";
+        let conflict = tr("This gateway changed in another window. Reopen Gateways and try again.");
         for old in &before.gateways {
             let next = after.get(&old.id);
             if next == Some(old) { continue; }

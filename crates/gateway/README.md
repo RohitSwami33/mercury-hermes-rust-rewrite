@@ -57,6 +57,8 @@ Drain fences new work for the selected profile while existing turns, approvals a
 
 ### Chat and administration from a terminal
 
+Gateway help follows the system language. To request Simplified or Traditional Chinese for one invocation, run `MERCURY_LANGUAGE=zh-Hans mercury gateway chat --help` or `MERCURY_LANGUAGE=zh-Hant mercury gateway chat --help` in a POSIX shell. Use `en` for English. The desktop language picker applies only to the desktop. Flags, protocol identifiers and machine-readable output retain the same spelling.
+
 `gateway chat` and `gateway admin` connect to a running owner; they never start one. Use `--data-dir PATH` to select a local home, or `--profile NAME` to select a profile from its registry. Even from a named profile, `--profile default` selects the registry's default profile and `--profile research` selects its `research` profile. Use `--url URL` instead of a local selector to connect to a deployment. With no selector, `MERCURY_GATEWAY_URL` selects the deployment if configured; otherwise the client uses the current local home. A deployment accepts `--token-file PATH` and, for a private CA, `--tls-ca PATH`.
 
 ```sh
@@ -584,6 +586,8 @@ A native client with profile-wide access can read `free_tier.status`. The privat
 Search accepts combining accents in a word. Each excerpt is limited to 240 characters and includes a match when the matching word fits within that limit.
 
 Use `session.search` on a native WebSocket with profile-wide access to search the served profile's saved messages. It matches all text terms within a message and returns an excerpt with the session ID, title, role, project, archive state and zero-based turn and message positions. Message position `0` is the turn's initial prompt.
+
+If the query contains a Han character, each term can match a substring. For example, `北京` finds `我住在北京`. Terms containing Han characters or underscores match literally apart from ASCII case. Other words also use the full-text index for case and accent matching, so `北京 café` finds `北京 CAFÉ`. Search preserves the script you enter, so `圖書館` and `图书馆` can return different results.
 
 ```text
 session.search {"query":"amber checklist","limit":20}

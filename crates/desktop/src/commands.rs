@@ -6,6 +6,7 @@
 //! Only working native actions are offered. No plugin, gateway restart, paid
 //! operation, empty destination or unimplemented appearance picker is invented.
 
+use crate::i18n::tr;
 use crate::appearance::text;
 use crate::ui;
 use iced::{
@@ -447,7 +448,11 @@ impl Commands {
                         if needle.is_empty() {
                             100
                         } else {
-                            score(item.label, item.keywords, &needle)
+                            let original = score(item.label, item.keywords, &needle);
+                            let label = tr(item.label);
+                            if label == item.label { original } else {
+                                original.max(score(label, item.keywords, &needle))
+                            }
                         },
                     )
                 })
@@ -494,14 +499,15 @@ impl Commands {
     }
     fn card(&self, dark: bool) -> Element<'_, Message> {
         let p = ui::palette(dark);
+        let search = text_input(tr("Search sessions, views, and actions"), &self.query)
+            .id(INPUT_ID)
+            .on_input(Message::Query)
+            .on_submit(Message::Activate)
+            .padding([10, 0])
+            .size(12);
         let input = row![
             ui::icon("search", 14, p.muted),
-            text_input("Search sessions, views, and actions", &self.query)
-                .id(INPUT_ID)
-                .on_input(Message::Query)
-                .on_submit(Message::Activate)
-                .padding([10, 0])
-                .size(12),
+            crate::wayland::dismissible_input(search, Message::Close),
             button(text("esc").size(10).color(p.muted))
                 .on_press(Message::Close)
                 .padding([2, 5])
@@ -514,7 +520,7 @@ impl Commands {
         let items = self.visible();
         if items.is_empty() {
             list = list.push(
-                container(text("No matching results found.").size(12).color(p.muted))
+                container(text(tr("No matching results found.")).size(12).color(p.muted))
                     .padding([24, 12])
                     .width(Fill)
                     .center_x(Fill),
@@ -524,7 +530,7 @@ impl Commands {
             if previous != Some(item.group) {
                 list = list.push(
                     container(
-                        text(item.group.label().to_uppercase())
+                        text(tr(item.group.label()).to_uppercase())
                             .size(10)
                             .color(p.accent)
                             .font(Font {
@@ -545,7 +551,7 @@ impl Commands {
             let command = item.command;
             let mut contents = row![
                 ui::icon(item.icon, 14, if selected { p.foreground } else { p.muted }),
-                text(item.label).size(12)
+                text(tr(item.label)).size(12)
             ]
             .spacing(8)
             .align_y(Alignment::Center);
@@ -704,6 +710,71 @@ mod tests {
             0
         );
     }
+    #[test]
+    fn both_scripts_and_english_find_the_same_command() {
+        use crate::i18n::{Language, activate};
+        for (language, query) in [(Language::Simplified, "新建终端"), (Language::Traditional, "新增終端機")] {
+            activate(Some(language));
+            let mut palette = Commands::default();
+            let _ = palette.open();
+            for term in [query, "new terminal"] {
+                let _ = palette.update(Message::Query(term.to_owned()));
+                assert_eq!(palette.selected_command(), Some(Command::NewTerminal));
+            }
+            for item in ITEMS {
+                assert_ne!(tr(item.label), item.label, "missing translation for {}", item.label);
+            }
+        }
+    }
+
+    #[test]
+    fn palette_keeps_candidate_keys_in_the_ime_and_resumes_navigation_after_commit() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            use iced::advanced::{clipboard, input_method::Event as Ime, mouse, renderer::Headless, widget::operation::focusable};
+            use iced::keyboard::{Key, key::{Named, NativeCode, Physical}};
+            use iced_runtime::{UserInterface, user_interface::Cache};
+
+            let (mut app, _boot) = crate::Mercury::new();
+            let _ = app.update(crate::Message::OpenCommands);
+            let mut renderer = iced::futures::executor::block_on(
+                iced::Renderer::new(crate::appearance::UI_FONT, 14.into(), Some("tiny-skia"))
+            ).unwrap();
+            let mut ui = UserInterface::build(app.commands.view(false), iced::Size::new(900., 620.), Cache::new(), &mut renderer);
+            ui.operate(&renderer, &mut focusable::focus(iced::advanced::widget::Id::new(INPUT_ID)));
+            let key = |name| iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key: Key::Named(name), modified_key: Key::Named(name),
+                physical_key: Physical::Unidentified(NativeCode::Unidentified),
+                location: keyboard::Location::Standard, modifiers: keyboard::Modifiers::empty(),
+                text: None, repeat: false,
+            });
+            let events = [
+                iced::Event::InputMethod(Ime::Preedit("zhong".into(), None)),
+                key(Named::ArrowDown), key(Named::ArrowUp), key(Named::Escape), key(Named::Enter),
+                iced::Event::InputMethod(Ime::Commit("中".into())),
+                key(Named::ArrowDown), key(Named::ArrowUp), key(Named::Enter), key(Named::Escape),
+            ];
+            let mut messages = Vec::new();
+            let (_, statuses) = ui.update(&events, mouse::Cursor::Unavailable, &mut renderer, &mut clipboard::Null, &mut messages);
+            drop(ui);
+            assert!(matches!(messages.as_slice(), [Message::Query(q), Message::Activate, Message::Close] if q == "中"), "{messages:?}");
+
+            // The global keyboard listener also receives captured keys. Only the
+            // two arrows after commit should move the selection through that path.
+            app.voice.recording = true;
+            for ((event, status), index) in events.into_iter().zip(statuses).zip([0, 0, 0, 0, 0, 0, 1, 0, 0, 0]) {
+                if let iced::Event::Keyboard(event) = event {
+                    let _ = app.dispatch_keyboard(event, status);
+                    assert!(app.commands.is_open());
+                    assert_eq!(app.commands.selected, index);
+                    assert!(app.voice.recording);
+                }
+            }
+            let iced::Event::Keyboard(escape) = key(Named::Escape) else { unreachable!() };
+            let _ = app.dispatch_keyboard(escape, iced::event::Status::Ignored);
+            assert!(!app.voice.recording);
+        });
+    }
+
     #[test]
     fn search_highlights_best_match_and_stable_groups_break_ties() {
         let mut palette = Commands::default();

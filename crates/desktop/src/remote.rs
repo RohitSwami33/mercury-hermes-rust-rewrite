@@ -1,4 +1,5 @@
 //! A window subscribes to the selected gateway even when another client owns the active turn.
+use crate::i18n::tr;
 use super::{Message, connections};
 use mercury_engine::{CancellationToken, Config, Entry, History, Status, ToolCall, Turn};
 use mercury_gateway::client::{ClientError, ClientMessage, ClientOptions, ConnectionState, GatewayClient};
@@ -139,7 +140,7 @@ fn valid_stock_profile(name: &str) -> bool {
 impl Route {
     pub fn remote(root: &Path, origin: &str, ca: &str) -> Result<Self, String> {
         let origin = origin.trim().trim_end_matches('/').to_owned();
-        if origin.is_empty() { return Err("Select a gateway URL before opening a chat.".into()); }
+        if origin.is_empty() { return Err(tr("Select a gateway URL before opening a chat.").into()); }
         let token = connections::saved_token(root, &origin)?;
         let (binding, stock) = if token.is_empty() {
             super::gateway_oauth::view_identity(root, &origin)?
@@ -174,7 +175,7 @@ impl Route {
     pub(super) fn for_stock_profile(mut self, profile: &str) -> Result<Self, String> {
         if let Self::Remote { stock_base: Some(_), profile: slot, .. } = &mut self {
             if !valid_stock_profile(profile) {
-                return Err("Invalid gateway profile name.".into());
+                return Err(tr("Invalid gateway profile name.").into());
             }
             // One root socket addresses every profile the host serves; only the parameter says
             // which, so the connection, its sign-in and its TLS pin stay the root's.
@@ -187,7 +188,7 @@ impl Route {
             connections::Mode::Local => Ok(Self::Local),
             connections::Mode::Ssh => {
                 let tunnel = state.tunnel.as_ref()
-                    .ok_or("Connect the selected SSH tunnel before opening a chat.")?;
+                    .ok_or(tr("Connect the selected SSH tunnel before opening a chat."))?;
                 let pin = tls_ca(&state.config.tls_ca).is_none()
                     .then(|| crate::tls_trust::pin(root, &tunnel.url)).flatten();
                 Ok(Self::Remote {
@@ -312,7 +313,7 @@ impl Connection {
     }
     fn selection_is_current(&self, selection: u64) -> Result<(), String> {
         if self.selection.load(Ordering::SeqCst) == selection { Ok(()) }
-        else { Err("The selected settings changed before they were applied".into()) }
+        else { Err(tr("The selected settings changed before they were applied").into()) }
     }
     pub async fn connect(&self) -> Result<(), String> {
         let _guard = self.connecting.lock().await;
@@ -328,7 +329,7 @@ impl Connection {
                 owner
                     .connect(&self.client)
                     .await
-                    .map_err(|e| format!("Could not attach to the local gateway: {e}"))?;
+                    .map_err(|e| crate::tr_format!("Could not attach to the local gateway: {e}", "无法连接本地网关：{e}", "無法連線至本機閘道：{e}"))?;
                 *self.owner_instance.lock().unwrap() = Some(owner.instance_id().to_owned());
                 Ok(())
             }
@@ -418,7 +419,7 @@ impl Connection {
         };
         if self.is_stock() && method == "session.create" {
             let stored = result["stored_session_id"].as_str()
-                .filter(|id| !id.is_empty()).ok_or("The gateway returned no stored session ID")?;
+                .filter(|id| !id.is_empty()).ok_or(tr("The gateway returned no stored session ID"))?;
             self.remember_stock_session(stored, &result)?;
         }
         Ok(result)
@@ -538,7 +539,7 @@ impl Connection {
     }
     fn remember_stock_session(&self, stored: &str, snapshot: &Value) -> Result<(), String> {
         let runtime = snapshot["session_id"].as_str()
-            .filter(|id| !id.is_empty()).ok_or("The gateway returned no live session ID")?;
+            .filter(|id| !id.is_empty()).ok_or(tr("The gateway returned no live session ID"))?;
         self.stock_sessions.lock().unwrap().insert(stored.to_owned(), StockSession {
             runtime: runtime.to_owned(), attached: true,
         });
@@ -556,7 +557,7 @@ impl Connection {
                 // Archived rows arrive with the page (the app filters them itself); the older
                 // polling dialect takes neither `scope` nor `query`, lists stored rows anyway, and
                 // pages up to 1,000 - so it keeps the sidebar's wider history window.
-                let input = params.as_object_mut().ok_or("Invalid stock session list parameters")?;
+                let input = params.as_object_mut().ok_or(tr("Invalid stock session list parameters"))?;
                 let ceiling = if legacy { 1_000 } else { 200 };
                 let limit = input.get("limit").and_then(Value::as_i64).unwrap_or(ceiling).clamp(1, ceiling);
                 let query = input.get("query").and_then(Value::as_str).map(str::trim)
@@ -590,7 +591,7 @@ impl Connection {
                 if let Some(hidden) = hidden { input.insert("include_hidden".into(), hidden); }
             }
             "session.create" => {
-                let input = params.as_object_mut().ok_or("Invalid stock session creation parameters")?;
+                let input = params.as_object_mut().ok_or(tr("Invalid stock session creation parameters"))?;
                 input.remove("generation_options");
                 input.remove("profile");
                 // Both dialects key a creation, but by different names: the canonical gateway takes
@@ -606,11 +607,11 @@ impl Connection {
                 | "file.attach" | "image.attach_bytes" | "approval.respond")
                 || (method == "config.set" && !legacy && params["key"] == "show_reasoning") =>
             {
-                let stored = params["session_id"].as_str().ok_or("Missing stored session ID")?;
+                let stored = params["session_id"].as_str().ok_or(tr("Missing stored session ID"))?;
                 let runtime = match self.stock_runtime(stored, true) {
                     Some(runtime) => runtime,
                     None => self.resume(stored, false).await?["session_id"].as_str()
-                        .ok_or("The gateway returned no live session ID")?.to_owned(),
+                        .ok_or(tr("The gateway returned no live session ID"))?.to_owned(),
                 };
                 params["session_id"] = json!(runtime);
                 let input = params.as_object_mut().expect("session parameters form an object");
@@ -674,7 +675,7 @@ impl Connection {
     ) -> Result<Value, String> {
         self.selection_is_current(selection)?;
         let owner = mercury_gateway::owner::ensure_configured(&self.root, provider)
-            .await.map_err(|e| format!("Could not apply provider settings: {e:#}"))?;
+            .await.map_err(|e| crate::tr_format!("Could not apply provider settings: {e:#}", "无法应用提供商设置：{e:#}", "無法套用供應商設定：{e:#}"))?;
         self.selection_is_current(selection)?;
         let same_owner = self.owner_instance.lock().unwrap().as_deref() == Some(owner.instance_id());
         if !same_owner || self.client.connection_state() != ConnectionState::Open {
@@ -699,14 +700,14 @@ impl Connection {
                         snapshot["info"]["generation_options"] = desired["generation_options"].clone();
                     }
                     Err(error) if matches!(error.reason(), Some("revision_conflict" | "stale_generation")) => continue,
-                    Err(error) => return Err(format!("Could not apply session model settings: {error}")),
+                    Err(error) => return Err(crate::tr_format!("Could not apply session model settings: {error}", "无法应用会话模型设置：{error}", "無法套用工作階段模型設定：{error}")),
                 }
             }
             snapshot["expected_instance_id"] = json!(owner.instance_id());
             self.selection_is_current(selection)?;
             return Ok(snapshot);
         }
-        Err("Session settings changed in another client; retry your selection".into())
+        Err(tr("Session settings changed in another client; retry your selection").into())
     }
     /// Apply only the chosen fields to the gateway's current settings. A fenced retry
     /// rereads those settings so it preserves edits made to other fields in another window.
@@ -718,7 +719,7 @@ impl Connection {
             let mut snapshot = self.resume(sid, false).await?;
             let current = &snapshot["info"]["generation_options"];
             let mut desired = current.clone();
-            desired.as_object_mut().ok_or("The gateway did not provide generation options")?.extend(changes.clone());
+            desired.as_object_mut().ok_or(tr("The gateway did not provide generation options"))?.extend(changes.clone());
             if *current == desired {
                 return Ok(snapshot);
             }
@@ -735,10 +736,10 @@ impl Connection {
                     return Ok(snapshot);
                 }
                 Err(error) if matches!(error.reason(), Some("revision_conflict" | "stale_generation")) => continue,
-                Err(error) => return Err(format!("Could not apply chat settings: {error}")),
+                Err(error) => return Err(crate::tr_format!("Could not apply chat settings: {error}", "无法应用聊天设置：{error}", "無法套用聊天設定：{error}")),
             }
         }
-        Err("Session settings changed in another client; retry your selection".into())
+        Err(tr("Session settings changed in another client; retry your selection").into())
     }
     pub async fn configure_session(
         &self, sid: &str, provider: &Config, options: &mercury_engine::models::GenerationOptions, selection: u64,
@@ -756,7 +757,7 @@ impl Connection {
         self.selection_is_current(selection)?;
         let owner = mercury_gateway::owner::ensure_local(&self.root, provider).await.map_err(|e| format!("{e:#}"))?;
         if !owner.is_native() {
-            if explicit { return Err("Apply model and provider changes through this gateway's own controls".into()); }
+            if explicit { return Err(tr("Apply model and provider changes through this gateway's own controls").into()); }
             let same_owner = self.owner_instance.lock().unwrap().as_deref() == Some(owner.instance_id());
             if !same_owner || self.client.connection_state() != ConnectionState::Open {
                 owner.connect(&self.client).await.map_err(|e| e.to_string())?;
@@ -771,7 +772,7 @@ impl Connection {
             && !mercury_engine::fallback::has_primary_fallbacks(&self.root, &settings)
         {
             self.selection_is_current(selection)?;
-            return Err("This model does not support image attachments. Choose an image-capable model or remove the image before sending.".into());
+            return Err(tr("This model does not support image attachments. Choose an image-capable model or remove the image before sending.").into());
         }
         let snapshot = self.selected_settings(sid, provider, options, selection).await?;
         params["expected_instance_id"] = snapshot["expected_instance_id"].clone();
@@ -789,7 +790,7 @@ impl Connection {
                 if let Some(barrier) = self.client.session_replay_barrier(&runtime) {
                     match barrier.wait().await {
                         true => {}
-                        false => return Err("Gateway disconnected during replay".into()),
+                        false => return Err(tr("Gateway disconnected during replay").into()),
                     }
                 }
                 let mut activate = json!({"session_id":runtime});
@@ -814,7 +815,7 @@ impl Connection {
         if let Some(barrier) = self.client.session_replay_barrier(sid)
             && !barrier.wait().await
         {
-            return Err("Gateway disconnected during replay".into());
+            return Err(tr("Gateway disconnected during replay").into());
         }
         if detach_others {
             let reply = self.client.request("session.resume", json!({"session_id":sid,"detach_others":true})).await;
@@ -915,7 +916,7 @@ impl Connection {
                                 Ok(ClientMessage::State(
                                     ConnectionState::Closed | ConnectionState::Error,
                                 ))
-                                | Err(_) => break "Gateway disconnected".into(),
+                                | Err(_) => break tr("Gateway disconnected").into(),
                                 _ => continue,
                             };
                             if fetch {
@@ -1054,11 +1055,11 @@ mod inflight;
 pub(super) fn history(snapshot: &Value) -> Result<History, String> {
     if let Some(native) = snapshot.get("native_history") {
         return serde_json::from_value(native.clone())
-            .map_err(|e| format!("Invalid gateway history: {e}"));
+            .map_err(|e| crate::tr_format!("Invalid gateway history: {e}", "网关历史记录无效：{e}", "閘道歷史紀錄無效：{e}"));
     }
     let rows = snapshot["messages"]
         .as_array()
-        .ok_or("The gateway returned no session history")?;
+        .ok_or(tr("The gateway returned no session history"))?;
     let mut history = History::default();
     let model = snapshot["info"]["model"].as_str().unwrap_or_default();
     let live = (snapshot["running"] == true).then_some(&snapshot["inflight"])
@@ -1161,7 +1162,7 @@ pub(super) fn terminal_status(payload: &Value) -> Option<Status> {
             payload["error"]
                 .as_str()
                 .or_else(|| payload["message"].as_str())
-                .unwrap_or("The gateway turn failed")
+                .unwrap_or(tr("The gateway turn failed"))
                 .into(),
         ),
         _ => return None,

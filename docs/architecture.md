@@ -50,6 +50,10 @@ The gateway and desktop launchers consume deployment reporting credentials befor
 
 ## Dependency direction
 
+The [language resolver](../crates/engine/src/language.rs) supplies locale defaults for desktop and terminal help. Desktop owns the [translation catalog](../crates/desktop/src/i18n/catalog.rs) and applies it at presentation boundaries. Keep identifiers, credentials, model names and user text out of translation lookups. System instructions ask the model to follow the script of a Chinese request unless the user specifies otherwise. This avoids imposing a desktop preference on other clients of the same gateway.
+
+[History search](../crates/engine/src/history_search.rs) uses literal substring matching for queries containing Han characters. This can scan more rows than the normal full-text index. The same authorized conversation list, role filters, page limits and snippet boundaries apply. The two scripts are searched as written without conversion.
+
 - The desktop and the gateway bundler assemble features. The bundler registers the stock adapters in [bundled.rs](../crates/gateway/src/bundled.rs). The core target starts at [lib.rs](../crates/gateway/src/lib.rs), although its manifest lives in [gateway/core](../crates/gateway/core/Cargo.toml).
 - Engine and storage are foundations. They can use focused lower-level crates and shared support. They stay independent of the desktop, gateway, Python host, Telegram transport, and concrete plugins, including through a helper crate.
 - Stock messaging adapters can use shared support and the gateway messaging API. The gateway core and stock adapters stay independent of concrete stock adapter crates. The existing shared Telegram transport and optional Reliquary memory integration are distinct from stock message delivery. The bundler is the place to connect multiple stock adapters. A crate nested inside one adapter can serve that adapter. Shared lower-level code can live under `crates/support/`.

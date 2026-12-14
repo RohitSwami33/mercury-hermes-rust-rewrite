@@ -1,0 +1,2 @@
+"NSMicrophoneUsageDescription" = "Mercury 使用麥克風進行聽寫和語音對話。啟用喚醒詞後，Mercury 也會在閒置時聆聽喚醒詞。";
+"NSSpeechRecognitionUsageDescription" = "Mercury 在這台 Mac 上辨識喚醒詞並將語音轉為文字。錄音不會傳送給模型供應商。";
