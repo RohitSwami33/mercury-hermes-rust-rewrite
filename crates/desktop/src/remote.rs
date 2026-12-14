@@ -171,7 +171,7 @@ impl Route {
     pub fn stock_profile(&self) -> Option<&str> {
         match self { Self::Remote { profile, .. } => profile.as_deref(), Self::Local => None }
     }
-    fn for_stock_profile(mut self, profile: &str) -> Result<Self, String> {
+    pub(super) fn for_stock_profile(mut self, profile: &str) -> Result<Self, String> {
         if let Self::Remote { stock_base: Some(_), profile: slot, .. } = &mut self {
             if !valid_stock_profile(profile) {
                 return Err("Invalid gateway profile name.".into());
@@ -278,6 +278,7 @@ impl Connection {
     /// or a refused Mercury-shaped call made the gateway prove it.
     pub fn is_stock(&self) -> bool { self.route.is_stock() || self.stock.load(Ordering::SeqCst) }
     pub fn watch_policy(self: Arc<Self>) -> Task<Message> {
+        let source = Arc::downgrade(&self);
         let mut events = self.client.subscribe();
         let stop = self.stop.clone();
         let route = self.route.clone();
@@ -294,7 +295,7 @@ impl Connection {
                 _ => {}
             }
         });
-        Task::run(stream, move |event| match event {Some(withdrawn)=>Message::GatewayPolicy(route.clone(), withdrawn),None=>Message::GatewayOffline(route.clone())})
+        Task::run(stream, move |event| match event {Some(withdrawn)=>Message::GatewayPolicy(route.clone(), withdrawn),None=>Message::GatewayOffline(source.clone())})
     }
     pub fn matches(&self, root: &Path, route: &Route) -> bool {
         self.root == root && self.route == *route

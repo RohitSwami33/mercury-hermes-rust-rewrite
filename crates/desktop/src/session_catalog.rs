@@ -44,8 +44,19 @@ impl Mercury {
             .or_else(|| catalog.active_session())
     }
 
-    pub(super) fn restore_local_sidebar(&mut self) -> Option<SessionSummary> {
+    pub(super) fn restore_local_sidebar(
+        &mut self,
+        requested: Option<&SessionSummary>,
+    ) -> Option<SessionSummary> {
         let catalog = self.read_catalog()?;
+        if let Some(summary) = requested {
+            self.projects = catalog.projects().to_vec();
+            self.project = self
+                .projects
+                .iter()
+                .find(|p| Some(&p.id) == summary.project_id.as_ref())
+                .cloned();
+        }
         self.tabs = tabs::State::load(&catalog);
         self.refresh_local_sessions(&catalog);
         catalog.active_session()

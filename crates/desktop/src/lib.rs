@@ -452,7 +452,8 @@ enum Message {
     Hud(hud::Action), SyncTick, #[cfg(feature = "ui-test")] HudTestInput, WindowClose(iced::window::Id), WindowFrame(window_frame::Action), Account(accounts::Action), OpenInWindow(String), SubagentOpen(Option<String>), QuickEntry(quick_entry::Action), Overlay(overlays::Action), Pet(pets::Action), OpenRoutineChat(String), Cron(CronUi), Webhook(webhooks::Action), Profile(profiles::Action), Starmap(starmap::Action), WindowId(Option<iced::window::Id>), WebviewBounds(Option<iced::Rectangle>), WebviewTick, Slash(slash::Action), Onboarding(onboarding::Action), PortalAccent(shell_art::Accent), PortalBackground(shell_art::Ground), PortalArtwork(shell_art::Artwork), PortalLayout { classic: bool }, ColorPicker(color_picker::Action), Connection(connections::Action), Tls(tls_prompt::Action), Bot(bots::Action), Reasoning(reasoning::Action), Notification(notifications::Action), Billing(billing::Action), Capability(capabilities::Action), Tray(tray::Action), Starter(starter::Action), UsageStats(usage_stats::Action), UsageFrames(usage_frames::Action), BotScreen(bot_screen::Action),
     Edit(text_editor::Action), Send, Stop,
     GatewayListing(chat_view::listing::Event),
-    Approve(String, u64, bool), Gateway(u64, remote::Update), GatewayPolicy(remote::Route, bool), GatewayOffline(remote::Route), Teams(teams::Action),
+    MachineChats(chat_view::machines::Event),
+    Approve(String, u64, bool), Gateway(u64, remote::Update), GatewayPolicy(remote::Route, bool), GatewayOffline(std::sync::Weak<remote::Connection>), Teams(teams::Action),
     NewChat, SelectChat(String), Search(String), Navigate(Screen), GatewayScope(Option<String>), GatewayQueue(String, String, chat_view::QueueAction),
     ChoosePortal(bool), BaseUrl(String), Model(String), ApiKey(String), SaveProvider,
     Models(models::Action),
@@ -506,6 +507,7 @@ impl fmt::Debug for Message {
         f.write_str(match self {
             Self::ApiKey(_) => "ApiKey([redacted])", Self::SyncTick => "SyncTick", #[cfg(feature = "ui-test")] Self::HudTestInput => "HudTestInput", Self::Edit(_) => "Edit", Self::Send => "Send", Self::Stop => "Stop",
             Self::GatewayListing(_) => "GatewayListing",
+            Self::MachineChats(_) => "MachineChats",
             Self::Approve(..) => "Approve", Self::Gateway(..) => "Gateway", Self::GatewayPolicy(..) => "GatewayPolicy", Self::GatewayOffline(_) => "GatewayOffline", Self::Teams(_) => "Teams",
             Self::NewChat => "NewChat", Self::SelectChat(_) => "SelectChat", Self::Search(_) => "Search", Self::GatewayScope(_) => "GatewayScope", Self::GatewayQueue(..) => "GatewayQueue",
             Self::Navigate(_) => "Navigate", Self::ChoosePortal(_) => "ChoosePortal", Self::BaseUrl(_) => "BaseUrl",
@@ -612,6 +614,7 @@ struct Mercury {
     vault: vault::State,
     scheduled: scheduled::Scheduled,
     gateway_pool: std::collections::HashMap<remote::Route, Arc<remote::Connection>>,
+    machines: chat_view::machines::List,
     teams: teams::State,
     local_gateway: local_gateway::State,
     checkpoints: checkpoint_ui::State,
@@ -649,6 +652,7 @@ impl Mercury {
             vault: vault::State::default(),
             scheduled: scheduled::Scheduled::new(),
             gateway_pool: std::collections::HashMap::new(),
+            machines: chat_view::machines::List::default(),
             teams: teams::State::default(),
             local_gateway: local_gateway::State::default(),
             checkpoints: checkpoint_ui::State::default(),
@@ -1414,6 +1418,7 @@ impl Mercury {
             Message::Send => return self.send(),
             Message::Gateway(epoch, update) => { if epoch == self.run_id { return self.gateway_update(update); } }
             Message::GatewayListing(event) => return self.update_listing(event),
+            Message::MachineChats(event) => return self.machine_event(event),
             Message::GatewayPolicy(route, withdrawn) => {
                 teams::invalidate(self, &route);
                 let selected = route.view_key().is_some_and(|key| self.chat.route_key().as_deref()==Some(key.as_str()));
@@ -1422,9 +1427,16 @@ impl Mercury {
                 let roster=if selected && !withdrawn && self.bots.roster && self.chat.is_remote() { bots::update_remote(self,bots::Action::RemoteRefresh) } else { Task::none() };
                 return Task::batch([policy,roster]);
             }
-            Message::GatewayOffline(route) => {
-                if self.gateway_pool.contains_key(&route) && route.view_key().is_some_and(|key|self.chat.route_key().as_deref()==Some(key.as_str())) {
-                    self.bots.clear_remote(); teams::disconnected(self,&route);
+            Message::GatewayOffline(source) => {
+                let Some(conn) = source.upgrade() else { return Task::none() };
+                let route = &conn.route;
+                if !self.gateway_pool.get(route).is_some_and(|live| Arc::ptr_eq(live, &conn)) {
+                    return Task::none();
+                }
+                // Retire outstanding rows, but keep the pooled connection for Retry.
+                self.machines.invalidate(route);
+                if self.chat.connection().as_ref().is_some_and(|active| Arc::ptr_eq(active, &conn)) {
+                    self.bots.clear_remote(); teams::disconnected(self,route);
                     return self.gateway_update(remote::Update::Offline("Gateway disconnected".into()));
                 }
             }
