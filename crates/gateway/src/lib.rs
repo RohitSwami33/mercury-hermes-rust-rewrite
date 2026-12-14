@@ -48,6 +48,7 @@ mod tool_preview;
 mod upload;
 mod webhooks;
 mod terminal;
+mod archived_tools;
 mod authority;
 mod plugin_updates;
 mod scheduler;
@@ -1907,6 +1908,12 @@ impl Shared {
                 let session = self.resolve(params).await?;
                 let view = lock(&session.view);
                 Ok(json!({"output":if view.running {"Running"} else {"Idle"}}))
+            }
+            "session.transcript" if params["archived_tools"] == true || params.get("tool_result_ref").is_some() => {
+                let session = self.resolve(params).await?;
+                let sid = lock(&session.summary).id.clone();
+                let view = lock(&session.view);
+                archived_tools::page(&self.profile_id, &sid, &view.history, &view.authority.transcript_gaps(), params)
             }
             "session.export" => {
                 let format = export_format(params)?;

@@ -595,6 +595,12 @@ session.search {"query":"amber checklist","limit":20}
 
 The index is derived from saved transcript text. Opening a profile adds a missing index and backfills it from the transcript, including for profiles created by the version 2 skill preview. The index follows saved writes, rewinds and deletions. A private owner client can send `session.search.rebuild {}` to rebuild it for the current profile. [Native storage](../engine/src/history_search.rs) · [Catalog visibility](../library/src/lifecycle.rs)
 
+## Compaction and archived tool results
+
+When a manual summary is in progress, another client can still submit a prompt. The owner holds the engine while it summarizes. If the transcript and route are unchanged, the summary commits with the current admission receipts before the new turn starts inference. Conflicting edits or handoffs discard the stale summary.
+
+After compression, use `session.transcript` with `archived_tools: true`, `offset` and `limit` (1 to 100). Each entry names the tool and includes its byte length and a `tool_result_ref` scoped to that profile, session, entry and content. To read the stored text, call the same method with the reference and follow `next_byte_offset` as `byte_offset` until it is null. Chunks are at most 64 KiB and never split a UTF-8 character. A reference stops working when the conversation no longer contains that archived result.
+
 ## Bot screen
 
 On a Linux profile host, `display.status` reports whether the bot desktop is installed and running and who holds its input lease. The private profile client also receives the host display, PID, and socket when it is running. Profile-wide access is required.
