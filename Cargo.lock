@@ -5585,6 +5585,7 @@ dependencies = [
  "mercury-cliproxyapi-plugin",
  "mercury-engine",
  "mercury-native-speech",
+ "mercury-optimization-plugin",
  "mercury-warlock-tools",
  "process-wrap",
  "rcgen",
@@ -5617,6 +5618,7 @@ dependencies = [
  "mercury-engine",
  "mercury-gateway-core",
  "mercury-library",
+ "mercury-optimization-plugin",
  "mercury-reliquary-plugin",
  "mercury-slack-plugin",
  "mercury-teams-plugin",
@@ -5712,6 +5714,10 @@ dependencies = [
  "serde_json",
  "tokenizers",
 ]
+
+[[package]]
+name = "mercury-optimization-plugin"
+version = "0.3.1"
 
 [[package]]
 name = "mercury-python-host"

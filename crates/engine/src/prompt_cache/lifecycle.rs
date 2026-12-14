@@ -159,7 +159,12 @@ impl Clock {
         })
     }
 
-    fn estimate(&self, now: i64, rates: Option<&Rates>) -> Value {
+    fn estimate(
+        &self,
+        plugin: Option<super::OptimizationPlugin>,
+        now: i64,
+        rates: Option<&Rates>,
+    ) -> Value {
         let elapsed = now.saturating_sub(self.at_ms);
         let ttl = self.tier.lifetime_ms();
         let remaining = ttl.saturating_sub(elapsed).clamp(0, ttl);
@@ -170,24 +175,26 @@ impl Clock {
         } else if let Some(rate) = rates
             && let Some(write) = rate.write(self.tier)
         {
-            let prefix = self.usage.cache_read.saturating_add(self.usage.cache_write) as f64;
-            let replay =
-                (prefix * rate.cache_read + self.usage.input as f64 * rate.input + rate.output)
-                    / 1e6;
-            let avoided = prefix * (write - rate.cache_read) / 1e6;
-            result["estimated_keep_alive_usd"] = json!(replay);
-            result["estimated_savings_usd"] = json!(avoided - replay);
             if !rate.allow_keep_alive {
                 "disabled"
-            } else if self.replay.is_none() {
-                "unavailable"
-            } else if avoided <= replay {
-                "not_economical"
-            } else if remaining > ttl / 10 {
-                "warm"
+            } else if let Some(plugin) = plugin {
+                if self.replay.is_none() {
+                    "unavailable"
+                } else {
+                    let prefix = self.usage.cache_read.saturating_add(self.usage.cache_write);
+                    let (cost, savings, state) = (plugin.refresh)(
+                        [prefix, self.usage.input],
+                        [rate.input, rate.output, rate.cache_read, write],
+                        remaining,
+                        ttl,
+                    );
+                    result["estimated_keep_alive_usd"] = json!(cost);
+                    result["estimated_savings_usd"] = json!(savings);
+                    result["eligible"] = json!(state == "eligible");
+                    state
+                }
             } else {
-                result["eligible"] = json!(true);
-                "eligible"
+                "disabled"
             }
         } else {
             "unpriced"
@@ -198,6 +205,14 @@ impl Clock {
 }
 
 impl Session {
+    /// Installing or removing the policy never rearms an existing prompt.
+    pub fn set_optimization_plugin(&mut self, plugin: Option<super::OptimizationPlugin>) {
+        self.optimization_plugin = plugin;
+        if let Some(clock) = &mut self.cache_clock {
+            clock.replay = None;
+        }
+    }
+
     pub(crate) fn configure_cache_tier(
         &self,
         provider: &mut Provider,
@@ -267,7 +282,7 @@ impl Session {
             .find(|r| r.matches(provider.config()));
         let mut status = match &self.cache_clock {
             Some(clock) if clock.matches(&provider) => {
-                clock.estimate(now_ms, rate)
+                clock.estimate(self.optimization_plugin, now_ms, rate)
             }
             _ => json!({"state":"cold","eligible":false}),
         };

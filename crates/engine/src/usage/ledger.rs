@@ -80,12 +80,10 @@ fn ledger_signature(mut file: &File, length: u64) -> std::io::Result<[u8; 32]> {
     let read = (|| -> std::io::Result<()> {
         file.rewind()?;
         let mut block = [0; 8192];
-        let mut remaining = length;
-        while remaining != 0 {
-            let n = remaining.min(block.len() as u64) as usize;
+        for offset in (0..length).step_by(block.len()) {
+            let n = (length - offset).min(block.len() as u64) as usize;
             file.read_exact(&mut block[..n])?;
             hash.update(&block[..n]);
-            remaining -= n as u64;
         }
         Ok(())
     })();
@@ -327,6 +325,22 @@ mod tests {
             }
             assert!(ledger_signature(&file, len as u64 + 1).is_err());
             assert_eq!(file.stream_position().unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn a_bounded_signature_ignores_the_suffix_and_restores_an_interior_position() {
+        let mut file = tempfile::tempfile().unwrap();
+        let data = vec![b'x'; 16_401];
+        file.write_all(&data).unwrap();
+        file.seek(SeekFrom::Start(17)).unwrap();
+        for length in [0, 1, 8192, 8193, 16_384] {
+            let expected = ring::digest::digest(&ring::digest::SHA256, &data[..length]);
+            assert_eq!(
+                ledger_signature(&file, length as u64).unwrap().as_slice(),
+                expected.as_ref()
+            );
+            assert_eq!(file.stream_position().unwrap(), 17);
         }
     }
 

@@ -14,6 +14,12 @@ const UPGRADE_AFTER_MS: i64 = 5 * 60 * 1000;
 
 mod lifecycle;
 pub use lifecycle::Rates;
+
+/// The bundled host may supply a policy. Only counts, rates and durations cross this boundary.
+#[derive(Clone, Copy)]
+pub struct OptimizationPlugin {
+    pub refresh: fn([u64; 2], [f64; 4], i64, i64) -> (f64, f64, &'static str),
+}
 pub(crate) use lifecycle::{Clock, validate};
 
 /// The settings `prompt_cache_ttl` accepts.
