@@ -185,7 +185,12 @@ impl Scan {
             self.report.partial = true;
             return;
         }
-        let Ok(dir) = parent.open_dir(name) else {
+        // The name can be replaced after symlink_metadata. Bind the no-follow
+        // check to the open itself, including at the managed roots.
+        let Ok(dir) = parent.try_clone().and_then(|handle| {
+            cap_primitives::fs::open_dir_nofollow(&handle.into_std_file(), name.as_ref())
+                .map(Dir::from_std_file)
+        }) else {
             self.report.partial = true;
             return;
         };

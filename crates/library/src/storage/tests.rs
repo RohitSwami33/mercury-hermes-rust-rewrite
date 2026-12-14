@@ -293,6 +293,39 @@ fn missing_entries_are_optional_but_failed_inspections_and_wrong_kinds_are_parti
     assert_eq!(report.total(), StorageTally::default());
 }
 
+#[cfg(unix)]
+#[test]
+fn replacing_a_checked_upload_directory_with_a_sibling_link_is_partial() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = Dir::open_ambient_dir(tmp.path(), ambient_authority()).unwrap();
+    let workspace = tmp.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::write(workspace.join("draft.txt"), b"private draft").unwrap();
+    for area in [Area::Uploads, Area::SessionUploads] {
+        let uploads = tmp.path().join("uploads");
+        std::fs::create_dir(&uploads).unwrap();
+        let mut check = Scan {
+            report: ProfileStorage::default(),
+            now: SystemTime::now(),
+            remaining: ENTRY_LIMIT,
+        };
+        assert!(
+            check
+                .root_entry(root.symlink_metadata("uploads"), Metadata::is_dir)
+                .is_some()
+        );
+        std::fs::rename(&uploads, tmp.path().join("original")).unwrap();
+        symlink("workspace", &uploads).unwrap();
+        check.descend(&root, OsStr::new("uploads"), area, 1);
+        assert!(check.report.partial);
+        assert_eq!(check.report.total().bytes, 0);
+        assert_eq!(check.remaining, ENTRY_LIMIT);
+        std::fs::remove_file(&uploads).unwrap();
+        std::fs::remove_dir(tmp.path().join("original")).unwrap();
+    }
+}
+
 #[test]
 fn session_uploads_and_governed_receipts_count_without_web_expiry() {
     let tmp = tempfile::tempdir().unwrap();
