@@ -430,7 +430,7 @@ Set `deliver: "inbox"` when creating a scheduled routine (for example via `cron.
 
 Google Workspace is an official optional skill. Install it from **Skills** in the profile that will run the morning briefing. Mercury includes the document for offline installation. Connect your calendar and mail separately. Installing the skill grants no account access.
 
-The desktop checks for an enabled copy before saving a briefing that depends on Workspace. Profiles that already have a copy retain their edits, review history and disabled choices. If two saved copies differ, Mercury keeps both inactive until you reconcile them.
+The desktop checks for an enabled copy before saving a briefing that depends on Workspace. Profiles that already have a copy retain their edits, review history and disabled choices. If two saved copies differ, Mercury keeps both inactive until you reconcile them. The template declares its required skills. Editing a briefing keeps those requirements. A new custom routine may mention Workspace without requiring it. Mercury recognizes earlier briefing templates when you reopen a saved job.
 
 Successful reads of a managed skill through either `skill_view` or `skill_manage` count toward its recorded use. The idle curator uses recent activity when considering that skill for archival.
 

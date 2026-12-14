@@ -393,6 +393,7 @@ impl Scheduled {
                         let _ = self.update(Action::Scratch, config.clone());
                         if let Some(editor) = &mut self.editor {
                             editor.draft.name = name; editor.draft.schedule = schedule.clone(); editor.draft.prompt = prompt.clone();
+                            editor.draft.required_skills.clone_from(&t.required_skills);
                             editor.prompt = text_editor::Content::with_text(&prompt);
                             editor.frequency = Frequency::for_expression(&schedule);
                         }
@@ -518,7 +519,7 @@ impl Scheduled {
                 return Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
-                            super::routines::check_setup(profile.as_deref(), &draft.prompt)?;
+                            super::routines::check_setup(profile.as_deref(), &draft.required_skills)?;
                             if let Some(id) = id {
                                 store.update(&id, draft, Utc::now())
                             } else {
@@ -614,8 +615,8 @@ impl Scheduled {
         use super::routines::TEMPLATES;
         if let Some((i, values)) = &self.template && let Some(t) = TEMPLATES.get(*i) {
             let mut form = column![text(t.title.clone()).size(15).font(semibold()), text(t.description.clone()).size(12).style(muted)].spacing(10);
-            if super::routines::needs_workspace(&t.prompt) {
-                form = form.push(text("In Skills, install and enable Google Workspace for this profile. Connect your calendar and mail separately. Installing a skill grants no account access.").size(12));
+            for skill in &t.required_skills {
+                form = form.push(text(format!("Install and enable {skill} in Skills for this profile. Installing a skill grants no account access.")).size(12));
             }
             for slot in t.slots.iter().filter(|s| s.name != "deliver") {
                 let value = values.get(&slot.name).cloned().unwrap_or_default();
@@ -1331,16 +1332,18 @@ mod trigger_tests {
         skill_catalog::install(other.path(), WORKSPACE_ID).await.unwrap();
         let [current, previous] = skill_catalog::workspace_ids();
         assert_ne!(current, previous);
-        for expected in ["Install Google Workspace", "disabled"] {
+        assert_eq!(scheduled.editor.as_ref().unwrap().draft.required_skills, [current]);
+        for expected in ["Install ", "disabled"] {
             for id in [current, previous] {
-                let draft = prompt.replace(WORKSPACE_ID, id);
+                scheduled.editor.as_mut().unwrap().draft.required_skills = vec![id.to_owned()];
+                let draft = "Review today's calendar";
                 scheduled.editor.as_mut().unwrap().prompt = text_editor::Content::with_text(&draft);
                 apply(&mut scheduled, Action::Save).await;
                 assert!(scheduled.error.as_deref().unwrap().contains(expected));
                 assert!(store.jobs().unwrap().is_empty());
                 assert_eq!(scheduled.editor.as_ref().unwrap().prompt.text(), draft);
             }
-            if expected == "Install Google Workspace" {
+            if expected == "Install " {
                 // An older profile keeps the document under its original catalog key.
                 let saved = serde_json::json!({"installed":{(previous):"Legacy briefing instructions"}});
                 std::fs::write(root.join("desktop-skills.json"), saved.to_string()).unwrap();
@@ -1353,12 +1356,24 @@ mod trigger_tests {
         assert!(scheduled.editor.is_none());
         let jobs = store.jobs().unwrap();
         assert_eq!(jobs.len(), 1);
-        assert!(jobs[0].prompt.contains(previous));
-        assert!(crate::routines::check_setup(Some(root), &prompt).is_ok());
+        assert_eq!(jobs[0].prompt, "Review today's calendar");
+        let required = jobs[0].draft().required_skills;
+        assert_eq!(required, [previous]);
+        assert!(crate::routines::check_setup(Some(root), &required).is_ok());
         skill_catalog::remove(root, WORKSPACE_ID).unwrap();
-        assert!(crate::routines::check_setup(Some(root), &jobs[0].prompt).is_err());
-        assert!(crate::routines::check_setup(None, "Review today's notes").is_ok());
-        assert!(crate::routines::check_setup(Some(root), "follow the google-workspace skill's references/daily-brief.md procedure").is_err());
+        assert!(crate::routines::check_setup(Some(root), &required).is_err());
+        assert!(crate::routines::check_setup(None, &required).is_err());
+        assert!(crate::routines::check_setup(None, &[]).is_ok());
+        assert!(crate::routines::check_setup(Some(root), &["other/skill".into()]).is_err());
+
+        let _ = scheduled.update(Action::Scratch, config());
+        let unrelated = format!("Write about Google Workspace and catalog:{current}");
+        scheduled.editor.as_mut().unwrap().prompt = text_editor::Content::with_text(&unrelated);
+        apply(&mut scheduled, Action::Save).await;
+        assert!(scheduled.error.is_none(), "{:?}", scheduled.error);
+        let jobs = store.jobs().unwrap();
+        let scratch = jobs.iter().find(|j| j.prompt == unrelated).unwrap();
+        assert!(scratch.draft().required_skills.is_empty());
     }
 
     #[tokio::test]

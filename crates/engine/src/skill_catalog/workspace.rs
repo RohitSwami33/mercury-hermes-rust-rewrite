@@ -11,7 +11,20 @@ pub fn workspace_ids() -> [&'static str; 2] {
     [WORKSPACE_ID, PREVIOUS.as_str()]
 }
 
-pub(super) fn canonical(id: &str) -> &str {
+/// Recognize pre-metadata briefings only when opening a legacy job.
+pub(crate) fn legacy_routine_skills(prompt: &str) -> Vec<String> {
+    if workspace_ids()
+        .iter()
+        .any(|id| prompt.contains(&format!("catalog:{id}")))
+        || prompt.contains("google-workspace skill's references/daily-brief.md")
+    {
+        vec![WORKSPACE_ID.to_owned()]
+    } else {
+        Vec::new()
+    }
+}
+
+pub fn canonical(id: &str) -> &str {
     if id == PREVIOUS.as_str() {
         WORKSPACE_ID
     } else {

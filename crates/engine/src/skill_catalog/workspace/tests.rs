@@ -2,6 +2,26 @@ use super::*;
 use tempfile::tempdir;
 
 #[test]
+fn saved_routines_recognize_both_catalog_ids_and_the_original_briefing() {
+    assert_eq!(workspace_ids(), [WORKSPACE_ID, PREVIOUS.as_str()]);
+    for id in workspace_ids() {
+        assert_eq!(canonical(id), WORKSPACE_ID);
+        assert_eq!(
+            legacy_routine_skills(&format!("use catalog:{id} today")),
+            [WORKSPACE_ID]
+        );
+    }
+    assert_eq!(
+        legacy_routine_skills(
+            "follow the google-workspace skill's references/daily-brief.md procedure"
+        ),
+        [WORKSPACE_ID]
+    );
+    assert!(legacy_routine_skills("Read about Google Workspace").is_empty());
+    assert_eq!(canonical("official/other"), "official/other");
+}
+
+#[test]
 fn a_short_row_cannot_hide_the_valid_snapshot_or_duplicate_a_new_entry() {
     let previous = vec![
         json!(PREVIOUS.as_str()),

@@ -7,7 +7,8 @@ use serde_json::{Value,json};
 use std::{collections::{BTreeMap,BTreeSet},fs,io::Write,path::Path,sync::LazyLock};
 
 mod workspace;
-pub use workspace::{WORKSPACE_ID, workspace_ids};
+pub use workspace::{WORKSPACE_ID, workspace_ids, canonical as canonical_id};
+pub(crate) use workspace::legacy_routine_skills;
 
 static DOCUMENTS:LazyLock<BTreeMap<String,String>>=LazyLock::new(||{
     let docs=serde_json::from_reader(GzDecoder::new(include_bytes!("../assets/catalog/documents.json.gz").as_slice())).expect("bundled Mercury skills");

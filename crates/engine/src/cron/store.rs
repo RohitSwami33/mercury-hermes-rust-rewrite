@@ -948,6 +948,8 @@ fn build(mut draft: Draft, now: DateTime<Utc>, previous: Option<&Job>) -> Result
     ensure!(!draft.no_agent || !script.is_empty(), "A script-only job needs a script");
     ensure!(script.len() <= 1024 && monitor.len() <= 2048, "The script or monitor is too long");
     let mut extra = previous.map_or_else(BTreeMap::new, |job| job.extra.clone());
+    // An explicit empty list distinguishes a new scratch job from an old briefing.
+    extra.insert("required_skills".into(), serde_json::json!(draft.required_skills));
     let web = monitor.starts_with("http://") || monitor.starts_with("https://");
     for (name, value) in [
         ("script", script.as_str()),
@@ -1235,6 +1237,22 @@ fn prune(document: &mut Document) {
 #[cfg(test)]
 mod gateway_recovery_tests {
     use super::*;
+
+    #[test]
+    fn routine_skill_metadata_distinguishes_new_drafts_from_legacy_jobs() {
+        let now = Utc::now();
+        let [current, previous] = crate::skill_catalog::workspace_ids();
+        let draft = Draft { prompt: format!("Write about catalog:{previous}"), ..Default::default() };
+        let mut job = build(draft, now, None).unwrap();
+        assert!(job.draft().required_skills.is_empty());
+        job.extra.remove("required_skills");
+        let mut migrated = job.draft();
+        assert_eq!(migrated.required_skills, [current]);
+        migrated.prompt = "Summarize my day".into();
+        let edited = build(migrated, now, Some(&job)).unwrap();
+        assert_eq!(edited.draft().required_skills, [current]);
+        assert_eq!(edited.prompt, "Summarize my day");
+    }
 
     fn channel() -> String {
         format!("channel:route-{}", "a".repeat(64))
