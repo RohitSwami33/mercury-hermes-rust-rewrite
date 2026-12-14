@@ -420,6 +420,10 @@ Check [native operations](#supported-operations) and the [parity inventory](../.
 
 The gateway commits a successful script or agent result to run history before publishing it to the saved channel or profile Inbox. The scheduler can resume publication after restart from that record and reuse its outbox intent or Inbox item by run ID.
 
+A private local scheduler adapter can request one wakeup through `cron.manage`. Send `action: "arm"` with the owner's exact `profile_id` and `job_id`. Keep the returned `token` private. At the returned UTC `fire_at`, send the same fields and token with `action: "fire"` to the same owner. The window ends at `expires_at` (the routine grace period, capped at five minutes). Re-arming that slot, pausing, editing or deleting the routine revokes the ticket. Early, stale, wrong-profile and expired requests cannot start work. A busy or draining owner can be retried within the window.
+
+The native timer stays active. An accepted fire and every valid duplicate share one scheduled `run_id`, even across an owner restart. The ticket retains the winning ID through expiry if run history is pruned. Check `status` for `accepted` or `duplicate` and use `cron.status` for the outcome. Manual Run now has a separate claim, consumes no scheduled repeat and leaves the slot available after the manual run finishes. No public webhook is installed.
+
 Run history and native `cron.trigger` results expose `delivery` separately from the computation's `status`. A channel delivery can be `pending`, `queued`, `held`, or `missing_route`; a profile Inbox delivery moves from `pending` to `delivered`. The record includes the route and the outbox intent ID (or Inbox item ID) when one exists. Use a channel intent ID in `messaging.status` to inspect later transport outcomes.
 
 ### Profile Inbox consumer contract

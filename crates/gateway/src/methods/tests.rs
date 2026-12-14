@@ -1,5 +1,6 @@
 use super::*;
 
+mod external_routine;
 mod profile;
 
 fn peer(local_native: bool) -> Peer {

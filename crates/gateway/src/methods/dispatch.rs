@@ -1703,6 +1703,9 @@ impl Shared {
     async fn manage_cron(self: &Arc<Self>, params: &Value) -> RpcResult {
         let store = self.scheduler.clone();
         let action = optional_string(params, "action")?.unwrap_or("list").to_owned();
+        if matches!(action.as_str(), "arm" | "fire") {
+            return self.external_routine(params, action == "arm").await;
+        }
         let name = optional_string(params, "name")?.map(str::to_owned);
         let disabled = params["include_disabled"].as_bool().unwrap_or(true);
         let deliver = optional_string(params, "deliver")?.unwrap_or("local");
