@@ -3,13 +3,18 @@ use axum::routing::get;
 
 #[tokio::test]
 async fn authorized_summary_crosses_owner_restart_without_an_inline_request() {
+    check_summary_policy(0).await;
+    check_summary_policy(100_000).await;
+}
+
+async fn check_summary_policy(budget: u64) {
     let root = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
     ProfileSettings::update(root.path(),json!({
         "memory_provider":"off","mcp_tools":false,
         "prompt_cache_prices":[{"base_url":base,"model":"snapshot-fixture","input":1.0,
-            "output":2.0,"cache_read":0.1,"write_5m":1.25,"prepare_summary_budget_micros":100_000}]
+            "output":2.0,"cache_read":0.1,"write_5m":1.25,"prepare_summary_budget_micros":budget}]
     }).as_object().unwrap()).unwrap();
     let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
     let app = Router::new()
@@ -40,6 +45,18 @@ async fn authorized_summary_crosses_owner_restart_without_an_inline_request() {
     let session = json!({"session_id":id});
     turn(&a, &id, "first", &"red canoe ".repeat(3400)).await;
     turn(&a, &id, "second", "recent prompt").await;
+    if budget == 0 || !cfg!(feature = "optimization") {
+        // Shut down cleanly before inspecting the log so a scheduled request
+        // cannot race the assertion. Both foreground turns still completed.
+        let usage = a.request("session.usage", session.clone()).await.unwrap();
+        assert_eq!(usage["prepared_summaries"], 0, "{usage}");
+        a.close();
+        owner.stop().await.unwrap();
+        process.0.wait().unwrap();
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        server.abort();
+        return;
+    }
     let mut usage = Value::Null;
     for _ in 0..100 {
         usage = a.request("session.usage", session.clone()).await.unwrap();

@@ -48,6 +48,7 @@ keyring = { version = "3.6", default-features = false, features = ["windows-nati
 windows = { version = "0.62.2", features = ["Win32_System_Threading", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_Security"] }
 
 [dev-dependencies]
+mercury-optimization-plugin = { path = "../plugins/optimization" }
 # Exercise the optional Warlock path in tests and mutation checks.
 mercury-engine = { path = ".", features = ["warlock"] }
 axum = "0.8"

@@ -229,6 +229,7 @@ pub struct GatewayConfig {
     pub adapters: Vec<messaging::AdapterConfig>,
     pub stock_adapters: Vec<messaging::StockAdapter>,
     pub teams_plugin: Option<stock_plugins::TeamsPlugin>,
+    pub optimization_plugin: Option<OptimizationPlugin>,
     pub messaging_audio: Option<Arc<dyn messaging::AudioService>>,
     #[cfg(any(test, feature = "test-support"))]
     telegram_transport: Option<Arc<dyn mercury_telegram::Transport>>,
@@ -249,6 +250,7 @@ impl GatewayConfig {
             adapters: Vec::new(),
             stock_adapters: Vec::new(),
             teams_plugin: None,
+            optimization_plugin: None,
             messaging_audio: None,
             #[cfg(any(test, feature = "test-support"))]
             telegram_transport: None,
@@ -552,6 +554,7 @@ impl Gateway {
             instance_id: new_id(),
             shutdown,
             admission_paused: CancellationToken::new(),
+            optimization_plugin: config.optimization_plugin,
             drain_deadline: OnceLock::new(),
             admitted_operations: tokio_util::task::TaskTracker::new(),
             readiness: readiness::Readiness::new(),
@@ -745,7 +748,10 @@ struct ListFilter {
     scoped_sessions: Option<std::collections::BTreeSet<String>>,
 }
 
+pub use mercury_engine::prompt_cache::OptimizationPlugin;
+
 struct Shared {
+    optimization_plugin: Option<OptimizationPlugin>,
     authority_epoch: u64,
     hosted_rooms: bool,
     profile_id: String,
@@ -1454,6 +1460,7 @@ impl Shared {
                     format!("Could not open session: {e:#}"),
                 )
             })?;
+        engine.set_optimization_plugin(self.optimization_plugin);
         // Opening the engine now holds the same conversation lock as workspace remapping.
         if matches!(&summary.source, mercury_library::SessionSource::Upstream { .. }) && settings.source != "scheduled"
             && self.library.workspace_for_session(id).map_err(RpcError::internal)?.or_else(|| settings.cwd.clone()) != workspace

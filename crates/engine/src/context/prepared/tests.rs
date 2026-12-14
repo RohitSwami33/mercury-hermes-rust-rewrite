@@ -1,4 +1,11 @@
 use super::*;
+
+fn policy() -> crate::prompt_cache::OptimizationPlugin {
+    crate::prompt_cache::OptimizationPlugin {
+        refresh: mercury_optimization_plugin::refresh,
+        prepare_summary: mercury_optimization_plugin::prepare_summary,
+    }
+}
 use crate::history::{Store, ToolCall};
 use axum::{Json, Router, routing::post};
 use std::{future::IntoFuture, sync::Arc};
@@ -39,6 +46,16 @@ impl Fixture {
     }
 
     async fn with_output(reply: &str, metered: bool, tokens: u64, tool: bool) -> Self {
+        Self::with_finish(reply, metered, tokens, tool, "stop").await
+    }
+
+    async fn with_finish(
+        reply: &str,
+        metered: bool,
+        tokens: u64,
+        tool: bool,
+        finish: &'static str,
+    ) -> Self {
         let log = Arc::new(Mutex::new(Vec::<Value>::new()));
         let seen = Arc::clone(&log);
         let reply = reply.to_owned();
@@ -46,7 +63,7 @@ impl Fixture {
             let mut log = seen.lock().unwrap();
             log.push(body);
             let text = if log.len() == 1 { &reply } else { "Inline fallback" };
-            let mut delta = json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":"stop"}]});
+            let mut delta = json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":finish}]});
             if metered { delta["usage"] = json!({"prompt_tokens":1200,"completion_tokens":tokens}); }
             if tool {
                 delta["choices"][0]["delta"]["tool_calls"] = json!([{
@@ -120,6 +137,7 @@ impl Fixture {
     }
     fn job(&self) -> SummaryPreparation {
         let plan = Plan::capture(
+            Some(policy()),
             &self.provider,
             &self.settings(),
             Usage {
@@ -310,6 +328,7 @@ async fn disabled_early_native_stopped_queued_and_over_budget_work_never_calls_t
     let f = Fixture::new("Old", true).await;
     let eligible = |provider: &Provider, tokens: u64, budget| {
         Plan::capture(
+            Some(policy()),
             provider,
             &f.settings(),
             Usage {
@@ -584,6 +603,7 @@ async fn unlimited_and_empty_windows_never_schedule_even_at_maximum_usage() {
     let settings = f.settings();
     let capture = |turn, budget| {
         Plan::capture(
+            Some(policy()),
             &f.provider,
             &settings,
             Usage {
@@ -673,4 +693,33 @@ async fn authentic_candidates_must_also_shrink_the_covered_text() {
             .unwrap()
     );
     assert!(history.active_summary().is_none());
+}
+
+#[tokio::test]
+async fn a_length_stop_is_billed_once_without_storing_a_partial_summary() {
+    let f = Fixture::with_finish("Incomplete", true, 1024, false, "length").await;
+    assert!(!f.run().await);
+    assert_eq!(f.count(), 1);
+    let rows = usage::read(&f.session).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].usage.output, 1024);
+    assert!(rows[0].prepared_summary_micros.is_some_and(|n| n > 0));
+    assert!(storage::read(&f.session).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn no_policy_or_no_budget_leaves_no_background_work() {
+    let f = Fixture::new("Unused", true).await;
+    let full = Usage {
+        input: 2400,
+        ..Default::default()
+    };
+    assert!(Plan::capture(None, &f.provider, &f.settings(), full, 3000, 2).is_none());
+    let mut session = Session::open_for_profile(&f.session, None, f.root.path()).unwrap();
+    session.summary_plan = Some(Box::new(f.job().plan));
+    session.set_optimization_plugin(None);
+    assert!(session.take_summary_preparation().is_none());
+    f.configure(0);
+    assert!(Plan::capture(Some(policy()), &f.provider, &f.settings(), full, 3000, 2).is_none());
+    assert_eq!(f.count(), 0);
 }

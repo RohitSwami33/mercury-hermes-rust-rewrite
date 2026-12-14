@@ -95,6 +95,7 @@ impl Tier {
 
 pub(crate) struct Clock {
     identity: [u8; 32],
+    routing: Option<Value>,
     tier: Tier,
     at_ms: i64,
     turn: usize,
@@ -118,6 +119,11 @@ impl std::io::Write for Limit {
 }
 
 impl Clock {
+    fn matches(&self, provider: &Provider) -> bool {
+        self.identity == provider.route_identity()
+            && self.routing == provider.options().openrouter_provider
+    }
+
     pub(crate) fn capture(
         provider: &Provider,
         rates: &[Rates],
@@ -149,6 +155,7 @@ impl Clock {
             });
         Some(Self {
             identity: provider.route_identity(),
+            routing: provider.options().openrouter_provider.clone(),
             tier,
             at_ms,
             turn,
@@ -157,7 +164,12 @@ impl Clock {
         })
     }
 
-    fn estimate(&self, now: i64, rates: Option<&Rates>) -> Value {
+    fn estimate(
+        &self,
+        plugin: Option<super::OptimizationPlugin>,
+        now: i64,
+        rates: Option<&Rates>,
+    ) -> Value {
         let elapsed = now.saturating_sub(self.at_ms);
         let ttl = self.tier.lifetime_ms();
         let remaining = ttl.saturating_sub(elapsed).clamp(0, ttl);
@@ -168,24 +180,26 @@ impl Clock {
         } else if let Some(rate) = rates
             && let Some(write) = rate.write(self.tier)
         {
-            let prefix = self.usage.cache_read.saturating_add(self.usage.cache_write) as f64;
-            let replay =
-                (prefix * rate.cache_read + self.usage.input as f64 * rate.input + rate.output)
-                    / 1e6;
-            let avoided = prefix * (write - rate.cache_read) / 1e6;
-            result["estimated_keep_alive_usd"] = json!(replay);
-            result["estimated_savings_usd"] = json!(avoided - replay);
             if !rate.allow_keep_alive {
                 "disabled"
-            } else if self.replay.is_none() {
-                "unavailable"
-            } else if avoided <= replay {
-                "not_economical"
-            } else if remaining > ttl / 10 {
-                "warm"
+            } else if let Some(plugin) = plugin {
+                if self.replay.is_none() {
+                    "unavailable"
+                } else {
+                    let prefix = self.usage.cache_read.saturating_add(self.usage.cache_write);
+                    let (cost, savings, state) = (plugin.refresh)(
+                        [prefix, self.usage.input],
+                        [rate.input, rate.output, rate.cache_read, write],
+                        remaining,
+                        ttl,
+                    );
+                    result["estimated_keep_alive_usd"] = json!(cost);
+                    result["estimated_savings_usd"] = json!(savings);
+                    result["eligible"] = json!(state == "eligible");
+                    state
+                }
             } else {
-                result["eligible"] = json!(true);
-                "eligible"
+                "disabled"
             }
         } else {
             "unpriced"
@@ -196,6 +210,15 @@ impl Clock {
 }
 
 impl Session {
+    /// Installing or removing the policy never rearms an existing prompt.
+    pub fn set_optimization_plugin(&mut self, plugin: Option<super::OptimizationPlugin>) {
+        self.optimization_plugin = plugin;
+        self.summary_plan = None;
+        if let Some(clock) = &mut self.cache_clock {
+            clock.replay = None;
+        }
+    }
+
     pub(crate) fn configure_cache_tier(
         &self,
         provider: &mut Provider,
@@ -264,8 +287,8 @@ impl Session {
             .iter()
             .find(|r| r.matches(provider.config()));
         let mut status = match &self.cache_clock {
-            Some(clock) if clock.identity == provider.route_identity() => {
-                clock.estimate(now_ms, rate)
+            Some(clock) if clock.matches(&provider) => {
+                clock.estimate(self.optimization_plugin, now_ms, rate)
             }
             _ => json!({"state":"cold","eligible":false}),
         };
@@ -302,10 +325,7 @@ impl Session {
         }
         let provider = self.cache_provider(config.clone(), options.clone())?;
         let mut clock = self.cache_clock.take().context("No warm cache")?;
-        ensure!(
-            clock.identity == provider.route_identity(),
-            "Provider changed"
-        );
+        ensure!(clock.matches(&provider), "Provider changed");
         let payload = clock.replay.take().context("No replayable prompt")?;
         let mut body: Value = serde_json::from_slice(&payload)?;
         body["max_tokens"] = json!(1);

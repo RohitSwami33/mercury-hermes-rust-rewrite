@@ -75,6 +75,7 @@ impl Plan {
     }
 
     pub(crate) fn capture(
+        plugin: Option<crate::prompt_cache::OptimizationPlugin>,
         provider: &Provider,
         settings: &ProfileSettings,
         usage: Usage,
@@ -83,14 +84,13 @@ impl Plan {
     ) -> Option<Self> {
         // The foreground turn already determined the real route and budget.
         // No speculative catalog lookup, login or fallback.
-        if turn == 0
-            || budget == usize::MAX
-            || budget == 0
-            || usage.prompt().saturating_add(usage.output) < (budget as u64).saturating_mul(4) / 5
-        {
+        if turn == 0 || budget == usize::MAX || budget == 0 {
             return None;
         }
         let price = rate(settings, provider)?;
+        if !(plugin?.prepare_summary)(usage.prompt().saturating_add(usage.output), budget as u64) {
+            return None;
+        }
         let fresh =
             Provider::new_with_options(provider.config().clone(), provider.options().clone())
                 .ok()?;

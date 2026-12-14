@@ -1,4 +1,11 @@
 use super::*;
+
+fn policy() -> crate::prompt_cache::OptimizationPlugin {
+    crate::prompt_cache::OptimizationPlugin {
+        refresh: mercury_optimization_plugin::refresh,
+        prepare_summary: mercury_optimization_plugin::prepare_summary,
+    }
+}
 use crate::{CancellationToken, settings::ProfileSettings};
 use axum::{Json, Router, routing::post};
 use std::{
@@ -42,7 +49,8 @@ async fn a_metered_refresh_needs_a_warm_matching_route_and_positive_savings() {
                 };
                 let data = include_str!("../../provider/fixtures/anthropic_text.sse")
                     .replace(r#""input_tokens":12"#, usage)
-                    .replace(r#""output_tokens":4"#, r#""output_tokens":1"#);
+                    .replace(r#""output_tokens":4"#, r#""output_tokens":1"#)
+                    .replace("end_turn", if first { "end_turn" } else { "max_tokens" });
                 ([("content-type", "text/event-stream")], data)
             }
         }),
@@ -60,6 +68,7 @@ async fn a_metered_refresh_needs_a_warm_matching_route_and_positive_savings() {
     };
     configure(dir.path(), &base, 0.3, true);
     let mut session = Session::open_for_profile(&chat, None, dir.path()).unwrap();
+    session.set_optimization_plugin(Some(policy()));
     let (tx, _rx) = async_channel::unbounded();
     session
         .turn(
@@ -153,6 +162,7 @@ async fn a_metered_refresh_needs_a_warm_matching_route_and_positive_savings() {
     for field in ["system", "messages", "tools", "model"] {
         assert_eq!(seen[0][field], seen[1][field]);
     }
+    drop(seen);
     task.abort();
 }
 
@@ -182,6 +192,7 @@ async fn refresh_misses_and_transient_failures_disarm_replay_without_retrying() 
     configure(home.path(), &base, 0.3, true);
     let chat = home.path().join("chat");
     let mut session = Session::open_for_profile(&chat, None, home.path()).unwrap();
+    session.set_optimization_plugin(Some(policy()));
     let config = Config {
         base_url: base,
         model: "claude-fixture".into(),
@@ -245,6 +256,7 @@ fn estimates_require_a_matching_price_and_the_final_tenth_of_the_lifetime() {
     let price = &settings.prompt_cache_prices[0];
     let mut clock = Clock {
         identity: [0; 32],
+        routing: None,
         at_ms: 10,
         turn: 0,
         tier: Tier::FiveMinutes,
@@ -255,14 +267,32 @@ fn estimates_require_a_matching_price_and_the_final_tenth_of_the_lifetime() {
             ..Default::default()
         },
     };
-    assert_eq!(clock.estimate(9, Some(price))["state"], "expired");
-    assert_eq!(clock.estimate(10, Some(price))["state"], "not_economical");
-    assert_eq!(clock.estimate(10, None)["state"], "unpriced");
+    assert_eq!(
+        clock.estimate(Some(policy()), 9, Some(price))["state"],
+        "expired"
+    );
+    assert_eq!(
+        clock.estimate(Some(policy()), 10, Some(price))["state"],
+        "not_economical"
+    );
+    assert_eq!(
+        clock.estimate(Some(policy()), 10, None)["state"],
+        "unpriced"
+    );
     clock.tier = Tier::OneHour;
     let threshold = 10 + 3_240_000;
-    assert_eq!(clock.estimate(threshold - 1, Some(price))["state"], "warm");
-    assert_eq!(clock.estimate(threshold, Some(price))["eligible"], true);
-    assert_eq!(clock.estimate(3_600_010, Some(price))["state"], "expired");
+    assert_eq!(
+        clock.estimate(Some(policy()), threshold - 1, Some(price))["state"],
+        "warm"
+    );
+    assert_eq!(
+        clock.estimate(Some(policy()), threshold, Some(price))["eligible"],
+        true
+    );
+    assert_eq!(
+        clock.estimate(Some(policy()), 3_600_010, Some(price))["state"],
+        "expired"
+    );
 }
 
 #[test]
@@ -272,6 +302,7 @@ fn only_personal_chats_use_prior_timing_and_retain_final_prompts() {
     let home = tempfile::tempdir().unwrap();
     let chat = home.path().join("chat");
     let mut session = Session::open_for_profile(&chat, None, home.path()).unwrap();
+    session.set_optimization_plugin(Some(policy()));
     session.settings.prompt_cache_ttl = "auto".into();
     let mut provider = Provider::new(Config {
         base_url: "http://127.0.0.1:1/anthropic".into(),
@@ -437,4 +468,113 @@ fn disabled_and_oversized_replays_are_never_retained_and_short_only_routes_downg
     assert!(validate(&[rate.clone(), rate.clone()]).is_err());
     rate.cache_read = -1.0;
     assert!(validate(&[rate]).is_err());
+}
+
+#[tokio::test]
+async fn tightening_openrouter_policy_prevents_replay_of_a_warm_prompt() {
+    let home = tempfile::tempdir().unwrap();
+    let base = "https://openrouter.ai/api/v1";
+    configure(home.path(), base, 0.3, true);
+    let chat = home.path().join("chat");
+    let mut session = Session::open_for_profile(&chat, None, home.path()).unwrap();
+    session.set_optimization_plugin(Some(policy()));
+    let config = Config {
+        base_url: base.into(),
+        model: "claude-fixture".into(),
+        api_key: "unused-fixture".into(),
+        ..Default::default()
+    };
+    let policy = |value| GenerationOptions {
+        openrouter_provider: Some(json!({"data_collection": value})),
+        ..Default::default()
+    };
+    let provider = session
+        .cache_provider(config.clone(), policy("allow"))
+        .unwrap();
+    session.cache_clock = Clock::capture(
+        &provider,
+        &session.settings.prompt_cache_prices,
+        0,
+        0,
+        Usage {
+            cache_read: 4000,
+            ..Default::default()
+        },
+        Some(json!({"model":config.model,"messages":[],"provider":{"data_collection":"allow"}})),
+    );
+    let near = 280_000;
+    assert_eq!(
+        session.prompt_cache_status(config.clone(), policy("allow"), near)["eligible"],
+        true
+    );
+    assert_eq!(
+        session.prompt_cache_status(config.clone(), policy("deny"), near)["state"],
+        "cold"
+    );
+    let result = session
+        .keep_alive_at(config, policy("deny"), || near)
+        .await
+        .unwrap();
+    assert_eq!(result["sent"], false);
+    assert!(usage::read(&chat).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn ordinary_metered_chat_never_arms_a_refresh_without_both_policy_and_opt_in() {
+    for installed in [false, true] {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let log = calls.clone();
+        let app = Router::new().route(
+            "/anthropic/v1/messages",
+            post(move || {
+                log.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async {
+                    let stream = include_str!("../../provider/fixtures/anthropic_text.sse")
+                        .replace(
+                            r#""input_tokens":12"#,
+                            r#""cache_creation_input_tokens":4000,"input_tokens":12"#,
+                        );
+                    ([("content-type", "text/event-stream")], stream)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/anthropic", listener.local_addr().unwrap());
+        let task = tokio::spawn(axum::serve(listener, app).into_future());
+        let home = tempfile::tempdir().unwrap();
+        let chat = home.path().join("chat");
+        configure(home.path(), &base, 0.3, !installed);
+        let config = Config {
+            base_url: base,
+            model: "claude-fixture".into(),
+            api_key: "metered-fixture".into(),
+            ..Default::default()
+        };
+        let mut session = Session::open_for_profile(&chat, None, home.path()).unwrap();
+        if installed {
+            session.set_optimization_plugin(Some(policy()));
+        }
+        let (tx, _rx) = async_channel::unbounded();
+        session
+            .turn(config.clone(), "Hello".into(), tx, CancellationToken::new())
+            .await
+            .unwrap();
+        let clock = session.cache_clock.as_ref().unwrap();
+        assert!(clock.replay.is_none());
+        let near = clock.at_ms + 280_000;
+        let status = session
+            .keep_alive_at(config, GenerationOptions::default(), || near)
+            .await
+            .unwrap();
+        assert_eq!(status["state"], "disabled");
+        assert_eq!(status["sent"], false);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let rows = usage::read(&chat).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].usage.cache_write, 4000);
+        session.cache_clock.as_mut().unwrap().replay = Some(vec![1]);
+        session.set_optimization_plugin(None);
+        assert!(session.cache_clock.as_ref().unwrap().replay.is_none());
+        task.abort();
+    }
 }

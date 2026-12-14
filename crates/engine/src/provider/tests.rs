@@ -3546,3 +3546,29 @@ async fn a_streamed_reply_carries_its_usage_to_the_caller() {
     assert_eq!(output.usage, Some(crate::usage::Usage { input: 12, output: 4, cache_read: 0, cache_write: 0 }));
     server.abort();
 }
+
+#[tokio::test]
+async fn openrouter_length_preserves_usage_only_for_a_cache_refresh() {
+    let provider = Provider::new(Config {
+        model: "anthropic/claude-fixture".into(),
+        api_key: "unused-fixture".into(),
+        ..config("https://openrouter.ai/api/v1")
+    }).unwrap();
+    assert!(provider.cache_marks().is_some());
+    let wire = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"A\"},\"finish_reason\":\"length\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":4012,\"completion_tokens\":1,",
+        "\"prompt_tokens_details\":{\"cached_tokens\":4000}}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let response = || axum::http::Response::builder()
+        .header("content-type", "text/event-stream")
+        .body(wire).unwrap().into();
+    let normal = provider.read_stream_with_items(response(), &mut |_| Ok(()), false, "", false).await;
+    assert!(normal.is_err());
+    let output = provider.read_stream_with_items(response(), &mut |_| Ok(()), false, "", true)
+        .await.unwrap();
+    let usage = output.usage.unwrap();
+    assert_eq!((usage.cache_read, usage.input, usage.output), (4000, 12, 1));
+    assert!(output.calls.is_empty());
+}
