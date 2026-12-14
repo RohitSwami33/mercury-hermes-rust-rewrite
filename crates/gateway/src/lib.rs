@@ -3928,6 +3928,10 @@ impl Shared {
                 && let Some(state) = authority.session_loop.as_mut()
             {
                 let outcome = if cancel.is_cancelled() { "interrupted" } else { status };
+                let verdict = verdict.map(|mut judgment| {
+                    judgment.admission_floor = Some(authority.receipts.len());
+                    judgment
+                });
                 state.settle(occurrence, outcome, &text, verdict, chrono::Utc::now().timestamp_millis());
             }
             let route = authority.route.clone();
