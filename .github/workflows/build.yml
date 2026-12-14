@@ -4,6 +4,7 @@ on:
     branches: [main]
     tags: ['v*']
   pull_request:
+    types: [labeled]
   workflow_dispatch:
     inputs:
       stock_composer:
@@ -15,16 +16,17 @@ permissions:
 env:
   MUTATION_WINDOWS_FILES: '**/*.windows.rs'
   MERCURY_CHINESE_PR: ${{ github.repository_id == '1468454330' && github.event.pull_request.number == 470 }}
-# A new push to a pull request cancels its older run. Every main or tag build keeps its own group,
-# so none is dropped.
+# Unrelated labels must neither cancel a run nor replace a required check with a skip.
 concurrency:
-  group: build-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: build-${{ github.event_name == 'pull_request' && github.event.label.name == 'run-ci' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.label.name == 'run-ci' }}
 jobs:
   # Mercury is Rust: a change that brings in another language, package ecosystem or UI stack fails
   # here, and so does an upstream port PR with no Rust in it (scripts/check-rust-only.sh). The
   # release needs it, so nothing that fails it is ever offered as an update.
   rust-only:
+    name: ${{ github.event_name == 'pull_request' && github.event.label.name != 'run-ci' && 'Idle - ' || '' }}rust-only
+    if: &ci github.event_name != 'pull_request' || github.event.label.name == 'run-ci'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -54,6 +56,8 @@ jobs:
           scripts/check-rust-size.sh "$base" HEAD
   # Likely mistakes (not style) and known vulnerabilities in the locked dependencies.
   lint:
+    name: ${{ github.event_name == 'pull_request' && github.event.label.name != 'run-ci' && 'Idle - ' || '' }}lint
+    if: *ci
     outputs:
       mutation-shards: ${{ steps.mutations.outputs.shards }}
       macos: ${{ steps.platforms.outputs.macos }}
@@ -145,6 +149,7 @@ jobs:
           echo "shards=$shards" >> "$GITHUB_OUTPUT"
   # A bot's Screen on a real host: TigerVNC and the Xfce core, started, pictured and stopped.
   bot-screen:
+    name: ${{ github.event_name == 'pull_request' && github.event.label.name != 'run-ci' && 'Idle - ' || '' }}bot-screen
     needs: [lint]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -169,7 +174,7 @@ jobs:
   build:
     # The macOS leg is named apart from the required `build (macos-15)` check, which build-macos
     # reports alone: one producer, whether macOS was built or not needed.
-    name: ${{ matrix.os == 'macos-15' && 'macOS build' || format('build ({0})', matrix.os) }}
+    name: ${{ github.event_name == 'pull_request' && github.event.label.name != 'run-ci' && 'Idle - ' || '' }}${{ matrix.os == 'macos-15' && 'macOS build' || format('build ({0})', matrix.os) }}
     needs: [lint]
     strategy:
       fail-fast: false
@@ -609,9 +614,9 @@ jobs:
   # The only producer of the required `build (macos-15)` check. It passes when the macOS build
   # passed, or when scripts/needs-macos.sh showed the change cannot build differently on macOS.
   build-macos:
-    name: build (macos-15)
+    name: ${{ github.event_name == 'pull_request' && github.event.label.name != 'run-ci' && 'Idle - ' || '' }}build (macos-15)
     needs: [lint, build]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.label.name == 'run-ci') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -639,8 +644,11 @@ jobs:
   # The one check branch protection needs from this workflow: it passes only when every job above
   # passed, so a job added here later is required without a settings change. List each new job.
   build-passed:
-    name: Build passed
-    if: always()
+    name: ${{ github.event_name == 'pull_request' && github.event.label.name != 'run-ci' && 'Idle - ' || '' }}Build passed
+    # Still report failed jobs. A cancelled PR must release its concurrency slot.
+    if: >-
+      (github.event_name != 'pull_request' && always()) ||
+      (github.event.label.name == 'run-ci' && !cancelled())
     needs: [lint, build, build-macos, rust-only, bot-screen, mutants]
     runs-on: ubuntu-24.04
     timeout-minutes: 5

@@ -18,4 +18,4 @@ Only the latest release and `main` receive fixes.
 
 The lint job audits Git-sourced `glib` against its crates.io advisories. The [audit script](scripts/audit-glib-backport.py) skips `RUSTSEC-2024-0429` only for the reviewed `glib` 0.18.5 backport after checking its Git URL and revision in both the Cargo patch and lockfile. Linux packages retain the MIT license and copyright notice.
 
-Pull requests from forks run with a read-only token and without secrets.
+After review, a maintainer applies `run-ci` to request checks on the current PR revision. Fork builds use the `pull_request` event with a read-only token and no repository secrets. The separate [triage workflow](.github/workflows/pr-triage.yml) can comment and remove the request label. It uses only the default branch's script and GitHub metadata. Never run PR code in that workflow.
