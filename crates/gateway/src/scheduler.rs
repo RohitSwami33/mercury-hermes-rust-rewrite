@@ -138,20 +138,46 @@ fn claim_due(shared: &Shared, store: &Store, now: chrono::DateTime<chrono::Utc>)
     claims
 }
 
-async fn session_for(shared: &Arc<Shared>, store: &Store, claim: &Claim, workspace: &Path, model: &str) -> Result<Arc<LiveSession>> {
+async fn session_for(shared: &Arc<Shared>, store: &Store, claim: &Claim, workspace: &Path, route: &provider_catalog::Selection) -> Result<Arc<LiveSession>> {
     let _guard = shared.creates.lock().await;
+    // Freeze the selection that passed prepare_job. The profile default may
+    // already have changed while waiting for the session creation lock.
+    let pinned = if claim.job.provider_pinned() {
+        Some(match &route.endpoint {
+            Some(endpoint) => endpoint.clone(),
+            None => provider_catalog::ModelEndpoint::new(None, &route.config)?,
+        })
+    } else {
+        None
+    };
     let id = if let Some(id) = &claim.run.gateway_session { id.clone() } else {
         let _admissions = lock(&shared.admissions);
         shared.require_admission().map_err(|error| anyhow::anyhow!(error.message))?;
         // A background chat: it never takes over the user's open "New chat" or the profile's
         // default project, and a retry after a crash finds the same chat by its run.
-        let settings = Settings { source: "scheduled".into(), cwd: Some(workspace.to_owned()), model: Some(model.to_owned()), ..Default::default() };
+        let mut settings = Settings {
+            source: "scheduled".into(), cwd: Some(workspace.to_owned()),
+            model: Some(route.config.model.clone()), model_endpoint: pinned.clone(), ..Default::default()
+        };
+        if pinned.is_some() {
+            settings.generation_options.provider_group.clone_from(&route.group);
+        }
         let summary = shared.library.create_background_session(&format!("Run · {}", claim.job.title()), &format!("scheduled-run:{}", claim.run.id),
             |summary| settings.save(&summary.directory))?;
         store.bind_gateway_session(&claim.run.id, &summary.id)?;
         summary.id
     };
-    shared.session(&id).await.map_err(|error| anyhow::anyhow!(error.message))
+    let session = shared.session(&id).await.map_err(|error| anyhow::anyhow!(error.message))?;
+    if let Some(expected) = pinned {
+        let settings = lock(&session.settings);
+        let config = lock(&session.config);
+        ensure!(settings.model_endpoint.as_ref() == Some(&expected)
+            && settings.generation_options.provider_group == route.group
+            && config.model == route.config.model
+            && provider_catalog::ModelEndpoint::new(expected.id.clone(), &config)? == expected,
+            "The scheduled provider changed after preparation");
+    }
+    Ok(session)
 }
 
 fn prepare_workspace(store: &Store, claim: &Claim, config: &mut Config) -> Result<PathBuf> {
@@ -478,17 +504,17 @@ async fn run(shared: Arc<Shared>, store: Store, claim: Claim) -> Result<()> {
                     }
                 }
             }
-            let mut config = shared.profile_model().config;
+            let mut route = shared.profile_model();
             let workspace = {
                 let _admissions = lock(&shared.admissions);
                 if !shared.is_accepting_work() { return Ok(()); }
-                prepare_workspace(&store, &claim, &mut config)
+                prepare_workspace(&store, &claim, &mut route.config)
             };
             let workspace = match workspace {
                 Ok(workspace) => workspace,
                 Err(error) => { fail_unadmitted(&store, &claim, format!("{error:#}"))?; return Ok(()); }
             };
-            let session = match session_for(&shared, &store, &claim, &workspace, &config.model).await {
+            let session = match session_for(&shared, &store, &claim, &workspace, &route).await {
                 Ok(session) => session,
                 Err(_) if !shared.is_accepting_work() => return Ok(()),
                 Err(error) => { fail_unadmitted(&store, &claim, format!("{error:#}"))?; return Ok(()); }
@@ -783,12 +809,45 @@ mod tests {
         let store = &gateway.shared.scheduler;
         let job = store.create(draft, chrono::Utc::now()).unwrap();
         let claim = store.claim_gateway_now(&job.id, "manual", chrono::Utc::now()).unwrap();
-        let mut config = gateway.shared.provider();
-        let workspace = prepare_workspace(store, &claim, &mut config).unwrap();
-        let session = session_for(&gateway.shared, store, &claim, &workspace, &config.model).await.unwrap();
+        let mut route = gateway.shared.profile_model();
+        let workspace = prepare_workspace(store, &claim, &mut route.config).unwrap();
+        let session = session_for(&gateway.shared, store, &claim, &workspace, &route).await.unwrap();
         store.begin(&claim, chrono::Utc::now()).unwrap();
         let claim = store.gateway_claims().unwrap().into_iter().find(|saved| saved.run.id == claim.run.id).unwrap();
         (claim, session)
+    }
+
+    #[tokio::test]
+    async fn a_prepared_pinned_job_never_submits_to_a_replacement_default() {
+        for change in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (gateway, server) = isolated_gateway(dir.path()).await;
+            let store = &gateway.shared.scheduler;
+            let replacement = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let mut route = gateway.shared.profile_model();
+            let now = chrono::Utc::now();
+            let job = store.create(cron::Draft {
+                provider: Some(route.config.base_url.clone()),
+                model: Some(route.config.model.clone()),
+                prompt: "Reviewed routine".into(), paused: true, ..Default::default()
+            }, now).unwrap();
+            let claim = store.claim_gateway_now(&job.id, "manual", now).unwrap();
+            let workspace = prepare_workspace(store, &claim, &mut route.config).unwrap();
+            if change {
+                lock(&gateway.shared.provider).config.base_url = format!("http://{}/v1", replacement.local_addr().unwrap());
+            }
+            let result = session_for(&gateway.shared, store, &claim, &workspace, &route).await;
+            if change {
+                assert!(result.is_err());
+            } else {
+                let session = result.unwrap();
+                assert_eq!(lock(&session.config).base_url, route.config.base_url);
+                assert!(lock(&session.settings).model_endpoint.is_some());
+                gateway.shared.submit_background(session, job.prompt.clone(), claim.run.id.clone(), false, true).await.unwrap();
+            }
+            assert!(timeout(Duration::from_millis(100), replacement.accept()).await.is_err());
+            server.abort();
+        }
     }
 
     #[tokio::test]
