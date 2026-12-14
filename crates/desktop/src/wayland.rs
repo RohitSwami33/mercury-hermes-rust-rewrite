@@ -78,7 +78,7 @@ pub(super) fn terminal_input<'a, M: Clone + 'a>(editor: Editor<'a, M>) -> Elemen
     guarded(editor, false, None)
 }
 
-pub(super) fn quick_input<'a, M: Clone + 'a>(
+pub(super) fn dismissible_input<'a, M: Clone + 'a>(
     field: iced::widget::TextInput<'a, M>,
     dismiss: M,
 ) -> Element<'a, M> {
@@ -300,7 +300,7 @@ mod tests {
         for quick in [false, true] {
             let content = text_editor::Content::new();
             let field = if quick {
-                quick_input(
+                dismissible_input(
                     text_input("", "")
                         .id("field")
                         .on_input(Message::Text)

@@ -587,6 +587,8 @@ Search accepts combining accents in a word. Each excerpt is limited to 240 chara
 
 Use `session.search` on a native WebSocket with profile-wide access to search the served profile's saved messages. It matches all text terms within a message and returns an excerpt with the session ID, title, role, project, archive state and zero-based turn and message positions. Message position `0` is the turn's initial prompt.
 
+If the query contains a Han character, each term can match a substring. For example, `北京` finds `我住在北京`. Terms containing Han characters or underscores match literally apart from ASCII case. Other words also use the full-text index for case and accent matching, so `北京 café` finds `北京 CAFÉ`. Search preserves the script you enter, so `圖書館` and `图书馆` can return different results.
+
 ```text
 session.search {"query":"amber checklist","limit":20}
 ```

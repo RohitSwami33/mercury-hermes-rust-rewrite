@@ -48,7 +48,7 @@ install_name_tool -id "@rpath/libpython$pyver.dylib" "$destination/Contents/Reso
 find "$destination/Contents/Resources/python" -type f \( -name '*.dylib' -o -name '*.so' \) | while IFS= read -r library; do sign "$library"; done
 sign "$host"
 cp packaging/macos/Info.plist "$destination/Contents/Info.plist"
-for locale in zh-Hans zh-Hant; do
+for locale in en zh-Hans zh-Hant; do
     localized="$destination/Contents/Resources/$locale.lproj"
     mkdir -p "$localized"
     plutil -convert binary1 -o "$localized/InfoPlist.strings" "packaging/macos/$locale.lproj/InfoPlist.strings"

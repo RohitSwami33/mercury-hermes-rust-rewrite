@@ -1045,9 +1045,9 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark);
     let prefs = &app.appearance.preferences;
     let modes = row![
-        mode_button(tr("Light"), Mode::Light, prefs.mode),
-        mode_button(tr("Dark"), Mode::Dark, prefs.mode),
-        mode_button(tr("System"), Mode::System, prefs.mode)
+        mode_button(Mode::Light, prefs.mode),
+        mode_button(Mode::Dark, prefs.mode),
+        mode_button(Mode::System, prefs.mode)
     ]
     .spacing(2);
     let query = app.appearance.query.trim().to_lowercase();
@@ -1139,8 +1139,8 @@ fn layout_style(selected: bool) -> impl Fn(&iced::Theme, button::Status) -> butt
     }
 }
 
-fn mode_button(label: &'static str, mode: Mode, selected: Mode) -> Element<'static, Message> {
-    button(text(label).size(12))
+fn mode_button(mode: Mode, selected: Mode) -> Element<'static, Message> {
+    button(text(mode.to_string()).size(12))
         .on_press(Message::Appearance(Action::Mode(mode)))
         .padding([6, 10])
         .style(move |theme, status| {
@@ -1410,7 +1410,7 @@ pub(super) fn make_it_yours(app: &Mercury) -> Element<'_, Message> {
         super::settings::card(vec![
             super::settings::card_row(tr("Color"), tr("The accent for buttons, switches, links and selection."), swatches.into(), app.dark),
             super::settings::card_row(tr("Background"), tr("The base colour behind the shell and artwork."), grounds.into(), app.dark),
-            super::settings::card_row(tr("Light or dark"), "", row![mode_button("Light", Mode::Light, prefs.mode), mode_button("Dark", Mode::Dark, prefs.mode), mode_button("System", Mode::System, prefs.mode)].spacing(2).into(), app.dark),
+            super::settings::card_row(tr("Light or dark"), "", row![mode_button(Mode::Light, prefs.mode), mode_button(Mode::Dark, prefs.mode), mode_button(Mode::System, prefs.mode)].spacing(2).into(), app.dark),
         ], app.dark),
     ].spacing(10);
     // The open custom picker sits directly under the card, for whichever slot opened it.

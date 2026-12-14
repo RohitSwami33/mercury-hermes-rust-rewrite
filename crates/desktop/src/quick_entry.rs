@@ -164,7 +164,7 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     let input = text_input(tr("Ask Mercury anything…"), &state.text).id(INPUT).on_input(|v| Message::QuickEntry(Action::Text(v)))
         .on_submit(Message::QuickEntry(Action::Submit)).size(17).padding([10, 12]).width(Fill);
     let dismiss = state.window.map_or(Action::Dismiss, Action::Unfocused);
-    let input = crate::wayland::quick_input(input, Message::QuickEntry(dismiss));
+    let input = crate::wayland::dismissible_input(input, Message::QuickEntry(dismiss));
     let hint = if app.chat.held.applying {
         tr("Applying chat settings — wait before sending")
     } else if app.running || app.chat.submitting {

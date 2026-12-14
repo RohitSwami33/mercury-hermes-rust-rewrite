@@ -499,14 +499,15 @@ impl Commands {
     }
     fn card(&self, dark: bool) -> Element<'_, Message> {
         let p = ui::palette(dark);
+        let search = text_input(tr("Search sessions, views, and actions"), &self.query)
+            .id(INPUT_ID)
+            .on_input(Message::Query)
+            .on_submit(Message::Activate)
+            .padding([10, 0])
+            .size(12);
         let input = row![
             ui::icon("search", 14, p.muted),
-            text_input(tr("Search sessions, views, and actions"), &self.query)
-                .id(INPUT_ID)
-                .on_input(Message::Query)
-                .on_submit(Message::Activate)
-                .padding([10, 0])
-                .size(12),
+            crate::wayland::dismissible_input(search, Message::Close),
             button(text("esc").size(10).color(p.muted))
                 .on_press(Message::Close)
                 .padding([2, 5])
@@ -724,6 +725,54 @@ mod tests {
                 assert_ne!(tr(item.label), item.label, "missing translation for {}", item.label);
             }
         }
+    }
+
+    #[test]
+    fn palette_keeps_candidate_keys_in_the_ime_and_resumes_navigation_after_commit() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            use iced::advanced::{clipboard, input_method::Event as Ime, mouse, renderer::Headless, widget::operation::focusable};
+            use iced::keyboard::{Key, key::{Named, NativeCode, Physical}};
+            use iced_runtime::{UserInterface, user_interface::Cache};
+
+            let (mut app, _boot) = crate::Mercury::new();
+            let _ = app.update(crate::Message::OpenCommands);
+            let mut renderer = iced::futures::executor::block_on(
+                iced::Renderer::new(crate::appearance::UI_FONT, 14.into(), Some("tiny-skia"))
+            ).unwrap();
+            let mut ui = UserInterface::build(app.commands.view(false), iced::Size::new(900., 620.), Cache::new(), &mut renderer);
+            ui.operate(&renderer, &mut focusable::focus(iced::advanced::widget::Id::new(INPUT_ID)));
+            let key = |name| iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key: Key::Named(name), modified_key: Key::Named(name),
+                physical_key: Physical::Unidentified(NativeCode::Unidentified),
+                location: keyboard::Location::Standard, modifiers: keyboard::Modifiers::empty(),
+                text: None, repeat: false,
+            });
+            let events = [
+                iced::Event::InputMethod(Ime::Preedit("zhong".into(), None)),
+                key(Named::ArrowDown), key(Named::ArrowUp), key(Named::Escape), key(Named::Enter),
+                iced::Event::InputMethod(Ime::Commit("中".into())),
+                key(Named::ArrowDown), key(Named::ArrowUp), key(Named::Enter), key(Named::Escape),
+            ];
+            let mut messages = Vec::new();
+            let (_, statuses) = ui.update(&events, mouse::Cursor::Unavailable, &mut renderer, &mut clipboard::Null, &mut messages);
+            drop(ui);
+            assert!(matches!(messages.as_slice(), [Message::Query(q), Message::Activate, Message::Close] if q == "中"), "{messages:?}");
+
+            // The global keyboard listener also receives captured keys. Only the
+            // two arrows after commit should move the selection through that path.
+            app.voice.recording = true;
+            for ((event, status), index) in events.into_iter().zip(statuses).zip([0, 0, 0, 0, 0, 0, 1, 0, 0, 0]) {
+                if let iced::Event::Keyboard(event) = event {
+                    let _ = app.dispatch_keyboard(event, status);
+                    assert!(app.commands.is_open());
+                    assert_eq!(app.commands.selected, index);
+                    assert!(app.voice.recording);
+                }
+            }
+            let iced::Event::Keyboard(escape) = key(Named::Escape) else { unreachable!() };
+            let _ = app.dispatch_keyboard(escape, iced::event::Status::Ignored);
+            assert!(!app.voice.recording);
+        });
     }
 
     #[test]

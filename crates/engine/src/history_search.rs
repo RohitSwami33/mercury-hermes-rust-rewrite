@@ -188,15 +188,24 @@ pub fn search(root: &Path, session_ids: &[String], query: &Query) -> Result<Page
     let roles = serde_json::to_string(&roles.iter().map(|r| r.name()).collect::<Vec<_>>())?;
     let mut words = terms(&query.text);
     // FTS5 indexes unspaced runs such as 我住在北京 and 北京API as one token.
-    // For Han queries require every literal substring, centering the first Han term.
+    // Match Han and '_' literally. For other words keep FTS5's Unicode folding
+    // when SQLite's ASCII-only lower() misses an accented or non-Latin word.
     let han = words.iter().position(|word| word.chars().any(is_han));
     let (text, columns, source, predicate) = if let Some(anchor) = han {
         words.swap(0, anchor);
+        let (literal, folded): (Vec<&str>, Vec<&str>) = words.iter().copied()
+            .partition(|word| word.contains('_') || word.chars().any(is_han));
         (
-            serde_json::to_string(&words)?.to_ascii_lowercase(),
-            "m.body, instr(lower(m.body), ?1 ->> 0) - 1",
+            serde_json::json!({"literal": literal, "folded": folded}).to_string().to_ascii_lowercase(),
+            "m.body, instr(lower(m.body), ?1 ->> '$.literal[0]') - 1",
             "search_messages m",
-            "NOT EXISTS (SELECT 1 FROM json_each(?1) term WHERE instr(lower(m.body), term.value) = 0)",
+            "NOT EXISTS (SELECT 1 FROM json_each(?1, '$.literal') term WHERE instr(lower(m.body), term.value) = 0)
+             AND NOT EXISTS (
+                SELECT 1 FROM json_each(?1, '$.folded') term
+                WHERE instr(lower(m.body), term.value) = 0 AND NOT EXISTS (
+                      SELECT 1 FROM search_fts WHERE rowid = m.id AND search_fts MATCH '\"' || term.value || '\"'
+                )
+            )",
         )
     } else {
         (
@@ -354,6 +363,21 @@ mod tests {
             assert_eq!(page.hits.len(), count, "{text}");
         }
         assert!(query("，。！？").validate().is_err());
+    }
+
+    #[test]
+    fn mixed_han_terms_retain_unicode_word_matching_and_literal_underscores() {
+        let root = tempfile::tempdir().unwrap();
+        save_prompts(root.path(), [
+            "北京 CAFÉ API v2", "我住在北京，CAFe\u{301}。", "臺北 café", "北京 臺北CAFÉ",
+        ].map(str::to_owned).to_vec());
+        let ids = vec!["a".into()];
+        for text in ["北京 café", "cafe 北京", "北京 cafe\u{301}"] {
+            assert_eq!(search(root.path(), &ids, &query(text)).unwrap().hits.len(), 2);
+        }
+        for text in ["北京 api_v2", "北京 臺北café", "臺北café 北京"] {
+            assert!(search(root.path(), &ids, &query(text)).unwrap().hits.is_empty());
+        }
     }
 
     #[test]

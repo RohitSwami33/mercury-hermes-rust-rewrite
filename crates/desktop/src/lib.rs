@@ -644,7 +644,7 @@ impl Mercury {
             capabilities:capabilities::State::default(), billing:billing::State::default(), notifications:notifications::State::default(), profile_settings:profile_settings::State::default(), settings_view: settings::View::default(),
             settings_query: String::new(), settings_navigation_open: false, fresh_draft: false,
             models: models::State::default(),
-            voice: voice::State::open(),
+            voice: voice::State::default(),
             draft_files: attachments::DraftFiles::default(),
             agents_menu: false, thinking_open: Default::default(), session_menu: None, composer_menu: false, message_menu: None, tool_runs_open: std::collections::HashMap::new(), pinned_collapsed: false, agent_chats_folded: None, folded_folders: Default::default(), pin_drag: None, free_tier: free_tier::State::default(), reveal: motion::Reveal::default(), session_filter_menu: false, archive_filter: ArchiveFilter::Active, session_order: session_order::SessionOrder::default(), has_archived_sessions: false, modifiers: keyboard::Modifiers::default(),
             command_search: String::new(), command_source: command_center::Source::All, command_sessions: Vec::new(), command_error: None,
@@ -691,6 +691,7 @@ impl Mercury {
             }
             Err(error) => app.error(crate::tr_format!("Could not open your chat library: {error:#}", "无法打开聊天库：{error:#}", "無法開啟聊天資料庫：{error:#}")),
         }
+        app.voice = voice::State::open();
         let mut initial = vec![];
         if app.profile_settings.saved.auto_archive { initial.push(Task::done(Message::ProfileSetting(profile_settings::Action::Maintain))); }
         let voice_events = iced::futures::stream::unfold(app.voice.events(), |receiver| async move { receiver.recv().await.ok().map(|event| (event, receiver)) });
@@ -1128,14 +1129,17 @@ impl Mercury {
         self.modifiers = match &event { keyboard::Event::KeyPressed { modifiers, .. } | keyboard::Event::KeyReleased { modifiers, .. } | keyboard::Event::ModifiersChanged(modifiers) => *modifiers };
         if self.shortcuts.is_capturing() { return self.shortcuts.update(shortcuts::Message::Capture(event)).map(Message::Shortcuts); }
         if self.vault.has_dialog() && matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) { return profiles::with_owner(self, |app| vault::update(app, vault::Message::Cancel)); }
-        if (self.voice.recording || self.voice.authorizing || self.voice.finishing) && matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) { return self.voice_update(voice::Action::CancelRecord); }
+        if (self.voice.recording || self.voice.authorizing || self.voice.finishing) && matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) {
+            if status == iced::event::Status::Ignored { return self.voice_update(voice::Action::CancelRecord); }
+            return Task::none();
+        }
         if let Some(task)=reasoning::keyboard(self,&event){return task;}
         if self.models.picker && matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) { return self.close_model_picker(); }
         let action = self.shortcuts.bindings().action_for_event(&event, status == iced::event::Status::Captured);
         if self.commands.is_open() {
             if action == Some(shortcuts::Action::Palette) { return self.update(Message::OpenCommands); }
-            if let Some(message) = commands::key_message(&event) {
-                if !matches!(message, commands::Message::Activate) || status == iced::event::Status::Ignored { return self.update(Message::Commands(message)); }
+            if status == iced::event::Status::Ignored && let Some(message) = commands::key_message(&event) {
+                return self.update(Message::Commands(message));
             }
             return Task::none();
         }
@@ -2610,10 +2614,13 @@ mod tests {
         const NAME: &str = "tests::the_entry_point_hands_a_gateway_command_to_the_gateway_before_it_opens_a_window";
         if std::env::args().nth(1).as_deref() == Some("gateway") { let _ = run(); return; }
         let profile = tempfile::tempdir().unwrap();
-        let child = std::process::Command::new(std::env::current_exe().unwrap()).args(["gateway", NAME, "--exact", "--nocapture"])
-            .env("MERCURY_DATA_DIR", profile.path().join("data")).env("HERMES_HOME", profile.path().join("home")).output().unwrap();
-        assert_eq!(child.status.code(), Some(1), "the gateway's refusal ends the process");
-        assert!(String::from_utf8_lossy(&child.stderr).contains(&format!("Gateway startup failed: Unknown option: {NAME}")));
+        for (locale, prefix) in [("en", "Gateway startup failed: "), ("zh-CN", "网关启动失败："), ("zh-Hant", "閘道啟動失敗：")] {
+            let child = std::process::Command::new(std::env::current_exe().unwrap()).args(["gateway", NAME, "--exact", "--nocapture"])
+                .env("MERCURY_LANGUAGE", locale)
+                .env("MERCURY_DATA_DIR", profile.path().join("data")).env("HERMES_HOME", profile.path().join("home")).output().unwrap();
+            assert_eq!(child.status.code(), Some(1), "the gateway's refusal ends the process");
+            assert!(String::from_utf8_lossy(&child.stderr).contains(&format!("{prefix}Unknown option: {NAME}")));
+        }
     }
     #[cfg(target_os = "linux")]
     #[test]

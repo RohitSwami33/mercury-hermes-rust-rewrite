@@ -1,6 +1,57 @@
 use super::*;
 
 #[test]
+fn wake_respects_drafts_at_activation_and_when_recognition_finishes() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        let directory = tempfile::tempdir().unwrap();
+        let file = mercury_engine::Attachment::capture_bytes(
+            directory.path(), "notes.txt".into(), b"draft fixture",
+        ).unwrap();
+        for (draft, attached, pending) in [("私人草稿", false, 0), ("", true, 0), ("", false, 1)] {
+            app.composer = iced::widget::text_editor::Content::new();
+            app.draft_files.files.clear();
+            app.draft_files.pending = 0;
+            assert!(matches!(app.wake_action(), Action::Conversation(true)));
+            app.composer = iced::widget::text_editor::Content::with_text(draft);
+            if attached { app.draft_files.files.push(file.clone()); }
+            app.draft_files.pending = pending;
+            assert!(matches!(app.wake_action(), Action::Record));
+            assert_eq!(app.composer.cursor().position.column, draft.len());
+            app.voice.conversation = true;
+            app.voice.transcript = "打开笔记".into();
+            let _ = app.finish_voice_turn();
+            assert_eq!(app.composer.text(), format!("{draft}打开笔记"));
+            assert_eq!(app.draft_files.files.len(), usize::from(attached));
+            assert_eq!(app.draft_files.pending, pending);
+            assert!(!app.voice.conversation && !app.running);
+        }
+    });
+}
+
+#[test]
+fn dictation_spaces_at_the_caret_or_start_of_the_selection() {
+    use iced::widget::text_editor::{Content, Cursor, Position};
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        for (draft, column, selection, spoken, expected) in [
+            ("Hello there ", 5, None, "world", "Hello world there "),
+            ("你好，OK", 6, None, "水星", "你好水星，OK"),
+            ("你好abc，OK", 9, Some(6), "水星", "你好水星，OK"),
+            ("你好abc，OK", 6, Some(9), "水星", "你好水星，OK"),
+            (" end", 0, None, "start ", "start end"),
+        ] {
+            app.composer = Content::with_text(&format!("first\n{draft}"));
+            let pos = |column| Position { line: 1, column };
+            app.composer.move_to(Cursor { position: pos(column), selection: selection.map(pos) });
+            app.voice.transcript = spoken.into();
+            app.finish_dictation();
+            assert_eq!(app.composer.text(), format!("first\n{expected}"));
+        }
+    });
+}
+
+#[test]
 fn read_aloud_waits_for_stopped_dictation_to_reach_its_draft() {
     crate::interaction_tests::isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();

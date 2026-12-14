@@ -56,10 +56,16 @@ pub(super) enum Action {
 
 /// A filter value shown in a pick list; `None` is the "All …" row.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub(super) struct Facet { pub value: Option<String>, label: String }
-impl std::fmt::Display for Facet { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.label) } }
-fn all(label: &str) -> Facet { Facet { value: None, label: label.into() } }
-fn facet(value: &str, count: usize) -> Facet { Facet { value: Some(value.into()), label: format!("{} · {count}", tr(value)) } }
+pub(super) struct Facet { pub value: Option<String>, label: String, count: Option<usize> }
+impl std::fmt::Display for Facet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(tr(&self.label))?;
+        if let Some(count) = self.count { write!(f, " · {count}")?; }
+        Ok(())
+    }
+}
+fn all(label: &str) -> Facet { Facet { value: None, label: label.into(), count: None } }
+fn facet(value: &str, count: usize) -> Facet { Facet { value: Some(value.into()), label: value.into(), count: Some(count) } }
 
 const PAGE: usize = 60;
 const SHELF: usize = 6;
@@ -204,7 +210,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
                     let official = sources.iter().filter(|(s, _)| skill_catalog::is_official(s)).map(|(_, n)| n).sum();
                     state.sources = std::iter::once(all("All sources")).chain(std::iter::once(facet("Official", official)))
                         .chain(sources.iter().map(|(s, n)| facet(s, *n))).collect();
-                    state.categories = std::iter::once(all(tr("All categories"))).chain(categories.iter().map(|(c, n)| facet(c, *n))).collect();
+                    state.categories = std::iter::once(all("All categories")).chain(categories.iter().map(|(c, n)| facet(c, *n))).collect();
                 }
                 Err(e) => state.error = Some(crate::tr_format!("Could not load the skills catalog: {e}", "无法加载技能目录。{e}", "無法載入技能目錄。{e}")),
             }
@@ -616,7 +622,7 @@ fn skills(app: &Mercury) -> Element<'_, Message> {
     }
     shelves.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
     for (category, items) in shelves.into_iter().take(6) {
-        let facet = Facet { value: Some(category.to_owned()), label: category.to_owned() };
+        let facet = facet(category, items.len());
         col = col.push(section(category, &crate::tr_format!("Official skills for {}.", "适用于 {} 的官方技能。", "適用於 {} 的官方技能。", category.to_lowercase()), Some(Action::Category(facet)), p))
             .push(grid(app, items.into_iter().take(SHELF).collect()));
     }
@@ -932,7 +938,7 @@ fn plugins(app: &Mercury) -> Element<'_, Message> {
     for plugin in &state.plugin_catalog { *counts.entry(&plugin.category).or_default() += 1; }
     let stock = mercury_gateway::stock_plugins::has_memory_plugin();
     if stock { *counts.entry("Memory").or_default() += 1; }
-    let options: Vec<Facet> = std::iter::once(all(tr("All categories"))).chain(counts.iter().map(|(c, n)| facet(c, *n))).collect();
+    let options: Vec<Facet> = std::iter::once(all("All categories")).chain(counts.iter().map(|(c, n)| facet(c, *n))).collect();
     let selected = options.iter().find(|f| f.value == state.plugin_category).cloned();
     let terms: Vec<String> = state.search.to_lowercase().split_whitespace().map(str::to_owned).collect();
     let installed = |name: &str| state.plugins_installed.iter().find(|i| i.name == name);
@@ -1162,6 +1168,37 @@ mod catalog_tests {
             assert_eq!(seconds.map(ago), labels);
         }
         activate(None);
+    }
+
+    #[test]
+    fn loaded_skill_filters_follow_language_changes_without_recounting() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            use crate::i18n::{Language, activate};
+            let (mut app, _boot) = Mercury::new();
+            let entries = skill_catalog::entries();
+            let official = entries.iter().filter(|e| skill_catalog::is_official(&e.source)).count();
+            app.capabilities.loading = true;
+            let _ = update(&mut app, Action::Loaded(Ok(entries.len())));
+            let state = &app.capabilities;
+            assert!(state.loaded && !state.loading);
+            assert_eq!(state.sources[1].value.as_deref(), Some("Official"));
+            let source = state.sources[2].value.as_deref().unwrap();
+            let category = state.categories[1].value.as_deref().unwrap();
+            let source_count = entries.iter().filter(|e| e.source == source).count();
+            let category_count = entries.iter().filter(|e| e.category == category).count();
+            for (language, sources, categories, label) in [
+                (Language::Simplified, "所有来源", "所有类别", "官方"),
+                (Language::Traditional, "所有來源", "所有類別", "官方"),
+                (Language::English, "All sources", "All categories", "Official"),
+            ] {
+                activate(Some(language));
+                assert_eq!(state.sources[0].to_string(), sources);
+                assert_eq!(state.categories[0].to_string(), categories);
+                assert_eq!(state.sources[1].to_string(), format!("{label} · {official}"));
+                assert_eq!(state.sources[2].to_string(), format!("{} · {source_count}", tr(source)));
+                assert_eq!(state.categories[1].to_string(), format!("{} · {category_count}", tr(category)));
+            }
+        });
     }
 
     #[test]

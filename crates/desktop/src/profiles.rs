@@ -401,7 +401,7 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
             ].spacing(6);
             let dirty = soul_is_dirty(state.soul_saved.as_deref(), &state.soul.text());
             let soul = column![
-                row![column![text("SOUL.md").size(13).font(ui::medium()), text(match state.soul_saved.as_deref() { None => tr("SOUL.md could not be loaded."), Some("") => "No SOUL.md yet — write the persona this profile always uses.", Some(_) => "The persona this profile always uses." }).size(11).color(p.muted)].spacing(2).width(Fill),
+                row![column![text("SOUL.md").size(13).font(ui::medium()), text(match state.soul_saved.as_deref() { None => tr("SOUL.md could not be loaded."), Some("") => tr("No SOUL.md yet — write the persona this profile always uses."), Some(_) => tr("The persona this profile always uses.") }).size(11).color(p.muted)].spacing(2).width(Fill),
                     text(if dirty { tr("Unsaved changes") } else { "" }).size(11).color(p.muted),
                     button(text(tr("Save SOUL.md")).size(12)).padding([5, 12]).on_press_maybe(dirty.then(|| act(Action::SaveSoul)))].spacing(10).align_y(Alignment::Center),
                 text_editor(&state.soul).on_action(move |a| act(Action::Soul(a))).height(220).size(13).padding(10),
@@ -631,7 +631,7 @@ fn soul_editor(app: &Mercury, dark: bool) -> Element<'_, Message> {
     let dirty = soul_is_dirty(state.soul_saved.as_deref(), &state.soul.text());
     let profile = state.selected_profile();
     column![
-        row![column![text("SOUL.md").size(15).font(ui::medium()), text(match state.soul_saved.as_deref() { None => tr("SOUL.md could not be loaded."), Some("") => "No SOUL.md yet: write the persona this agent always uses.", Some(_) => "The persona this agent always uses." }).size(13).color(roles::ink(dark, 0.55))].spacing(4).width(Fill),
+        row![column![text("SOUL.md").size(15).font(ui::medium()), text(match state.soul_saved.as_deref() { None => tr("SOUL.md could not be loaded."), Some("") => tr("No SOUL.md yet: write the persona this agent always uses."), Some(_) => tr("The persona this agent always uses.") }).size(13).color(roles::ink(dark, 0.55))].spacing(4).width(Fill),
             text(if dirty { tr("Unsaved changes") } else { "" }).size(12).color(roles::ink(dark, 0.5)),
             button(container(text(tr("Save")).size(13).font(ui::medium())).center_y(Fill)).height(32).padding([0, 14]).on_press_maybe(dirty.then(|| act(Action::SaveSoul)))
                 .style(move |_, status| button::Style { background: Some(roles::ink(dark, if matches!(status, button::Status::Hovered) { 0.10 } else { 0.06 }).into()),

@@ -79,7 +79,7 @@ pub(super) fn voices() -> Vec<Voice> {
         }
         let mut voices = vec![Voice {
             id: String::new(),
-            name: tr("System voice").into(),
+            name: "System voice".into(),
             locale: String::new(),
         }];
         voices.extend(installed.into_iter().map(|v| Voice {
@@ -104,7 +104,7 @@ pub(super) fn voices() -> Vec<Voice> {
         }
         let mut voices = vec![Voice {
             id: String::new(),
-            name: tr("System voice").into(),
+            name: "System voice".into(),
             locale: String::new(),
         }];
         for line in String::from_utf8_lossy(&output.stdout).lines().skip(1) {
@@ -257,7 +257,7 @@ mod tests {
         activate(Some(Language::Simplified));
         let installed = voices();
         if program().is_some() {
-            assert_eq!(installed[0].name, "系统语音");
+            assert_eq!(installed[0].to_string(), "系统语音");
             assert!(installed[0].id.is_empty() && installed[0].locale.is_empty());
             assert!(installed.iter().any(|v| !v.id.is_empty() && !v.locale.is_empty()));
         } else {

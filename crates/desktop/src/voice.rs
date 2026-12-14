@@ -79,7 +79,7 @@ pub(super) struct Voice {
 }
 impl std::fmt::Display for Voice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.name)
+        f.write_str(if self.id.is_empty() { tr("System voice") } else { &self.name })
     }
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -94,6 +94,9 @@ pub(super) struct Preferences {
     pub locale: String,
     #[serde(default = "default_wake_phrase", deserialize_with = "read_wake_phrase")]
     pub wake_phrase: String,
+    /// Older settings saved "Hey Mercury" even when no override was chosen.
+    #[serde(default)]
+    wake_phrase_explicit: bool,
     /// Listen on-device for the wake phrase and start a voice conversation.
     #[serde(default)]
     pub wake_word: bool,
@@ -117,6 +120,7 @@ impl Default for Preferences {
             locale: String::new(),
             wake_word: false,
             wake_phrase: default_wake_phrase(),
+            wake_phrase_explicit: false,
         }
     }
 }
@@ -161,8 +165,12 @@ impl Preferences {
         if mandarin_locale(self.speech_locale()).is_some() { CHINESE_WAKE_PHRASE } else { WAKE_PHRASE }
     }
 
+    fn automatic_wake_phrase(&self) -> bool {
+        !self.wake_phrase_explicit && self.wake_phrase == WAKE_PHRASE
+    }
+
     pub(super) fn active_wake_phrase(&self) -> &str {
-        if cfg!(target_os = "macos") || self.wake_phrase == WAKE_PHRASE {
+        if cfg!(target_os = "macos") || self.automatic_wake_phrase() {
             self.default_phrase()
         } else {
             self.wake_phrase.trim()
@@ -266,7 +274,7 @@ impl State {
             }
         }
         #[cfg(not(target_os = "macos"))]
-        if state.preferences.wake_phrase != WAKE_PHRASE {
+        if !state.preferences.automatic_wake_phrase() {
             state.wake_phrase_draft.clone_from(&state.preferences.wake_phrase);
         }
         #[cfg(target_os = "macos")]
@@ -469,21 +477,13 @@ impl Mercury {
                     if let Some(command) = mercury_engine::transcribe::wake_command(self.voice.preferences.active_wake_phrase(), &text)
                         && !self.running
                     {
-                        let has_draft = self.composer_has_payload() || self.draft_files.pending > 0;
                         if command.is_empty() {
-                            return self.voice_update(if has_draft { Action::Record } else { Action::Conversation(true) });
+                            let action = self.wake_action();
+                            return self.voice_update(action);
                         }
                         self.voice.transcript = command.to_owned();
-                        if has_draft {
-                            use iced::widget::text_editor;
-                            self.composer.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
-                            self.finish_dictation();
-                            self.note(tr("Wake command added to the existing draft, not sent."));
-                            return Task::none();
-                        } else {
-                            self.voice.conversation = true;
-                            return self.finish_voice_turn();
-                        }
+                        self.voice.conversation = true;
+                        return self.finish_voice_turn();
                     }
                     return self.voice_update(Action::WakeArm);
                 }
@@ -492,7 +492,8 @@ impl Mercury {
                     if wake_phrase(self.voice.preferences.active_wake_phrase(), &text) {
                         self.voice.wake_listening = false;
                         let _ = self.voice_update(Action::CancelRecord);
-                        return self.voice_update(Action::Conversation(true));
+                        let action = self.wake_action();
+                        return self.voice_update(action);
                     }
                     if wake_restart_due(final_result, text.len()) {
                         // A system recognition session ends after about a minute.
@@ -711,12 +712,12 @@ impl Mercury {
             }
             Action::Save => {
                 #[cfg(not(target_os = "macos"))]
-                let phrase = match self.voice.wake_phrase_draft.trim() {
-                    "" => default_wake_phrase(),
-                    phrase => phrase.to_owned(),
+                let (phrase, explicit) = match self.voice.wake_phrase_draft.trim() {
+                    "" => (default_wake_phrase(), false),
+                    phrase => (phrase.to_owned(), true),
                 };
                 #[cfg(target_os = "macos")]
-                let phrase = self.voice.preferences.wake_phrase.clone();
+                let (phrase, explicit) = (self.voice.preferences.wake_phrase.clone(), self.voice.preferences.wake_phrase_explicit);
                 if !cfg!(target_os = "macos") && !phrase.chars().any(char::is_alphanumeric) {
                     self.voice.error = Some(tr("Enter a wake phrase with at least one word.").into());
                     return Task::none();
@@ -724,9 +725,11 @@ impl Mercury {
                 match State::save(|saved| {
                     saved.locale.clone_from(&self.voice.preferences.locale);
                     saved.wake_phrase.clone_from(&phrase);
+                    saved.wake_phrase_explicit = explicit;
                 }) {
                     Ok(()) => {
                         self.voice.preferences.wake_phrase = phrase;
+                        self.voice.preferences.wake_phrase_explicit = explicit;
                         self.voice.error = None;
                         self.note(tr("Voice settings saved"));
                         if self.voice.wake_listening {
@@ -741,6 +744,19 @@ impl Mercury {
         }
         Task::none()
     }
+    fn protect_voice_draft(&mut self) -> bool {
+        use iced::widget::text_editor;
+        if self.composer_has_payload() || self.draft_files.pending > 0 {
+            self.composer.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+            return true;
+        }
+        false
+    }
+
+    fn wake_action(&mut self) -> Action {
+        if self.protect_voice_draft() { Action::Record } else { Action::Conversation(true) }
+    }
+
     /// In a voice conversation, send what was just dictated.
     fn finish_voice_turn(&mut self) -> Task<Message> {
         let pending_speech = self.voice.pending_speech.take();
@@ -751,6 +767,11 @@ impl Mercury {
             return self.voice_update(Action::CancelRecord);
         }
         let spoken = !self.voice.transcript.trim().is_empty();
+        // Text or attachments can arrive while the recognizer is listening.
+        if spoken && self.voice.conversation && self.protect_voice_draft() {
+            self.voice.conversation = false;
+            self.note(tr("Wake command added to the existing draft, not sent."));
+        }
         self.finish_dictation();
         if let Some(speech) = pending_speech {
             return self.voice_update(Action::Speak(speech.id, speech.body));
@@ -767,7 +788,13 @@ impl Mercury {
         self.voice.input.take();
         self.voice.pending_speech = None;
         if !text.trim().is_empty() {
-            let prefix = mercury_engine::transcribe::speech_separator(&self.composer.text(), text.trim());
+            // Paste replaces the selection. Iced's cursor columns are UTF-8 byte offsets.
+            let cursor = self.composer.cursor();
+            let start = cursor.selection.into_iter().chain([cursor.position])
+                .min_by_key(|p| (p.line, p.column)).unwrap();
+            let line = self.composer.line(start.line).unwrap_or_default();
+            let left = line.text.get(..start.column).unwrap_or_default();
+            let prefix = mercury_engine::transcribe::speech_separator(left, text.trim());
             self.composer
                 .perform(iced::widget::text_editor::Action::Edit(
                     iced::widget::text_editor::Edit::Paste(std::sync::Arc::from(format!(
@@ -911,7 +938,7 @@ mod mac {
         unsafe {
             let mut voices = vec![Voice {
                 id: String::new(),
-                name: crate::i18n::tr("System voice").into(),
+                name: "System voice".into(),
                 locale: String::new(),
             }];
             let installed = AVSpeechSynthesisVoice::speechVoices();
@@ -1145,7 +1172,7 @@ mod mac {
     fn mac_speech_retains_voice_locale_text_and_rate_without_playback() {
         crate::i18n::activate(Some(crate::i18n::Language::Traditional));
         let installed = voices();
-        assert_eq!(installed[0].name, "系統語音");
+        assert_eq!(installed[0].to_string(), "系統語音");
         assert!(installed[0].id.is_empty() && installed[0].locale.is_empty());
         let message = "早安，水星！";
         let utterance = Output::utterance(message, "", 0.5).unwrap();
@@ -1165,8 +1192,9 @@ mod mac {
 #[cfg(any(target_os = "macos", test))]
 /// Whether a live transcript contains the wake phrase (and its common mis-hearings).
 fn wake_phrase(phrase: &str, text: &str) -> bool {
-    if phrase != WAKE_PHRASE {
-        return mercury_engine::transcribe::wake_command(phrase, text).is_some();
+    if phrase == CHINESE_WAKE_PHRASE {
+        // macOS streams a cumulative transcript, including speech before the greeting.
+        return text.chars().filter(|c| c.is_alphanumeric()).collect::<String>().contains(phrase);
     }
     let mut greeting = false;
     for word in text.split(|ch: char| !ch.is_alphanumeric()).filter(|word| !word.is_empty()) {
@@ -1192,6 +1220,9 @@ mod wake_tests {
         assert_eq!(saved.wake_phrase, "Hey Mercury");
         let custom: super::Preferences = serde_json::from_str(r#"{"wake_phrase":"Hey Jerry"}"#).unwrap();
         assert_eq!(custom.wake_phrase, "Hey Jerry");
+        assert!(!custom.automatic_wake_phrase());
+        let old: super::Preferences = serde_json::from_str(r#"{"locale":"zh-CN","wake_phrase":"Hey Mercury"}"#).unwrap();
+        assert_eq!(old.active_wake_phrase(), "你好水星");
     }
 
     #[cfg(target_os = "macos")]
@@ -1263,6 +1294,8 @@ mod wake_tests {
         assert!(!matches("hey mercuryish"));
         assert!(!matches("hey there"));
         assert!(super::wake_phrase("你好水星", "你好，水星！"));
+        assert!(super::wake_phrase("你好水星", "嗯，你好 水星，打开笔记"));
+        assert!(!super::wake_phrase("你好水星", "嗯，你好小水星"));
         assert!(!super::wake_phrase("你好水星", "Hey Mercury"));
     }
 
@@ -1277,6 +1310,16 @@ mod wake_tests {
 #[cfg(test)]
 mod conversation_tests {
     use super::*;
+
+    #[test]
+    fn system_voice_label_follows_language_without_renaming_installed_voices() {
+        let system = Voice { id: String::new(), name: "System voice".into(), locale: String::new() };
+        let real = Voice { id: "installed".into(), ..system.clone() };
+        assert_eq!(system.to_string(), "System voice");
+        crate::i18n::activate(Some(crate::i18n::Language::Traditional));
+        assert_eq!(system.to_string(), "系統語音");
+        assert_eq!(real.to_string(), "System voice");
+    }
 
     #[test]
     fn speech_availability_follows_the_installed_voice_list() {
@@ -1331,6 +1374,9 @@ mod conversation_tests {
                 assert_eq!(state.preferences.locale, Preferences::default().locale);
                 assert_eq!(state.preferences.wake_phrase, Preferences::default().wake_phrase);
             }
+            std::fs::write(home.join("appearance-preferences.json"), r#"{"language":"zh-Hant"}"#).unwrap();
+            let (app, _) = Mercury::new();
+            assert_eq!(app.voice.error.as_deref(), Some("無法讀取已儲存的語音設定。"));
         });
     }
 
@@ -1508,6 +1554,12 @@ mod conversation_tests {
             let _ = app.voice_update(Action::SelectVoice(Voice {
                 id: String::new(), name: "System voice".into(), locale: String::new(),
             }));
+            let _ = app.voice_update(Action::WakePhrase(" Hey Mercury ".into()));
+            let _ = app.voice_update(Action::Save);
+            assert_eq!(app.voice.preferences.active_wake_phrase(), "Hey Mercury");
+            app.voice = State::open();
+            assert_eq!(app.voice.wake_phrase_draft, "Hey Mercury");
+            assert_eq!(app.voice.preferences.active_wake_phrase(), "Hey Mercury");
             let _ = app.voice_update(Action::WakePhrase(" ".into()));
             let _ = app.voice_update(Action::Save);
             let saved = State::open();
