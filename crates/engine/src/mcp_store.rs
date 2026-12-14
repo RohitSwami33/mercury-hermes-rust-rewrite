@@ -392,12 +392,31 @@ pub fn exists(root: &Path) -> bool {
     store_path(root).exists()
 }
 
+// Windows can report NotFound when a parent component is a regular file.
+// A missing profile is fine, but its nearest existing ancestor must be a directory.
+fn check_missing_store_root(root: &Path) -> Result<()> {
+    for parent in root.ancestors() {
+        match fs::metadata(parent) {
+            Ok(metadata) => {
+                ensure!(metadata.is_dir(), "MCP profile path crosses a non-directory");
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
 /// The raw store contents, or an empty list when no store file exists yet.
 /// Callers wanting the effective view (with migration) use the connector.
 fn open_store_file(root: &Path) -> Result<Option<fs::File>> {
     let path = store_path(root);
     let metadata = match fs::symlink_metadata(&path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            check_missing_store_root(root)?;
+            return Ok(None);
+        }
         Err(error) => return Err(error.into()),
         Ok(metadata) => metadata,
     };
@@ -1280,13 +1299,20 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_profile_reads_as_empty_without_creating_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("missing").join("profile");
+        assert!(read(&root).unwrap().is_empty());
+        assert!(!root.exists());
+    }
+
+    #[test]
     fn read_refuses_a_store_path_through_a_regular_file() {
         let dir = tempfile::tempdir().unwrap();
         let blocker = dir.path().join("blocker");
         fs::write(&blocker, "not a directory").unwrap();
         let root = blocker.join("profile");
-        // symlink_metadata fails with ENOTDIR, not NotFound: the read must
-        // propagate the error instead of reporting an empty store.
+        assert!(check_missing_store_root(&root).is_err());
         assert!(read(&root).is_err());
         assert!(remove_corrupt(&root).is_err());
     }
