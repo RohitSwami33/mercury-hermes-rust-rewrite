@@ -219,6 +219,67 @@ mod tests {
         (profile, gateway, handle)
     }
 
+    async fn install_stalled_worker(
+        gateway: &RunningGateway,
+        slot: &std::sync::Mutex<Option<JoinHandle<()>>>,
+    ) -> tokio::task::AbortHandle {
+        let shared = gateway.shared.clone();
+        let worker = tokio::spawn(async move {
+            let _owner = shared;
+            std::future::pending::<()>().await;
+        });
+        let handle = worker.abort_handle();
+        let previous = lock(slot).replace(worker);
+        if let Some(previous) = previous {
+            previous.abort();
+            let _ = previous.await;
+        }
+        handle
+    }
+
+    #[tokio::test]
+    async fn shutdown_releases_profile_with_delayed_sessions_and_stalled_memory() {
+        let profile = tempfile::tempdir().unwrap();
+        let gateway = Gateway::start(GatewayConfig::new(profile.path(), Config::from_env()))
+            .await
+            .unwrap();
+        let shared = gateway.shared.clone();
+        let capture = install_stalled_worker(&gateway, &shared.memory_task).await;
+        let python = install_stalled_worker(&gateway, &shared.python_memory.task).await;
+        let sessions = shared.sessions.lock().await;
+        let shutdown = tokio::spawn(gateway.shutdown());
+        shared.shutdown.cancelled().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(sessions);
+        drop(shared);
+        shutdown.await.unwrap().unwrap();
+        assert!(capture.is_finished());
+        assert!(python.is_finished());
+        assert!(crate::owner::try_profile_lock(profile.path()).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn cancelling_before_memory_wait_aborts_both_workers() {
+        let profile = tempfile::tempdir().unwrap();
+        let gateway = Gateway::start(GatewayConfig::new(profile.path(), Config::from_env()))
+            .await
+            .unwrap();
+        let capture = install_stalled_worker(&gateway, &gateway.shared.memory_task).await;
+        let python = install_stalled_worker(&gateway, &gateway.shared.python_memory.task).await;
+        let sessions = gateway.shared.sessions.lock().await;
+        assert!(tokio::time::timeout(
+            Duration::from_millis(50),
+            gateway.shared.stop_turns(),
+        ).await.is_err());
+        drop(sessions);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !capture.is_finished() || !python.is_finished() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.expect("memory workers outlived the cancelled shutdown phase");
+        gateway.shutdown().await.unwrap();
+    }
+
     #[tokio::test]
     async fn stop_turns_consumes_finished_results_once_and_aborts_stalled_turns() {
         let (_profile, gateway, stalled) = gateway_with_stalled_turn().await;

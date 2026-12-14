@@ -110,7 +110,7 @@ pub(super) struct PythonSlot {
     delivery_warning: StdMutex<Option<PythonSelection>>,
     recovery: StdMutex<Option<Result<(), String>>>,
     recovered: tokio::sync::Notify,
-    task: Mutex<Option<JoinHandle<()>>>,
+    pub(super) task: StdMutex<Option<JoinHandle<()>>>,
     wake: tokio::sync::Notify,
 }
 
@@ -776,9 +776,9 @@ impl Shared {
         }
     }
 
-    pub(super) async fn start_python_memory(self: &Arc<Self>) {
+    pub(super) fn start_python_memory(self: &Arc<Self>) {
         let owner = self.clone();
-        *self.python_memory.task.lock().await = Some(tokio::spawn(async move {
+        *lock(&self.python_memory.task) = Some(tokio::spawn(async move {
             let recovery = owner.clone();
             let result = tokio::task::spawn_blocking(move || recovery.recover_python_work()).await;
             let ready = matches!(result, Ok(Ok(())));
@@ -795,18 +795,7 @@ impl Shared {
         }));
     }
 
-    pub(super) async fn stop_python_memory(&self) {
-        if let Some(mut task) = self.python_memory.task.lock().await.take() {
-            if let Err(error) = super::shutdown_bound::await_shutdown_task(
-                "python_memory",
-                "Python memory task stopped unexpectedly",
-                &mut task,
-            )
-            .await
-            {
-                eprintln!("gateway shutdown phase python_memory task failed: {error:#}");
-            }
-        }
+    pub(super) async fn close_python_memory_sessions(&self) {
         let sessions = std::mem::take(&mut *self.python_memory.sessions.lock().await);
         let items: Vec<(String, super::shutdown_bound::ShutdownFuture)> = sessions
             .into_iter()

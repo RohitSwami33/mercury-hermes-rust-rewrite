@@ -613,7 +613,7 @@ impl Gateway {
             other_plugin_profiles: Mutex::new(HashMap::new()),
             python_memory: python_memory::PythonSlot::default(),
             profile_name,
-            memory_task: Mutex::new(None),
+            memory_task: StdMutex::new(None),
             library,
             provider,
             token: config.token,
@@ -651,7 +651,7 @@ impl Gateway {
         });
         let restored: Result<()> = async {
             shared.recover_queued().await?;
-            shared.start_python_memory().await;
+            shared.start_python_memory();
             webhooks::recover(&shared).await?;
             shared.telegram.restore(Some(Arc::downgrade(&shared)));
             for adapter in config.adapters {
@@ -685,7 +685,7 @@ impl Gateway {
         plugin_updates::start(shared.clone());
         if stock_plugins::has_memory_plugin() {
             let owner = shared.clone();
-            *shared.memory_task.lock().await = Some(tokio::spawn(owner.run_memory_capture()));
+            *lock(&shared.memory_task) = Some(tokio::spawn(owner.run_memory_capture()));
             shared.selected_memory().await;
             shared.memory.wake.notify_one();
         }
@@ -694,7 +694,6 @@ impl Gateway {
         let services = shared.clone();
         let services_task = tokio::spawn(async move {
             services.shutdown.cancelled().await;
-            services.stop_turns().await;
             services.stop_services().await;
         });
         Ok((RunningGateway {
@@ -840,7 +839,7 @@ struct Shared {
     plugins: Arc<mercury_engine::plugins::PluginRuntime>,
     other_plugin_profiles: Mutex<HashMap<PathBuf, Arc<mercury_engine::plugins::PluginRuntime>>>,
     python_memory: python_memory::PythonSlot,
-    memory_task: Mutex<Option<JoinHandle<()>>>,
+    memory_task: StdMutex<Option<JoinHandle<()>>>,
     library: Library,
     provider: Arc<StdMutex<provider::ProviderState>>,
     token: String,
@@ -1317,6 +1316,7 @@ impl Shared {
 
     async fn stop_services(&self) {
         self.shutdown.cancel();
+        self.stop_turns().await;
         let _ = await_shutdown_phase("webhook_coalescer", async {
             self.webhook_coalescer.lock().await.abort_all();
         })
@@ -1334,12 +1334,15 @@ impl Shared {
         use futures_util::stream::{FuturesUnordered, StreamExt};
         use tokio_util::task::AbortOnDropHandle;
 
-        // Take ownership before the first await, including contention on
-        // sessions. Reserve two seconds of the services budget for cleanup.
-        let turn_budget = SHUTDOWN_PHASE_TIMEOUT - Duration::from_secs(2);
-        let deadline = tokio::time::Instant::now() + turn_budget;
+        // Own every worker before waiting for sessions. Memory workers also
+        // hold Shared, so detaching either one would keep the profile locked.
+        // Share one deadline and leave two seconds for service cleanup.
+        let worker_budget = SHUTDOWN_PHASE_TIMEOUT - Duration::from_secs(2);
+        let deadline = tokio::time::Instant::now() + worker_budget;
         let mut tasks: FuturesUnordered<_> = std::mem::take(&mut *lock(&self.turns))
             .into_iter()
+            .chain(lock(&self.memory_task).take())
+            .chain(lock(&self.python_memory.task).take())
             .map(AbortOnDropHandle::new)
             .collect();
         let mut delegations = Vec::new();
@@ -1354,14 +1357,14 @@ impl Shared {
             delegations.push(session.delegations.clone());
         }
         // Consume each completion once. Dropping the remaining handles on
-        // timeout or supervisor cancellation aborts every unfinished turn.
+        // timeout or supervisor cancellation aborts every unfinished worker.
         loop {
             match tokio::time::timeout_at(deadline, tasks.next()).await {
                 Ok(Some(Ok(()))) => {}
-                Ok(Some(Err(error))) => eprintln!("gateway shutdown phase turns task failed: {error}"),
+                Ok(Some(Err(error))) => eprintln!("gateway shutdown turn or memory worker failed: {error}"),
                 Ok(None) => break,
                 Err(_) => {
-                    eprintln!("gateway shutdown phase turns timed out; aborting unfinished turn tasks");
+                    eprintln!("gateway shutdown timed out; aborting unfinished turn and memory workers");
                     break;
                 }
             }
@@ -1385,15 +1388,7 @@ impl Shared {
             delegation_items,
         )
         .await;
-        if let Some(mut task) = self.memory_task.lock().await.take() {
-            if let Err(error) =
-                await_shutdown_task("memory_task", "Memory task stopped unexpectedly", &mut task)
-                    .await
-            {
-                eprintln!("gateway shutdown phase memory_task task failed: {error:#}");
-            }
-        }
-        self.stop_python_memory().await;
+        self.close_python_memory_sessions().await;
         let _ = await_shutdown_phase("plugins", self.plugins.close()).await;
         // A concurrent bot deletion can still find each profile's workers
         // here until their exits have been confirmed.
