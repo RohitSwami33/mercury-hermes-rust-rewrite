@@ -712,6 +712,36 @@ fn shortcut_labels_use_platform_key_names() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn shortcut_search_matches_chinese_english_and_action_ids_but_displays_the_local_label() {
+    use crate::i18n::{Language, activate};
+    use crate::interaction_tests::{element_texts, isolated_ui_test};
+
+    isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        app.shortcuts.set(Action::Settings, Vec::new());
+        for (language, local, expected, send) in [
+            (Language::Simplified, "设置", "打开设置", "发送消息"),
+            (Language::Traditional, "設定", "開啟設定", "傳送訊息"),
+        ] {
+            activate(Some(language));
+            for query in [local, "OPEN SETTINGS", "nav.settings"] {
+                let _ = app.shortcuts.update(Message::Query(query.into()));
+                let labels = element_texts(view(&app));
+                assert!(labels.iter().any(|label| label == expected), "{query}: {labels:?}");
+                assert!(labels.iter().any(|label| label == local));
+                assert!(!labels.iter().any(|label| label == tr("Focus composer")));
+                assert!(!labels.iter().any(|label| label == send));
+            }
+            for query in [send, "send message"] {
+                let _ = app.shortcuts.update(Message::Query(query.into()));
+                assert!(element_texts(view(&app)).iter().any(|label| label == send));
+            }
+        }
+    });
+}
+
 pub fn view(app: &Mercury) -> Element<'_, AppMessage> {
     let state = &app.shortcuts;
     let p = ui::palette(app.dark);
@@ -799,7 +829,7 @@ pub fn view(app: &Mercury) -> Element<'_, AppMessage> {
             let label = if capturing {
                 tr("Press a key…").into()
             } else if combos.is_empty() {
-                "set".into()
+                tr("set").into()
             } else {
                 combos
                     .iter()
@@ -849,15 +879,15 @@ pub fn view(app: &Mercury) -> Element<'_, AppMessage> {
         }
     }
     let readonly = [
-        (tr("Send message"), "enter"),
-        (tr("Insert newline"), "shift+enter"),
-        (tr("Queue message"), "mod+enter"),
-        (tr("Send next queued turn"), "mod+shift+k"),
-        (tr("Close popover · cancel run"), "escape"),
+        ("Send message", "enter"),
+        ("Insert newline", "shift+enter"),
+        ("Queue message", "mod+enter"),
+        ("Send next queued turn", "mod+shift+k"),
+        ("Close popover · cancel run", "escape"),
     ];
     let rows = readonly
         .into_iter()
-        .filter(|(label, _)| !searching || label.to_lowercase().contains(&query))
+        .filter(|(label, _)| !searching || [*label, tr(label)].iter().any(|s| s.to_lowercase().contains(&query)))
         .collect::<Vec<_>>();
     if !rows.is_empty() {
         body = body.push(text(tr("COMPOSER · FIXED")).size(10).color(p.muted));
@@ -865,7 +895,7 @@ pub fn view(app: &Mercury) -> Element<'_, AppMessage> {
             body = body.push(
                 container(
                     row![
-                        text(label).size(13).color(p.muted),
+                        text(tr(label)).size(13).color(p.muted),
                         Space::new().width(Fill),
                         text(format_combo(combo)).size(12).color(p.muted)
                     ]

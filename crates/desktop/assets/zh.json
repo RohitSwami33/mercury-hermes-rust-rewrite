@@ -2601,6 +2601,7 @@
   ["saved · paste to replace", "已保存 · 粘贴以替换", "已儲存 · 貼上以替換"],
   ["science fact", "科学知识", "科學知識"],
   ["sessions", "会话", "工作階段"],
+  ["set", "设置", "設定"],
   ["signal-cli HTTP URL", "signal-cli HTTP URL", "signal-cli HTTP URL"],
   ["signal-cli HTTP daemon URL (e.g. http://127.0.0.1:8080)", "signal-cli HTTP 后台进程 URL，例如 http://127.0.0.1:8080", "signal-cli HTTP 背景程序 URL，例如 http://127.0.0.1:8080"],
   ["ssh is not available on this computer.", "此电脑上无法使用 SSH。", "這部電腦無法使用 SSH。"],

@@ -86,6 +86,14 @@ struct Tab {
     editor: text_editor::Content,
     notice: Option<String>,
 }
+// A connected shell supplies its own name. Translate only Mercury's initial titles.
+fn tab_label(name: &str) -> &str {
+    match name {
+        "Terminal" | "Agent PTY" => tr(name),
+        _ => name,
+    }
+}
+
 impl Tab {
     fn refresh(&mut self) {
         let (r, c) = self.parser.screen().cursor_position();
@@ -592,7 +600,7 @@ impl TerminalPane {
         for (&id, t) in self.tabs.iter() {
             rail = rail
                 .push(
-                    button(text(match t.name.as_str() { "Terminal" | "Agent PTY" => tr(&t.name), _ => &t.name }).size(11))
+                    button(text(tab_label(&t.name)).size(11))
                         .on_press(Action::Select(id))
                         .style(button::text),
                 )
@@ -743,6 +751,20 @@ fn navigation_key(key: Named, modifiers: iced::keyboard::Modifiers, application_
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn terminal_tabs_keep_shell_names_even_when_they_are_catalog_keys() {
+        use crate::i18n::{Language, activate};
+        for (lang, terminal, agent) in [
+            (Language::Simplified, "终端", "智能体伪终端"),
+            (Language::Traditional, "終端機", "代理程式偽終端機"),
+        ] {
+            activate(Some(lang));
+            assert_eq!(tab_label("Terminal"), terminal);
+            assert_eq!(tab_label("Agent PTY"), agent);
+            assert_eq!(tab_label("Settings"), "Settings");
+        }
+    }
+
     #[test]
     fn process_output_keeps_selected_text_available_to_copy() {
         let mut tab = Tab { name: "fixture".into(), bookmark: PathBuf::new(), terminal_id:None,

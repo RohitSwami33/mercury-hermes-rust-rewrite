@@ -777,7 +777,8 @@ mod switchboard_tests {
     #[cfg(feature = "reliquary")]
     #[test]
     fn switchboard_rows_explain_their_distinct_routing_requirements() {
-        use super::{Mercury, ModelSlot, switchboard_route_row};
+        use super::{Mercury, ModelSlot, switchboard_route_row, switchboard_rows};
+        use crate::i18n::{Language, activate};
         use crate::interaction_tests::{element_texts, isolated_ui_test};
 
         isolated_ui_test(|| {
@@ -790,6 +791,19 @@ mod switchboard_tests {
                 let labels = element_texts(switchboard_route_row(&app, slot));
                 assert!(labels.iter().any(|label| label.contains(explanation)), "{labels:?}");
             }
+            for (language, expected) in [
+                (Language::Simplified, ["通用决策", "嵌入设置", "保存 Switchboard", "私有 PHY 感知"]),
+                (Language::Traditional, ["一般決策", "嵌入設定", "儲存 Switchboard", "私人 PHY 感知"]),
+            ] {
+                activate(Some(language));
+                let rows = switchboard_rows(&app);
+                assert_eq!(rows.len(), ModelSlot::ALL.len() + 2);
+                let labels = element_texts(crate::settings::card(rows, app.dark));
+                for title in expected {
+                    assert!(labels.iter().any(|label| label == title), "missing {title}: {labels:?}");
+                }
+            }
+            activate(None);
         });
     }
 
