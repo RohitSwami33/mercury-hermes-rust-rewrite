@@ -2783,7 +2783,8 @@ mod tests {
             app.models.catalog_at = None;
             let _ = app.update(Message::Models(Action::Open));
             assert!(app.models.loading);
-            app.models.query = "cho".into();
+            let _ = app.update(Message::Models(Action::Query("cho".into())));
+            assert_eq!(app.models.query, "cho", "typing filters the rows the picker already shows");
             let return_focus = app.models.return_focus;
 
             let source = scope_for(&app.config.base_url, app.config.kind).unwrap();
@@ -2932,22 +2933,54 @@ mod tests {
     fn choosing_the_selected_model_again_only_closes_the_picker() {
         crate::interaction_tests::isolated_ui_test(|| {
             let (mut app, _) = crate::Mercury::new();
-            app.config = plain_config();
-            app.models.catalog = plain_catalog();
+            // A catalog-routed provider saves its options on a pick, so a re-persist of an
+            // unchanged pick would leave an entry behind.
+            app.config = go_config("kimi-k3");
+            app.models.catalog = vec![route_model("kimi-k3", "responses", &[])];
             app.models.catalog_at = Some(Instant::now());
             app.models.options.provider_group = None;
             let _ = app.update(Message::Models(Action::Open));
             assert!(app.models.picker);
             app.models.return_focus = None;
 
-            let task = app.update(Message::Models(Action::Select("chosen".into(), None)));
+            let _ = app.update(Message::Models(Action::Select("kimi-k3".into(), None)));
             assert!(!app.models.picker, "the unchanged selection closes the picker");
-            assert_eq!(app.config.model, "chosen");
-            assert!(app.models.options.api_protocol.is_none() && app.models.options.provider_group.is_none(),
-                "its options are not recalculated");
+            assert_eq!(app.config.model, "kimi-k3");
+            assert_eq!(app.models.options.api_protocol.as_deref(), Some("responses"),
+                "the row keeps the route its catalog entry names");
             assert!(app.models.saved.entries.is_empty(), "and nothing is re-persisted");
             assert!(app.models.error.is_none(), "a close is never a storage error");
-            let _ = task;
+        });
+    }
+
+    /// The owner a reply belongs to follows the account, the saved endpoint and the provider, so a
+    /// reply for any of those is not this picker's answer.
+    #[test]
+    fn the_catalog_owner_follows_the_account_endpoint_and_provider() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Mercury::new();
+            app.config = plain_config();
+            let owner = app.catalog_owner();
+
+            app.config.api_key = "another-account".into();
+            let account = app.catalog_owner();
+            assert_ne!(owner, account, "another account is another owner");
+
+            app.config.api_key = "fixture-key".into();
+            app.models.selected_endpoint = Some("saved-endpoint".into());
+            let endpoint = app.catalog_owner();
+            assert_ne!(owner, endpoint, "a saved endpoint is another owner");
+
+            app.models.selected_endpoint = None;
+            app.config.base_url = "https://other.test/v1".into();
+            let provider = app.catalog_owner();
+            assert_ne!(owner, provider, "another endpoint is another owner");
+
+            app.config.kind = ProviderKind::OpenCodeGo;
+            assert_ne!(provider, app.catalog_owner(), "another provider kind is another owner");
+
+            app.config = plain_config();
+            assert_eq!(owner, app.catalog_owner(), "the same owner reads the same key twice");
         });
     }
 
