@@ -17,14 +17,14 @@ The check reads Cargo metadata without building or downloading dependencies. It 
 
 With the pinned Pitlord executable on PATH, run these checks from the repo root.
 
-When moving plugin catalog tests, count the upstream identifiers separately in `crates/engine/src/plugins/updates.rs` and `crates/engine/src/plugins/updates/catalog_tests.rs`. The latter includes withdrawn names and repository slugs used to test reconciliation. A count left on the old path fails the check even if the total number of occurrences stays the same.
-
 ~~~sh
 python -B scripts/test_standards.py Naming
 python -B scripts/check_semantic_architecture.py --naming-only
 ~~~
 
 The [naming rules](naming.json) check tracked file and directory names and non-Markdown text. Stage new and renamed paths before running locally. The wrapper builds a temporary tree from the working copies of Git-tracked files, keeping build outputs outside Pitlord's scan. It masks only [registered literals](naming-exceptions.json). Each entry needs an exact repo-relative path, case-sensitive literal, positive count, reason and removal condition. Longer literals match first. Include enough context to distinguish a required compatibility value from a new product name. Counts must match exactly, including after deleting an alias.
+
+When moving [plugin catalog tests](../../crates/engine/src/plugins/updates/catalog_tests.rs), check the source and destination counts for upstream IDs and repository names. Keep exact identifiers from the [catalog](../../docs/plugin-catalog.md) and run the naming check on the staged paths before merging.
 
 ~~~json
 {"path":"fixtures/stock.txt","literal":"HERMES_HOME","count":1,"reason":"Stock CLI configuration","remove_when":"Stock CLI retires this key"}
@@ -49,3 +49,5 @@ python -B scripts/check_semantic_architecture.py --adapters "$LEXICON_ADAPTERS"
 In PowerShell use `$env:LEXICON_ADAPTERS` in that invocation. Pass `--lexicon`, `--arcana`, and `--pitlord` to use explicit executable paths.
 
 The wrapper validates policy, initializes or refreshes Rust facts, checks the current synchronized snapshot and graph evidence, and runs Pitlord. The tool stage bound is 120 seconds with a 300-second overall bound, and Pitlord graph requests have a 90-second deadline. Failures are reported by stage. Fix a missing executable, policy error, incomplete graph or timeout before relying on the result. State stays in ignored `.lexicon/` and `.arcana/` directories. The policy runs without a baseline.
+
+When moving authentication test fixtures, move their registered wire literals to the new test path and recount them there.

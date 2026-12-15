@@ -27,10 +27,10 @@ mod tests {
 
     #[test]
     fn pricing_includes_the_uncached_input_and_one_output_token() {
-        let rate = [2.0, 4.0, 1.0, 5.0];
+        let rate = [2.0, 4.0, 2.0, 7.0];
         let offer = |time| refresh([100, 8], rate, time, 300_000);
         let (cost, savings, action) = offer(30_000);
-        assert!((cost - 0.000120).abs() < 1e-12);
+        assert!((cost - 0.000220).abs() < 1e-12);
         assert!((savings - 0.000280).abs() < 1e-12);
         assert_eq!(action, "eligible");
         assert_eq!(offer(30_001).2, "warm");

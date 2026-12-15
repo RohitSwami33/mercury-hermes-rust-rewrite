@@ -17,6 +17,7 @@ Run the app using [the platform instructions](../README.md#build-from-source). T
 | Active account and model | Choose an account in **Settings → Providers → Accounts** and the model in the chat picker. For a headless owner, the [gateway startup reference](../crates/gateway/README.md#run) documents `MERCURY_BASE_URL`, `MERCURY_MODEL`, `MERCURY_API_KEY`, and `--token-file`. |
 | Profile root | Gateway `--data-dir` selects a catalog. `MERCURY_DATA_DIR` overrides [the default data directory](../crates/engine/src/history.rs) for a test process. Share neither the gateway token nor account keys in a bug report. |
 | Local chat data | [Storage and concurrency](../crates/library/README.md#storage-and-concurrency) shows `mercury.db`, session attachments and draft files, and how older JSON files migrate. |
+| Local chat storage | Open **Settings → Backup** and choose **Measure**. The size breakdown covers this profile on this device. Use **Refresh** after a large import. The report includes the size of staged web uploads eligible for cleanup on the next web upload. Measuring never deletes files. |
 | Backups | The desktop [backup screen](../crates/desktop/src/backup.rs) previews native backups before restoring them through [the library](../crates/library/src/native_backup.rs). A restored chat keeps each message's original send time, including across a later backup and restore. |
 
 ## Upgrade an existing installation
@@ -38,6 +39,15 @@ Mercury saves a custom SSH executable path in `connection.json` as `ssh.agent_pa
 ### Restore an export
 
 For native backups, open the backup screen, choose the JSON file and review the preview before restoring. New files end in `.mercury-native.json` and use `mercury.native.profile-backup` version 1. Existing `.hermes-native.json` files with the old format ID still open. For a profile archive, use the profile importer with either `.mercury-profile.tar.gz` or `.hermes-profile.tar.gz`. Keep the original export until you have checked the restored profile.
+
+## Review imported messaging settings
+
+When using the [whole-profile importer](../crates/library/README.md#review-messaging-connections), check the platform entries in the returned `pending` list. Confirm the source account, channel and allowlist against the original profile. Keep that profile until you have reviewed every destination. A paused routine with an old channel target needs a new destination before you resume it.
+
+- **Feishu/Lark, Weixin and QQ Bot** use upstream catalog packages. Check the package in **Capabilities → Plugins** for the destination profile. If the report flags an unavailable, withdrawn or unverified package, leave it inactive. An enabled package alone cannot deliver messages through this gateway. Reauthorize only when a compatible transport is available and you have reviewed the account and routing.
+- **DingTalk, WeCom and Yuanbao** are unsupported upstream Labs integrations. Their settings stay in the source profile. No sign-in is required in Mercury.
+
+Desktop keeps earlier local settings intact. [Messaging notices](first-chat.md#check-a-messaging-connection) never start connections or show old enabled flags as live status.
 
 ## Choose an SSH profile
 

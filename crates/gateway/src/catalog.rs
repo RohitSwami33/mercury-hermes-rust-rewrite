@@ -179,15 +179,24 @@ impl Shared {
                 // scope is resolved against the destination before the catalog records the move.
                 let mut moved = summary.clone();
                 moved.project_id = destination.clone();
-                // session.close can race the final reference held by a completed turn.
-                // Release its cached writer only after all peers and jobs have detached.
-                {
+                // A worker can still be finishing after message.complete and session.close.
+                // The cache itself holds the writer, so a file-lock retry cannot release it.
+                let deadline = Instant::now() + Duration::from_millis(500);
+                loop {
                     let mut sessions = self.sessions.lock().await;
-                    if sessions.get(&id).is_some_and(|session| {
-                        Arc::strong_count(session) == 1 && Self::detached_idle(session)
-                    }) {
-                        sessions.remove(&id);
+                    let Some(session) = sessions.get(&id) else { break };
+                    if !Self::detached_idle(session) {
+                        break;
                     }
+                    if Arc::strong_count(session) == 1 {
+                        sessions.remove(&id);
+                        break;
+                    }
+                    drop(sessions);
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
                 let selected = self.selected_memory_for(&moved).await;
                 let owner = self.clone();

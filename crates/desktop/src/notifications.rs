@@ -1,5 +1,6 @@
 //! Device-local desktop alerts. Only event types emitted by the native runtime
 //! are offered in the preferences. Provider prompts and chat text stay private.
+use crate::i18n::tr;
 use super::{Mercury, Message, remote, ui};
 use iced::{Element, Task, widget::{button, column, container, text}};
 use serde::{Deserialize,Serialize};
@@ -67,7 +68,7 @@ fn alert(prefs:&Prefs,known:&[&str],current_generation:u64,update:&remote::Updat
             let prompts=snapshot["prompts"].as_array().map(|prompts|prompts.iter().collect::<Vec<_>>())
                 .unwrap_or_else(||snapshot.get("pending_approval").into_iter().collect());
             prompts.iter().filter_map(|prompt|prompt["prompt_id"].as_str().or(prompt["request_id"].as_str()))
-                .any(|id|!known.contains(&id)).then_some("Approval needed")
+                .any(|id|!known.contains(&id)).then_some(tr("Approval needed"))
         }
         remote::Update::Event(frame) if frame["type"]=="message.complete" => {
             // A terminal frame from an earlier turn is stale: the chat view does not settle it
@@ -75,8 +76,8 @@ fn alert(prefs:&Prefs,known:&[&str],current_generation:u64,update:&remote::Updat
             // turn's frame is not stale; the chat records it for the snapshot that follows.
             if remote::frame_generation(frame,current_generation)<current_generation {return None;}
             match remote::terminal_status(&frame["payload"])? {
-                mercury_engine::Status::Complete if prefs.ready=>Some("Response ready"),
-                mercury_engine::Status::Failed(_) if prefs.failed=>Some("Turn failed"),
+                mercury_engine::Status::Complete if prefs.ready=>Some(tr("Response ready")),
+                mercury_engine::Status::Failed(_) if prefs.failed=>Some(tr("Turn failed")),
                 _=>None,
             }
         }
@@ -105,31 +106,31 @@ pub(super) fn update(app:&mut Mercury,action:Action)->Task<Message>{
             };
             match write(){Ok(prefs)=>{state.prefs=prefs;state.feedback=None;},Err(e)=>state.feedback=Some(Err(e.to_string()))}
         }
-        Action::Test=>if state.prefs.enabled{return send("Notifications are working.",state.prefs.mute,true)},
+        Action::Test=>if state.prefs.enabled{return send(tr("Notifications are working."),state.prefs.mute,true)},
         Action::Receipt(Err(e),_)=>state.feedback=Some(Err(e)),
-        Action::Receipt(Ok(()),true)=>state.feedback=Some(Ok("Test sent. Check Notification Centre if Focus is enabled.".into())),
+        Action::Receipt(Ok(()),true)=>state.feedback=Some(Ok(tr("Test sent. Check Notification Centre if Focus is enabled.").into())),
         Action::Receipt(Ok(()),false)=>{}
     } Task::none()
 }
 pub(super) fn view(app:&Mercury)->Element<'_,Message>{
     let p=ui::palette(app.dark);
     let state=&app.notifications;
-    let mut body=column![text("OS notifications. Per device.").size(13).color(p.muted)].spacing(16);
+    let mut body=column![text(tr("OS notifications. Per device.")).size(13).color(p.muted)].spacing(16);
     let mut rows=Vec::new();
     for (kind,name,description,on) in [
-        (Kind::All,"Enable notifications","Off silences every notification below.",state.prefs.enabled),
-        (Kind::Approval,"Approval needed","A command is waiting for you to approve or reject it.",state.prefs.approval),
-        (Kind::Ready,"Response ready","A turn finished while Mercury was in the background.",state.prefs.ready),
-        (Kind::Failed,"Turn failed","Background turn errors.",state.prefs.failed),
-        (Kind::Mute,"Mute notification sounds","Deliver OS notifications silently.",state.prefs.mute),
+        (Kind::All,tr("Enable notifications"),tr("Off silences every notification below."),state.prefs.enabled),
+        (Kind::Approval,tr("Approval needed"),tr("A command is waiting for you to approve or reject it."),state.prefs.approval),
+        (Kind::Ready,tr("Response ready"),tr("A turn finished while Mercury was in the background."),state.prefs.ready),
+        (Kind::Failed,tr("Turn failed"),tr("Background turn errors."),state.prefs.failed),
+        (Kind::Mute,tr("Mute notification sounds"),tr("Deliver OS notifications silently."),state.prefs.mute),
     ]{
         let enabled=state.prefs.enabled||matches!(kind,Kind::All|Kind::Mute);
         let control:Element<'_,Message>=if enabled {super::settings::switch(on,move|on|Message::Notification(Action::Set(kind,on)),app.dark)}
-            else {container(text("Off").size(12).color(p.muted)).into()};
+            else {container(text(tr("Off")).size(12).color(p.muted)).into()};
         rows.push(super::settings::card_row(name,description,control,app.dark));
     }
     body=body.push(super::settings::card(rows,app.dark));
-    body=body.push(button(text("Send test notification").size(13)).on_press_maybe(state.prefs.enabled.then_some(Message::Notification(Action::Test))));
+    body=body.push(button(text(tr("Send test notification")).size(13)).on_press_maybe(state.prefs.enabled.then_some(Message::Notification(Action::Test))));
     if let Some(result)=&state.feedback{body=body.push(match result{Ok(s)=>text(s).color(p.muted),Err(s)=>text(s).color(iced::Color::from_rgb8(194,61,64))}.size(12));}
     super::settings::settings_content(body.into())
 }
@@ -190,7 +191,7 @@ async fn deliver(body:&str,mute:bool)->Result<(),String>{
     }).await.map_err(|e|e.to_string())?
 }
 #[cfg(not(any(target_os="linux",target_os="windows",target_os="macos")))]
-async fn deliver(_:&str,_:bool)->Result<(),String>{Err("Native alerts are unavailable on this operating system.".into())}
+async fn deliver(_:&str,_:bool)->Result<(),String>{Err(tr("Native alerts are unavailable on this operating system.").into())}
 #[cfg(target_os="macos")]
 async fn deliver(body:&str,mute:bool)->Result<(),String>{
     use block2::RcBlock;
@@ -201,14 +202,14 @@ async fn deliver(body:&str,mute:bool)->Result<(),String>{
     // scopes. Only the owned Rust channels cross suspension points.
     let (send,auth)=async_channel::bounded(1);
     unsafe{
-        if NSBundle::mainBundle().bundleIdentifier().is_none(){return Err("Open the packaged Mercury app to send macOS notifications.".into());}
+        if NSBundle::mainBundle().bundleIdentifier().is_none(){return Err(tr("Open the packaged Mercury app to send macOS notifications.").into());}
         let callback=RcBlock::new(move|granted:Bool,error:*mut NSError|{
-            let outcome=if let Some(err)=error.as_ref(){Err(err.localizedDescription().to_string())}else if granted.as_bool(){Ok(())}else{Err("Allow Mercury notifications in macOS System Settings.".into())};
+            let outcome=if let Some(err)=error.as_ref(){Err(err.localizedDescription().to_string())}else if granted.as_bool(){Ok(())}else{Err(tr("Allow Mercury notifications in macOS System Settings.").into())};
             let _=send.try_send(outcome);
         });
         UNUserNotificationCenter::currentNotificationCenter().requestAuthorizationWithOptions_completionHandler(Options::Alert|Options::Sound,&callback);
     }
-    auth.recv().await.map_err(|_|"Notification authorization was interrupted")??;
+    auth.recv().await.map_err(|_|tr("Notification authorization was interrupted"))??;
     let (send,delivered)=async_channel::bounded(1);
     unsafe{
         let content=UNMutableNotificationContent::new();
@@ -220,7 +221,7 @@ async fn deliver(body:&str,mute:bool)->Result<(),String>{
         let callback=RcBlock::new(move|error:*mut NSError|{let _=send.try_send(error.as_ref().map_or(Ok(()),|e|Err(e.localizedDescription().to_string())));});
         UNUserNotificationCenter::currentNotificationCenter().addNotificationRequest_withCompletionHandler(&request,Some(&callback));
     }
-    delivered.recv().await.map_err(|_|"macOS did not acknowledge the notification")?
+    delivered.recv().await.map_err(|_|tr("macOS did not acknowledge the notification"))?
 }
 
 #[cfg(test)]

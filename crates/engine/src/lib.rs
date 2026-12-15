@@ -5,6 +5,7 @@ pub const MAX_PROMPT_BYTES: usize = 262_144;
 mod channel_attachments;
 pub use channel_attachments::{ChannelAttachment, ChannelAttachments, MAX_CHANNEL_ATTACHMENT_READ};
 pub mod environment;
+pub mod language;
 pub mod herdr;
 mod history;
 pub mod native_root;
@@ -456,6 +457,7 @@ impl Session {
             provider::SYSTEM_PROMPT
         };
         let mut system = base.to_owned();
+        system.push_str(" When the user writes in Chinese, reply in the same script (Simplified or Traditional) unless they request another language or script. Preserve code, identifiers, and quoted text.");
         if let Some(style) = settings::PERSONALITIES.get(&self.settings.personality) {
             system.push_str("\n\n");
             system.push_str(style);
@@ -626,35 +628,43 @@ impl Session {
                 .with_policy(routing)
                 .with_required(required);
             let mut tried = std::collections::HashSet::new();
-            let provider = match Provider::resolve_config(config).await {
-                Ok(config) => {
-                    hosted_effects::check()?;
-                    let primary = Provider::new_with_options(config, options)?.with_model_route().await?
-                        .override_wire(controls.delegate_wire)?.renewing(&original);
-                    hosted_effects::check()?;
-                    let identity = primary.cooldown_identity();
-                    tried.insert(primary.route_identity());
-                    if fallbacks.has_next() && fallback::cooling(&identity)
-                        && let Some(next) = fallbacks.next(&self.profile_root, &mut tried).await
-                    {
-                        let _ = events.try_send(Event::Warning(format!(
-                            "The primary provider is rate limited. Using fallback model {}.", next.config().model
-                        )));
-                        next.protect_fallback(primary.failed_credentials())
-                    } else {
-                        primary
+            let provider = if !self.child && !controls.model_route_pinned
+                && let Some(pool) = self.settings.credential_pool.as_ref().filter(|pool| pool.matches(&original))
+            {
+                fallbacks.use_pool(pool);
+                fallbacks.next(&self.profile_root, &mut tried).await.ok_or_else(||
+                    fallbacks.exhaustion_error(anyhow::anyhow!("Credential pool unavailable")))?
+            } else {
+                match Provider::resolve_config(config).await {
+                    Ok(config) => {
+                        hosted_effects::check()?;
+                        let primary = Provider::new_with_options(config, options)?.with_model_route().await?
+                            .override_wire(controls.delegate_wire)?.renewing(&original);
+                        hosted_effects::check()?;
+                        let identity = primary.cooldown_identity();
+                        tried.insert(primary.route_identity());
+                        if fallbacks.has_next() && fallback::cooling(&identity)
+                            && let Some(next) = fallbacks.next(&self.profile_root, &mut tried).await
+                        {
+                            let _ = events.try_send(Event::Warning(format!(
+                                "The primary provider is rate limited. Using fallback model {}.", next.config().model
+                            )));
+                            next.protect_fallback(primary.failed_credentials())
+                        } else {
+                            primary
+                        }
                     }
-                }
-                Err(error) => {
-                    hosted_effects::check()?;
-                    original.validate()?;
-                    let Some(next) = fallbacks.next(&self.profile_root, &mut tried).await else {
-                        return Err(fallbacks.exhaustion_error(error));
-                    };
-                    let _ = events.try_send(Event::Warning(format!(
-                        "Could not sign in to the primary provider. Using fallback model {} for this turn.", next.config().model
-                    )));
-                    next.protect_fallback(original.credential_values().map(str::to_owned).collect())
+                    Err(error) => {
+                        hosted_effects::check()?;
+                        original.validate()?;
+                        let Some(next) = fallbacks.next(&self.profile_root, &mut tried).await else {
+                            return Err(fallbacks.exhaustion_error(error));
+                        };
+                        let _ = events.try_send(Event::Warning(format!(
+                            "Could not sign in to the primary provider. Using fallback model {} for this turn.", next.config().model
+                        )));
+                        next.protect_fallback(original.credential_values().map(str::to_owned).collect())
+                    }
                 }
             };
             hosted_effects::check()?;
@@ -885,7 +895,7 @@ impl Session {
                 prompt_snapshot::add_tools(&mut live, "notes", memory_spec.iter().cloned());
             }
             if self.processes.is_some() && self.settings.terminal_tools {
-                prompt_snapshot::add_tools(&mut live, "processes", processes::specs());
+                prompt_snapshot::add_tools(&mut live, "processes", processes::specs(self.settings.checkpoints_enabled));
             }
             #[cfg(feature = "warlock")]
             if let Some(turn) = &warlock {
@@ -1010,6 +1020,7 @@ impl Session {
         // pinned catalog and bind Warlock's live definitions for this turn.
         #[cfg(feature = "warlock")]
         let snapshot = native_warlock::refresh_catalog(snapshot, &live, &provider.failed_credentials());
+        let snapshot = refresh_pinned_terminal(snapshot, &live);
         let with_plugin_prompt = |base: &str| {
             let mut system = base.to_owned();
             if !snapshot.plugin_prompt.is_empty() {
@@ -1632,6 +1643,61 @@ fn pinned_tool_is_current(
         "delegate" => live_spec.is_some(),
         _ => live_spec == Some(spec),
     }
+}
+
+fn refresh_pinned_terminal(
+    mut snapshot: history::PromptSnapshot,
+    live: &history::PromptSnapshot,
+) -> history::PromptSnapshot {
+    if snapshot.owners.get("terminal").map(String::as_str) == Some("processes")
+        && live.owners.get("terminal").map(String::as_str) == Some("processes")
+        && let Some(live_spec) = live.tools.iter().find(|spec| spec["function"]["name"] == "terminal")
+        && let Some(pinned) = snapshot.tools.iter_mut().find(|spec| spec["function"]["name"] == "terminal")
+        && processes::is_recognized_terminal_spec(pinned)
+    {
+        *pinned = live_spec.clone();
+    }
+    snapshot
+}
+
+#[test]
+fn refresh_pinned_terminal_migrates_only_recognized_processes_definitions() {
+    let [disabled, _] = processes::specs(false);
+    let [enabled, _] = processes::specs(true);
+    let mut legacy = enabled.clone();
+    legacy["function"]["parameters"]["properties"]["checkpoint_paths"]["description"] =
+        json!("With workspace checkpoints enabled, select workspace-relative UTF-8 files for a foreground command's rollback.");
+
+    let make = |owner: Option<&str>, spec: Value| {
+        let mut owners = std::collections::BTreeMap::new();
+        if let Some(owner) = owner {
+            owners.insert("terminal".into(), owner.into());
+        }
+        history::PromptSnapshot {
+            system: String::new(),
+            host_system: None,
+            plugin_prompt: String::new(),
+            plugin_references: Vec::new(),
+            tools: vec![spec],
+            owners,
+        }
+    };
+
+    // Legacy -> disabled refreshes cleanly.
+    let refreshed = refresh_pinned_terminal(make(Some("processes"), legacy.clone()), &make(Some("processes"), disabled.clone()));
+    assert_eq!(refreshed.tools[0], disabled);
+
+    // Different owner in snapshot or live is left untouched.
+    let foreign_pinned = refresh_pinned_terminal(make(Some("plugin"), legacy.clone()), &make(Some("processes"), disabled.clone()));
+    assert_eq!(foreign_pinned.tools[0], legacy);
+    let foreign_live = refresh_pinned_terminal(make(Some("processes"), legacy.clone()), &make(Some("plugin"), disabled.clone()));
+    assert_eq!(foreign_live.tools[0], legacy);
+
+    // Unrecognized schema is left untouched.
+    let mut tampered = enabled.clone();
+    tampered["function"]["description"] = json!("tampered");
+    let kept = refresh_pinned_terminal(make(Some("processes"), tampered.clone()), &make(Some("processes"), disabled.clone()));
+    assert_eq!(kept.tools[0], tampered);
 }
 
 #[test]

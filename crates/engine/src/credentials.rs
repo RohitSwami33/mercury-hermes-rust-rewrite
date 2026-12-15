@@ -38,6 +38,8 @@ struct Record {
     model: String,
     scope: String,
     api_key: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pool_rejected: bool,
     #[serde(default, skip_serializing_if = "ProviderKind::is_auto")]
     kind: ProviderKind,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -155,6 +157,42 @@ impl EndpointStore {
             },
         })
     }
+    pub(crate) fn pool_config(&self, id: &str) -> Result<Config> {
+        let _guard = self.lock()?;
+        let doc = self.read()?;
+        let record = doc.endpoints.iter().find(|record| record.id == id)
+            .context("Saved endpoint no longer exists")?;
+        ensure!(!record.pool_rejected && record.kind == ProviderKind::Auto
+            && scope_for(&record.base_url, record.kind)? == record.scope, "Saved pool credential is unavailable");
+        Ok(Config {
+            base_url: record.scope.clone(),
+            model: record.model.clone(),
+            api_key: crate::secret::unseal(&record.api_key)?,
+            ..Default::default()
+        })
+    }
+
+    /// Quarantine only the exact key that failed. A late rejection must
+    /// never disable a replacement saved while the request was in flight.
+    pub(crate) fn reject_pool_key(&self, failed: &Config) -> Result<()> {
+        let _guard = self.lock()?;
+        let mut doc = self.read()?;
+        let mut changed = false;
+        for record in &mut doc.endpoints {
+            if record.scope == failed.base_url && record.kind == failed.kind
+                && crate::secret::unseal(&record.api_key)? == failed.api_key
+            {
+                // Two saved names can refer to the same revoked account.
+                record.pool_rejected = true;
+                changed = true;
+            }
+        }
+        if changed {
+            self.write(&doc)?;
+        }
+        Ok(())
+    }
+
     /// Resolve a saved endpoint, a legacy pool/group profile name, or an explicit endpoint/group.
     pub fn model_route(&self, name: &str) -> Result<(String, Config, Option<String>)> {
         if let Some(explicit) = name.strip_prefix("endpoint:") {
@@ -255,6 +293,8 @@ impl EndpointStore {
             name: name.trim().into(),
             base_url: scope.clone(),
             model: config.model.trim().into(),
+            pool_rejected: doc.endpoints.iter().any(|old| old.pool_rejected && old.scope == scope
+                && old.kind == config.kind && crate::secret::unseal(&old.api_key).is_ok_and(|key| key == config.api_key.trim())),
             scope,
             api_key: crate::secret::seal(&self.dir, config.api_key.trim())?,
             kind: config.kind,
