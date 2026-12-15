@@ -5704,14 +5704,20 @@ async fn serve_socket(shared: Arc<Shared>, socket: WebSocket, canonical: bool, t
         }
         stop.cancel();
     };
-    let dispatch = socket_dispatch::dispatch_requests(queued, tx.clone(), stop.clone(), {
-        let shared = shared.clone();
-        let peer = peer.clone();
-        move |request| {
-            let (shared, peer) = (shared.clone(), peer.clone());
-            async move { socket_reply(&shared, &peer, request).await }
-        }
-    });
+    let dispatch = socket_dispatch::dispatch_requests(
+        queued,
+        tx.clone(),
+        stop.clone(),
+        |id| peer.events.is_live(id),
+        {
+            let shared = shared.clone();
+            let peer = peer.clone();
+            move |request| {
+                let (shared, peer) = (shared.clone(), peer.clone());
+                async move { socket_reply(&shared, &peer, request).await }
+            }
+        },
+    );
     tokio::join!(read, dispatch);
     stop.cancel();
     for (sid, session) in shared.sessions.lock().await.iter() {

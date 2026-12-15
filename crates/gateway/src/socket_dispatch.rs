@@ -17,20 +17,17 @@ use super::SocketReply;
 /// How many independent reads may run beside the ordered lane on one connection.
 pub(super) const MAX_CONCURRENT_READS: usize = 4;
 
-/// Reads that only project committed state: each takes shared locks or none, never
-/// transitions the session, and answers a snapshot rather than a value that depends on
-/// an earlier request on the same socket. Control verbs, resumes and every mutation
-/// stay on the ordered lane.
-pub(super) fn independent_read(method: &str) -> bool {
-    matches!(
-        method,
-        "session.usage"
-            | "session.context_breakdown"
-            | "session.stats"
-            | "session.status"
-            | "session.events.stats"
-            | "session.search"
-    )
+/// Resolving a cold session can load it and evict another session. Only
+/// parallelize session projections on this socket's existing subscriptions.
+fn independent_read(request: &serde_json::Result<Value>, live: impl Fn(&str) -> bool) -> bool {
+    let Ok(frame) = request else { return false };
+    match frame["method"].as_str() {
+        Some("session.events.stats" | "session.search") => true,
+        Some("session.usage" | "session.context_breakdown" | "session.stats") => {
+            frame["params"]["session_id"].as_str().is_some_and(live)
+        }
+        _ => false,
+    }
 }
 
 fn request_method(request: &serde_json::Result<Value>) -> Option<&str> {
@@ -39,27 +36,45 @@ fn request_method(request: &serde_json::Result<Value>) -> Option<&str> {
 
 /// Serve one connection's request queue until it closes or the connection stops.
 ///
-/// The queue stays bounded, so a flooding client is still backpressured. A read that
-/// finds every read slot busy waits for one instead of running on the ordered lane, so
-/// the lane waits for the first read to finish rather than for the read behind it.
+/// Workers acquire their permits off the ordered lane. Permit waiters are
+/// bounded by one input queue, so a burst can still be backpressured.
 pub(super) async fn dispatch_requests<H, F>(
     mut queued: mpsc::Receiver<serde_json::Result<Value>>,
     replies: mpsc::Sender<SocketReply>,
     stop: CancellationToken,
+    live: impl Fn(&str) -> bool,
     handle: H,
 ) where
     H: Fn(serde_json::Result<Value>) -> F + Clone + Send + 'static,
     F: Future<Output = Option<SocketReply>> + Send + 'static,
 {
     let reads = Arc::new(Semaphore::new(MAX_CONCURRENT_READS));
+    let bound = MAX_CONCURRENT_READS + queued.max_capacity();
+    let mut workers = tokio::task::JoinSet::new();
     loop {
         let request = tokio::select! {
             biased;
             _ = stop.cancelled() => break,
-            request = queued.recv() => request,
+            _ = replies.closed() => break,
+            Some(_) = workers.join_next() => continue,
+            request = queued.recv(), if workers.len() < bound => request,
         };
         let Some(request) = request else { break };
-        if !request_method(&request).is_some_and(independent_read) {
+        if !independent_read(&request, &live) {
+            // A pending projection must not reopen a session after we release it.
+            if matches!(
+                request_method(&request),
+                Some("session.close" | "session.detach" | "session.resume" | "session.activate")
+            ) {
+                while !workers.is_empty() {
+                    tokio::select! {
+                        biased;
+                        _ = stop.cancelled() => return,
+                        _ = replies.closed() => return,
+                        _ = workers.join_next() => {}
+                    }
+                }
+            }
             if let Some(reply) = handle(request).await
                 && replies.send(reply).await.is_err()
             {
@@ -67,24 +82,20 @@ pub(super) async fn dispatch_requests<H, F>(
             }
             continue;
         }
-        let permit = tokio::select! {
-            biased;
-            _ = stop.cancelled() => break,
-            permit = reads.clone().acquire_owned() => permit.ok(),
-        };
-        let Some(permit) = permit else { break };
+        let reads = reads.clone();
         let handle = handle.clone();
         let replies = replies.clone();
         let stop = stop.clone();
-        tokio::spawn(async move {
-            let _permit = permit;
-            let reply = tokio::select! {
+        workers.spawn(async move {
+            tokio::select! {
                 biased;
-                _ = stop.cancelled() => None,
-                reply = handle(request) => reply,
-            };
-            if let Some(reply) = reply {
-                let _ = replies.send(reply).await;
+                _ = stop.cancelled() => {}
+                _ = async move {
+                    let Ok(_permit) = reads.acquire().await else { return };
+                    if let Some(reply) = handle(request).await {
+                        let _ = replies.send(reply).await;
+                    }
+                } => {}
             }
         });
     }
@@ -102,7 +113,7 @@ mod tests {
     use tokio::time::{sleep, timeout};
 
     fn request(id: u64, method: &str) -> serde_json::Result<Value> {
-        Ok(json!({"jsonrpc":"2.0","id":id,"method":method,"params":{}}))
+        Ok(json!({"jsonrpc":"2.0","id":id,"method":method,"params":{"session_id":"live"}}))
     }
 
     fn reply(id: u64) -> SocketReply {
@@ -162,7 +173,7 @@ mod tests {
         let (requests, queued) = mpsc::channel(8);
         let (replies, delivered) = mpsc::channel(8);
         let stop = CancellationToken::new();
-        let dispatch = tokio::spawn(dispatch_requests(queued, replies, stop.clone(), handle));
+        let dispatch = tokio::spawn(dispatch_requests(queued, replies, stop.clone(), |id| id == "live", handle));
         (requests, delivered, stop, dispatch)
     }
 
@@ -172,14 +183,14 @@ mod tests {
             "session.usage",
             "session.context_breakdown",
             "session.stats",
-            "session.status",
             "session.events.stats",
             "session.search",
         ] {
-            assert!(independent_read(method), "{method} is a projection");
+            assert!(independent_read(&request(1, method), |s| s == "live"), "{method}");
         }
         for method in [
             "prompt.submit",
+            "session.status",
             "session.resume",
             "session.activate",
             "session.history",
@@ -194,7 +205,12 @@ mod tests {
             "gateway.ping",
             "",
         ] {
-            assert!(!independent_read(method), "{method} keeps wire order");
+            assert!(!independent_read(&request(1, method), |_| true), "{method} keeps wire order");
+        }
+        for method in ["session.usage", "session.stats", "session.context_breakdown"] {
+            assert!(!independent_read(&request(1, method), |_| false), "cold {method}");
+            let missing = Ok(json!({"method":method,"params":{}}));
+            assert!(!independent_read(&missing, |_| true));
         }
     }
 
@@ -332,13 +348,18 @@ mod tests {
                 }
             }
         };
-        let (requests, _delivered, _stop, dispatch) = serve(handle);
+        let (requests, mut delivered, _stop, dispatch) = serve(handle);
         for id in 0..MAX_CONCURRENT_READS as u64 {
             requests.send(request(id, "session.usage")).await.unwrap();
         }
         wait_starts(&started, MAX_CONCURRENT_READS).await;
         requests.send(request(99, "session.usage")).await.unwrap();
-        sleep(Duration::from_millis(250)).await;
+        requests.send(request(100, "prompt.submit")).await.unwrap();
+        let prompt = timeout(Duration::from_secs(5), delivered.recv())
+            .await
+            .expect("a waiting read must not stall prompt admission")
+            .unwrap();
+        assert_eq!(prompt.frame.value["id"], json!(100));
         assert_eq!(
             started.load(Ordering::SeqCst),
             MAX_CONCURRENT_READS,
@@ -349,6 +370,64 @@ mod tests {
         gate.open(MAX_CONCURRENT_READS);
         drop(requests);
         timeout(Duration::from_secs(5), dispatch).await.expect("dispatch finished").unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_full_read_backlog_applies_backpressure_and_stops_on_disconnect() {
+        let started = Arc::new(AtomicUsize::new(0));
+        let gate = Gate::new();
+        let count = started.clone();
+        let (requests, mut delivered, stop, dispatch) = serve(move |request| {
+            let (gate, count) = (gate.clone(), count.clone());
+            async move {
+                gate.enter(&count).await;
+                Some(reply(id_of(&request)))
+            }
+        });
+        // Four active, eight waiting for permits, eight still in the reader's queue.
+        timeout(Duration::from_secs(5), async {
+            for id in 0..20 {
+                requests.send(request(id, "session.usage")).await.unwrap();
+            }
+            wait_starts(&started, 4).await;
+        })
+        .await
+        .expect("a bounded burst fits");
+        assert!(timeout(Duration::from_millis(250), requests.reserve()).await.is_err());
+        assert_eq!(started.load(Ordering::SeqCst), 4);
+        stop.cancel();
+        timeout(Duration::from_secs(5), dispatch).await.unwrap().unwrap();
+        assert!(timeout(Duration::from_secs(5), delivered.recv()).await.unwrap().is_none());
+        assert_eq!(started.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn a_subscription_change_waits_for_pending_reads() {
+        for method in ["session.close", "session.detach", "session.activate", "session.resume"] {
+            let gate = Gate::new();
+            let started = Arc::new(AtomicUsize::new(0));
+            let (hold, count) = (gate.clone(), started.clone());
+            let (requests, mut delivered, _stop, dispatch) = serve(move |request| {
+                let (hold, count) = (hold.clone(), count.clone());
+                async move {
+                    if id_of(&request) == 1 {
+                        hold.enter(&count).await;
+                    }
+                    Some(reply(id_of(&request)))
+                }
+            });
+            requests.send(request(1, "session.usage")).await.unwrap();
+            wait_starts(&started, 1).await;
+            requests.send(request(2, method)).await.unwrap();
+            assert!(timeout(Duration::from_millis(100), delivered.recv()).await.is_err(), "{method}");
+            gate.open(1);
+            for id in [1, 2] {
+                let next = timeout(Duration::from_secs(5), delivered.recv()).await.unwrap().unwrap();
+                assert_eq!(next.frame.value["id"], json!(id));
+            }
+            drop(requests);
+            timeout(Duration::from_secs(5), dispatch).await.unwrap().unwrap();
+        }
     }
 
     #[tokio::test]
@@ -399,9 +478,9 @@ mod tests {
             }
         };
         let (requests, delivered, _stop, dispatch) = serve(handle);
+        requests.try_send(request(1, "session.history")).unwrap();
+        requests.try_send(request(2, "session.info")).unwrap();
         drop(delivered);
-        requests.send(request(1, "session.history")).await.unwrap();
-        requests.send(request(2, "session.info")).await.unwrap();
         timeout(Duration::from_secs(5), dispatch)
             .await
             .expect("dispatch stops when the writer is gone")
