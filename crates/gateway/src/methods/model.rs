@@ -60,6 +60,10 @@ fn store_failure() -> RpcError {
     RpcError::invalid(STORE_FAILURE)
 }
 
+fn provider_changed() -> RpcError {
+    RpcError::new(4001, "provider_changed", crate::provider_catalog::PROVIDER_CHANGED)
+}
+
 /// Whether a saved endpoint's provider label matches a slug. The stock
 /// registry id for the OpenAI API is accepted beside Mercury's shorter
 /// label for the same host.
@@ -173,18 +177,28 @@ fn ensure_provider_not_busy(
 /// provider; an id-bound session follows only its own endpoint.
 fn rotation_relevant(
     rotation: &PendingKeyRotation,
+    previous: &Config,
     endpoint: Option<&crate::provider_catalog::ModelEndpoint>,
 ) -> bool {
-    match &rotation.endpoint_id {
-        None => endpoint.is_none_or(|endpoint| {
-            endpoint.id.is_none()
-                || endpoint.id.as_deref() == Some(crate::provider::ACTIVE)
-        }),
-        Some(id) => endpoint.is_some_and(|endpoint| endpoint.id.as_deref() == Some(id)),
-    }
+    let Some(endpoint) = endpoint else { return rotation.endpoint_id.is_none() };
+    let matching_id = match &rotation.endpoint_id {
+        None => endpoint.id.is_none() || endpoint.id.as_deref() == Some(crate::provider::ACTIVE),
+        Some(id) => endpoint.id.as_deref() == Some(id),
+    };
+    // An older binding already fenced by an endpoint change must stay fenced.
+    matching_id && crate::provider_catalog::ModelEndpoint::new(endpoint.id.clone(), previous)
+        .is_ok_and(|scope| &scope == endpoint)
 }
 
 impl Shared {
+    fn verify_active_credential_target(&self, current: &crate::provider::ProviderState) -> Result<(), RpcError> {
+        let latest = lock(&self.provider);
+        if latest.config != current.config || latest.route != current.route {
+            return Err(provider_changed());
+        }
+        Ok(())
+    }
+
     /// Push a rotated (or cleared) credential into affected sessions.
     /// Callers hold the sessions lock. Each affected session's endpoint
     /// scope is re-minted from the rotation's credential and persisted
@@ -196,13 +210,14 @@ impl Shared {
     fn rotate_key_locked(
         &self,
         sessions: &HashMap<String, Arc<LiveSession>>,
+        previous: &Config,
         rotation: &PendingKeyRotation,
     ) {
         for session in sessions.values() {
             let mut settings = lock(&session.settings);
             let mut config = lock(&session.config);
             let view = lock(&session.view);
-            if !rotation_relevant(rotation, settings.model_endpoint.as_ref()) {
+            if !rotation_relevant(rotation, previous, settings.model_endpoint.as_ref()) {
                 continue;
             }
             if let Some(endpoint) = &mut settings.model_endpoint
@@ -239,7 +254,7 @@ impl Shared {
                 let Some(endpoint) = &mut settings.model_endpoint else {
                     continue;
                 };
-                if !rotation_relevant(rotation, Some(endpoint)) {
+                if !rotation_relevant(rotation, previous, Some(endpoint)) {
                     continue;
                 }
                 if let Ok(fresh) = crate::provider_catalog::ModelEndpoint::new(
@@ -293,7 +308,7 @@ impl Shared {
         }
         let slug = slug.to_owned();
         let key = supplied.to_owned();
-        let current = self.provider();
+        let current = lock(&self.provider).clone();
         let providers_dir = self.library.root().join("providers");
         let vault = EndpointStore::open(&providers_dir).map_err(|_| store_failure())?;
         let saved = vault.list().map_err(|_| store_failure())?;
@@ -305,30 +320,36 @@ impl Shared {
             ));
         };
         let storage = storage_fields(providers_dir).await?;
+        let sessions = self.sessions.lock().await;
+        let _admissions = lock(&self.admissions);
+        let latest = vault.list().map_err(|_| store_failure())?;
+        if resolve_key_target(&slug, &latest).as_ref() != Some(&target) {
+            return Err(provider_changed());
+        }
         match target {
             KeyTarget::Current => {
-                let name = saved
+                self.verify_active_credential_target(&current)?;
+                let name = latest
                     .iter()
                     .find(|profile| profile.id == crate::provider::ACTIVE)
                     .map_or_else(
                         || crate::provider::ACTIVE_NAME.to_owned(),
                         |profile| profile.name.clone(),
                     );
-                let mut config = current;
+                let mut config = current.config.clone();
                 config.api_key.clone_from(&key);
-                let sessions = self.sessions.lock().await;
-                let _admissions = lock(&self.admissions);
                 ensure_provider_not_busy(self, &sessions)?;
                 vault
                     .save(Some(crate::provider::ACTIVE), &name, &config)
                     .map_err(|_| store_failure())?;
                 self.replace_provider(
                     config.clone(),
-                    self.provider_route(),
+                    current.route,
                     crate::provider::Source::Profile,
                 );
                 self.rotate_key_locked(
                     &sessions,
+                    &current.config,
                     &PendingKeyRotation {
                         endpoint_id: None,
                         api_key: key.clone(),
@@ -340,18 +361,20 @@ impl Shared {
                 Ok(response)
             }
             KeyTarget::Endpoint(id) => {
-                let profile = saved
-                    .into_iter()
-                    .find(|profile| profile.id == id)
-                    .expect("resolve_key_target only names a saved endpoint");
-                let mut config = vault.config(&profile.id).map_err(|_| store_failure())?;
+                let profile = latest.iter().find(|profile| profile.id == id)
+                    .expect("the current target names a saved endpoint");
+                if !saved.iter().any(|prior| prior.id == id && prior.base_url == profile.base_url && prior.kind == profile.kind) {
+                    return Err(provider_changed());
+                }
+                let previous = vault.config(&profile.id).map_err(|_| store_failure())?;
+                let mut config = previous.clone();
                 config.api_key.clone_from(&key);
                 vault
                     .save(Some(&profile.id), &profile.name, &config)
                     .map_err(|_| store_failure())?;
-                let sessions = self.sessions.lock().await;
                 self.rotate_key_locked(
                     &sessions,
+                    &previous,
                     &PendingKeyRotation {
                         endpoint_id: Some(profile.id.clone()),
                         api_key: key.clone(),
@@ -386,50 +409,57 @@ impl Shared {
             return Err(RpcError::invalid("slug is invalid"));
         }
         let slug = slug.to_owned();
-        let current = self.provider();
+        let current = lock(&self.provider).clone();
         let vault = EndpointStore::open(&self.library.root().join("providers"))
             .map_err(|_| store_failure())?;
         let saved = vault.list().map_err(|_| store_failure())?;
-        let (cleared, name) = match resolve_key_target(&slug, &saved) {
+        let target = resolve_key_target(&slug, &saved);
+        let sessions = self.sessions.lock().await;
+        let _admissions = lock(&self.admissions);
+        let latest = vault.list().map_err(|_| store_failure())?;
+        if resolve_key_target(&slug, &latest) != target {
+            return Err(provider_changed());
+        }
+        let (cleared, name) = match target {
             Some(KeyTarget::Current) => {
-                let active = saved
+                self.verify_active_credential_target(&current)?;
+                let active = latest
                     .iter()
                     .find(|profile| profile.id == crate::provider::ACTIVE);
                 let stored_held = active.is_some_and(|profile| profile.has_key);
                 let name = active.map_or_else(
-                    || provider_label(&current).to_owned(),
+                    || provider_label(&current.config).to_owned(),
                     |profile| profile.name.clone(),
                 );
-                let sessions = self.sessions.lock().await;
-                let _admissions = lock(&self.admissions);
                 ensure_provider_not_busy(self, &sessions)?;
                 let held = if active.is_some() {
                     let cleared_record = vault
                         .clear_credential(crate::provider::ACTIVE)
                         .map_err(|_| store_failure())?;
-                    stored_held || cleared_record || !current.api_key.trim().is_empty()
-                } else if !current.api_key.trim().is_empty() {
+                    stored_held || cleared_record || !current.config.api_key.trim().is_empty()
+                } else if !current.config.api_key.trim().is_empty() {
                     // Boot/environment key, no record yet: persist the
                     // cleared record so the next boot stays disconnected.
                     // The store refuses portal/OAuth configs, keeping
                     // account sign-in ownership of those tokens intact.
                     vault
-                        .save_cleared(crate::provider::ACTIVE, crate::provider::ACTIVE_NAME, &current)
+                        .save_cleared(crate::provider::ACTIVE, crate::provider::ACTIVE_NAME, &current.config)
                         .map_err(|_| store_failure())?;
                     true
                 } else {
                     false
                 };
                 if held {
-                    let mut config = current.clone();
+                    let mut config = current.config.clone();
                     config.api_key.clear();
                     self.replace_provider(
                         config.clone(),
-                        self.provider_route(),
+                        current.route,
                         crate::provider::Source::Profile,
                     );
                     self.rotate_key_locked(
                         &sessions,
+                        &current.config,
                         &PendingKeyRotation {
                             endpoint_id: None,
                             api_key: String::new(),
@@ -440,10 +470,11 @@ impl Shared {
                 (held, name)
             }
             Some(KeyTarget::Endpoint(id)) => {
-                let profile = saved
-                    .into_iter()
-                    .find(|profile| profile.id == id)
-                    .expect("resolve_key_target only names a saved endpoint");
+                let profile = latest.iter().find(|profile| profile.id == id)
+                    .expect("the current target names a saved endpoint");
+                if !saved.iter().any(|prior| prior.id == id && prior.base_url == profile.base_url && prior.kind == profile.kind) {
+                    return Err(provider_changed());
+                }
                 let config = vault.config(&profile.id).map_err(|_| store_failure())?;
                 let held = !config.api_key.trim().is_empty();
                 let cleared = vault
@@ -457,11 +488,11 @@ impl Shared {
                     ));
                 }
                 if cleared {
-                    let sessions = self.sessions.lock().await;
                     let mut cleared_config = config.clone();
                     cleared_config.api_key.clear();
                     self.rotate_key_locked(
                         &sessions,
+                        &config,
                         &PendingKeyRotation {
                             endpoint_id: Some(profile.id.clone()),
                             api_key: String::new(),

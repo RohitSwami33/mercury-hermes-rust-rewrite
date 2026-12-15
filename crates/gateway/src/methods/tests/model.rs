@@ -27,6 +27,70 @@ fn saved_key(root: &Path, id: &str) -> String {
 }
 
 #[tokio::test]
+async fn model_key_mutations_refuse_a_concurrent_provider_switch() {
+    for (method, key) in [
+        ("model.save_key", Some("key-for-old-endpoint")),
+        ("model.disconnect", None),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        seal_marker(dir.path());
+        let gateway = Gateway::start(model_gateway_config(dir.path())).await.unwrap();
+        let shared = &gateway.shared;
+        let local = peer(true);
+        let change = json!({
+            "base_url":"https://api.example.test/v1",
+            "model":"new-model",
+            "api_key":"key-for-new-endpoint"
+        });
+        let params = key.map_or_else(|| json!({"slug":"current"}), |key| {
+            json!({"slug":"current","api_key":key})
+        });
+        let sessions = shared.sessions.lock().await;
+        let mut set = Box::pin(shared.dispatch("provider.set", &change, &local));
+        assert!(futures_util::poll!(set.as_mut()).is_pending());
+        let mut rotate = Box::pin(shared.dispatch(method, &params, &local));
+        assert!(futures_util::poll!(rotate.as_mut()).is_pending());
+        drop(sessions);
+
+        set.await.unwrap();
+        let conflict = rotate.await.unwrap_err();
+        assert_eq!(conflict.data["reason"], "provider_changed");
+        assert_eq!(shared.provider().base_url, "https://api.example.test/v1");
+        assert_eq!(shared.provider().model, "new-model");
+        assert_eq!(saved_key(dir.path(), "active"), "key-for-new-endpoint");
+        gateway.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn model_rotation_keeps_a_stale_current_binding_fenced() {
+    let dir = tempfile::tempdir().unwrap();
+    seal_marker(dir.path());
+    let gateway = Gateway::start(model_gateway_config(dir.path())).await.unwrap();
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let created = shared.dispatch("session.create", &json!({"title":"Earlier provider"}), &local).await.unwrap();
+    let sid = created["session_id"].as_str().unwrap();
+    let live = shared.session(sid).await.unwrap();
+    let previous = crate::provider_catalog::ModelEndpoint::new(None, &shared.provider()).unwrap();
+    {
+        let mut settings = lock(&live.settings);
+        settings.model_endpoint = Some(previous.clone());
+        settings.save(&live.dir).unwrap();
+    }
+    shared.dispatch("provider.set", &json!({
+        "base_url":"https://api.example.test/v1","model":"new-model","api_key":"new-key"
+    }), &local).await.unwrap();
+    shared.dispatch("model.save_key", &json!({"slug":"current","api_key":"rotated-key"}), &local).await.unwrap();
+
+    assert!(lock(&live.settings).model_endpoint.as_ref() == Some(&previous));
+    assert!(previous.load(dir.path(), &shared.provider()).is_err());
+    assert_ne!(lock(&live.config).api_key, "rotated-key");
+    drop(live);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn model_save_key_then_provider_get_shows_configured_without_key_material() {
     let dir = tempfile::tempdir().unwrap();
     seal_marker(dir.path());
