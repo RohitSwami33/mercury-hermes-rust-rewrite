@@ -388,8 +388,14 @@ fn creating_with_a_known_extra_folder_keeps_the_new_workspace_attached() {
     assert_eq!(joined.id, original.id);
     assert_eq!(joined.primary_path(), fs::canonicalize(old).unwrap());
     assert_eq!(joined.folder_list().len(), 2);
-    assert_eq!(joined.folder_list()[1].path, fs::canonicalize(new).unwrap());
+    assert_eq!(joined.folder_list()[1].path, fs::canonicalize(&new).unwrap());
     assert!(!joined.folder_list()[1].is_primary);
+
+    let other = temporary.path().join("other");
+    fs::create_dir(&other).unwrap();
+    let separate = library.create_project(&other, None, false).unwrap();
+    let same = library.create_project_with_folders(&other, None, false, &[new]).unwrap();
+    assert_eq!(same.id, separate.id, "an extra folder cannot redirect the requested workspace");
 }
 
 #[test]
