@@ -1438,4 +1438,31 @@ mod tests {
         assert!(reject_link(&root.join("invalid\0path")).is_err());
     }
 
+    #[test]
+    fn pinned_environment_token_is_normalized_through_the_profile_entry_point() {
+        const CHILD: &str = "MERCURY_TEST_MCP_ENV_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let mut default = entry(DEFAULT_NAME, "https://mcp.example/mcp");
+            default.token = Some("fixture".into());
+            let mut servers = [default];
+            normalize_pinned_env_token(&mut servers);
+            assert!(servers[0].env_token);
+            assert!(servers[0].token.is_none());
+            println!("fixture reached token normalization");
+            return;
+        }
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.args([
+            "--exact",
+            "mcp_store::tests::pinned_environment_token_is_normalized_through_the_profile_entry_point",
+            "--nocapture",
+        ]).env(CHILD, "1").env("MERCURY_MCP_TOKEN", "fixture");
+        if let Some(legacy) = crate::environment::legacy("MERCURY_MCP_TOKEN") {
+            command.env_remove(legacy);
+        }
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains("fixture reached token normalization"), "{stdout}");
+    }
+
 }
