@@ -2875,6 +2875,12 @@ impl Shared {
     /// transcript so far. The result is the child's snapshot plus the
     /// upstream `title` and `parent` (the source session id) fields.
     async fn branch(self: &Arc<Self>, params: &Value, peer: &Peer, omit_messages: bool) -> RpcResult {
+        self.branch_with_status(params, peer, omit_messages).await.map(|(reply, _)| reply)
+    }
+
+    async fn branch_with_status(
+        self: &Arc<Self>, params: &Value, peer: &Peer, omit_messages: bool,
+    ) -> std::result::Result<(Value, bool), RpcError> {
         let source_id = required_string(params, "session_id")?;
         let name = optional_string(params, "name")?.filter(|s| !s.trim().is_empty());
         if name.is_some_and(|name| name.chars().count() > 200) {
@@ -2923,9 +2929,9 @@ impl Shared {
         let key = peer.member.zip(key.as_deref()).map_or(key.clone(), |(actor, key)| {
             Some(format!("teams:{}:{key}", actor.member()))
         });
-        let summary = self
+        let (summary, created) = self
             .library
-            .branch_session_keyed(
+            .branch_session_keyed_with_status(
                 source_id,
                 name,
                 count.map(|count| count as usize),
@@ -2959,7 +2965,7 @@ impl Shared {
         drop(sessions);
         result["title"] = json!(summary.title);
         result["parent"] = json!(source_id);
-        Ok(result)
+        Ok((result, created))
     }
 
     async fn list(self: &Arc<Self>, params: &Value, peer: &Peer, active: bool) -> RpcResult {

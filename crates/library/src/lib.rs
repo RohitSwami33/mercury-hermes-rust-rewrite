@@ -422,6 +422,19 @@ impl Library {
         count: Option<usize>,
         request_key: Option<&str>,
     ) -> Result<SessionSummary> {
+        self.branch_session_keyed_with_status(source_id, title, count, request_key)
+            .map(|(summary, _)| summary)
+    }
+
+    /// Return the child and whether this invocation created it. Only the
+    /// creating invocation owns cleanup when a later step fails.
+    pub fn branch_session_keyed_with_status(
+        &self,
+        source_id: &str,
+        title: Option<&str>,
+        count: Option<usize>,
+        request_key: Option<&str>,
+    ) -> Result<(SessionSummary, bool)> {
         self.with_catalog(true, |catalog| {
             let source = find_session(catalog, source_id)?.clone();
             // Roster chats (bot or group) carry a restricted audience the
@@ -447,7 +460,7 @@ impl Library {
             if let Some(id) = &deterministic_id
                 && let Some(existing) = catalog.sessions.iter().find(|record| &record.id == id)
             {
-                return Ok(self.summary(existing));
+                return Ok((self.summary(existing), false));
             }
             // An idempotent retry returned above never reaches here.
             ensure_branch_capacity(catalog, source_id)?;
@@ -525,7 +538,7 @@ impl Library {
             }
             catalog.selected_project = record.project_id.clone();
             catalog.sessions.push(record);
-            Ok(summary)
+            Ok((summary, true))
         })
     }
 

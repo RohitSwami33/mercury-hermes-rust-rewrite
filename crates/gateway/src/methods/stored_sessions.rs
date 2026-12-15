@@ -117,13 +117,13 @@ impl Shared {
         };
         let mut inner = params.clone();
         inner["session_id"] = json!(parent);
-        let mut result = self.branch(&inner, peer, true).await?;
+        let (mut result, created) = self.branch_with_status(&inner, peer, true).await?;
         if let Some((cwd, project)) = destination {
             let child = required_string(&result, "stored_session_id")?.to_owned();
             if let Err(error) = self.move_session_to_workspace(child.clone(), cwd, peer, project).await {
-                // Remove the just-copied child rather than leaving an
-                // orphan the caller never asked to keep.
-                self.cleanup_failed_branch_child(&child, peer).await;
+                if created {
+                    self.cleanup_failed_branch_child(&child, peer).await;
+                }
                 return Err(error);
             }
             if let Some(session) = self.sessions.lock().await.get(&child).cloned() {

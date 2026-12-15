@@ -126,10 +126,22 @@ async fn stored_branch_follows_the_stored_parent() {
     // An explicit cwd re-homes the child after the copy.
     let folder = dir.path().join("branch-home");
     std::fs::create_dir(&folder).unwrap();
-    let moved = call("session.branch_stored", json!({"parent_session_id":parent.id,"cwd":folder})).await.unwrap();
+    let request = json!({"parent_session_id":parent.id,"cwd":folder,"idempotency_key":"move-once"});
+    let moved = call("session.branch_stored", request.clone()).await.unwrap();
     let moved_child = moved["stored_session_id"].as_str().unwrap().to_owned();
     assert_eq!(shared.library.workspace_for_session(&moved_child).unwrap(), Some(std::fs::canonicalize(&folder).unwrap()));
     assert_eq!(moved["info"]["cwd"], json!(std::fs::canonicalize(&folder).unwrap().to_string_lossy()));
+
+    // A transient settings write failure on a keyed retry must not delete an existing child.
+    let settings = shared.library.session_dir(&moved_child).unwrap().join("gateway.json");
+    let backup = settings.with_extension("previous");
+    std::fs::rename(&settings, &backup).unwrap();
+    std::fs::create_dir(&settings).unwrap();
+    let failed = call("session.branch_stored", request).await;
+    assert!(failed.is_err(), "{failed:?}");
+    assert!(shared.library.session(&moved_child).is_ok(), "the original child survives");
+    std::fs::remove_dir(&settings).unwrap();
+    std::fs::rename(backup, settings).unwrap();
 
     // A bad cwd is refused before the copy: no orphan child is left behind.
     let catalogued = |library: &Library| library.list_sessions(&mercury_library::SessionQuery { archive: mercury_library::ArchiveFilter::All, include_hidden: true, ..Default::default() }).unwrap().len();
