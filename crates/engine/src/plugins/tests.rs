@@ -714,7 +714,7 @@ async fn plugin_checkout_publishes_activation_or_restores_the_previous_live_serv
     fs::create_dir(&source).unwrap();
     fs::write(source.join("plugin.json"), r#"{"name":"kit"}"#).unwrap();
     fs::write(source.join("mcp.json"), serde_json::json!({
-        "mcpServers":{"kit":{"type":"streamable-http","url":url}}
+        "mcpServers":{"remote":{"type":"streamable-http","url":url}}
     }).to_string()).unwrap();
     let first = CatalogEntry {
         name: "kit".into(), repo: "https://example.test/fixtures/kit".into(), sha: "a".repeat(40),
@@ -738,6 +738,11 @@ async fn plugin_checkout_publishes_activation_or_restores_the_previous_live_serv
     assert_eq!(restored[0].sha, old.sha);
     assert_eq!(restored[0].revision, old.revision);
     assert!(restored[0].enabled);
+    let tools = probe_http_connector(&root, "kit", "remote").await.unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], "still_live");
+    assert!(probe_http_connector(&root, "kit", "missing").await.is_err());
+    assert!(probe_http_connector(&root, "other", "remote").await.is_err());
     let (live, errors) = connect_all(&root).await;
     assert!(errors.is_empty(), "{errors:?}");
     assert!(live.iter().any(|server| server.specs().iter().any(|tool| tool["function"]["name"].as_str().is_some_and(|name| name.ends_with("__still_live")))));
@@ -746,5 +751,6 @@ async fn plugin_checkout_publishes_activation_or_restores_the_previous_live_serv
     assert_eq!(next.sha, replacement.sha);
     assert!(!next.enabled);
     assert!(!installed(&root).unwrap()[0].enabled);
+    assert!(probe_http_connector(&root, "kit", "remote").await.is_err());
     assert!(connect_all(&root).await.0.is_empty());
 }

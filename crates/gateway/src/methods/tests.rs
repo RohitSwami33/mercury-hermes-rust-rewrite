@@ -2,6 +2,7 @@ use super::*;
 
 mod btw;
 mod client_hello;
+mod connectors;
 mod external_routine;
 mod groups;
 mod images;
@@ -881,6 +882,14 @@ async fn every_advertised_method_answers_in_its_published_shape() {
     call("bot_relay.deliver", json!({"id":settle_id,"profile":"work","message":"shape settle","from_profile":"work"})).await.unwrap();
     assert_eq!(call("bot_relay.settle", json!({"id":settle_id})).await.unwrap()["reason"], "runtime_coordination_required");
 
+    // connectors.tools needs its slug; with the endpoint configured but
+    // MCP tools disabled it answers the empty stale list without probing.
+    mercury_engine::connector::save(shared.library.root(), "http://127.0.0.1:1234/mcp", "", false).unwrap();
+    mercury_engine::settings::ProfileSettings::update(shared.library.root(), json!({"mcp_tools":false}).as_object().unwrap()).unwrap();
+    let mcp_tools_reply = call("connectors.tools", json!({"slug":"mcp"})).await.unwrap();
+    assert_eq!(mcp_tools_reply["tools"], json!([]));
+    assert_eq!(mcp_tools_reply["stale"], true);
+
     {
         use mercury_engine::subagents::Progress;
         use std::collections::BTreeMap;
@@ -995,7 +1004,7 @@ async fn every_advertised_method_answers_in_its_published_shape() {
         "cron.cancel", "cron.recover", "cron.status", "cron.submit",
         "worker.register", "worker.adopt", "worker.persist",
         "bot_relay.cancel", "bot_relay.deliver", "bot_relay.reply", "bot_relay.settle",
-        "config.get", "config.set", "tools.configure",
+        "config.get", "config.set", "tools.configure", "connectors.policy.set",
         "profiles.configure", "profiles.create", "profiles.get_asset", "profiles.set_asset", "projects.archive", "projects.create", "projects.delete", "projects.project_sessions", "projects.update", "projects.get",
         "projects.add_folder", "projects.remove_folder", "projects.set_primary", "projects.record_repos",
         "skill.curator.configure", "skill.curator.pin", "skill.curator.restore",
@@ -1003,9 +1012,13 @@ async fn every_advertised_method_answers_in_its_published_shape() {
         "spawn_tree.load", "spawn_tree.save",
         "delegation.pause", "delegation.status",
         "subagent.interrupt", "subagent.list", "subagent.roster", "subagent.steer", "subagent.tail",
-        "inbox.read", "skill.rollback", "plugins.catalog.lookup", "terminal.resize", "i18n.catalog",
+        "inbox.read", "skill.rollback", "connectors.tools", "plugins.catalog.lookup", "terminal.resize", "i18n.catalog",
         "request.answer", "command.dispatch",
         "image.attach", "image.attach_bytes", "image.detach",
+        // Covered with real arguments and a local HTTP fixture in `mcp`.
+        "mcp.servers.add", "mcp.servers.remove", "mcp.servers.set_api_key", "mcp.servers.test",
+        "mcp.servers.oauth.start", "mcp.servers.oauth.callback",
+        "mcp.servers.oauth.poll", "mcp.servers.oauth.cancel",
     ];
     for method in METHODS.iter().filter(|name| !name.starts_with("session.") && !name.starts_with("rollback.") && !unanswered.contains(name)
         && !exercised_with_arguments.contains(name))
@@ -1564,6 +1577,8 @@ async fn a_failed_prompt_refresh_aborts_the_move_and_a_retry_repairs_it() {
     drop(shared);
     gateway.shutdown().await.unwrap();
 }
+
+mod mcp;
 
 
 #[test]

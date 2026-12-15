@@ -178,6 +178,18 @@ Follow a run by polling with the returned `latest_seq` as the next `last_sequenc
 
 The mounted listener selects the profile. Each request uses the existing full-profile HTTP credentials for that listener. Replaying a submission against the same session preserves its admission ID. A stale approval or clarification returns HTTP 409 and the native error reason. During drain, new work receives HTTP 503 and pending decisions remain available through their original run addresses.
 
+### Named MCP servers
+
+Choose a server name without `__` or a trailing underscore. Mercury reserves `__` to separate the server name from each tool name. Pass `config.tools` when adding a named server to limit its tools independently of other entries at the same URL. The default `mcp` server and entries without an explicit filter continue to use the URL policy. Removing a server invalidates its pending sign-ins, even if you add the same name and URL again.
+
+The private local gateway client can add, remove, and update a named HTTP MCP server with `mcp.servers.add`, `mcp.servers.remove`, and `mcp.servers.set_api_key`. Use `mcp.servers.list` to inspect the configuration and `mcp.servers.test` to verify the saved connection.
+
+Use `mcp.servers.status` for the saved connector state without network activity. `mcp.servers.test` creates a fresh connection to the named, enabled profile server and reports its tool list. A disabled server is never probed. Plugin server status is visible, and its tools connect during turns through the plugin runtime.
+
+Use `mcp.servers.oauth.start` with the client's loopback callback URL, open the returned authorization URL, then relay the code and state with `mcp.servers.oauth.callback`. Use `mcp.servers.oauth.poll` to check the result or `mcp.servers.oauth.cancel` to abandon a pending login. The gateway stores the access token as the server's sealed credential after a successful exchange. Pending logins expire after 15 minutes and must be restarted after a gateway restart. Sign in again to replace an expired access token.
+
+The `connectors.catalog` and `connectors.list` rows describe supported tool discovery and policy controls. The private profile client can probe configured HTTP connectors, including admitted plugin servers. Disabled or unsupported connectors report discovery as unavailable. Messaging connectors have no tool list. The profile MCP policy updates the shared MCP switch or the default endpoint filter. Plugin activation remains part of plugin management.
+
 ### Mercury OAuth clients
 
 The selected gateway advertises `mercury_oauth` in `GET /api/status`. Desktop opens a loopback callback and sends `POST /auth/mercury/start` with `redirect_uri`, a random `state`, and the base64url S256 `code_challenge`. Open its `authorization_url` in the system browser and confirm the returned state. Send the returned provider code, matching `state`, `request` from the start response, and `code_verifier` to `POST /auth/mercury/token`. Add `enroll_owner: true` only for local enrollment and authenticate both requests with the existing private local owner credential. Private authenticated status also returns `oauth_owner_enrolled`.

@@ -183,7 +183,7 @@ pub struct McpServerSettings {
 /// Which of a server's tools the agent may use, by the server's own tool names. Entries are exact
 /// names or `*`/`?` patterns. `include` keeps only matching tools (an empty list keeps none) and
 /// wins over `exclude`, which drops matching tools.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct McpToolFilter {
     // Keep explicit clears visible when config.set checks the round trip.
@@ -200,7 +200,7 @@ impl McpToolFilter {
         }
     }
 
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         let entries: Vec<&String> = self.include.iter().flatten().chain(&self.exclude).collect();
         ensure!(entries.len() <= 256, "An MCP tool filter can hold at most 256 names");
         ensure!(
@@ -398,6 +398,17 @@ impl ProfileSettings {
         })
     }
 
+    /// Set one MCP server's tool filter against the settings re-read inside
+    /// the settings lock, so sibling edits made concurrently are never
+    /// overwritten by a load taken outside the lock.
+    pub fn set_mcp_server_tools(root: &Path, url: &str, tools: McpToolFilter) -> Result<Self> {
+        Self::update_locked(root, |previous| {
+            let mut next = previous.clone();
+            next.mcp_server_settings.entry(url.to_owned()).or_default().tools = tools;
+            Ok(next)
+        })
+    }
+
     /// Retain the saved choice while invalidating deliveries admitted under a removed activation.
     pub fn invalidate_plugin_memory(root: &Path, plugin_id: &str) -> Result<Self> {
         Self::update_locked(root, |previous| {
@@ -407,6 +418,15 @@ impl ProfileSettings {
             }
             Ok(next)
         })
+    }
+
+    /// Apply a checked edit under the profile settings lock: `modify` sees
+    /// the settings re-read inside the lock, so a caller-side revision
+    /// check inside it cannot race a concurrent writer between the check
+    /// and the save. The save (validate, sync, atomic persist) is the
+    /// existing `update_locked` path; a no-change result writes nothing.
+    pub fn transact(root: &Path, modify: impl FnOnce(&Self) -> Result<Self>) -> Result<Self> {
+        Self::update_locked(root, modify)
     }
 
     fn advance_memory_provider_revision(&mut self) -> Result<()> {
@@ -458,7 +478,7 @@ impl ProfileSettings {
             && self.warlock.as_ref().is_some_and(|warlock| warlock.enabled)
     }
 
-    pub(crate) fn connect_profile_mcp(&self) -> bool {
+    pub fn connect_profile_mcp(&self) -> bool {
         self.mcp_tools && (!self.external_memory_connector
             || (self.memory_provider == MemoryProvider::External && self.memory_tool))
     }
@@ -741,6 +761,25 @@ mod memory_provider_tests {
         assert!(!settings_retained(&requested, &json!([{"model":"first"}])));
         assert!(!settings_retained(&requested, &json!([{"model":"second"}, {"model":"first"}])));
         assert!(!settings_retained(&json!([{"model":"first"}]), &saved));
+    }
+
+    #[test]
+    fn connector_transaction_persists_only_an_accepted_edit_to_current_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let prior = ProfileSettings::update_dotted(root.path(), "clock_tools", json!(false)).unwrap();
+        let saved = ProfileSettings::transact(root.path(), |current| {
+            assert_eq!(current, &prior);
+            Ok(ProfileSettings { mcp_tools: false, ..current.clone() })
+        }).unwrap();
+        assert!(!saved.mcp_tools && !saved.clock_tools);
+        assert_eq!(ProfileSettings::load(root.path()).unwrap(), saved);
+
+        let rejected = ProfileSettings::transact(root.path(), |current| {
+            ensure!(current == &prior, "stale connector revision");
+            Ok(prior.clone())
+        });
+        assert_eq!(rejected.unwrap_err().to_string(), "stale connector revision");
+        assert_eq!(ProfileSettings::load(root.path()).unwrap(), saved);
     }
 
     #[test]
