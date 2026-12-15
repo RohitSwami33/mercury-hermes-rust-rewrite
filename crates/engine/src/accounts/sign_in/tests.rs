@@ -35,6 +35,12 @@ fn fake_cli() {
             println!("received:{}", line.trim());
             save();
         }
+        "max-code" => {
+            let mut code = String::new();
+            std::io::stdin().read_line(&mut code).unwrap();
+            assert_eq!(code.trim(), "x".repeat(1024));
+            save();
+        }
         "fail" => {
             eprintln!("the CLI refused");
             std::process::exit(3)
@@ -111,6 +117,9 @@ async fn outcome(sign_in: &mut SignIn) -> Outcome {
 #[tokio::test]
 async fn a_cli_that_is_not_installed_is_reported_as_missing() {
     let root = tempfile::tempdir().unwrap();
+    assert_eq!(Start::Missing.to_string(), "The provider CLI is not installed");
+    assert_eq!(Start::Unsupported.to_string(), "This provider signs in from its own terminal");
+    assert_eq!(Start::Failed("unavailable".into()).to_string(), "unavailable");
     let missing = Login { program: "mercury-no-such-cli", ..login() };
     assert!(matches!(SignIn::start_spec(root.path(), PROVIDER, missing).await, Err(Start::Missing)));
     // A provider without a declared login keeps its terminal flow instead.
@@ -147,6 +156,11 @@ async fn an_empty_code_is_refused_before_it_reaches_the_cli() {
     assert!(sign_in.submit("a\nb").await.is_err());
     assert!(sign_in.submit(&"x".repeat(1025)).await.is_err());
     sign_in.submit("ABCD-1234").await.unwrap();
+    assert!(matches!(outcome(&mut sign_in).await, Outcome::SignedIn(_)));
+    mode(root.path(), "max-code");
+    let mut sign_in = start(root.path()).await;
+    sign_in.submit(&"x".repeat(1024)).await.unwrap();
+    assert!(format!("{sign_in:?}").contains(PROVIDER));
     assert!(matches!(outcome(&mut sign_in).await, Outcome::SignedIn(_)));
 }
 
@@ -247,7 +261,8 @@ fn login_directory_cannot_be_redirected_to_another_profile() {
 fn only_a_provider_authorization_link_can_reach_the_card() {
     let page = "https://claude.ai/oauth/authorize?state=private";
     assert_eq!(sign_in_url(&format!("Visit <{page}>.")).as_deref(), Some(page));
-    assert!(!format!("{:?}", Event { url: page.into() }).contains("private"));
+    let debug = format!("{:?}", Event { url: page.into() });
+    assert!(debug.contains("Event") && !debug.contains("private"));
     for link in [
         "https://example.org/oauth/authorize", "https://claude.ai/other", "http://claude.ai/oauth/authorize",
         "https://claude.ai:8443/oauth/authorize", "https://user@claude.ai/oauth/authorize",

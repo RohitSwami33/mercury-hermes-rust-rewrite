@@ -66,7 +66,8 @@ fn late_messages_and_a_remote_viewer_cannot_inherit_an_attempt() {
         submit(&mut app.accounts, run);
         assert!(codes.try_recv().is_err());
         let code = Action::Code(run, Code("private-code".into()));
-        assert!(!format!("{code:?}").contains("private-code"));
+        let debug = format!("{code:?}");
+        assert!(debug.contains("[redacted]") && !debug.contains("private-code"));
         let _ = super::super::update(&mut app, code);
         submit(&mut app.accounts, old);
         assert!(codes.try_recv().is_err());
@@ -122,9 +123,80 @@ fn the_account_card_only_reports_the_current_profile_and_attempt() {
         let _ = progress(&mut app, run, Progress::Done(result));
         assert!(app.accounts.attempt.is_none());
         assert!(status(&app, provider).logged_in);
+        let notice = app.accounts.notice.as_deref().unwrap();
+        assert!(notice.contains(name(id)) && notice.contains(tr("CLI sign-in")));
         checked(&mut app, run, root.join("other"), id, false, None);
         assert!(status(&app, provider).logged_in);
         checked(&mut app, run, root, id, false, Some(true));
         assert!(!status(&app, provider).logged_in);
+    });
+}
+
+#[test]
+fn sign_in_card_distinguishes_provider_login_from_terminal_and_retry() {
+    use crate::interaction_tests::{click_label, element_texts};
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        let id = "claude-code";
+        let provider = accounts::provider(id).unwrap();
+        app.accounts.show_all = true;
+        let labels = element_texts(super::super::view(&app));
+        assert!(labels.iter().any(|line| line == tr(provider.description)), "{labels:?}");
+        assert!(labels.iter().any(|line| line.contains("qwen") && line.contains("terminal")));
+        assert!(labels.iter().all(|line| !line.contains(provider.cli_command)));
+        let _ = super::super::update(&mut app, Action::External(id));
+        let run = app.accounts.run;
+        let _ = progress(&mut app, run, Progress::Started);
+        let _ = progress(&mut app, run, Progress::Event(accounts::Event { url: "https://claude.ai/oauth/authorize".into() }));
+        let labels = element_texts(super::super::view(&app));
+        for label in ["Open sign-in page", "Submit code", "Cancel sign-in"] {
+            assert!(labels.iter().any(|line| line == tr(label)), "{labels:?}");
+        }
+        assert!(!labels.iter().any(|line| line == tr("Try again")));
+        let _ = progress(&mut app, run, Progress::Done(Outcome::Failed(Some(37))));
+        let labels = element_texts(super::super::view(&app));
+        assert!(labels.iter().any(|line| line.contains(name(id)) && line.contains("37")));
+        assert!(labels.iter().all(|line| line != tr("Submit code") && line != tr("Open sign-in page")));
+        let retry = click_label(super::super::view(&app), tr("Try again"));
+        assert!(matches!(retry.as_slice(), [Message::Account(Action::Retry(n))] if *n == run));
+        let _ = super::super::update(&mut app, Action::Retry(run));
+        let new = app.accounts.run;
+        assert!(new > run);
+        let _ = super::super::update(&mut app, Action::CancelAttempt(run));
+        assert!(app.accounts.attempt.is_some());
+        let _ = super::super::update(&mut app, Action::CancelAttempt(new));
+        assert!(app.accounts.attempt.is_none());
+    });
+}
+
+#[test]
+fn sign_out_checks_the_account_and_preserves_an_unconfirmed_status() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        let root = app.library.as_ref().unwrap().root().to_owned();
+        let id = "claude-code";
+        let provider = accounts::provider(id).unwrap();
+        let _ = refresh(&mut app, Some(id));
+        assert!(!app.accounts.signing_out);
+        app.accounts.cli_account = Some((root.clone(), id));
+        let _ = refresh(&mut app, Some("other"));
+        assert!(!app.accounts.signing_out);
+        let old = app.accounts.run;
+        let _ = super::super::update(&mut app, Action::Disconnect(id));
+        let run = app.accounts.run;
+        assert!(run > old && app.accounts.signing_out);
+        let _ = super::super::update(&mut app, Action::Start("openai-codex"));
+        assert!(app.accounts.starting.is_none());
+        checked(&mut app, run, root.clone(), id, true, Some(true));
+        assert!(!app.accounts.signing_out && status(&app, provider).logged_in);
+        assert!(app.accounts.error.is_some());
+        app.accounts.error = None;
+        checked(&mut app, run, root.clone(), id, false, Some(false));
+        assert!(app.accounts.error.is_some());
+        checked(&mut app, run, root, id, true, None);
+        app.connections.config.mode = crate::connections::Mode::Remote;
+        assert!(!status(&app, provider).logged_in);
+        retain_local(&mut app);
+        assert!(app.accounts.cli_account.is_none());
     });
 }
