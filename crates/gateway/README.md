@@ -184,6 +184,8 @@ Choose a server name without `__` or a trailing underscore. Mercury reserves `__
 
 The private local gateway client can add, remove, and update a named HTTP MCP server with `mcp.servers.add`, `mcp.servers.remove`, and `mcp.servers.set_api_key`. Use `mcp.servers.list` to inspect the configuration and `mcp.servers.test` to verify the saved connection.
 
+Use `mcp.servers.status` for the saved connector state without network activity. `mcp.servers.test` creates a fresh connection to the named, enabled profile server and reports its tool list. A disabled server is never probed. Plugin server status is visible, and its tools connect during turns through the plugin runtime.
+
 Use `mcp.servers.oauth.start` with the client's loopback callback URL, open the returned authorization URL, then relay the code and state with `mcp.servers.oauth.callback`. Use `mcp.servers.oauth.poll` to check the result or `mcp.servers.oauth.cancel` to abandon a pending login. The gateway stores the access token as the server's sealed credential after a successful exchange. Pending logins expire after 15 minutes and must be restarted after a gateway restart. Sign in again to replace an expired access token.
 
 ### Mercury OAuth clients
