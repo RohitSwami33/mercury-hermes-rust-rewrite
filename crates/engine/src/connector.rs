@@ -258,8 +258,9 @@ pub fn remove_server(root:&Path,name:&str)->Result<bool>{
     // it. Any other name is not found (`false`, mapping to 4064 at the
     // gateway) and the tombstone stays intact. Emptying a non-empty
     // store never reaches here — it writes the empty tombstone file.
-    if base.is_empty()&&crate::mcp_store::exists(root){
-        if crate::mcp_store::clear_empty_store(root,name)?{return Ok(true)}
+    if base.is_empty() {
+        // Recheck under the lock and leave any newly added server alone.
+        return crate::mcp_store::clear_empty_store(root, name);
     }
     // Recheck under the lock. A racing removal must not rewrite its tombstone.
     let lock = crate::mcp_store::lock_store(root)?;
@@ -791,7 +792,10 @@ mod tests {
             ("x-trace".to_owned(), "on".to_owned()),
             ("x-api-key".to_owned(), "header-secret".to_owned()),
         ]);
-        add_server(root, "mcp", "https://mcp.example/mcp", headers, Some("first-secret"), true).unwrap();
+        let filter = crate::settings::McpToolFilter { include: Some(vec!["read_file".into()]), exclude: vec![] };
+        let first = add_server_with_tools(
+            root, "mcp", "https://mcp.example/mcp", headers, Some("first-secret"), true, Some(filter),
+        ).unwrap();
         set_server_api_key(root, "mcp", "rotated-secret").unwrap();
         // Saving the same URL with no new key must not clobber the rotation.
         save(root, "https://mcp.example/mcp", "", false).unwrap();
@@ -804,9 +808,13 @@ mod tests {
             crate::secret::unseal(&entry.headers["x-api-key"]).unwrap(),
             "header-secret"
         );
-        // A URL change drops the token and the secret headers, keeps plain ones.
+        assert_eq!(entry.entry_id, first.entry_id);
+        assert_eq!(entry.tools, first.tools);
+        // A different endpoint must get a new identity and no inherited tool permissions.
         save(root, "https://other.example/mcp", "", false).unwrap();
         let entry = server(root, "mcp").unwrap().unwrap();
+        assert_ne!(entry.entry_id, first.entry_id);
+        assert!(entry.tools.is_none());
         assert!(!entry.has_token());
         assert!(!entry.headers.contains_key("x-api-key"));
         assert_eq!(entry.headers["x-trace"], "on");
