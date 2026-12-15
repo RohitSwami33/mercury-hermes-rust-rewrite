@@ -20,6 +20,9 @@ fn client() -> Result<Client> {
         .user_agent(concat!("Mercury/", env!("CARGO_PKG_VERSION"))).build()?)
 }
 fn now() -> i64 { chrono::Utc::now().timestamp() }
+fn expires_at(tokens: &Value) -> Result<i64> {
+    now().checked_add(tokens["expires_in"].as_i64().unwrap_or(3600)).context("Invalid OAuth expiry")
+}
 pub fn random(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut buf).expect("system RNG");
@@ -170,7 +173,7 @@ pub async fn sign_in(data: &Path, server: &str, url: &str, open: impl Fn(&str)) 
     let path = token_path(data, server);
     std::fs::create_dir_all(data)?;
     let _authorization = lock_authorization(&path).await?;
-    save(&path, &json!({"access_token":access,"refresh_token":tokens["refresh_token"],"expires_at":now() + tokens["expires_in"].as_i64().unwrap_or(3600),
+    save(&path, &json!({"access_token":access,"refresh_token":tokens["refresh_token"],"expires_at":expires_at(&tokens)?,
         "authorization_id":random(24),"client_id":client_id,"token_endpoint":token_endpoint.as_str(),"resource":server_url.as_str()}))
 }
 
@@ -284,7 +287,7 @@ pub(crate) async fn authorization(data: &Path, server: &str) -> Result<Option<Au
     if !tokens["access_token"].is_string() { return Ok(None); }
     state["access_token"] = tokens["access_token"].clone();
     if tokens["refresh_token"].is_string() { state["refresh_token"] = tokens["refresh_token"].clone(); }
-    state["expires_at"] = json!(now() + tokens["expires_in"].as_i64().unwrap_or(3600));
+    state["expires_at"] = json!(expires_at(&tokens)?);
     if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
         return Ok(None);
     }
@@ -307,6 +310,14 @@ mod tests {
     async fn token(data: &Path, server: &str) -> Result<Option<String>> {
         Ok(authorization(data, server).await?.map(|grant| grant.bearer))
     }
+    #[test]
+    fn token_lifetime_must_fit_the_clock() {
+        assert!(expires_at(&json!({"expires_in":i64::MAX})).is_err());
+        let start = now();
+        let deadline = expires_at(&json!({})).unwrap();
+        assert!((start + 3600..=now() + 3600).contains(&deadline));
+    }
+
     #[tokio::test]
     async fn discovers_registers_signs_in_and_refreshes() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
