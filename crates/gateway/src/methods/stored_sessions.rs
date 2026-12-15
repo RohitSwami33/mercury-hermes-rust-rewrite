@@ -37,7 +37,7 @@ pub(super) fn publish_export(dir: &std::path::Path, stamp: &str, document: &Valu
 impl Shared {
     /// `session.set_hidden`: set/clear `hidden` on a session and its lineage.
     /// A live runtime id resolves first, then a stored id, key, or exact title.
-    pub(super) async fn session_set_hidden(self: &Arc<Self>, params: &Value) -> RpcResult {
+    pub(super) async fn session_set_hidden(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
         let Some(hidden) = params.get("hidden") else {
             return Err(RpcError::invalid("hidden required"));
         };

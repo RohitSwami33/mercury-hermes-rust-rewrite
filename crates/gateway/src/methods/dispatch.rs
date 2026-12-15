@@ -429,7 +429,7 @@ impl Shared {
                 Ok(json!({"deleted":id}))
             }
             "session.branch_stored" => self.session_branch_stored(params, peer).await,
-            "session.set_hidden" => self.session_set_hidden(params).await,
+            "session.set_hidden" => self.session_set_hidden(params, peer).await,
             "session.save" => self.session_save(params).await,
             "session.prune" => self.prune_sessions(params, peer).await,
             "session.most_recent" => {
