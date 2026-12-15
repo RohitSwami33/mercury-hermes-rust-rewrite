@@ -159,6 +159,7 @@ fn sign_in_card_distinguishes_provider_login_from_terminal_and_retry() {
         app.accounts.starting = None;
         let _ = super::super::update(&mut app, Action::External(id));
         let run = app.accounts.run;
+        assert_eq!(refresh(&mut app, None).units(), 0, "do not refresh over a pending login");
         let _ = progress(&mut app, run, Progress::Started);
         let _ = progress(&mut app, run, Progress::Event(accounts::Event { url: "https://claude.ai/oauth/authorize".into() }));
         let labels = element_texts(super::super::view(&app));
@@ -198,10 +199,12 @@ fn sign_out_checks_the_account_and_preserves_an_unconfirmed_status() {
         let _ = super::super::update(&mut app, Action::Disconnect(id));
         let run = app.accounts.run;
         assert!(run > old && app.accounts.signing_out);
+        assert_eq!(refresh(&mut app, None).units(), 0, "do not refresh over a pending logout");
         let _ = super::super::update(&mut app, Action::Start("openai-codex"));
         assert!(app.accounts.starting.is_none());
         let _ = super::super::update(&mut app, Action::Checked(run, root.clone(), id, true, Some(true)));
         assert!(!app.accounts.signing_out && status(&app, provider).logged_in);
+        assert_ne!(refresh(&mut app, None).units(), 0);
         assert!(app.accounts.error.is_some());
         app.accounts.error = None;
         checked(&mut app, run, root.clone(), id, false, Some(false));

@@ -122,6 +122,11 @@ async fn a_cli_that_is_not_installed_is_reported_as_missing() {
     assert_eq!(Start::Failed("unavailable".into()).to_string(), "unavailable");
     let missing = Login { program: "mercury-no-such-cli", ..login() };
     assert!(matches!(SignIn::start_spec(root.path(), PROVIDER, missing).await, Err(Start::Missing)));
+    // An installed but unusable executable is a launch error, not a missing CLI.
+    let invalid = root.path().join("invalid-provider.exe");
+    std::fs::write(&invalid, b"invalid executable").unwrap();
+    let broken = Login { program: invalid.to_string_lossy().into_owned().leak(), ..login() };
+    assert!(matches!(SignIn::start_spec(root.path(), PROVIDER, broken).await, Err(Start::Failed(_))));
     // A provider without a declared login keeps its terminal flow instead.
     assert!(matches!(SignIn::start(root.path(), "qwen-oauth").await, Err(Start::Unsupported)));
 }
