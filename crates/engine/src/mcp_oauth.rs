@@ -8,22 +8,27 @@ use reqwest::{Client, Url};
 use serde_json::{Value, json};
 use std::{io::{Read, Write}, net::TcpListener, path::{Path, PathBuf}, time::Duration};
 
+mod ssrf;
+use ssrf::*;
+
+#[cfg(test)]
+mod ssrf_tests;
+
 fn client() -> Result<Client> {
     Ok(Client::builder().timeout(Duration::from_secs(20)).redirect(reqwest::redirect::Policy::none())
+        .no_proxy().dns_resolver(std::sync::Arc::new(OAuthDns))
         .user_agent(concat!("Mercury/", env!("CARGO_PKG_VERSION"))).build()?)
 }
 fn now() -> i64 { chrono::Utc::now().timestamp() }
+fn expires_at(tokens: &Value) -> Result<i64> {
+    now().checked_add(tokens["expires_in"].as_i64().unwrap_or(3600)).context("Invalid OAuth expiry")
+}
 pub fn random(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut buf).expect("system RNG");
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf)
 }
 pub fn s256(v: &str) -> String { base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ring::digest::digest(&ring::digest::SHA256, v.as_bytes())) }
-fn https(url: &str) -> Result<Url> {
-    let url = Url::parse(url).context("Invalid OAuth URL")?;
-    ensure!(url.scheme() == "https" || matches!(url.host_str(), Some("127.0.0.1" | "localhost")), "OAuth endpoints must use HTTPS");
-    Ok(url)
-}
 
 pub(crate) fn token_path(data: &Path, server: &str) -> PathBuf {
     let safe: String = server.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
@@ -39,54 +44,136 @@ fn save(path: &Path, state: &Value) -> Result<()> {
     Ok(())
 }
 
-/// Authorization-server metadata for an MCP server URL (RFC 9728 → RFC 8414).
-async fn discover(client: &Client, server: &Url) -> Result<Value> {
+/// Aggregate budget for all discovery candidates of one sign-in. The
+/// deadline is checked between candidates and bounds each request.
+const DISCOVERY_BUDGET: Duration = Duration::from_secs(30);
+
+/// Authorization-server metadata for an MCP server URL (RFC 9728 → RFC 8414),
+/// with the validated discovered issuer. Endpoints in the metadata are
+/// refused at discovery time when they fail [`endpoint_allowed`].
+async fn discover_until(
+    client: &Client,
+    server: &Url,
+    deadline: std::time::Instant,
+) -> Result<(Value, Url)> {
     let origin = server.origin().ascii_serialization();
     let path = server.path().trim_end_matches('/');
-    let mut issuer = origin.clone();
+    let mut issuer = Url::parse(&origin).context("Invalid OAuth issuer")?;
     for candidate in [format!("{origin}/.well-known/oauth-protected-resource{path}"), format!("{origin}/.well-known/oauth-protected-resource")] {
-        if let Ok(r) = client.get(&candidate).send().await && r.status().is_success() && let Ok(meta) = r.json::<Value>().await
-            && let Some(first) = meta["authorization_servers"].as_array().and_then(|a| a.first()).and_then(Value::as_str) { issuer = first.trim_end_matches('/').to_owned(); break; }
+        check_deadline(deadline)?;
+        if let Ok(r) = client.get(&candidate).timeout(remaining(deadline)?).send().await && r.status().is_success() && let Ok(meta) = json_capped(r).await
+            && let Some(first) = meta["authorization_servers"].as_array().and_then(|a| a.first()).and_then(Value::as_str) {
+            let discovered = Url::parse(first.trim_end_matches('/')).context("Invalid OAuth issuer")?;
+            ensure!(issuer_allowed(&discovered, server), "OAuth discovery returned an unacceptable issuer");
+            tokio::time::timeout(remaining(deadline)?, validate_dns_real(std::slice::from_ref(&discovered), server)).await??;
+            issuer = discovered;
+            break;
+        }
     }
-    let base = https(&issuer)?;
-    let (o, p) = (base.origin().ascii_serialization(), base.path().trim_end_matches('/').to_owned());
-    for candidate in [format!("{o}/.well-known/oauth-authorization-server{p}"), format!("{o}/.well-known/openid-configuration{p}"), format!("{issuer}/.well-known/openid-configuration")] {
-        if let Ok(r) = client.get(&candidate).send().await && r.status().is_success() && let Ok(meta) = r.json::<Value>().await && meta["token_endpoint"].is_string() { return Ok(meta); }
+    let (o, p) = (issuer.origin().ascii_serialization(), issuer.path().trim_end_matches('/').to_owned());
+    let issuer_text = issuer.as_str().trim_end_matches('/');
+    for candidate in [format!("{o}/.well-known/oauth-authorization-server{p}"), format!("{o}/.well-known/openid-configuration{p}"), format!("{issuer_text}/.well-known/openid-configuration")] {
+        check_deadline(deadline)?;
+        if let Ok(r) = client.get(&candidate).timeout(remaining(deadline)?).send().await && r.status().is_success() && let Ok(meta) = json_capped(r).await && meta["token_endpoint"].is_string() {
+            validate_metadata_endpoints(&meta, &issuer, server)?;
+            if let Some(given) = meta["issuer"].as_str() {
+                let given = Url::parse(given).context("Invalid OAuth issuer in metadata")?;
+                ensure!(
+                    normalized_issuer(&given) == normalized_issuer(&issuer),
+                    "OAuth metadata issuer does not match the discovered issuer"
+                );
+            }
+            let mut targets = vec![issuer.clone()];
+            for field in ["authorization_endpoint", "token_endpoint", "registration_endpoint"] {
+                if let Some(value) = meta[field].as_str() {
+                    targets.push(Url::parse(value).context("Invalid OAuth endpoint")?);
+                }
+            }
+            tokio::time::timeout(remaining(deadline)?, validate_dns_real(&targets, server)).await??;
+            return Ok((meta, issuer));
+        }
     }
     // Legacy servers: endpoints at the server's own origin.
-    Ok(json!({"authorization_endpoint": format!("{origin}/authorize"), "token_endpoint": format!("{origin}/token"), "registration_endpoint": format!("{origin}/register")}))
+    Ok((json!({"authorization_endpoint": format!("{origin}/authorize"), "token_endpoint": format!("{origin}/token"), "registration_endpoint": format!("{origin}/register")}), issuer))
+}
+
+/// Dynamically register a public client for `redirect`; returns the client
+/// id and any client secret the provider issued (held in memory by the
+/// caller, never persisted beside the plugin grant or echoed). The
+/// request shares the caller's aggregate `deadline` and its response is
+/// read under the body cap; the registration endpoint is re-validated
+/// at this point of use against the discovered issuer.
+async fn register_client(
+    client: &Client,
+    meta: &Value,
+    issuer: &Url,
+    configured: &Url,
+    redirect: &str,
+    deadline: std::time::Instant,
+) -> Result<(String, Option<String>)> {
+    let registration = meta["registration_endpoint"].as_str().context("This server does not allow app registration (no registration_endpoint)")?;
+    let endpoint = validate_discovered_endpoint(registration, issuer, configured, "registration")?;
+    let registered = json_capped(client.post(endpoint.as_str()).timeout(remaining(deadline)?).json(&json!({"client_name":"Mercury","redirect_uris":[redirect],
+        "grant_types":["authorization_code","refresh_token"],"response_types":["code"],"token_endpoint_auth_method":"none"})).send().await?
+        .error_for_status().context("Client registration was refused")?).await?;
+    let client_id = registered["client_id"].as_str().context("Registration returned no client_id")?.to_owned();
+    let secret = registered["client_secret"].as_str().filter(|v| !v.is_empty()).map(str::to_owned);
+    Ok((client_id, secret))
+}
+
+fn authorization_url(meta: &Value, issuer: &Url, configured: &Url, client_id: &str, redirect: &str, verifier: &str, state: &str, resource: &str) -> Result<Url> {
+    let mut authorize = validate_discovered_endpoint(
+        meta["authorization_endpoint"].as_str().context("No authorization endpoint")?,
+        issuer,
+        configured,
+        "authorization",
+    )?;
+    authorize.query_pairs_mut().append_pair("response_type", "code").append_pair("client_id", client_id).append_pair("redirect_uri", redirect)
+        .append_pair("code_challenge", &s256(verifier)).append_pair("code_challenge_method", "S256").append_pair("state", state).append_pair("resource", resource);
+    if let Some(scopes) = meta["scopes_supported"].as_array().filter(|s| !s.is_empty()) {
+        authorize.query_pairs_mut().append_pair("scope", &scopes.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "));
+    }
+    Ok(authorize)
 }
 
 /// Browser sign-in for one server. Blocks until the callback arrives (5 min) or fails.
 pub async fn sign_in(data: &Path, server: &str, url: &str, open: impl Fn(&str)) -> Result<()> {
     let client = client()?;
     let server_url = https(url)?;
-    let meta = discover(&client, &server_url).await?;
+    // One aggregate deadline bounds discovery and registration. The
+    // token exchange has a separate deadline after user interaction.
+    let deadline = std::time::Instant::now() + DISCOVERY_BUDGET;
+    let (meta, issuer) = discover_until(&client, &server_url, deadline).await?;
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let redirect = format!("http://127.0.0.1:{}/callback", listener.local_addr()?.port());
-    let registration = meta["registration_endpoint"].as_str().context("This server does not allow app registration (no registration_endpoint)")?;
-    let registered: Value = client.post(https(registration)?.as_str()).json(&json!({"client_name":"Mercury","redirect_uris":[redirect],
-        "grant_types":["authorization_code","refresh_token"],"response_types":["code"],"token_endpoint_auth_method":"none"})).send().await?
-        .error_for_status().context("Client registration was refused")?.json().await?;
-    let client_id = registered["client_id"].as_str().context("Registration returned no client_id")?.to_owned();
+    let (client_id, client_secret) = register_client(&client, &meta, &issuer, &server_url, &redirect, deadline).await?;
     let (verifier, state) = (random(32), random(16));
-    let mut authorize = https(meta["authorization_endpoint"].as_str().context("No authorization endpoint")?)?;
-    authorize.query_pairs_mut().append_pair("response_type", "code").append_pair("client_id", &client_id).append_pair("redirect_uri", &redirect)
-        .append_pair("code_challenge", &s256(&verifier)).append_pair("code_challenge_method", "S256").append_pair("state", &state).append_pair("resource", server_url.as_str());
-    if let Some(scopes) = meta["scopes_supported"].as_array().filter(|s| !s.is_empty()) {
-        authorize.query_pairs_mut().append_pair("scope", &scopes.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "));
-    }
+    let authorize = authorization_url(&meta, &issuer, &server_url, &client_id, &redirect, &verifier, &state, server_url.as_str())?;
     open(authorize.as_str());
     let expected = state.clone();
     let code = tokio::task::spawn_blocking(move || wait_for_code(listener, &expected)).await??;
-    let token_endpoint = https(meta["token_endpoint"].as_str().context("No token endpoint")?)?;
-    let tokens: Value = client.post(token_endpoint.as_str()).form(&[("grant_type", "authorization_code"), ("code", code.as_str()), ("redirect_uri", redirect.as_str()),
-        ("client_id", client_id.as_str()), ("code_verifier", verifier.as_str()), ("resource", server_url.as_str())]).send().await?.error_for_status().context("Token exchange failed")?.json().await?;
+    // Re-validate at the point of use against the discovered issuer.
+    let token_endpoint = validate_discovered_endpoint(
+        meta["token_endpoint"].as_str().context("No token endpoint")?,
+        &issuer,
+        &server_url,
+        "token",
+    )?;
+    // A secret the provider issued at registration is presented with
+    // client_secret_post; with no registered secret none is sent.
+    let mut form: Vec<(&str, &str)> = vec![("grant_type", "authorization_code"), ("code", code.as_str()), ("redirect_uri", redirect.as_str()),
+        ("client_id", client_id.as_str()), ("code_verifier", verifier.as_str()), ("resource", server_url.as_str())];
+    if let Some(secret) = client_secret.as_deref() {
+        form.push(("client_secret", secret));
+        form.push(("token_endpoint_auth_method", "client_secret_post"));
+    }
+    let exchange_deadline = std::time::Instant::now() + DISCOVERY_BUDGET;
+    let tokens: Value = json_capped(client.post(token_endpoint.as_str()).timeout(remaining(exchange_deadline)?).form(&form).send().await?.error_for_status().context("Token exchange failed")?).await?;
     let access = tokens["access_token"].as_str().context("No access token")?;
     let path = token_path(data, server);
     std::fs::create_dir_all(data)?;
     let _authorization = lock_authorization(&path).await?;
-    save(&path, &json!({"access_token":access,"refresh_token":tokens["refresh_token"],"expires_at":now() + tokens["expires_in"].as_i64().unwrap_or(3600),
+    save(&path, &json!({"access_token":access,"refresh_token":tokens["refresh_token"],"expires_at":expires_at(&tokens)?,
         "authorization_id":random(24),"client_id":client_id,"token_endpoint":token_endpoint.as_str(),"resource":server_url.as_str()}))
 }
 
@@ -185,15 +272,22 @@ pub(crate) async fn authorization(data: &Path, server: &str) -> Result<Option<Au
     if state["expires_at"].as_i64().unwrap_or(0) > now() + 60 { return authorization_from_state(&state).map(Some); }
     let Some(refresh) = state["refresh_token"].as_str().map(str::to_owned) else { return Ok(None) };
     let endpoint = https(state["token_endpoint"].as_str().context("No token endpoint")?)?;
+    if is_loopback_url(&endpoint) {
+        let configured = https(state["resource"].as_str().context("Missing OAuth resource for loopback refresh")?)?;
+        ensure!(
+            is_loopback_url(&configured),
+            "Public OAuth grants cannot refresh through loopback"
+        );
+    }
     let response = client()?.post(endpoint.as_str()).form(&[("grant_type", "refresh_token"), ("refresh_token", refresh.as_str()),
         ("client_id", state["client_id"].as_str().unwrap_or_default()), ("resource", state["resource"].as_str().unwrap_or_default())]).send().await?;
     if !response.status().is_success() { return Ok(None); }
-    let tokens: Value = response.json().await?;
+    let tokens: Value = json_capped(response).await?;
     // A reply without a token leaves the saved refresh token to be tried again next time.
     if !tokens["access_token"].is_string() { return Ok(None); }
     state["access_token"] = tokens["access_token"].clone();
     if tokens["refresh_token"].is_string() { state["refresh_token"] = tokens["refresh_token"].clone(); }
-    state["expires_at"] = json!(now() + tokens["expires_in"].as_i64().unwrap_or(3600));
+    state["expires_at"] = json!(expires_at(&tokens)?);
     if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
         return Ok(None);
     }
@@ -216,10 +310,18 @@ mod tests {
     async fn token(data: &Path, server: &str) -> Result<Option<String>> {
         Ok(authorization(data, server).await?.map(|grant| grant.bearer))
     }
+    #[test]
+    fn token_lifetime_must_fit_the_clock() {
+        assert!(expires_at(&json!({"expires_in":i64::MAX})).is_err());
+        let start = now();
+        let deadline = expires_at(&json!({})).unwrap();
+        assert!((start + 3600..=now() + 3600).contains(&deadline));
+    }
+
     #[tokio::test]
     async fn discovers_registers_signs_in_and_refreshes() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let base = format!("http://mcp.localhost:{}", listener.local_addr().unwrap().port());
         let issuer = base.clone();
         let app = Router::new()
             .route("/.well-known/oauth-protected-resource/mcp", get({ let i = issuer.clone(); move || async move { Json(json!({"authorization_servers":[i]})) } }))
@@ -241,10 +343,10 @@ mod tests {
         };
         sign_in(data.path(), "srv", &format!("{base}/mcp"), open).await.unwrap();
         let path = token_path(data.path(), "srv");
-        let original: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let original: Value = serde_json::from_str(&crate::secret::unseal(&std::fs::read_to_string(&path).unwrap()).unwrap()).unwrap();
         let grant = authorization(data.path(), "srv").await.unwrap().unwrap();
         assert_eq!(grant.bearer, "fresh", "an expired token is refreshed");
-        let refreshed: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let refreshed: Value = serde_json::from_str(&crate::secret::unseal(&std::fs::read_to_string(&path).unwrap()).unwrap()).unwrap();
         assert_eq!(original["authorization_id"], refreshed["authorization_id"]);
         assert!(current_authorization(data.path(), "srv").unwrap().is_some_and(|current| current == grant));
         sign_in(data.path(), "srv", &format!("{base}/mcp"), open).await.unwrap();
@@ -279,11 +381,25 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
         let data = tempfile::tempdir().unwrap();
         save(&token_path(data.path(), "srv"), &json!({"access_token": "old", "refresh_token": "r-1", "expires_at": 0,
-            "client_id": "c-1", "token_endpoint": format!("{base}/token"), "resource": "x"})).unwrap();
+            "client_id": "c-1", "token_endpoint": format!("{base}/token"), "resource": format!("{base}/mcp")})).unwrap();
         assert_eq!(token(data.path(), "srv").await.unwrap(), None);
         assert_eq!(token(data.path(), "srv").await.unwrap().as_deref(), Some("fresh"), "the refresh token was kept and tried again");
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
+    #[tokio::test]
+    async fn a_public_grant_refuses_loopback_before_refreshing() {
+        let profile = tempfile::tempdir().unwrap();
+        let path = token_path(profile.path(), "srv");
+        save(&path, &json!({
+            "refresh_token": "fixture",
+            "expires_at": 0,
+            "token_endpoint": "http://127.0.0.1:1/token",
+            "resource": "https://mcp.example/mcp"
+        })).unwrap();
+        let error = authorization(profile.path(), "srv").await.err().expect("public grant must be refused");
+        assert!(error.to_string().contains("cannot refresh through loopback"), "{error}");
+    }
+
     #[tokio::test]
     async fn two_chats_share_a_rotated_refresh_token() {
         use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
@@ -303,7 +419,7 @@ mod tests {
         }));
         let server = tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
         let data = tempfile::tempdir().unwrap();
-        save(&token_path(data.path(), "fixture"), &json!({"refresh_token":"old","expires_at":0,"token_endpoint":url,"client_id":"fixture"})).unwrap();
+        save(&token_path(data.path(), "fixture"), &json!({"refresh_token":"old","expires_at":0,"token_endpoint":url,"client_id":"fixture","resource":url})).unwrap();
         let (first, second) = tokio::join!(token(data.path(), "fixture"), token(data.path(), "fixture"));
         assert_eq!(first.unwrap().as_deref(), Some("fresh"));
         assert_eq!(second.unwrap().as_deref(), Some("fresh"));
