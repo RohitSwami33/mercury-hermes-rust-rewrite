@@ -204,6 +204,7 @@ pub(crate) fn publish_plugin_documents(
     root: &Path,
     prefix: &str,
     docs: Vec<(String, String)>,
+    reenabled: bool,
     publish: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let _guard = lock_store(root)?;
@@ -211,7 +212,7 @@ pub(crate) fn publish_plugin_documents(
     let mut next = previous.clone();
     next.installed.retain(|id, _| !id.starts_with(prefix));
     next.installed.extend(docs);
-    next.disabled.retain(|id| !id.starts_with(prefix) || next.installed.contains_key(id));
+    next.disabled.retain(|id| !id.starts_with(prefix) || (!reenabled && next.installed.contains_key(id)));
     write_with_rollback(root, &previous, &next, publish)
 }
 

@@ -63,6 +63,8 @@ mod status_report;
 pub use status_report::capture_report_environment;
 mod socket_events;
 mod turn_control;
+mod client_hello;
+mod worker_executions;
 use authority::{Authority, Receipt};
 pub use host::GatewayHost;
 use shutdown_bound::{
@@ -99,7 +101,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex as StdMutex, OnceLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -129,6 +131,7 @@ pub const METHODS: &[&str] = &[
     "runtime.describe",
     "gateway.capabilities",
     "client.capabilities",
+    "client.hello",
     "session.create",
     "session.route",
     "session.handoff",
@@ -167,6 +170,7 @@ pub const METHODS: &[&str] = &[
     "session.steer",
     "session.redirect",
     "clarify.respond",
+    "request.answer",
     "session.control",
     "session.control.read",
     "catalog.session.set",
@@ -193,6 +197,7 @@ pub const METHODS: &[&str] = &[
     "delegation.cancel",
     "prompt.resolve_unknown",
     "prompt.resume_parked",
+    "prompt.resume_queue",
     "prompt.steer_queued",
     "file.attach",
     "shell.exec",
@@ -622,6 +627,7 @@ impl Gateway {
             instance_id: new_id(),
             shutdown,
             admission_paused: CancellationToken::new(),
+            delegation_paused: AtomicBool::new(false),
             drain_deadline: OnceLock::new(),
             admitted_operations: tokio_util::task::TaskTracker::new(),
             readiness: readiness::Readiness::new(),
@@ -822,6 +828,7 @@ struct ListFilter {
     query: Option<String>,
     workspace: Option<PathBuf>,
     archive: mercury_library::ArchiveFilter,
+    include_hidden: bool,
     live_only: bool,
     canonical: bool,
     compact: bool,
@@ -851,6 +858,9 @@ struct Shared {
     instance_id: String,
     shutdown: CancellationToken,
     admission_paused: CancellationToken,
+    /// Profile-wide delegation spawn pause (`delegation.pause`). Seeded into
+    /// each live session's ledger at open and pushed to live ledgers on change.
+    delegation_paused: AtomicBool,
     drain_deadline: OnceLock<tokio::time::Instant>,
     admitted_operations: tokio_util::task::TaskTracker,
     readiness: readiness::Readiness,
@@ -1004,6 +1014,12 @@ struct Settings {
     /// project workspace, matching upstream's pinned session cwd.
     #[serde(default)]
     cwd_explicit: bool,
+    /// The client column width last recorded by `terminal.resize`.
+    /// Absent until a client names one. Recorded only: no server-side
+    /// renderer reads this value at this revision (host-terminal attach
+    /// uses its own per-request cols).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cols: Option<u16>,
     #[serde(default)]
     creation_key: Option<String>,
     #[serde(default)]
@@ -1626,6 +1642,7 @@ impl Shared {
         }
         let processes = engine.enable_local_processes(id).map_err(RpcError::internal)?;
         let delegations = engine.delegation_controls();
+        delegations.set_paused(self.delegation_paused.load(Ordering::SeqCst));
         if operator_conversation(&summary, &settings) {
             engine.allow_terminal_checkpoints(id);
         }
@@ -1817,7 +1834,7 @@ impl Shared {
             .and_then(|profile| profile.error.as_deref()) == Some(provider_catalog::PROVIDER_CHANGED);
         json!({ "desktop_protocol":PROTOCOL,"version":concat!(env!("CARGO_PKG_VERSION"),"-rust"),
             "model":config.model,"provider":provider,"provider_kind":config.kind,"profile_id":self.profile_id,"profile_name":self.profile_name,
-            "title":summary.title,"source":settings.source,"stored_session_id":summary.id,
+            "title":summary.title,"source":settings.source,"stored_session_id":summary.id,"hidden":summary.hidden,"archived":summary.archived,
             "project_id":summary.project_id,"generation_options":settings.generation_options,"cwd":settings.cwd.as_ref().map(|p|p.to_string_lossy().to_string()).unwrap_or_default(),
             "running":view.running,"pending":view.authority.pending(&self.profile_id, &summary.id, self.authority_epoch),"execution_generation":view.generation,"revision":view.revision,
             "turn_started_at":view.started,"started_at":epoch_time(&summary.created_at),
@@ -1966,7 +1983,9 @@ impl Shared {
         // receipt lives under. None is this gateway's routing label, so the
         // label check would refuse every cross-profile relay call before its
         // handler resolves the name (unknown names still answer 4092 there).
-        if !matches!(method, "bot_relay.deliver" | "bot_delivery.list" | "bot_relay.cancel" | "bot_relay.settle")
+        // `worker.*` likewise names its serving profile as a claim field;
+        // the handler answers `profile_mismatch` for a foreign profile.
+        if !matches!(method, "bot_relay.deliver" | "bot_delivery.list" | "bot_relay.cancel" | "bot_relay.settle" | "worker.register" | "worker.adopt" | "worker.persist")
             && (label.is_some_and(|p| p != self.profile_name && p != self.profile_id)
                 || [explicit, nested].into_iter().flatten().any(|p| p != self.profile_id))
         {
@@ -2010,6 +2029,7 @@ impl Shared {
             "client.capabilities" => Ok(
                 json!({"server_requests":[],"declines_not_shown":false,"canonical_clarify_batch":false}),
             ),
+            "client.hello" => self.client_hello(params, peer).await,
             "cron.chat" => {
                 if !peer.canonical { return Err(RpcError::unsupported("A native session is required")); }
                 let id = required_string(params, "job_id")?;
@@ -2125,6 +2145,7 @@ impl Shared {
             "prompt.submit" => self.submit(params, peer).await,
             "prompt.background" => self.submit_background_rpc(params, peer).await,
             "prompt.resume_parked" => self.resume_parked(params, peer).await,
+            "prompt.resume_queue" => self.resume_queue(params, peer).await,
             "prompt.resolve_unknown" => self.resolve_unknown(params, peer).await,
             "prompt.replace_queued" | "prompt.steer_queued" | "session.steer" | "session.redirect" | "clarify.respond" => {
                 self.native_turn_control(method, params, peer).await
@@ -2286,6 +2307,7 @@ impl Shared {
                 Ok(json!({"acknowledged":acknowledged}))
             }
             "approval.respond" => self.respond(params, peer).await,
+            "request.answer" => self.request_answer(params, peer).await,
             method if method.starts_with("messaging.") && !peer.local_native => {
                 Err(RpcError::new(4403, "permission_denied", "Messaging operations require the private profile client"))
             }
@@ -2842,7 +2864,7 @@ impl Shared {
             }
             let model = model.or_else(|| provider.endpoint.as_ref().map(|_| provider.config.model));
             let mut prepared = Settings {
-                source: source.into(), channel_route: None, model, model_endpoint: provider.endpoint, cwd, cwd_explicit: false, creation_key: key.clone(),
+                source: source.into(), channel_route: None, model, model_endpoint: provider.endpoint, cwd, cwd_explicit: false, cols: None, creation_key: key.clone(),
                 creation_fingerprint: Some(fingerprint.clone()), metadata_revision: 0,
                 execution_generation: 0, generation_options: options, memory_binding: None, governed_memory: None, shell_policy: None,
             };
@@ -2909,6 +2931,17 @@ impl Shared {
     /// transcript so far. The result is the child's snapshot plus the
     /// upstream `title` and `parent` (the source session id) fields.
     async fn branch(self: &Arc<Self>, params: &Value, peer: &Peer, omit_messages: bool) -> RpcResult {
+        let _keyed = if params["idempotency_key"].is_string() {
+            Some(self.creates.lock().await)
+        } else {
+            None
+        };
+        self.branch_with_status(params, peer, omit_messages).await.map(|(reply, _)| reply)
+    }
+
+    async fn branch_with_status(
+        self: &Arc<Self>, params: &Value, peer: &Peer, omit_messages: bool,
+    ) -> std::result::Result<(Value, bool), RpcError> {
         let source_id = required_string(params, "session_id")?;
         let name = optional_string(params, "name")?.filter(|s| !s.trim().is_empty());
         if name.is_some_and(|name| name.chars().count() > 200) {
@@ -2957,9 +2990,9 @@ impl Shared {
         let key = peer.member.zip(key.as_deref()).map_or(key.clone(), |(actor, key)| {
             Some(format!("teams:{}:{key}", actor.member()))
         });
-        let summary = self
+        let (summary, created) = self
             .library
-            .branch_session_keyed(
+            .branch_session_keyed_with_status(
                 source_id,
                 name,
                 count.map(|count| count as usize),
@@ -2993,7 +3026,7 @@ impl Shared {
         drop(sessions);
         result["title"] = json!(summary.title);
         result["parent"] = json!(source_id);
-        Ok(result)
+        Ok((result, created))
     }
 
     async fn list(self: &Arc<Self>, params: &Value, peer: &Peer, active: bool) -> RpcResult {
@@ -3026,6 +3059,7 @@ impl Shared {
             query,
             workspace,
             archive,
+            include_hidden: params["include_hidden"].as_bool().unwrap_or(false),
             live_only: active || (peer.canonical && scope == "live"),
             canonical: peer.canonical,
             compact: active && !peer.canonical,
@@ -3058,6 +3092,7 @@ impl Shared {
             .library
             .list_sessions(&mercury_library::SessionQuery {
                 archive: filter.archive,
+                include_hidden: filter.include_hidden,
                 ..Default::default()
             })
             .map_err(RpcError::internal)?
@@ -3132,7 +3167,7 @@ impl Shared {
                     "message_count":message_count,"model":model,"preview":preview,"session_key":summary.id,
                     "source":settings.source,"started_at":epoch_time(&summary.created_at),"status":if running {"running"} else {"idle"},"title":summary.title}));
             } else {
-                let mut row = json!({"id":summary.id,"title":summary.title,"preview":preview,"started_at":epoch_time(&summary.created_at),"message_count":message_count,"source":settings.source,"archived":summary.archived,"pinned":summary.pinned});
+                let mut row = json!({"id":summary.id,"title":summary.title,"preview":preview,"started_at":epoch_time(&summary.created_at),"message_count":message_count,"source":settings.source,"archived":summary.archived,"hidden":summary.hidden,"pinned":summary.pinned});
                 if filter.canonical {
                     row["session_id"] = json!(summary.id);
                     row["project_id"] = json!(summary.project_id);
@@ -4414,6 +4449,34 @@ struct TurnStream {
     sealed: std::collections::HashSet<usize>,
     tools: std::collections::HashSet<String>,
     results: std::collections::HashSet<String>,
+}
+
+/// The one cwd normalization shared by member authorization and the
+/// handlers it gates: trim, `~` expansion, absolute-path and
+/// existing-directory checks, then canonicalize, so the destination the
+/// authorizer resolves is the folder the handler moves to.
+fn normalize_cwd(raw: &str) -> std::result::Result<PathBuf, RpcError> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err(RpcError::invalid("cwd required"));
+    }
+    let expanded = if raw == "~" {
+        std::env::var_os("HOME").map(PathBuf::from)
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(rest))
+    } else {
+        Some(PathBuf::from(raw))
+    };
+    let candidate = expanded.ok_or_else(|| RpcError::invalid("cwd home directory is not available"))?;
+    if !candidate.is_absolute() {
+        return Err(RpcError::invalid("cwd must be an absolute path"));
+    }
+    let target = fs::canonicalize(&candidate)
+        .map_err(|_| RpcError::invalid(format!("working directory does not exist: {raw}")))?;
+    if !target.is_dir() {
+        return Err(RpcError::invalid("cwd must be an existing directory"));
+    }
+    Ok(target)
 }
 
 fn required_string<'a>(params: &'a Value, name: &str) -> std::result::Result<&'a str, RpcError> {

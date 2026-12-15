@@ -138,7 +138,7 @@ async fn reconnect_recovers_delegations_for_the_attached_parent_only() {
     let ticket = gateway.shared.issue_scoped_ticket(SessionGrant {
         actor: "limited reader".into(),
         sessions: [parent.to_owned()].into(),
-        operations: [SessionOperation::Read, SessionOperation::Control].into(),
+        operations: [SessionOperation::Discover, SessionOperation::Read, SessionOperation::Control].into(),
     }).unwrap();
     let scoped = GatewayClient::new(ClientOptions::default());
     scoped.connect_scoped_grant(&gateway.http_url(), &ticket).await.unwrap();
@@ -147,6 +147,21 @@ async fn reconnect_recovers_delegations_for_the_attached_parent_only() {
     for method in ["delegation.list", "delegation.cancel"] {
         assert!(scoped.request(method, json!({"session_id":parent,"id":"batch"})).await.is_err());
     }
+    // A scoped principal follows the sibling session rules for its granted
+    // session only: list/interrupt answer, foreign sessions and the
+    // profile-wide delegation doors refuse, and the roster stays empty
+    // because no granted child is live.
+    let listed = scoped.request("subagent.list", json!({"session_id":parent})).await.unwrap();
+    assert_eq!(listed["subagents"], json!([]));
+    assert_eq!(listed["delegations"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["delegations"][0]["delegation_id"], "batch");
+    let settled = scoped.request("subagent.interrupt", json!({"session_id":parent,"subagent_id":"active"})).await.unwrap();
+    assert_eq!(settled, json!({"found":false,"subagent_id":"active"}));
+    assert!(scoped.request("subagent.list", json!({"session_id":"no-such-session"})).await.is_err());
+    assert!(scoped.request("subagent.interrupt", json!({"session_id":"no-such-session","subagent_id":"active"})).await.is_err());
+    assert_eq!(scoped.request("subagent.roster", json!({})).await.unwrap()["sessions"], json!([]));
+    assert!(scoped.request("delegation.status", json!({})).await.is_err());
+    assert!(scoped.request("delegation.pause", json!({"paused":true})).await.is_err());
     scoped.close();
 
     let other = client.request("session.create", json!({"title":"Independent conversation"})).await.unwrap();

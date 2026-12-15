@@ -13,6 +13,7 @@ pub(super) const METHODS: &[&str] = &[
     "bot_relay.roster.sync",
     "bot_relay.settle",
     "command.complete",
+    "command.dispatch",
     "command.resolve",
     "complete.path",
     "complete.slash",
@@ -24,6 +25,8 @@ pub(super) const METHODS: &[&str] = &[
     "cron.recover",
     "cron.status",
     "cron.submit",
+    "delegation.pause",
+    "delegation.status",
     "display.install",
     "display.lease.acquire",
     "display.lease.release",
@@ -35,30 +38,45 @@ pub(super) const METHODS: &[&str] = &[
     "free_tier.challenge_result",
     "free_tier.provision",
     "free_tier.status",
+    "i18n.catalog",
     "i18n.languages",
+    "image.attach",
+    "image.attach_bytes",
+    "image.detach",
     "inbox.list",
     "inbox.read",
     "insights.get",
     "llm.oneshot",
+    "machine.facts",
     "mcp.servers.list",
     "model.options",
     "onboarding.state",
+    "plugins.catalog.lookup",
     "plugins.list",
+    "plugins.manage",
     "profiles.configure",
     "profiles.create",
     "profiles.describe",
     "profiles.get_asset",
     "profiles.list",
     "profiles.set_asset",
+    "project.facts",
+    "projects.add_folder",
     "projects.archive",
     "projects.create",
     "projects.delete",
+    "projects.discover_repos",
     "projects.for_cwd",
     "projects.get",
     "projects.list",
     "projects.project_sessions",
+    "projects.record_repos",
+    "projects.remove_folder",
     "projects.set_active",
+    "projects.set_primary",
+    "projects.tree",
     "projects.update",
+    "prompt.btw",
     "reload.env",
     "reload.mcp",
     "rollback.diff",
@@ -66,15 +84,20 @@ pub(super) const METHODS: &[&str] = &[
     "rollback.session_diff",
     "rollback.restore",
     "session.archive",
+    "session.branch_stored",
     "session.compress",
     "session.context.refresh",
     "session.context_breakdown",
     "session.delete",
     "session.most_recent",
     "session.prune",
+    "session.save",
     "session.search",
     "session.search.rebuild",
+    "session.set_hidden",
+    "session.undo",
     "session.usage",
+    "session.workspace.move",
     "setup.runtime_check",
     "setup.status",
     "skill.curator.configure",
@@ -95,20 +118,29 @@ pub(super) const METHODS: &[&str] = &[
     "spawn_tree.list",
     "spawn_tree.load",
     "spawn_tree.save",
+    "subagent.interrupt",
+    "subagent.list",
+    "subagent.roster",
+    "subagent.steer",
+    "subagent.tail",
     "system.battery",
+    "terminal.resize",
     "tools.configure",
     "tools.list",
     "tools.show",
     "toolsets.list",
     "usage.bars",
     "verification.status",
+    "worker.adopt",
+    "worker.persist",
+    "worker.register",
 ];
 
 /// Methods reserved for the private profile client.
 const PRIVATE: &[&str] = &[
     "session.search.rebuild",
-    "profiles.configure", "profiles.create", "profiles.set_asset", "projects.archive", "projects.create", "projects.delete", "projects.set_active", "projects.update", "rollback.restore", "spawn_tree.save",
-    "session.archive", "session.context.refresh", "session.delete", "session.prune", "llm.oneshot", "complete.path", "rollback.diff", "config.set", "tools.configure",
+    "profiles.configure", "profiles.create", "profiles.set_asset", "projects.add_folder", "projects.archive", "projects.create", "projects.delete", "projects.record_repos", "projects.remove_folder", "projects.set_active", "projects.set_primary", "projects.update", "rollback.restore", "spawn_tree.save",
+    "session.archive", "session.branch_stored", "session.context.refresh", "session.delete", "session.prune", "session.save", "session.set_hidden", "session.workspace.move", "terminal.resize", "llm.oneshot", "complete.path", "rollback.diff", "config.set", "tools.configure",
     "skill.curator.configure", "skill.curator.consolidate", "skill.curator.pause", "skill.curator.pin", "skill.curator.restore",
     "skill.curator.resume", "skill.curator.status", "skill.learning.graph",
     "free_tier.provision", "free_tier.ack_notice", "free_tier.challenge_result",
@@ -118,6 +150,7 @@ const PRIVATE: &[&str] = &[
     // `provider.set`: private local client only (the provider-admin
     // gate in `dispatch` still applies on top of this).
     "model.save_key", "model.disconnect",
+    "worker.adopt", "worker.persist", "worker.register",
 ];
 
 /// Settings keys a member peer may read, mirroring the `config.show` member filter.
@@ -557,8 +590,12 @@ fn epoch(stamp: &str) -> f64 {
 
 fn project(value: &mercury_library::Project) -> Value {
     let slug: String = value.name.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
-    json!({"id":value.id, "slug":slug, "name":value.name, "primary_path":value.path, "archived":value.archived, "created_at":0,
-        "folders":[{"path":value.path}]})
+    json!({"id":value.id, "slug":slug, "name":value.name, "primary_path":value.primary_path(), "archived":value.archived, "created_at":0,
+        "folders": value.folder_list().iter().map(|folder| json!({"path": folder.path,
+            "label": folder.label,
+            "is_primary": folder.is_primary,
+            "added_at": folder.added_at.as_deref().map(epoch).map(|seconds| seconds as i64),
+        })).collect::<Vec<_>>()})
 }
 
 /// Rough tokens, as the engine counts them.
@@ -1317,9 +1354,27 @@ fn unlink_profile_assets(dir: &Path, asset: &str) -> Result<usize> {
     Ok(removed)
 }
 
+mod btw;
+mod delegation;
 mod dispatch;
 mod external_routine;
+mod images;
 mod model;
+mod native_cron;
+mod plugins_catalog;
+mod plugins_manage;
+mod projects;
+mod session_undo;
+mod small_verbs;
+mod stored_sessions;
+mod terminal;
+mod workspace_move;
+
+#[cfg(test)]
+use small_verbs::{
+    apple_languages_first, locale_conf_value, machine_facts_cached, meminfo_ram_gb, proc_field,
+    project_facts_for, project_root_for, run_probe_with_timeout, MACHINE_FACTS_TTL,
+};
 
 /// One `cron.manage` list row, shared with the native cron methods.
 fn cron_job_row(job: &cron::Job) -> Value {
@@ -1560,5 +1615,7 @@ fn battery() -> Option<Value> {
     None
 }
 
+#[cfg(test)]
+mod image_tests;
 #[cfg(test)]
 mod tests;
