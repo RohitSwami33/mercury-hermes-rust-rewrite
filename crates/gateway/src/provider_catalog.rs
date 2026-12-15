@@ -97,6 +97,15 @@ pub(super) struct Selection {
     pub config: Config,
 }
 
+impl Selection {
+    pub(super) fn admission_endpoint(&self) -> Result<ModelEndpoint> {
+        match &self.endpoint {
+            Some(endpoint) => Ok(endpoint.clone()),
+            None => ModelEndpoint::new(None, &self.config),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct DefaultModel {
     endpoint: Option<ModelEndpoint>,
