@@ -66,10 +66,12 @@ fn simultaneous_exports_in_the_same_second_preserve_both_documents() {
     });
     let barrier = Barrier::new(2);
     let paths = std::thread::scope(|scope| {
+        let barrier = &barrier;
+        let root = dir.path();
         let writers = docs.each_ref().map(|document| {
-            scope.spawn(|| {
+            scope.spawn(move || {
                 barrier.wait();
-                publish_export(dir.path(), stamp, document).unwrap()
+                publish_export(root, stamp, document).unwrap()
             })
         });
         writers.map(|writer| writer.join().unwrap())
@@ -252,4 +254,3 @@ async fn branch_stored_cleans_up_the_child_when_the_cwd_move_fails() {
     drop(shared);
     gateway.shutdown().await.unwrap();
 }
-
