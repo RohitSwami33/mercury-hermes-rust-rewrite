@@ -58,6 +58,21 @@ async fn resume_queue_releases_the_parked_fifo() {
         assert_eq!(statuses, vec!["parked", "parked"]);
     }
 
+    // A valid head cannot authorize release of a stale later receipt.
+    let live = gateway.shared.session(&sid).await.unwrap();
+    {
+        let mut view = lock(&live.view);
+        view.authority.receipts[1].route_generation += 1;
+    }
+    let stale = call("prompt.resume_queue", json!({"session_id":sid})).await.unwrap_err();
+    assert_eq!(stale.data["reason"], "stale_route");
+    {
+        let mut view = lock(&live.view);
+        assert!(view.authority.receipts.iter().all(|receipt| receipt.status == "parked"));
+        view.authority.receipts[1].route_generation -= 1;
+    }
+    drop(live);
+
     // Let the release commit, then fail the independent queue claim write.
     let db = rusqlite::Connection::open(dir.path().join("mercury.db")).unwrap();
     db.execute_batch(
@@ -137,5 +152,38 @@ async fn resume_queue_noops_when_nothing_is_held() {
     assert_eq!(handle["execution_state"], "idle");
     assert_eq!(handle["revision"], before["revision"]);
     assert_eq!(handle["execution_generation"], before["execution_generation"]);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn resume_queue_expands_legacy_group_rounds_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = Library::open(dir.path()).unwrap();
+    let first = library.create_bot("Ada", "", "", "").unwrap();
+    let second = library.create_bot("Bo", "", "", "").unwrap();
+    let group = library.create_group("Team", &[first.name.clone(), second.name.clone()]).unwrap();
+    let chat = library.group_chat(&group.id).unwrap();
+    std::fs::write(
+        chat.directory.join("queued-prompts.json"),
+        br#"{"entries":[{"id":1,"text":"first round","attachments":[]},{"id":2,"text":"second round","attachments":[]}]}"#,
+    ).unwrap();
+    let gateway = start_gateway(&dir).await;
+    let local = peer(true);
+    let params = json!({"session_id":chat.id});
+    gateway.shared.dispatch("session.resume", &params, &local).await.unwrap();
+    gateway.shared.dispatch("prompt.resume_queue", &params, &local).await.unwrap();
+    {
+        let session = gateway.shared.session(&chat.id).await.unwrap();
+        let view = lock(&session.view);
+        let members: Vec<_> = view.authority.receipts.iter()
+            .map(|receipt| receipt.group.as_ref().expect("group member"))
+            .collect();
+        assert_eq!(members.len(), 4);
+        assert_eq!(members.iter().map(|member| member.name.as_str()).collect::<Vec<_>>(),
+            vec![first.name.as_str(), second.name.as_str(), first.name.as_str(), second.name.as_str()]);
+        assert_eq!(members[0].round, members[1].round);
+        assert_eq!(members[2].round, members[3].round);
+        assert_ne!(members[0].round, members[2].round);
+    }
     gateway.shutdown().await.unwrap();
 }
