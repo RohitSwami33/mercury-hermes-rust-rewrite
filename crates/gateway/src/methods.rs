@@ -103,6 +103,9 @@ pub(super) const METHODS: &[&str] = &[
     "toolsets.list",
     "usage.bars",
     "verification.status",
+    "worker.adopt",
+    "worker.persist",
+    "worker.register",
 ];
 
 /// Methods reserved for the private profile client.
@@ -115,6 +118,7 @@ const PRIVATE: &[&str] = &[
     "free_tier.provision", "free_tier.ack_notice", "free_tier.challenge_result",
     "display.install", "display.lease.acquire", "display.lease.release", "display.start", "display.stop", "display.thumbnail",
     "skill.protect", "skill.review.approve", "skill.review.get", "skill.review.list", "skill.review.reject", "skill.rollback",
+    "worker.adopt", "worker.persist", "worker.register",
 ];
 
 /// Settings keys a member peer may read, mirroring the `config.show` member filter.

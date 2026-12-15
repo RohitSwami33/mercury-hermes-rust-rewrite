@@ -1363,6 +1363,9 @@ impl Shared {
                     None => Err(RpcError::new(4094, "not_found", format!("no delivery '{id}' on this gateway"))),
                 }
             }
+            "worker.register" => self.worker_register(params, peer).await,
+            "worker.adopt" => self.worker_adopt(params, peer).await,
+            "worker.persist" => self.worker_persist(params, peer).await,
             "bot_delivery.list" => {
                 let requested = optional_string(params, "profile")?.map(str::trim).filter(|value| !value.is_empty())
                     .unwrap_or("default").to_owned();
