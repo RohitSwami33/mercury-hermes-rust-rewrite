@@ -777,3 +777,72 @@ async fn policy_set_tools_refuses_while_an_allowlist_stands() {
     assert_eq!(after["effective"]["revision"], revision, "{after}");
     gateway.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn plugin_http_discovery_probes_only_the_enabled_connector_for_the_owner() {
+    use mercury_engine::plugins::{CatalogEntry, Installed, PluginProvenance, PluginSource};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let url = fixture_mcp_server().await;
+    let mut records = Vec::new();
+    for (name, enabled) in [("available", true), ("paused", false)] {
+        let checkout = root.join("plugins").join(name);
+        fs::create_dir_all(&checkout).unwrap();
+        fs::write(checkout.join("plugin.json"), json!({"name": name}).to_string()).unwrap();
+        fs::write(checkout.join("mcp.json"), json!({
+            "mcpServers": { (name): { "type": "streamable-http", "url": &url } }
+        }).to_string()).unwrap();
+        let source = PluginSource::from_catalog(&CatalogEntry {
+            repo: format!("https://example.test/fixtures/{name}"),
+            sha: "f".repeat(40),
+            ..Default::default()
+        }).unwrap();
+        records.push(Installed {
+            name: name.into(),
+            enabled,
+            servers: vec![name.into()],
+            sha: source.commit.clone(),
+            provenance: Some(PluginProvenance::capture(source, &checkout, &[], None).unwrap()),
+            ..Default::default()
+        });
+    }
+    fs::write(root.join("plugins/installed.json"), serde_json::to_vec(&records).unwrap()).unwrap();
+    let gateway = start_gateway(root).await;
+    let local = peer(true);
+    let remote = peer(false);
+    let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &local).await;
+
+    let listed = call("connectors.list", json!({})).await.unwrap();
+    let rows = listed["connectors"].as_array().unwrap();
+    assert!(rows.iter().any(|row| row["connector"] == "available" && row["tool_discovery"] == "live"));
+    assert!(rows.iter().any(|row| row["connector"] == "paused" && row["tool_discovery"] == "unavailable"));
+    assert!(rows.iter().all(|row| row["policy_controls"] == json!([])));
+    let live = call("connectors.tools", json!({"slug": "available"})).await.unwrap();
+    assert_eq!(live["tool_discovery"], "live");
+    assert!(live["tools"].as_array().unwrap().iter().any(|tool| tool["name"] == "read_file"));
+    let paused = call("connectors.tools", json!({"slug": "paused", "refresh": true})).await.unwrap();
+    assert_eq!(paused["tool_discovery"], "unavailable");
+    assert_eq!(paused["tools"], json!([]));
+    let refused = gateway.shared.dispatch("connectors.tools", &json!({"slug": "available"}), &remote).await.unwrap_err();
+    assert_eq!(refused.code, 4403);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn policy_revision_refuses_a_replaced_default_connector() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    mercury_engine::connector::save(root, "http://127.0.0.1:1234/mcp", "", false).unwrap();
+    let gateway = start_gateway(root).await;
+    let local = peer(true);
+    let snapshot = gateway.shared.dispatch("connectors.policy.get", &json!({}), &local).await.unwrap();
+    mercury_engine::connector::save(root, "http://127.0.0.1:1235/mcp", "", false).unwrap();
+    let error = gateway.shared.dispatch("connectors.policy.set", &json!({
+        "expected_revision": snapshot["effective"]["revision"],
+        "change": {"type":"tools", "connector":"mcp", "disabled_tools":["read_file"]}
+    }), &local).await.unwrap_err();
+    assert_eq!(error.code, 4409);
+    assert!(ProfileSettings::load(root).unwrap().mcp_server_settings.is_empty());
+    gateway.shutdown().await.unwrap();
+}

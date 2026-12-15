@@ -91,13 +91,14 @@ fn connector_not_found(slug: &str) -> RpcError {
 /// The profile connector substrates Mercury actually holds, loaded once per
 /// read: the profile HTTP MCP endpoint summary, profile settings, and the
 /// installed-plugin records (whose non-python servers are MCP connectors).
-/// Never carries a credential value, only the endpoint summary's
-/// `has_token` fact.
+/// Only credential presence and public connector metadata are exposed.
 struct ConnectorSnapshot {
     summary: mercury_engine::connector::Summary,
     settings: ProfileSettings,
     settings_stored: bool,
     records: Vec<(plugins::Installed, plugins::ProvenanceStatus)>,
+    named: Vec<mercury_engine::mcp_store::Server>,
+    http_plugins: std::collections::BTreeSet<(String, String)>,
 }
 
 impl ConnectorSnapshot {
@@ -106,11 +107,21 @@ impl ConnectorSnapshot {
         // errors name profile files and inputs a reader must not learn.
         blocking(move || {
             let settings_stored = root.join("agent-settings.json").exists();
+            let records = plugin_records(&root)?;
+            let http_plugins = records.iter().filter(|(_, proof)| proof.state == plugins::ProvenanceState::Trusted)
+                .flat_map(|(plugin, _)| {
+                    plugins::http_servers(&root, &plugin.name).unwrap_or_default().into_iter()
+                        .map(|(server, _)| (plugin.name.clone(), server))
+                })
+                .collect();
+            let named = mercury_engine::connector::servers(&root)?;
             Ok(Self {
                 summary: mercury_engine::connector::summary(&root)?,
                 settings: ProfileSettings::load(&root)?,
                 settings_stored,
-                records: plugin_records(&root)?,
+                records,
+                named,
+                http_plugins,
             })
         })
         .await
@@ -121,6 +132,13 @@ impl ConnectorSnapshot {
         connector_policy_filter(&self.settings, &self.summary.url)
     }
 
+    fn plugin_probe_supported(&self, plugin: &str, server: &str) -> bool {
+        self.http_plugins.contains(&(plugin.to_owned(), server.to_owned()))
+    }
+
+    fn named_servers(&self) -> impl Iterator<Item = &mercury_engine::mcp_store::Server> {
+        self.named.iter().filter(|server| server.name != mercury_engine::mcp_store::DEFAULT_NAME)
+    }
     /// The plugin MCP server names Mercury can serve, in record order.
     fn plugin_servers(&self) -> impl Iterator<Item = (&plugins::Installed, &str)> {
         self.records.iter().flat_map(|(plugin, _)| {
@@ -167,10 +185,36 @@ fn connector_empty_tools(slug: &str, etag_seed: &[&str], stale: bool) -> Value {
         "fetched_at": connector_fetched_at(),
         "source": "cache",
         "stale": stale,
+        "tool_discovery": if stale { "unavailable" } else { "none" },
         "tools": [],
     })
 }
 
+fn connector_live_tools(slug: &str, etag_seed: &[&str], tools: Vec<Value>, no_auth: bool) -> Value {
+    let rows: Vec<Value> = tools.iter().map(|tool| json!({
+        "slug": slug,
+        "name": tool["name"].as_str().unwrap_or_default(),
+        "description": tool["description"].as_str().unwrap_or_default(),
+        "facet": "unclassified",
+        "hints": [],
+        "categories": [],
+        "no_auth": no_auth,
+        "deprecated": false,
+    })).collect();
+    let body = json!(rows).to_string();
+    let mut keyed = etag_seed.to_vec();
+    keyed.push(&body);
+    json!({
+        "connector": slug,
+        "toolkit_version": "",
+        "etag": connector_digest(&keyed),
+        "fetched_at": connector_fetched_at(),
+        "source": "network",
+        "stale": false,
+        "tool_discovery": "live",
+        "tools": rows,
+    })
+}
 /// The tool filter `connectors.policy.get` reports and
 /// `connectors.policy.set` writes: the entry for the profile endpoint's
 /// canonical URL, or none when no endpoint is configured.
@@ -193,6 +237,7 @@ fn connector_policy_revision(settings: &ProfileSettings, url: &str) -> String {
     let enabled = settings.connect_profile_mcp();
     let revision_inputs: Vec<String> = vec![
         format!("enabled:{enabled}"),
+        format!("endpoint:{url}"),
         format!("mcp_tools:{}", settings.mcp_tools),
         format!("external_memory_connector:{}", settings.external_memory_connector),
         format!(
@@ -378,11 +423,18 @@ impl Shared {
         };
         push(json!({"slug": "mcp", "name": "MCP server",
             "description": "Profile HTTP MCP endpoint Mercury connects to per turn",
-            "category": "mcp", "logo_url": Value::Null}));
+            "category": "mcp", "logo_url": Value::Null,
+            "tool_discovery": "live", "policy_controls": ["profile_enabled", "tool_filter"]}));
+        for server in snapshot.named_servers() {
+            push(json!({"slug": server.name, "name": server.name,
+                "description": "Named profile HTTP MCP endpoint",
+                "category": "mcp", "logo_url": Value::Null,
+                "tool_discovery": if server.enabled && snapshot.settings.connect_profile_mcp() { "live" } else { "unavailable" }, "policy_controls": []}));
+        }
         if connector_peer_is_private(peer) {
             push(json!({"slug": "telegram", "name": "Telegram",
                 "description": "Telegram bot connector served by the native Telegram host",
-                "category": "messaging", "logo_url": Value::Null}));
+                "category": "messaging", "logo_url": Value::Null, "tool_discovery": "none", "policy_controls": []}));
             // Configured connections list under the name tools resolves;
             // stock platforms with no configured connection are servable
             // kinds under their platform slug.
@@ -396,7 +448,7 @@ impl Shared {
                 };
                 push(json!({"slug": slug, "name": slug,
                     "description": "Messaging connector platform Mercury can serve",
-                    "category": "messaging", "logo_url": Value::Null}));
+                    "category": "messaging", "logo_url": Value::Null, "tool_discovery": "none", "policy_controls": []}));
             }
             for method in self.messaging.stock_methods() {
                 let Some(platform) = method
@@ -409,14 +461,16 @@ impl Shared {
                 if !covered.iter().any(|covered| covered == platform) {
                     push(json!({"slug": platform, "name": platform,
                         "description": "Messaging connector platform Mercury can serve",
-                        "category": "messaging", "logo_url": Value::Null}));
+                        "category": "messaging", "logo_url": Value::Null, "tool_discovery": "none", "policy_controls": []}));
                 }
             }
         }
         for (plugin, server) in snapshot.plugin_servers() {
             push(json!({"slug": server, "name": server,
                 "description": format!("MCP server provided by plugin '{}'", plugin.name),
-                "category": "plugin", "logo_url": Value::Null, "plugin": plugin.name}));
+                "category": "plugin", "logo_url": Value::Null, "plugin": plugin.name,
+                "tool_discovery": if snapshot.plugin_probe_supported(&plugin.name, server) { "live" } else { "unavailable" },
+                "policy_controls": []}));
         }
         Ok(json!({"connectors": rows}))
     }
@@ -440,7 +494,7 @@ impl Shared {
         let mut rows: Vec<Value> = Vec::new();
         let mut seen: Vec<String> = Vec::new();
         if !snapshot.summary.url.is_empty() {
-            let enabled = snapshot.settings.connect_profile_mcp();
+            let enabled = snapshot.settings.connect_profile_mcp() && snapshot.named.iter().find(|entry| entry.name == "mcp").is_some_and(|entry| entry.enabled);
             let disabled_tools: Vec<String> = match snapshot.mcp_filter() {
                 // An allowlist filter hides every tool it does not name;
                 // which tools those are is the server's list, not ours.
@@ -449,6 +503,8 @@ impl Shared {
             };
             connector_push_row(&mut rows, &mut seen, json!({
                 "connector": "mcp",
+                "tool_discovery": if enabled { "live" } else { "unavailable" },
+                "policy_controls": ["profile_enabled", "tool_filter"],
                 "enabled": enabled,
                 "connected": false,
                 "connection_status": if enabled { "configured" } else { "disabled" },
@@ -459,6 +515,19 @@ impl Shared {
                 "has_token": snapshot.summary.has_token,
                 "source": if snapshot.summary.environment { "environment" } else { "profile" },
                 "needs_auth": false,
+            }));
+        }
+        for server in snapshot.named_servers() {
+            let enabled = server.enabled && snapshot.settings.connect_profile_mcp();
+            connector_push_row(&mut rows, &mut seen, json!({
+                "connector": server.name,
+                "enabled": enabled,
+                "connected": false,
+                "connection_status": if enabled { "configured" } else { "disabled" },
+                "transport": "http",
+                "source": "profile",
+                "tool_discovery": if enabled { "live" } else { "unavailable" },
+                "policy_controls": [],
             }));
         }
         if connector_peer_is_private(peer) {
@@ -519,7 +588,7 @@ impl Shared {
             }
         }
         for (plugin, provenance) in &snapshot.records {
-            let enabled = plugin.enabled && provenance.state == plugins::ProvenanceState::Trusted;
+            let enabled = snapshot.settings.mcp_tools && plugin.enabled && provenance.state == plugins::ProvenanceState::Trusted;
             for server in plugin.servers.iter().filter(|server| *server != "python") {
                 connector_push_row(&mut rows, &mut seen, json!({
                     "connector": server,
@@ -531,6 +600,8 @@ impl Shared {
                     "transport": "plugin",
                     "source": "plugin",
                     "plugin": plugin.name,
+                    "tool_discovery": if enabled && snapshot.plugin_probe_supported(&plugin.name, server) { "live" } else { "unavailable" },
+                    "policy_controls": [],
                     "needs_auth": false,
                 }));
             }
@@ -539,15 +610,9 @@ impl Shared {
     }
 
     /// `connectors.tools`: the tools one configured connector exposes.
-    /// The profile MCP endpoint is the only connector Mercury can ask:
-    /// listing its tools is a real handshake (the `mcp.servers.test`
-    /// probe), so it stays behind the private profile client — a member
-    /// read never presents the stored credential to trigger it. Mercury
-    /// holds no tool registration at rest for plugin servers (they
-    /// connect per turn through the plugin runtime and cannot be probed
-    /// by name), and chat connectors expose no tools, so those report an
-    /// empty list rather than an invented one. `refresh` is accepted for
-    /// contract shape; with no cache held, every MCP answer is fresh.
+    /// A private client can probe a configured HTTP server. Disabled and
+    /// unsupported connectors never open a connection. Messaging connectors
+    /// have no callable tools. The gateway does not keep a live tool cache.
     pub(super) async fn connectors_tools(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
         connector_params(params, &["profile", "slug", "refresh"], "connectors.tools")?;
         let slug = required_string(params, "slug")?.trim().to_owned();
@@ -573,51 +638,29 @@ impl Shared {
         }
         let root = self.library.root().to_owned();
         let snapshot = ConnectorSnapshot::load(root.clone()).await?;
-        if slug == "mcp" {
-            if snapshot.summary.url.is_empty() {
-                return Err(connector_not_found(&slug));
+        if let Some(server) = snapshot.named.iter().find(|entry| entry.name == slug) {
+            if !connector_peer_is_private(peer) {
+                return Err(RpcError::new(4403, "permission_denied", "Probing a connector requires the private profile client"));
             }
-            let etag_seed = connector_mcp_etag_seed(&slug, &snapshot);
-            if !snapshot.settings.connect_profile_mcp() {
-                // A disabled connector exposes no tools and is not probed.
-                return Ok(connector_empty_tools(&slug, &etag_seed.iter().map(String::as_str).collect::<Vec<_>>(), true));
-            }
-            // Static failure text, as `mcp.servers.test`: transport errors
-            // embed the connector URL.
-            let probed = tokio::time::timeout(
-                std::time::Duration::from_secs(20),
-                mercury_engine::connector::probe(&root),
-            )
-            .await;
-            let tools = match probed {
-                Ok(Ok(tools)) => tools,
-                _ => return Err(RpcError::internal("MCP server did not answer the probe handshake")),
+            let seed = if slug == "mcp" {
+                connector_mcp_etag_seed(&slug, &snapshot)
+            } else {
+                vec![slug.clone(), server.url.clone(), server.enabled.to_string()]
             };
-            let no_auth = !snapshot.summary.has_token;
-            let rows: Vec<Value> = tools
-                .iter()
-                .map(|tool| {
-                    json!({
-                        "slug": "mcp",
-                        "name": tool["name"].as_str().unwrap_or_default(),
-                        "description": tool["description"].as_str().unwrap_or_default(),
-                        "facet": "unclassified",
-                        "hints": [],
-                        "categories": [],
-                        "no_auth": no_auth,
-                        "deprecated": false,
-                    })
-                })
-                .collect();
-            return Ok(json!({
-                "connector": "mcp",
-                "toolkit_version": "",
-                "etag": connector_digest(&etag_seed.iter().map(String::as_str).collect::<Vec<_>>()),
-                "fetched_at": connector_fetched_at(),
-                "source": "network",
-                "stale": false,
-                "tools": rows,
-            }));
+            let seed = seed.iter().map(String::as_str).collect::<Vec<_>>();
+            if !server.enabled || !snapshot.settings.connect_profile_mcp() {
+                return Ok(connector_empty_tools(&slug, &seed, true));
+            }
+            let tools = tokio::time::timeout(
+                std::time::Duration::from_secs(20), mercury_engine::connector::probe_named(&root, &slug),
+            ).await;
+            return match tools {
+                Ok(Ok(tools)) => Ok(connector_live_tools(&slug, &seed, tools, server.auth() == "none")),
+                _ => Err(RpcError::internal("MCP server did not answer the probe handshake")),
+            };
+        }
+        if slug == "mcp" {
+            return Err(connector_not_found(&slug));
         }
         if connector_peer_is_private(peer) {
             if slug == "telegram" {
@@ -647,12 +690,26 @@ impl Shared {
                 return Ok(connector_empty_tools(&slug, &[&slug], false));
             }
         }
-        if let Some((plugin, _)) = snapshot
-            .records
-            .iter()
-            .find(|(plugin, _)| plugin.servers.iter().any(|server| server == &slug))
-        {
-            return Ok(connector_empty_tools(&slug, &[&slug, &plugin.name], true));
+        if let Some((plugin, provenance)) = snapshot.records.iter().find(|(plugin, _)| {
+            slug != "python" && plugin.servers.iter().any(|server| server == &slug)
+        }) {
+            let seed = [&slug[..], &plugin.name[..], &plugin.sha[..]];
+            if !snapshot.settings.mcp_tools || !plugin.enabled || provenance.state != plugins::ProvenanceState::Trusted
+                || !snapshot.plugin_probe_supported(&plugin.name, &slug)
+            {
+                return Ok(connector_empty_tools(&slug, &seed, true));
+            }
+            if !connector_peer_is_private(peer) {
+                return Err(RpcError::new(4403, "permission_denied", "Probing a connector requires the private profile client"));
+            }
+            let tools = tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                plugins::probe_http_connector(&root, &plugin.name, &slug),
+            ).await;
+            return match tools {
+                Ok(Ok(tools)) => Ok(connector_live_tools(&slug, &seed, tools, false)),
+                _ => Err(RpcError::internal("Plugin HTTP connector did not answer the probe handshake")),
+            };
         }
         Err(connector_not_found(&slug))
     }
