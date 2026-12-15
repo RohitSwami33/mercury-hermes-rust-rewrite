@@ -135,6 +135,10 @@ impl Mercury {
             .map_or(tr("Unknown"), |m| tr(m.1))
     }
 
+    pub(crate) fn approval_highlighted(&self) -> bool {
+        self.approval_mode() == "off" || self.statusbar.menu == Some(statusbar::Menu::Approval)
+    }
+
     pub(crate) fn approval_unavailable(&self) -> Option<&'static str> {
         if self.chat.approval.pending.is_some() {
             return Some(tr("Waiting for the selected gateway."));

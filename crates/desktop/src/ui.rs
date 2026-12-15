@@ -618,9 +618,8 @@ impl Mercury {
             right = right.push(bar_item("pulse", label, tr("System resources"), Message::Statusbar(statusbar::Action::Resources), sb.menu == Some(statusbar::Menu::Resources), p));
         }
         if sb.shows("approval-mode") {
-            let mode = self.approval_mode();
             let label = self.approval_label();
-            right = right.push(bar_item("zap", label.into(), tr("Approval mode"), Message::Statusbar(statusbar::Action::Approval), mode == "off" || sb.menu == Some(statusbar::Menu::Approval), p));
+            right = right.push(bar_item("zap", label.into(), tr("Approval mode"), Message::Statusbar(statusbar::Action::Approval), self.approval_highlighted(), p));
         }
         if sb.shows("terminal") && self.screen == Screen::Chat {
             right = right.push(bar_item("terminal", String::new(), tr("Show terminal"), Message::Navigate(Screen::Terminal), false, p));

@@ -232,12 +232,14 @@ async fn the_status_bar_and_composer_require_a_connected_owner_to_report_the_pol
         );
     };
     check(&app, "Manual");
+    assert!(!app.approval_highlighted());
     let click = click_label(app.statusbar(), "Manual");
     assert!(matches!(
         click.as_slice(),
         [Message::Statusbar(statusbar::Action::Approval)]
     ));
     let refresh = tokio::spawn(outputs(apply(&mut app, click)));
+    assert!(app.approval_highlighted());
     remote
         .next("session.info")
         .await
@@ -246,8 +248,12 @@ async fn the_status_bar_and_composer_require_a_connected_owner_to_report_the_pol
         .unwrap();
     finish(&mut app, refresh).await;
     check(&app, "Off");
+    assert!(app.approval_highlighted());
+    let _ = app.update_inner(Message::Statusbar(statusbar::Action::Close));
+    assert!(app.approval_highlighted());
     app.chat.ready = false;
     check(&app, "Unknown");
+    assert!(!app.approval_highlighted());
     assert!(outputs(app.refresh_approval(false)).await.is_empty());
     app.chat.ready = true;
     conn.close();
