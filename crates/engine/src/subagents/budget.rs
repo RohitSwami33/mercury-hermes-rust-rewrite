@@ -216,7 +216,10 @@ fn trim(text: &str, cap: usize, spill: Option<&Path>) -> String {
         ("", rest)
     };
     let tail = if body >= 2 * MIN_BODY { body / 4 } else { 0 };
-    format!("{}{}{}{}", start(text, body - tail), marker, end(text, tail), footer)
+    // Give any bytes left by the tail's UTF-8 boundary back to the head.
+    let tail = end(text, tail);
+    let head = start(text, body - tail.len());
+    format!("{head}{marker}{tail}{footer}")
 }
 
 /// The first `budget` bytes of `text`.
@@ -403,6 +406,26 @@ mod tests {
     }
 
     #[test]
+    fn a_multibyte_tail_returns_spare_bytes_to_the_head() {
+        let text = "見出し: 結果は保存されました。\n".repeat(300);
+        // A 58-byte reference used to leave two incomplete characters at the cuts.
+        for len in 1..=REFERENCE_BYTES {
+            let name = "x".repeat(len);
+            let path = Some(Path::new(&name));
+            let floor = trim(&text, MIN_SUMMARY_BYTES, path);
+            assert!((MIN_SUMMARY_BYTES - 3..=MIN_SUMMARY_BYTES).contains(&floor.len()),
+                "reference length {len} clipped to {} bytes", floor.len());
+            let share = escaped(&floor);
+            let cap = cap_for(&text, share, text.len(), path);
+            let fitted = clipped(&text, cap, path);
+            assert!(fitted.len() >= MIN_SUMMARY_BYTES - 3,
+                "reference length {len} returned {} bytes", fitted.len());
+            assert!(escaped(&fitted) <= share);
+            assert!(fitted.ends_with(&footer(path)));
+        }
+    }
+
+    #[test]
     fn a_nearly_full_parent_never_drops_a_summary_below_the_floor() {
         let unicode = "見出し: 結果は保存されました。\n".repeat(300);
         let summaries = [prose("first", 5_000), unicode, prose("third", 9_000)];
@@ -417,7 +440,7 @@ mod tests {
             assert_eq!(bound["results"][index]["status"], "completed");
             let fitted = summary(&bound, index);
             if index == 1 {
-                // A multi-byte character at the cut costs a byte of the head, never more.
+                // Only the final incomplete character can go unused.
                 assert!((MIN_SUMMARY_BYTES - 3..=MIN_SUMMARY_BYTES).contains(&fitted.len()));
             } else {
                 assert_eq!(fitted.len(), MIN_SUMMARY_BYTES, "the trimmed summary is exactly the floor");

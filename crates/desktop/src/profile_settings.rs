@@ -48,6 +48,7 @@ const FIELDS:&[Field]=&[
 ];
 #[derive(Clone,Debug)]
 pub(super) enum Action {
+    Approval(&'static str),
     SetMemoryProviderId(String),
     MemoryProvidersLoaded(PathBuf, Result<serde_json::Value, String>),
     MemoryProviderSet(PathBuf, Result<serde_json::Value, String>),
@@ -252,6 +253,22 @@ fn update_other(app:&mut Mercury,action:Action)->Task<Message>{
     let Some(lib)=app.library.clone() else{return Task::none()};
     let state=&mut app.profile_settings;
     match action {
+        Action::Approval(mode) => {
+            let changes = serde_json::Map::from_iter([("approval_mode".to_owned(), serde_json::json!(mode))]);
+            match ProfileSettings::update(lib.root(), &changes) {
+                Ok(saved) => {
+                    state.saved = saved;
+                    state.feedback = Some(Ok(tr("Approval mode saved.").into()));
+                    if !super::profiles::owner_active(app) && !app.chat.is_remote() {
+                        return app.refresh_approval(true);
+                    }
+                }
+                Err(error) => {
+                    state.feedback = Some(Err(format!("{error:#}")));
+                    app.error(tr("Could not save the approval mode."));
+                }
+            }
+        }
         Action::MemoryProvidersLoaded(root, result) if root == lib.root() => {
             match result {
                 Ok(value) => {
@@ -639,7 +656,7 @@ pub(super) fn view(app:&Mercury,page:View)->Element<'_,Message>{
         let modes = super::statusbar::APPROVAL_MODES.map(|(id, label, _)| Choice(id, label));
         let selected = Choice::selected(&modes, &state.saved.approval_mode);
         let selector = pick_list(modes, selected,
-            |mode| Message::Statusbar(super::statusbar::Action::SetApproval(mode.0)))
+            |mode| Message::ProfileSetting(Action::Approval(mode.0)))
             .width(165).text_size(13).padding([7, 10]);
         rows.push(super::settings::card_row(tr("Approval mode"), tr("Choose when this profile asks before running a tool."), selector.into(), dark));
     }

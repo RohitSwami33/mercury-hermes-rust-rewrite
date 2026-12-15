@@ -14,7 +14,7 @@ cargo run -p mercury-gateway -- gateway run --host 0.0.0.0 --allow-remote \
   --tls-cert ./gateway.pem --tls-key ./gateway-key.pem
 ```
 
-`--data-dir PATH` selects the catalog; otherwise it uses `Session::default_dir()` (including `MERCURY_DATA_DIR`). `--host` accepts a loopback IP, or a non-loopback address when `--allow-remote` and `--tls-cert`/`--tls-key` are present. Remote mode requires TLS, `MERCURY_DASHBOARD_SESSION_TOKEN` or dashboard basic auth, and keeps the local owner token separate. Port `0` chooses a free port. The single startup JSON line contains the HTTP or HTTPS origin, the WS or WSS URL and the token file path. Ctrl-C or SIGTERM interrupts active turns, saves their terminal state, closes clients and stops the listener. The certificate must cover every hostname or IP clients use; include the loopback address if the local control plane connects over TLS.
+`--data-dir PATH` selects the catalog; otherwise it uses `Session::default_dir()` (including `MERCURY_DATA_DIR`). `--host` accepts a loopback IP, or a non-loopback address when `--allow-remote` and `--tls-cert`/`--tls-key` are present. Remote mode requires TLS, `MERCURY_DASHBOARD_SESSION_TOKEN` or dashboard basic auth, and keeps the local owner token separate. Port `0` chooses a free port. The single startup JSON line contains the HTTP or HTTPS origin, the WS or WSS URL and the token file path. On Ctrl-C or SIGTERM, a single-profile gateway drains admitted work for up to 15 seconds and then has up to 25 seconds for teardown. Hosted mode has a 35-second teardown budget. A second signal skips any remaining drain and limits teardown to two seconds. Teardown deadline failures are reported to the supervisor. The certificate must cover every hostname or IP clients use; include the loopback address if the local control plane connects over TLS.
 
 An occupied listen address fails the startup with the attempted address and the OS socket error. When a profile store's private control socket proves that one of its own Mercury owners holds the address, the error names that profile and its readiness state, for example `profile 'first' (state: ready, listening at http://127.0.0.1:8765)`, so a service can tell an existing owner from an unrelated process. The search covers up to 32 candidate homes in sorted path order—the selected home, the profile store root and named profiles in that store (including the store's named profiles when the selected home is the default profile)—with a 700 ms per-endpoint probe timeout; owners past that limit fall back to the plain occupied-address message. When the overlapping listener belongs to a shared `gateway host`, the error names the host instead and says that stopping or draining one of its profiles keeps that listener. An unrelated or unverifiable listener stays a plain occupied-address message, and a bind failure that is not an address conflict names the address without claiming a collision.
 
@@ -132,7 +132,7 @@ Set `webapp.public_url` in the selected profile's `config.yaml` (or set `MERCURY
 Configure at least one remote credential.
 
 - Mercury OAuth uses the project's Google Desktop registration. Release builds take the shared public ID from the `MERCURY_GOOGLE_DESKTOP_CLIENT_ID` build variable. A deployment can supply that ID at gateway startup. Supply `MERCURY_GOOGLE_DESKTOP_CLIENT_SECRET` through the gateway process environment if the registration requires it for code exchange. Enrol the owner from the local Desktop gateway settings before using published sign-in.
-- `MERCURY_DASHBOARD_SESSION_TOKEN` provisions the stock deployment credential, either a literal token or `file:PATH`. Authenticate HTTP requests with a bearer or the `X-Hermes-Session-Token` header. The deployment credential is independent of the private local owner token. `dashboard.session_token_auth.enabled: false` disables it.
+- `MERCURY_DASHBOARD_SESSION_TOKEN` provisions the stock deployment credential, either a literal token or `file:PATH`. In both local and remote mode, use 32–512 printable ASCII characters without spaces. On Unix, restrict the token file to its owner (`chmod 600`). Authenticate HTTP requests with a bearer or the `X-Hermes-Session-Token` header. The deployment credential is independent of the private local owner token. `dashboard.session_token_auth.enabled: false` disables it.
 - `dashboard.basic_auth.username` plus `password_hash` accepts the stock `scrypt$n$r$p$salt$hash` format. The corresponding `MERCURY_DASHBOARD_BASIC_AUTH_*` environment variables and the stock plaintext `password` setting are also supported. Sign in through `/login` for a secure browser session or through the native PKCE flow for bearer credentials. Sessions issued by the password provider expire when the gateway restarts.
 
 Supply the password through redirected standard input when configuring a published listener.
@@ -178,6 +178,14 @@ The gateway saves one verified owner issuer and subject in `oauth-owner.json` in
 
 At the published `/login`, choose **Open Mercury Desktop** and compare the code displayed in the browser with the code in the Desktop approval prompt. The browser creates a short-lived request at `/auth/mercury/handoff/start`, and Desktop submits its approval at `/auth/mercury/handoff/approve` using the verified access token for the published address. The original browser polls `/auth/mercury/handoff/redeem` from its initiating origin. Redemption consumes the approval and sets the normal browser session cookie. The Desktop launch URL carries the gateway address and approval identifier.
 
+
+### Approval mode in a desktop chat
+
+The status bar, Portal composer and `/approvals` show the selected session's effective `approval_mode`. A running turn keeps its own policy. If the connection drops or the gateway cannot report a mode, the desktop displays **Unknown** and disables changes.
+
+The native resume snapshot and direct `session.info` reply include `approval_mode_editable` for the requesting connection. The private profile client can change an idle operator chat's default using `config.set` and then read the effective mode again. The server checks permissions on every write. A regular remote viewer, bot chat or older gateway remains read-only. Pending tool approvals still require a separate response.
+
+Settings → Approvals changes the profile shown in Settings. Switching between machines with identically named profiles keeps their chat policies separate.
 
 ## Teams member profiles
 
@@ -443,6 +451,10 @@ Set `deliver: "inbox"` when creating a scheduled routine (for example via `cron.
 - Native CLI access: `mercury-gateway gateway admin inbox list` and `mercury-gateway gateway admin inbox read --params '{"id":"<run_id>","read":true}'`.
 
 ## Managed skills
+
+Google Workspace is an official optional skill. Install it from **Skills** in the profile that will run the morning briefing. Mercury includes the document for offline installation. Connect your calendar and mail separately. Installing the skill grants no account access.
+
+The desktop checks for an enabled copy before saving a briefing that depends on Workspace. Profiles that already have a copy retain their edits, review history and disabled choices. If two saved copies differ, Mercury keeps both inactive until you reconcile them. The template declares its required skills. Editing a briefing keeps those requirements. A new custom routine may mention Workspace without requiring it. Mercury recognizes earlier briefing templates when you reopen a saved job.
 
 Successful reads of a managed skill through either `skill_view` or `skill_manage` count toward its recorded use. The idle curator uses recent activity when considering that skill for archival.
 

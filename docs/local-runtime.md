@@ -17,6 +17,7 @@ Run the app using [the platform instructions](../README.md#build-from-source). T
 | Active account and model | Choose an account in **Settings → Providers → Accounts** and the model in the chat picker. For a headless owner, the [gateway startup reference](../crates/gateway/README.md#run) documents `MERCURY_BASE_URL`, `MERCURY_MODEL`, `MERCURY_API_KEY`, and `--token-file`. |
 | Profile root | Gateway `--data-dir` selects a catalog. `MERCURY_DATA_DIR` overrides [the default data directory](../crates/engine/src/history.rs) for a test process. Share neither the gateway token nor account keys in a bug report. |
 | Local chat data | [Storage and concurrency](../crates/library/README.md#storage-and-concurrency) shows `mercury.db`, session attachments and draft files, and how older JSON files migrate. |
+| Local chat storage | Open **Settings → Backup** and choose **Measure**. The size breakdown covers this profile on this device. Use **Refresh** after a large import. The report includes the size of staged web uploads eligible for cleanup on the next web upload. Measuring never deletes files. |
 | Backups | The desktop [backup screen](../crates/desktop/src/backup.rs) previews native backups before restoring them through [the library](../crates/library/src/native_backup.rs). A restored chat keeps each message's original send time, including across a later backup and restore. |
 
 ## Upgrade an existing installation
@@ -119,6 +120,8 @@ A moved profile can reopen a chat whose private workspace path no longer exists.
 If the gateway reports `session_busy`, identify the process still holding the conversation, then close it gracefully. Protect the existing profile and try a disposable profile to distinguish setup problems from corrupt or unreadable saved state.
 
 ## Configure child agent routes and background work
+
+When the context window is known, delegated results share a quarter of the parent’s remaining prompt space. Short summaries leave room for longer ones. Mercury reserves up to 2,000 bytes per summary when the tool limit allows it. A shortened result names the complete `summary.md` in the child session if saving succeeded and the reference fits.
 
 In the profile's `agent-settings.json`, define named inference routes and the roles that can use them. A route can inherit the chat's backend, choose a saved endpoint with `endpoint:<id>`, or select a managed account with `account:<id>`. Set `allow_profile_fallbacks` on a role to use the profile's existing delegation fallback chain. Each child uses the parent's workspace and a tool grant no broader than its parent's.
 
