@@ -649,6 +649,13 @@ impl AdmissionOrigin {
     }
 }
 
+pub(super) fn require_attachment_route(view: &View, expected: u64) -> Result<(), RpcError> {
+    if !view.authority.route.is_native() || view.authority.route.generation != expected {
+        return Err(stale_route(view));
+    }
+    Ok(())
+}
+
 fn stale_route(view: &View) -> RpcError {
     let mut error = RpcError::fenced("stale_route", "The session route changed; refresh before submitting work", view);
     error.data["route_generation"] = json!(view.authority.route.generation);
@@ -711,9 +718,7 @@ impl Shared {
         let expected = params.get("expected_route_generation").map(|v| v.as_u64().filter(|n| *n > 0)
             .ok_or_else(|| RpcError::invalid("expected_route_generation must be a positive integer"))).transpose()?.unwrap_or_else(initial_route_generation);
         let mut view = lock(&session.view);
-        if !view.authority.route.is_native() || view.authority.route.generation != expected {
-            return Err(stale_route(&view));
-        }
+        require_attachment_route(&view, expected)?;
         self.member_session_publication(peer.member, &summary, &["view_session", "attach_files"], || {
             // Preview first: identify the attachment without writing its
             // blob, refuse over-cap staging, and only then capture. A

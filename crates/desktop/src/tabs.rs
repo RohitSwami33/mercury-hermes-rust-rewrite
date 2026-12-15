@@ -28,9 +28,10 @@ pub(super) enum Action {
 }
 
 impl State {
-    pub fn load(library:&Library)->Self {
-        let saved:Saved=fs::read(library.root().join("desktop-tabs.json")).ok().and_then(|bytes|serde_json::from_slice(&bytes).ok()).unwrap_or_default();
-        let summaries=library.list_sessions(&SessionQuery{archive:ArchiveFilter::All,..Default::default()}).unwrap_or_default();
+    pub fn load(catalog:&mercury_library::CatalogSnapshot)->Self {
+        let saved:Saved=fs::read(catalog.root().join("desktop-tabs.json")).ok().and_then(|bytes|serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+        if saved.order.is_empty() && saved.closed.is_empty() { return Self::default(); }
+        let summaries=catalog.list_sessions(&SessionQuery{archive:ArchiveFilter::All,..Default::default()}).unwrap_or_default();
         let summaries:HashMap<_,_>=summaries.into_iter().map(|summary|(summary.id.clone(),summary)).collect();
         let mut state=Self::default();let mut seen=HashSet::new();
         for id in saved.order {
@@ -134,10 +135,11 @@ pub(super) fn measure_portal_menu(id: String) -> Task<Message> {
     widget::operate(anchor).map(move |x| Message::Tab(Action::PortalMenuMeasured(id.clone(), x)))
 }
 
-/// Uppercase 11px labels run ~7.6px a character, plus the status dot, close button and padding.
+/// Uppercase 11px labels use about 7.6px per column, plus the status dot, close button and padding.
 pub(super) fn tab_width(tab:&Tab)->f32 {
-    let chars = if tab.draft { "NEW SESSION".len() } else { tab.title.chars().count().min(19) };
-    (chars as f32 * 7.6 + 64.).clamp(112., 210.)
+    use unicode_width::UnicodeWidthStr;
+    let label = if tab.draft { crate::i18n::tr("NEW SESSION") } else { tab.title.as_str() };
+    (label.width().min(19) as f32 * 7.6 + 64.).clamp(112., 210.)
 }
 
 /// Horizontal start position of tab `index` inside the tab strip.
@@ -160,6 +162,33 @@ pub(super) fn menu_layout(tab_offset: f32, scroll_x: f32, available_width: f32, 
 mod tests {
     use super::*;
     #[test]
+    fn wide_tab_titles_and_truncation_preserve_whole_graphemes() {
+        use crate::ui::short;
+        let width = |title: &str| tab_width(&Tab { id: String::new(), title: title.into(), draft: false });
+        assert_eq!(width("中"), 112.);
+        assert!(width("中文標題") > width("中"));
+        assert_eq!(width("中文標題"), width("12345678"));
+        assert_eq!(width("abcdef👩‍💻"), width("12345678"));
+        assert_eq!(short("中文標題", 8), "中文標題");
+        assert_eq!(short("简体中文", 5), "简体…");
+        assert_eq!(short("e\u{301}👩‍💻中文", 4), "e\u{301}👩‍💻…");
+        assert_eq!(short("x中文", 3), "x…");
+        assert_eq!(short("中文", 0), "");
+        assert_eq!(short("Hello", 4), "Hel…");
+    }
+
+    #[test]
+    fn draft_tabs_measure_the_localized_label() {
+        use crate::i18n::{Language, activate};
+        let draft = Tab { id: String::new(), title: String::new(), draft: true };
+        for (language, label) in [(Language::Simplified, "新建会话"), (Language::Traditional, "新增工作階段")] {
+            activate(Some(language));
+            let named = Tab { id: String::new(), title: label.into(), draft: false };
+            assert_eq!(tab_width(&draft), tab_width(&named));
+        }
+    }
+
+    #[test]
     fn restore_keeps_the_active_tab_after_128_saved_entries() {
         let root = tempfile::tempdir().unwrap();
         let library = Library::open(root.path()).unwrap();
@@ -169,7 +198,7 @@ mod tests {
         fs::write(root.path().join("desktop-tabs.json"), serde_json::to_vec(&Saved {
             order, active:Some(active.id.clone()), closed:vec![],
         }).unwrap()).unwrap();
-        let restored = State::load(&library);
+        let restored = State::load(&library.catalog_snapshot().unwrap());
         assert_eq!(restored.active.as_deref(), Some(active.id.as_str()));
         assert_eq!(restored.entries[0].id, active.id);
     }

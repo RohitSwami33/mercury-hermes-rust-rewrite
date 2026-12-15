@@ -67,7 +67,7 @@ Where Iced differs from the browser the port adjusts rather than drops:
 The [pinned Hermes v0.23.5 OpenRPC contract](https://github.com/NousResearch/hermes-agent/blob/a428f5344f777ccafe389c79d5b09384abef1437/apps/shared/src/gateway-contract.openrpc.json) is compared with the default gateway including Reliquary, before role and scope filtering. The table groups regular names by namespace. The canonical-only lists follow it so every stock name appears once. [Comparison method and runtime filters](API_PARITY_REPORT.md#advertised-methods)
 
 <!-- gateway-inventory:begin -->
-The stock contract lists **265** regular and **54** canonical methods. **25** appear in both lists, giving **294** unique names. Mercury declares **214** static methods in the default build. **132** match names in the pinned contract and **82** fall outside its two lists.
+The stock contract lists **265** regular and **54** canonical methods. **25** appear in both lists, giving **294** unique names. Mercury declares **213** static methods in the default build. **131** match names in the pinned contract and **82** fall outside its two lists.
 
 | Regular namespace | In Mercury's static tables | Absent |
 | --- | --- | --- |
@@ -98,7 +98,7 @@ The stock contract lists **265** regular and **54** canonical methods. **25** ap
 | handoff | — | `handoff.fail`, `handoff.request`, `handoff.state` |
 | i18n | `i18n.languages` | `i18n.catalog` |
 | image | `image.attach`, `image.attach_bytes`, `image.detach` | `image.generate`, `image.render` |
-| input | `input.detect_drop` | — |
+| input | — | `input.detect_drop` |
 | insights | `insights.get` | — |
 | learning | — | `learning.delete`, `learning.detail`, `learning.edit`, `learning.frames` |
 | llm | `llm.oneshot` | — |

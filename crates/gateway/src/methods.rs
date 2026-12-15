@@ -41,7 +41,6 @@ pub(super) const METHODS: &[&str] = &[
     "image.detach",
     "inbox.list",
     "inbox.read",
-    "input.detect_drop",
     "insights.get",
     "llm.oneshot",
     "mcp.servers.list",
@@ -1318,10 +1317,8 @@ fn unlink_profile_assets(dir: &Path, asset: &str) -> Result<usize> {
 }
 
 mod dispatch;
-// `pub(super)` so a later OpenAI adapter PR can reuse the strict
-// data-URL decoder; the `image.*` handlers themselves stay peer-gated
-// in `dispatch`.
-pub(super) mod images;
+mod external_routine;
+mod images;
 
 /// One `cron.manage` list row, shared with the native cron methods.
 fn cron_job_row(job: &cron::Job) -> Value {

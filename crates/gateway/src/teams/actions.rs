@@ -154,7 +154,6 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "approval.pending" | "approval.received" => on(Session, &["view_approvals"]),
         "approval.respond" => on(Session, &["respond_to_approval"]),
         "file.attach" => on(Session, &["attach_files"]),
-        "input.detect_drop" => on(Session, &["attach_files"]),
         "image.attach_bytes" | "image.detach" => on(Session, &["attach_files"]),
         "complete.path" => on(Workspace, &["browse_workspace_paths"]),
         "shell.exec" => on(Workspace, &["run_shell"]),
@@ -253,7 +252,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
                 Some("pause") => on(Routine, &["pause_routine", "view_routines"]),
                 Some("resume") => on(Routine, &["resume_routine", "view_routines"]),
                 Some("remove" | "delete") => on(Routine, &["delete_routine", "view_routines"]),
-                Some("run") => on(Routine, &["run_routine", "view_routines"]),
+                Some("run" | "arm" | "fire") => on(Routine, &["run_routine", "view_routines"]),
                 _ => return Err(UnknownAction),
             },
         },
@@ -415,11 +414,7 @@ mod tests {
         let session_diff = classify("rollback.session_diff", &json!({"session_id":"s"})).unwrap();
         assert_eq!(session_diff.target, Target::Session);
         assert_eq!(session_diff.actions, &["view_session"]);
-        // Image staging: the drop and the bytes/detach verbs attach
-        // like `file.attach`; the host-path variant stays owner-only.
-        let dropped = classify("input.detect_drop", &json!({"session_id": "s", "text": "x"})).unwrap();
-        assert_eq!(dropped.target, Target::Session);
-        assert_eq!(dropped.actions, &["attach_files"]);
+        // Only local owners may read image paths on the host.
         for method in ["image.attach_bytes", "image.detach"] {
             let classified = classify(method, &json!({"session_id": "s"})).unwrap();
             assert_eq!(classified.target, Target::Session, "{method}");

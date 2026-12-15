@@ -99,19 +99,6 @@ impl Attachment {
     }
 
     pub fn capture(session: &Path, selected: &Path) -> Result<Self> {
-        let (name, data) = Self::read_selected(selected)?;
-        Self::capture_bytes(session, name, &data)
-    }
-
-    /// Read and validate a selected file exactly like `capture`, but
-    /// without writing its blob: the identity a later `capture` of the
-    /// same file produces. Lets callers check size caps first.
-    pub fn preview_capture(selected: &Path) -> Result<Self> {
-        let (name, data) = Self::read_selected(selected)?;
-        Self::preview_bytes(name, &data)
-    }
-
-    fn read_selected(selected: &Path) -> Result<(String, Vec<u8>)> {
         ensure!(fs::metadata(selected)?.is_file(), "Select a regular file");
         let file = fs::File::open(selected).context("Could not read the selected file")?;
         let meta = file.metadata()?;
@@ -133,7 +120,7 @@ impl Attachment {
             data.len() as u64 <= MAX_ATTACHMENT_BYTES,
             "Attachment grew past 4 MiB while reading"
         );
-        Ok((name, data))
+        Self::capture_bytes(session, name, &data)
     }
 
     pub fn capture_data_url(session: &Path, name: String, url: &str) -> Result<Self> {
@@ -169,8 +156,8 @@ impl Attachment {
     }
 
     pub fn capture_bytes(session: &Path, name: String, data: &[u8]) -> Result<Self> {
-        let preview = Self::preview_bytes(name.clone(), data)?;
-        Self::store(session, name, preview.media_type, data)
+        let media_type = Self::validate_bytes(&name, data)?.to_owned();
+        Self::store(session, name, media_type, data)
     }
 
     /// Validate bytes and name exactly like `capture_bytes`, but without
@@ -404,9 +391,8 @@ mod tests {
         let captured = Attachment::capture_bytes(dir.path(), "notes.txt".into(), b"notes").unwrap();
         assert_eq!(preview, captured);
         assert_eq!(preview.blob_path(dir.path()), captured.snapshot_path(dir.path()).unwrap());
-        let source = dir.path().join("notes.txt");
-        fs::write(&source, b"notes").unwrap();
-        assert_eq!(Attachment::preview_capture(&source).unwrap(), captured);
+        assert_eq!(preview.content_digest(), hash(b"notes"));
+        assert_eq!(preview.byte_len(), 5);
         let url = "data:text/plain;base64,bm90ZXM=";
         assert_eq!(Attachment::preview_data_url("notes.txt".into(), url).unwrap(), captured);
     }

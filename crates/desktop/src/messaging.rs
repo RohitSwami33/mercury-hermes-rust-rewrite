@@ -1,5 +1,6 @@
 //! Native manual Telegram setup, adapted from the stock desktop Messaging
 //! master/detail route and AllowlistField. Only the implemented adapter is listed.
+use crate::i18n::tr;
 mod store;
 mod telegram;
 
@@ -120,11 +121,11 @@ enum Status {
 impl Status {
     fn label(self) -> &'static str {
         match self {
-            Self::NeedsSetup => "Needs setup",
-            Self::Disabled => "Disabled",
-            Self::Connecting => "Connecting",
-            Self::Connected => "Connected",
-            Self::Retrying => "Retrying",
+            Self::NeedsSetup => tr("Needs setup"),
+            Self::Disabled => tr("Disabled"),
+            Self::Connecting => tr("Connecting"),
+            Self::Connected => tr("Connected"),
+            Self::Retrying => tr("Retrying"),
         }
     }
 }
@@ -193,7 +194,7 @@ impl Messaging {
             return Task::none();
         }
         let Some(library) = library else {
-            self.error = Some("Chat library is unavailable".into());
+            self.error = Some(tr("Chat library is unavailable").into());
             return Task::none();
         };
         self.platforms.load(library.root());
@@ -213,7 +214,7 @@ impl Messaging {
                     Ok(Arc::new(Loaded { settings, inbox }))
                 })
                 .await
-                .map_err(|_| "Could not load native Telegram settings".to_owned())
+                .map_err(|_| tr("Could not load native Telegram settings").to_owned())
                 .and_then(|result| result)
             },
             move |result| Message::Loaded(generation, result),
@@ -294,30 +295,30 @@ impl Messaging {
         Task::perform(async move {
             if !delay.is_zero() {
                 tokio::select! {
-                    _ = cancel.cancelled() => return Err(Error::invalid("Telegram inbox refresh stopped")),
+                    _ = cancel.cancelled() => return Err(Error::invalid(tr("Telegram inbox refresh stopped"))),
                     _ = tokio::time::sleep(delay) => {}
                 }
             }
             let Some(endpoint) = gateway else {
-                return Err(Error { kind: ErrorKind::Retryable, message: "Start the local profile gateway to refresh Telegram.".into(), retry_after: Some(3) });
+                return Err(Error { kind: ErrorKind::Retryable, message: tr("Start the local profile gateway to refresh Telegram.").into(), retry_after: Some(3) });
             };
             let status = gateway_call(endpoint, "telegram.status", json!({})).await
                 .map_err(|message| Error { kind: ErrorKind::Retryable, message, retry_after: Some(3) })?;
             if status["enabled"].as_bool() != Some(true) {
-                return Err(Error { kind: ErrorKind::Cancelled, message: "Telegram is disabled".into(), retry_after: None });
+                return Err(Error { kind: ErrorKind::Cancelled, message: tr("Telegram is disabled").into(), retry_after: None });
             }
             if status["connected"].as_bool() != Some(true) {
-                return Err(Error { kind: ErrorKind::Retryable, message: "Telegram gateway is reconnecting.".into(), retry_after: Some(3) });
+                return Err(Error { kind: ErrorKind::Retryable, message: tr("Telegram gateway is reconnecting.").into(), retry_after: Some(3) });
             }
             let inbox = tokio::task::spawn_blocking(move || {
-                let settings = store.load_settings()?.ok_or_else(|| "Telegram setup was removed".to_owned())?;
+                let settings = store.load_settings()?.ok_or_else(|| tr("Telegram setup was removed").to_owned())?;
                 if !settings.enabled || settings.bot.as_ref().map(|saved| saved.id) != Some(bot.id) {
-                    return Err("Telegram is disabled".to_owned());
+                    return Err(tr("Telegram is disabled").to_owned());
                 }
                 store.load_inbox(&bot)
             })
             .await
-            .map_err(|_| Error::invalid("Could not refresh the native Telegram inbox"))?
+            .map_err(|_| Error::invalid(tr("Could not refresh the native Telegram inbox")))?
             .map_err(Error::invalid)?;
             Ok(Arc::new(Received { inbox, messages: vec![], ignored: 0 }))
         }, move |result| Message::Polled(generation, result))
@@ -414,7 +415,7 @@ impl Messaging {
                     self.saved
                         .as_ref()
                         .and_then(|settings| settings.token.clone())
-                        .ok_or_else(|| Error::invalid("Paste a Telegram bot token first"))
+                        .ok_or_else(|| Error::invalid(tr("Paste a Telegram bot token first")))
                 } else {
                     Token::parse(&self.token)
                 };
@@ -435,7 +436,7 @@ impl Messaging {
                     match telegram::parse_allowlist(std::slice::from_ref(&self.cpa_operators)) {
                         Ok(ids) if ids.is_subset(&allowed) => ids,
                         _ => {
-                            self.error = Some("Enter allowed Telegram user IDs for CLIProxyAPI operators.".into());
+                            self.error = Some(tr("Enter allowed Telegram user IDs for CLIProxyAPI operators.").into());
                             return (Task::none(), vec![]);
                         }
                     }
@@ -462,7 +463,7 @@ impl Messaging {
                                 Ok(Arc::new(settings))
                             })
                             .await
-                            .map_err(|_| "Could not save Telegram setup".to_owned())
+                            .map_err(|_| tr("Could not save Telegram setup").to_owned())
                             .and_then(|result| result)
                         },
                         move |result| Message::Saved(generation, result),
@@ -484,10 +485,10 @@ impl Messaging {
                                 store
                                     .clear_token()?
                                     .map(Arc::new)
-                                    .ok_or_else(|| "No saved Telegram credential".to_owned())
+                                    .ok_or_else(|| tr("No saved Telegram credential").to_owned())
                             })
                             .await
-                            .map_err(|_| "Could not clear Telegram credential".to_owned())
+                            .map_err(|_| tr("Could not clear Telegram credential").to_owned())
                             .and_then(|result| result)
                         },
                         move |result| Message::Saved(generation, result),
@@ -501,7 +502,7 @@ impl Messaging {
                     Ok(settings) => {
                         self.apply_settings((*settings).clone());
                         self.note =
-                            Some("Telegram setup saved. Enable Telegram to connect.".into());
+                            Some(tr("Telegram setup saved. Enable Telegram to connect.").into());
                     }
                     Err(error) => self.error = Some(error),
                 }
@@ -510,19 +511,19 @@ impl Messaging {
                 if !self.saving && !matches!(self.status, Status::Connecting | Status::Connected | Status::Retrying) =>
             {
                 if self.dirty {
-                    self.error = Some("Save changes before enabling Telegram.".into());
+                    self.error = Some(tr("Save changes before enabling Telegram.").into());
                     return (Task::none(), vec![]);
                 }
                 let Some(settings) = self.saved.clone() else {
-                    self.error = Some("Save the bot token and allowlist first.".into());
+                    self.error = Some(tr("Save the bot token and allowlist first.").into());
                     return (Task::none(), vec![]);
                 };
                 if settings.token.is_none() || settings.allowed.is_empty() {
-                    self.error = Some("Save a bot token and non-empty allowlist before connecting.".into());
+                    self.error = Some(tr("Save a bot token and non-empty allowlist before connecting.").into());
                     return (Task::none(), vec![]);
                 }
                 let Some(endpoint) = gateway else {
-                    self.error = Some("Start the local profile gateway before enabling Telegram.".into());
+                    self.error = Some(tr("Start the local profile gateway before enabling Telegram.").into());
                     return (Task::none(), vec![]);
                 };
                 let Some(store) = self.store.clone() else { return (Task::none(), vec![]); };
@@ -537,10 +538,10 @@ impl Messaging {
                     Task::perform(async move {
                         let value = gateway_call(endpoint, "telegram.connect", json!({})).await?;
                         let identity: Identity = serde_json::from_value(value["bot"].clone())
-                            .map_err(|_| "The gateway returned an invalid Telegram identity".to_owned())?;
+                            .map_err(|_| tr("The gateway returned an invalid Telegram identity").to_owned())?;
                         let bot = identity.clone();
                         let inbox = tokio::task::spawn_blocking(move || store.load_inbox(&bot))
-                            .await.map_err(|_| "Could not load the native Telegram inbox".to_owned())??;
+                            .await.map_err(|_| tr("Could not load the native Telegram inbox").to_owned())??;
                         Ok(Arc::new(Ready { identity, inbox }))
                     }, move |result| Message::Connected(generation, result)),
                     vec![],
@@ -560,7 +561,7 @@ impl Messaging {
                         };
                         if let Some(store) = store {
                             tokio::task::spawn_blocking(move || store.set_disabled())
-                                .await.map_err(|_| "Could not persist Telegram disconnect state".to_owned())??;
+                                .await.map_err(|_| tr("Could not persist Telegram disconnect state").to_owned())??;
                         }
                         remote
                     }, move |result| Message::Disconnected(generation, result)),
@@ -582,8 +583,8 @@ impl Messaging {
             },
             Message::Disconnected(generation, result) if generation == self.generation => {
                 match result {
-                    Ok(()) => self.note = Some("Telegram disabled".into()),
-                    Err(error) => { self.error = Some(error); self.note = Some("Telegram was disabled locally.".into()); }
+                    Ok(()) => self.note = Some(tr("Telegram disabled").into()),
+                    Err(error) => { self.error = Some(error); self.note = Some(tr("Telegram was disabled locally.").into()); }
                 }
             }
             Message::Polled(generation, result) if generation == self.generation => match result {
@@ -635,12 +636,12 @@ impl Messaging {
                     return (Task::none(), vec![]);
                 };
                 let Some(endpoint) = gateway else {
-                    self.error = Some("Start the local profile gateway before replying.".into());
+                    self.error = Some(tr("Start the local profile gateway before replying.").into());
                     return (Task::none(), vec![]);
                 };
                 let text = self.reply.trim().to_owned();
                 if text.is_empty() || telegram::text_units(&text) > telegram::MAX_TEXT_UNITS {
-                    self.error = Some("Enter a reply of 1–4096 characters.".into());
+                    self.error = Some(tr("Enter a reply of 1–4096 characters.").into());
                     return (Task::none(), vec![]);
                 }
                 self.sending = true;
@@ -650,7 +651,7 @@ impl Messaging {
                     Task::perform(async move {
                         gateway_call(endpoint, "telegram.send", json!({"user_id":user,"text":text})).await?;
                         tokio::task::spawn_blocking(move || store.load_inbox(&bot))
-                            .await.map_err(|_| "Reply delivered, but the native inbox could not be refreshed".to_owned())?
+                            .await.map_err(|_| tr("Reply delivered, but the native inbox could not be refreshed").to_owned())?
                     }, move |result| Message::Sent(generation, result)),
                     vec![],
                 );
@@ -661,7 +662,7 @@ impl Messaging {
                     Ok(inbox) => {
                         self.apply_inbox(inbox);
                         self.reply.clear();
-                        self.note = Some("Reply sent".into());
+                        self.note = Some(tr("Reply sent").into());
                     }
                     Err(error) => self.error = Some(error),
                 }
@@ -681,7 +682,7 @@ impl Messaging {
         let p = super::ui::palette(dark);
         let search = row![
             super::ui::icon("search", 14, p.muted),
-            text_input("Search messaging...", &self.query)
+            text_input(tr("Search messaging..."), &self.query)
                 .on_input(Message::Search)
                 .size(13)
                 .padding([5, 0])
@@ -739,7 +740,7 @@ impl Messaging {
             ]
             .spacing(10)
             .align_y(Alignment::Center),
-            text("Connect your Telegram bot for private messages from allowed users.")
+            text(tr("Connect your Telegram bot for private messages from allowed users."))
                 .size(12)
                 .color(p.muted),
         ]
@@ -765,16 +766,16 @@ impl Messaging {
                 .color(p.muted),
             );
         }
-        detail = detail.push(section("GET YOUR CREDENTIALS", p.muted));
+        detail = detail.push(section(tr("GET YOUR CREDENTIALS"), p.muted));
         detail = detail.push(
-            text("Create a bot with @BotFather, then paste the token it gives you.")
+            text(tr("Create a bot with @BotFather, then paste the token it gives you."))
                 .size(12)
                 .color(p.muted),
         );
         detail = detail.push(
             button(
                 row![
-                    text("Open setup guide").size(12),
+                    text(tr("Open setup guide")).size(12),
                     super::ui::icon("link-external", 12, p.muted)
                 ]
                 .spacing(6),
@@ -783,16 +784,16 @@ impl Messaging {
             .padding([3, 0])
             .style(button::text),
         );
-        detail = detail.push(section("REQUIRED", p.muted));
+        detail = detail.push(section(tr("REQUIRED"), p.muted));
         let has_token = self
             .saved
             .as_ref()
             .is_some_and(|settings| settings.token.is_some());
         let token_field = text_input(
             if has_token {
-                "Replace current value"
+                tr("Replace current value")
             } else {
-                "Paste Telegram bot token"
+                tr("Paste Telegram bot token")
             },
             &self.token,
         )
@@ -804,20 +805,20 @@ impl Messaging {
         let mut token_controls = column![token_field].spacing(6);
         if has_token {
             token_controls = token_controls.push(row![
-                text("Credentials set").size(11).color(p.muted),
+                text(tr("Credentials set")).size(11).color(p.muted),
                 Space::new().width(Fill),
-                button(text("Clear").size(11))
+                button(text(tr("Clear")).size(11))
                     .on_press_maybe((!self.saving).then_some(Message::ClearToken))
                     .padding([2, 4])
                     .style(button::text)
             ]);
         }
-        detail = detail.push(column![text("Bot token").size(13), token_controls].spacing(7));
-        let mut allow=column![text("Allowed Telegram user IDs").size(13),text("Numeric IDs from @userinfobot, one per box. Only these users can message this connection.").size(12).color(p.muted)].spacing(7);
+        detail = detail.push(column![text(tr("Bot token")).size(13), token_controls].spacing(7));
+        let mut allow=column![text(tr("Allowed Telegram user IDs")).size(13),text(tr("Numeric IDs from @userinfobot, one per box. Only these users can message this connection.")).size(12).color(p.muted)].spacing(7);
         for (index, value) in self.allowed.iter().enumerate() {
             allow = allow.push(
                 row![
-                    text_input("Enter an ID", value)
+                    text_input(tr("Enter an ID"), value)
                         .on_input(move |value| Message::Allowed(index, value))
                         .on_submit(Message::AddAllowed)
                         .padding(9)
@@ -835,7 +836,7 @@ impl Messaging {
             button(
                 row![
                     super::ui::icon("add", 12, p.muted),
-                    text("Add another").size(12)
+                    text(tr("Add another")).size(12)
                 ]
                 .spacing(4)
             )
@@ -843,14 +844,14 @@ impl Messaging {
             .padding([3, 0])
             .style(button::text),
             Space::new().width(Fill),
-            button(text("Open docs").size(12))
+            button(text(tr("Open docs")).size(12))
                 .on_press(Message::OpenLink("https://t.me/userinfobot".into()))
                 .style(button::text)
         ]);
         detail = detail.push(allow).push(column![
-            text("CLIProxyAPI operators").size(13),
-            text("Allowed user IDs that can check account health and quota with /cpa.").size(12).color(p.muted),
-            text_input("Comma-separated Telegram user IDs", &self.cpa_operators)
+            text(tr("CLIProxyAPI operators")).size(13),
+            text(tr("Allowed user IDs that can check account health and quota with /cpa.")).size(12).color(p.muted),
+            text_input(tr("Comma-separated Telegram user IDs"), &self.cpa_operators)
                 .on_input(Message::CpaOperators).padding(9).size(13),
         ].spacing(7));
         if let Some(inbox) = &self.inbox {
@@ -861,10 +862,10 @@ impl Messaging {
                     users.insert(message.user_id, message.sender.clone());
                 }
             }
-            detail = detail.push(section("INBOX", p.muted));
+            detail = detail.push(section(tr("INBOX"), p.muted));
             if users.is_empty() {
                 detail = detail.push(
-                    text("Messages from allowed users will appear here.")
+                    text(tr("Messages from allowed users will appear here."))
                         .size(12)
                         .color(p.muted),
                 );
@@ -898,7 +899,7 @@ impl Messaging {
                     conversation = conversation.push(
                         column![
                             text(if message.outgoing {
-                                "You"
+                                tr("You")
                             } else {
                                 &message.sender
                             })
@@ -924,16 +925,16 @@ impl Messaging {
                 );
                 detail = detail.push(
                     row![
-                        text_input("Reply…", &self.reply)
+                        text_input(tr("Reply…"), &self.reply)
                             .on_input(Message::Reply)
                             .on_submit(Message::Send)
                             .padding(9)
                             .size(13),
                         button(
                             text(if self.sending {
-                                "Sending…"
+                                tr("Sending…")
                             } else {
-                                "Send reply"
+                                tr("Send reply")
                             })
                             .size(12)
                         )
@@ -949,14 +950,14 @@ impl Messaging {
                 );
             }
         }
-        detail=detail.push(text("Replies are sent only when you choose Send reply. Telegram is the available native adapter in this build.").size(11).color(p.muted));
+        detail=detail.push(text(tr("Replies are sent only when you choose Send reply. Telegram is the available native adapter in this build.")).size(11).color(p.muted));
         let working = matches!(
             self.status,
             Status::Connecting | Status::Connected | Status::Retrying
         );
         let actions = row![
             text(if self.dirty {
-                "Unsaved changes"
+                tr("Unsaved changes")
             } else {
                 self.status.label()
             })
@@ -967,14 +968,14 @@ impl Messaging {
                 text(if self.saving {
                     "Saving..."
                 } else {
-                    "Save changes"
+                    tr("Save changes")
                 })
                 .size(12)
             )
             .on_press_maybe((self.dirty && !self.saving).then_some(Message::Save))
             .padding([7, 12])
             .style(button::secondary),
-            button(text(if working { "Disable" } else { "Enable" }).size(12))
+            button(text(if working { tr("Disable") } else { tr("Enable") }).size(12))
                 .on_press_maybe((!self.saving).then_some(if working {
                     Message::Disconnect
                 } else {

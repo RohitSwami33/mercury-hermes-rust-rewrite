@@ -1,5 +1,6 @@
 use super::*;
 
+mod external_routine;
 mod images;
 mod profile;
 
@@ -555,6 +556,9 @@ async fn the_chat_list_says_which_chats_are_pinned() {
     call("session.create", json!({"title":"Loose"})).await;
     call("catalog.session.set", json!({"session_id":pinned,"pinned":true})).await;
     let rows = call("session.list", json!({"scope":"stored"})).await;
+    assert_eq!(rows["profile_name"], gateway.shared.profile_name);
+    let live = call("session.active_list", json!({})).await;
+    assert_eq!(live["profile_name"], rows["profile_name"]);
     let pin = |title: &str| rows["sessions"].as_array().unwrap().iter().find(|row| row["title"] == title).unwrap()["pinned"].clone();
     assert_eq!((pin("Pinned"), pin("Loose")), (json!(true), json!(false)));
     gateway.shutdown().await.unwrap();
@@ -732,7 +736,7 @@ async fn every_advertised_method_answers_in_its_published_shape() {
         "skill.protect", "skill.review.get", "skill.review.approve", "skill.review.reject",
         "spawn_tree.load", "spawn_tree.save",
         "inbox.read", "skill.rollback",
-        "image.attach", "image.attach_bytes", "image.detach", "input.detect_drop",
+        "image.attach", "image.attach_bytes", "image.detach",
     ];
     for method in METHODS.iter().filter(|name| !name.starts_with("session.") && !name.starts_with("rollback.") && !unanswered.contains(name)
         && !exercised_with_arguments.contains(name))

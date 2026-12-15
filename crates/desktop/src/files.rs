@@ -7,6 +7,7 @@
 //! keyboard tree navigation, persistent ignore preferences, document/rendered
 //! previews and image formats beyond PNG/JPEG. Large trees are bounded here.
 
+use crate::i18n::tr;
 use crate::appearance::text;
 use crate::{
     git::{self, Decoration},
@@ -246,7 +247,7 @@ impl Files {
         };
         if path.components().count() > MAX_DEPTH {
             self.branches.entry(path).or_default().error =
-                Some("Folder depth limit reached".into());
+                Some(tr("Folder depth limit reached").into());
             return Task::none();
         }
         let request = self.ticket();
@@ -426,7 +427,7 @@ impl Files {
         };
         if let Some(error) = &branch.error {
             result.push(Visible::Placeholder(
-                format!("Unable to read ({error})"),
+                crate::tr_format!("Unable to read ({error})", "无法读取（{error}）", "無法讀取（{error}）"),
                 depth,
                 true,
             ));
@@ -442,37 +443,37 @@ impl Files {
                     if self.branches.contains_key(&item.path) {
                         self.visible(&item.path, depth + 1, result);
                     } else {
-                        result.push(Visible::Placeholder("Loading…".into(), depth + 1, false));
+                        result.push(Visible::Placeholder(tr("Loading…").into(), depth + 1, false));
                     }
                 }
             }
             if listing.truncated {
                 result.push(Visible::Placeholder(
-                    format!("Showing up to {MAX_DIRECTORY_ROWS} entries"),
+                    crate::tr_format!("Showing up to {MAX_DIRECTORY_ROWS} entries", "最多显示 {MAX_DIRECTORY_ROWS} 项", "最多顯示 {MAX_DIRECTORY_ROWS} 項"),
                     depth,
                     false,
                 ));
             }
             if listing.omitted > 0 {
                 result.push(Visible::Placeholder(
-                    format!("Unable to read ({} entries)", listing.omitted),
+                    crate::tr_format!("Unable to read ({} entries)", "无法读取（{} 项）", "無法讀取（{} 項）", listing.omitted),
                     depth,
                     true,
                 ));
             }
         } else if branch.loading {
-            result.push(Visible::Placeholder("Loading…".into(), depth, false));
+            result.push(Visible::Placeholder(tr("Loading…").into(), depth, false));
         }
     }
     pub fn view(&self) -> Element<'_, Action> {
         let Some(root) = &self.root else {
             return container(
                 column![
-                    text("▦  NO PROJECT OPEN").size(10).style(muted_text),
+                    text(tr("▦  NO PROJECT OPEN")).size(10).style(muted_text),
                     button(
                         row![
                             ui::icon("folder-opened", 13, Color::TRANSPARENT).style(muted_text),
-                            text("Open folder").size(12)
+                            text(tr("Open folder")).size(12)
                         ]
                         .spacing(6)
                         .align_y(Alignment::Center)
@@ -501,9 +502,9 @@ impl Files {
             .to_string_lossy()
             .to_uppercase();
         let show_ignored_tip = if self.show_ignored {
-            "Hide gitignored files"
+            tr("Hide gitignored files")
         } else {
-            "Show gitignored files"
+            tr("Show gitignored files")
         };
         let header = container(
             row![
@@ -525,12 +526,12 @@ impl Files {
                 ),
                 icon_action(
                     "refresh",
-                    "Refresh tree",
+                    tr("Refresh tree"),
                     (!self.root_loading).then_some(Action::Refresh)
                 ),
                 icon_action(
                     "three-bars",
-                    "Collapse all folders",
+                    tr("Collapse all folders"),
                     (!self.expanded.is_empty()).then_some(Action::CollapseAll)
                 ),
             ]
@@ -542,8 +543,8 @@ impl Files {
         let mut body = column![header].height(Fill);
         if let Some(error) = &self.root_error {
             body = body.push(empty_state(
-                "UNREADABLE",
-                format!("Could not read this folder ({error})."),
+                tr("UNREADABLE"),
+                crate::tr_format!("Could not read this folder ({error}).", "无法读取此文件夹（{error}）。", "無法讀取此資料夾（{error}）。"),
                 Some(Action::Refresh),
             ));
         } else {
@@ -573,13 +574,13 @@ impl Files {
                     body = body.push(skeleton);
                 }
             } else if root_listing.is_some_and(|listing| listing.rows.is_empty()) {
-                body = body.push(empty_state("EMPTY", "This folder is empty.".into(), None));
+                body = body.push(empty_state(tr("EMPTY"), tr("This folder is empty.").into(), None));
             } else {
                 let mut visible = Vec::new();
                 self.visible(Path::new(""), 0, &mut visible);
                 if visible.len() >= MAX_VISIBLE_ROWS {
                     visible.push(Visible::Placeholder(
-                        format!("Showing first {MAX_VISIBLE_ROWS} visible entries"),
+                        crate::tr_format!("Showing first {MAX_VISIBLE_ROWS} visible entries", "仅显示前 {MAX_VISIBLE_ROWS} 个可见项", "僅顯示前 {MAX_VISIBLE_ROWS} 個可見項"),
                         0,
                         false,
                     ));
@@ -718,17 +719,17 @@ impl Files {
                 text(path.file_name().unwrap_or_default().to_string_lossy())
                     .size(12)
                     .width(Fill),
-                icon_action("close", "Close preview pane", Some(Action::ClosePreview))
+                icon_action("close", tr("Close preview pane"), Some(Action::ClosePreview))
             ]
             .align_y(Alignment::Center),
         )
         .padding([0, 10])
         .height(34);
         let content: Element<'_, Action> = if self.preview_loading {
-            empty_state("", "Loading preview".into(), None)
+            empty_state("", tr("Loading preview").into(), None)
         } else if let Some(error) = &self.preview_error {
             empty_state(
-                "PREVIEW UNAVAILABLE",
+                tr("PREVIEW UNAVAILABLE"),
                 error.clone(),
                 Some(Action::OpenFile(path.clone())),
             )
@@ -738,7 +739,7 @@ impl Files {
                     let mut source = column![].spacing(0);
                     if preview.truncated {
                         source = source.push(
-                            container(text("Showing first 512 KB.").size(11).style(muted_text))
+                            container(text(tr("Showing first 512 KB.")).size(11).style(muted_text))
                                 .padding([6, 12]),
                         );
                     }
@@ -782,19 +783,19 @@ impl Files {
                 .height(Fill)
                 .into(),
                 PreviewBody::Binary => empty_state(
-                    "THIS LOOKS LIKE A BINARY FILE",
-                    format!("Previewing {} may show unreadable text.", preview.name),
+                    tr("THIS LOOKS LIKE A BINARY FILE"),
+                    crate::tr_format!("Previewing {} may show unreadable text.", "预览 {} 可能会显示乱码。", "預覽 {} 可能會顯示亂碼。", preview.name),
                     None,
                 ),
                 PreviewBody::Large => container(
                     column![
-                        text("This file is large").size(15),
-                        text(format!(
-                            "{} is {} bytes. Mercury will only show the first 512 KB.",
+                        text(tr("This file is large")).size(15),
+                        text(crate::tr_format!(
+                            "{} is {} bytes. Mercury will only show the first 512 KB.", "{} 的大小为 {} 字节，Mercury 仅显示前 512 KB。", "{} 的大小為 {} 位元組，Mercury 僅顯示前 512 KB。",
                             preview.name, preview.size
                         ))
                         .size(12),
-                        button(text("Preview anyway").size(12))
+                        button(text(tr("Preview anyway")).size(12))
                             .on_press(Action::PreviewAnyway)
                             .style(button::secondary)
                     ]
@@ -807,11 +808,11 @@ impl Files {
                 .height(Fill)
                 .into(),
                 PreviewBody::Unavailable(reason) => {
-                    empty_state("PREVIEW UNAVAILABLE", reason.clone(), None)
+                    empty_state(tr("PREVIEW UNAVAILABLE"), reason.clone(), None)
                 }
             }
         } else {
-            empty_state("", "Loading preview".into(), None)
+            empty_state("", tr("Loading preview").into(), None)
         };
         Some(
             container(column![header, content].height(Fill))
@@ -909,7 +910,7 @@ fn empty_state<'a>(title: &'a str, body: String, retry: Option<Action>) -> Eleme
     .align_x(Alignment::Center);
     if let Some(action) = retry {
         content = content.push(
-            button(text("Try again").size(11))
+            button(text(tr("Try again")).size(11))
                 .on_press(action)
                 .padding([3, 6])
                 .style(quiet_button),
@@ -933,13 +934,13 @@ fn local_path(path: &Path) -> io::Result<PathBuf> {
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "Path is outside the selected workspace",
+                    tr("Path is outside the selected workspace"),
                 ));
             }
         }
     }
     if result.as_os_str().len() > 4096 {
-        return Err(io::Error::other("Path exceeds the supported length"));
+        return Err(io::Error::other(tr("Path exceeds the supported length")));
     }
     Ok(result)
 }
@@ -1063,11 +1064,11 @@ fn preview(workspace: &Workspace, relative: &Path, allow_large: bool) -> io::Res
     let resolved = workspace.resolve(&relative)?;
     let metadata = workspace.dir.metadata(&resolved)?;
     if !metadata.is_file() {
-        return Err(io::Error::other("Only regular files can be previewed"));
+        return Err(io::Error::other(tr("Only regular files can be previewed")));
     }
     let mut file = workspace.dir.open(&resolved)?;
     if !file.metadata()?.is_file() {
-        return Err(io::Error::other("File changed before preview"));
+        return Err(io::Error::other(tr("File changed before preview")));
     }
     let name = relative.to_string_lossy().into_owned();
     let mut bytes = Vec::new();
@@ -1084,13 +1085,13 @@ fn preview(workspace: &Workspace, relative: &Path, allow_large: bool) -> io::Res
     if image_format.is_some() {
         if metadata.len() > IMAGE_BYTES as u64 {
             result.body =
-                PreviewBody::Unavailable("Image exceeds the 16 MiB preview limit.".into());
+                PreviewBody::Unavailable(tr("Image exceeds the 16 MiB preview limit.").into());
             return Ok(result);
         }
         file.take((IMAGE_BYTES + 1).saturating_sub(bytes.len()) as u64)
             .read_to_end(&mut bytes)?;
         if bytes.len() > IMAGE_BYTES {
-            return Err(io::Error::other("Image exceeds the preview limit"));
+            return Err(io::Error::other(tr("Image exceeds the preview limit")));
         }
         let dimensions = image::ImageReader::new(Cursor::new(&bytes))
             .with_guessed_format()?
@@ -1101,7 +1102,7 @@ fn preview(workspace: &Workspace, relative: &Path, allow_large: bool) -> io::Res
             || dimensions.1 > 8192
         {
             return Err(io::Error::other(
-                "Image dimensions exceed the preview limit",
+                tr("Image dimensions exceed the preview limit"),
             ));
         }
         let mut reader = image::ImageReader::new(Cursor::new(&bytes)).with_guessed_format()?;

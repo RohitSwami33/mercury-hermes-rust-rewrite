@@ -1,5 +1,6 @@
 //! Mercury welcome screen for new conversations.
 
+use crate::i18n::tr;
 use crate::appearance::text;
 use super::{Mercury, Message, ui};
 use iced::{
@@ -65,7 +66,7 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     .spacing(gap)
     .align_y(Alignment::Center);
     let body = container(
-        text(STOCK_BODY[index])
+        text(tr(STOCK_BODY[index]))
             .font(crate::appearance::font())
             .size(14)
             .line_height(1.45)

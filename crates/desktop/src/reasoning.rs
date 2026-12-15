@@ -1,4 +1,5 @@
 //! Port of composer/reasoning-pill.tsx and shell/model-edit-submenu.tsx.
+use crate::i18n::tr;
 use super::{Mercury,Message,Screen,appearance::text,ui};
 use iced::{Alignment,Border,Element,Fill,Rectangle,Task,advanced::widget::{self,Id,Operation,operation::Outcome},keyboard,widget::{Space,button,column,container,mouse_area,opaque,pin,row,rule,stack,toggler}};
 pub(super) const TRIGGER:&str="composer.reasoning";
@@ -18,13 +19,13 @@ pub(super) fn effective(app:&Mercury)->&str{
     )
 }
 pub(super) fn short(effort:Option<&str>)->&'static str{
-    match effort.unwrap_or("medium"){"default"=>"Default","none"=>"Off","minimal"=>"Min","low"=>"Low","medium"=>"Med","high"=>"High","xhigh"=>"XHigh","max"=>"Max","ultra"=>"Ultra→Max",_=>"Med"}
+    match effort.unwrap_or("medium"){"default"=>tr("Default"),"none"=>tr("Off"),"minimal"=>tr("Min"),"low"=>tr("Low"),"medium"=>tr("Med"),"high"=>tr("High"),"xhigh"=>tr("XHigh"),"max"=>tr("Max"),"ultra"=>tr("Ultra→Max"),_=>tr("Med")}
 }
 pub(super) fn label(app: &Mercury) -> &str {
-    if !app.chat.is_remote() { return app.models.reasoning_label(app.config.kind); }
+    if !app.chat.is_remote() { return tr(app.models.reasoning_label(app.config.kind)); }
     let effort = effective(app);
     if app.composer_config().kind == mercury_engine::ProviderKind::CliProxyApi && effort == "ultra" {
-        "Ultra"
+        tr("Ultra")
     } else {
         short(Some(effort))
     }
@@ -46,7 +47,7 @@ fn levels(app:&Mercury)->Vec<(&'static str, &'static str)> {
     let advertised = model.as_deref().map(|model| model.reasoning_efforts.as_slice()).unwrap_or_default();
     let mut levels = Vec::new();
     if app.composer_config().kind == mercury_engine::ProviderKind::CliProxyApi {
-        levels.push(("default", "Default"));
+        levels.push(("default", tr("Default")));
     }
     levels.extend(LEVELS.into_iter().filter(|(wire, _)| advertised.is_empty() || advertised.iter().any(|level| level == wire)));
     levels
@@ -145,19 +146,19 @@ fn effort_style(p: ui::Palette, index: usize, cursor: usize, status: button::Sta
 /// `below`: open under the trigger (the HUD's composer sits at the top of its band).
 pub(super) fn overlay(app:&Mercury,bounds:Rectangle,below:bool)->Element<'_,Message>{
     let p=ui::palette(app.dark);let picked=effective(app);
-    let mut items=column![text("Options").size(11).color(p.muted)].padding(6).spacing(1);
+    let mut items=column![text(tr("Options")).size(11).color(p.muted)].padding(6).spacing(1);
     if allows_off(app){
-        items=items.push(row![text("Thinking").size(13).width(Fill),toggler(picked!="none").size(17).on_toggle(|_|Message::Reasoning(Action::Toggle))].align_y(Alignment::Center).height(27).padding([0,5]));
+        items=items.push(row![text(tr("Thinking")).size(13).width(Fill),toggler(picked!="none").size(17).on_toggle(|_|Message::Reasoning(Action::Toggle))].align_y(Alignment::Center).height(27).padding([0,5]));
     }
     if fast(app){
-        items=items.push(row![text("Fast").size(13).width(Fill),toggler(fast_enabled(app)).size(17).on_toggle(|_|Message::Reasoning(Action::Fast))].align_y(Alignment::Center).height(27).padding([0,5]));
+        items=items.push(row![text(tr("Fast")).size(13).width(Fill),toggler(fast_enabled(app)).size(17).on_toggle(|_|Message::Reasoning(Action::Fast))].align_y(Alignment::Center).height(27).padding([0,5]));
     }
-    items=items.push(rule::horizontal(1)).push(text("Effort").size(11).color(p.muted));
+    items=items.push(rule::horizontal(1)).push(text(tr("Effort")).size(11).color(p.muted));
     let choices=levels(app);
     let cursor = app.reasoning.cursor;
     for (index,(id,label)) in choices.iter().enumerate(){
         let selected=picked==*id;
-        let title=if selected && *id=="ultra" && app.composer_config().kind != mercury_engine::ProviderKind::CliProxyApi{"Ultra (sends Max on this route)"}else{label};
+        let title=if selected && *id=="ultra" && app.composer_config().kind != mercury_engine::ProviderKind::CliProxyApi{tr("Ultra (sends Max on this route)")}else{tr(label)};
         let item=row![text(if selected{"●"}else{""}).size(9).width(13),text(title).size(13),Space::new().width(Fill)].align_y(Alignment::Center);
         items=items.push(button(item).height(26).width(Fill).padding([2,5]).on_press(Message::Reasoning(Action::Pick(id)))
             .style(move |_, status| effort_style(p, index, cursor, status)));

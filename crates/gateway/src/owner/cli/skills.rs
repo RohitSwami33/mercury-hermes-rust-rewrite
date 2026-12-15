@@ -4,9 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
 use std::{fs, path::PathBuf};
 
-const HELP: &str = "Review managed skills in a running native profile
-
-mercury-gateway gateway skills list [--data-dir PATH] [--bot NAME]
+const HELP: &str = "mercury-gateway gateway skills list [--data-dir PATH] [--bot NAME]
 mercury-gateway gateway skills show PROPOSAL [--data-dir PATH] [--bot NAME]
 mercury-gateway gateway skills approve PROPOSAL REVISION [--data-dir PATH] [--bot NAME]
 mercury-gateway gateway skills reject PROPOSAL REVISION [--data-dir PATH] [--bot NAME]
@@ -19,10 +17,15 @@ mercury-gateway gateway skills curator consolidate TARGET MEMBER... [--data-dir 
 mercury-gateway gateway skills pin|unpin|restore NAME SKILL_REVISION [--data-dir PATH] [--bot NAME]
 mercury-gateway gateway skills rollback NAME SKILL_REVISION [--data-dir PATH] [--bot NAME]";
 
+fn print_help() {
+    let title = super::Language::detect().select("Review managed skills in a running native profile", "审核运行中的本地配置所管理的技能", "檢閱執行中本機設定檔所管理的技能");
+    println!("{title}\n\n{HELP}");
+}
+
 pub(super) async fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let command = args.next().unwrap_or_else(|| "--help".into());
     if is_help(&command) {
-        println!("{HELP}");
+        print_help();
         return Ok(());
     }
     let mut root = None;
@@ -51,7 +54,7 @@ pub(super) async fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
                 );
             }
             _ if is_help(&arg) => {
-                println!("{HELP}");
+                print_help();
                 return Ok(());
             }
             _ if arg.starts_with('-') => bail!("Unknown option {arg}. Use --help"),

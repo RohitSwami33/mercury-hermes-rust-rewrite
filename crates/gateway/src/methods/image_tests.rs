@@ -363,3 +363,36 @@ async fn local_native_unstaged_draft_objects_submit_without_gateway_staging() {
     }
     gateway.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn stale_image_detach_keeps_the_persisted_snapshot() {
+    use base64::Engine as _;
+    let (_dir, gateway, sid, local) = started_session().await;
+    let shared = &gateway.shared;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(png(2, 3, 24));
+    let image = shared.dispatch("image.attach_bytes", &json!({
+        "session_id":sid,"content_base64":encoded,"filename":"pixel.png",
+    }), &local).await.unwrap();
+    let path = image["path"].as_str().unwrap();
+    let live = shared.session(&sid).await.unwrap();
+    let dir = live.dir.clone();
+    let generation = {
+        let mut view = lock(&live.view);
+        view.authority.route.generation += 1;
+        view.authority.persist(&live.writer, None).unwrap();
+        view.authority.route.generation
+    };
+    let stale = shared.dispatch("image.detach", &json!({
+        "session_id":sid, "path":path,
+    }), &local).await.unwrap_err();
+    assert_eq!(stale.data["reason"], "stale_route");
+    assert_eq!(stale.data["route_generation"], generation);
+    assert!(lock(&live.view).authority.staged.contains_key(path));
+    drop(live);
+    gateway.shutdown().await.unwrap();
+
+    let (_, saved) = mercury_engine::read_conversation(&dir).unwrap();
+    let reopened: Authority = serde_json::from_value(saved.unwrap()).unwrap();
+    assert_eq!(reopened.route.generation, generation);
+    assert_eq!(reopened.staged[path].name, "pixel.png");
+}
