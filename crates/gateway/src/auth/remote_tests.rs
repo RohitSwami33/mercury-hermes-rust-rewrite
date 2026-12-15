@@ -1,5 +1,6 @@
 use super::*;
 
+const SESSION_HEADER: &str = "x-hermes-session-token";
 const LOCAL_TOKEN: &str = "local-owner-token-0123456789abcdef";
 const DEPLOYMENT_TOKEN: &str = "deployment-token-0123456789abcdef";
 
@@ -155,7 +156,7 @@ fn multi_credential_guesses_count_against_the_token_throttle() {
     let auth = auth(true, Some(DEPLOYMENT_TOKEN));
     let mut headers = headers("192.168.1.10:6969", Some("guessed-token-0123456789abcdef"));
     headers.insert(
-        "x-hermes-session-token",
+        SESSION_HEADER,
         "dummy-second-credential".parse().unwrap(),
     );
     for _ in 0..LOGIN_ATTEMPT_LIMIT {
@@ -168,6 +169,107 @@ fn multi_credential_guesses_count_against_the_token_throttle() {
         status(auth.authorize(LOCAL_TOKEN, loopback(), &headers, remote_peer())),
         StatusCode::TOO_MANY_REQUESTS,
         "a dummy second credential must not make token guesses free"
+    );
+}
+
+#[test]
+fn local_owner_token_guesses_are_throttled_and_success_clears_them() {
+    let auth = auth(false, Some(DEPLOYMENT_TOKEN));
+    // A request that presents no credential is not a guess and never counts.
+    for _ in 0..LOGIN_ATTEMPT_LIMIT {
+        assert_eq!(
+            status(auth.authorize(
+                LOCAL_TOKEN,
+                loopback(),
+                &headers("127.0.0.1:6969", None),
+                loopback()
+            )),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert!(lock(&auth.sign_ins).token_attempts.is_empty());
+    let wrong = headers("127.0.0.1:6969", Some("guessed-token-0123456789abcdef"));
+    for _ in 0..LOGIN_ATTEMPT_LIMIT {
+        assert_eq!(
+            status(auth.authorize(LOCAL_TOKEN, loopback(), &wrong, loopback())),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(
+        status(auth.authorize(LOCAL_TOKEN, loopback(), &wrong, loopback())),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // A correct local token still authenticates and clears the counter, so a
+    // burst of guesses cannot lock the legitimate operator out.
+    let access = auth
+        .authorize(
+            LOCAL_TOKEN,
+            loopback(),
+            &headers("127.0.0.1:6969", Some(LOCAL_TOKEN)),
+            loopback(),
+        )
+        .expect("local owner token authenticates after failed guesses");
+    assert_eq!(access.audience, Audience::Local);
+    assert_eq!(
+        status(auth.authorize(LOCAL_TOKEN, loopback(), &wrong, loopback())),
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[test]
+fn local_multi_credential_guesses_count_against_the_token_throttle() {
+    let auth = auth(false, Some(DEPLOYMENT_TOKEN));
+    let mut headers = headers("127.0.0.1:6969", Some("guessed-token-0123456789abcdef"));
+    headers.insert(
+        SESSION_HEADER,
+        "dummy-second-credential".parse().unwrap(),
+    );
+    for _ in 0..LOGIN_ATTEMPT_LIMIT {
+        assert_eq!(
+            status(auth.authorize(LOCAL_TOKEN, loopback(), &headers, loopback())),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(
+        status(auth.authorize(LOCAL_TOKEN, loopback(), &headers, loopback())),
+        StatusCode::TOO_MANY_REQUESTS,
+        "a dummy second credential must not make local token guesses free"
+    );
+}
+
+#[test]
+fn expired_local_native_token_counts_once_against_the_token_throttle() {
+    let auth = auth(false, Some(DEPLOYMENT_TOKEN));
+    let session = "native-session-token-0123456789";
+    lock(&auth.sign_ins).native.insert(
+        session.into(),
+        LoginSession {
+            identity: Identity {
+                provider: "basic",
+                user: "fixture".into(),
+                label: "fixture".into(),
+                expires_at: unix_seconds(),
+                verified: None,
+                member: None,
+            },
+            audience: Audience::Local,
+            expires: Instant::now() - Duration::from_secs(1),
+            revoked: CancellationToken::new(),
+        },
+    );
+    assert_eq!(
+        status(auth.authorize(
+            LOCAL_TOKEN,
+            loopback(),
+            &headers("127.0.0.1:6969", Some(session)),
+            loopback()
+        )),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        lock(&auth.sign_ins).token_attempts.len(),
+        1,
+        "an expired loopback native token counts once at the final local failure"
     );
 }
 
@@ -289,35 +391,56 @@ fn dashboard_token_file_must_be_owner_only() {
 }
 
 #[test]
-fn remote_requests_accept_password_derived_sessions() {
-    let auth = auth(true, Some(DEPLOYMENT_TOKEN));
-    let session = "native-session-token-0123456789";
-    lock(&auth.sign_ins).native.insert(
-        session.into(),
-        LoginSession {
-            identity: Identity {
-                provider: "basic",
-                user: "fixture".into(),
-                label: "fixture".into(),
-                expires_at: unix_seconds() + 3_600,
-                verified: None,
-                member: None,
+fn native_sessions_require_authorization_with_or_without_a_deployment_token() {
+    for deployment in [None, Some(DEPLOYMENT_TOKEN)] {
+        let auth = auth(true, deployment);
+        let session = "native-session-token-0123456789";
+        lock(&auth.sign_ins).native.insert(
+            session.into(),
+            LoginSession {
+                identity: Identity {
+                    provider: "basic",
+                    user: "fixture".into(),
+                    label: "fixture".into(),
+                    expires_at: unix_seconds() + 3_600,
+                    verified: None,
+                    member: None,
+                },
+                audience: Audience::Remote,
+                expires: Instant::now() + Duration::from_secs(3_600),
+                revoked: CancellationToken::new(),
             },
-            audience: Audience::Remote,
-            expires: Instant::now() + Duration::from_secs(3_600),
-            revoked: CancellationToken::new(),
-        },
-    );
-    let access = auth
-        .authorize(
-            LOCAL_TOKEN,
-            loopback(),
-            &headers("192.168.1.10:6969", Some(session)),
-            remote_peer(),
-        )
-        .expect("password-derived session authenticates a remote peer");
-    assert_eq!(access.audience, Audience::Remote);
-    assert_eq!(access.identity.provider, "basic");
+        );
+        let access = auth
+            .authorize(
+                LOCAL_TOKEN,
+                loopback(),
+                &headers("192.168.1.10:6969", Some(session)),
+                remote_peer(),
+            )
+            .expect("password-derived session authenticates a remote peer");
+        assert_eq!(access.audience, Audience::Remote);
+        assert_eq!(access.identity.provider, "basic");
+
+        let mut custom = headers("192.168.1.10:6969", None);
+        custom.insert(SESSION_HEADER, session.parse().unwrap());
+        assert_eq!(
+            status(auth.authorize(LOCAL_TOKEN, loopback(), &custom, remote_peer())),
+            StatusCode::UNAUTHORIZED
+        );
+        custom.insert(header::AUTHORIZATION, "Basic Zm9vOmJhcg==".parse().unwrap());
+        assert_eq!(
+            status(auth.authorize(LOCAL_TOKEN, loopback(), &custom, remote_peer())),
+            StatusCode::UNAUTHORIZED
+        );
+        if let Some(token) = deployment {
+            custom.insert(SESSION_HEADER, token.parse().unwrap());
+            assert!(
+                auth.authorize(LOCAL_TOKEN, loopback(), &custom, remote_peer())
+                    .is_ok()
+            );
+        }
+    }
 }
 
 #[test]

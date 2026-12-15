@@ -5,7 +5,7 @@
 //! chat starts on five minutes too and moves to one hour from the turn that ends its first pause
 //! longer than five minutes. By then the five-minute entry has expired, so the marks never change
 //! on a warm prefix, and the move is kept for the rest of the chat.
-use crate::usage::Record;
+use crate::usage::{Record, Summary};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -35,18 +35,28 @@ impl Tier {
 
     /// The tier for the next request of a chat whose earlier requests are `earlier`.
     pub fn choose(setting: &str, machine_paced: bool, earlier: &[Record], now_ms: i64) -> Self {
+        let mut summary = Summary::default();
+        for row in earlier {
+            summary.include(row);
+        }
+        Self::from_summary(setting, machine_paced, &summary, now_ms)
+    }
+
+    pub(crate) fn from_summary(
+        setting: &str,
+        machine_paced: bool,
+        earlier: &Summary,
+        now_ms: i64,
+    ) -> Self {
         match setting {
             "5m" => Self::FiveMinutes,
             "1h" => Self::OneHour,
             _ if machine_paced => Self::FiveMinutes,
             _ => {
-                let upgraded = earlier
-                    .iter()
-                    .any(|record| record.cache_ttl == Some(Self::OneHour));
                 let paused = earlier
-                    .last()
-                    .is_some_and(|record| now_ms.saturating_sub(record.at_ms) > UPGRADE_AFTER_MS);
-                if upgraded || paused {
+                    .last_at_ms
+                    .is_some_and(|at| now_ms.saturating_sub(at) > UPGRADE_AFTER_MS);
+                if earlier.used_hour || paused {
                     Self::OneHour
                 } else {
                     Self::FiveMinutes

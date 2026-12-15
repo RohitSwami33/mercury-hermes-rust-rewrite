@@ -3,7 +3,7 @@
 //! Remote mode serves HTTPS and WSS directly; the gateway does not rely on a
 //! plaintext loopback listener behind a proxy.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use axum_server::tls_rustls::RustlsConfig;
 use std::path::{Path, PathBuf};
 
@@ -21,6 +21,7 @@ pub struct TlsConfig {
 fn check_key_permissions(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
+        use anyhow::ensure;
         use std::os::unix::fs::PermissionsExt;
         let metadata = std::fs::metadata(path)
             .with_context(|| format!("Could not read TLS key {}", path.display()))?;
@@ -75,7 +76,7 @@ mod tests {
         };
 
         std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let error = config(&tls).await.unwrap_err();
+        let error = config(&tls).await.err().expect("world-readable key is rejected");
         assert!(
             error.to_string().contains("must be private"),
             "{error}"
