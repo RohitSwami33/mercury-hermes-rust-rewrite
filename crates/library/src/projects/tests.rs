@@ -319,6 +319,15 @@ fn folder_paths_normalize_dotdot_and_only_primary_folders_must_exist() {
         added.folder_list()
     );
 
+    // Resolve the deepest existing ancestor even if the tail is missing.
+    #[cfg(unix)]
+    {
+        let link = temporary.path().join("linked");
+        std::os::unix::fs::symlink(&base, &link).unwrap();
+        let missing = link.join("offline/repo");
+        assert_eq!(library.resolve_folder_path(&missing).unwrap(), canonical_base.join("offline/repo"));
+    }
+
     // The same lexical folder cannot be made primary, and neither can a file.
     let primary_before = project.primary_path();
     assert!(library.add_folder(&project.id, &aliased, None, true).is_err());
