@@ -63,6 +63,8 @@ mod status_report;
 pub use status_report::capture_report_environment;
 mod socket_events;
 mod turn_control;
+mod client_hello;
+mod worker_executions;
 use authority::{Authority, Receipt};
 pub use host::GatewayHost;
 use shutdown_bound::{
@@ -129,6 +131,7 @@ pub const METHODS: &[&str] = &[
     "runtime.describe",
     "gateway.capabilities",
     "client.capabilities",
+    "client.hello",
     "session.create",
     "session.route",
     "session.handoff",
@@ -167,6 +170,7 @@ pub const METHODS: &[&str] = &[
     "session.steer",
     "session.redirect",
     "clarify.respond",
+    "request.answer",
     "session.control",
     "session.control.read",
     "catalog.session.set",
@@ -191,6 +195,7 @@ pub const METHODS: &[&str] = &[
     "delegation.cancel",
     "prompt.resolve_unknown",
     "prompt.resume_parked",
+    "prompt.resume_queue",
     "prompt.steer_queued",
     "file.attach",
     "shell.exec",
@@ -648,6 +653,7 @@ impl Gateway {
             gateway_tasks: tokio_util::task::TaskTracker::new(),
             scheduler: scheduler_store.clone(),
             scheduler_notify: tokio::sync::Notify::new(),
+            catalog_changed: tokio::sync::broadcast::channel(8).0,
             skill_curator: skill_curator::SkillCurator::new(),
             webhook_watches: Mutex::new(std::collections::HashSet::new()),
             webhook_coalescer: Mutex::new(webhooks::Coalescer::default()),
@@ -882,6 +888,9 @@ struct Shared {
     gateway_tasks: tokio_util::task::TaskTracker,
     scheduler: mercury_engine::cron::Store,
     scheduler_notify: tokio::sync::Notify,
+    /// Every connected client re-reads the model list when this profile's provider record is
+    /// replaced, so an open picker does not keep showing the previous owner's models.
+    catalog_changed: tokio::sync::broadcast::Sender<()>,
     skill_curator: skill_curator::SkillCurator,
     webhook_watches: Mutex<std::collections::HashSet<(String, String)>>,
     webhook_coalescer: Mutex<webhooks::Coalescer>,
@@ -1009,6 +1018,12 @@ struct Settings {
     /// project workspace, matching upstream's pinned session cwd.
     #[serde(default)]
     cwd_explicit: bool,
+    /// The client column width last recorded by `terminal.resize`.
+    /// Absent until a client names one. Recorded only: no server-side
+    /// renderer reads this value at this revision (host-terminal attach
+    /// uses its own per-request cols).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cols: Option<u16>,
     #[serde(default)]
     creation_key: Option<String>,
     #[serde(default)]
@@ -1956,7 +1971,9 @@ impl Shared {
         // receipt lives under. None is this gateway's routing label, so the
         // label check would refuse every cross-profile relay call before its
         // handler resolves the name (unknown names still answer 4092 there).
-        if !matches!(method, "bot_relay.deliver" | "bot_delivery.list" | "bot_relay.cancel" | "bot_relay.settle")
+        // `worker.*` likewise names its serving profile as a claim field;
+        // the handler answers `profile_mismatch` for a foreign profile.
+        if !matches!(method, "bot_relay.deliver" | "bot_delivery.list" | "bot_relay.cancel" | "bot_relay.settle" | "worker.register" | "worker.adopt" | "worker.persist")
             && (label.is_some_and(|p| p != self.profile_name && p != self.profile_id)
                 || [explicit, nested].into_iter().flatten().any(|p| p != self.profile_id))
         {
@@ -2000,6 +2017,7 @@ impl Shared {
             "client.capabilities" => Ok(
                 json!({"server_requests":[],"declines_not_shown":false,"canonical_clarify_batch":false}),
             ),
+            "client.hello" => self.client_hello(params, peer).await,
             "cron.chat" => {
                 if !peer.canonical { return Err(RpcError::unsupported("A native session is required")); }
                 let id = required_string(params, "job_id")?;
@@ -2115,6 +2133,7 @@ impl Shared {
             "prompt.submit" => self.submit(params, peer).await,
             "prompt.background" => self.submit_background_rpc(params, peer).await,
             "prompt.resume_parked" => self.resume_parked(params, peer).await,
+            "prompt.resume_queue" => self.resume_queue(params, peer).await,
             "prompt.resolve_unknown" => self.resolve_unknown(params, peer).await,
             "prompt.replace_queued" | "prompt.steer_queued" | "session.steer" | "session.redirect" | "clarify.respond" => {
                 self.native_turn_control(method, params, peer).await
@@ -2258,6 +2277,7 @@ impl Shared {
                 Ok(json!({"acknowledged":acknowledged}))
             }
             "approval.respond" => self.respond(params, peer).await,
+            "request.answer" => self.request_answer(params, peer).await,
             method if method.starts_with("messaging.") && !peer.local_native => {
                 Err(RpcError::new(4403, "permission_denied", "Messaging operations require the private profile client"))
             }
@@ -2814,7 +2834,7 @@ impl Shared {
             }
             let model = model.or_else(|| provider.endpoint.as_ref().map(|_| provider.config.model));
             let mut prepared = Settings {
-                source: source.into(), channel_route: None, model, model_endpoint: provider.endpoint, cwd, cwd_explicit: false, creation_key: key.clone(),
+                source: source.into(), channel_route: None, model, model_endpoint: provider.endpoint, cwd, cwd_explicit: false, cols: None, creation_key: key.clone(),
                 creation_fingerprint: Some(fingerprint.clone()), metadata_revision: 0,
                 execution_generation: 0, generation_options: options, memory_binding: None, governed_memory: None, shell_policy: None,
             };
@@ -5214,12 +5234,28 @@ impl Shared {
     fn provider_route(&self) -> NativeRoute {
         lock(&self.provider).route.clone()
     }
-    fn replace_provider(&self, config: Config, route: NativeRoute) -> (Config, NativeRoute) {
+    fn replace_provider(&self, config: Config, route: NativeRoute) -> (Config, NativeRoute, bool) {
         let mut state = lock(&self.provider);
+        // The model catalog belongs to the provider record, not to the selected model: writing
+        // the same endpoint, credential and route again (or only moving the selection) leaves
+        // the list every picker already holds valid.
+        let catalog_changed = state.source != provider::Source::Profile
+            || state.config.kind != config.kind
+            || state.config.base_url != config.base_url
+            || state.config.api_key != config.api_key
+            || state.config.cliproxyapi != config.cliproxyapi
+            || state.route != route;
         let old = std::mem::replace(&mut state.config, config);
         let old_route = std::mem::replace(&mut state.route, route);
         state.source = provider::Source::Profile;
-        (old, old_route)
+        (old, old_route, catalog_changed)
+    }
+
+    /// Announce that this profile's model catalog owner changed, so every connected client
+    /// re-reads the model list instead of keeping the replaced provider's models. The payload is
+    /// empty like the stock gateway's: the notification names nothing a client must trust.
+    pub(crate) fn announce_catalog_change(&self) {
+        let _ = self.catalog_changed.send(());
     }
 }
 
@@ -5395,6 +5431,7 @@ async fn serve_socket(shared: Arc<Shared>, socket: WebSocket, canonical: bool, t
     let writer_shared = Arc::clone(&shared);
     let writer_peer = peer.clone();
     let events = peer.events.clone();
+    let mut catalog_changed = shared.catalog_changed.subscribe();
     let writer = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(200));
         let mut observed = writer_peer.member.and_then(|actor| writer_shared.auth.teams.current(&actor).ok());
@@ -5434,6 +5471,19 @@ async fn serve_socket(shared: Arc<Shared>, socket: WebSocket, canonical: bool, t
                         &writer_shared, &mut sink, &writer_peer, &event, &writer_revoked,
                     ).await.is_err() {
                         break;
+                    }
+                }
+                // A replaced catalog is not session-scoped: every socket on this profile hears it,
+                // and a client on a backend that never sends it simply revalidates on open.
+                changed = catalog_changed.recv() => {
+                    if changed.is_ok() {
+                        let notice = json!({"jsonrpc":"2.0","method":"event","params":{
+                            "type":"model_catalog.changed","payload":{}}});
+                        if publish_socket_frame(
+                            &writer_shared, &mut sink, &writer_peer, notice.into(), &writer_revoked,
+                        ).await.is_err() {
+                            break;
+                        }
                     }
                 }
             }

@@ -5588,6 +5588,7 @@ dependencies = [
  "mercury-native-speech",
  "mercury-optimization-plugin",
  "mercury-warlock-tools",
+ "mutants",
  "process-wrap",
  "rcgen",
  "regex",

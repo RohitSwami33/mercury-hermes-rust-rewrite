@@ -349,7 +349,7 @@ impl Shared {
                 && params.get("request_id").is_none_or(|value| value.is_null()));
         if !peer.local_native
             && (changes || PRIVATE.contains(&method))
-            && !(peer.member.is_some() && matches!(method, "session.archive" | "session.delete" | "llm.oneshot"))
+            && !(peer.member.is_some() && matches!(method, "session.archive" | "session.delete" | "terminal.resize" | "llm.oneshot"))
         {
             return Err(RpcError::new(4403, "permission_denied", "This needs the private profile client"));
         }
@@ -428,7 +428,9 @@ impl Shared {
                 self.catalog_edit("catalog.session.delete", &json!({"session_id":id}), peer).await?;
                 Ok(json!({"deleted":id}))
             }
+            "session.undo" => self.session_undo(params, peer).await,
             "session.prune" => self.prune_sessions(params, peer).await,
+            "terminal.resize" => self.terminal_resize(params).await,
             "session.most_recent" => {
                 let sessions = blocking(move || library.sessions(None)).await?;
                 let latest = sessions.into_iter().filter(|s| !s.archived && s.bot.is_none() && peer.member.is_none_or(|actor| self.member_views_session(&actor, s))).max_by(|a, b| a.recency().cmp(b.recency()))
@@ -1065,6 +1067,7 @@ impl Shared {
                     Ok(json!({"text":text,"route":route}))
                 }
             }
+            "prompt.btw" => self.prompt_btw(params, peer).await,
             "cron.manage" => self.manage_cron(params).await,
             "inbox.list" => self.inbox_list(params).await,
             "inbox.read" => self.inbox_read(params).await,
@@ -1224,6 +1227,18 @@ impl Shared {
                 }
             }
             "i18n.languages" => Ok(json!({"languages":LANGUAGES.iter().map(|(id, name)| json!({"id":id,"endonym":name,"rtl":false,"source":"bundled","surfaces":["desktop"]})).collect::<Vec<_>>()})),
+            // Mercury supplies no pack or user-overlay catalog layer, so the
+            // merged layer is empty; an unknown id resolves to en with an
+            // empty layer, exactly as the contract describes.
+            "i18n.catalog" => {
+                required_string(params, "lang")?;
+                let surface = match params.get("surface") {
+                    None | Some(Value::Null) => "core",
+                    Some(value) => value.as_str().filter(|s| matches!(*s, "core" | "tui" | "desktop"))
+                        .ok_or_else(|| RpcError::invalid("surface must be core, tui, or desktop"))?,
+                };
+                Ok(json!({"lang":"en","surface":surface,"messages":{}}))
+            }
             "system.battery" => Ok(blocking(|| Ok(battery())).await?.unwrap_or_else(|| json!({"available":false}))),
             // Bot-relay doors: see the bot_relay helpers above for the subset
             // contract. None is PRIVATE-listed, so a canonical non-local peer
@@ -1359,6 +1374,9 @@ impl Shared {
                     None => Err(RpcError::new(4094, "not_found", format!("no delivery '{id}' on this gateway"))),
                 }
             }
+            "worker.register" => self.worker_register(params, peer).await,
+            "worker.adopt" => self.worker_adopt(params, peer).await,
+            "worker.persist" => self.worker_persist(params, peer).await,
             "bot_delivery.list" => {
                 let requested = optional_string(params, "profile")?.map(str::trim).filter(|value| !value.is_empty())
                     .unwrap_or("default").to_owned();
@@ -1721,6 +1739,9 @@ impl Shared {
             && !self.messaging.authorized_route(route).map_err(RpcError::internal)?
         {
             return Err(RpcError::invalid("Choose a route on this profile's messaging gateway"));
+        }
+        if action == "activate_import" {
+            return self.activate_import(params, deliver).await;
         }
         // A limit that was given but cannot be one is refused, never read as "no limit".
         let repeat = match &params["repeat"] {

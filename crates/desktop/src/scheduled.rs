@@ -51,6 +51,7 @@ pub enum Action {
     CatchUp(CatchUp),
     Pause(String),
     Resume(String),
+    ActivateLocal(String, u64),
     Trigger(String),
     Triggered(String, String, Result<TriggerResult, String>),
     OpenedRoutine(Result<String, String>),
@@ -567,6 +568,12 @@ impl Scheduled {
                         .map_err(|error| format!("{error:#}"))
                 });
             }
+            Action::ActivateLocal(id, revision) => {
+                return self.mutate(move |store| {
+                    store.activate_import_locally(&id, revision, Utc::now())
+                        .map(|_| ()).map_err(|error| format!("{error:#}"))
+                });
+            }
             Action::Delete(id) => self.delete = Some(id),
             Action::DeleteCancel => self.delete = None,
             Action::DeleteConfirm => {
@@ -923,14 +930,18 @@ impl Scheduled {
         let live = self.runs_for(&job.id).iter().find(|run| run.status.live());
         let run: Element<'_, Action> = match live {
             Some(run) => portal_text_button("\u{ead7}", tr("Stop"), Some(Action::Stop(run.id.clone())), false, dark),
+            None if job.import_review_pending() => portal_text_button("\u{eb2c}", tr("Activate locally"),
+                (!self.busy).then(|| Action::ActivateLocal(job.id.clone(), job.definition_revision)), true, dark),
             None => portal_text_button("\u{eb2c}", if job.enabled { tr("Run now") } else { tr("Run routine") }, (!self.busy).then(|| Action::Trigger(job.id.clone())), true, dark),
         };
         let toggle = if job.enabled { Action::Pause(job.id.clone()) } else { Action::Resume(job.id.clone()) };
-        let actions = row![run,
-            portal_icon_button(if job.enabled { "\u{ead1}" } else { "\u{eb2c}" }, (!self.busy).then_some(toggle), dark),
-            portal_icon_button("\u{ea73}", (!self.busy).then(|| Action::Edit(job.id.clone())), dark),
-            portal_icon_button("\u{ea81}", (!self.busy).then(|| Action::Delete(job.id.clone())), dark),
-        ].spacing(8).align_y(Alignment::Center);
+        let mut actions = row![run].spacing(8).align_y(Alignment::Center);
+        if !job.import_review_pending() {
+            actions = actions.push(portal_icon_button(if job.enabled { "\u{ead1}" } else { "\u{eb2c}" }, (!self.busy).then_some(toggle), dark));
+        }
+        let actions = actions
+            .push(portal_icon_button("\u{ea73}", (!self.busy).then(|| Action::Edit(job.id.clone())), dark))
+            .push(portal_icon_button("\u{ea81}", (!self.busy).then(|| Action::Delete(job.id.clone())), dark));
         let crumb = row![text(tr("Routines")).size(13).color(roles::ink(dark, 0.5)), text("\u{eab6}").font(iced::Font::with_name("codicon")).size(12).color(roles::ink(dark, 0.4)),
             text(super::profiles::current_name()).size(13).color(roles::ink(dark, 0.75))].spacing(6).align_y(Alignment::Center);
         column![crumb, container(row![container(title).width(Fill), actions].spacing(16).align_y(Alignment::Center))
@@ -958,8 +969,10 @@ impl Scheduled {
         let runs = self.runs_for(&job.id);
         let live = runs.iter().find(|run| run.status.live());
         let mut actions = row![
-            button(text(if job.enabled { tr("Pause") } else { tr("Resume") }).size(12))
-                .on_press_maybe((!self.busy).then(|| if job.enabled {
+            button(text(if job.import_review_pending() { tr("Activate locally") } else if job.enabled { tr("Pause") } else { tr("Resume") }).size(12))
+                .on_press_maybe((!self.busy).then(|| if job.import_review_pending() {
+                    Action::ActivateLocal(job.id.clone(), job.definition_revision)
+                } else if job.enabled {
                     Action::Pause(job.id.clone())
                 } else {
                     Action::Resume(job.id.clone())
@@ -979,6 +992,8 @@ impl Scheduled {
                     .on_press(Action::Stop(run.id.clone()))
                     .style(button::danger),
             )
+        } else if job.import_review_pending() {
+            actions
         } else {
             actions.push(
                 button(
@@ -1014,6 +1029,13 @@ impl Scheduled {
                     })
             ]
             .spacing(8)).push(actions);
+        }
+        if job.import_review_pending() {
+            detail = detail.push(text(crate::tr_format!(
+                "Review this imported prompt and its {} schedule. Activate locally uses this profile’s current model and keeps the result here. Choose an approved channel through the gateway for external delivery.",
+                "请审阅导入的提示词和按 {} 时区运行的计划。在本机激活后，将使用此配置的当前模型，并把结果保留在这里。如需对外发送，请通过网关选择已批准的频道。",
+                "請審閱匯入的提示詞和按 {} 時區執行的排程。在本機啟用後，將使用此設定檔的目前模型，並將結果保留在這裡。若要傳送到外部，請透過閘道選擇已核准的頻道。",
+                job.timezone())).size(13));
         }
         let mut detail = detail.extend([
             meta(tr("Frequency"), job.schedule.display()),
@@ -1268,6 +1290,9 @@ fn delivery_label(deliver: &str) -> &str {
 }
 
 #[cfg(test)]
+mod import_controls;
+
+#[cfg(test)]
 mod trigger_tests {
     use super::*;
     use mercury_engine::cron::Outcome;
@@ -1311,6 +1336,28 @@ mod trigger_tests {
 
     async fn refresh(scheduled: &mut Scheduled) {
         apply(scheduled, Action::Refresh).await;
+    }
+
+    #[tokio::test]
+    async fn activating_an_import_uses_the_reviewed_revision_and_local_profile_model() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open_gateway(directory.path()).unwrap();
+        let job = store.stage_import(Draft {
+            prompt: "Summarize".into(), model: Some("old".into()), provider: Some("prior".into()),
+            schedule: "every 30m".into(), ..Draft::default()
+        }, Utc::now()).unwrap();
+        let mut scheduled = Scheduled::new();
+        scheduled.profile = Some(directory.path().to_owned());
+        scheduled.store = Some(Store::open_view(directory.path()).unwrap());
+        refresh(&mut scheduled).await;
+        assert!(scheduled.jobs[0].import_review_pending());
+        let action = Action::ActivateLocal(job.id, job.definition_revision);
+        apply(&mut scheduled, action).await;
+        refresh(&mut scheduled).await;
+        let saved = &scheduled.jobs[0];
+        assert!(saved.enabled && saved.next_run_at.is_some());
+        assert_eq!(saved.deliver, "local");
+        assert!(saved.model.is_none() && saved.provider.is_none());
     }
 
     #[tokio::test]
