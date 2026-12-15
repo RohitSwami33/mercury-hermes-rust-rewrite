@@ -1140,23 +1140,32 @@ impl Mercury {
 
 #[cfg(test)]
 #[test]
-fn portal_composer_shows_the_saved_approval_mode_in_the_current_language() {
+fn portal_composer_shows_the_owners_approval_mode_in_the_current_language() {
     use crate::i18n::{Language, activate};
     use crate::interaction_tests::{click_label, isolated_ui_test};
 
     isolated_ui_test(|| {
         let (mut app, _) = Mercury::new();
+        app.current = None;
+        app.chat = crate::chat_view::View::default();
+        app.connections.config.mode = crate::connections::Mode::Local;
         for (language, mode, label) in [
             (Language::Simplified, "manual", "手动"),
             (Language::Traditional, "off", "關閉"),
             (Language::Simplified, "smart", "智能"),
-            (Language::Traditional, "unknown", "智慧"),
+            (Language::Traditional, "unknown", "未知"),
         ] {
             activate(Some(language));
             app.profile_settings.saved.approval_mode = mode.into();
             let composer = app.portal_composer(Space::new().into(), false, false);
             assert!(matches!(click_label(composer, label).as_slice(), [Message::Statusbar(statusbar::Action::Approval)]));
         }
+        // A disconnected gateway must not borrow the local draft's policy.
+        app.profile_settings.saved.approval_mode = "manual".into();
+        app.connections.config.mode = crate::connections::Mode::Remote;
+        let composer = app.portal_composer(Space::new().into(), false, false);
+        assert!(matches!(click_label(composer, "未知").as_slice(), [Message::Statusbar(statusbar::Action::Approval)]));
+        activate(None);
     });
 }
 
