@@ -300,38 +300,75 @@ fn checked_catalog_source(staging: &Path, entry: &CatalogEntry, pin: &PluginSour
 /// shallow fetch; without a bound a hung remote holds the caller forever.
 const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
-fn checkout_pinned(staging: &Path, repo: &str, sha: &str) -> Result<()> {
-    let git = |args: &[&str]| -> Result<Vec<u8>> {
-        let mut child = Command::new("git").args(["-c", "http.followRedirects=false"])
-            .args(args).current_dir(staging).env("GIT_TERMINAL_PROMPT", "0")
-            .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
-            .spawn().context("git is not available on this computer")?;
-        let deadline = std::time::Instant::now() + GIT_TIMEOUT;
-        let status = loop {
-            match child.try_wait().context("git is not available on this computer")? {
-                Some(status) => break status,
-                None if std::time::Instant::now() >= deadline => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    bail!("git {} timed out after {} seconds", args.first().unwrap_or(&""), GIT_TIMEOUT.as_secs());
-                }
-                None => std::thread::sleep(std::time::Duration::from_millis(25)),
+const GIT_OUTPUT_BYTES: usize = 8192;
+
+/// Continuously drain even after the retained prefix has reached its cap.
+fn drain_git_pipe(mut pipe: impl std::io::Read) -> std::io::Result<(Vec<u8>, bool)> {
+    use std::io::Read as _;
+    let mut retained = Vec::with_capacity(GIT_OUTPUT_BYTES);
+    pipe.by_ref()
+        .take(GIT_OUTPUT_BYTES as u64)
+        .read_to_end(&mut retained)?;
+    let discarded = std::io::copy(&mut pipe, &mut std::io::sink())?;
+    Ok((retained, discarded != 0))
+}
+
+fn git_pipe_reader(
+    pipe: impl std::io::Read + Send + 'static,
+) -> std::sync::mpsc::Receiver<std::io::Result<(Vec<u8>, bool)>> {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = sender.send(drain_git_pipe(pipe));
+    });
+    receiver
+}
+
+fn git_output(
+    command: &mut Command,
+    label: &str,
+    timeout: std::time::Duration,
+) -> Result<Vec<u8>> {
+    let mut child = command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("git is not available on this computer")?;
+    let stdout = git_pipe_reader(child.stdout.take().expect("piped git stdout"));
+    let stderr = git_pipe_reader(child.stderr.take().expect("piped git stderr"));
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
             }
-        };
-        use std::io::Read as _;
-        let mut stdout = Vec::new();
-        if let Some(mut pipe) = child.stdout.take() {
-            let _ = pipe.read_to_end(&mut stdout);
+            status => {
+                let _ = child.kill();
+                let _ = child.wait();
+                status.context("Could not wait for git")?;
+                bail!("git {label} timed out");
+            }
         }
-        let mut stderr = Vec::new();
-        if let Some(mut pipe) = child.stderr.take() {
-            let _ = pipe.read_to_end(&mut stderr);
-        }
-        let stderr_text = String::from_utf8_lossy(&stderr);
-        let stderr_text = stderr_text.trim();
-        let stderr_text: String = stderr_text.chars().take(500).collect();
-        ensure!(status.success(), "git {} failed: {}", args.first().unwrap_or(&""), stderr_text);
-        Ok(stdout)
+    };
+    let (stderr, _) = stderr.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+        .context("Could not finish reading git stderr")??;
+    let stderr_text: String = String::from_utf8_lossy(&stderr).trim().chars().take(500).collect();
+    ensure!(status.success(), "git {label} failed: {stderr_text}");
+
+    let (stdout, truncated) = stdout.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+        .context("Could not finish reading git stdout")??;
+    ensure!(!truncated, "git {label} returned too much output");
+    Ok(stdout)
+}
+
+fn checkout_pinned(staging: &Path, repo: &str, sha: &str) -> Result<()> {
+    let git = |args: &[&str]| {
+        git_output(
+            Command::new("git").args(["-c", "http.followRedirects=false"])
+                .args(args).current_dir(staging).env("GIT_TERMINAL_PROMPT", "0"),
+            args.first().copied().unwrap_or_default(),
+            GIT_TIMEOUT,
+        )
     };
     git(&["init", "-q"])?;
     let destination = git(&["ls-remote", "--get-url", "--", repo])?;

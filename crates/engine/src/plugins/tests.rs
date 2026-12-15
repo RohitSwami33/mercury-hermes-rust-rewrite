@@ -646,3 +646,26 @@ fn live_install_of_a_catalog_agent_plugin() {
     uninstall(root.path(), "aave-mcp").unwrap();
     assert!(installed(root.path()).unwrap().is_empty() && !root.path().join("plugins/aave-mcp").exists());
 }
+
+#[test]
+fn git_runner_drains_a_full_diagnostic_pipe_before_process_exit() {
+    use std::io::Write as _;
+    use std::time::Duration;
+
+    const CHILD: &str = "MERCURY_TEST_PLUGIN_GIT_NOISY_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        std::io::stderr().write_all(&[b'x'; 256 * 1024]).unwrap();
+        println!("finished draining");
+        return;
+    }
+    let mut fixture = Command::new(std::env::current_exe().unwrap());
+    fixture.args([
+        "--exact", "plugins::tests::git_runner_drains_a_full_diagnostic_pipe_before_process_exit",
+        "--nocapture",
+    ]).env(CHILD, "1");
+    let output = git_output(&mut fixture, "fixture", Duration::from_secs(8)).unwrap();
+    assert!(String::from_utf8_lossy(&output).contains("finished draining"));
+    let (retained, truncated) = drain_git_pipe(&[b'x'; GIT_OUTPUT_BYTES + 1][..]).unwrap();
+    assert_eq!(retained.len(), GIT_OUTPUT_BYTES);
+    assert!(truncated);
+}
