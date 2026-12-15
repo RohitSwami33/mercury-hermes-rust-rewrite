@@ -17,6 +17,7 @@ Run the app using [the platform instructions](../README.md#build-from-source). T
 | Active account and model | Choose an account in **Settings → Providers → Accounts** and the model in the chat picker. For a headless owner, the [gateway startup reference](../crates/gateway/README.md#run) documents `MERCURY_BASE_URL`, `MERCURY_MODEL`, `MERCURY_API_KEY`, and `--token-file`. |
 | Profile root | Gateway `--data-dir` selects a catalog. `MERCURY_DATA_DIR` overrides [the default data directory](../crates/engine/src/history.rs) for a test process. Share neither the gateway token nor account keys in a bug report. |
 | Local chat data | [Storage and concurrency](../crates/library/README.md#storage-and-concurrency) shows `mercury.db`, session attachments and draft files, and how older JSON files migrate. |
+| Local chat storage | Open **Settings → Backup** and choose **Measure**. The size breakdown covers this profile on this device. Use **Refresh** after a large import. The report includes the size of staged web uploads eligible for cleanup on the next web upload. Measuring never deletes files. |
 | Backups | The desktop [backup screen](../crates/desktop/src/backup.rs) previews native backups before restoring them through [the library](../crates/library/src/native_backup.rs). A restored chat keeps each message's original send time, including across a later backup and restore. |
 
 ## Upgrade an existing installation
@@ -85,6 +86,10 @@ Under the same `mcp_server_settings` entry for the profile's MCP server, `tools`
 ```
 
 A filtered tool is left out of the next turn's tool list, and a call to it fails as an unknown tool. Changing the filter during a turn invalidates the old connection for subsequent tool calls.
+
+### MCP OAuth connections
+
+MCP OAuth discovery, registration, token exchange, and refresh connect directly to public HTTPS endpoints. They do not use HTTP proxies or follow redirects. For local development, configure a loopback MCP URL to use loopback OAuth endpoints. A public grant cannot refresh through loopback.
 
 ### MCP resources and prompts
 

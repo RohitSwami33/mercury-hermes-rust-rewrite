@@ -45,7 +45,17 @@ pub(super) const METHODS: &[&str] = &[
     "inbox.read",
     "insights.get",
     "llm.oneshot",
+    "mcp.catalog",
+    "mcp.servers.add",
     "mcp.servers.list",
+    "mcp.servers.oauth.callback",
+    "mcp.servers.oauth.cancel",
+    "mcp.servers.oauth.poll",
+    "mcp.servers.oauth.start",
+    "mcp.servers.remove",
+    "mcp.servers.set_api_key",
+    "mcp.servers.status",
+    "mcp.servers.test",
     "model.options",
     "onboarding.state",
     "plugins.list",
@@ -111,6 +121,14 @@ pub(super) const METHODS: &[&str] = &[
 
 /// Methods reserved for the private profile client.
 const PRIVATE: &[&str] = &[
+    "mcp.servers.add",
+    "mcp.servers.oauth.callback",
+    "mcp.servers.oauth.cancel",
+    "mcp.servers.oauth.poll",
+    "mcp.servers.oauth.start",
+    "mcp.servers.remove",
+    "mcp.servers.set_api_key",
+    "mcp.servers.test",
     "session.search.rebuild",
     "profiles.configure", "profiles.create", "profiles.set_asset", "projects.archive", "projects.create", "projects.delete", "projects.set_active", "projects.update", "rollback.restore", "spawn_tree.save",
     "session.archive", "session.context.refresh", "session.delete", "session.prune", "llm.oneshot", "complete.path", "rollback.diff", "config.set", "tools.configure",
@@ -1321,6 +1339,8 @@ fn unlink_profile_assets(dir: &Path, asset: &str) -> Result<usize> {
 
 mod connectors;
 mod dispatch;
+mod mcp;
+mod external_routine;
 
 /// One `cron.manage` list row, shared with the native cron methods.
 fn cron_job_row(job: &cron::Job) -> Value {

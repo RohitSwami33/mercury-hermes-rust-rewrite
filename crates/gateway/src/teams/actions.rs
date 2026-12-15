@@ -217,7 +217,12 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "tools.list" | "tools.show" | "toolsets.list" => on(Profile, &["discover_tools"]),
         "tools.configure" => on(Profile, &["configure_tools"]),
         "plugins.list" => on(Profile, &["discover_plugins"]),
-        "mcp.servers.list" => on(Profile, &["discover_mcp_servers"]),
+        "mcp.catalog" | "mcp.servers.list" | "mcp.servers.status" | "mcp.servers.test" => {
+            on(Profile, &["discover_mcp_servers"])
+        }
+        "mcp.servers.add" | "mcp.servers.remove" | "mcp.servers.set_api_key"
+        | "mcp.servers.oauth.start" | "mcp.servers.oauth.poll" | "mcp.servers.oauth.callback"
+        | "mcp.servers.oauth.cancel" => on(UnscopedProfile, &[]),
         "memory.providers" => on(Profile, &["discover_memory_providers"]),
         "reload.env" => on(Profile, &["reload_env"]),
         "reload.mcp" => on(Profile, &["reload_mcp"]),
@@ -234,7 +239,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
                 Some("pause") => on(Routine, &["pause_routine", "view_routines"]),
                 Some("resume") => on(Routine, &["resume_routine", "view_routines"]),
                 Some("remove" | "delete") => on(Routine, &["delete_routine", "view_routines"]),
-                Some("run") => on(Routine, &["run_routine", "view_routines"]),
+                Some("run" | "arm" | "fire") => on(Routine, &["run_routine", "view_routines"]),
                 _ => return Err(UnknownAction),
             },
         },

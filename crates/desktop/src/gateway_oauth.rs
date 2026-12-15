@@ -3,6 +3,7 @@
 //! with a loopback redirect to the gateway's `/auth/native/authorize`, the code
 //! exchanged at `/auth/native/token`, refreshed at `/auth/native/refresh`. The
 //! access token is the bearer for `/api/auth/ws-ticket`.
+use crate::i18n::tr;
 use super::credential_files;
 use mercury_engine::{mcp_oauth::{random, s256, wait_for_code}, secret};
 use serde_json::{Value, json};
@@ -24,8 +25,8 @@ impl ReadError {
     fn message(self) -> String {
         match self {
             Self::File(error) => error.to_string(),
-            Self::Unreadable(error) => format!(
-                "Saved gateway sign-ins could not be read. {error}. Unlock your system's keychain and restart Mercury, or reset the saved sign-ins in Settings › Gateways if the key is lost."
+            Self::Unreadable(error) => crate::tr_format!(
+                "Saved gateway sign-ins could not be read. {error}. Unlock your system's keychain and restart Mercury, or reset the saved sign-ins in Settings › Gateways if the key is lost.", "无法读取已保存的网关登录信息。{error}。请解锁系统钥匙串并重启 Mercury。如已丢失密钥，请在“设置 › 网关”中重置已保存的登录信息。", "無法讀取已儲存的閘道登入資訊。{error}。請解鎖系統鑰匙圈並重新啟動 Mercury。如已丟失金鑰，請在「設定 › 閘道」中重設已儲存的登入資訊。"
             ),
         }
     }
@@ -38,11 +39,11 @@ fn read(root: &Path) -> Result<SignIns, ReadError> {
         Err(error) => return Err(ReadError::File(error)),
     };
     let text = std::str::from_utf8(&bytes)
-        .map_err(|_| ReadError::Unreadable("The sign-in file is damaged".into()))?;
+        .map_err(|_| ReadError::Unreadable(tr("The sign-in file is damaged").into()))?;
     let decoded = secret::unseal(text.trim())
         .map_err(|error| ReadError::Unreadable(format!("{error:#}")))?;
     serde_json::from_str(&decoded)
-        .map_err(|_| ReadError::Unreadable("The sign-in file is damaged".into()))
+        .map_err(|_| ReadError::Unreadable(tr("The sign-in file is damaged").into()))
 }
 
 fn write(root: &Path, all: &SignIns) -> Result<(), String> {
@@ -79,10 +80,10 @@ pub(super) async fn sign_out(root: &Path, base: &str) -> Result<(), String> {
     let _refresh_lock = tokio::task::spawn_blocking(move || credential_files::lock_for(&refresh_path, Duration::from_secs(20))).await.map_err(|e| e.to_string())??;
     let tokens = stored_tokens(root, &base)?;
     if tokens["mercury"].as_bool() == Some(true) {
-        let refresh = tokens["refresh_token"].as_str().filter(|s| !s.is_empty()).ok_or("No refresh token to revoke.")?;
+        let refresh = tokens["refresh_token"].as_str().filter(|s| !s.is_empty()).ok_or(tr("No refresh token to revoke."))?;
         let response = client()?.post(format!("{base}/auth/mercury/revoke"))
             .json(&json!({"refresh_token": refresh})).send().await.map_err(|e| e.to_string())?;
-        if !response.status().is_success() { return Err(format!("Could not revoke the gateway session ({}).", response.status())); }
+        if !response.status().is_success() { return Err(crate::tr_format!("Could not revoke the gateway session ({}).", "无法撤销网关会话（{}）。", "無法撤銷閘道工作階段（{}）。", response.status())); }
     }
     // Do not erase a newer sign-in that arrived while revocation was in flight.
     finish_refresh(root, &base, &tokens, None)
@@ -94,15 +95,15 @@ pub(super) fn reset_unreadable(root: &Path) -> Result<(), String> {
     match read(root) {
         Err(ReadError::Unreadable(_)) => credential_files::remove(&path),
         Err(error) => Err(error.message()),
-        Ok(_) => Err("Saved gateway sign-ins can be read now. Sign out of one gateway at a time.".into()),
+        Ok(_) => Err(tr("Saved gateway sign-ins can be read now. Sign out of one gateway at a time.").into()),
     }
 }
 
 /// Whether the gateway offers the native PKCE flow (`/api/status` → auth_flows).
 pub(super) async fn flows(base: &str) -> Result<Value, String> {
     let response = client()?.get(format!("{}/api/status", key(base))).send().await
-        .map_err(|_| "The gateway is not answering. A Hermes Cloud agent may be waking up — try again in a minute.".to_owned())?;
-    if !response.status().is_success() { return Err(format!("Could not discover gateway sign-in ({}).", response.status())); }
+        .map_err(|_| tr("The gateway is not answering. A Hermes Cloud agent may be waking up — try again in a minute.").to_owned())?;
+    if !response.status().is_success() { return Err(crate::tr_format!("Could not discover gateway sign-in ({}).", "无法发现网关登录方式（{}）。", "無法發現閘道登入方式（{}）。", response.status())); }
     response.json::<Value>().await.map_err(|e| e.to_string())
 }
 
@@ -118,8 +119,8 @@ pub(super) async fn mercury_sign_in(root: PathBuf, base: String, local_token: Op
 async fn mercury_sign_in_with(root: PathBuf, base: String, local_token: Option<String>, enroll: bool, open: impl Fn(&str) -> Result<(), String>) -> Result<(), String> {
     read(&root).map_err(ReadError::message)?;
     let base = key(&base);
-    let url = reqwest::Url::parse(&base).map_err(|_| "Invalid gateway URL".to_owned())?;
-    if url.scheme() != "https" && !matches!(url.host_str(), Some("127.0.0.1" | "localhost")) { return Err("Gateway sign-in needs an HTTPS address.".into()); }
+    let url = reqwest::Url::parse(&base).map_err(|_| tr("Invalid gateway URL").to_owned())?;
+    if url.scheme() != "https" && !matches!(url.host_str(), Some("127.0.0.1" | "localhost")) { return Err(tr("Gateway sign-in needs an HTTPS address.").into()); }
     let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     let redirect = format!("http://127.0.0.1:{}/callback", listener.local_addr().map_err(|e| e.to_string())?.port());
     let (verifier, state) = (random(32), random(32));
@@ -127,12 +128,12 @@ async fn mercury_sign_in_with(root: PathBuf, base: String, local_token: Option<S
         .json(&json!({"redirect_uri": redirect, "state": state, "code_challenge": s256(&verifier), "enroll_owner": enroll}));
     if let Some(token) = &local_token { start = start.bearer_auth(token); }
     let response = start.send().await.map_err(|e| e.to_string())?;
-    if !response.status().is_success() { return Err(format!("Could not start Mercury sign-in ({}).", response.status())); }
+    if !response.status().is_success() { return Err(crate::tr_format!("Could not start Mercury sign-in ({}).", "无法启动 Mercury 登录（{}）。", "無法啟動 Mercury 登入（{}）。", response.status())); }
     let body: Value = response.json().await.map_err(|e| e.to_string())?;
-    let request = body["request"].as_str().filter(|s| !s.is_empty()).ok_or("Missing sign-in request.")?.to_owned();
-    let authorization_url = body["authorization_url"].as_str().ok_or("Missing authorization URL.")?;
-    let provider_url = reqwest::Url::parse(authorization_url).map_err(|_| "Invalid authorization URL.")?;
-    if provider_url.scheme() != "https" { return Err("Authorization URL must use HTTPS.".into()); }
+    let request = body["request"].as_str().filter(|s| !s.is_empty()).ok_or(tr("Missing sign-in request."))?.to_owned();
+    let authorization_url = body["authorization_url"].as_str().ok_or(tr("Missing authorization URL."))?;
+    let provider_url = reqwest::Url::parse(authorization_url).map_err(|_| tr("Invalid authorization URL."))?;
+    if provider_url.scheme() != "https" { return Err(tr("Authorization URL must use HTTPS.").into()); }
     open(authorization_url)?;
     let expected = state.clone();
     let code = tokio::task::spawn_blocking(move || wait_for_code(listener, &expected)).await.map_err(|e| e.to_string())?.map_err(|e| format!("{e:#}"))?;
@@ -145,10 +146,10 @@ async fn mercury_sign_in_with(root: PathBuf, base: String, local_token: Option<S
             && let Some(request)=body["team_request"].as_str().filter(|s| !s.is_empty() && s.len()<=256 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')) {
             return Err(format!("TEAM_REQUEST:{request}"));
         }
-        return Err(format!("The gateway refused the sign-in code ({status})."));
+        return Err(crate::tr_format!("The gateway refused the sign-in code ({status}).", "网关拒绝了登录验证码（{status}）。", "閘道拒絕了登入驗證碼（{status}）。"));
     }
     let mut tokens = parse(&response.json::<Value>().await.map_err(|e| e.to_string())?)?;
-    if tokens["provider"] != "google" || tokens["refresh_token"].as_str().is_none_or(str::is_empty) { return Err("Invalid Mercury token response.".into()); }
+    if tokens["provider"] != "google" || tokens["refresh_token"].as_str().is_none_or(str::is_empty) { return Err(tr("Invalid Mercury token response.").into()); }
     tokens["mercury"] = json!(true);
     tokens["view_binding"] = json!(uuid::Uuid::new_v4().to_string());
     secret::prepare(&root);
@@ -161,14 +162,14 @@ async fn mercury_sign_in_with(root: PathBuf, base: String, local_token: Option<S
 pub(super) async fn approve_handoff(root: &Path, base: &str, request: &str) -> Result<(), String> {
     let base = key(base);
     let tokens = read(root).map_err(ReadError::message)?.remove(&base)
-        .ok_or_else(|| format!("No saved sign-in for {base}. Sign in to that gateway with your browser, then paste the link again."))?;
+        .ok_or_else(|| crate::tr_format!("No saved sign-in for {base}. Sign in to that gateway with your browser, then paste the link again.", "没有保存 {base} 的登录信息。请在浏览器中登录该网关，然后重新粘贴链接。", "沒有儲存 {base} 的登入資訊。請在瀏覽器中登入該閘道，然後重新貼上連結。"))?;
     if tokens["mercury"] != true || tokens["provider"] != "google" {
-        return Err(format!("Sign in to {base} with Google, then paste the link again."));
+        return Err(crate::tr_format!("Sign in to {base} with Google, then paste the link again.", "请使用 Google 登录 {base}，然后重新粘贴链接。", "請使用 Google 登入 {base}，然後重新貼上連結。"));
     }
     let token = access_token(root, &base).await?;
     let response = client()?.post(format!("{base}/auth/mercury/handoff/approve"))
         .bearer_auth(token).json(&json!({"request": request})).send().await.map_err(|e| e.to_string())?;
-    if !response.status().is_success() { return Err(format!("Could not approve browser sign-in ({}).", response.status())); }
+    if !response.status().is_success() { return Err(crate::tr_format!("Could not approve browser sign-in ({}).", "无法批准浏览器登录（{}）。", "無法核准瀏覽器登入（{}）。", response.status())); }
     Ok(())
 }
 
@@ -177,8 +178,8 @@ pub(super) async fn sign_in(root: PathBuf, base: String) -> Result<(), String> {
 async fn sign_in_with(root: PathBuf, base: String, open: impl Fn(&str) -> Result<(), String>) -> Result<(), String> {
     read(&root).map_err(ReadError::message)?;
     let base = key(&base);
-    let url = reqwest::Url::parse(&base).map_err(|_| "Invalid gateway URL".to_owned())?;
-    if url.scheme() != "https" && !matches!(url.host_str(), Some("127.0.0.1" | "localhost")) { return Err("Gateway sign-in needs an HTTPS address.".into()); }
+    let url = reqwest::Url::parse(&base).map_err(|_| tr("Invalid gateway URL").to_owned())?;
+    if url.scheme() != "https" && !matches!(url.host_str(), Some("127.0.0.1" | "localhost")) { return Err(tr("Gateway sign-in needs an HTTPS address.").into()); }
     let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     let redirect = format!("http://127.0.0.1:{}/callback", listener.local_addr().map_err(|e| e.to_string())?.port());
     let (verifier, state) = (random(32), random(16));
@@ -187,8 +188,8 @@ async fn sign_in_with(root: PathBuf, base: String, open: impl Fn(&str) -> Result
     open(authorize.as_str())?;
     let expected = state.clone();
     let code = tokio::task::spawn_blocking(move || wait_for_code(listener, &expected)).await.map_err(|e| e.to_string())?.map_err(|e| format!("{e:#}"))?;
-    let response = client()?.post(format!("{base}/auth/native/token")).json(&json!({"code": code, "code_verifier": verifier})).send().await.map_err(|e| format!("Could not reach {base}: {e}"))?;
-    if !response.status().is_success() { return Err(format!("{base} refused the sign-in code ({}).", response.status())); }
+    let response = client()?.post(format!("{base}/auth/native/token")).json(&json!({"code": code, "code_verifier": verifier})).send().await.map_err(|e| crate::tr_format!("Could not reach {base}: {e}", "无法连接到 {base}：{e}", "無法連線到 {base}：{e}"))?;
+    if !response.status().is_success() { return Err(crate::tr_format!("{base} refused the sign-in code ({}).", "{base} 拒绝了登录验证码（{}）。", "{base} 拒絕了登入驗證碼（{}）。", response.status())); }
     let body: Value = response.json().await.map_err(|e| e.to_string())?;
     let mut tokens = parse(&body)?;
     tokens["view_binding"] = json!(uuid::Uuid::new_v4().to_string());
@@ -199,14 +200,14 @@ async fn sign_in_with(root: PathBuf, base: String, open: impl Fn(&str) -> Result
     write(&root, &all)
 }
 fn parse(body: &Value) -> Result<Value, String> {
-    let access = body["access_token"].as_str().filter(|a| !a.is_empty()).ok_or("The gateway's token response has no access token.")?;
+    let access = body["access_token"].as_str().filter(|a| !a.is_empty()).ok_or(tr("The gateway's token response has no access token."))?;
     Ok(json!({"access_token": access, "refresh_token": body["refresh_token"].as_str().unwrap_or_default(), "expires_at": body["expires_at"].as_f64().map(|f| f as i64).unwrap_or(0),
         "provider": body["provider"].as_str().unwrap_or_default()}))
 }
 
 fn stored_tokens(root: &Path, base: &str) -> Result<Value, String> {
     read(root).map_err(ReadError::message)?.remove(base)
-        .ok_or_else(|| "Sign in to this gateway in Settings › Gateways.".into())
+        .ok_or_else(|| tr("Sign in to this gateway in Settings › Gateways.").into())
 }
 
 /// A non-secret, per-sign-in cache namespace. Old sign-ins are upgraded in place.
@@ -215,7 +216,7 @@ pub(super) fn view_identity(root: &Path, base: &str) -> Result<(String, bool), S
     secret::prepare(root);
     let _lock = credential_files::lock(&store(root))?;
     let mut all = read(root).map_err(ReadError::message)?;
-    let tokens = all.get_mut(&base).ok_or("Sign in to this gateway in Settings › Gateways.")?;
+    let tokens = all.get_mut(&base).ok_or(tr("Sign in to this gateway in Settings › Gateways."))?;
     // Native PKCE sign-ins, including those saved before Cloud profiles were supported,
     // use the stock protocol. Mercury's Google sign-ins already carry their own marker.
     let stock = tokens["mercury"] != true;
@@ -253,7 +254,7 @@ fn needs_refresh(tokens: &Value) -> bool {
 }
 
 fn get_access(tokens: &Value) -> Result<String, String> {
-    tokens["access_token"].as_str().map(str::to_owned).ok_or_else(|| "No access token".into())
+    tokens["access_token"].as_str().map(str::to_owned).ok_or_else(|| tr("No access token").into())
 }
 
 fn finish_refresh(root: &Path, base: &str, previous: &Value, fresh: Option<Value>) -> Result<(), String> {
@@ -261,7 +262,7 @@ fn finish_refresh(root: &Path, base: &str, previous: &Value, fresh: Option<Value
     let _lock = credential_files::lock(&store(root))?;
     let mut all = read(root).map_err(ReadError::message)?;
     if all.get(base) != Some(previous) {
-        return Err("The gateway sign-in changed while refreshing. Try connecting again.".into());
+        return Err(tr("The gateway sign-in changed while refreshing. Try connecting again.").into());
     }
     if let Some(tokens) = fresh {
         all.insert(base.to_owned(), tokens);
@@ -301,7 +302,7 @@ async fn access_token_inner(root: &Path, base: &str, rejected: Option<&str>) -> 
         finish_refresh(root, &base, &tokens, None)?;
         return Err(EXPIRED.into());
     }
-    if !response.status().is_success() { return Err(format!("Could not renew the gateway session ({}).", response.status())); }
+    if !response.status().is_success() { return Err(crate::tr_format!("Could not renew the gateway session ({}).", "无法续期网关会话（{}）。", "無法續期閘道工作階段（{}）。", response.status())); }
     let mut fresh = parse(&response.json::<Value>().await.map_err(|e| e.to_string())?)?;
     if fresh["refresh_token"].as_str().is_some_and(str::is_empty) { fresh["refresh_token"] = tokens["refresh_token"].clone(); }
     if tokens["mercury"] == true { fresh["mercury"] = json!(true); }

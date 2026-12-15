@@ -463,10 +463,9 @@ impl Shared {
                     let calls = history.turns.iter().flat_map(|turn| &turn.entries).filter(|entry| matches!(entry, Entry::Assistant { .. })).count();
                     let compressions = history.active_summary().map_or(0, |summary| summary.compressions.max(1));
                     let dir = session.dir.clone();
-                    let records = blocking(move || mercury_engine::usage::read(&dir)).await?;
-                    let mut usage = usage_fields(model, &mercury_engine::usage::total(&records));
-                    // The lifetime the latest marked request asked for; later requests start from it.
-                    if let Some(tier) = records.iter().rev().find_map(|record| record.cache_ttl) {
+                    let summary = blocking(move || mercury_engine::usage::summary(&dir)).await?;
+                    let mut usage = usage_fields(model, &summary.total);
+                    if let Some(tier) = summary.latest_mark {
                         usage["cache_ttl"] = json!(tier);
                     }
                     for (key, value) in [("calls", json!(calls)), ("compressions", json!(compressions)), ("context_used", json!(used)),
@@ -630,7 +629,7 @@ impl Shared {
                             // tools.configure; a server this profile does not have applies nothing.
                             let mut known: std::collections::BTreeSet<String> = plugin_records(&home)?.iter()
                                 .flat_map(|(plugin, _)| plugin.servers.iter().filter(|kind| *kind != "python").cloned()).collect();
-                            if mercury_engine::connector::summary(&home)?.url != "" { known.insert("mcp".to_owned()); }
+                            for server in mercury_engine::connector::servers(&home)? { known.insert(server.name); }
                             ensure!(wanted.iter().all(|name| known.contains(name)), "Unknown MCP server");
                             let mut changes = serde_json::Map::new();
                             changes.insert("mcp_tools".to_owned(), json!(!wanted.is_empty()));
@@ -808,8 +807,8 @@ impl Shared {
                             .flat_map(|(plugin, _)| plugin.servers.iter().filter(|kind| *kind != "python"))
                             .cloned().collect();
                         let root = library.root().to_owned();
-                        if blocking(move || mercury_engine::connector::summary(&root)).await?.url != "" {
-                            servers.insert("mcp".to_owned());
+                        for server in blocking(move || mercury_engine::connector::servers(&root)).await? {
+                            servers.insert(server.name);
                         }
                         servers
                     } else { std::collections::BTreeSet::new() };
@@ -874,13 +873,34 @@ impl Shared {
                     .filter(|(plugin, status)| plugin.enabled && status.state == plugins::ProvenanceState::Trusted)
                     .flat_map(|(plugin, _)| plugin.servers.iter()).filter(|kind| *kind != "python").collect::<Vec<_>>()}))
             }
+            "mcp.catalog" => Ok(mcp::catalog()),
+            "mcp.servers.add" => {
+                let root = library.root().to_owned();
+                mcp::add(root, params).await
+            }
+            "mcp.servers.remove" => {
+                let root = library.root().to_owned();
+                mcp::remove(root, params).await
+            }
+            "mcp.servers.set_api_key" => {
+                let root = library.root().to_owned();
+                mcp::set_api_key(root, params).await
+            }
+            "mcp.servers.oauth.start" => {
+                let root = library.root().to_owned();
+                mcp::oauth_start(self.mcp_oauth_flows.clone(), root, params).await
+            }
+            "mcp.servers.oauth.poll" => mcp::oauth_poll(self.mcp_oauth_flows.clone(), params).await,
+            "mcp.servers.oauth.callback" => {
+                let root = library.root().to_owned();
+                mcp::oauth_callback(self.mcp_oauth_flows.clone(), root, params).await
+            }
+            "mcp.servers.oauth.cancel" => mcp::oauth_cancel(self.mcp_oauth_flows.clone(), params).await,
             "mcp.servers.list" => {
                 let mut servers = Vec::new();
                 let root = library.root().to_owned();
-                let summary = blocking(move || mercury_engine::connector::summary(&root)).await?;
-                if !summary.url.is_empty() {
-                    servers.push(json!({"name":"mcp","transport":"http","url":summary.url,"args":[],"env":[],"auth":if summary.has_token {"bearer"} else {"none"},"enabled":true,"source":"profile"}));
-                }
+                let stored = blocking(move || mercury_engine::connector::servers(&root)).await?;
+                servers.extend(stored.iter().map(mcp::summary_row));
                 for (plugin, provenance) in blocking(move || plugin_records(library.root())).await? {
                     for server in plugin.servers.iter().filter(|kind| *kind != "python") {
                         let enabled = plugin.enabled && provenance.state == plugins::ProvenanceState::Trusted;
@@ -890,12 +910,7 @@ impl Shared {
                 }
                 Ok(json!({"servers":servers}))
             }
-            "connectors.catalog" => self.connectors_catalog(params, peer).await,
-            "connectors.list" => self.connectors_list(params, peer).await,
-            "connectors.tools" => self.connectors_tools(params, peer).await,
-            "connectors.policy.get" => self.connectors_policy_get(params, peer).await,
-            "connectors.policy.set" => self.connectors_policy_set(params, peer).await,
-            "model.options" => self.model_catalog_options(params, peer).await,
+12            "model.options" => self.model_catalog_options(params, peer).await,
             // Bot Desktop (tui_gateway/methods_display.py): this profile's own screen.
             "display.status" => {
                 let desktop = self.desktop();
@@ -1402,11 +1417,11 @@ impl Shared {
         let session = self.attached(params, peer).await?;
         let _foreground = self.skill_foreground();
         let mut engine = session.engine.try_lock().map_err(|_| RpcError::new(4001, "session_busy", "Wait for the current response"))?;
-        let (revision, generation) = {
+        let (revision, generation, route) = {
             let view = lock(&session.view);
             view.authority.route.require_unhosted_maintenance()?;
             require_idle_context(&view)?;
-            (view.revision, view.generation)
+            (view.revision, view.generation, view.authority.route.clone())
         };
         let config = lock(&session.config).clone();
         let before = engine.history().turns.len();
@@ -1414,23 +1429,32 @@ impl Shared {
         // Compaction runs on the chat's own provider route and `x-opencode-session`, not a
         // generic Chat Completions fallback with a new identity. Only the route travels:
         // temperature and output limits stay the summarizer's own.
-        let mut options = mercury_engine::models::GenerationOptions::default();
-        {
+        let current_route = || {
             let settings = lock(&session.settings);
-            options.provider_group.clone_from(&settings.generation_options.provider_group);
-            options.fill_native_route(&settings.generation_options.native_route());
-        }
+            let options = &settings.generation_options;
+            (options.provider_group.clone(), options.native_route())
+        };
+        let selected = current_route();
+        let mut options = mercury_engine::models::GenerationOptions::default();
+        options.provider_group.clone_from(&selected.0);
+        options.fill_native_route(&selected.1);
         options.session_id = engine.opencode_session_id();
         let changed = mercury_engine::compress_history_with_options(
-            &mut history, config, self.library.root(), &session.dir, options,
+            &mut history, config.clone(), self.library.root(), &session.dir, options,
         ).await.map_err(RpcError::internal)?;
         if changed {
             let _catalog_order = self.catalog_edits.lock().await;
             let _admissions = lock(&self.admissions);
             let refresh_prompt = peer.local_native && !lock(&session.summary).archived;
+            let same_config = *lock(&session.config) == config && current_route() == selected;
             let mut view = lock(&session.view);
-            require_idle_context(&view)?;
-            if view.revision != revision || view.generation != generation || view.history.turns != history.turns {
+            view.authority.route.require_unhosted_maintenance()?;
+            // The engine lock prevents an admitted worker from writing a new turn.
+            // Preserve the latest receipts when the only new work is waiting on us.
+            let waiting = archived_tools::waiting_for_engine(&view, generation, before);
+            if !same_config || view.authority.route != route || &view.history != engine.history()
+                || ((view.revision != revision || view.generation != generation) && !waiting)
+            {
                 return Err(RpcError::fenced("session_busy", "The conversation changed while it was being summarized", &view));
             }
             if refresh_prompt {
@@ -1531,6 +1555,7 @@ impl Shared {
             script: optional_string(params, "script")?.unwrap_or_default().to_owned(),
             no_agent: flag("no_agent")?.unwrap_or(false),
             monitor: optional_string(params, "monitor")?.unwrap_or_default().to_owned(),
+            required_skills: Vec::new(),
         };
         let store = self.scheduler.clone();
         let job = blocking(move || store.create(draft, chrono::Utc::now())).await?;
@@ -1708,6 +1733,9 @@ impl Shared {
     async fn manage_cron(self: &Arc<Self>, params: &Value) -> RpcResult {
         let store = self.scheduler.clone();
         let action = optional_string(params, "action")?.unwrap_or("list").to_owned();
+        if matches!(action.as_str(), "arm" | "fire") {
+            return self.external_routine(params, action == "arm").await;
+        }
         let name = optional_string(params, "name")?.map(str::to_owned);
         let disabled = params["include_disabled"].as_bool().unwrap_or(true);
         let deliver = optional_string(params, "deliver")?.unwrap_or("local");
