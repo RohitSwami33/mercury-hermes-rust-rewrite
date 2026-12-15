@@ -136,6 +136,10 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "projects.get" => on(Project, &["view_project"]),
         "projects.project_sessions" => on(Project, &["view_project"]),
         "projects.list" => on(ProjectCollection, &["view_project"]),
+        "projects.tree" => on(ProjectCollection, &["view_project"]),
+        "projects.discover_repos" => on(ProjectCollection, &["view_project"]),
+        "projects.record_repos" => on(UnscopedProfile, &[]),
+        "projects.add_folder" | "projects.remove_folder" | "projects.set_primary" => on(Project, &["edit_project"]),
         "projects.create" if params["use"] == true => {
             on(Profile, &["create_project", "select_project"])
         }

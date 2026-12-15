@@ -668,13 +668,45 @@ impl Shared {
             }
             "projects.create" => {
                 let name = optional_string(params, "name")?.map(str::to_owned);
-                let path = optional_string(params, "primary_path")?.or(params["folders"][0].as_str())
-                    .ok_or_else(|| RpcError::invalid("A project folder is required"))?.to_owned();
+                let folders: Vec<String> = params["folders"]
+                    .as_array()
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|folder| !folder.is_empty())
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let path = optional_string(params, "primary_path")?
+                    .map(str::trim)
+                    .filter(|path| !path.is_empty())
+                    .or_else(|| folders.first().map(String::as_str))
+                    .ok_or_else(|| RpcError::invalid("A project folder is required"))?
+                    .to_owned();
                 let select = params["use"].as_bool().unwrap_or(false);
                 let created = blocking(move || {
-                    library.create_project(Path::new(&path), name.as_deref().filter(|name| !name.trim().is_empty()), select)
-                }).await?;
+                    let resolved: Vec<PathBuf> = folders
+                        .iter()
+                        .map(|folder| library.resolve_folder_path(Path::new(folder)))
+                        .collect::<Result<_, _>>()?;
+                    library.create_project_with_folders(
+                        Path::new(&path),
+                        name.as_deref().filter(|name| !name.trim().is_empty()),
+                        select,
+                        &resolved,
+                    )
+                })
+                .await?;
                 Ok(json!({"project":project(&created)}))
+            }
+            "projects.tree" => self.projects_tree(params, peer).await,
+            "projects.discover_repos" => self.projects_discover_repos(params, peer).await,
+            "projects.record_repos" => self.projects_record_repos(params).await,
+            "projects.add_folder" | "projects.remove_folder" | "projects.set_primary" => {
+                self.projects_folder_mutator(method, params).await
             }
             "projects.update" => {
                 let (id, name) = (required_string(params, "id")?.to_owned(), required_string(params, "name")?.to_owned());
@@ -692,7 +724,8 @@ impl Shared {
                 let folder = cwd.clone();
                 let found = blocking(move || {
                     let folder = Path::new(&folder).canonicalize().unwrap_or_else(|_| folder.into());
-                    Ok(library.projects()?.into_iter().filter(|p| folder.starts_with(&p.path)).max_by_key(|p| p.path.as_os_str().len()))
+                    Ok(library.projects()?.into_iter().filter(|p| p.folder_list().iter().any(|f| folder.starts_with(&f.path)))
+                        .max_by_key(|p| p.folder_list().iter().filter(|f| folder.starts_with(&f.path)).map(|f| f.path.as_os_str().len()).max().unwrap_or(0)))
                 }).await?;
                 Ok(json!({"project":found.as_ref().map(project),"cwd":cwd}))
             }
