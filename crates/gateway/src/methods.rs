@@ -35,6 +35,7 @@ pub(super) const METHODS: &[&str] = &[
     "free_tier.challenge_result",
     "free_tier.provision",
     "free_tier.status",
+    "i18n.catalog",
     "i18n.languages",
     "inbox.list",
     "inbox.read",
@@ -59,6 +60,7 @@ pub(super) const METHODS: &[&str] = &[
     "projects.project_sessions",
     "projects.set_active",
     "projects.update",
+    "prompt.btw",
     "reload.env",
     "reload.mcp",
     "rollback.diff",
@@ -74,6 +76,7 @@ pub(super) const METHODS: &[&str] = &[
     "session.prune",
     "session.search",
     "session.search.rebuild",
+    "session.undo",
     "session.usage",
     "setup.runtime_check",
     "setup.status",
@@ -96,24 +99,29 @@ pub(super) const METHODS: &[&str] = &[
     "spawn_tree.load",
     "spawn_tree.save",
     "system.battery",
+    "terminal.resize",
     "tools.configure",
     "tools.list",
     "tools.show",
     "toolsets.list",
     "usage.bars",
     "verification.status",
+    "worker.adopt",
+    "worker.persist",
+    "worker.register",
 ];
 
 /// Methods reserved for the private profile client.
 const PRIVATE: &[&str] = &[
     "session.search.rebuild",
     "profiles.configure", "profiles.create", "profiles.set_asset", "projects.archive", "projects.create", "projects.delete", "projects.set_active", "projects.update", "rollback.restore", "spawn_tree.save",
-    "session.archive", "session.context.refresh", "session.delete", "session.prune", "llm.oneshot", "complete.path", "rollback.diff", "config.set", "tools.configure",
+    "session.archive", "session.context.refresh", "session.delete", "session.prune", "terminal.resize", "llm.oneshot", "complete.path", "rollback.diff", "config.set", "tools.configure",
     "skill.curator.configure", "skill.curator.consolidate", "skill.curator.pause", "skill.curator.pin", "skill.curator.restore",
     "skill.curator.resume", "skill.curator.status", "skill.learning.graph",
     "free_tier.provision", "free_tier.ack_notice", "free_tier.challenge_result",
     "display.install", "display.lease.acquire", "display.lease.release", "display.start", "display.stop", "display.thumbnail",
     "skill.protect", "skill.review.approve", "skill.review.get", "skill.review.list", "skill.review.reject", "skill.rollback",
+    "worker.adopt", "worker.persist", "worker.register",
 ];
 
 /// Settings keys a member peer may read, mirroring the `config.show` member filter.
@@ -1313,17 +1321,23 @@ fn unlink_profile_assets(dir: &Path, asset: &str) -> Result<usize> {
     Ok(removed)
 }
 
+mod btw;
 mod cache_maintenance;
 mod dispatch;
 mod external_routine;
+mod session_undo;
+mod terminal;
 
 /// One `cron.manage` list row, shared with the native cron methods.
 fn cron_job_row(job: &cron::Job) -> Value {
     json!({"job_id":job.id,"name":job.name,"prompt_preview":job.prompt.chars().take(120).collect::<String>(),"model":job.model,"provider":job.provider,
         "schedule":job.draft().schedule,"repeat":job.repeat.times,"deliver":job.deliver,"next_run_at":job.next_run_at,"last_run_at":job.last_run_at,
         "last_status":job.last_status,"last_error":job.last_error,"enabled":job.enabled,"state":job.state,"paused_at":job.paused_at,"workdir":job.workdir,
-        "script":job.draft().script})
+        "timezone":job.timezone(), "definition_revision":job.definition_revision,
+        "import_review_pending":job.import_review_pending(), "script":job.draft().script})
 }
+
+mod import_review;
 
 fn cron_run_status(run: &cron::Run) -> Value {
     serde_json::to_value(&run.status).unwrap_or(Value::Null)

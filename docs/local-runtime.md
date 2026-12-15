@@ -87,6 +87,10 @@ Under the same `mcp_server_settings` entry for the profile's MCP server, `tools`
 
 A filtered tool is left out of the next turn's tool list, and a call to it fails as an unknown tool. Changing the filter during a turn invalidates the old connection for subsequent tool calls.
 
+### MCP OAuth connections
+
+MCP OAuth discovery, registration, token exchange, and refresh connect directly to public HTTPS endpoints. They do not use HTTP proxies or follow redirects. For local development, configure a loopback MCP URL to use loopback OAuth endpoints. A public grant cannot refresh through loopback.
+
 ### MCP resources and prompts
 
 Mercury offers `list_resources` and `read_resource` on servers that advertise resources. Servers that advertise prompts get `list_prompts` and `get_prompt`. A server can offer either without a tools service. Use the returned `nextCursor` as `cursor` to request another page.
@@ -111,6 +115,10 @@ $mercury = Join-Path $env:LOCALAPPDATA 'Programs\Mercury\Mercury.exe'
 
 Use the actual installation path if you installed elsewhere. Without `--data-dir`, the commands target the default local profile. For a named profile or custom data directory, add `--data-dir $profile` before the pipe in both commands. Use the directory shown under **Settings → Gateways → Local** as the value of `$profile`. The drain command gives running work time to settle and prints confirmation when the gateway has released the profile.
 
+### Restore terminal commands on Windows
+
+Mercury uses Git for Windows Bash. If a gateway outlives the desktop and lacks the Program Files environment variables, it also checks absolute Git installation `cmd` and `bin` entries on `PATH`, then the standard Git folders on the system drive. A custom installation on `PATH` needs both `cmd\git.exe` and `bin\bash.exe`. Restart the gateway after changing its environment.
+
 ## Recover a chat without resending
 
 Reconnect to the same profile and open the existing chat. If replay reports a gap, fetch the saved history again. Native clients can look up an accepted request with `prompt.receipt` using the original admission ID. If the outcome is `unknown`, reconcile possible external effects before settling the receipt. Use the current execution generation with `prompt.resolve_unknown` to settle the admission and let queued work proceed. [Gateway recovery contract](../crates/gateway/README.md#persistence-and-limits)
@@ -120,6 +128,8 @@ A moved profile can reopen a chat whose private workspace path no longer exists.
 If the gateway reports `session_busy`, identify the process still holding the conversation, then close it gracefully. Protect the existing profile and try a disposable profile to distinguish setup problems from corrupt or unreadable saved state.
 
 ## Configure child agent routes and background work
+
+When the context window is known, delegated results share a quarter of the parent’s remaining prompt space. Short summaries leave room for longer ones. Mercury reserves up to 2,000 bytes per summary when the tool limit allows it. A shortened result names the complete `summary.md` in the child session if saving succeeded and the reference fits.
 
 In the profile's `agent-settings.json`, define named inference routes and the roles that can use them. A route can inherit the chat's backend, choose a saved endpoint with `endpoint:<id>`, or select a managed account with `account:<id>`. Set `allow_profile_fallbacks` on a role to use the profile's existing delegation fallback chain. Each child uses the parent's workspace and a tool grant no broader than its parent's.
 
