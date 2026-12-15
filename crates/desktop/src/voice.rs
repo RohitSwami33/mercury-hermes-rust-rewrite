@@ -506,7 +506,10 @@ impl Mercury {
                             return self.voice_update(action);
                         }
                         self.voice.transcript = command.to_owned();
-                        self.voice.begin_conversation();
+                        if !self.voice.begin_conversation() {
+                            // A wake request must never replace a selection in a typed draft.
+                            self.protect_voice_draft();
+                        }
                         return self.finish_voice_turn();
                     }
                     return self.voice_update(Action::WakeArm);
@@ -1626,6 +1629,8 @@ mod conversation_tests {
             app.voice.dictation_check = || None;
             app.voice.preferences.wake_phrase = "Hey Jerry".into();
             let reason = app.voice.speech_unavailable().expect("no installed voice is a reason");
+            app.composer = iced::widget::text_editor::Content::with_text("Keep my draft.");
+            app.composer.perform(iced::widget::text_editor::Action::SelectAll);
 
             app.voice.wake_listening = true;
             let epoch = app.voice.epoch;
@@ -1633,7 +1638,8 @@ mod conversation_tests {
                 epoch, Signal::Transcript("Hey Jerry, open my notes.".into(), true),
             ));
             assert!(!app.voice.conversation, "a wake request cannot start a conversation that cannot speak");
-            assert_eq!(app.composer.text(), "open my notes.");
+            assert_eq!(app.composer.text(), "Keep my draft. open my notes.");
+            assert!(!app.running);
             assert_eq!(app.voice.error.as_deref(), Some(reason));
 
             app.composer = iced::widget::text_editor::Content::new();

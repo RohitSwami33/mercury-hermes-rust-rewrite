@@ -402,8 +402,7 @@ fn a_voice_conversation_starts_only_when_a_speech_output_exists() {
     isolated_ui_test(|| {
         let (mut app, fake) = fixture();
         app.voice.voices.clear();
-        app.voice.microphone = recorder::SILENT_MICROPHONE;
-        app.voice.dictation_check = || None;
+        app.voice.dictation_check = || panic!("missing output must stop before recording");
         let reason = app.voice.speech_unavailable().expect("no installed voice is a reason");
         app.voice.conversation = true;
         let _ = app.voice_update(Action::Conversation(true));
@@ -413,22 +412,24 @@ fn a_voice_conversation_starts_only_when_a_speech_output_exists() {
 
         app.voice.voices.push(Voice { id: "test".into(), name: "Test".into(), locale: String::new() });
         app.voice.error = None;
-        let _ = app.voice_update(Action::Conversation(true));
-        assert!(app.voice.conversation && app.voice.recording, "an installed output starts the conversation");
-        assert!(app.voice.error.is_none());
+        assert!(app.voice.begin_conversation());
+        assert!(app.voice.conversation && app.voice.error.is_none());
         assert!(fake.0.borrow().messages.is_empty());
-        let _ = app.voice_update(Action::CancelRecord);
     });
 }
 
+// The silent recorder exercises the local capture path. macOS uses system authorization.
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn a_spoken_conversation_speaks_and_resumes_once_with_automatic_reading_off() {
     isolated_ui_test(|| {
         let (mut app, fake) = fixture();
         app.voice.preferences.auto_read = false;
-        app.voice.conversation = true;
         app.voice.microphone = recorder::SILENT_MICROPHONE;
         app.voice.dictation_check = || None;
+        let _ = app.voice_update(Action::Conversation(true));
+        assert!(app.voice.conversation && app.voice.recording);
+        let _ = app.voice_update(Action::CancelRecord);
         let _ = app.read_finished_reply();
         assert_eq!(fake.0.borrow().messages, ["Completed reply"], "a conversation speaks even when automatic reading is off");
         let epoch = app.voice.speech_epoch;
@@ -450,8 +451,7 @@ fn a_stale_playback_poll_cannot_listen_after_the_conversation_stops() {
     isolated_ui_test(|| {
         let (mut app, fake) = fixture();
         app.voice.conversation = true;
-        app.voice.microphone = recorder::SILENT_MICROPHONE;
-        app.voice.dictation_check = || None;
+        app.voice.dictation_check = || panic!("a stale poll must not try to record");
         let _ = app.read_finished_reply();
         let epoch = app.voice.speech_epoch;
         assert!(app.voice.speaking.is_some());
