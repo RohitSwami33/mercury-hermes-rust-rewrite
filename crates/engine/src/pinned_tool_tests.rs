@@ -5,7 +5,9 @@ fn refresh_pinned_terminal_migrates_only_recognized_processes_definitions() {
     let [disabled, _] = processes::specs(false);
     let [enabled, _] = processes::specs(true);
     let mut legacy = enabled.clone();
-    legacy["function"]["parameters"]["properties"]["checkpoint_paths"]["description"] =
+    let paths = &mut legacy["function"]["parameters"]["properties"]["checkpoint_paths"];
+    paths["minItems"] = json!(1);
+    paths["description"] =
         json!("With workspace checkpoints enabled, select workspace-relative UTF-8 files for a foreground command's rollback.");
 
     let make = |owner: Option<&str>, spec: Value| {

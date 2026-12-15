@@ -90,10 +90,19 @@ async fn reopened_pre_upgrade_snapshot_and_checkpoint_toggle_keep_terminal_usabl
                 let seen = seen.clone();
                 let mode = mode.clone();
                 async move {
-                    let has_tool_result = body["messages"]
+                    let last = body["messages"]
                         .as_array()
-                        .is_some_and(|msgs| msgs.last().is_some_and(|m| m["role"] == "tool"));
-                    let call_terminal = *mode.lock().unwrap() && !has_tool_result;
+                        .and_then(|messages| messages.last())
+                        .unwrap_or(&Value::Null);
+                    let has_tool_result = last["role"] == "tool";
+                    let retry = has_tool_result
+                        && last["content"].as_str().is_some_and(|result| result.contains("pass []"));
+                    let call_terminal = *mode.lock().unwrap() && (!has_tool_result || retry);
+                    let paths = if last["content"] == "run pwd enabled" {
+                        json!(["."])
+                    } else {
+                        json!([])
+                    };
                     seen.lock().unwrap().push(body);
                     let payload = if call_terminal {
                         format!(
@@ -104,11 +113,11 @@ async fn reopened_pre_upgrade_snapshot_and_checkpoint_toggle_keep_terminal_usabl
                                     "delta": {
                                         "tool_calls": [{
                                             "index": 0,
-                                            "id": "term-1",
+                                            "id": if retry { "term-retry" } else { "term-1" },
                                             "type": "function",
                                             "function": {
                                                 "name": "terminal",
-                                                "arguments": r#"{"command":"pwd","checkpoint_paths":[]}"#
+                                                "arguments": json!({"command":"pwd","checkpoint_paths":paths}).to_string()
                                             }
                                         }]
                                     },
@@ -185,7 +194,7 @@ async fn reopened_pre_upgrade_snapshot_and_checkpoint_toggle_keep_terminal_usabl
     };
 
     let last_terminal_result = |session: &Session| -> Value {
-        let text = session.history().turns.last().unwrap().entries.iter().find_map(|entry| match entry {
+        let text = session.history().turns.last().unwrap().entries.iter().rev().find_map(|entry| match entry {
             Entry::Tool { name, result, .. } if name == "terminal" => Some(result.as_str()),
             _ => None,
         }).expect("terminal tool entry");
@@ -212,12 +221,19 @@ async fn reopened_pre_upgrade_snapshot_and_checkpoint_toggle_keep_terminal_usabl
     assert_eq!(res_b["exit_code"], 0, "checkpoint toggle in existing chat must execute terminal: {res_b}");
     drop(reopened);
 
-    // Case C: Reopen pre-upgrade snapshot with checkpoints_enabled=true; plain terminal call succeeds.
+    // Case C: Reopen with checkpoints enabled and recover from a workspace-root selection.
     rewrite_to_legacy();
     let mut reopened_enabled = Session::open_for_profile(&dir, Some(profile.path()), profile.path()).unwrap();
     reopened_enabled.enable_local_processes("chat-upgrade").unwrap();
+    reopened_enabled.allow_terminal_checkpoints("chat-upgrade");
     let (events, _rx) = async_channel::unbounded();
     reopened_enabled.turn(config, "run pwd enabled".into(), events, CancellationToken::new()).await.unwrap();
+    assert!(reopened_enabled.history().turns.last().unwrap().entries.iter().any(|entry| {
+        matches!(entry, Entry::Tool { name, approved: false, result, .. }
+            if name == "terminal"
+                && result.contains("Checkpoint must name a workspace file")
+                && result.contains("pass []"))
+    }));
     let res_c = last_terminal_result(&reopened_enabled);
     assert_eq!(res_c["exit_code"], 0, "pre-upgrade snapshot with checkpoints enabled must execute terminal: {res_c}");
 
