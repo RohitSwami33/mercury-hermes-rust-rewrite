@@ -169,6 +169,9 @@ async fn a_failed_commit_marks_the_streamed_reply_unsaved_and_recovery_fences_it
     assert!(terminal.get("admission_id").is_none(), "a terminal frame is session-scoped: {terminal}");
     let info = wait_event(&mut events, "session.info").await;
     assert_eq!(info["payload"]["running"], false, "{info}");
+    assert!(info["payload"]["turn_started_at"].is_null(), "a fenced turn is no longer running");
+    assert!(info.get("admission_id").is_none(), "later session events cannot belong to a failed turn");
+    assert!(!payload["error"].as_str().unwrap().contains("fixture rejected"));
     assert_eq!(info["payload"]["pending"][0]["status"], "unknown", "the fenced receipt is visible to the client: {info}");
 
     // The reply is not durable, and the receipt the next owner finds is still the started one.
@@ -248,6 +251,8 @@ async fn a_failed_catalog_update_keeps_the_saved_reply() {
     assert_eq!(warning["payload"]["saved"], true, "{warning}");
     assert_eq!(warning["payload"]["code"], "catalog_update_failed", "{warning}");
     assert_eq!(warning["payload"]["session_id"], sid, "{warning}");
+    assert!(warning.get("admission_id").is_none());
+    assert!(!warning["payload"]["message"].as_str().unwrap().contains("fixture rejected"));
 
     let turns: i64 = db
         .query_row("SELECT count(*) FROM turns WHERE conversation = ?1 AND instr(body, 'Fixture reply') > 0", [format!("sessions/{sid}")], |row| row.get(0))

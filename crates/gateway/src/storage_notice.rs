@@ -30,11 +30,11 @@ impl Cause {
     /// What the reader can do about it. Never promises that the reply can be recovered.
     fn action(self) -> &'static str {
         match self {
-            Self::DiskFull => "Free disk space on the profile volume, then send the message again.",
-            Self::Locked => "Wait for the other process using this profile, then send the message again.",
-            Self::ReadOnly => "Check that this profile's folder is writable, then send the message again.",
-            Self::Corrupt => "Run the profile's storage check or repair before sending again.",
-            Self::Unavailable => "Check this profile's storage access, then send the message again.",
+            Self::DiskFull => "Free disk space on the profile volume.",
+            Self::Locked => "Wait for the other process using this profile.",
+            Self::ReadOnly => "Check that this profile's folder is writable.",
+            Self::Corrupt => "Check the profile database for damage before continuing.",
+            Self::Unavailable => "Check this profile's storage access.",
         }
     }
 }
@@ -42,30 +42,39 @@ impl Cause {
 /// Classify a failed conversation commit. Storage errors arrive wrapped in context, so the whole
 /// chain is read; an error nothing recognizes stays `Unavailable` rather than claiming a cause.
 pub(super) fn cause(error: &anyhow::Error) -> Cause {
-    for error in error.chain() {
-        if let Some(io) = error.downcast_ref::<std::io::Error>() {
-            match io.kind() {
-                std::io::ErrorKind::StorageFull => return Cause::DiskFull,
-                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => {
-                    return Cause::ReadOnly
-                }
-                std::io::ErrorKind::WouldBlock => return Cause::Locked,
-                _ => {}
-            }
+    use rusqlite::ErrorCode;
+    use std::io::ErrorKind;
+
+    if let Some(io) = error.downcast_ref::<std::io::Error>() {
+        match io.kind() {
+            ErrorKind::StorageFull => return Cause::DiskFull,
+            ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => return Cause::ReadOnly,
+            ErrorKind::WouldBlock => return Cause::Locked,
+            _ => {}
         }
-        let text = error.to_string().to_ascii_lowercase();
-        if text.contains("locked") {
-            return Cause::Locked;
+    }
+    if let Some(code) = error.downcast_ref::<rusqlite::Error>().and_then(|e| e.sqlite_error_code()) {
+        match code {
+            ErrorCode::DiskFull => return Cause::DiskFull,
+            ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked => return Cause::Locked,
+            ErrorCode::ReadOnly | ErrorCode::PermissionDenied => return Cause::ReadOnly,
+            ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase => return Cause::Corrupt,
+            _ => {}
         }
-        if text.contains("no space") || (text.contains("disk") && text.contains("full")) {
-            return Cause::DiskFull;
-        }
-        if text.contains("readonly") || text.contains("read-only") || text.contains("permission denied") {
-            return Cause::ReadOnly;
-        }
-        if text.contains("malformed") || text.contains("not a database") {
-            return Cause::Corrupt;
-        }
+    }
+    // An outer context may include arbitrary folder names such as "blocked".
+    let text = error.root_cause().to_string().to_ascii_lowercase();
+    if text.contains("is locked") {
+        return Cause::Locked;
+    }
+    if text.contains("no space") || (text.contains("disk") && text.contains("full")) {
+        return Cause::DiskFull;
+    }
+    if text.contains("readonly") || text.contains("read-only") || text.contains("permission denied") {
+        return Cause::ReadOnly;
+    }
+    if text.contains("malformed") || text.contains("not a database") {
+        return Cause::Corrupt;
     }
     Cause::Unavailable
 }
@@ -73,7 +82,7 @@ pub(super) fn cause(error: &anyhow::Error) -> Cause {
 /// What a client shows for a reply that streamed but could not be saved.
 pub(super) fn unsaved_warning(cause: Cause) -> String {
     format!(
-        "This reply was not saved, so resuming this session later would not bring it back. {}",
+        "This reply was not saved. Copy any text you need before leaving. Some actions may already have run. Check their results before retrying. {}",
         cause.action()
     )
 }
@@ -117,6 +126,8 @@ mod tests {
             assert!(warning.starts_with("This reply was not saved"), "{warning}");
             assert!(!cause.action().is_empty());
             assert!(warning.ends_with(cause.action()), "{warning}");
+            assert!(warning.contains("already"), "warn about possible side effects");
+            assert!(!warning.contains("send the message again"));
         }
     }
 
@@ -127,6 +138,27 @@ mod tests {
         assert_eq!(cause(&io(ErrorKind::ReadOnlyFilesystem)), Cause::ReadOnly);
         assert_eq!(cause(&io(ErrorKind::WouldBlock)), Cause::Locked);
         assert_eq!(cause(&io(ErrorKind::Other)), Cause::Unavailable);
+        let wrapped = io(ErrorKind::StorageFull).context("could not save blocked/profile");
+        assert_eq!(cause(&wrapped), Cause::DiskFull);
+        assert_eq!(text("request blocked"), Cause::Unavailable);
+    }
+
+    #[test]
+    fn sqlite_codes_survive_context_without_an_english_message() {
+        use rusqlite::ffi::{SQLITE_BUSY, SQLITE_CORRUPT, SQLITE_FULL, SQLITE_IOERR, SQLITE_LOCKED, SQLITE_NOTADB, SQLITE_PERM, SQLITE_READONLY};
+        for (code, expected) in [
+            (SQLITE_FULL, Cause::DiskFull),
+            (SQLITE_BUSY, Cause::Locked),
+            (SQLITE_LOCKED, Cause::Locked),
+            (SQLITE_READONLY, Cause::ReadOnly),
+            (SQLITE_PERM, Cause::ReadOnly),
+            (SQLITE_CORRUPT, Cause::Corrupt),
+            (SQLITE_NOTADB, Cause::Corrupt),
+            (SQLITE_IOERR, Cause::Unavailable),
+        ] {
+            let failed = rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), Some("fixture".into()));
+            assert_eq!(cause(&anyhow::Error::new(failed).context("profile unavailable")), expected);
+        }
     }
 
     #[test]
@@ -138,6 +170,7 @@ mod tests {
         assert_eq!(text("disk full"), Cause::DiskFull);
         assert_eq!(text("a buffer is full"), Cause::Unavailable);
         assert_eq!(text("attempt to write a readonly database"), Cause::ReadOnly);
+        assert_eq!(text("read-only file system"), Cause::ReadOnly);
         assert_eq!(text("permission denied"), Cause::ReadOnly);
         assert_eq!(text("database disk image is malformed"), Cause::Corrupt);
         assert_eq!(text("file is not a database"), Cause::Corrupt);

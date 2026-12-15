@@ -587,7 +587,7 @@ struct LegacyEntry {
 
 enum AdmissionOrigin<'a> {
     Loop(LoopOccurrence),
-    Chat { login: Option<auth::mercury::VerifiedLogin>, expected_route_generation: Option<u64>, actor: EffectActor },
+    Chat { login: Option<auth::mercury::VerifiedLogin>, expected_route_generation: Option<u64>, actor: EffectActor, local_native: bool },
     Member {
         actor: teams::MemberTurn,
         login: auth::mercury::VerifiedLogin,
@@ -600,6 +600,17 @@ enum AdmissionOrigin<'a> {
 }
 
 impl AdmissionOrigin<'_> {
+    /// A local-native desktop client captures draft blobs itself and
+    /// submits full objects without gateway staging, so the staged
+    /// digest fence does not apply to its Chat admissions; admission
+    /// still integrity-checks those blobs (`validate_snapshot`), and
+    /// the generation>1 exact-match fence below still applies. Every
+    /// other Chat admission (remote canonical, HTTP login) and every
+    /// Member admission remains fenced.
+    fn local_native(&self) -> bool {
+        matches!(self, Self::Chat { local_native: true, .. })
+    }
+
     /// The actor this admission belongs to. A producer class is never an operator:
     /// only an operator may settle its approvals or publish on its behalf.
     fn actor(&self) -> EffectActor {
@@ -638,6 +649,13 @@ impl AdmissionOrigin<'_> {
     }
 }
 
+pub(super) fn require_attachment_route(view: &View, expected: u64) -> Result<(), RpcError> {
+    if !view.authority.route.is_native() || view.authority.route.generation != expected {
+        return Err(stale_route(view));
+    }
+    Ok(())
+}
+
 fn stale_route(view: &View) -> RpcError {
     let mut error = RpcError::fenced("stale_route", "The session route changed; refresh before submitting work", view);
     error.data["route_generation"] = json!(view.authority.route.generation);
@@ -650,6 +668,46 @@ struct SubmissionFence {
     generation: u64,
 }
 
+/// The staged-set refusal for one candidate, shared by `file.attach` and
+/// the `image.*` verbs: re-staging the identical snapshot is a no-op, a
+/// new snapshot must fit the part count and the combined size. Callers
+/// check the previewed (not yet captured) attachment so a refusal writes
+/// no blob. Sums saturate: persisted entries are client-shaped data.
+pub(super) fn staged_cap_error(
+    staged: &BTreeMap<String, Attachment>,
+    key: &str,
+    attachment: &Attachment,
+) -> Option<RpcError> {
+    // Duplicate detection is keyed by the digest path (the staged-map
+    // key, which is the snapshot path for this digest), not by full
+    // snapshot equality: re-staging the same bytes under a different
+    // name replaces that entry in place, adds no part and no bytes,
+    // so it passes before the cap checks even at a cap.
+    if staged.contains_key(key)
+        || staged
+            .values()
+            .any(|entry| entry.content_digest() == attachment.content_digest())
+    {
+        return None;
+    }
+    if staged.len() >= mercury_engine::MAX_ATTACHMENTS {
+        return Some(RpcError::invalid(format!(
+            "too many staged attachments (cap is {}); detach one first",
+            mercury_engine::MAX_ATTACHMENTS
+        )));
+    }
+    let staged_bytes = staged
+        .values()
+        .fold(0usize, |total, entry| total.saturating_add(entry.byte_len()));
+    if staged_bytes.saturating_add(attachment.byte_len()) > mercury_engine::MAX_ATTACHMENT_TOTAL_BYTES {
+        return Some(RpcError::invalid(format!(
+            "staged attachments exceed the {} MiB combined limit; detach one first",
+            mercury_engine::MAX_ATTACHMENT_TOTAL_BYTES / (1024 * 1024)
+        )));
+    }
+    None
+}
+
 impl Shared {
     pub(super) async fn attach_file(&self, params: &Value, peer: &Peer) -> RpcResult {
         let session = self.attached(params, peer).await?;
@@ -660,24 +718,50 @@ impl Shared {
         let expected = params.get("expected_route_generation").map(|v| v.as_u64().filter(|n| *n > 0)
             .ok_or_else(|| RpcError::invalid("expected_route_generation must be a positive integer"))).transpose()?.unwrap_or_else(initial_route_generation);
         let mut view = lock(&session.view);
-        if !view.authority.route.is_native() || view.authority.route.generation != expected {
-            return Err(stale_route(&view));
-        }
+        require_attachment_route(&view, expected)?;
         self.member_session_publication(peer.member, &summary, &["view_session", "attach_files"], || {
-            let attachment = if let Some(descriptor) = params.get("staged_upload").filter(|v| !v.is_null()) {
-                let source = if let Some(member) = peer.member {
+            // Preview first: identify the attachment without writing its
+            // blob, refuse over-cap staging, and only then capture. A
+            // refused `file.attach` leaves no new blob behind.
+            let source = match params.get("staged_upload").filter(|v| !v.is_null()) {
+                Some(descriptor) => Some(if let Some(member) = peer.member {
                     upload::resolve_scoped(&session.dir, member.member(), descriptor)
                 } else {
                     upload::resolve_staged(self.library.root(), descriptor)
-                }.map_err(|_| RpcError::invalid("Invalid or unavailable staged upload"))?;
-                let mut snapshot = Attachment::capture(&session.dir,&source).map_err(|e| RpcError::invalid(e.to_string()))?;
-                snapshot.name = name;
-                snapshot
-            } else {
-                Attachment::capture_data_url(&session.dir,name,required_string(params,"data_url")?).map_err(|e| RpcError::invalid(e.to_string()))?
+                }.map_err(|_| RpcError::invalid("Invalid or unavailable staged upload"))?),
+                None => None,
+            };
+            // A staged upload is read exactly once: the preview and the
+            // capture both derive from these in-memory bytes, so the
+            // checked identity and the stored snapshot cannot diverge
+            // if the source file changes between the two steps (the
+            // `image.*` path variants do the same).
+            let staged_data = match &source {
+                Some(source) => {
+                    let opened = fs::File::open(source).map_err(|e| RpcError::invalid(e.to_string()))?;
+                    Some(Attachment::read_validated(&name, opened).map_err(|e| RpcError::invalid(e.to_string()))?)
+                }
+                None => None,
+            };
+            let preview = match &staged_data {
+                Some(data) => Attachment::preview_bytes(name.clone(), data).map_err(|e| RpcError::invalid(e.to_string()))?,
+                None => Attachment::preview_data_url(name.clone(), required_string(params, "data_url")?).map_err(|e| RpcError::invalid(e.to_string()))?,
+            };
+            let preview_key = preview.blob_path(&session.dir).to_string_lossy().into_owned();
+            if let Some(error) = staged_cap_error(&view.authority.staged, &preview_key, &preview) {
+                return Err(error);
+            }
+            let attachment = match &staged_data {
+                Some(data) => Attachment::capture_bytes(&session.dir, name.clone(), data).map_err(|e| RpcError::invalid(e.to_string()))?,
+                None => Attachment::capture_data_url(&session.dir, name.clone(), required_string(params, "data_url")?).map_err(|e| RpcError::invalid(e.to_string()))?,
             };
             let path = attachment.snapshot_path(&session.dir).map_err(|e| RpcError::invalid(e.to_string()))?;
             let key = path.to_string_lossy().into_owned();
+            if attachment != preview
+                && let Some(error) = staged_cap_error(&view.authority.staged, &key, &attachment)
+            {
+                return Err(error);
+            }
             if view.authority.staged.get(&key) != Some(&attachment) {
                 let mut next = view.authority.clone();
                 next.staged.insert(key.clone(),attachment.clone());
@@ -783,6 +867,12 @@ impl Shared {
             Some(peer) => self.attached(params, peer).await?,
             None => self.resolve(params).await?,
         };
+        // The dispatch peer's local-native grant (a private local
+        // control-socket ticket) marks the trusted desktop client,
+        // whose draft blobs are captured client-side and submitted as
+        // full objects with no gateway staging. Members never qualify,
+        // and the HTTP-login path (no peer) never qualifies either.
+        let local_native = peer.is_some_and(|peer| peer.local_native && peer.member.is_none());
         let mut attachments = Vec::new();
         {
             let view = lock(&session.view);
@@ -793,7 +883,26 @@ impl Shared {
                         if item["mime"].as_str().is_some_and(|mime| mime!=staged.media_type) { return Err(RpcError::invalid("Mismatched attachment type")); }
                         staged.clone()
                     } else {
-                        serde_json::from_value(item.clone()).map_err(|e| RpcError::invalid(e.to_string()))?
+                        let attachment: Attachment = serde_json::from_value(item.clone()).map_err(|e| RpcError::invalid(e.to_string()))?;
+                        // A forged full object must not resurrect a detached
+                        // attachment of any type (its blob lingers until
+                        // overwritten): for every peer except a local-native
+                        // one, items without `path` must match a currently
+                        // staged snapshot by digest and size. The local
+                        // desktop client instead captures draft blobs
+                        // itself (no gateway staging; restaging exists only
+                        // on its remote branch) and submits them as full
+                        // objects, so that flow passes here and admission
+                        // integrity-checks the blobs instead. Members,
+                        // remote canonical peers, and HTTP-login submits
+                        // remain fenced here, and the route-generation>1
+                        // admission below still requires an exact staged
+                        // match for everyone.
+                        if !local_native && !view.authority.staged.values().any(|staged| staged.content_digest() == attachment.content_digest() && staged.byte_len() == attachment.byte_len())
+                        {
+                            return Err(RpcError::invalid("File was not staged in this session"));
+                        }
+                        attachment
                     };
                     attachments.push(attachment);
                 }
@@ -859,7 +968,7 @@ impl Shared {
             let actor = peer.map(Peer::effect_actor).unwrap_or_else(|| EffectActor::operator(
                 login.as_ref().map(|login| EffectActor::account(login.identity())),
             ));
-            AdmissionOrigin::Chat { login, expected_route_generation, actor }
+            AdmissionOrigin::Chat { login, expected_route_generation, actor, local_native }
         };
         let input = member.zip(input.as_deref()).map_or(input.clone(), |(actor, id)| {
             Some(format!("teams:{}:{id}", actor.member()))
@@ -1171,6 +1280,14 @@ impl Shared {
             let mut view = lock(&session.view);
             origin.check_route(&view, self.hosted_rooms)?;
             candidate.route_generation = view.authority.route.generation;
+            if matches!(origin, AdmissionOrigin::Chat { .. } | AdmissionOrigin::Member { .. })
+                && !origin.local_native()
+                && candidate.attachments.iter().any(|attachment| {
+                    !view.authority.staged.values().any(|staged| staged.content_digest() == attachment.content_digest() && staged.byte_len() == attachment.byte_len())
+                })
+            {
+                return Err(RpcError::invalid("File was not staged in this session"));
+            }
             if matches!(origin, AdmissionOrigin::Chat { .. } | AdmissionOrigin::Member { .. }) && candidate.route_generation > 1
                 && candidate.attachments.iter().any(|attachment| !view.authority.staged.values().any(|staged| staged == attachment))
             {

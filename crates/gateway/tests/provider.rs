@@ -51,6 +51,11 @@ fn tls_material(home: &Path, ip: IpAddr) -> (PathBuf, PathBuf) {
     let key_path = home.join("tls-key.pem");
     fs::write(&cert_path, cert.pem()).unwrap();
     fs::write(&key_path, signing_key.serialize_pem()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
     (cert_path, key_path)
 }
 

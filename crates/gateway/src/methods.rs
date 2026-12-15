@@ -13,6 +13,7 @@ pub(super) const METHODS: &[&str] = &[
     "bot_relay.roster.sync",
     "bot_relay.settle",
     "command.complete",
+    "command.dispatch",
     "command.resolve",
     "complete.path",
     "complete.slash",
@@ -37,10 +38,14 @@ pub(super) const METHODS: &[&str] = &[
     "free_tier.status",
     "i18n.catalog",
     "i18n.languages",
+    "image.attach",
+    "image.attach_bytes",
+    "image.detach",
     "inbox.list",
     "inbox.read",
     "insights.get",
     "llm.oneshot",
+    "machine.facts",
     "mcp.servers.list",
     "model.options",
     "onboarding.state",
@@ -51,6 +56,7 @@ pub(super) const METHODS: &[&str] = &[
     "profiles.get_asset",
     "profiles.list",
     "profiles.set_asset",
+    "project.facts",
     "projects.archive",
     "projects.create",
     "projects.delete",
@@ -1324,8 +1330,17 @@ fn unlink_profile_assets(dir: &Path, asset: &str) -> Result<usize> {
 mod btw;
 mod dispatch;
 mod external_routine;
+mod images;
+mod native_cron;
 mod session_undo;
+mod small_verbs;
 mod terminal;
+
+#[cfg(test)]
+use small_verbs::{
+    apple_languages_first, locale_conf_value, machine_facts_cached, meminfo_ram_gb, proc_field,
+    project_facts_for, project_root_for, run_probe_with_timeout, MACHINE_FACTS_TTL,
+};
 
 /// One `cron.manage` list row, shared with the native cron methods.
 fn cron_job_row(job: &cron::Job) -> Value {
@@ -1566,5 +1581,7 @@ fn battery() -> Option<Value> {
     None
 }
 
+#[cfg(test)]
+mod image_tests;
 #[cfg(test)]
 mod tests;

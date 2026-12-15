@@ -4145,6 +4145,7 @@ impl Shared {
                     }
                 }
             };
+            let unsaved = commit.is_err();
             if let Err(error) = commit {
                 if let Some(engine) = committing_engine.as_mut() {
                     engine.accept_committed_history(prior);
@@ -4157,30 +4158,23 @@ impl Shared {
                 // session until the owner reopens and reconciles it: the reopen
                 // marks the started receipt unknown instead of retrying the turn.
                 let cause = storage_notice::cause(&error);
-                eprintln!("Could not commit turn {}: {error:#}", admission.id);
-                if let Some(receipt) = view.authority.receipts.iter_mut().find(|receipt| receipt.id == admission.id) {
-                    receipt.status = "unknown".into();
-                }
-                view.running = false;
-                view.cancel = None;
-                // The reply already streamed to the client is real output, but it is not
-                // durable. Say so on the terminal frame rather than a bare error, and never
-                // offer a resume that would come back without it.
-                self.emit_scoped_locked(&session, &id, &mut view, "message.complete", json!({
-                    "text": payload["text"].clone(),
+                eprintln!("Could not commit turn {} ({})", admission.id, cause.code());
+                view.authority.receipts[claim].status = "unknown".into();
+                view.current_admission = None;
+                view.correction_receipts.clear();
+                payload = json!({
+                    "text": payload["text"].take(),
                     "status": "error",
                     "error": storage_notice::unsaved_warning(cause),
                     "partial": true,
                     "saved": false,
                     "code": cause.code(),
                     "turn_id": admission.id,
-                }), EventScope::Session);
-                drop(view);
-                self.emit(&session, "session.info", self.info(&session));
-                return false;
+                });
+            } else {
+                view.history = history.clone();
+                view.authority = authority;
             }
-            view.history = history.clone();
-            view.authority = authority;
             let questions: Vec<_> = std::mem::take(&mut view.clarifications).into_keys().collect();
             self.messaging.close_requests(&id, &questions);
             view.corrections = None;
@@ -4196,7 +4190,7 @@ impl Shared {
             let cancelled: Vec<_> = approvals.into_keys().collect();
             if !cancelled.is_empty() {
                 self.emit_locked(&session, &id, &mut view, "approval.cancelled",
-                    json!({"session_id":id,"stored_session_id":id,"reason":status,"cancelled_count":cancelled.len(),"request_ids":cancelled}));
+                    json!({"session_id":id,"stored_session_id":id,"reason":payload["status"],"cancelled_count":cancelled.len(),"request_ids":cancelled}));
             }
             self.skill_curator.note_activity();
             view.running = false;
@@ -4206,6 +4200,11 @@ impl Shared {
             // to completion must see the committed receipt and consistent snapshot.
             self.emit_locked(&session, &id, &mut view, "message.complete", payload);
             view.current_admission = None;
+            if unsaved {
+                drop(view);
+                self.emit(&session, "session.info", self.info(&session));
+                return false;
+            }
             self.emit_group_round_settlement_locked(&session, &id, &mut view, open_round);
         }
         drop(committing_engine);
@@ -4216,16 +4215,14 @@ impl Shared {
         match self.library.touch_session(&id) {
             Ok(summary)=>*lock(&session.summary)=summary,
             Err(error)=>{
-                // The conversation above is durable; only the catalog row lagged. Report it as a
-                // warning so a client keeps showing the saved reply, and keep the raw cause in
-                // the operator log instead of the client frame (it can name storage paths).
-                eprintln!("Catalog update failed for {id}: {error:#}");
-                self.emit(&session,"message.warning",json!({
-                    "message":storage_notice::catalog_warning(),
-                    "code":"catalog_update_failed",
-                    "saved":true,
-                    "session_id":id.as_str(),
-                }));
+                // A later admission may already be active. This warning belongs to the session.
+                eprintln!("Catalog update failed for {id} ({})", storage_notice::cause(&error).code());
+                self.emit_scoped_locked(&session, &id, &mut lock(&session.view), "message.warning", json!({
+                    "message": storage_notice::catalog_warning(),
+                    "code": "catalog_update_failed",
+                    "saved": true,
+                    "session_id": id.as_str(),
+                }), EventScope::Session);
             }
         }
         self.emit(&session, "session.info", self.info(&session));
