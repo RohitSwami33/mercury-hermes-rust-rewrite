@@ -125,8 +125,8 @@ pub(crate) fn ip_is_non_public(ip: std::net::IpAddr) -> bool {
             let [a, b, c, ..] = v4.octets();
             // 100.64.0.0/10 (CGNAT) is not covered by `is_private`.
             v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_multicast()
-                || v4.is_unspecified() || v4.is_broadcast() || v4.is_documentation()
-                || a == 0 // 0.0.0.0/8 "this host on this network"
+                || v4.is_documentation()
+                || a == 0 // 0.0.0.0/8, including the unspecified address
                 || (a == 100 && (64..128).contains(&b))
                 || (a == 192 && b == 0 && c == 0) // 192.0.0.0/24 IETF special (≈2 excepted addrs)
                 || (a == 198 && (b == 18 || b == 19)) // 198.18.0.0/15 benchmarking
