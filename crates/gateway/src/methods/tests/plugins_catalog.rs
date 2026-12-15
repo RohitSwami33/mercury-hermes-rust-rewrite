@@ -169,4 +169,3 @@ async fn plugins_catalog_lookup_refuses_mistyped_params() {
 
     gateway.shutdown().await.unwrap();
 }
-
