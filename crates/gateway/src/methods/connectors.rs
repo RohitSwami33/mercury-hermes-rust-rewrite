@@ -517,6 +517,10 @@ impl Shared {
                 "needs_auth": false,
             }));
         }
+        if snapshot.summary.url.is_empty() {
+            // The default slug remains reserved while the connector is unconfigured.
+            seen.push("mcp".to_owned());
+        }
         for server in snapshot.named_servers() {
             let enabled = server.enabled && snapshot.settings.connect_profile_mcp();
             connector_push_row(&mut rows, &mut seen, json!({
@@ -558,6 +562,9 @@ impl Shared {
                     "agent_replies": settings.agent_replies,
                     "bot": settings.bot,
                 }));
+            }
+            if !seen.iter().any(|slug| slug == "telegram") {
+                seen.push("telegram".to_owned());
             }
             let status = self
                 .messaging

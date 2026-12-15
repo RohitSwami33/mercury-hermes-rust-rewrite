@@ -486,12 +486,18 @@ async fn plugin_server_named_mcp_does_not_shadow_the_profile_endpoint_row() {
         .to_string(),
     )
     .unwrap();
-    mercury_engine::connector::save(dir.path(), "http://127.0.0.1:1234/mcp", "", false).unwrap();
 
     let gateway = start_gateway(dir.path()).await;
     let shared = &gateway.shared;
     let local = peer(true);
     let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+
+    let unconfigured = call("connectors.list", json!({})).await.unwrap();
+    assert!(unconfigured["connectors"].as_array().unwrap().is_empty(), "{unconfigured}");
+    let unknown = call("connectors.tools", json!({"slug":"mcp"})).await.unwrap_err();
+    assert_eq!(unknown.code, 4064);
+
+    mercury_engine::connector::save(dir.path(), "http://127.0.0.1:1234/mcp", "", false).unwrap();
 
     // The canonical endpoint row wins the slug; the plugin server named
     // mcp adds neither a second list row nor a second catalog row.
