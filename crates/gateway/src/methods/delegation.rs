@@ -121,16 +121,21 @@ impl Shared {
         }
         let subagent_id = subagent_id.to_owned();
         let session = self.attached(params, peer).await?;
-        if peer.member.is_some() || peer.grant().is_some() {
-            let summary = lock(&session.summary).clone();
-            if !self.caller_may_see(peer, &summary.id, &summary) {
-                return Err(teams::denied());
-            }
+        let summary = lock(&session.summary);
+        if !self.caller_may_see(peer, &summary.id, &summary) {
+            return Err(teams::denied());
         }
-        let cancelled = session
-            .delegations
-            .cancel(Some(&subagent_id))
-            .map_err(RpcError::internal)?;
+        let view = lock(&session.view);
+        peer.check_native_route(&view)?;
+        if view.authority.route.peer.is_some() {
+            return Err(crate::authority::stale_route(&view));
+        }
+        let cancelled = self.member_session_publication(peer.member, &summary, &["view_session", "interrupt_turn"], || {
+            session
+                .delegations
+                .cancel(Some(&subagent_id))
+                .map_err(RpcError::internal)
+        })?;
         Ok(json!({"found": cancelled > 0, "subagent_id": subagent_id}))
     }
 
@@ -154,31 +159,37 @@ impl Shared {
         }
         let text = text.to_owned();
         let session = self.attached(params, peer).await?;
-        if peer.member.is_some() || peer.grant().is_some() {
-            let summary = lock(&session.summary).clone();
-            if !self.caller_may_see(peer, &summary.id, &summary) {
-                return Err(teams::denied());
+        let summary = lock(&session.summary);
+        if !self.caller_may_see(peer, &summary.id, &summary) {
+            return Err(teams::denied());
+        }
+        let view = lock(&session.view);
+        peer.check_native_route(&view)?;
+        if view.authority.route.peer.is_some() {
+            return Err(crate::authority::stale_route(&view));
+        }
+        self.member_session_publication(peer.member, &summary, &["view_session", "steer_turn"], || {
+            let known = session
+                .delegations
+                .list(Some(&subagent_id))
+                .iter()
+                .any(|row| row.id == subagent_id);
+            if !known {
+                return Err(RpcError::new(
+                    4004,
+                    "not_found",
+                    "No such subagent in this session",
+                ));
             }
-        }
-        let known = session
-            .delegations
-            .list(Some(&subagent_id))
-            .iter()
-            .any(|row| row.id == subagent_id);
-        if !known {
-            return Err(RpcError::new(
-                4004,
-                "not_found",
-                "No such subagent in this session",
-            ));
-        }
-        if !session.delegations.steer(&subagent_id, text) {
-            return Err(RpcError::new(
-                4001,
-                "steer_unavailable",
-                "The subagent is not accepting a steer",
-            ));
-        }
+            if !session.delegations.steer(&subagent_id, text) {
+                return Err(RpcError::new(
+                    4001,
+                    "steer_unavailable",
+                    "The subagent is not accepting a steer",
+                ));
+            }
+            Ok(())
+        })?;
         Ok(json!({"steered": true, "subagent_id": subagent_id}))
     }
 
@@ -224,9 +235,8 @@ impl Shared {
         let messages = if row.session_dir.as_os_str().is_empty() {
             Vec::new()
         } else {
-            read_record(&row.session_dir)
-                .map(|record| transcript(&row.id, &record.history, record.authority.as_ref()))
-                .unwrap_or_default()
+            let record = read_record(&row.session_dir).map_err(RpcError::internal)?;
+            transcript(&row.id, &record.history, record.authority.as_ref())
         };
         let scope = crate::transcript_page::Scope {
             profile: &self.profile_name,

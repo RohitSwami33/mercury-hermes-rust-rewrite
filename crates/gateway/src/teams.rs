@@ -1029,6 +1029,7 @@ fn member_profile_read(method: &str) -> bool {
         "profiles.describe"
             | "profiles.list"
             | "profiles.get_asset"
+            | "subagent.roster"
             | "spawn_tree.list"
             | "spawn_tree.load"
             | "model.options"
@@ -1079,6 +1080,10 @@ fn member_session_effect(method: &str, params: &Value) -> bool {
         | "session.interrupt"
         | "approval.pending"
         | "approval.received"
+        | "subagent.list"
+        | "subagent.tail"
+        | "subagent.steer"
+        | "subagent.interrupt"
         | "process.list"
         | "file.attach"
         | "session.archive"
@@ -1109,6 +1114,10 @@ mod tests {
             .collect();
         assert_eq!(methods.len(), 192);
         assert!(!member_profile_read("profiles.configure"));
+        assert!(member_profile_read("subagent.roster"));
+        for method in ["subagent.list", "subagent.tail", "subagent.steer", "subagent.interrupt"] {
+            assert!(member_session_effect(method, &json!({})), "{method}");
+        }
         assert!(member_profile_read("spawn_tree.list"));
         assert!(member_profile_read("spawn_tree.load"));
         assert!(!member_profile_read("spawn_tree.save"));

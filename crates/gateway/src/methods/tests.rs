@@ -103,6 +103,35 @@ async fn session_control_reads_idle_and_drives_the_live_loop_state() {
 }
 
 #[tokio::test]
+async fn stale_native_grant_cannot_control_children() {
+    use crate::permissions::{Principal, SessionGrant, SessionOperation};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), ..Default::default() };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    let mut local = peer(true);
+    let created = gateway.shared.dispatch("session.create", &json!({"title":"Children"}), &local).await.unwrap();
+    let sid = created["session_id"].as_str().unwrap();
+    gateway.shared.dispatch("session.resume", &json!({"session_id":sid}), &local).await.unwrap();
+    local.principal = Some(Principal::scoped_at_route(
+        gateway.shared.profile_name.clone(),
+        SessionGrant {
+            actor: "fixture".into(),
+            sessions: [sid.to_owned()].into(),
+            operations: [SessionOperation::Control].into(),
+        },
+        crate::peer_routes::initial_route_generation() + 1,
+    ));
+    let params = json!({"session_id":sid,"subagent_id":"child","text":"Focus here"});
+    // Exercise the handler fence after dispatch and attachment.
+    let interrupted = gateway.shared.subagent_interrupt(&params, &local).await.unwrap_err();
+    let steered = gateway.shared.subagent_steer(&params, &local).await.unwrap_err();
+    assert_eq!(interrupted.data["reason"], "stale_route");
+    assert_eq!(steered.data["reason"], "stale_route");
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn concurrent_delegation_pauses_leave_flag_and_ledgers_agreed() {
     let dir = tempfile::tempdir().unwrap();
     let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };

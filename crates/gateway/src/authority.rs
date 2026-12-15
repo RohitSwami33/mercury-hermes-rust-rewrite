@@ -638,7 +638,7 @@ impl AdmissionOrigin {
     }
 }
 
-fn stale_route(view: &View) -> RpcError {
+pub(super) fn stale_route(view: &View) -> RpcError {
     let mut error = RpcError::fenced("stale_route", "The session route changed; refresh before submitting work", view);
     error.data["route_generation"] = json!(view.authority.route.generation);
     error
