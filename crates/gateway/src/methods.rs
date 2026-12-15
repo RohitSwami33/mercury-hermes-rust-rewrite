@@ -38,6 +38,9 @@ pub(super) const METHODS: &[&str] = &[
     "free_tier.status",
     "i18n.catalog",
     "i18n.languages",
+    "image.attach",
+    "image.attach_bytes",
+    "image.detach",
     "inbox.list",
     "inbox.read",
     "insights.get",
@@ -1327,6 +1330,7 @@ fn unlink_profile_assets(dir: &Path, asset: &str) -> Result<usize> {
 mod btw;
 mod dispatch;
 mod external_routine;
+mod images;
 mod native_cron;
 mod session_undo;
 mod small_verbs;
@@ -1577,5 +1581,7 @@ fn battery() -> Option<Value> {
     None
 }
 
+#[cfg(test)]
+mod image_tests;
 #[cfg(test)]
 mod tests;

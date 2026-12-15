@@ -342,8 +342,13 @@ impl Shared {
         // Writes need the private local client, like `cron.manage` changes. Upstream
         // `cron.status` and the observatory form of `cron.recover` only read admitted
         // work, so they stay open to any canonical peer; the boot scan settles runs.
+        // `image.attach` names a host file (like the `pdf.attach` path
+        // variant in b11): it joins `changes` here so a non-local-native
+        // peer is refused at the dispatch gate, trimmed the same way in
+        // the Teams classifier and handler. The bytes/detach/drop verbs
+        // stage through the session like `file.attach` and stay open.
         let changes = (method == "cron.manage" && params["action"].as_str().is_some_and(|action| action != "list"))
-            || matches!(method, "cron.submit" | "cron.cancel")
+            || matches!(method, "cron.submit" | "cron.cancel" | "image.attach")
             || (method == "cron.recover"
                 && params.get("job_id").is_none_or(|value| value.is_null())
                 && params.get("request_id").is_none_or(|value| value.is_null()));
@@ -1080,6 +1085,9 @@ impl Shared {
             "cron.status" => self.native_cron_status(params).await,
             "cron.cancel" => self.native_cron_cancel(params).await,
             "cron.recover" => self.native_cron_recover(params).await,
+            "image.attach" => self.native_image_attach(params, peer).await,
+            "image.attach_bytes" => self.native_image_attach_bytes(params, peer).await,
+            "image.detach" => self.native_image_detach(params, peer).await,
             "rollback.list" | "rollback.diff" | "rollback.restore" | "rollback.session_diff" => {
                 self.workspace_recovery(method, params, peer).await
             }

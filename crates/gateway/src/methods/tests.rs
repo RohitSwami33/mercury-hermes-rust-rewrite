@@ -4,6 +4,7 @@ mod btw;
 mod client_hello;
 mod external_routine;
 mod groups;
+mod images;
 mod profile;
 mod request_answer;
 mod resume_queue;
@@ -822,6 +823,7 @@ async fn every_advertised_method_answers_in_its_published_shape() {
         "spawn_tree.load", "spawn_tree.save",
         "inbox.read", "skill.rollback", "terminal.resize", "i18n.catalog",
         "request.answer", "command.dispatch",
+        "image.attach", "image.attach_bytes", "image.detach",
     ];
     for method in METHODS.iter().filter(|name| !name.starts_with("session.") && !name.starts_with("rollback.") && !unanswered.contains(name)
         && !exercised_with_arguments.contains(name))
