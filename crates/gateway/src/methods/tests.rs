@@ -460,7 +460,7 @@ async fn native_cron_recover_settles_stuck_runs_and_skips_uncertain_admissions()
     let session = gateway.shared.session(&chat.id).await.unwrap();
     store.begin(&uncertain, now).unwrap();
     let submission = format!("cron:{}", uncertain.run.id);
-    gateway.shared.submit_background(session.clone(), "scheduled".into(), submission.clone(), false, false).await.unwrap();
+    gateway.shared.submit_background(session.clone(), "scheduled".into(), submission.clone(), false, None).await.unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         while gateway.shared.submission_receipt(&session, &submission).is_none_or(|receipt| receipt["status"] != "terminal") {
             tokio::time::sleep(Duration::from_millis(10)).await;

@@ -26,6 +26,8 @@ mod reply_file_conformance;
 mod protection_conformance;
 #[path = "effects_conformance.rs"]
 mod effects_conformance;
+#[path = "import_review_conformance.rs"]
+mod import_review_conformance;
 
 const LIMIT: Duration = Duration::from_secs(12);
 
@@ -368,18 +370,17 @@ fn prompt_id(attempt: &SendAttempt) -> &str {
     action_id
 }
 
-#[tokio::test]
-async fn cpa_channel_report_is_operator_only_and_keeps_other_messages_moving() {
+mod report_fixture {
     use futures_util::future::BoxFuture;
     use mercury_engine::{Config, models::{ConfiguredEndpoint, Model as CatalogModel, ModelRoute, ProviderCatalog}};
     use reqwest::Client;
     use std::{path::Path, sync::atomic::{AtomicUsize, Ordering}};
     use tokio::sync::Semaphore;
 
-    struct ReportFixture {
-        calls: AtomicUsize,
-        started: Semaphore,
-        release: Semaphore,
+    pub(super) struct ReportFixture {
+        pub(super) calls: AtomicUsize,
+        pub(super) started: Semaphore,
+        pub(super) release: Semaphore,
     }
 
     impl ProviderCatalog for ReportFixture {
@@ -391,7 +392,9 @@ async fn cpa_channel_report_is_operator_only_and_keeps_other_messages_moving() {
             Box::pin(async { ModelRoute::default() })
         }
         fn context_length(&self, _: &Config) -> Option<u64> { None }
-        fn identity(&self, _: &Config) -> Option<[u8; 32]> { None }
+        fn identity(&self, config: &Config) -> Option<[u8; 32]> {
+            (config.api_key == "proxy-fixture").then_some([7; 32])
+        }
         fn group_label<'a>(&self, group: &'a str) -> &'a str { group }
         fn report<'a>(&self, _: &'a Config, _: &'a Client, _: Option<&'a str>, _: bool, _: bool)
             -> BoxFuture<'a, anyhow::Result<String>> {
@@ -411,11 +414,18 @@ async fn cpa_channel_report_is_operator_only_and_keeps_other_messages_moving() {
         }
     }
 
-    static REPORT: ReportFixture = ReportFixture {
+    pub(super) static REPORT: ReportFixture = ReportFixture {
         calls: AtomicUsize::new(0),
         started: Semaphore::const_new(0),
         release: Semaphore::const_new(0),
     };
+}
+
+use report_fixture::REPORT;
+
+#[tokio::test]
+async fn cpa_channel_report_is_operator_only_and_keeps_other_messages_moving() {
+    use std::sync::atomic::Ordering;
     mercury_engine::models::register_cliproxyapi(&REPORT);
 
     let root = TempDir::new().unwrap();
@@ -2326,7 +2336,7 @@ async fn scheduler_recovers_only_committed_routine_results_after_handoff() {
         store.begin(&claim, now).unwrap();
         let run_session = gateway.shared.session(&run_chat.id).await.unwrap();
         let submission = format!("cron:{}", claim.run.id);
-        gateway.shared.submit_background(run_session.clone(), prompt.into(), submission.clone(), true, false)
+        gateway.shared.submit_background(run_session.clone(), prompt.into(), submission.clone(), true, None)
             .await.unwrap();
         timeout(LIMIT, async {
             loop {
@@ -2675,7 +2685,7 @@ async fn restart_publishes_a_completed_webhook_outside_the_display_log() {
     let session = gateway.shared.session(&summary.id).await.unwrap();
     library.record_delivery_checked(&hook.name,&hook.secret,Delivery {id:Some("first".into()),status:"received".into(),..Default::default()},Some(summary.id)).unwrap();
     let id = "webhook:recover:first";
-    gateway.shared.submit_background(session.clone(), "durable reply".into(), id.into(), true, false).await.unwrap();
+    gateway.shared.submit_background(session.clone(), "durable reply".into(), id.into(), true, None).await.unwrap();
     timeout(LIMIT, async {
         while !gateway.shared.submission_receipt(&session,id).is_some_and(|r| r["status"]=="terminal") {
             sleep(Duration::from_millis(20)).await;
