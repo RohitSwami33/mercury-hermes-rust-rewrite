@@ -12,6 +12,17 @@ plutil -lint "$app/Contents/Info.plist" >/dev/null
 test "$(plutil -extract CFBundleExecutable raw -o - "$app/Contents/Info.plist")" = mercury
 test "$(plutil -extract CFBundleDisplayName raw -o - "$app/Contents/Info.plist")" = Mercury
 test "$(plutil -extract CFBundleURLTypes.0.CFBundleURLSchemes.0 raw -o - "$app/Contents/Info.plist")" = mercury
+test "$(plutil -extract CFBundleDevelopmentRegion raw -o - "$app/Contents/Info.plist")" = en
+for locale in en zh-Hans zh-Hant; do
+    strings="$app/Contents/Resources/$locale.lproj/InfoPlist.strings"
+    for key in NSMicrophoneUsageDescription NSSpeechRecognitionUsageDescription; do
+        value=$(plutil -extract "$key" raw -o - "$strings")
+        test -n "$value"
+        if [ "$locale" = en ]; then
+            test "$value" = "$(plutil -extract "$key" raw -o - "$app/Contents/Info.plist")"
+        fi
+    done
+done
 cmp "$app/Contents/Resources/Mercury.icns" "$root/assets/icon.icns"
 codesign --verify --deep --strict "$app"
 

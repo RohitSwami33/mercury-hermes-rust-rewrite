@@ -4,6 +4,7 @@
 //! stand in for the title bar: a double click on one maximizes the window (`drag_area`). A finger's
 //! pull on one, or its touch on a grip, brings the desktop's frame back, which is what a finger
 //! can move and resize the window by.
+use crate::i18n::tr;
 use super::{Message, portal_shell::roles, ui::quiet_button};
 use crate::appearance::text;
 use iced::{Element, Event, Fill, Font, Length, Padding, Point, Rectangle, Renderer, Size, Subscription, Task, Theme, Vector, mouse, touch,
@@ -62,11 +63,11 @@ impl State {
     /// is the shell the window shows.
     pub(super) fn layer<'a>(&self, dark: bool, portal: bool) -> Element<'a, Message> {
         if self.desktop { return Space::new().into(); }
-        let (glyph, label) = if self.maximized { ('\u{eabb}', "Restore") } else { ('\u{eab9}', "Maximize") };
+        let (glyph, label) = if self.maximized { ('\u{eabb}', tr("Restore")) } else { ('\u{eab9}', tr("Maximize")) };
         let controls = row![
-            control('\u{eaba}', "Minimize", Message::WindowFrame(Action::Minimize), dark),
+            control('\u{eaba}', tr("Minimize"), Message::WindowFrame(Action::Minimize), dark),
             control(glyph, label, Message::WindowFrame(Action::ToggleMaximize), dark),
-            control('\u{eab8}', "Close", Message::Close, dark),
+            control('\u{eab8}', tr("Close"), Message::Close, dark),
         ];
         let top = if portal { PORTAL_TOP } else { CLASSIC_TOP };
         let controls = container(controls).width(Fill).align_right(Fill).padding(Padding { top, right: CONTROLS_RIGHT, ..Default::default() });

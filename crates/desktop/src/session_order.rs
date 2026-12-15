@@ -1,5 +1,6 @@
 //! The sidebar's session ordering (Mercury's sidebar filter menu): most recently active
 //! first, newest created first, or by title. Pinned sessions keep their own manual order.
+use crate::i18n::tr;
 use mercury_library::SessionSummary;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -15,9 +16,9 @@ impl SessionOrder {
 
     pub(super) fn label(self) -> &'static str {
         match self {
-            Self::Updated => "Last active",
-            Self::Created => "Date created",
-            Self::Title => "Title",
+            Self::Updated => tr("Last active"),
+            Self::Created => tr("Date created"),
+            Self::Title => tr("Title"),
         }
     }
 

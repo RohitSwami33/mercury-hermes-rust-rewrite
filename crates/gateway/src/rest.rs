@@ -509,20 +509,6 @@ pub(super) async fn history(
         }
     } else { None };
     let id = summary.id;
-    let live = shared.sessions.lock().await.get(&id).cloned();
-    let messages = if let Some(session) = live {
-        let view = lock(&session.view);
-        transcript(&id, &view.history, Some(&view.authority))
-    } else {
-        let result = shared.library.session_dir(&id).and_then(|directory| {
-            read_record(&directory)
-                .map(|record| transcript(&id, &record.history, record.authority.as_ref()))
-        });
-        match result {
-            Ok(messages) => messages,
-            Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable"),
-        }
-    };
     let limit = query.limit.unwrap_or(500).min(500);
     let offset = query.offset.unwrap_or(0);
     let scope = transcript_page::Scope {
@@ -531,10 +517,6 @@ pub(super) async fn history(
         // Reads without a view flag have always included compacted rows.
         view: transcript_page::View::from_include_compacted(query.include_compacted.unwrap_or(true)),
     };
-    let mut messages = messages;
-    if scope.view == transcript_page::View::Active {
-        messages.retain(|row| row["compacted"] == 0);
-    }
     let project = |mut message: Value| {
         message["id"] = message["row_id"].clone();
         message["session_id"] = json!(id);
@@ -548,36 +530,51 @@ pub(super) async fn history(
         }
         message
     };
-    // Show all and Copy use the original row ID, even when earlier turns are compacted.
-    if let Some(row_id) = message_id {
-        let Some(row) = messages.into_iter().find(|row| row["row_id"] == row_id) else {
-            return error(StatusCode::NOT_FOUND, "Message not found");
-        };
-        return protected_read(&shared, member, revision, json!({
-            "session_id":id, "profile":shared.profile_name, "message":project(row)
-        }));
-    }
     let request = transcript_page::Request {
         latest: order == "latest",
         limit,
         offset,
         before_cursor: query.before_cursor.as_deref(),
     };
-    let transcript_page::Window { start, end, has_more, next_cursor } =
-        match transcript_page::window(&messages, scope, request) {
-            Ok(window) => window,
-            Err(detail) => return error(StatusCode::BAD_REQUEST, detail),
+    let render = |history: &History, authority: Option<&Authority>| -> Result<Value, Response> {
+        if let Some(row_id) = message_id {
+            let Some(row) = transcript_page::single(history, authority, scope, row_id) else {
+                return Err(error(StatusCode::NOT_FOUND, "Message not found"));
+            };
+            return Ok(json!({
+                "session_id":id, "profile":shared.profile_name, "message":project(row)
+            }));
+        }
+        let (transcript_page::Window { start, end, has_more, next_cursor }, mut messages) =
+            match transcript_page::read(history, authority, scope, request) {
+                Ok(page) => page,
+                Err(detail) => return Err(error(StatusCode::BAD_REQUEST, detail)),
+            };
+        if let Some(limit) = query.tool_preview_chars {
+            let first = transcript_page::hidden(history, scope.view) + start;
+            tool_preview::bound_page(history, first, &mut messages, limit);
+        }
+        let page: Vec<_> = messages.into_iter().map(project).collect();
+        Ok(json!({"session_id":id,"profile":shared.profile_name,"messages":page,
+            "pagination":{"limit":limit,"offset":offset,"order":order,"returned":end-start,
+                "has_more":has_more,"next_cursor":next_cursor}}),
+        )
+    };
+    let live = shared.sessions.lock().await.get(&id).cloned();
+    let body = if let Some(session) = live {
+        let view = lock(&session.view);
+        render(&view.history, Some(&view.authority))
+    } else {
+        let record = shared.library.session_dir(&id).and_then(|directory| read_record(&directory));
+        let Ok(record) = record else {
+            return error(StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable");
         };
-    // Fingerprint the original cursor row before previewing only the requested window.
-    if let Some(limit) = query.tool_preview_chars {
-        tool_preview::bound(&mut messages, start..end, limit);
+        render(&record.history, record.authority.as_ref())
+    };
+    match body {
+        Ok(value) => protected_read(&shared, member, revision, value),
+        Err(response) => response,
     }
-    let page: Vec<_> = messages.into_iter().skip(start).take(end - start).map(project).collect();
-    protected_read(
-        &shared, member, revision, json!({"session_id":id,"profile":shared.profile_name,"messages":page,
-        "pagination":{"limit":limit,"offset":offset,"order":order,"returned":end-start,
-            "has_more":has_more,"next_cursor":next_cursor}}),
-    )
 }
 
 #[cfg(test)]
