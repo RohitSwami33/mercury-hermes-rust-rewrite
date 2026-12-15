@@ -32,6 +32,17 @@ fn plugin_fixture(root: &Path, entry: &plugins::CatalogEntry, sha: &str, enabled
     .unwrap();
 }
 
+fn seed_sibling(root: &Path, template: &str) {
+    let mut manifest: Value = serde_json::from_str(template).unwrap();
+    manifest["name"] = json!("sibling");
+    let mut records = plugins::installed(root).unwrap();
+    let sibling = plugins::CatalogEntry { name: "sibling".into(), ..example_entry() };
+    plugin_fixture(root, &sibling, &"e".repeat(40), true, &manifest.to_string());
+    records.extend(plugins::installed(root).unwrap());
+    fs::write(root.join("plugins/installed.json"), serde_json::to_vec(&records).unwrap()).unwrap();
+    plugins::merge_config(root, "sibling", json!({"greeting":"keep me"}).as_object().unwrap(), None).unwrap();
+}
+
 fn example_entry() -> plugins::CatalogEntry {
     plugins::CatalogEntry {
         name: "example".into(),
@@ -175,12 +186,7 @@ async fn plugins_manage_settings_writes_non_secret_only() {
     })
     .to_string();
     plugin_fixture(&root, &example_entry(), &"f".repeat(40), true, &manifest);
-    let mut records = plugins::installed(&root).unwrap();
-    let sibling = plugins::CatalogEntry { name: "sibling".into(), ..example_entry() };
-    plugin_fixture(&root, &sibling, &"e".repeat(40), true, &manifest);
-    records.extend(plugins::installed(&root).unwrap());
-    fs::write(root.join("plugins/installed.json"), serde_json::to_vec(&records).unwrap()).unwrap();
-    plugins::merge_config(&root, "sibling", json!({"greeting":"keep me"}).as_object().unwrap(), None).unwrap();
+    seed_sibling(&root, &manifest);
     let local = peer(true);
     let call = async |params: Value| gateway.shared.dispatch("plugins.manage", &params, &local).await;
 
@@ -270,6 +276,7 @@ async fn plugins_manage_settings_preserve_secrets_and_refuse_unknown() {
     })
     .to_string();
     plugin_fixture(&root, &example_entry(), &"f".repeat(40), true, &manifest);
+    seed_sibling(&root, &manifest);
     // Seed a sealed secret plus a non-secret value through the engine
     // directly (the gateway verb itself refuses secret keys).
     let seed_values = json!({"api_token": "s3cr3t-value", "greeting": "hi"}).as_object().unwrap().clone();
