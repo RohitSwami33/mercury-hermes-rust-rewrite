@@ -112,6 +112,142 @@ async fn session_control_reads_idle_and_drives_the_live_loop_state() {
 }
 
 #[tokio::test]
+async fn subagent_tail_pages_the_persisted_child_transcript() {
+    use mercury_engine::subagents::Progress;
+
+    let dir = tempfile::tempdir().unwrap();
+    let library = Library::open(dir.path()).unwrap();
+    let parent = library.create_session(None, Some("Parent")).unwrap();
+    let child = "fixture-child";
+    let child_dir = dir.path().join("subagents").join(child);
+    let mut history = History::default();
+    history.turns.push(mercury_engine::Turn {
+        prompt: "child prompt".into(),
+        attachments: Vec::new(),
+        context: String::new(),
+        model: "fixture".into(),
+        entries: vec![Entry::Assistant { text: "child answer".into(), calls: Vec::new(), continuation: None }],
+        status: mercury_engine::Status::Complete,
+        message_times: Vec::new(),
+    });
+    mercury_engine::create_conversation(&child_dir, &history).unwrap();
+    let rows = std::collections::BTreeMap::from([(child.to_owned(), Progress {
+        id: child.to_owned(),
+        delegation_id: "batch".into(),
+        status: "completed".into(),
+        session_dir: child_dir,
+        ..Default::default()
+    })]);
+    std::fs::write(parent.directory.join("delegations.json"), serde_json::to_vec(&rows).unwrap()).unwrap();
+
+    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), ..Default::default() };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    let local = peer(true);
+    gateway.shared.dispatch("session.resume", &json!({"session_id":parent.id}), &local).await.unwrap();
+    let recent = gateway.shared.dispatch("subagent.tail",
+        &json!({"session_id":parent.id,"subagent_id":child,"limit":1}), &local,
+    ).await.unwrap();
+    assert_eq!(recent["lines"][0]["text"], "child answer");
+    assert_eq!(recent["count"], 1);
+    assert_eq!(recent["has_more"], true);
+    let earlier = gateway.shared.dispatch("subagent.tail",
+        &json!({"session_id":parent.id,"subagent_id":child,"limit":1,"before_cursor":recent["next_cursor"]}), &local,
+    ).await.unwrap();
+    assert_eq!(earlier["lines"][0]["text"], "child prompt");
+    assert_eq!(earlier["has_more"], false);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn stale_native_grant_cannot_control_children() {
+    use crate::permissions::{Principal, SessionGrant, SessionOperation};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), ..Default::default() };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    let mut local = peer(true);
+    let created = gateway.shared.dispatch("session.create", &json!({"title":"Children"}), &local).await.unwrap();
+    let sid = created["session_id"].as_str().unwrap();
+    gateway.shared.dispatch("session.resume", &json!({"session_id":sid}), &local).await.unwrap();
+    local.principal = Some(Principal::scoped_at_route(
+        gateway.shared.profile_name.clone(),
+        SessionGrant {
+            actor: "fixture".into(),
+            sessions: [sid.to_owned()].into(),
+            operations: [SessionOperation::Control].into(),
+        },
+        crate::peer_routes::initial_route_generation() + 1,
+    ));
+    let params = json!({"session_id":sid,"subagent_id":"child","text":"Focus here"});
+    // Exercise the handler fence after dispatch and attachment.
+    let interrupted = gateway.shared.subagent_interrupt(&params, &local).await.unwrap_err();
+    let steered = gateway.shared.subagent_steer(&params, &local).await.unwrap_err();
+    assert_eq!(interrupted.data["reason"], "stale_route");
+    assert_eq!(steered.data["reason"], "stale_route");
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_delegation_pauses_leave_flag_and_ledgers_agreed() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    let local = peer(true);
+    let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &local).await;
+    let sid = call("session.create", json!({"title":"Pauses"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+    call("session.resume", json!({"session_id":sid})).await.unwrap();
+
+    let live = gateway.shared.session(&sid).await.unwrap();
+    let flag = || gateway.shared.delegation_paused.load(std::sync::atomic::Ordering::SeqCst);
+
+    for paused in [true, false] {
+        assert_eq!(flag(), !paused);
+        assert_eq!(live.delegations.is_paused(), !paused);
+        let sessions = gateway.shared.sessions.lock().await;
+        let shared = gateway.shared.clone();
+        let dispatch = tokio::spawn(async move {
+            let params = json!({"paused": paused});
+            let peer = peer(true);
+            shared.dispatch("delegation.pause", &params, &peer).await
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        for _ in 0..100 {
+            assert_eq!(flag(), !paused, "pause flag moved while the sessions lock was held");
+            assert!(!dispatch.is_finished(), "pause dispatch finished while the sessions lock was held");
+            if tokio::time::Instant::now() >= deadline {
+                panic!("spawned delegation.pause dispatch did not reach the sessions lock await within the bounded yields while the lock was held");
+            }
+            tokio::task::yield_now().await;
+        }
+        drop(sessions);
+        dispatch.await.unwrap().unwrap();
+        assert_eq!(flag(), paused);
+        assert_eq!(live.delegations.is_paused(), paused);
+    }
+
+    for _ in 0..4 {
+        let race = |paused: bool| {
+            let shared = gateway.shared.clone();
+            let peer = peer(true);
+            tokio::spawn(async move {
+                let params = json!({"paused": paused});
+                shared.dispatch("delegation.pause", &params, &peer).await
+            })
+        };
+        let (pausing, unpausing) = (race(true), race(false));
+        pausing.await.unwrap().unwrap();
+        unpausing.await.unwrap().unwrap();
+        let flag = gateway.shared.delegation_paused.load(std::sync::atomic::Ordering::SeqCst);
+        let sessions = gateway.shared.sessions.lock().await;
+        assert!(!sessions.is_empty());
+        for session in sessions.values() {
+            assert_eq!(session.delegations.is_paused(), flag);
+        }
+    }
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn session_control_drives_the_goal_lifecycle_and_it_survives_a_restart() {
     use crate::session_loop::{LoopCommand, LoopSpec};
 
@@ -732,6 +868,36 @@ async fn every_advertised_method_answers_in_its_published_shape() {
     call("bot_relay.deliver", json!({"id":settle_id,"profile":"work","message":"shape settle","from_profile":"work"})).await.unwrap();
     assert_eq!(call("bot_relay.settle", json!({"id":settle_id})).await.unwrap()["reason"], "runtime_coordination_required");
 
+    {
+        use mercury_engine::subagents::Progress;
+        use std::collections::BTreeMap;
+        let owner = call("session.create", json!({"title":"Delegation shape"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+        call("session.close", json!({"session_id":owner})).await.unwrap();
+        let ledger: BTreeMap<String, Progress> = BTreeMap::from([
+            ("child-held".into(), Progress { id: "child-held".into(), delegation_id: "batch".into(), goal: "Hold".into(), status: "running".into(), started_at: 1700000000, updated_at: 1700000000, ..Default::default() }),
+            ("child-done".into(), Progress { id: "child-done".into(), delegation_id: "batch".into(), goal: "Finish".into(), status: "completed".into(), summary: Some("Done".into()), task_index: 1, started_at: 1700000000, updated_at: 1700000060, ..Default::default() }),
+        ]);
+        let dir = shared.library.session_dir(&owner).unwrap();
+        fs::write(dir.join("delegations.json"), serde_json::to_vec(&ledger).unwrap()).unwrap();
+        call("session.resume", json!({"session_id":owner})).await.unwrap();
+        let listed = call("subagent.list", json!({"session_id":owner})).await.unwrap();
+        assert_eq!(listed["subagents"], json!([]));
+        assert_eq!(listed["delegations"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["delegations"][0]["delegation_id"], "batch");
+        assert_eq!(listed["delegations"][0]["status"], "interrupted");
+        let missed = call("subagent.interrupt", json!({"session_id":owner,"subagent_id":"child-held"})).await.unwrap();
+        assert_eq!(missed, json!({"found":false,"subagent_id":"child-held"}));
+        assert_eq!(call("subagent.roster", json!({})).await.unwrap()["sessions"], json!([]));
+        let status = call("delegation.status", json!({})).await.unwrap();
+        assert_eq!(status["active"], json!([]));
+        assert_eq!(status["paused"], false);
+        assert_eq!(status["max_spawn_depth"], 1);
+        assert_eq!(status["max_concurrent_children"], 3);
+        assert_eq!(call("delegation.pause", json!({"paused":true})).await.unwrap(), json!({"paused":true}));
+        assert_eq!(call("delegation.status", json!({})).await.unwrap()["paused"], true);
+        assert_eq!(call("delegation.pause", json!({"paused":false})).await.unwrap(), json!({"paused":false}));
+    }
+
     // command.dispatch needs its command name; the version builtin answers.
     assert_eq!(call("command.dispatch", json!({"name":"version"})).await.unwrap()["type"], "exec");
 
@@ -821,6 +987,8 @@ async fn every_advertised_method_answers_in_its_published_shape() {
         "skill.curator.configure", "skill.curator.pin", "skill.curator.restore",
         "skill.protect", "skill.review.get", "skill.review.approve", "skill.review.reject",
         "spawn_tree.load", "spawn_tree.save",
+        "delegation.pause", "delegation.status",
+        "subagent.interrupt", "subagent.list", "subagent.roster", "subagent.steer", "subagent.tail",
         "inbox.read", "skill.rollback", "terminal.resize", "i18n.catalog",
         "request.answer", "command.dispatch",
         "image.attach", "image.attach_bytes", "image.detach",
