@@ -120,16 +120,14 @@ impl Library {
         is_primary: bool,
     ) -> Result<Project> {
         let path = folder_path(path)?;
-        if is_primary {
-            ensure_primary_dir(&path)?;
-        }
         self.with_catalog(true, |catalog| {
             let project = catalog
                 .projects
                 .iter_mut()
                 .find(|project| project.id == id)
                 .context("Workspace does not exist in this library")?;
-            if is_primary || !project.folders.iter().any(|folder| folder.is_primary) {
+            let promote = is_primary || !project.folders.iter().any(|folder| folder.is_primary);
+            if promote {
                 ensure_primary_dir(&path)?;
             }
             if let Some(existing) = project
@@ -148,7 +146,7 @@ impl Library {
                     added_at: Some(now()),
                 });
             }
-            if is_primary || !project.folders.iter().any(|folder| folder.is_primary) {
+            if promote {
                 set_primary_locked(project, &path);
             }
             Ok(project.clone())
@@ -156,8 +154,8 @@ impl Library {
     }
 
     /// Detach a folder, answering the refreshed project. Removing the primary
-    /// repoints it at the earliest remaining folder. A project must keep at
-    /// least one folder, because its stored workspace path is required.
+    /// selects the first remaining directory on this host. If there is
+    /// none, retain the original project and its primary path.
     pub fn remove_folder(&self, id: &str, path: &Path) -> Result<Project> {
         let path = folder_path(path)?;
         self.with_catalog(true, |catalog| {
@@ -180,7 +178,10 @@ impl Library {
             let was_primary = project.folders[index].is_primary;
             project.folders.remove(index);
             if was_primary {
-                let next = project.folders[0].path.clone();
+                let next = project.folders.iter()
+                    .find(|folder| folder.path.is_dir())
+                    .context("Choose an existing primary folder before removing this one")?
+                    .path.clone();
                 set_primary_locked(project, &next);
             }
             Ok(project.clone())
@@ -231,19 +232,19 @@ impl Library {
         let primary =
             std::fs::canonicalize(path).context("Choose an existing workspace folder")?;
         ensure!(primary.is_dir(), "The workspace must be an existing folder");
-        let mut resolved: Vec<PathBuf> = Vec::new();
+        let mut resolved = vec![primary.clone()];
         for folder in folders {
             let folder = folder_path(folder)?;
-            if folder != primary && !resolved.contains(&folder) {
+            if !resolved.contains(&folder) {
                 resolved.push(folder);
             }
         }
         self.with_catalog(true, |catalog| {
-            let index = match catalog.projects.iter().position(|project| {
-                project
-                    .folder_list()
-                    .iter()
-                    .any(|folder| folder.path == primary || resolved.contains(&folder.path))
+            // Prefer the requested workspace over matches on extra folders.
+            let index = match resolved.iter().find_map(|path| {
+                catalog.projects.iter().position(|project| {
+                    project.folders.iter().any(|folder| &folder.path == path)
+                })
             }) {
                 Some(index) => index,
                 None => {
@@ -252,38 +253,23 @@ impl Library {
                         .unwrap_or(primary.as_os_str())
                         .to_string_lossy()
                         .into_owned();
-                    let mut folders = vec![ProjectFolder {
-                        path: primary.clone(),
-                        label: None,
-                        is_primary: true,
-                        added_at: Some(now()),
-                    }];
-                    folders.extend(resolved.iter().cloned().map(|path| ProjectFolder {
-                        path,
-                        label: None,
-                        is_primary: false,
-                        added_at: Some(now()),
-                    }));
                     catalog.projects.push(Project {
                         id: new_id("project"),
                         name,
-                        path: primary.clone(),
+                        path: primary,
                         archived: false,
-                        folders,
+                        folders: Vec::new(),
                     });
                     catalog.projects.len() - 1
                 }
             };
-            for folder in &resolved {
-                if !catalog.projects[index]
-                    .folders
-                    .iter()
-                    .any(|attached| &attached.path == folder)
-                {
-                    catalog.projects[index].folders.push(ProjectFolder {
-                        path: folder.clone(),
+            let attached = &mut catalog.projects[index].folders;
+            for path in resolved {
+                if !attached.iter().any(|folder| folder.path == path) {
+                    attached.push(ProjectFolder {
+                        path,
                         label: None,
-                        is_primary: false,
+                        is_primary: attached.is_empty(),
                         added_at: Some(now()),
                     });
                 }
