@@ -2,6 +2,7 @@
 //! Electron OAuthPicker's provider rows ("Connected" / "Other providers"
 //! disclosure). Device-code providers sign in here; external ones run their
 //! CLI in the Terminal pane, as Electron does.
+use crate::i18n::tr;
 use super::{Mercury, Message, Screen, settings, ui};
 use crate::appearance::text;
 use mercury_engine::{CancellationToken, Config, accounts::{self, DeviceLogin, Flow}};
@@ -43,7 +44,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         Action::Finished(run, id, result) if run == state.run => {
             state.login = None; state.cancel = None;
             match result {
-                Ok(()) => { state.notice = Some(format!("{} connected.", accounts::provider(id).map_or(id, |p| p.name))); return update(app, Action::Use(id)); }
+                Ok(()) => { state.notice = Some(crate::tr_format!("{} connected.", "已连接 {}。", "已連線 {}。", accounts::provider(id).map_or(id, |p| tr(p.name)))); return update(app, Action::Use(id)); }
                 Err(e) if e.contains("cancelled") => {}
                 Err(e) => state.error = Some(e),
             }
@@ -57,17 +58,17 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             app.models.invalidate(); app.models.load_options(&app.config);
             // Remembered as the account, so a saved key sharing its URL is not used after a restart.
             if let Err(e) = super::Preferences::save(&app.config, Some(&super::models::account_choice(id))) { app.accounts.error = Some(e); return Task::none(); }
-            app.accounts.notice = Some(format!("Chats now use {} · {}.", provider.name, provider.default_model));
+            app.accounts.notice = Some(crate::tr_format!("Chats now use {} · {}.", "聊天现在使用 {} · {}。", "聊天現在使用 {} · {}。", tr(provider.name), provider.default_model));
         }
         Action::Use(_) => {}
         Action::Disconnect(id) => match accounts::disconnect(id) {
-            Ok(true) => state.notice = Some(format!("{} was removed.", accounts::provider(id).map_or(id, |p| p.name))),
-            Ok(false) => state.error = Some(format!("{} is signed in through its own CLI — sign out there.", accounts::provider(id).map_or(id, |p| p.name))),
+            Ok(true) => state.notice = Some(crate::tr_format!("{} was removed.", "已移除 {}。", "已移除 {}。", accounts::provider(id).map_or(id, |p| tr(p.name)))),
+            Ok(false) => state.error = Some(crate::tr_format!("{} is signed in through its own CLI — sign out there.", "{} 已通过其 CLI 登录，请在那里退出。", "{} 已透過其 CLI 登入，請在那裡登出。", accounts::provider(id).map_or(id, |p| tr(p.name)))),
             Err(e) => state.error = Some(format!("{e:#}")),
         },
         Action::External(id) => {
             let Some(provider) = accounts::provider(id) else { return Task::none() };
-            state.notice = Some(format!("Running `{}` in the terminal. Finish the sign-in there, then come back.", provider.cli_command));
+            state.notice = Some(crate::tr_format!("Running `{}` in the terminal. Finish the sign-in there, then come back.", "正在终端中运行 `{}`。请在那里完成登录后返回。", "正在終端機中執行 `{}`。請在那裡完成登入後返回。", provider.cli_command));
             app.screen = Screen::Chat;
             app.right_pane = Some(super::RightPane::Terminal);
             app.sync_terminal_context();
@@ -82,52 +83,52 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     let state = &app.accounts; let p = ui::palette(app.dark);
     let mut col = column![].spacing(6);
     if let Some(login) = &state.login {
-        let name = accounts::provider(login.provider).map_or("", |p| p.name);
+        let name = accounts::provider(login.provider).map_or("", |p| tr(p.name));
         col = col.push(column![
-            text(format!("Sign in with {name}")).size(14).font(settings::semibold()),
-            text("We opened the sign-in page in your browser. Enter this code there:").size(13).color(p.muted),
+            text(crate::tr_format!("Sign in with {name}", "使用 {name} 登录", "使用 {name} 登入")).size(14).font(settings::semibold()),
+            text(tr("We opened the sign-in page in your browser. Enter this code there:")).size(13).color(p.muted),
             button(text(login.user_code.clone()).size(22).font(Font::MONOSPACE)).padding([6, 12]).style(button::text).on_press(Message::Copy(login.user_code.clone())),
-            row![button(text("Re-open sign-in page").size(12)).style(button::text).on_press(Message::Link(login.verification_url.clone())), Space::new().width(Fill),
-                text("Waiting for you to authorize…").size(12).color(p.muted),
-                button(text("Cancel").size(12)).style(button::text).on_press(Message::Account(Action::Cancel))].spacing(12).align_y(Alignment::Center),
+            row![button(text(tr("Re-open sign-in page")).size(12)).style(button::text).on_press(Message::Link(login.verification_url.clone())), Space::new().width(Fill),
+                text(tr("Waiting for you to authorize…")).size(12).color(p.muted),
+                button(text(tr("Cancel")).size(12)).style(button::text).on_press(Message::Account(Action::Cancel))].spacing(12).align_y(Alignment::Center),
         ].spacing(8)).push(Space::new().height(8));
     } else if let Some(id) = state.starting {
-        col = col.push(text(format!("Starting sign-in for {}…", accounts::provider(id).map_or(id, |p| p.name))).size(13).color(p.muted));
+        col = col.push(text(crate::tr_format!("Starting sign-in for {}…", "正在启动 {} 登录…", "正在啟動 {} 登入…", accounts::provider(id).map_or(id, |p| tr(p.name)))).size(13).color(p.muted));
     }
     let rows: Vec<_> = accounts::CATALOG.iter().map(|provider| (provider, accounts::status(provider.id))).collect();
     let (connected, others): (Vec<_>, Vec<_>) = rows.into_iter().partition(|(_, s)| s.logged_in);
     let active = |id: &str| accounts::for_base_url(&app.config.base_url).is_some_and(|p| p.id == id);
     if !connected.is_empty() {
-        col = col.push(group_label("Connected", app.dark));
+        col = col.push(group_label(tr("Connected"), app.dark));
         for (provider, status) in &connected {
             let mut actions = row![].spacing(6).align_y(Alignment::Center);
-            if active(provider.id) { actions = actions.push(text("In use").size(12).color(p.accent)); }
+            if active(provider.id) { actions = actions.push(text(tr("In use")).size(12).color(p.accent)); }
             else if provider.flow == Flow::DeviceCode || provider.id == "qwen-oauth" {
-                actions = actions.push(button(text("Use").size(12)).padding([5, 12]).on_press_maybe((!app.running).then_some(Message::Account(Action::Use(provider.id)))));
+                actions = actions.push(button(text(tr("Use")).size(12)).padding([5, 12]).on_press_maybe((!app.running).then_some(Message::Account(Action::Use(provider.id)))));
             }
-            actions = actions.push(button(text("Disconnect").size(12)).padding([5, 8]).style(button::text).on_press(Message::Account(Action::Disconnect(provider.id))));
-            col = col.push(provider_row(provider.name, format!("{} · {}", provider.description, status.source), Some(actions.into()), None, app.dark));
+            actions = actions.push(button(text(tr("Disconnect")).size(12)).padding([5, 8]).style(button::text).on_press(Message::Account(Action::Disconnect(provider.id))));
+            col = col.push(provider_row(provider.name, format!("{} · {}", tr(provider.description), status.source), Some(actions.into()), None, app.dark));
         }
     }
     let collapsible = !others.is_empty();
     if !collapsible || state.show_all {
-        if !connected.is_empty() { col = col.push(group_label("Other providers", app.dark)); }
+        if !connected.is_empty() { col = col.push(group_label(tr("Other providers"), app.dark)); }
         for (provider, _) in &others {
             let press = match provider.flow { Flow::DeviceCode => Action::Start(provider.id), Flow::External => Action::External(provider.id) };
-            let hint = if provider.flow == Flow::External { format!("{} · runs `{}` in the terminal", provider.description, provider.cli_command) } else { provider.description.into() };
+            let hint = if provider.flow == Flow::External { crate::tr_format!("{} · runs `{}` in the terminal", "{} · 在终端中运行 `{}`", "{} · 在終端機中執行 `{}`", tr(provider.description), provider.cli_command) } else { tr(provider.description).into() };
             col = col.push(provider_row(provider.name, hint, None, (state.login.is_none() && state.starting.is_none()).then_some(Message::Account(press)), app.dark));
         }
         for (name, hint, press) in [
-            ("Fireworks", "Fast open models with one API key", Message::SettingsView(settings::View::ApiKeys)),
-            ("OpenRouter", "One key, hundreds of models — a solid default", Message::SettingsView(settings::View::ApiKeys)),
-            ("OpenCode Go", "An OpenCode Go subscription — paste its API key", Message::Models(super::models::Action::Preset(super::models::Preset::OpenCodeGo))),
-            ("Command Code", "Paste your Command Code API key", Message::Models(super::models::Action::Preset(super::models::Preset::CommandCode))),
+            ("Fireworks", tr("Fast open models with one API key"), Message::SettingsView(settings::View::ApiKeys)),
+            ("OpenRouter", tr("One key, hundreds of models — a solid default"), Message::SettingsView(settings::View::ApiKeys)),
+            ("OpenCode Go", tr("An OpenCode Go subscription — paste its API key"), Message::Models(super::models::Action::Preset(super::models::Preset::OpenCodeGo))),
+            ("Command Code", tr("Paste your Command Code API key"), Message::Models(super::models::Action::Preset(super::models::Preset::CommandCode))),
         ] {
             col = col.push(provider_row(name, hint.into(), None, Some(press), app.dark));
         }
     }
     if collapsible {
-        let label = if state.show_all { "Collapse" } else if connected.is_empty() { "Other providers" } else { "Connect another provider" };
+        let label = if state.show_all { tr("Collapse") } else if connected.is_empty() { tr("Other providers") } else { tr("Connect another provider") };
         col = col.push(button(row![text(label).size(12), ui::icon(if state.show_all { "chevron-up" } else { "chevron-down" }, 12, p.muted)].spacing(4).align_y(Alignment::Center))
             .padding([4, 0]).style(button::text).on_press(Message::Account(Action::ToggleAll)));
     }
@@ -143,7 +144,7 @@ fn group_label(label: &str, dark: bool) -> Element<'_, Message> {
 
 fn provider_row<'a>(name: &'a str, hint: String, actions: Option<Element<'a, Message>>, press: Option<Message>, dark: bool) -> Element<'a, Message> {
     let p = ui::palette(dark);
-    let body = row![column![text(name).size(14).font(settings::semibold()), text(hint).size(12).color(p.muted).line_height(1.5)].spacing(4).width(Fill)]
+    let body = row![column![text(tr(name)).size(14).font(settings::semibold()), text(hint).size(12).color(p.muted).line_height(1.5)].spacing(4).width(Fill)]
         .spacing(12).align_y(Alignment::Center);
     match actions {
         Some(actions) => container(body.push(actions)).padding([10, 12]).width(Fill)

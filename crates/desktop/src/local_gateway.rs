@@ -1,4 +1,5 @@
 //! Settings controls for the selected profile’s independent gateway owner.
+use crate::i18n::tr;
 use super::{Mercury, Message, ui};
 use crate::appearance::text;
 use mercury_engine::Config;
@@ -91,7 +92,7 @@ impl State {
         match action {
             Action::Start if !self.busy && self.info.is_none() => {
                 let Some(profile_root) = profile_root else {
-                    self.error = Some("Open a local profile before starting its gateway.".into());
+                    self.error = Some(tr("Open a local profile before starting its gateway.").into());
                     return Task::none();
                 };
                 self.generation += 1;
@@ -170,7 +171,7 @@ impl State {
                 self.notice = None;
                 return Task::perform(
                     async move {
-                        let owner = owner.ok_or_else(|| "No gateway connection.".to_owned())?;
+                        let owner = owner.ok_or_else(|| tr("No gateway connection.").to_owned())?;
                         let client = GatewayClient::new(ClientOptions {
                             connect_timeout: Duration::from_secs(5),
                             request_timeout: Duration::from_secs(10),
@@ -218,21 +219,21 @@ impl State {
                 return Task::perform(async move {
                     let token = info.owner.local_token().await.map_err(|e| format!("{e:#}"))?;
                     let response = reqwest::Client::new().get(format!("{}/api/status", info.http_url)).bearer_auth(&token).send().await.map_err(|e| e.to_string())?;
-                    if !response.status().is_success() { return Err(format!("Could not check owner enrollment ({}).", response.status())); }
+                    if !response.status().is_success() { return Err(crate::tr_format!("Could not check owner enrollment ({}).", "无法检查所有者注册状态（{}）。", "無法檢查擁有者註冊狀態（{}）。", response.status())); }
                     let status: Value = response.json().await.map_err(|e| e.to_string())?;
-                    if status["oauth_owner_enrolled"] == true { return Err("An OAuth owner is already enrolled.".into()); }
+                    if status["oauth_owner_enrolled"] == true { return Err(tr("An OAuth owner is already enrolled.").into()); }
                     super::gateway_oauth::mercury_sign_in(info.profile_root, info.http_url, Some(token), true).await
                 }, Action::Enrolled);
             }
             Action::Enrolled(result) => {
                 self.busy = false;
-                match result { Ok(()) => self.notice = Some("Google owner enrolled.".into()), Err(error) => self.error = Some(error) }
+                match result { Ok(()) => self.notice = Some(tr("Google owner enrolled.").into()), Err(error) => self.error = Some(error) }
             }
             Action::CopyToken if self.info.is_some() => {
                 let owner = self.info.as_ref().map(|i| i.owner.clone());
                 return Task::perform(
                     async move {
-                        let owner = owner.ok_or_else(|| "No gateway connection.".to_owned())?;
+                        let owner = owner.ok_or_else(|| tr("No gateway connection.").to_owned())?;
                         owner.local_token().await.map_err(|e| format!("{e:#}"))
                     },
                     Action::Token,
@@ -282,23 +283,23 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     let gateway = &app.local_gateway;
     let state = if gateway.busy {
         if gateway.stopping {
-            "Stopping"
+            tr("Stopping")
         } else if gateway.info.is_some() {
-            "Checking"
+            tr("Checking")
         } else {
-            "Starting"
+            tr("Starting")
         }
     } else if gateway.info.is_some() {
-        "Running"
+        tr("Running")
     } else {
-        "Disconnected"
+        tr("Disconnected")
     };
     let mut content = column![
         row![
             ui::icon("home", 16, p.muted),
             column![
-                text("Local").size(14),
-                text("This computer").size(11).color(p.muted)
+                text(tr("Local")).size(14),
+                text(tr("This computer")).size(11).color(p.muted)
             ]
             .spacing(3)
             .width(Fill),
@@ -316,9 +317,9 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     let mut controls = row![].spacing(7);
     let managed = gateway.info.as_ref().is_some_and(|i| i.owner.is_native());
     if gateway.info.is_some() {
-        controls = controls.push(button(text("Enroll Google owner").size(12)).on_press_maybe((!gateway.busy).then_some(Message::LocalGateway(Action::EnrollOwner))).padding([6, 12]));
+        controls = controls.push(button(text(tr("Enroll Google owner")).size(12)).on_press_maybe((!gateway.busy).then_some(Message::LocalGateway(Action::EnrollOwner))).padding([6, 12]));
         controls = controls.push(
-            button(text("Stop").size(12))
+            button(text(tr("Stop")).size(12))
                 .on_press_maybe(
                     (managed && !gateway.busy).then_some(Message::LocalGateway(Action::Stop)),
                 )
@@ -326,7 +327,7 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
                 .style(button::secondary),
         );
         controls = controls.push(
-            button(text("Restart gateway").size(12))
+            button(text(tr("Restart gateway")).size(12))
                 .on_press_maybe(
                     (managed && !gateway.busy).then_some(Message::LocalGateway(Action::Restart)),
                 )
@@ -334,7 +335,7 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
                 .style(button::secondary),
         );
         controls = controls.push(
-            button(text("Check connection").size(12))
+            button(text(tr("Check connection")).size(12))
                 .on_press_maybe((!gateway.busy).then_some(Message::LocalGateway(Action::Discover)))
                 .padding([6, 12])
                 .style(button::secondary),
@@ -343,9 +344,9 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
         controls = controls.push(
             button(
                 text(if gateway.busy {
-                    "Connecting..."
+                    tr("Connecting...")
                 } else {
-                    "Connect or start"
+                    tr("Connect or start")
                 })
                 .size(12),
             )
@@ -365,21 +366,21 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     if let Some(info) = &gateway.info {
         content = content
             .push(Space::new().height(12))
-            .push(text("Connection details").size(13))
-            .push(detail("Address", &info.http_url, app.dark))
+            .push(text(tr("Connection details")).size(13))
+            .push(detail(tr("Address"), &info.http_url, app.dark))
             .push(detail("WebSocket", &info.websocket_url, app.dark))
             .push(detail(
-                "Profile",
+                tr("Profile"),
                 &info.profile_root.to_string_lossy(),
                 app.dark,
             ))
-            .push(detail("Access", "Only this computer", app.dark))
+            .push(detail(tr("Access"), tr("Only this computer"), app.dark))
             .push(
                 row![
-                    button(text("Copy WebSocket address").size(12))
+                    button(text(tr("Copy WebSocket address")).size(12))
                         .on_press(Message::LocalGateway(Action::CopyAddress))
                         .style(button::text),
-                    button(text("Copy authentication token").size(12))
+                    button(text(tr("Copy authentication token")).size(12))
                         .on_press_maybe(managed.then_some(Message::LocalGateway(Action::CopyToken)))
                         .style(button::text)
                 ]
@@ -387,7 +388,7 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
             );
     } else if let Some(library) = &app.library {
         content = content.push(detail(
-            "Profile",
+            tr("Profile"),
             &library.root().to_string_lossy(),
             app.dark,
         ));
@@ -397,7 +398,7 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
             serde_json::to_string_pretty(details).unwrap_or_else(|_| details.to_string());
         content = content
             .push(Space::new().height(10))
-            .push(text("Local gateway details").size(13))
+            .push(text(tr("Local gateway details")).size(13))
             .push(text(formatted).size(11).font(Font::MONOSPACE));
     }
     // Embedded in Settings › Gateways (connections.rs), which owns the page scroll.

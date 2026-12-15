@@ -9,7 +9,7 @@ mod password;
 use super::{default_dir, discover, migration::existing_dir, serve_control, transport};
 use crate::{Gateway, GatewayConfig, GatewayHost, TlsConfig};
 use anyhow::{Context, Result, bail, ensure};
-use mercury_engine::Config;
+use mercury_engine::{Config, language::Language};
 use std::{
     fs::{self, OpenOptions},
     io::Write,
@@ -31,6 +31,75 @@ pub fn dispatch_role() -> Option<i32> {
         return Some(mercury_engine::herdr::dispatch_role().unwrap_or(0));
     }
     mercury_engine::herdr::dispatch_role()
+}
+
+fn help(language: Language) -> String {
+    [
+        language.select("Mercury gateway", "Mercury 网关", "Mercury 閘道"),
+        "\n\n",
+        language.select("Usage: ", "用法：", "用法："),
+        "mercury-gateway [--host 127.0.0.1] [--port 8765] [--data-dir PATH] [--token-file PATH] [--allow-remote --tls-cert PATH --tls-key PATH] [--hosted-rooms]
+       mercury-gateway client --url URL [--token TOKEN] [--token-file PATH] [--tls-ca PATH | --accept-cert] [--method NAME] [--params JSON]\n\n",
+        language.select("Provider: ", "提供商：", "供應商："),
+        "MERCURY_BASE_URL, MERCURY_MODEL, MERCURY_API_KEY\n",
+        language.select(
+            "Set MERCURY_PROVIDER_KIND=cliproxyapi for a CLIProxyAPI endpoint. Optional settings use MERCURY_CLIPROXYAPI_SETTINGS JSON.",
+            "使用 CLIProxyAPI 端点时，请设置 MERCURY_PROVIDER_KIND=cliproxyapi。可选设置通过 MERCURY_CLIPROXYAPI_SETTINGS 传入 JSON。",
+            "使用 CLIProxyAPI 端點時，請設定 MERCURY_PROVIDER_KIND=cliproxyapi。可選設定透過 MERCURY_CLIPROXYAPI_SETTINGS 傳入 JSON。",
+        ),
+        "\n",
+        language.select(
+            "Authentication: MERCURY_GATEWAY_SERVER_TOKEN or a private generated token file",
+            "身份验证：MERCURY_GATEWAY_SERVER_TOKEN 或自动生成的私有令牌文件",
+            "身分驗證：MERCURY_GATEWAY_SERVER_TOKEN 或自動產生的私人權杖檔案",
+        ),
+        "\n",
+        language.select(
+            "Remote mode: --allow-remote requires a non-loopback --host, --tls-cert, --tls-key, and MERCURY_DASHBOARD_SESSION_TOKEN or dashboard basic auth",
+            "远程模式：使用 --allow-remote 时需设置非回环地址 --host、--tls-cert 和 --tls-key，并使用 MERCURY_DASHBOARD_SESSION_TOKEN 或控制面板的基本身份验证。",
+            "遠端模式：使用 --allow-remote 時需設定非迴路位址 --host、--tls-cert 和 --tls-key，並使用 MERCURY_DASHBOARD_SESSION_TOKEN 或控制台的基本身分驗證。",
+        ),
+        "\n",
+        language.select(
+            "Client token: MERCURY_DASHBOARD_SESSION_TOKEN or MERCURY_GATEWAY_TOKEN",
+            "客户端令牌：MERCURY_DASHBOARD_SESSION_TOKEN 或 MERCURY_GATEWAY_TOKEN",
+            "用戶端權杖：MERCURY_DASHBOARD_SESSION_TOKEN 或 MERCURY_GATEWAY_TOKEN",
+        ),
+        "\n",
+        language.select("Hosted rooms require --hosted-rooms.", "托管聊天室需要 --hosted-rooms。", "託管聊天室需要 --hosted-rooms。"),
+        "\n",
+        language.select("Supports a documented subset of the upstream legacy and ", "支持文档列出的部分上游旧版协议和 ", "支援文件列出的部分上游舊版協定和 "),
+        "hermes-gateway-v1 WebSocket",
+        language.select(" protocols.", " 协议。", " 協定。"),
+        "\n",
+        language.select("Use rpc.discover for the supported method list.", "使用 rpc.discover 查看支持的方法。", "使用 rpc.discover 查看支援的方法。"),
+        "\n",
+        language.select("Use ", "审核托管技能：", "檢閱受管理的技能："),
+        "mercury-gateway gateway skills --help",
+        language.select(" for managed skill reviews.", "", ""),
+        "\n",
+        language.select("Use ", "无界面 Telegram：", "無介面 Telegram："),
+        "mercury-gateway gateway telegram --help",
+        language.select(" for headless Telegram.", "", ""),
+        "\n",
+        language.select("Use ", "对外服务登录：", "對外服務登入："),
+        "mercury-gateway gateway password --help",
+        language.select(" for published sign-in.", "", ""),
+        "\n",
+        language.select(
+            "Use mercury-gateway gateway status for private readiness and mercury-gateway gateway drain to settle work before restart. Ctrl-C or SIGTERM drains active work before shutdown.",
+            "使用 mercury-gateway gateway status 检查本地就绪状态，使用 mercury-gateway gateway drain 在重启前完成在途任务。按 Ctrl-C 或发送 SIGTERM 将立即关闭网关。",
+            "使用 mercury-gateway gateway status 檢查本機就緒狀態，使用 mercury-gateway gateway drain 在重新啟動前完成進行中的工作。按 Ctrl-C 或傳送 SIGTERM 會立即關閉閘道。",
+        ),
+        "\n\n",
+        language.select("Use ", "终端聊天：", "終端機聊天："),
+        "mercury-gateway [gateway] chat --help",
+        language.select(" for terminal chat.", "", ""),
+        "\n",
+        language.select("Use ", "网关管理：", "閘道管理："),
+        "mercury-gateway [gateway] admin --help",
+        language.select(" for owner administration.", "", ""),
+    ].concat()
 }
 
 pub async fn serve(
@@ -122,12 +191,7 @@ pub async fn serve(
                 ))
             }
             "--help" | "-h" => {
-                println!(
-                    "Mercury gateway\n\nUsage: mercury-gateway [--host 127.0.0.1] [--port 8765] [--data-dir PATH] [--token-file PATH] [--allow-remote --tls-cert PATH --tls-key PATH] [--hosted-rooms]\n       mercury-gateway client --url URL [--token TOKEN] [--token-file PATH] [--tls-ca PATH | --accept-cert] [--method NAME] [--params JSON]\n\nProvider: MERCURY_BASE_URL, MERCURY_MODEL, MERCURY_API_KEY\nSet MERCURY_PROVIDER_KIND=cliproxyapi for a CLIProxyAPI endpoint. Optional settings use MERCURY_CLIPROXYAPI_SETTINGS JSON.\nAuthentication: MERCURY_GATEWAY_SERVER_TOKEN or a private generated token file\nRemote mode: --allow-remote requires a non-loopback --host, --tls-cert, --tls-key, and MERCURY_DASHBOARD_SESSION_TOKEN or dashboard basic auth\nClient token: MERCURY_DASHBOARD_SESSION_TOKEN or MERCURY_GATEWAY_TOKEN\nHosted rooms require --hosted-rooms.\nSupports a documented subset of the upstream legacy and hermes-gateway-v1 WebSocket protocols.\nUse rpc.discover for the supported method list.\nUse mercury-gateway gateway skills --help for managed skill reviews.\nUse mercury-gateway gateway telegram --help for headless Telegram.\nUse mercury-gateway gateway password --help for published sign-in.\nUse mercury-gateway gateway status for private readiness and mercury-gateway gateway drain to settle work before restart. Ctrl-C or SIGTERM shuts down immediately."
-                );
-                println!(
-                    "\nUse mercury-gateway [gateway] chat --help for terminal chat.\nUse mercury-gateway [gateway] admin --help for owner administration."
-                );
+                println!("{}", help(Language::detect()));
                 return Ok(());
             }
             _ => bail!("Unknown option: {arg}. Use --help"),
@@ -192,15 +256,80 @@ pub async fn serve(
     let ctrl = tokio_util::sync::CancellationToken::new();
     let shared = gateway.shared.clone();
     let shutdown = shared.shutdown.clone();
+    let drain_timeout = crate::drain::DEFAULT_GRACE;
+    let drain_shared = shared.clone();
     let service = serve_control(control, &root, shared, ctrl.clone());
     let cause = tokio::select! {
-        result = service => result,
-        _ = ctrl.cancelled() => Ok(()),
-        _ = shutdown.cancelled() => Ok(()),
-        result = shutdown_signal() => result,
+        result = service => result.map(|()| false),
+        _ = ctrl.cancelled() => Ok(false),
+        _ = shutdown.cancelled() => Ok(false),
+        result = drain_on_signal(drain_shared.clone(), drain_timeout) => result,
     };
-    gateway.shutdown().await?;
-    cause
+    // The drain clone must go before teardown: `shutdown` waits for the
+    // last `Shared` clone to release the profile, and this frame's clone
+    // would otherwise outlive the wait and fail every owner stop.
+    drop(drain_shared);
+    // Bound the teardown on every path: shutdown's tail can linger on a
+    // stuck service or connection, and a supervisor (Docker, systemd)
+    // must still see the process exit after the drain. Profile locks are
+    // flock-based and release on exit. A timeout is logged, not hidden.
+    // The normal bound sits above the inner worst case (four 5s phases:
+    // scheduler, listener, services, profile release = 20s), so an
+    // honest inner failure surfaces as this process's error instead of
+    // being swallowed by an outer abort. Only the explicit impatient
+    // paths (a second signal) may abandon teardown with success.
+    let impatient = matches!(cause, Ok(true));
+    let bound = if impatient {
+        IMPATIENT_TEARDOWN_TIMEOUT
+    } else {
+        SERVE_TEARDOWN_TIMEOUT
+    };
+    // Total teardown is capped at `bound` from now. On the
+    // non-impatient path this runs after any drain, so the
+    // signal-to-exit worst case is the drain timeout plus this
+    // teardown bound, not `bound` alone. The second-signal future is registered
+    // and polled before the teardown await below; a second signal
+    // during teardown tightens the wait to min(now + 2s, deadline)
+    // instead of extending it.
+    let deadline = std::time::Instant::now() + bound;
+    let mut second = register_second_signal().await;
+    let mut teardown = tokio::spawn(gateway.shutdown());
+    let shutdown_result = tokio::select! {
+        result = tokio::time::timeout(bound, &mut teardown) => {
+            teardown_outcome(result, bound, &mut teardown, "Gateway shutdown task stopped unexpectedly", impatient)
+        }
+        signal = &mut second => {
+            let _ = signal;
+            let tighter = IMPATIENT_TEARDOWN_TIMEOUT
+                .min(deadline.saturating_duration_since(std::time::Instant::now()));
+            let result = tokio::time::timeout(tighter, &mut teardown).await;
+            teardown_outcome(result, tighter, &mut teardown, "Gateway shutdown task stopped unexpectedly", true)
+        }
+    };
+    // The initiating cause wins: a shutdown failure must not mask why the
+    // serve loop actually ended.
+    cause.and(shutdown_result).map(|_| ())
+}
+
+/// Register the second-signal future and poll it once before teardown
+/// starts, so its handlers are installed before any teardown await and
+/// a registration failure is logged distinctly. A setup error degrades
+/// to a pending future (teardown keeps its full bound) instead of
+/// reading as an impatient second signal.
+async fn register_second_signal(
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {
+    use futures_util::future::FutureExt;
+    let mut signal = Box::pin(shutdown_signal());
+    match signal.as_mut().now_or_never() {
+        Some(Err(error)) => {
+            eprintln!(
+                "gateway could not register a second shutdown signal ({error:#}); \
+                 continuing with the normal teardown bound"
+            );
+            Box::pin(std::future::pending())
+        }
+        _ => signal,
+    }
 }
 
 async fn control(command: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
@@ -218,7 +347,12 @@ async fn control(command: &str, mut args: impl Iterator<Item = String>) -> Resul
             }
             "--help" | "-h" => {
                 let options = if drain { " [--grace-seconds 0-60]" } else { "" };
-                println!("mercury-gateway gateway {command} [--data-dir PATH]{options}");
+                let title = if drain {
+                    Language::detect().select("", "等待当前任务完成后停止网关。\n", "等待目前工作完成後停止閘道。\n")
+                } else {
+                    Language::detect().select("", "查看网关就绪状态。\n", "檢視閘道就緒狀態。\n")
+                };
+                println!("{title}mercury-gateway gateway {command} [--data-dir PATH]{options}");
                 return Ok(());
             }
             _ => bail!("Unknown {command} option {arg}. Use --help"),
@@ -228,7 +362,7 @@ async fn control(command: &str, mut args: impl Iterator<Item = String>) -> Resul
     let owner = discover(&root).await?.context("No gateway owns this profile")?;
     if drain {
         owner.drain(grace).await?;
-        println!("Gateway stopped and released the profile");
+        println!("{}", Language::detect().select("Gateway stopped and released the profile", "网关已停止，配置已释放。", "閘道已停止，設定檔已釋出。"));
     } else {
         println!("{}", serde_json::to_string_pretty(&owner.readiness().await?)?);
     }
@@ -258,7 +392,8 @@ async fn serve_host(
             )),
             "--hosted-rooms" => hosted_rooms = true,
             "--help" | "-h" => {
-                println!("mercury-gateway gateway host [--host 127.0.0.1] [--port 8765] [--hosted-rooms] --profile PATH [--profile PATH ...]");
+                let title = Language::detect().select("", "托管一个或多个配置。\n", "託管一或多個設定檔。\n");
+                println!("{title}mercury-gateway gateway host [--host 127.0.0.1] [--port 8765] [--hosted-rooms] --profile PATH [--profile PATH ...]");
                 return Ok(());
             }
             _ => bail!("Unknown host option {arg}. Use --help"),
@@ -287,12 +422,114 @@ async fn serve_host(
     }
     println!("{}", json!({"implementation":"mercury","http_url":format!("http://{}", gateway.address()),"profiles":profiles}));
     if served == 0 {
-        gateway.shutdown().await?;
+        shutdown_host(gateway).await?;
         bail!("Could not start any requested profile");
     }
     let signal = shutdown_signal().await;
-    gateway.shutdown().await?;
-    signal
+    // The hosted listener stops immediately on signal (no drain), but the
+    // teardown is still bounded like `serve`: thirty-five seconds
+    // normally, and a second signal abandons it after two seconds. The
+    // signal cause wins over a teardown failure, mirroring `serve`.
+    signal.and(shutdown_host(gateway).await)
+}
+
+/// Normal outer teardown bound for `serve`. Above the single-profile
+/// inner worst case (scheduler 5s + listener 5s + services 5s +
+/// profile release 5s = 20s) so the cap only fires when teardown is
+/// genuinely stuck beyond every inner bound.
+const SERVE_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(25);
+/// Normal outer teardown bound for the hosted listener. Above the
+/// hosted inner worst case (25s collective profile bound + 5s
+/// listener phase = 30s), for the same reason as `serve`.
+const HOST_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(35);
+/// Teardown bound after an explicit second signal: the operator asked
+/// to stop now, so abandoning the teardown may still report success.
+const IMPATIENT_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Bound hosted teardown the way `serve` bounds its own. Total
+/// teardown is capped at thirty-five seconds from the first signal
+/// (this function's entry): the second-signal future is registered
+/// and polled before the teardown await, a second signal during
+/// teardown tightens the wait to min(now + 2s, deadline) and may
+/// abandon the teardown with success, and any other timeout is an
+/// error so a stuck host exits nonzero instead of falsely succeeding.
+async fn shutdown_host(gateway: GatewayHost) -> Result<()> {
+    let deadline = std::time::Instant::now() + HOST_TEARDOWN_TIMEOUT;
+    let mut second = register_second_signal().await;
+    let mut teardown = tokio::spawn(gateway.shutdown());
+    tokio::select! {
+        result = tokio::time::timeout(HOST_TEARDOWN_TIMEOUT, &mut teardown) => {
+            return host_teardown_outcome(result, HOST_TEARDOWN_TIMEOUT, &mut teardown, false);
+        }
+        signal = &mut second => {
+            let _ = signal;
+        }
+    }
+    let tighter = IMPATIENT_TEARDOWN_TIMEOUT
+        .min(deadline.saturating_duration_since(std::time::Instant::now()));
+    await_host_teardown(&mut teardown, tighter).await
+}
+
+async fn await_host_teardown(
+    teardown: &mut tokio::task::JoinHandle<Result<()>>,
+    bound: Duration,
+) -> Result<()> {
+    let result = tokio::time::timeout(bound, &mut *teardown).await;
+    host_teardown_outcome(result, bound, teardown, true)
+}
+
+fn host_teardown_outcome(
+    result: std::result::Result<
+        std::result::Result<Result<()>, tokio::task::JoinError>,
+        tokio::time::error::Elapsed,
+    >,
+    bound: Duration,
+    teardown: &mut tokio::task::JoinHandle<Result<()>>,
+    impatient: bool,
+) -> Result<()> {
+    teardown_outcome(
+        result,
+        bound,
+        teardown,
+        "Gateway host shutdown task stopped unexpectedly",
+        impatient,
+    )
+}
+
+/// Map a bounded teardown await to its result. A task that finished
+/// as the deadline expired keeps its real result instead of a timeout.
+/// A genuine timeout aborts the task and is an error, so the process
+/// exits nonzero rather than reporting success for unfinished
+/// teardown — except on the impatient second-signal path
+/// (`impatient`), where the operator explicitly forced abandonment.
+fn teardown_outcome(
+    result: std::result::Result<
+        std::result::Result<Result<()>, tokio::task::JoinError>,
+        tokio::time::error::Elapsed,
+    >,
+    bound: Duration,
+    teardown: &mut tokio::task::JoinHandle<Result<()>>,
+    context: &str,
+    impatient: bool,
+) -> Result<()> {
+    match result {
+        Ok(joined) => joined.context(context.to_owned()).and_then(|result| result),
+        Err(_) => {
+            use futures_util::future::FutureExt;
+            if let Some(joined) = (&mut *teardown).now_or_never() {
+                return joined.context(context.to_owned()).and_then(|result| result);
+            }
+            teardown.abort();
+            eprintln!("gateway shutdown did not finish within {bound:?}; exiting anyway");
+            if impatient {
+                Ok(())
+            } else {
+                Err(anyhow::anyhow!(
+                    "gateway shutdown did not finish within {bound:?}"
+                ))
+            }
+        }
+    }
 }
 
 async fn shutdown_signal() -> Result<()> {
@@ -305,6 +542,22 @@ async fn shutdown_signal() -> Result<()> {
     #[cfg(not(unix))]
     tokio::signal::ctrl_c().await?;
     Ok(())
+}
+
+async fn drain_on_signal(
+    shared: std::sync::Arc<crate::Shared>,
+    grace: Duration,
+) -> Result<bool> {
+    shutdown_signal().await?;
+    // start_drain fences new work and cancels `shutdown` once admitted work
+    // settles or the grace deadline passes. A repeat call (or one racing an
+    // existing shutdown) just reports the standing deadline or errors, and
+    // waiting on `shutdown` below is correct either way.
+    let _ = shared.start_drain(grace);
+    tokio::select! {
+        _ = shared.shutdown.cancelled() => Ok(false),
+        result = shutdown_signal() => result.map(|()| true),
+    }
 }
 
 fn read_or_create_token(path: &Path) -> Result<String> {
@@ -354,5 +607,70 @@ fn read_or_create_token(path: &Path) -> Result<String> {
             Ok(token)
         }
         Err(error) => Err(error).context("Could not inspect token file"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chinese_help_preserves_command_syntax_and_protocol_names() {
+        for (language, gateway, client, chat, session) in [
+            (Language::English, "Mercury gateway", "gateway client", "Target: ", "Inspect one session"),
+            (Language::Simplified, "Mercury 网关", "网关客户端", "目标：", "查看会话"),
+            (Language::Traditional, "Mercury 閘道", "閘道用戶端", "目標：", "檢視工作階段"),
+        ] {
+            for (page, prose, syntax) in [
+                (help(language), gateway, "mercury-gateway [--host 127.0.0.1]"),
+                (client::help(language), client, "--params JSON"),
+                (chat::help(language), chat, "--session ID --respond PROMPT_ID --generation N --choice once|deny"),
+                (admin::help(language), session, "sessions get --params JSON"),
+            ] {
+                assert!(page.contains(prose), "{language:?}: {prose}");
+                assert!(page.contains(syntax), "{language:?}: {syntax}");
+            }
+            assert!(help(language).contains("rpc.discover"));
+            assert!(chat::help(language).contains("replay_epoch"));
+            assert!(admin::help(language).contains("session_id"));
+        }
+    }
+
+    #[tokio::test]
+    async fn teardown_outcome_propagates_the_inner_error() {
+        let mut task = tokio::spawn(async { anyhow::bail!("inner boom") });
+        let joined = (&mut task).await;
+        let error = teardown_outcome(
+            Ok(joined),
+            Duration::from_secs(5),
+            &mut task,
+            "test teardown",
+            false,
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("inner boom"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn teardown_timeout_is_an_error_unless_impatient() {
+        let bound = Duration::from_millis(10);
+        let mut stuck = tokio::spawn(std::future::pending::<Result<()>>());
+        let timed_out = tokio::time::timeout(bound, &mut stuck).await;
+        let error = teardown_outcome(
+            timed_out,
+            bound,
+            &mut stuck,
+            "test teardown",
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("did not finish within"),
+            "{error}"
+        );
+
+        let mut stuck = tokio::spawn(std::future::pending::<Result<()>>());
+        let timed_out = tokio::time::timeout(bound, &mut stuck).await;
+        teardown_outcome(timed_out, bound, &mut stuck, "test teardown", true).unwrap();
     }
 }

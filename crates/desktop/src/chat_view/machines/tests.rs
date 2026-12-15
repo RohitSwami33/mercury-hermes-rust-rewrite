@@ -2,7 +2,27 @@ use super::*;
 use crate::interaction_tests::in_isolated_profile;
 use iced::futures::StreamExt;
 
+mod approval;
 mod ownership;
+
+#[test]
+fn machine_labels_follow_the_language_but_preserve_saved_names() {
+    use crate::i18n::{Language, activate};
+    let local = Owner::local(Path::new("."));
+    let mut gateway = Owner { socket: Some(Weak::new()), label: "Selected gateway".into(), ..local.clone() };
+    for (language, device, selected) in [
+        (Language::Simplified, "此设备", "所选网关"),
+        (Language::Traditional, "這部裝置", "所選閘道"),
+    ] {
+        activate(Some(language));
+        assert_eq!(local.display_label(), device);
+        gateway.saved_id = None;
+        assert_eq!(gateway.display_label(), selected);
+        gateway.saved_id = Some("id".into());
+        assert_eq!(gateway.display_label(), "Selected gateway");
+    }
+    activate(None);
+}
 
 async fn outputs(task: Task<Message>) -> Vec<Message> {
     let mut result = vec![];

@@ -1,4 +1,5 @@
 //! See stock agent/billing_view.py and app/settings/billing.
+use crate::i18n::tr;
 use super::{Mercury, Message, settings, ui};
 use crate::appearance::text;
 use iced::{Element,Fill,Task,widget::{column,row,button}};
@@ -29,18 +30,18 @@ pub(super) fn view(app:&Mercury)->Element<'_,Message>{
     let state=&app.billing;let p=ui::palette(app.dark);
     let mut body=column![].spacing(15);
     if !app.portal_connected{
-        body=body.push(text("Sign in to see your Nous account balance and billing settings.").size(13))
-           .push(button(text("Sign in with Nous Portal").size(13)).on_press(Message::PortalStart));
+        body=body.push(text(tr("Sign in to see your Nous account balance and billing settings.")).size(13))
+           .push(button(text(tr("Sign in with Nous Portal")).size(13)).on_press(Message::PortalStart));
     }else {
         if let Some(result)=&state.rows {match result{
-            Ok(rows) if rows.is_empty()=>body=body.push(text("No billing details are available for this account.").size(13)),
+            Ok(rows) if rows.is_empty()=>body=body.push(text(tr("No billing details are available for this account.")).size(13)),
             Ok(rows)=>for (label,value) in rows {body=body.push(row![text(label.as_str()).size(13).width(Fill),text(value.as_str()).size(13)]);},
             Err(error)=>body=body.push(text(error.as_str()).size(13)),
         }}
-        let label=if state.loading{"Loading…"}else{"Refresh billing details"};
+        let label=if state.loading{tr("Loading…")}else{tr("Refresh billing details")};
         body=body.push(row![button(text(label).size(13)).on_press_maybe((!state.loading).then_some(Message::Billing(Action::Refresh))),
-            button(text("Manage billing in Nous Portal").size(13)).on_press(Message::Link("https://portal.nousresearch.com/billing".into()))].spacing(8))
-            .push(text("Only the account details available to your role are shown.").size(12).color(p.muted));
+            button(text(tr("Manage billing in Nous Portal")).size(13)).on_press(Message::Link("https://portal.nousresearch.com/billing".into()))].spacing(8))
+            .push(text(tr("Only the account details available to your role are shown.")).size(12).color(p.muted));
     }
     settings::settings_content(body.into())
 }

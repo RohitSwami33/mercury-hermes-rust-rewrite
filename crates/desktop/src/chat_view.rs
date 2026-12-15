@@ -1,6 +1,8 @@
+use crate::i18n::tr;
 use super::*;
 use serde_json::{Value, json};
 
+pub(super) mod approval_mode;
 pub(super) mod listing;
 pub(super) mod machines;
 #[cfg(test)]
@@ -56,6 +58,7 @@ fn has_workspace(path: &str) -> bool {
 #[derive(Default)]
 pub(super) struct View {
     connection: Option<Arc<remote::Connection>>,
+    approval: approval_mode::State,
     listing_revision: u64,
     sid: Option<String>,
     pub detach: Option<CancellationToken>,
@@ -112,6 +115,10 @@ impl Drop for View {
     }
 }
 impl View {
+    fn mark_unready(&mut self) {
+        self.ready = false;
+        self.approval = Default::default();
+    }
     pub fn is_remote(&self) -> bool { matches!(self.connection.as_ref().map(|c| &c.route), Some(remote::Route::Remote { .. })) }
     pub fn route_key(&self) -> Option<String> { self.connection.as_ref()?.route.view_key() }
     /// The key an unsolicited, route-scoped gateway event carries. Without a connection there is
@@ -151,6 +158,7 @@ impl Mercury {
     pub(super) fn disconnect_gateway(&mut self, route: &remote::Route) -> Result<(), String> {
         if self.chat.connection.as_ref().is_some_and(|connection| &connection.route == route) {
             self.save_draft()?;
+            self.voice.stop_all();
             self.bots.clear_remote();
             self.chat = View::default(); self.run_id = self.run_id.wrapping_add(1);
             self.current = None; self.session = None; self.sessions.clear(); self.tabs = tabs::State::default();
@@ -170,13 +178,14 @@ impl Mercury {
     pub(super) fn select_gateway_scope(&mut self, scope: Option<String>) -> Task<Message> {
         if (!self.chat.scopes_available && self.chat.roster_audience.is_none()) || (self.chat.scope == scope && self.chat.roster_audience.is_none()) { return Task::none(); }
         if scope.as_ref().is_some_and(|id| !self.chat.remote_projects.iter().any(|(known, _)| known == id)) { return Task::none(); }
-        if self.running { self.note("Wait for the current turn before changing scope."); return Task::none(); }
+        if self.running { self.note(tr("Wait for the current turn before changing scope.")); return Task::none(); }
         if let Err(error) = self.save_draft() { self.error(error); return Task::none(); }
+        self.voice.stop_all();
         if let Some(detach) = self.chat.detach.take() { detach.cancel(); }
         self.run_id = self.run_id.wrapping_add(1);
         self.bots.roster = false;
         self.chat.held = Default::default();
-        self.chat.scope = scope; self.chat.roster_audience = None; self.chat.sid = None; self.chat.ready = false; self.chat.draft_loaded = false;
+        self.chat.scope = scope; self.chat.roster_audience = None; self.chat.sid = None; self.chat.mark_unready(); self.chat.draft_loaded = false;
         self.chat.creating = false; self.chat.create_params = None; self.chat.pending = None; self.chat.pending_plugin = None;
         self.chat.pending_queue.clear(); self.chat.submitting=false; self.chat.generation=0; self.chat.terminal_status=None; self.chat.pause=Default::default(); self.chat.quick_prompt=None;
         self.current = None; self.session = None; self.sessions.clear(); self.tabs = tabs::State::default(); self.fresh_draft = false;
@@ -203,7 +212,7 @@ impl Mercury {
         if withdrawn && let (Some(library), Some(key)) = (&self.library, route.view_key()) {
             let path = remote::cache(&library.root().join("gateway-views"), &key);
             if let Err(error) = std::fs::remove_dir_all(path) && error.kind() != std::io::ErrorKind::NotFound {
-                self.error(format!("Could not remove the revoked gateway cache: {error}"));
+                self.error(crate::tr_format!("Could not remove the revoked gateway cache: {error}", "无法删除已撤销访问权限的网关缓存：{error}", "無法刪除已撤銷存取權限的閘道快取：{error}"));
             }
         }
         Task::none()
@@ -226,7 +235,7 @@ impl Mercury {
         let revision = self.chat.settings_revision;
         if let Some(changes) = remote_changes.filter(|_| remote) {
             let epoch = self.run_id;
-            self.note("Applying chat settings…");
+            self.note(tr("Applying chat settings…"));
             return Task::perform(async move { conn.configure_remote_options(&sid, &changes).await },
                 move |result| Message::Gateway(epoch, remote::Update::Configured(revision, result)));
         }
@@ -234,7 +243,7 @@ impl Mercury {
         let provider = self.config.clone();
         let options = self.models.options.clone();
         let epoch = self.run_id;
-        self.note("Applying chat settings…");
+        self.note(tr("Applying chat settings…"));
         Task::perform(async move { conn.configure_session(&sid, &provider, &options, selection).await },
             move |result| Message::Gateway(epoch, remote::Update::Configured(revision, result)))
     }
@@ -286,7 +295,7 @@ impl Mercury {
             detach.cancel();
         }
         self.chat.connection = None;
-        self.chat.ready = false;
+        self.chat.mark_unready();
     }
     pub fn refresh_gateway_chat(&mut self) -> Task<Message> {
         let (Some(conn), Some(sid)) = (self.chat.connection.clone(), self.chat.sid.clone()) else {
@@ -299,7 +308,7 @@ impl Mercury {
             detach.cancel();
         }
         self.run_id = self.run_id.wrapping_add(1);
-        self.chat.ready = false;
+        self.chat.mark_unready();
         self.chat.held.applying = false;
         let detach = CancellationToken::new();
         self.chat.detach = Some(detach.clone());
@@ -336,6 +345,7 @@ impl Mercury {
         self.run_id = self.run_id.wrapping_add(1);
         self.message_menu = None;
         self.composer_menu = false;
+        self.voice.stop_all();
         self.current = None;
         self.session = None;
         self.sessions.clear(); self.tabs = tabs::State::default();
@@ -370,7 +380,7 @@ impl Mercury {
         }
     }
     pub fn quick_chat(&mut self, prompt: String, new: bool) -> Task<Message> {
-        if new && self.chat.roster_audience.is_some() { self.note("Return to General or a project to create a new chat."); return Task::none(); }
+        if new && self.chat.roster_audience.is_some() { self.note(tr("Return to General or a project to create a new chat.")); return Task::none(); }
         if new || self.current.is_none() {
             self.create_chat();
         }
@@ -401,7 +411,7 @@ impl Mercury {
         let root = self
             .library
             .as_ref()
-            .ok_or("Open a profile first")?
+            .ok_or(tr("Open a profile first"))?
             .root()
             .to_owned();
         let route = remote::Route::selected(&root, &self.connections)?;
@@ -416,7 +426,7 @@ impl Mercury {
         let conn = self.pooled_gateway(root, route);
         if self.chat.pending_plugin.as_ref().is_some_and(|pending|!Arc::ptr_eq(&pending.connection,&conn)){self.chat.pending_plugin=None;}
         self.chat.connection = Some(conn.clone());
-        self.chat.ready = false;
+        self.chat.mark_unready();
         self.chat.draft_loaded = false;
         Ok(conn)
     }
@@ -435,7 +445,7 @@ impl Mercury {
     pub(super) fn run_skill_command(&mut self, name:String, args:String, from_composer:bool)->Task<Message>{
         let connection=match self.chat_connection(){Ok(conn)=>conn,Err(error)=>{self.error(error);return Task::none()}};
         if connection.route != remote::Route::Local {
-            self.error("Skill drafts require a private local profile conversation.");
+            self.error(tr("Skill drafts require a private local profile conversation."));
             return Task::none();
         }
         if self.chat.sid.is_none() && !self.chat.creating {
@@ -484,7 +494,7 @@ impl Mercury {
     }
     pub fn open_gateway_chat(&mut self, summary: SessionSummary) {
         if self.draft_files.pending > 0 && self.current.as_ref().is_some_and(|current| current.id != summary.id) {
-            self.note("Wait for the attachment to finish before opening another chat.");
+            self.note(tr("Wait for the attachment to finish before opening another chat."));
             return;
         }
         let conn = match self.chat_connection() {
@@ -498,11 +508,11 @@ impl Mercury {
             let Some(library) = &self.library else { return };
             let expected = remote::remote_summary(library.root(), &view_key, &json!({"id":summary.id}));
             if expected.as_ref().is_none_or(|item| item.directory != summary.directory) {
-                self.error("That chat belongs to another gateway or sign-in.");
+                self.error(tr("That chat belongs to another gateway or sign-in."));
                 return;
             }
             if summary.roster_audience != self.chat.roster_audience || (self.chat.scopes_available && summary.project_id != self.chat.scope) {
-                self.error("That chat belongs to another gateway scope.");
+                self.error(tr("That chat belongs to another gateway scope."));
                 return;
             }
         }
@@ -520,7 +530,7 @@ impl Mercury {
             return;
         }
         if let Err(e) = std::fs::create_dir_all(&summary.directory) {
-            self.error(format!("Could not open the draft folder: {e}"));
+            self.error(crate::tr_format!("Could not open the draft folder: {e}", "无法打开草稿文件夹：{e}", "無法開啟草稿資料夾：{e}"));
             return;
         }
         let sid = match &conn.route {
@@ -544,7 +554,7 @@ impl Mercury {
         }
         self.run_id = self.run_id.wrapping_add(1);
         if let Some(pending)=self.chat.pending_plugin.as_mut(){pending.epoch=self.run_id;}
-        self.chat.ready = false;
+        self.chat.mark_unready();
         self.chat.draft_loaded = false;
         self.chat.generation = 0;
         self.chat.held = Default::default();
@@ -620,13 +630,13 @@ impl Mercury {
     }
     pub(super) fn open_remote_roster(&mut self, summary: SessionSummary) {
         if !self.chat.is_remote() || summary.roster_audience.is_none() { return; }
-        if self.running || self.draft_files.pending > 0 { self.note("Wait for the current work before switching chats."); return; }
+        if self.running || self.draft_files.pending > 0 { self.note(tr("Wait for the current work before switching chats.")); return; }
         if let Err(error) = self.save_draft() { self.error(error); return; }
         if let Some(detach) = self.chat.detach.take() { detach.cancel(); }
         self.run_id = self.run_id.wrapping_add(1);
         self.chat.held = Default::default();
         self.chat.scope = None; self.chat.roster_audience = summary.roster_audience.clone();
-        self.chat.sid = None; self.chat.ready = false; self.chat.draft_loaded = false;
+        self.chat.sid = None; self.chat.mark_unready(); self.chat.draft_loaded = false;
         self.chat.creating = false; self.chat.create_params = None; self.chat.pending = None; self.chat.pending_plugin = None;
         self.chat.pending_queue.clear(); self.chat.submitting=false; self.chat.generation=0; self.chat.terminal_status=None; self.chat.pause=Default::default(); self.chat.quick_prompt=None;
         self.current = None; self.session = None; self.tabs = tabs::State::default(); self.history = History::default();
@@ -639,17 +649,17 @@ impl Mercury {
         if let Some(detach)=self.chat.detach.take(){detach.cancel();}
         self.run_id=self.run_id.wrapping_add(1); self.bots.roster=false;
         self.chat.held = Default::default();
-        self.chat.roster_audience=None; self.chat.scope=None; self.chat.sid=None; self.chat.ready=false; self.chat.draft_loaded=false;
+        self.chat.roster_audience=None; self.chat.scope=None; self.chat.sid=None; self.chat.mark_unready(); self.chat.draft_loaded=false;
         self.chat.pending=None; self.chat.pending_plugin=None; self.chat.creating=false; self.chat.create_params=None;
         self.chat.pending_queue.clear();self.chat.submitting=false;self.chat.generation=0;self.chat.terminal_status=None; self.chat.pause=Default::default();self.chat.quick_prompt=None;self.fresh_draft=false;
         self.current=None;self.session=None;self.sessions.clear();self.tabs=tabs::State::default();self.history=History::default();
         self.composer=text_editor::Content::new();self.draft_files=attachments::DraftFiles::default();self.approvals.clear();self.subagents.clear();
         self.running=false;self.stopping=false;self.rebuild_markdown();self.terminal.clear_context();self.slash.invalidate();
-        if let Some(directory)=directory && let Err(error)=std::fs::remove_dir_all(directory) && error.kind()!=std::io::ErrorKind::NotFound {self.error(format!("Could not remove the deleted chat cache: {error}"));}
+        if let Some(directory)=directory && let Err(error)=std::fs::remove_dir_all(directory) && error.kind()!=std::io::ErrorKind::NotFound {self.error(crate::tr_format!("Could not remove the deleted chat cache: {error}", "无法清除已删除聊天的缓存：{error}", "無法清除已刪除聊天的快取：{error}"));}
         self.list_gateway_chats();
     }
     pub fn create_gateway_chat(&mut self) {
-        if self.chat.roster_audience.is_some() { self.note("Return to General or a project to create a new chat."); return; }
+        if self.chat.roster_audience.is_some() { self.note(tr("Return to General or a project to create a new chat.")); return; }
         if self.chat.creating {
             return;
         }
@@ -694,7 +704,7 @@ impl Mercury {
                 created[key]
                     .as_str()
                     .map(str::to_owned)
-                    .ok_or_else(|| "The gateway returned no session ID".into())
+                    .ok_or_else(|| tr("The gateway returned no session ID").into())
             },
             move |result| Message::Gateway(epoch, remote::Update::Created(result)),
         ));
@@ -712,7 +722,7 @@ impl Mercury {
     }
     pub fn rename_gateway(&self, title: String, epoch: u64) -> Result<Task<Message>, String> {
         let (Some(conn), Some(sid)) = (self.chat.connection.clone(), self.chat.sid.clone()) else {
-            return Err("The chat is not connected to its profile gateway.".into());
+            return Err(tr("The chat is not connected to its profile gateway.").into());
         };
         let params = json!({"session_id":sid,"title":title.clone()});
         Ok(Task::perform(
@@ -800,7 +810,7 @@ impl Mercury {
             return Task::none();
         }
         if !self.chat.ready && !self.chat.pause.active() {
-            self.error("Wait for the chat to connect before sending.");
+            self.error(tr("Wait for the chat to connect before sending."));
             return Task::none();
         }
         let (Some(conn), Some(sid), Some(current)) =
@@ -815,11 +825,11 @@ impl Mercury {
         }
         let local = conn.route == remote::Route::Local;
         if self.chat.held.applying {
-            self.note("Wait for your new chat settings to apply before sending.");
+            self.note(tr("Wait for your new chat settings to apply before sending."));
             return Task::none();
         }
         if self.running && self.chat.held.blocks_queue() {
-            self.note("This reply keeps its model. Send when it finishes to use your new choice.");
+            self.note(tr("This reply keeps its model. Send when it finishes to use your new choice."));
             return Task::none();
         }
         let text_only_endpoint = if local && files.iter().any(|file| file.media_type.starts_with("image/")) {
@@ -862,7 +872,7 @@ impl Mercury {
         let hold = self.chat.pause.active().then(|| {
             self.chat.pause.hold(self.chat.detach.clone().unwrap_or_default())
         });
-        if hold.is_some() { self.note("Message held until the reply finishes continuing."); }
+        if hold.is_some() { self.note(tr("Message held until the reply finishes continuing.")); }
         let epoch = self.run_id;
         Task::perform(
             async move {
@@ -876,12 +886,12 @@ impl Mercury {
                     let canonical = conn.uses_canonical_stock();
                     let mut staged = Vec::with_capacity(files.len());
                     for file in files {
-                        let bytes = file.data(&directory).map_err(|e| format!("Could not stage {}: {e}", file.name))?;
+                        let bytes = file.data(&directory).map_err(|e| crate::tr_format!("Could not stage {}: {e}", "无法暂存 {}：{e}", "無法暫存 {}：{e}", file.name))?;
                         if canonical {
                             // A canonical gateway stages an uploaded image server-side and takes the
                             // handout path on the admission; it reads no other file kind from a client.
                             if canonical_refuses_attachment(&file.media_type) {
-                                return Err(format!("This gateway accepts image attachments only (png, jpeg, gif, webp). Remove {}.", file.name));
+                                return Err(crate::tr_format!("This gateway accepts image attachments only (png, jpeg, gif, webp). Remove {}.", "此网关仅接受图片附件（png、jpeg、gif、webp）。请移除 {}。", "此閘道僅接受圖片附件（png、jpeg、gif、webp）。請移除 {}。", file.name));
                             }
                             let upload = conn.request("image.attach_bytes", json!({"session_id":params["session_id"],
                                 "content_base64":STANDARD.encode(bytes), "filename":file.name})).await?;
@@ -972,6 +982,7 @@ impl Mercury {
                 }
                 let signed_out = matches!(update, Update::SignedOut);
                 let withdrawn = matches!(update, Update::AccessWithdrawn | Update::SignedOut);
+                self.voice.stop_all();
                 let draft_error = if withdrawn { None } else { self.save_draft().err() };
                 if withdrawn && let Some(route) = self.chat.connection.as_ref().map(|c| c.route.clone()) {
                     if let Some(connection) = self.gateway_pool.remove(&route) { connection.close(); }
@@ -979,13 +990,13 @@ impl Mercury {
                 if withdrawn && let (Some(library), Some(key)) = (&self.library, self.chat.connection.as_ref().and_then(|c| c.route.view_key())) {
                     let path = remote::cache(&library.root().join("gateway-views"), &key);
                     if let Err(error) = std::fs::remove_dir_all(path) && error.kind() != std::io::ErrorKind::NotFound {
-                        self.error(format!("Could not remove the revoked gateway cache: {error}"));
+                        self.error(crate::tr_format!("Could not remove the revoked gateway cache: {error}", "无法删除已撤销访问权限的网关缓存：{error}", "無法刪除已撤銷存取權限的閘道快取：{error}"));
                     }
                 }
                 if let Some(detach) = self.chat.detach.take() { detach.cancel(); }
                 self.run_id = self.run_id.wrapping_add(1);
                 self.chat.held = Default::default();
-                self.chat.sid = None; self.chat.ready = false; self.chat.draft_loaded = false;
+                self.chat.sid = None; self.chat.mark_unready(); self.chat.draft_loaded = false;
                 self.chat.creating = false; self.chat.create_params = None; self.chat.pending = None; self.chat.pending_plugin = None;
                 self.chat.pending_queue.clear(); self.chat.submitting=false; self.chat.generation=0; self.chat.terminal_status=None; self.chat.pause=Default::default(); self.chat.quick_prompt=None;
                 self.chat.scope = None; self.chat.roster_audience = None; self.chat.scopes_available = false; self.chat.audience_available = false; self.chat.remote_projects.clear();
@@ -995,19 +1006,19 @@ impl Mercury {
                 self.terminal.clear_context();
                 self.slash.invalidate();
                 self.running = false; self.stopping = false; self.rebuild_markdown();
-                if signed_out { self.note("Signed out of this gateway."); }
-                else if withdrawn { self.error("Gateway membership was withdrawn."); }
+                if signed_out { self.note(tr("Signed out of this gateway.")); }
+                else if withdrawn { self.error(tr("Gateway membership was withdrawn.")); }
                 else {
                     if let Some(error) = draft_error {
-                        self.error(format!("Gateway permissions changed. Could not save your draft: {error}"));
+                        self.error(crate::tr_format!("Gateway permissions changed. Could not save your draft: {error}", "网关权限已更改，无法保存草稿：{error}", "閘道權限已變更，無法儲存草稿：{error}"));
                     } else {
-                        self.note("Gateway permissions changed. Select an available chat.");
+                        self.note(tr("Gateway permissions changed. Select an available chat."));
                     }
                     self.list_gateway_chats();
                 }
             }
             Update::HeldProviderPushed(result) => match result {
-                Ok(_) => self.note("Provider applied to the remote gateway"),
+                Ok(_) => self.note(tr("Provider applied to the remote gateway")),
                 Err(error) => self.models.error = Some(error),
             },
             Update::HeldSettingsApplied(refresh) => {
@@ -1023,7 +1034,7 @@ impl Mercury {
                         {
                             self.chat.remote_options = options;
                         }
-                        self.note("Chat settings applied");
+                        self.note(tr("Chat settings applied"));
                     }
                     Err(error) => self.error(error),
                 }
@@ -1059,7 +1070,7 @@ impl Mercury {
                             // The row belongs to the listing the host serves, not only to the tab.
                             self.list_gateway_chats();
                         } else {
-                            self.error("The new session is missing from the selected profile.");
+                            self.error(tr("The new session is missing from the selected profile."));
                         }
                     }
                 }
@@ -1111,7 +1122,7 @@ impl Mercury {
                     };
                     if self.chat.scopes_available {
                         for id in sessions.iter().filter_map(|s| s.project_id.as_ref()) {
-                            if !self.chat.remote_projects.iter().any(|(known, _)| known == id) { self.chat.remote_projects.push((id.clone(), format!("Project {}", id.chars().take(8).collect::<String>()))); }
+                            if !self.chat.remote_projects.iter().any(|(known, _)| known == id) { self.chat.remote_projects.push((id.clone(), crate::tr_format!("Project {}", "项目 {}", "專案 {}", id.chars().take(8).collect::<String>()))); }
                         }
                         self.sessions = remote::scoped_sessions(sessions, self.chat.scope.as_deref());
                     } else { self.chat.scope = None; self.sessions = sessions; }
@@ -1205,10 +1216,12 @@ impl Mercury {
                 let mut history = match remote::history(&snapshot) {
                     Ok(h) => h,
                     Err(e) => {
+                        self.chat.approval = Default::default();
                         self.error(e);
                         return Task::none();
                     }
                 };
+                self.chat.approval.snapshot(self.chat.sid.as_deref(), &snapshot);
                 self.chat.ready = true;
                 if keep_typed && let Err(error) = self.save_draft() { self.error(error); }
                 if !was_ready { self.list_gateway_chats(); }
@@ -1335,7 +1348,7 @@ impl Mercury {
                         }
                     }
                     "message.error" | "error" => {
-                        self.error(p["message"].as_str().unwrap_or("Gateway request failed"))
+                        self.error(p["message"].as_str().unwrap_or(tr("Gateway request failed")))
                     }
                     "message.warning" => {
                         if let Some(message) = p["message"].as_str() {
@@ -1393,7 +1406,7 @@ impl Mercury {
                     if let Some(current) = &mut self.current { current.title = "New chat".into(); }
                     self.chat.draft_loaded = false;
                 }
-                self.chat.ready = false;
+                self.chat.mark_unready();
                 self.error(e);
             }
             Update::Renamed(result) => {
@@ -1407,9 +1420,9 @@ impl Mercury {
                         }
                         self.rename = None;
                         self.refresh_sessions();
-                        self.note("Chat renamed");
+                        self.note(tr("Chat renamed"));
                     }
-                    Err(error) => self.error(format!("Could not rename chat: {error}")),
+                    Err(error) => self.error(crate::tr_format!("Could not rename chat: {error}", "无法重命名聊天：{error}", "無法重新命名聊天：{error}")),
                 }
             }
             Update::Controlled(result) => {
@@ -1573,7 +1586,7 @@ fn set_staged_attachments(params: &mut Value, staged: Vec<Value>) {
 /// The path a canonical gateway reports for a staged image, which the admission hands back.
 fn staged_image_path(upload: &Value) -> Result<&str, String> {
     upload["path"].as_str().filter(|path| !path.is_empty())
-        .ok_or_else(|| "The gateway returned no staged image path".to_owned())
+        .ok_or_else(|| tr("The gateway returned no staged image path").to_owned())
 }
 
 /// A canonical gateway stages images only: any other file kind is named in the refusal instead of

@@ -7,6 +7,7 @@
 //! Last turn scopes, per-file line counts, syntax highlighting, stage/revert,
 //! and the commit/push/PR ship bar. These are absent rather than inert controls.
 
+use crate::i18n::tr;
 use crate::appearance::text;
 use iced::widget::text as text_widget;
 use iced::{
@@ -111,7 +112,7 @@ impl GitPanel {
                     async move {
                         tokio::task::spawn_blocking(move || load_snapshot(&workspace).map(Arc::new))
                             .await
-                            .unwrap_or_else(|error| Err(format!("Git worker stopped: {error}")))
+                            .unwrap_or_else(|error| Err(crate::tr_format!("Git worker stopped: {error}", "Git 工作线程已停止：{error}", "Git 背景執行緒已停止：{error}")))
                     },
                     move |result| GitMessage::Loaded(generation, result),
                 );
@@ -180,7 +181,7 @@ impl GitPanel {
     /// The diff-source toggles: their label, whether they are the source shown, and what pressing
     /// them sends (nothing while a refresh is running).
     fn source_buttons(&self) -> [(&'static str, bool, Option<GitMessage>); 2] {
-        [(DiffMode::Staged, "Staged"), (DiffMode::WorkingTree, "Unstaged")].map(|(mode, title)| {
+        [(DiffMode::Staged, tr("Staged")), (DiffMode::WorkingTree, tr("Unstaged"))].map(|(mode, title)| {
             (
                 title,
                 self.mode == mode,
@@ -213,7 +214,7 @@ impl GitPanel {
             async move {
                 tokio::task::spawn_blocking(move || load_diff(&snapshot, selected, mode))
                     .await
-                    .unwrap_or_else(|error| Err(format!("Git worker stopped: {error}")))
+                    .unwrap_or_else(|error| Err(crate::tr_format!("Git worker stopped: {error}", "Git 工作线程已停止：{error}", "Git 背景執行緒已停止：{error}")))
             },
             move |result| GitMessage::DiffLoaded(generation, request, result),
         )
@@ -231,7 +232,7 @@ impl GitPanel {
                 .on_press_maybe(
                     (!self.loading && self.workspace.is_some()).then_some(GitMessage::Refresh),
                 ),
-            text("Refresh tree").size(11),
+            text(tr("Refresh tree")).size(11),
             tooltip::Position::Bottom,
         );
         let close = tooltip(
@@ -241,12 +242,12 @@ impl GitPanel {
                 .padding(0)
                 .style(icon_button)
                 .on_press(GitMessage::Close),
-            text("Close").size(11),
+            text(tr("Close")).size(11),
             tooltip::Position::Bottom,
         );
         let heading = container(
             row![
-                text("▦  REVIEW")
+                text(tr("▦  REVIEW"))
                     .size(10)
                     .style(|theme: &Theme| text_widget::Style {
                         color: Some(theme.palette().primary)
@@ -266,9 +267,9 @@ impl GitPanel {
         }
         let Some(snapshot) = &self.snapshot else {
             let message = if self.loading {
-                "Loading…"
+                tr("Loading…")
             } else {
-                "▦  NO DIFFS"
+                tr("▦  NO DIFFS")
             };
             content = content.push(
                 container(text(message).size(10))
@@ -285,15 +286,15 @@ impl GitPanel {
         // Branch and last-turn scopes need their upstream data sources. Keep
         // the working-tree label faithful and expose only implemented behavior.
         content = content.push(
-            container(text("Uncommitted").size(11))
+            container(text(tr("Uncommitted")).size(11))
                 .padding([5, 10])
                 .width(Length::Fill),
         );
         if snapshot.truncated || snapshot.omitted > 0 {
             content = content.push(
                 container(
-                    text(format!(
-                        "Showing up to {MAX_FILES} files; {} omitted.",
+                    text(crate::tr_format!(
+                        "Showing up to {MAX_FILES} files; {} omitted.", "最多显示 {MAX_FILES} 个文件，已省略 {} 个。", "最多顯示 {MAX_FILES} 個檔案，已省略 {} 個。",
                         snapshot.omitted
                     ))
                     .size(10),
@@ -304,7 +305,7 @@ impl GitPanel {
         let selected = self.selected.and_then(|index| snapshot.changes.get(index));
         if snapshot.changes.is_empty() {
             content = content.push(
-                container(text("▦  NO DIFFS").size(10))
+                container(text(tr("▦  NO DIFFS")).size(10))
                     .center_x(Length::Fill)
                     .center_y(Length::Fill)
                     .height(Length::Fill),
@@ -389,7 +390,7 @@ impl GitPanel {
             ]
             .spacing(4);
             if selected.has_both_diff_sources() {
-                let mut sources = row![text("Show:").size(10)]
+                let mut sources = row![text(tr("Show:")).size(10)]
                     .spacing(4)
                     .align_y(iced::Alignment::Center);
                 for (title, chosen, press) in self.source_buttons() {
@@ -404,9 +405,9 @@ impl GitPanel {
             }
             let diff_heading = container(diff_heading).padding([4, 10]);
             let preview = if self.diff_loading {
-                "Loading…"
+                tr("Loading…")
             } else if self.diff.is_empty() {
-                "No diff to show"
+                tr("No diff to show")
             } else {
                 &self.diff
             };
@@ -662,14 +663,14 @@ fn git_input(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| format!("Could not start system Git: {error}"))?;
-    let stdout = child.stdout.take().ok_or("Git stdout was unavailable")?;
-    let stderr = child.stderr.take().ok_or("Git stderr was unavailable")?;
+        .map_err(|error| crate::tr_format!("Could not start system Git: {error}", "无法启动系统 Git：{error}", "無法啟動系統 Git：{error}"))?;
+    let stdout = child.stdout.take().ok_or(tr("Git stdout was unavailable"))?;
+    let stderr = child.stderr.take().ok_or(tr("Git stderr was unavailable"))?;
     let input_writer = input.map(|bytes| {
         let stdin = child.stdin.take();
         std::thread::spawn(move || {
             stdin
-                .ok_or_else(|| io::Error::other("Git input was unavailable"))
+                .ok_or_else(|| io::Error::other(tr("Git input was unavailable")))
                 .and_then(|mut stdin| stdin.write_all(&bytes))
         })
     });
@@ -685,22 +686,22 @@ fn git_input(
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                break Err("Git inspection timed out. Try a smaller workspace.".to_owned());
+                break Err(tr("Git inspection timed out. Try a smaller workspace.").to_owned());
             }
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                break Err(format!("Could not wait for Git: {error}"));
+                break Err(crate::tr_format!("Could not wait for Git: {error}", "等待 Git 时出错：{error}", "等待 Git 時發生錯誤：{error}"));
             }
         }
     };
     let stdout = out_reader
         .join()
-        .map_err(|_| "Git output reader stopped")?
+        .map_err(|_| tr("Git output reader stopped"))?
         .map_err(|error| error.to_string())?;
     let stderr = err_reader
         .join()
-        .map_err(|_| "Git error reader stopped")?
+        .map_err(|_| tr("Git error reader stopped"))?
         .map_err(|error| error.to_string())?;
     if let Some(writer) = input_writer {
         let _ = writer.join();
@@ -789,7 +790,7 @@ fn checked(output: GitOutput) -> Result<Captured, String> {
             .trim()
             .to_owned();
         Err(if reason.is_empty() {
-            format!("Git exited with status {:?}", output.code)
+            crate::tr_format!("Git exited with status {:?}", "Git 已退出，状态为 {:?}", "Git 已退出，狀態為 {:?}", output.code)
         } else {
             label(&reason)
         })
@@ -814,7 +815,7 @@ fn filters(directory: &Path) -> Result<Vec<String>, String> {
     }
     let result = checked(output)?;
     if result.truncated {
-        return Err("Repository filter configuration exceeds the inspection limit.".into());
+        return Err(tr("Repository filter configuration exceeds the inspection limit.").into());
     }
     let mut prefixes = BTreeSet::new();
     for key in result
@@ -822,13 +823,13 @@ fn filters(directory: &Path) -> Result<Vec<String>, String> {
         .split(|&byte| byte == 0)
         .filter(|key| !key.is_empty())
     {
-        let key = std::str::from_utf8(key).map_err(|_| "Repository filter name is not UTF-8")?;
+        let key = std::str::from_utf8(key).map_err(|_| tr("Repository filter name is not UTF-8"))?;
         if let Some((prefix, _)) = key.rsplit_once('.') {
             prefixes.insert(prefix.to_owned());
         }
     }
     if prefixes.len() > 128 {
-        return Err("Repository has too many filter drivers to inspect safely.".into());
+        return Err(tr("Repository has too many filter drivers to inspect safely.").into());
     }
     Ok(prefixes.into_iter().collect())
 }
@@ -876,25 +877,25 @@ fn scoped_path(snapshot: &Snapshot, relative: &str) -> Result<PathBuf, String> {
             .components()
             .any(|part| !matches!(part, Component::Normal(_)))
     {
-        return Err("Git returned a path outside the workspace.".into());
+        return Err(tr("Git returned a path outside the workspace.").into());
     }
     let absolute = snapshot.repo.join(path);
     if !absolute.starts_with(&snapshot.workspace) {
-        return Err("Changed path is outside the selected workspace.".into());
+        return Err(tr("Changed path is outside the selected workspace.").into());
     }
     let mut prefix = snapshot.repo.clone();
     for part in path.components() {
         prefix.push(part);
         match std::fs::symlink_metadata(&prefix) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(format!(
-                    "Diff preview is unavailable for a symbolic-link path: {}",
+                return Err(crate::tr_format!(
+                    "Diff preview is unavailable for a symbolic-link path: {}", "无法预览符号链接路径的差异：{}", "無法預覽符號連結路徑的差異：{}",
                     label(relative)
                 ));
             }
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => break,
-            Err(error) => return Err(format!("Could not inspect {}: {error}", label(relative))),
+            Err(error) => return Err(crate::tr_format!("Could not inspect {}: {error}", "无法检查 {}：{error}", "無法檢查 {}：{error}", label(relative))),
         }
     }
     Ok(path.to_owned())
@@ -903,9 +904,9 @@ fn scoped_path(snapshot: &Snapshot, relative: &str) -> Result<PathBuf, String> {
 fn load_snapshot(workspace: &Path) -> Result<Snapshot, String> {
     let workspace = workspace
         .canonicalize()
-        .map_err(|error| format!("Could not open workspace: {error}"))?;
+        .map_err(|error| crate::tr_format!("Could not open workspace: {error}", "无法打开工作区：{error}", "無法開啟工作區：{error}"))?;
     if !workspace.is_dir() {
-        return Err("Workspace must be a directory.".into());
+        return Err(tr("Workspace must be a directory.").into());
     }
     let root = git(
         &workspace,
@@ -914,16 +915,16 @@ fn load_snapshot(workspace: &Path) -> Result<Snapshot, String> {
         16_384,
     )?;
     if !root.success {
-        return Err("This workspace is not inside a Git worktree.".into());
+        return Err(tr("This workspace is not inside a Git worktree.").into());
     }
     let root =
-        String::from_utf8(root.stdout.bytes).map_err(|_| "Git worktree path is not UTF-8")?;
+        String::from_utf8(root.stdout.bytes).map_err(|_| tr("Git worktree path is not UTF-8"))?;
     let repo = Path::new(root.trim_end_matches(['\r', '\n']))
         .canonicalize()
         .map_err(|error| error.to_string())?;
     let scope = workspace
         .strip_prefix(&repo)
-        .map_err(|_| "Git worktree is outside this workspace")?
+        .map_err(|_| tr("Git worktree is outside this workspace"))?
         .to_owned();
     let filter_prefixes = filters(&workspace)?;
     let symbolic = git(
@@ -943,8 +944,8 @@ fn load_snapshot(workspace: &Path) -> Result<Snapshot, String> {
             &args(&["rev-parse", "--short", "HEAD"]),
             4096,
         )?)?;
-        format!(
-            "detached at {}",
+        crate::tr_format!(
+            "detached at {}", "分离头指针位于 {}", "分離HEAD位於 {}",
             String::from_utf8_lossy(&hash.bytes).trim()
         )
     };
@@ -993,7 +994,7 @@ fn diff_part(snapshot: &Snapshot, selected: Option<usize>, staged: bool) -> Resu
         let change = snapshot
             .changes
             .get(index)
-            .ok_or("Changed file no longer exists in this view. Refresh to update it.")?;
+            .ok_or(tr("Changed file no longer exists in this view. Refresh to update it."))?;
         diff_args.push(scoped_path(snapshot, &change.path)?.into_os_string());
         if let Some(original) = &change.original
             && let Ok(original) = scoped_path(snapshot, original)
@@ -1022,7 +1023,7 @@ fn diff_part(snapshot: &Snapshot, selected: Option<usize>, staged: bool) -> Resu
     )?)?;
     let mut diff = String::from_utf8_lossy(&output.bytes).into_owned();
     if output.truncated {
-        diff.push_str("\n\n[Diff preview truncated at 512 KiB. Select an individual file to inspect a smaller diff.]\n");
+        diff.push_str(tr("\n\n[Diff preview truncated at 512 KiB. Select an individual file to inspect a smaller diff.]\n"));
     }
     Ok(diff)
 }
@@ -1041,7 +1042,7 @@ fn load_diff(
         let change = snapshot
             .changes
             .get(index)
-            .ok_or("Changed file is no longer available. Refresh the worktree.")?;
+            .ok_or(tr("Changed file is no longer available. Refresh the worktree."))?;
         scoped_path(snapshot, &change.path)?;
         if change.untracked() {
             return untracked_diff(snapshot, &change.path);
@@ -1053,8 +1054,8 @@ fn load_diff(
     };
     Ok(if result.is_empty() {
         match mode {
-            DiffMode::WorkingTree => "No unstaged changes for this selection.",
-            DiffMode::Staged => "No staged changes for this selection.",
+            DiffMode::WorkingTree => tr("No unstaged changes for this selection."),
+            DiffMode::Staged => tr("No staged changes for this selection."),
         }
         .to_owned()
     } else {
@@ -1067,7 +1068,7 @@ fn untracked_diff(snapshot: &Snapshot, relative: &str) -> Result<String, String>
     let absolute = snapshot.repo.join(relative);
     let inside = absolute
         .strip_prefix(&snapshot.workspace)
-        .map_err(|_| "File is outside this workspace")?;
+        .map_err(|_| tr("File is outside this workspace"))?;
     let directory =
         cap_std::fs::Dir::open_ambient_dir(&snapshot.workspace, cap_std::ambient_authority())
             .map_err(|error| error.to_string())?;
@@ -1075,10 +1076,10 @@ fn untracked_diff(snapshot: &Snapshot, relative: &str) -> Result<String, String>
         .symlink_metadata(inside)
         .map_err(|error| error.to_string())?;
     if !metadata.is_file() || metadata.file_type().is_symlink() {
-        return Err("Select a regular file to preview its diff.".into());
+        return Err(tr("Select a regular file to preview its diff.").into());
     }
     if metadata.len() > (MAX_DIFF / 2) as u64 {
-        return Ok("New file exceeds the 256 KiB diff preview limit.".into());
+        return Ok(tr("New file exceeds the 256 KiB diff preview limit.").into());
     }
     let file = directory.open(inside).map_err(|error| error.to_string())?;
     if !file
@@ -1086,14 +1087,14 @@ fn untracked_diff(snapshot: &Snapshot, relative: &str) -> Result<String, String>
         .map_err(|error| error.to_string())?
         .is_file()
     {
-        return Err("File changed before preview; refresh the worktree.".into());
+        return Err(tr("File changed before preview; refresh the worktree.").into());
     }
     let mut bytes = Vec::new();
     file.take((MAX_DIFF / 2 + 1) as u64)
         .read_to_end(&mut bytes)
         .map_err(|error| error.to_string())?;
     if bytes.len() > MAX_DIFF / 2 {
-        return Ok("New file exceeds the 256 KiB diff preview limit.".into());
+        return Ok(tr("New file exceeds the 256 KiB diff preview limit.").into());
     }
     let text = match String::from_utf8(bytes) {
         Ok(text) if !text.contains('\0') => text,

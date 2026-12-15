@@ -31,20 +31,21 @@ impl State {
                 self.draft_url.clear();
                 self.draft_tls_ca.clear();
                 self.draft_ssh = Ssh::default();
+                self.manual_host = false;
                 self.token.clear();
                 self.has_token = false;
             }
             Route::Remote { .. } => {
-                let id = saved.ok_or("Reconnect this machine before opening the chat.")?;
+                let id = saved.ok_or(tr("Reconnect this machine before opening the chat."))?;
                 let row = self
                     .config
                     .registry
                     .get(id)
-                    .ok_or("This gateway has been removed.")?;
+                    .ok_or(tr("This gateway has been removed."))?;
                 let actual = Route::remote(root, &row.url, &row.tls_ca)?
                     .for_stock_profile(expected.profile().unwrap_or("default"))?;
                 if &actual != expected {
-                    return Err("The gateway changed during selection.".into());
+                    return Err(tr("The gateway changed during selection.").into());
                 }
                 self.adopt(root, id)?;
                 self.stock_profile = expected.profile().map(str::to_owned);

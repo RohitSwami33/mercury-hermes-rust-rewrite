@@ -31,14 +31,14 @@ impl Mercury {
     /// Note a local chat's change made during a reply. Its next submission applies it.
     pub(super) fn hold_local_settings(&mut self) -> Task<Message> {
         self.chat.held.local = true;
-        self.note("Applies to your next message.");
+        self.note(tr("Applies to your next message."));
         Task::none()
     }
 
     /// Keep a remote chat's settings change until its turn ends. Later picks of the same field win.
     pub(super) fn hold_remote_settings(&mut self, changes: Map<String, Value>) -> Task<Message> {
         self.chat.held.changes.extend(changes);
-        self.note("Applies when this reply finishes.");
+        self.note(tr("Applies when this reply finishes."));
         Task::none()
     }
 
@@ -48,7 +48,7 @@ impl Mercury {
             return;
         }
         self.chat.held.provider = true;
-        self.note("Model selected. It applies when this reply finishes.");
+        self.note(tr("Model selected. It applies when this reply finishes."));
     }
 
     /// Apply what was held once the turn that was running has ended.

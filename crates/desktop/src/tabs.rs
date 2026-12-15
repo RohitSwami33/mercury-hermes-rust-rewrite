@@ -135,10 +135,11 @@ pub(super) fn measure_portal_menu(id: String) -> Task<Message> {
     widget::operate(anchor).map(move |x| Message::Tab(Action::PortalMenuMeasured(id.clone(), x)))
 }
 
-/// Uppercase 11px labels run ~7.6px a character, plus the status dot, close button and padding.
+/// Uppercase 11px labels use about 7.6px per column, plus the status dot, close button and padding.
 pub(super) fn tab_width(tab:&Tab)->f32 {
-    let chars = if tab.draft { "NEW SESSION".len() } else { tab.title.chars().count().min(19) };
-    (chars as f32 * 7.6 + 64.).clamp(112., 210.)
+    use unicode_width::UnicodeWidthStr;
+    let label = if tab.draft { crate::i18n::tr("NEW SESSION") } else { tab.title.as_str() };
+    (label.width().min(19) as f32 * 7.6 + 64.).clamp(112., 210.)
 }
 
 /// Horizontal start position of tab `index` inside the tab strip.
@@ -160,6 +161,33 @@ pub(super) fn menu_layout(tab_offset: f32, scroll_x: f32, available_width: f32, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wide_tab_titles_and_truncation_preserve_whole_graphemes() {
+        use crate::ui::short;
+        let width = |title: &str| tab_width(&Tab { id: String::new(), title: title.into(), draft: false });
+        assert_eq!(width("中"), 112.);
+        assert!(width("中文標題") > width("中"));
+        assert_eq!(width("中文標題"), width("12345678"));
+        assert_eq!(width("abcdef👩‍💻"), width("12345678"));
+        assert_eq!(short("中文標題", 8), "中文標題");
+        assert_eq!(short("简体中文", 5), "简体…");
+        assert_eq!(short("e\u{301}👩‍💻中文", 4), "e\u{301}👩‍💻…");
+        assert_eq!(short("x中文", 3), "x…");
+        assert_eq!(short("中文", 0), "");
+        assert_eq!(short("Hello", 4), "Hel…");
+    }
+
+    #[test]
+    fn draft_tabs_measure_the_localized_label() {
+        use crate::i18n::{Language, activate};
+        let draft = Tab { id: String::new(), title: String::new(), draft: true };
+        for (language, label) in [(Language::Simplified, "新建会话"), (Language::Traditional, "新增工作階段")] {
+            activate(Some(language));
+            let named = Tab { id: String::new(), title: label.into(), draft: false };
+            assert_eq!(tab_width(&draft), tab_width(&named));
+        }
+    }
+
     #[test]
     fn restore_keeps_the_active_tab_after_128_saved_entries() {
         let root = tempfile::tempdir().unwrap();
