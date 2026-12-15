@@ -2,13 +2,13 @@
 
 Mercury's gateway owns the lifetime of a channel conversation from the first authenticated event to the last recorded delivery. A stock messaging plugin is a separate Rust workspace crate with its own platform descriptor, configuration and connection factory. The gateway owns the shared adapter contract and registers bundled stock plugins. The native profile owner can enable each stock plugin independently.
 
-The core polling and push conformance suite establishes the foundation. Expand and prove the [shared stock-plugin requirements](#shared-requirements-for-stock-plugins) before implementing any stock plugin. Each plugin passes its acceptance gate in the [messaging implementation order](../../BACKEND_PARITY_PLAN.md#messaging-implementation-order).
+The [bundled registry](src/bundled.rs) contains Discord, Telegram, Slack and both WhatsApp adapters. Registration lets the gateway load a plugin. Release acceptance requires [shared conformance](#shared-requirements-for-stock-plugins), transport fixtures and a live trial for each adapter. Follow the [messaging implementation order](../../BACKEND_PARITY_PLAN.md#messaging-implementation-order) in [#326](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/326). Complete [WhatsApp Business Cloud routing and delivery status](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/305) before Signal. LINE follows Google Chat.
 
 The contract covers the native Mercury host boundary. Hermes v0.23.4 supplies the reference behavior for the platform registry, normalized messages, session scoping, and delivery. [Hermes platform registry](https://github.com/NousResearch/hermes-agent/blob/v0.23.4/gateway/platform_registry.py) · [Hermes message events](https://github.com/NousResearch/hermes-agent/blob/v0.23.4/gateway/platforms/event.py) · [Hermes gateway behavior](https://github.com/NousResearch/hermes-agent/blob/v0.23.4/website/docs/developer-guide/gateway-internals.md)
 
 ## Existing code and target ownership
 
-Mercury has one profile gateway owner, native session receipts, and a writer that commits turn history with execution authority. The messaging module already proves the adapter lifecycle, durable intake, native controls and the shared delivery outbox with synthetic transports. Routines and signed webhooks publish through that outbox. The current Telegram host has a separate poller and inbox. Telegram's adoption includes a one-time native data cutover onto the shared path. [Messaging runtime](src/messaging/runtime.rs) · [Core conformance](src/messaging/conformance.rs) · [Gateway authority](src/authority.rs) · [Telegram cutover](TELEGRAM_ADAPTER_SPEC.md#native-telegram-cutover)
+Mercury has one profile gateway owner, native session receipts, and a writer that commits turn history with execution authority. The messaging module already proves the adapter lifecycle, durable intake, native controls and the shared delivery outbox with synthetic transports. Routines and signed webhooks publish through that outbox. The legacy Telegram bridge has a separate poller and inbox. The registered adapter requires a bot without predecessor state until the one-time import passes acceptance. [Messaging runtime](src/messaging/runtime.rs) · [Core conformance](src/messaging/conformance.rs) · [Gateway authority](src/authority.rs) · [Telegram cutover](TELEGRAM_ADAPTER_SPEC.md#native-telegram-cutover)
 
 | Owner | Responsibility |
 | --- | --- |
@@ -17,7 +17,7 @@ Mercury has one profile gateway owner, native session receipts, and a writer tha
 | Adapter | Platform credential verification, network lifecycle, conversion of platform events and identities, formatting and delivery limits, and evidence from platform requests. |
 | Engine | Provider and tool execution under the settings and permissions supplied by the gateway. |
 
-Put the registry, ingress processing, and outbound coordinator behind a messaging module in `mercury-gateway`. Adapters call a connection-scoped ingress interface. The messaging module uses internal session admission and control methods and publishes results from committed receipts. Routines and webhooks submit outbound intents through the same coordinator. Store messaging records in the owning profile's `mercury.db`, using the existing profile database and conversation writer. Adapters use scoped host operations for staging attachments and reading reply artifacts. [Profile database](../engine/src/db.rs) · [Attachment handling](src/upload.rs)
+The `mercury-gateway-core` [messaging module](src/messaging/runtime.rs) owns registration, ingress and outbound coordination. The gateway executable [registers the separate plugin crates](src/bundled.rs). Adapters call a connection-scoped ingress interface. The messaging module uses internal session admission and control methods and publishes results from committed receipts. Routines and webhooks submit outbound intents through the same coordinator. Store messaging records in the owning profile's `mercury.db`, using the existing profile database and conversation writer. Adapters use scoped host operations for staging attachments and reading reply artifacts. [Profile database](../engine/src/db.rs) · [Attachment handling](src/upload.rs)
 
 ## Interface
 
@@ -107,7 +107,7 @@ Track durable presentation markers under their exact intent, target and confirme
 
 ## Shared requirements for stock plugins
 
-The individual [stock plugin specs](../../BACKEND_PARITY_PLAN.md#messaging-implementation-order) establish the common work below. Implement these requirements through the native owner, session authority and messaging store before starting the stock plugin implementations. Each spec defines its protocol, account and permission evidence, platform limits and effect classifications.
+The individual [stock plugin specs](../../BACKEND_PARITY_PLAN.md#messaging-implementation-order) establish the common work below. Verify these requirements through the native owner, session authority and messaging store before accepting each stock plugin. Each spec defines its protocol, account and permission evidence, platform limits and effect classifications.
 
 ### Identity and account setup
 
@@ -166,11 +166,21 @@ The shared interface can use the existing `AdapterFactory`, `Ingress`, `Delivery
 
 Build the shared additions in dependency order. Profile setup and policy establish the trusted account and actor. Conversation and destination bindings then support deferred intake, commands and producer routing. Media and audio preparation and ordered delivery use those same bindings. Exercise the combined paths before handing the interfaces to a production plugin.
 
+## Package migration and Labs
+
+Use the [library's messaging report](../library/README.md#review-messaging-connections) to review a profile. A catalog pin, installed plugin or saved Desktop setting cannot by itself receive or send a message.
+
+[#321](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/321) covers existing installations separately from the stock adapter sequence. Mercury has no bundled transport for these platforms.
+
+- For installed catalog packages, import representative [Feishu/Lark](FEISHU_ADAPTER_SPEC.md), [Weixin](WEIXIN_ADAPTER_SPEC.md) and [QQ Bot](QQBOT_ADAPTER_SPEC.md) settings. Keep credentials scoped to the owning profile and account. Preserve intended bindings for review. Require explicit review before connecting or delivering.
+- Before advertising an integration, exercise controlled Feishu/Lark chats and cards, Weixin peer conversations and media, or authorized QQ Bot conversations as applicable. Verify replay, delivery and revocation through the native owner.
+- Report unavailable packages and unsupported Labs integrations ([DingTalk](DINGTALK_ADAPTER_SPEC.md), [WeCom](WECOM_ADAPTER_SPEC.md) and Yuanbao) as inactive. Retain only nonsecret configuration for review. Never connect or deliver through these entries.
+
 ## Adoption and completion
 
 1. **Spec each stock plugin individually.** Compare its supported workflows with the existing specs. Add common host behavior and its conformance case to this contract as overlap is found. Keep platform-specific protocol and presentation decisions in that plugin's spec.
-2. **Complete the shared implementation gate.** Preserve the core polling and push suite below. Implement the shared stock-plugin requirements and verify every row through the real gateway owner. Run the conformance suites and `cargo test --locked --workspace` before starting a production plugin.
-3. **Adopt and accept one plugin at a time.** Use the tested gateway for routing, checkpoints, commands, admission and delivery. Where Mercury already persists platform state, migrate once under the current owner and account locks. Preserve valid configuration, inbox history and acknowledgement position. Historical rows stay visible without enqueuing turns. The shared host is the sole live writer at cutover. Complete each plugin's transport and live gates before starting the next. [Messaging implementation order](../../BACKEND_PARITY_PLAN.md#messaging-implementation-order)
+2. **Complete the shared implementation gate.** Preserve the core polling and push suite below. Implement the shared stock-plugin requirements and verify every row through the real gateway owner. Run the conformance suites and `cargo test --locked --workspace` before accepting a production plugin.
+3. **Adopt and accept one plugin at a time.** Use the tested gateway for routing, checkpoints, commands, admission and delivery. Where Mercury already persists platform state, migrate once under the current owner and account locks. Preserve valid configuration, inbox history and acknowledgement position. Historical rows stay visible without enqueuing turns. The shared host is the sole live writer at cutover. Complete each adapter's transport and live gates before starting the next stock adapter. [Messaging implementation order](../../BACKEND_PARITY_PLAN.md#messaging-implementation-order)
 
 Use the loopback gateway, native owner checks, and scheduler and webhook tests as prior art. The conformance suite must reproduce these cases through a running gateway and reopened profile storage. [Native session tests](tests/websocket.rs) · [Owner tests](tests/owner.rs)
 

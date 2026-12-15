@@ -8,6 +8,8 @@ Use Mercury naming across the app, commands, packages, and first-party source wh
 
 ## Overview
 
+[PR #396](https://github.com/itsflownium/mercury-hermes-rust-rewrite/pull/396) shipped the native rename in [Mercury v0.3.1](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/tag/v0.3.1). The steps below record the rollout and its original audit counts. The repository remains at [itsflownium/mercury-hermes-rust-rewrite](https://github.com/itsflownium/mercury-hermes-rust-rewrite). For an existing installation, follow [Upgrade an existing installation](local-runtime.md#upgrade-an-existing-installation).
+
 The audit at `5b0ad861d2` found 491 tracked text files and four tracked paths containing `hermes`, case-insensitively. Of those files, 438 were outside Markdown. Lexicon and Arcana synced the same Rust snapshot, `sha256:80514a6c6f1a984bcc082e47404733134e4a2d520bf0f74d01a044eba37b9dbd`. Pitlord verified 527 files across 12 ownership areas and passed all 13 rules. Arcana found 387 nodes with the old name, including 342 imports, and traced 52 dependency edges to named targets. Every resolved consumer in the naming query already appeared in the text scan. [Standards workflow](../.github/workflows/standards.yml) · [Semantic check](../scripts/check_semantic_architecture.py)
 
 The planning base `9172e73beb` has 496 matching tracked text files, 441 outside Markdown, and the same four matching paths. It adds the first-party `hermes-warlock-tools` crate to the 15 marked packages on the audited commit. Include Warlock's feature edges and the MCP hooks compatibility fixture when repeating the semantic and text inventory on the implementation base. [Warlock crate](../crates/support/warlock/Cargo.toml) · [MCP client](../crates/engine/src/mcp.rs)

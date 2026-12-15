@@ -94,6 +94,20 @@ sessions appear first in durable pin order, followed by recent conversations.
 `session(id)` remains available for direct lookup of an archived conversation.
 Version-one catalogs written before these fields existed upgrade additively.
 
+`Library::catalog_snapshot()` reads and validates the catalog once for related
+views. A snapshot owns its metadata and releases the catalog lock before
+filtering or sorting. Use `has_sessions` for an existence check, `list_sessions`
+for ordered results and `session` for a specific ID. A new refresh takes a new
+snapshot so another window's changes become visible. Writes and recovery still
+go through the live library.
+
+Run `cargo test --locked -p mercury-library --lib catalog_snapshot::tests`
+for selection, filter and missing-folder checks. To compare six separate
+reads with one snapshot over 1,000 local conversation folders, run
+`cargo test --locked -p mercury-library --lib compare_startup_catalog_reads -- --ignored --nocapture`.
+The measurement covers catalog I/O, validation and projection. It excludes
+gateway startup and window rendering.
+
 An original one-conversation Rust `conversation.json` at the library root is
 copied into the catalog once. Its source file is retained unchanged.
 
@@ -163,34 +177,35 @@ changes do not overwrite native conversation progress.
 `preview_upstream_profile(folder)` is the preflight for importing a stock Hermes
 Agent profile. It reads the folder and returns an `ImportPreview`: one item per
 conversation, compression continuation, project, attachment, persona, memory
-file, skill, routine, settings file and credential, each with a disposition and
+file, skill, routine, settings file, messaging integration and credential, each with a disposition and
 its intended destination in the Mercury profile.
 
-- **Preserve**: copied as it is. Projects whose folders all exist, `SOUL.md`,
-  `memories/`, `skills/` and `attachments/`.
-- **Transform**: converted. Conversations become native conversations, and a
-  compression continuation is joined into its conversation. A project with
-  missing folders keeps the existing ones. `config.yaml` keeps supported
-  settings. Routines from `cron/jobs.json` arrive paused.
-- **Skip**: left behind with a reason. Subagent and hidden sessions, archived
-  projects, projects with no folder on this computer, `cache/` and `logs/`.
-- **Sign in**: each `.env` variable name and `auth.json`. The operator adds the
-  secret or signs in again in Mercury.
+The preview indexes folder rows by project ID. Within each project the primary
+path comes first, followed by distinct paths in database order. Every source
+folder row counts toward the 20,000-row limit, including orphaned references.
+
+- **Preserve** covers projects with all folders present, persona, notes,
+  eligible skill folders and supported attachments. Skills require review.
+- **Transform** joins compression continuations, keeps available project
+  folders and converts supported settings. Routines arrive paused.
+- **Skip** leaves hidden or subagent sessions, archived or unavailable
+  projects, disabled skills, caches, logs and inactive platform bindings
+  behind. The preview explains why.
+- **Sign in** identifies `auth.json` and variable names in `.env` that need
+  operator attention. Unsupported Labs variables are skipped.
 
 The preview opens no Mercury profile and writes nothing. `state.db` and
 `projects.db` go through the same private snapshot as conversation import. The
 preview retries a profile that changes while it is read, then refuses with a
 request to finish the active turn or close Hermes. Each item's `origin`
-(`hermes:<kind>:<row id or profile-relative path>`) is the same on every
+(`upstream:<kind>:<key>`) is the same on every
 preview of the same source. The preview holds no credential values. It shows no
 private path except project folders, which the operator confirms.
-
 
 ## Import a reviewed profile
 
 `Library::import_upstream_profile(root, &preview)` applies a preview the operator
-reviewed. It previews the profile again first and refuses to run if anything
-changed, so the operator approves exactly what gets imported.
+reviewed. It repeats the preview and stops if the resulting plan differs.
 
 Each kept Hermes project folder becomes a Mercury project. A folder the library
 already has keeps its project and its name. Each kept conversation, with its
@@ -226,9 +241,9 @@ working folder missing on this computer is dropped and named the same way. A
 job that runs a script or watches for changes, or that has no prompt or no
 schedule Mercury reads, comes back in `pending` with the reason.
 
-Supported `config.yaml` settings become profile settings: time zone, maximum
+Supported `config.yaml` settings include time zone, maximum
 turns, approval mode and timeout, checkpoints, secret redaction, memory
-switches and limits, personality, the file read limit and tool output limits.
+switches and limits, personality, prompt cache lifetime, the file read limit and tool output limits.
 A setting the Mercury profile already changed from its default keeps
 Mercury's value, and a value Mercury refuses is named with the reason. Either
 puts `config.yaml` in `pending`; otherwise it is listed in `copied`. The
@@ -238,15 +253,39 @@ names them so the operator can choose them in Mercury.
 
 Running it again reuses those projects, conversations, reviews and routines,
 and leaves settings that already match, so new Mercury turns and edits are
-kept and nothing is duplicated. Credentials remain in `pending`.
-## Intentional follow-up scope
+kept and nothing is duplicated. Credentials that require action remain in `pending`.
 
-- Imported sessions are snapshots; there is no bidirectional SQLite sync or
-  automatic import of a profile.
+## Review messaging connections
+
+The [messaging preview](src/import/preview/messaging.rs) lists existing bindings
+as `upstream:platform:<key>`. These rows have disposition `Skip` and no live
+destination. The final `ProfileImportReport.pending` keeps the platform rows
+so callers can show the operator what stayed behind.
+
+| Source | Review in the destination profile |
+| --- | --- |
+| Feishu/Lark (`feishu`), Weixin (`weixin`), QQ Bot (`qqbot`) | Check catalog availability and the installed package's pin, provenance and enablement. Review the account and routing before reauthorizing. The gateway has no live transport for these packages. |
+| DingTalk, WeCom including callback mode, Yuanbao | Unsupported upstream Labs integrations. Leave them inactive. |
+
+The preview checks platform sections in `config.yaml` and legacy
+`gateway.json`, plugin enablement lists, known package directories and
+`.env` variable names. It records explicit enablement, recognized chat
+policies and the sizes of user lists. It identifies private fields such
+as `home_channel` and `account_id` by name. Confirm their values in the
+original profile. Correct malformed `gateway.json` and repeat the preview.
+The importer never copies platform credentials, runs source plugins, changes
+package enablement or schedules a delivery. See the [operator steps](../../docs/local-runtime.md#review-imported-messaging-settings)
+and [transport qualification requirements](../gateway/ADAPTER_CONTRACT.md#package-migration-and-labs).
+
+## Import limits and project removal
+
+- Imported sessions are snapshots. Changes in the source profile do not
+  sync back to the native copies.
 - Legacy unmarked compression forks and advanced upstream display/checkpoint
   reconstruction can differ from upstream's full presentation layer. The raw
   archive preserves the selected lineage for inspection.
-- Project removal remains follow-up work.
+- The gateway supports `projects.delete`. Move chats that depend on the
+  project's workspace or memory before deleting it. See the [gateway API](../gateway/README.md#supported-operations).
 
 ## Run the tests
 

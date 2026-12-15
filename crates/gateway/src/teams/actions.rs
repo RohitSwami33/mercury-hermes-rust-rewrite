@@ -234,7 +234,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
                 Some("pause") => on(Routine, &["pause_routine", "view_routines"]),
                 Some("resume") => on(Routine, &["resume_routine", "view_routines"]),
                 Some("remove" | "delete") => on(Routine, &["delete_routine", "view_routines"]),
-                Some("run") => on(Routine, &["run_routine", "view_routines"]),
+                Some("run" | "arm" | "fire") => on(Routine, &["run_routine", "view_routines"]),
                 _ => return Err(UnknownAction),
             },
         },

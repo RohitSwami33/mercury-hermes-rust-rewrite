@@ -4,6 +4,7 @@
 //! It reads the same index as the classic route (model.rs). Showing the page decodes the image
 //! files on screen for their thumbnails; nothing is fetched from the network, so a web image shows
 //! as unavailable and a link is named from its address (upstream asks the page for its title).
+use crate::i18n::tr;
 use super::{Artifact, Artifacts, Effect, FILE_PAGE_SIZE, Filter, IMAGE_PAGE_SIZE, IMAGE_PREVIEW_BYTES, Kind, Message as Outer, model, pagination_items, semibold, short};
 use crate::portal_shell::{caption, mono, page_header, roles};
 use crate::ui::icon;
@@ -102,11 +103,11 @@ fn glyph(filter: Filter) -> &'static str {
 }
 
 fn search_label(filter: Filter) -> &'static str {
-    match filter { Filter::All => "Search library", Filter::Images => "Search images", Filter::Files => "Search files", Filter::Links => "Search links" }
+    match filter { Filter::All => tr("Search library"), Filter::Images => tr("Search images"), Filter::Files => tr("Search files"), Filter::Links => tr("Search links") }
 }
 
 fn noun(filter: Filter) -> &'static str {
-    match filter { Filter::All => "items", Filter::Images => "images", Filter::Files => "files", Filter::Links => "links" }
+    match filter { Filter::All => tr("items"), Filter::Images => tr("images"), Filter::Files => tr("files"), Filter::Links => tr("links") }
 }
 
 fn items(a: &Artifacts) -> &[Artifact] { a.index.as_ref().map(|index| index.artifacts.as_slice()).unwrap_or_default() }
@@ -136,8 +137,8 @@ fn preview_index(a: &Artifacts, images: &[&Artifact]) -> Option<usize> {
 /// "// 12 items · Updated 2:24 PM" under the panel title.
 pub(super) fn summary(a: &Artifacts) -> String {
     let total = items(a).len();
-    let mut line = format!("{total} {}", if total == 1 { "item" } else { "items" });
-    if let Some(time) = a.portal.checked { line.push_str(&format!(" · Updated {}", time.format("%-I:%M %p"))); }
+    let mut line = format!("{total} {}", if total == 1 { tr("item") } else { tr("items") });
+    if let Some(time) = a.portal.checked { line.push_str(&crate::tr_format!(" · Updated {}", " · 更新于 {}", " · 更新於 {}", time.format(tr("%-I:%M %p")))); }
     line
 }
 
@@ -189,20 +190,20 @@ pub(super) fn update(a: &mut Artifacts, message: Msg) -> (Task<Outer>, Option<Ef
             let save = async move { tokio::task::spawn_blocking(move || save_with(&item, crate::picker::save)).await.map_err(|error| error.to_string()).and_then(|result| result) };
             return (Task::perform(save, |result| Outer::Portal(Msg::Saved(result))), None);
         }
-        Msg::Saved(Ok(Some(path))) => return (Task::none(), Some(Effect::Notice(format!("Saved to {}", path.display()), false))),
+        Msg::Saved(Ok(Some(path))) => return (Task::none(), Some(Effect::Notice(crate::tr_format!("Saved to {}", "已保存至 {}", "已儲存至 {}", path.display()), false))),
         Msg::Saved(Ok(None)) => {}
-        Msg::Saved(Err(error)) => return (Task::none(), Some(Effect::Notice(format!("Download failed: {error}"), true))),
+        Msg::Saved(Err(error)) => return (Task::none(), Some(Effect::Notice(crate::tr_format!("Download failed: {error}", "下载失败：{error}", "下載失敗：{error}"), true))),
         Msg::OpenItem(id) => {
             let Some(item) = a.artifact(&id) else { return (Task::none(), None) };
             let effect = if item.kind == Kind::Link {
                 match url::Url::parse(&item.value) {
                     Ok(url) if matches!(url.scheme(), "http" | "https") => Effect::OpenLink(url.to_string()),
-                    _ => Effect::Notice("Open failed: invalid web address.".into(), true),
+                    _ => Effect::Notice(tr("Open failed: invalid web address.").into(), true),
                 }
             } else {
                 match model::local_path(item) {
                     Ok(path) => Effect::OpenFile(path),
-                    Err(error) => Effect::Notice(format!("Open failed: {error}"), true),
+                    Err(error) => Effect::Notice(crate::tr_format!("Open failed: {error}", "无法打开：{error}", "無法開啟：{error}"), true),
                 }
             };
             return (Task::none(), Some(effect));
@@ -289,15 +290,15 @@ pub(super) fn key(a: &Artifacts, event: &keyboard::Event) -> Option<Outer> {
 fn image_bytes(item: &Artifact) -> Result<Vec<u8>, String> {
     const LIMIT: &str = "Image exceeds the 16 MiB preview limit";
     if let Some(inline) = item.value.strip_prefix("data:image/") {
-        let (header, payload) = inline.split_once(',').ok_or("Invalid image data")?;
-        if !header.ends_with(";base64") { return Err("Unsupported inline image encoding".into()); }
-        if payload.len() as u64 > IMAGE_PREVIEW_BYTES * 4 / 3 + 4 { return Err(LIMIT.into()); }
-        return base64::engine::general_purpose::STANDARD.decode(payload).map_err(|_| "Invalid image data".into());
+        let (header, payload) = inline.split_once(',').ok_or(tr("Invalid image data"))?;
+        if !header.ends_with(";base64") { return Err(tr("Unsupported inline image encoding").into()); }
+        if payload.len() as u64 > IMAGE_PREVIEW_BYTES * 4 / 3 + 4 { return Err(tr(LIMIT).into()); }
+        return base64::engine::general_purpose::STANDARD.decode(payload).map_err(|_| tr("Invalid image data").into());
     }
     let path = model::local_path(item)?;
     let metadata = std::fs::metadata(&path).map_err(|error| error.to_string())?;
-    if !metadata.is_file() { return Err("Only regular files can be previewed".into()); }
-    if metadata.len() > IMAGE_PREVIEW_BYTES { return Err(LIMIT.into()); }
+    if !metadata.is_file() { return Err(tr("Only regular files can be previewed").into()); }
+    if metadata.len() > IMAGE_PREVIEW_BYTES { return Err(tr(LIMIT).into()); }
     std::fs::read(path).map_err(|error| error.to_string())
 }
 
@@ -332,7 +333,7 @@ fn save_with(
             .unwrap_or_else(|| item.label.clone()),
         None => format!("image.{}", type_tag(item)),
     };
-    let Some(destination) = choose("Download", &name)? else {
+    let Some(destination) = choose(tr("Download"), &name)? else {
         return Ok(None);
     };
     match source {
@@ -347,7 +348,7 @@ fn copy_local_download(source: &Path, destination: &Path) -> std::io::Result<()>
     if !source.metadata()?.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "Only regular files can be downloaded",
+            tr("Only regular files can be downloaded"),
         ));
     }
     match same_file::is_same_file(source, destination) {
@@ -384,6 +385,16 @@ pub(super) fn extension(value: &str) -> Option<&str> {
     let last = value.rsplit(['/', '\\']).next().unwrap_or(value);
     let name = last.split(['?', '#']).next().unwrap_or_default();
     name.rsplit_once('.').map(|(_, ext)| ext).filter(|ext| (1..=5).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphanumeric()))
+}
+
+// File extensions also feed download names. Translate only generic type badges.
+fn type_badge(item: &Artifact) -> String {
+    match type_tag(item).as_str() {
+        "link" => tr("LINK").into(),
+        "file" => tr("FILE").into(),
+        "image" => tr("IMAGE").into(),
+        ext => ext.to_uppercase(),
+    }
 }
 
 pub(super) fn type_tag(item: &Artifact) -> String {
@@ -473,9 +484,9 @@ fn path_label(value: &str, limit: usize) -> String {
 
 fn local_time(timestamp: f64) -> Option<DateTime<Local>> { Local.timestamp_millis_opt(timestamp as i64).single() }
 /// "Mar 4, 2:24 PM" (fmtDayTime).
-fn day_time(timestamp: f64) -> String { local_time(timestamp).map(|at| at.format("%b %-d, %-I:%M %p").to_string()).unwrap_or_default() }
+fn day_time(timestamp: f64) -> String { local_time(timestamp).map(|at| at.format(tr("%b %-d, %-I:%M %p")).to_string()).unwrap_or_default() }
 /// "Mar 4, 2026, 2:24 PM" (fmtDateTime).
-fn date_time(timestamp: f64) -> String { local_time(timestamp).map(|at| at.format("%b %-d, %Y, %-I:%M %p").to_string()).unwrap_or_default() }
+fn date_time(timestamp: f64) -> String { local_time(timestamp).map(|at| at.format(tr("%b %-d, %Y, %-I:%M %p")).to_string()).unwrap_or_default() }
 
 // ── Controls ──
 
@@ -550,7 +561,7 @@ pub(super) fn panel(a: &Artifacts, dark: bool) -> Element<'_, Outer> {
 }
 
 /// The search control at the end of the panel's title row.
-pub(super) fn panel_search<'a>(dark: bool) -> Element<'a, Outer> { icon_button("search", "Search library", Some(Msg::FocusSearch), dark, 28.0) }
+pub(super) fn panel_search<'a>(dark: bool) -> Element<'a, Outer> { icon_button("search", tr("Search library"), Some(Msg::FocusSearch), dark, 28.0) }
 
 // ── The stage ──
 
@@ -575,7 +586,7 @@ pub(super) fn stage(a: &Artifacts, dark: bool) -> Element<'_, Outer> {
         let refresh = tooltip(
             button(container(icon(if a.refreshing { "loading" } else { "refresh" }, 14, roles::ink(dark, 0.8))).center_x(32).center_y(32))
                 .width(32).height(32).padding(0).on_press_maybe((!a.refreshing).then_some(Outer::Refresh)).style(secondary(dark)),
-            text(if a.refreshing { "Refreshing" } else { "Refresh" }).size(11), tooltip::Position::Bottom);
+            text(if a.refreshing { tr("Refreshing") } else { tr("Refresh") }).size(11), tooltip::Position::Bottom);
         let actions = row![search, refresh].spacing(8).align_y(Alignment::Center);
         let header = page_header(a.filter.label(), None, Some(actions.into()), dark);
         column![header, scrollable(state(a, dark, &images, &rows, size.width)).height(Fill)].height(Fill).into()
@@ -588,16 +599,16 @@ pub(super) fn stage(a: &Artifacts, dark: bool) -> Element<'_, Outer> {
 fn state<'a>(a: &'a Artifacts, dark: bool, images: &[&'a Artifact], rows: &[&'a Artifact], width: f32) -> Element<'a, Outer> {
     let mut page = column![].spacing(32).padding(Padding { bottom: 24.0, ..Padding::ZERO });
     if a.portal.failed {
-        page = page.push(empty("The library could not load", "Your chats could not be checked. What was found before is still here.".into(), Some(("Try again", Outer::Refresh)), dark));
+        page = page.push(empty(tr("The library could not load"), tr("Your chats could not be checked. What was found before is still here.").into(), Some((tr("Try again"), Outer::Refresh)), dark));
     }
     if loading(a) { return page.push(skeleton(width, dark)).into(); }
     if !images.is_empty() || !rows.is_empty() { return page.push(body(a, dark, images, rows, width)).into(); }
     if !a.portal.failed {
         let query = a.portal.queries[slot(a.filter)].trim();
         page = page.push(if query.is_empty() {
-            empty("Nothing here yet", "Images, files and links from your recent chats show up here.".into(), None, dark)
+            empty(tr("Nothing here yet"), tr("Images, files and links from your recent chats show up here.").into(), None, dark)
         } else {
-            empty("No matches", format!("Nothing here matches “{query}”."), None, dark)
+            empty(tr("No matches"), crate::tr_format!("Nothing here matches “{query}”.", "没有与“{query}”匹配的内容。", "沒有與「{query}」匹配的內容。"), None, dark)
         });
     }
     page.into()
@@ -652,7 +663,7 @@ fn body<'a>(a: &'a Artifacts, dark: bool, images: &[&'a Artifact], rows: &[&'a A
 }
 
 fn section_head<'a>(kind: Filter, count: usize, dark: bool) -> Element<'a, Outer> {
-    let view_all = button(row![text("View all").size(12), icon("chevron-right", 11, roles::ink(dark, 0.7))].spacing(4).align_y(Alignment::Center))
+    let view_all = button(row![text(tr("View all")).size(12), icon("chevron-right", 11, roles::ink(dark, 0.7))].spacing(4).align_y(Alignment::Center))
         .padding([4, 10]).on_press(Outer::Portal(Msg::Tab(kind))).style(secondary(dark));
     row![
         row![text(kind.label()).size(14).font(semibold()).color(roles::ink(dark, 1.0)), text(count.to_string()).size(11).font(mono()).color(roles::ink(dark, 0.45))].spacing(8).align_y(Alignment::Center).width(Fill),
@@ -702,16 +713,16 @@ fn table_card<'a>(content: Element<'a, Outer>, dark: bool) -> Element<'a, Outer>
 /// the item; the chat cell opens its chat.
 fn table<'a>(items: &[&'a Artifact], filter: Filter, dark: bool) -> Element<'a, Outer> {
     let th = |label: &str| text(caption(label)).size(10).font(mono()).color(roles::ink(dark, 0.45));
-    let location = match filter { Filter::Files => "Path", Filter::Links => "URL", _ => "Location" };
+    let location = match filter { Filter::Files => tr("Path"), Filter::Links => "URL", _ => tr("Location") };
     let mut rows = column![row![
         Space::new().width(56),
-        container(th("Name")).width(FillPortion(30)),
+        container(th(tr("Name"))).width(FillPortion(30)),
         container(th(location)).width(FillPortion(38)),
-        container(th("Chat")).width(FillPortion(32)),
+        container(th(tr("Chat"))).width(FillPortion(32)),
     ].spacing(8).padding([8, 6])];
     for item in items {
         let link = item.kind == Kind::Link;
-        let tag = container(text(type_tag(item).to_uppercase()).size(9).font(mono()).color(roles::ink(dark, 0.7))).padding([2, 6])
+        let tag = container(text(type_badge(item)).size(9).font(mono()).color(roles::ink(dark, 0.7))).padding([2, 6])
             .style(move |_| crate::ui::panel(roles::ink(dark, 0.07), 3.0, None));
         let name = if link { slug_title(&item.value) } else { item.label.clone() };
         let place = if link { host_path_label(&item.value) } else { path_label(&item.value, 28) };
@@ -735,7 +746,7 @@ fn table<'a>(items: &[&'a Artifact], filter: Filter, dark: bool) -> Element<'a, 
 fn pager<'a>(filter: Filter, page: usize, size: usize, total: usize, dark: bool) -> Element<'a, Outer> {
     let pages = total.div_ceil(size).max(1);
     let start = if total == 0 { 0 } else { (page - 1) * size + 1 };
-    let range = format!("{start}–{} of {total} {}", (page * size).min(total), noun(filter));
+    let range = crate::tr_format!("{start}–{} of {total} {}", "第 {start}–{} 项，共 {total} {}", "第 {start}–{} 項，共 {total} {}", (page * size).min(total), noun(filter));
     let mut line = row![Space::new().width(Fill), container(text(range).size(11).font(mono()).color(roles::ink(dark, 0.45))).padding(Padding { right: 12.0, ..Padding::ZERO })]
         .spacing(4).align_y(Alignment::Center);
     if pages > 1 {
@@ -765,7 +776,7 @@ fn pager<'a>(filter: Filter, page: usize, size: usize, total: usize, dark: bool)
 
 /// The open image at its fit or zoom; a click enlarges it to the full-window view.
 fn picture<'a>(a: &Artifacts, item: &Artifact, zoom: Option<f32>, width: f32, dark: bool, enlarge: bool) -> Element<'a, Outer> {
-    let missing = || -> Element<'a, Outer> { container(text("Image unavailable").size(13).color(roles::ink(dark, 0.5))).center_x(Fill).center_y(Fill).into() };
+    let missing = || -> Element<'a, Outer> { container(text(tr("Image unavailable")).size(13).color(roles::ink(dark, 0.5))).center_x(Fill).center_y(Fill).into() };
     let Some((id, Some(result))) = &a.portal.full else { return Space::new().width(Fill).height(Fill).into() };
     if *id != item.id { return Space::new().width(Fill).height(Fill).into(); }
     let Ok(picture) = result else { return missing() };
@@ -795,12 +806,12 @@ fn preview<'a>(a: &'a Artifacts, dark: bool, images: &[&'a Artifact], index: usi
         back,
         column![
             text(short(&item.label, 60)).size(15).font(semibold()).color(roles::ink(dark, 1.0)),
-            text(format!("{} of {}", index + 1, images.len())).size(11).font(mono()).color(roles::ink(dark, 0.45)),
+            text(crate::tr_format!("{} of {}", "{} / {}", "{} / {}", index + 1, images.len())).size(11).font(mono()).color(roles::ink(dark, 0.45)),
         ].spacing(2).width(Fill),
-        icon_button("chevron-left", "Previous image", (index > 0).then(|| Msg::Show(index - 1)), dark, 32.0),
-        icon_button("chevron-right", "Next image", (index + 1 < images.len()).then(|| Msg::Show(index + 1)), dark, 32.0),
+        icon_button("chevron-left", tr("Previous image"), (index > 0).then(|| Msg::Show(index - 1)), dark, 32.0),
+        icon_button("chevron-right", tr("Next image"), (index + 1 < images.len()).then(|| Msg::Show(index + 1)), dark, 32.0),
     ].spacing(16).align_y(Alignment::Center);
-    let zoom_label = a.portal.zoom.map_or_else(|| "Fit".to_owned(), |zoom| format!("{}%", (zoom * 100.0).round()));
+    let zoom_label = a.portal.zoom.map_or_else(|| tr("Fit").to_owned(), |zoom| format!("{}%", (zoom * 100.0).round()));
     let zoom = container(row![
         button(container(icon("zoom-out", 13, roles::ink(dark, 0.8))).center_x(26).center_y(26)).padding(0).on_press(Outer::Portal(Msg::Zoom(-1))).style(ghost(dark)),
         button(text(zoom_label).size(11).font(mono())).padding([5, 8]).on_press(Outer::Portal(Msg::Fit)).style(ghost(dark)),
@@ -818,14 +829,14 @@ fn preview<'a>(a: &'a Artifacts, dark: bool, images: &[&'a Artifact], index: usi
     ].spacing(3);
     let path = if item.value.starts_with("data:") { type_tag(item) } else { path_label(&item.value, 40) };
     let details = row![
-        meta("Chat", short(&item.session_title, 32)),
-        meta("Created", date_time(item.timestamp)),
-        container(meta("Path", path)).width(Fill),
+        meta(tr("Chat"), short(&item.session_title, 32)),
+        meta(tr("Created"), date_time(item.timestamp)),
+        container(meta(tr("Path"), path)).width(Fill),
     ].spacing(28).width(Fill);
     let actions = row![
-        icon_button("copy", "Copy path", Some(Msg::Copy(item.id.clone())), dark, 32.0),
-        icon_button("desktop-download", "Download", Some(Msg::Download(item.id.clone())), dark, 32.0),
-        button(text("Open chat").size(13)).padding([7, 14]).on_press(Outer::Portal(Msg::OpenChat(item.id.clone()))).style(primary),
+        icon_button("copy", tr("Copy path"), Some(Msg::Copy(item.id.clone())), dark, 32.0),
+        icon_button("desktop-download", tr("Download"), Some(Msg::Download(item.id.clone())), dark, 32.0),
+        button(text(tr("Open chat")).size(13)).padding([7, 14]).on_press(Outer::Portal(Msg::OpenChat(item.id.clone()))).style(primary),
     ].spacing(6).align_y(Alignment::Center);
     let first = index.saturating_sub(FILMSTRIP_REACH);
     let mut strip = row![].spacing(8);
@@ -847,21 +858,21 @@ pub(super) fn lightbox(a: &Artifacts) -> Option<Element<'_, Outer>> {
     let index = preview_index(a, &images)?;
     let item = images[index];
     let dark = true;
-    let source = format!("{} · From “{}” · {}", type_tag(item).to_uppercase(), short(&item.session_title, 40), day_time(item.timestamp));
+    let source = crate::tr_format!("{} · From “{}” · {}", "{} · 来自“{}” · {}", "{} · 來自「{}」 · {}", type_badge(item), short(&item.session_title, 40), day_time(item.timestamp));
     let head = row![
         column![text(short(&item.label, 60)).size(15).font(semibold()).color(roles::ink(dark, 1.0)), text(source).size(12).color(roles::ink(dark, 0.6))].spacing(2).width(Fill),
-        button(row![icon("comment", 13, Color::WHITE), text("Open chat").size(12)].spacing(6).align_y(Alignment::Center)).padding([6, 12])
+        button(row![icon("comment", 13, Color::WHITE), text(tr("Open chat")).size(12)].spacing(6).align_y(Alignment::Center)).padding([6, 12])
             .on_press(Outer::Portal(Msg::OpenChat(item.id.clone()))).style(primary),
-        button(row![icon("desktop-download", 13, roles::ink(dark, 0.85)), text("Download").size(12)].spacing(6).align_y(Alignment::Center)).padding([6, 12])
+        button(row![icon("desktop-download", 13, roles::ink(dark, 0.85)), text(tr("Download")).size(12)].spacing(6).align_y(Alignment::Center)).padding([6, 12])
             .on_press(Outer::Portal(Msg::Download(item.id.clone()))).style(secondary(dark)),
-        icon_button("close", "Close", Some(Msg::CloseLightbox), dark, 30.0),
+        icon_button("close", tr("Close"), Some(Msg::CloseLightbox), dark, 30.0),
     ].spacing(8).align_y(Alignment::Center);
     let body = row![
-        icon_button("chevron-left", "Previous image", (index > 0).then(|| Msg::Show(index - 1)), dark, 36.0),
+        icon_button("chevron-left", tr("Previous image"), (index > 0).then(|| Msg::Show(index - 1)), dark, 36.0),
         container(picture(a, item, None, 0.0, dark, false)).width(Fill).height(Fill),
-        icon_button("chevron-right", "Next image", (index + 1 < images.len()).then(|| Msg::Show(index + 1)), dark, 36.0),
+        icon_button("chevron-right", tr("Next image"), (index + 1 < images.len()).then(|| Msg::Show(index + 1)), dark, 36.0),
     ].spacing(16).align_y(Alignment::Center).height(Fill);
-    let foot = container(text(format!("{} of {}", index + 1, images.len())).size(11).font(mono()).color(roles::ink(dark, 0.6))).center_x(Fill);
+    let foot = container(text(crate::tr_format!("{} of {}", "{} / {}", "{} / {}", index + 1, images.len())).size(11).font(mono()).color(roles::ink(dark, 0.6))).center_x(Fill);
     Some(container(column![head, body, foot].spacing(16)).padding(24).width(Fill).height(Fill)
         .style(|_| container::Style { background: Some(Color { a: 0.985, ..Color::from_rgb8(6, 6, 18) }.into()), ..Default::default() }).into())
 }

@@ -2,6 +2,7 @@
 //! store/projects.ts and settings/constants.ts. Filesystem traversal runs only
 //! on a bounded blocking worker after the user opens Projects or chooses Scan.
 //! Empty configured roots use registered projects; no implicit home traversal.
+use crate::i18n::tr;
 use crate::{Mercury, Message, appearance::text, settings::View, ui};
 use fs2::FileExt;
 use mercury_library::Project;
@@ -195,14 +196,14 @@ impl State {
         if !self.saved.enabled {
             self.stop();
             self.report = None;
-            self.note = Some("Automatic repository discovery is disabled.".into());
+            self.note = Some(tr("Automatic repository discovery is disabled.").into());
             return Task::none();
         }
         if self.saving {
             return Task::none();
         }
         if self.saved.roots.is_empty() && projects.is_empty() {
-            self.note=Some("Choose repository discovery roots in Settings → Workspace, or add a project folder.".into());
+            self.note=Some(tr("Choose repository discovery roots in Settings → Workspace, or add a project folder.").into());
             return Task::none();
         }
         let paths = projects
@@ -229,7 +230,7 @@ impl State {
             async move {
                 tokio::task::spawn_blocking(move || scan(policy, projects, cancel).map(Arc::new))
                     .await
-                    .map_err(|_| "Repository discovery worker stopped".to_owned())
+                    .map_err(|_| tr("Repository discovery worker stopped").to_owned())
                     .and_then(|result| result)
             },
             move |result| Action::Scanned(generation, result),
@@ -261,7 +262,7 @@ impl State {
                         async {
                             tokio::task::spawn_blocking(|| super::choose_folder(super::picker::choose))
                                 .await
-                                .map_err(|_| "Could not open the folder picker".to_owned())
+                                .map_err(|_| tr("Could not open the folder picker").to_owned())
                                 .and_then(|result| result)
                         },
                         Action::RootChosen,
@@ -292,7 +293,7 @@ impl State {
                         }
                     };
                 let Some(path) = self.path.clone() else {
-                    self.error = Some("Native profile is unavailable".into());
+                    self.error = Some(tr("Native profile is unavailable").into());
                     return (Task::none(), None);
                 };
                 self.stop();
@@ -307,7 +308,7 @@ impl State {
                                 Ok(policy)
                             })
                             .await
-                            .map_err(|_| "Could not save repository discovery settings".to_owned())
+                            .map_err(|_| tr("Could not save repository discovery settings").to_owned())
                             .and_then(|result| result)
                         },
                         Action::Saved,
@@ -322,7 +323,7 @@ impl State {
                         self.install(policy);
                         self.signature = None;
                         self.report = None;
-                        self.note = Some("Repository discovery settings saved.".into());
+                        self.note = Some(tr("Repository discovery settings saved.").into());
                         return (self.refresh(projects, true), None);
                     }
                     Err(error) => self.error = Some(error),
@@ -330,14 +331,14 @@ impl State {
             }
             Action::Scan => {
                 if self.dirty {
-                    self.error = Some("Apply discovery settings before scanning.".into());
+                    self.error = Some(tr("Apply discovery settings before scanning.").into());
                 } else {
                     return (self.refresh(projects, true), None);
                 }
             }
             Action::Cancel => {
                 self.stop();
-                self.note = Some("Repository discovery stopped.".into());
+                self.note = Some(tr("Repository discovery stopped.").into());
             }
             Action::Scanned(generation, result) if generation == self.generation => {
                 self.scanning = false;
@@ -374,8 +375,8 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark);
     let enabled = row![
         column![
-            text("Automatic Repository Discovery").size(13),
-            text("Scan local folders for Git repositories to show in Projects.")
+            text(tr("Automatic Repository Discovery")).size(13),
+            text(tr("Scan local folders for Git repositories to show in Projects."))
                 .size(12)
                 .color(p.muted)
         ]
@@ -387,18 +388,18 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     .spacing(16)
     .align_y(Alignment::Center);
     let mut body = column![
-        text("Repository discovery").size(16).font(semibold()),
+        text(tr("Repository discovery")).size(16).font(semibold()),
         enabled,
         row![
             column![
-                text("Repository Discovery Roots").size(13),
-                text("Folders to scan, one per line. Empty uses only registered projects.")
+                text(tr("Repository Discovery Roots")).size(13),
+                text(tr("Folders to scan, one per line. Empty uses only registered projects."))
                     .size(12)
                     .color(p.muted)
             ]
             .spacing(3)
             .width(Fill),
-            button(text("Browse…").size(12))
+            button(text(tr("Browse…")).size(12))
                 .on_press_maybe(
                     (!state.saving).then_some(Message::ProjectDiscovery(Action::BrowseRoot))
                 )
@@ -412,9 +413,9 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
             .size(12)
             .padding(8),
         column![
-            text("Excluded Repository Paths").size(13),
+            text(tr("Excluded Repository Paths")).size(13),
             text(
-                "Folders and their descendants to skip during repository discovery, one per line."
+                tr("Folders and their descendants to skip during repository discovery, one per line.")
             )
             .size(12)
             .color(p.muted)
@@ -428,9 +429,9 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
         row![
             button(
                 text(if state.scanning {
-                    "Stop scan"
+                    tr("Stop scan")
                 } else {
-                    "Rescan"
+                    tr("Rescan")
                 })
                 .size(12)
             )
@@ -444,7 +445,7 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
             .padding([6, 10])
             .style(button::secondary),
             Space::new().width(Fill),
-            button(text(if state.saving { "Applying…" } else { "Apply" }).size(12))
+            button(text(if state.saving { tr("Applying…") } else { tr("Apply") }).size(12))
                 .on_press_maybe(
                     (state.dirty && !state.saving)
                         .then_some(Message::ProjectDiscovery(Action::Apply))
@@ -470,7 +471,7 @@ pub(super) fn suggestions(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark);
     let state = &app.project_discovery;
     let header = row![
-        text("Repositories").size(12).font(semibold()).width(Fill),
+        text(tr("Repositories")).size(12).font(semibold()).width(Fill),
         button(ui::icon(
             if state.scanning { "close" } else { "refresh" },
             13,
@@ -532,13 +533,13 @@ pub(super) fn suggestions(app: &Mercury) -> Element<'_, Message> {
         body = body.push(text(status).size(11).color(p.muted));
     }
     if !state.scanning && count == 0 && state.report.is_some() {
-        body = body.push(text("No new repositories found.").size(12).color(p.muted));
+        body = body.push(text(tr("No new repositories found.")).size(12).color(p.muted));
     }
     if let Some(error) = &state.error {
         body = body.push(text(error).size(11).color(p.muted));
     }
     body = body.push(
-        button(text("Discovery settings").size(11))
+        button(text(tr("Discovery settings")).size(11))
             .on_press(Message::SettingsView(View::Workspace))
             .padding([2, 0])
             .style(button::text),
@@ -547,21 +548,21 @@ pub(super) fn suggestions(app: &Mercury) -> Element<'_, Message> {
 }
 fn status(state: &State) -> Option<String> {
     if state.scanning {
-        return Some("Scanning configured folders…".into());
+        return Some(tr("Scanning configured folders…").into());
     }
     if let Some(report) = &state.report {
-        return Some(format!(
-            "{} repositories · {} folders across {} roots{}{}",
+        return Some(crate::tr_format!(
+            "{} repositories · {} folders across {} roots{}{}", "{} 个仓库 · {} 个文件夹，分布在 {} 个根目录中{}{}", "{} 個存放庫 · {} 個資料夾，分布在 {} 個根目錄中{}{}",
             report.candidates.len(),
             report.directories,
             report.roots,
             if report.limited {
-                " · scan limit reached"
+                tr(" · scan limit reached")
             } else {
                 ""
             },
             if report.unreadable > 0 {
-                format!(" · {} folders unreadable", report.unreadable)
+                crate::tr_format!(" · {} folders unreadable", " · {} 个文件夹无法读取", " · {} 個資料夾無法讀取", report.unreadable)
             } else {
                 String::new()
             }
@@ -595,7 +596,7 @@ fn parse_paths(value: &str) -> Result<Vec<PathBuf>, String> {
         let path = normalize(line)?;
         paths.insert(path);
         if paths.len() > MAX_PATHS {
-            return Err("Choose up to 64 discovery roots or excluded folders.".into());
+            return Err(tr("Choose up to 64 discovery roots or excluded folders.").into());
         }
     }
     Ok(paths.into_iter().collect())
@@ -603,16 +604,16 @@ fn parse_paths(value: &str) -> Result<Vec<PathBuf>, String> {
 fn normalize(value: &str) -> Result<PathBuf, String> {
     let value = value.trim();
     if value.len() > 4096 || value.chars().any(char::is_control) {
-        return Err("Discovery paths must be full folder paths without control characters.".into());
+        return Err(tr("Discovery paths must be full folder paths without control characters.").into());
     }
     let path = if value == "~" || value.starts_with("~/") {
-        let home = std::env::var_os("HOME").ok_or("Enter an absolute discovery path")?;
+        let home = std::env::var_os("HOME").ok_or(tr("Enter an absolute discovery path"))?;
         PathBuf::from(home).join(value.trim_start_matches('~').trim_start_matches('/'))
     } else {
         PathBuf::from(value)
     };
     if !path.is_absolute() {
-        return Err("Enter full discovery paths, one per line.".into());
+        return Err(tr("Enter full discovery paths, one per line.").into());
     }
     let mut normalized = PathBuf::new();
     for part in path.components() {
@@ -634,7 +635,7 @@ fn load_settings(path: &Path) -> Result<Option<Policy>, String> {
     };
     if !metadata.file_type().is_file() || metadata.len() > 128 * 1024 {
         return Err(
-            "Repository discovery settings must be a regular file smaller than 128 KiB.".into(),
+            tr("Repository discovery settings must be a regular file smaller than 128 KiB.").into(),
         );
     }
     let mut bytes = Vec::new();
@@ -642,9 +643,9 @@ fn load_settings(path: &Path) -> Result<Option<Policy>, String> {
         .and_then(|file| file.take(128 * 1024 + 1).read_to_end(&mut bytes))
         .map_err(|error| error.to_string())?;
     let settings: Settings = serde_json::from_slice(&bytes)
-        .map_err(|_| "Could not read repository discovery settings".to_owned())?;
+        .map_err(|_| tr("Could not read repository discovery settings").to_owned())?;
     if settings.version != 1 {
-        return Err("Unsupported repository discovery settings version".into());
+        return Err(tr("Unsupported repository discovery settings version").into());
     }
     parse_policy(
         settings.desktop.enabled,
@@ -654,7 +655,7 @@ fn load_settings(path: &Path) -> Result<Option<Policy>, String> {
     .map(Some)
 }
 fn save_settings(path: &Path, policy: &Policy) -> Result<(), String> {
-    let parent = path.parent().ok_or("Native profile has no folder")?;
+    let parent = path.parent().ok_or(tr("Native profile has no folder"))?;
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -676,7 +677,7 @@ fn save_settings(path: &Path, policy: &Policy) -> Result<(), String> {
         .and_then(|_| file.as_file().sync_all())
         .map_err(|error| error.to_string())?;
     file.persist(path)
-        .map_err(|_| "Could not save repository discovery settings".to_owned())?;
+        .map_err(|_| tr("Could not save repository discovery settings").to_owned())?;
     #[cfg(unix)]
     File::open(parent)
         .and_then(|folder| folder.sync_all())
@@ -708,7 +709,7 @@ fn scan(policy: Policy, projects: Vec<Project>, cancel: Arc<AtomicBool>) -> Resu
     let mut roots = BTreeSet::new();
     for path in requested {
         if cancel.load(Ordering::Relaxed) {
-            return Err("Repository discovery stopped".into());
+            return Err(tr("Repository discovery stopped").into());
         }
         match path.canonicalize() {
             Ok(path) if path.is_dir() => {
@@ -736,7 +737,7 @@ fn scan(policy: Policy, projects: Vec<Project>, cancel: Arc<AtomicBool>) -> Resu
     let started = Instant::now();
     while let Some((directory, depth)) = queue.pop_front() {
         if cancel.load(Ordering::Relaxed) {
-            return Err("Repository discovery stopped".into());
+            return Err(tr("Repository discovery stopped").into());
         }
         if report.directories >= MAX_DIRECTORIES
             || entries_seen >= MAX_ENTRIES
@@ -789,7 +790,7 @@ fn scan(policy: Policy, projects: Vec<Project>, cancel: Arc<AtomicBool>) -> Resu
         let mut children = Vec::new();
         for entry in entries {
             if cancel.load(Ordering::Relaxed) {
-                return Err("Repository discovery stopped".into());
+                return Err(tr("Repository discovery stopped").into());
             }
             entries_seen += 1;
             if entries_seen >= MAX_ENTRIES || started.elapsed() >= MAX_DURATION {

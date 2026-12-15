@@ -14,7 +14,8 @@ pub(super) trait Sink {
     fn play(
         &self,
         body: &str,
-        preferences: &Preferences,
+        voice_id: &str,
+        speed: f32,
         output: &devices::Choice,
     ) -> Result<(), String>;
     fn busy(&self) -> Result<bool, String>;
@@ -25,16 +26,17 @@ impl Sink for Output {
     fn play(
         &self,
         body: &str,
-        preferences: &Preferences,
+        voice_id: &str,
+        speed: f32,
         output: &devices::Choice,
     ) -> Result<(), String> {
         #[cfg(not(target_os = "linux"))]
         {
             output.require_system_output()?;
-            self.speak(body, preferences)
+            self.speak(body, voice_id, speed)
         }
         #[cfg(target_os = "linux")]
-        self.speak(body, preferences, output)
+        self.speak(body, voice_id, speed, output)
     }
 
     fn busy(&self) -> Result<bool, String> {
@@ -190,7 +192,8 @@ impl Mercury {
                 return Task::none();
             }
         };
-        match output.play(&body, &self.voice.preferences, route) {
+        let voice_id = self.voice.preferences.output_voice_id(&self.voice.voices);
+        match output.play(&body, voice_id, self.voice.preferences.speed, route) {
             Ok(()) => {
                 self.voice.speaking = Some(id);
                 self.voice.speech_owner = Some(owner);
