@@ -87,6 +87,10 @@ Under the same `mcp_server_settings` entry for the profile's MCP server, `tools`
 
 A filtered tool is left out of the next turn's tool list, and a call to it fails as an unknown tool. Changing the filter during a turn invalidates the old connection for subsequent tool calls.
 
+### MCP OAuth connections
+
+MCP OAuth discovery, registration, token exchange, and refresh connect directly to public HTTPS endpoints. They do not use HTTP proxies or follow redirects. For local development, configure a loopback MCP URL to use loopback OAuth endpoints. A public grant cannot refresh through loopback.
+
 ### MCP resources and prompts
 
 Mercury offers `list_resources` and `read_resource` on servers that advertise resources. Servers that advertise prompts get `list_prompts` and `get_prompt`. A server can offer either without a tools service. Use the returned `nextCursor` as `cursor` to request another page.
@@ -110,6 +114,10 @@ $mercury = Join-Path $env:LOCALAPPDATA 'Programs\Mercury\Mercury.exe'
 ```
 
 Use the actual installation path if you installed elsewhere. Without `--data-dir`, the commands target the default local profile. For a named profile or custom data directory, add `--data-dir $profile` before the pipe in both commands. Use the directory shown under **Settings → Gateways → Local** as the value of `$profile`. The drain command gives running work time to settle and prints confirmation when the gateway has released the profile.
+
+### Restore terminal commands on Windows
+
+Mercury uses Git for Windows Bash. If a gateway outlives the desktop and lacks the Program Files environment variables, it also checks absolute Git installation `cmd` and `bin` entries on `PATH`, then the standard Git folders on the system drive. A custom installation on `PATH` needs both `cmd\git.exe` and `bin\bash.exe`. Restart the gateway after changing its environment.
 
 ## Recover a chat without resending
 
