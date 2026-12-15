@@ -163,7 +163,7 @@ pub async fn sign_in(data: &Path, server: &str, url: &str, open: impl Fn(&str)) 
     // client_secret_post; with no registered secret none is sent.
     let mut form: Vec<(&str, &str)> = vec![("grant_type", "authorization_code"), ("code", code.as_str()), ("redirect_uri", redirect.as_str()),
         ("client_id", client_id.as_str()), ("code_verifier", verifier.as_str()), ("resource", server_url.as_str())];
-    if let Some(secret) = client_secret.as_deref().filter(|value| !value.is_empty()) {
+    if let Some(secret) = client_secret.as_deref() {
         form.push(("client_secret", secret));
         form.push(("token_endpoint_auth_method", "client_secret_post"));
     }
