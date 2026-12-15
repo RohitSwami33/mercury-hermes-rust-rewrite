@@ -957,7 +957,8 @@ async fn oauth_dns_steering_to_non_public_addresses_is_refused() {
     // A loopback-configured server keeps its allowance: the resolver
     // is never consulted.
     let local = Url::parse("http://127.0.0.1:1234/mcp").unwrap();
-    validate_dns_targets(&targets, &local, |_host: String, _port: u16| async move {
+    let loopback_target = [Url::parse("http://localhost:9999/token").unwrap()];
+    validate_dns_targets(&loopback_target, &local, |_host: String, _port: u16| async move {
         std::result::Result::<Vec<IpAddr>, anyhow::Error>::Err(anyhow::anyhow!("must not be called"))
     })
     .await
