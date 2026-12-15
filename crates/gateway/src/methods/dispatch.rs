@@ -880,6 +880,7 @@ impl Shared {
                     .filter(|(plugin, status)| plugin.enabled && status.state == plugins::ProvenanceState::Trusted)
                     .flat_map(|(plugin, _)| plugin.servers.iter()).filter(|kind| *kind != "python").collect::<Vec<_>>()}))
             }
+            "plugins.catalog.lookup" => self.rpc_plugins_catalog_lookup(params).await,
             "mcp.servers.list" => {
                 let mut servers = Vec::new();
                 let root = library.root().to_owned();

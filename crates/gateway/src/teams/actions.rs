@@ -260,7 +260,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         }
         "tools.list" | "tools.show" | "toolsets.list" => on(Profile, &["discover_tools"]),
         "tools.configure" => on(Profile, &["configure_tools"]),
-        "plugins.list" => on(Profile, &["discover_plugins"]),
+        "plugins.list" | "plugins.catalog.lookup" => on(Profile, &["discover_plugins"]),
         "mcp.servers.list" => on(Profile, &["discover_mcp_servers"]),
         "memory.providers" => on(Profile, &["discover_memory_providers"]),
         "reload.env" => on(Profile, &["reload_env"]),
@@ -495,5 +495,14 @@ mod tests {
         assert_eq!(project.target, Target::Profile);
         assert_eq!(project.actions, &["view_setup"]);
 
+    }
+
+    #[test]
+    fn plugins_catalog_lookup_reads_discover() {
+        for params in [json!({}), json!({"name": "example"}), json!({"name": null})] {
+            let classified = classify("plugins.catalog.lookup", &params).unwrap();
+            assert_eq!(classified.target, Target::Profile);
+            assert_eq!(classified.actions, &["discover_plugins"]);
+        }
     }
 }

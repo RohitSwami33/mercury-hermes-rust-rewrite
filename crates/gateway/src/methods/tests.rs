@@ -2,6 +2,7 @@ use super::*;
 
 mod btw;
 mod client_hello;
+mod plugins_catalog;
 mod external_routine;
 mod groups;
 mod images;
@@ -989,7 +990,7 @@ async fn every_advertised_method_answers_in_its_published_shape() {
         "spawn_tree.load", "spawn_tree.save",
         "delegation.pause", "delegation.status",
         "subagent.interrupt", "subagent.list", "subagent.roster", "subagent.steer", "subagent.tail",
-        "inbox.read", "skill.rollback", "terminal.resize", "i18n.catalog",
+        "inbox.read", "skill.rollback", "plugins.catalog.lookup", "terminal.resize", "i18n.catalog",
         "request.answer", "command.dispatch",
         "image.attach", "image.attach_bytes", "image.detach",
     ];

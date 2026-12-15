@@ -51,6 +51,7 @@ pub(super) const METHODS: &[&str] = &[
     "mcp.servers.list",
     "model.options",
     "onboarding.state",
+    "plugins.catalog.lookup",
     "plugins.list",
     "profiles.configure",
     "profiles.create",
@@ -1337,6 +1338,7 @@ fn unlink_profile_assets(dir: &Path, asset: &str) -> Result<usize> {
 mod btw;
 mod delegation;
 mod dispatch;
+mod plugins_catalog;
 mod external_routine;
 mod images;
 mod native_cron;
