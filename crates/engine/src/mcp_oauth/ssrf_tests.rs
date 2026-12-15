@@ -1,8 +1,17 @@
+//! SSRF / DNS / capped-JSON / discovery boundary tests.
+//!
+//! Pulled from `origin/feat/b4-platform:crates/engine/src/mcp_oauth/tests.rs`
+//! (PR #432) and extended with boundary cases that kill every SSRF/cap mutant
+//! flagged on #432. These tests are pure unit tests: no network except the
+//! loopback stub servers and the `validate_dns_real("localhost")` case.
 use super::*;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 fn v4(a: u8, b: u8, c: u8, d: u8) -> IpAddr { IpAddr::V4(Ipv4Addr::new(a, b, c, d)) }
 
+// ---------------------------------------------------------------------------
+// 1. embedded_ipv4 — non-symmetric octets catch `>>`/`<<`, `&`/`|`, `&`/`^`.
+// ---------------------------------------------------------------------------
 #[test]
 fn embedded_ipv4_mapped_and_compatible_non_symmetric() {
     // ::ffff:192.168.1.2 -> segments [0,0,0,0,0,0xffff, 0xC0A8, 0x0102]
@@ -43,6 +52,9 @@ fn embedded_ipv4_negative_cases() {
     assert_eq!(embedded_ipv4(&"2606:2800:220:1:248:1893:25c8:1946".parse::<Ipv6Addr>().unwrap()), None);
 }
 
+// ---------------------------------------------------------------------------
+// 2. ip_is_non_public — both sides of EVERY branch boundary.
+// ---------------------------------------------------------------------------
 #[test]
 fn ip_is_non_public_v4_branch_boundaries() {
     let cases: &[(IpAddr, bool, &str)] = &[
@@ -113,6 +125,12 @@ fn ip_is_non_public_v6_branch_boundaries() {
         // 6to4 forms classify by the embedded IPv4.
         ("2002:7f00:0001::1".parse().unwrap(), true, "6to4 loopback 127.0.0.1"),
         ("2002:0808:0808::1".parse().unwrap(), false, "6to4 public 8.8.8.8"),
+        ("64:ff9b::a00:1".parse().unwrap(), true, "translated private v4"),
+        ("2001:0::1".parse().unwrap(), true, "Teredo"),
+        ("2001:01ff::1".parse().unwrap(), true, "IETF special-range upper edge"),
+        ("2001:0200::1".parse().unwrap(), false, "IETF special-range public neighbor"),
+        ("3fff:0fff::1".parse().unwrap(), true, "documentation 3fff::/20 upper edge"),
+        ("3fff:1000::1".parse().unwrap(), false, "documentation 3fff::/20 public neighbor"),
         // Plain public v6.
         ("2606:2800:220:1:248:1893:25c8:1946".parse().unwrap(), false, "public v6"),
         ("2001:4860:4860::8888".parse().unwrap(), false, "public v6 dns"),
@@ -126,6 +144,9 @@ fn ip_is_non_public_v6_branch_boundaries() {
     assert!(!ip_is_non_public(v4(8, 8, 8, 8)));
 }
 
+// ---------------------------------------------------------------------------
+// 3. host_is_non_public — suffixes, missing host, literals vs public host.
+// ---------------------------------------------------------------------------
 #[test]
 fn host_is_non_public_suffixes_and_forms() {
     for url in [
@@ -174,17 +195,20 @@ fn host_is_non_public_suffixes_and_forms() {
     assert!(host_is_non_public(&no_host), "host-less URL must be non-public (fail closed)");
 }
 
+// ---------------------------------------------------------------------------
+// 4. validate_dns_targets / validate_dns_real.
+// ---------------------------------------------------------------------------
 #[tokio::test]
 async fn validate_dns_targets_loopback_configured_allows_loopback() {
     let local = Url::parse("http://127.0.0.1:1234/mcp").unwrap();
     let targets = vec![Url::parse("http://127.0.0.1:9999/token").unwrap()];
-    // Resolver must never be consulted for a loopback-configured server.
+    // Explicit loopback destinations do not use the system resolver.
     validate_dns_targets(&targets, &local, |_host: String, _port: u16| async move {
         std::result::Result::<Vec<IpAddr>, anyhow::Error>::Err(anyhow::anyhow!("must not be called"))
     })
     .await
     .unwrap();
-    // Even a hostname target is allowed without resolution when loopback-configured.
+    // Reserved localhost names are pinned to loopback by the HTTP client.
     let targets = vec![Url::parse("http://localhost:9999/token").unwrap()];
     validate_dns_targets(&targets, &local, |_host: String, _port: u16| async move {
         std::result::Result::<Vec<IpAddr>, anyhow::Error>::Err(anyhow::anyhow!("must not be called"))
@@ -202,6 +226,7 @@ async fn validate_dns_targets_public_configured_refuses_non_public() {
         (vec![v4(10, 0, 0, 1)], "private"),
         (vec![v4(169, 254, 169, 254)], "metadata link-local"),
         (vec![v4(8, 8, 8, 8), v4(127, 0, 0, 1)], "mixed public+loopback"),
+        (vec![v4(127, 0, 0, 1), v4(8, 8, 8, 8)], "mixed loopback+public"),
         (vec!["::ffff:127.0.0.1".parse().unwrap()], "mapped loopback"),
         (vec![v4(100, 64, 0, 1)], "CGNAT"),
         (Vec::<IpAddr>::new(), "empty resolution"),
@@ -231,6 +256,17 @@ async fn validate_dns_targets_public_configured_refuses_non_public() {
 }
 
 #[tokio::test]
+async fn loopback_configuration_does_not_exempt_non_loopback_discovery() {
+    let configured = Url::parse("http://127.0.0.1:4444/mcp").unwrap();
+    let targets = [Url::parse("https://oauth.example/token").unwrap()];
+    let refused = validate_dns_targets(&targets, &configured, |_, _| async {
+        Ok(vec![v4(10, 0, 0, 1)])
+    })
+    .await;
+    assert!(refused.is_err());
+}
+
+#[tokio::test]
 async fn validate_dns_real_localhost_refused_for_public_configured() {
     // Directly call the real resolver path with a public configured server:
     // `localhost` resolves to loopback and must be refused. This kills
@@ -239,11 +275,14 @@ async fn validate_dns_real_localhost_refused_for_public_configured() {
     let targets = vec![Url::parse("https://localhost/token").unwrap()];
     let refused = validate_dns_real(&targets, &configured).await;
     assert!(refused.is_err(), "localhost must be refused for a public configured server: {refused:?}");
-    // And the loopback-configured server allows it without resolution.
+    // A loopback deployment uses the pinned local addresses.
     let local = Url::parse("http://127.0.0.1:1234/mcp").unwrap();
     validate_dns_real(&targets, &local).await.unwrap();
 }
 
+// ---------------------------------------------------------------------------
+// 5. endpoint_allowed — public-configured refusal + loopback allowance.
+// ---------------------------------------------------------------------------
 #[test]
 fn endpoint_allowed_public_configured_refuses_non_public() {
     let configured = Url::parse("https://mcp.example.com/mcp").unwrap();
@@ -368,18 +407,31 @@ fn oauth_loopback_classification_is_unified() {
         "http://[::1]:9999/token",
         "http://localhost:9999/token",
         "http://app.localhost:9999/token",
+        "http://app.LOCALHOST.:9999/token",
         "http://[::ffff:127.0.0.1]:9999/token",
     ] {
         assert!(https(url).is_ok(), "{url} must be accepted as loopback");
         assert!(is_loopback_url(&Url::parse(url).unwrap()), "{url}");
     }
-    for url in ["ftp://127.0.0.1/token", "http://[::ffff:10.0.0.1]/token", "http://example.com/token"] {
+    for url in [
+        "ftp://127.0.0.1/token",
+        "http://[::ffff:10.0.0.1]/token",
+        "http://[2002:7f00:1::1]/token",
+        "http://example.com/token",
+        "https://[fd00::1]/token",
+        "https://printer.local./token",
+        "https://user@auth.example.com/token",
+        "https://:password@auth.example.com/token",
+    ] {
         assert!(https(url).is_err(), "{url} must be refused");
     }
     assert!(https("https://auth.example.com/token").is_ok());
 }
 
+// ---------------------------------------------------------------------------
+// 6. MAX_OAUTH_JSON_BYTES — 2048-byte body SUCCEEDS (kills `128 + 1024`),
 //    and `128 * 1024 + 1` refuses.
+// ---------------------------------------------------------------------------
 #[tokio::test]
 async fn json_capped_accepts_2048_bytes_and_refuses_over_cap() {
     use axum::{Router, routing::get};

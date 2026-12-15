@@ -35,10 +35,10 @@ async fn discovers_registers_signs_in_and_refreshes() {
     };
     sign_in(data.path(), "srv", &format!("{base}/mcp"), open).await.unwrap();
     let path = token_path(data.path(), "srv");
-    let original: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let original: Value = serde_json::from_str(&crate::secret::unseal(&std::fs::read_to_string(&path).unwrap()).unwrap()).unwrap();
     let grant = authorization(data.path(), "srv").await.unwrap().unwrap();
     assert_eq!(grant.bearer, "fresh", "an expired token is refreshed");
-    let refreshed: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let refreshed: Value = serde_json::from_str(&crate::secret::unseal(&std::fs::read_to_string(&path).unwrap()).unwrap()).unwrap();
     assert_eq!(original["authorization_id"], refreshed["authorization_id"]);
     assert!(current_authorization(data.path(), "srv").unwrap().is_some_and(|current| current == grant));
     sign_in(data.path(), "srv", &format!("{base}/mcp"), open).await.unwrap();
@@ -73,11 +73,25 @@ async fn a_refresh_reply_without_a_token_is_retried_next_time() {
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
     let data = tempfile::tempdir().unwrap();
     save(&token_path(data.path(), "srv"), &json!({"access_token": "old", "refresh_token": "r-1", "expires_at": 0,
-        "client_id": "c-1", "token_endpoint": format!("{base}/token"), "resource": "x"})).unwrap();
+        "client_id": "c-1", "token_endpoint": format!("{base}/token"), "resource": format!("{base}/mcp")})).unwrap();
     assert_eq!(token(data.path(), "srv").await.unwrap(), None);
     assert_eq!(token(data.path(), "srv").await.unwrap().as_deref(), Some("fresh"), "the refresh token was kept and tried again");
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
+#[tokio::test]
+async fn a_public_grant_refuses_loopback_before_refreshing() {
+    let profile = tempfile::tempdir().unwrap();
+    let path = token_path(profile.path(), "srv");
+    save(&path, &json!({
+        "refresh_token": "fixture",
+        "expires_at": 0,
+        "token_endpoint": "http://127.0.0.1:1/token",
+        "resource": "https://mcp.example/mcp"
+    })).unwrap();
+    let error = authorization(profile.path(), "srv").await.err().expect("public grant must be refused");
+    assert!(error.to_string().contains("cannot refresh through loopback"), "{error}");
+}
+
 #[tokio::test]
 async fn two_chats_share_a_rotated_refresh_token() {
     use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
@@ -97,7 +111,7 @@ async fn two_chats_share_a_rotated_refresh_token() {
     }));
     let server = tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
     let data = tempfile::tempdir().unwrap();
-    save(&token_path(data.path(), "fixture"), &json!({"refresh_token":"old","expires_at":0,"token_endpoint":url,"client_id":"fixture"})).unwrap();
+    save(&token_path(data.path(), "fixture"), &json!({"refresh_token":"old","expires_at":0,"token_endpoint":url,"client_id":"fixture","resource":url})).unwrap();
     let (first, second) = tokio::join!(token(data.path(), "fixture"), token(data.path(), "fixture"));
     assert_eq!(first.unwrap().as_deref(), Some("fresh"));
     assert_eq!(second.unwrap().as_deref(), Some("fresh"));

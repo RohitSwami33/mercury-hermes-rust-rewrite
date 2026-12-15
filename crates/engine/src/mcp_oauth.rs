@@ -27,8 +27,12 @@ use reqwest::{Client, Url};
 use serde_json::{Value, json};
 use std::{io::{Read, Write}, net::TcpListener, path::{Path, PathBuf}, time::Duration};
 
+mod ssrf;
+use ssrf::*;
+
 fn client() -> Result<Client> {
     Ok(Client::builder().timeout(Duration::from_secs(20)).redirect(reqwest::redirect::Policy::none())
+        .no_proxy().dns_resolver(std::sync::Arc::new(OAuthDns))
         .user_agent(concat!("Mercury/", env!("CARGO_PKG_VERSION"))).build()?)
 }
 fn now() -> i64 { chrono::Utc::now().timestamp() }
@@ -38,275 +42,6 @@ pub fn random(bytes: usize) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf)
 }
 pub fn s256(v: &str) -> String { base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ring::digest::digest(&ring::digest::SHA256, v.as_bytes())) }
-fn https(url: &str) -> Result<Url> {
-    let url = Url::parse(url).context("Invalid OAuth URL")?;
-    ensure!(
-        url.scheme() == "https" || (url.scheme() == "http" && is_loopback_url(&url)),
-        "OAuth endpoints must use HTTPS"
-    );
-    Ok(url)
-}
-
-/// Whether `url` points at a loopback host (name or address form). The
-/// single loopback definition for this module: every HTTPS-or-loopback
-/// allowance goes through here so `::1`, `*.localhost`, and
-/// IPv4-mapped loopback forms classify identically everywhere.
-fn is_loopback_url(url: &Url) -> bool {
-    let Some(host) = url.host_str() else { return false };
-    let host = host.trim_matches(|c| c == '[' || c == ']');
-    if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
-        return true;
-    }
-    host.parse::<std::net::IpAddr>().is_ok_and(ip_is_loopback)
-}
-
-/// The IPv4 address embedded in an IPv4-mapped (`::ffff:a.b.c.d`),
-/// IPv4-compatible (`::a.b.c.d`), or 6to4 (`2002:<v4>::/16`) IPv6
-/// address, when present. Classification must look through these
-/// forms: the embedded IPv4 decides reachability, not the v6 wrapper.
-fn embedded_ipv4(v6: &std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
-    let s = v6.segments();
-    if s[..5] == [0; 5] && (s[5] == 0xffff || s[5] == 0) {
-        return Some(std::net::Ipv4Addr::new(
-            (s[6] >> 8) as u8,
-            (s[6] & 0xff) as u8,
-            (s[7] >> 8) as u8,
-            (s[7] & 0xff) as u8,
-        ));
-    }
-    if s[0] == 0x2002 {
-        return Some(std::net::Ipv4Addr::new(
-            (s[1] >> 8) as u8,
-            (s[1] & 0xff) as u8,
-            (s[2] >> 8) as u8,
-            (s[2] & 0xff) as u8,
-        ));
-    }
-    None
-}
-
-fn ip_is_loopback(ip: std::net::IpAddr) -> bool {
-    ip.is_loopback()
-        || embedded_ipv4(&match ip {
-            std::net::IpAddr::V6(v6) => v6,
-            std::net::IpAddr::V4(_) => return false,
-        })
-        .is_some_and(|v4| v4.is_loopback())
-}
-
-/// Whether `ip` is anything other than a public unicast destination:
-/// loopback, private, link-local, multicast, unspecified, broadcast,
-/// documentation, benchmarking, CGNAT, or reserved space, looking
-/// through IPv4-mapped/compatible/6to4 IPv6 forms to the embedded IPv4.
-fn ip_is_non_public(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            let [a, b, c, ..] = v4.octets();
-            // 100.64.0.0/10 (CGNAT) is not covered by `is_private`.
-            v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_multicast()
-                || v4.is_unspecified() || v4.is_broadcast() || v4.is_documentation()
-                || a == 0 // 0.0.0.0/8 "this host on this network"
-                || (a == 100 && (64..128).contains(&b))
-                || (a == 192 && b == 0 && c == 0) // 192.0.0.0/24 IETF special (≈2 excepted addrs)
-                || (a == 198 && (b == 18 || b == 19)) // 198.18.0.0/15 benchmarking
-                || a >= 240 // 240.0.0.0/4 reserved (incl. broadcast)
-        }
-        std::net::IpAddr::V6(v6) => {
-            if let Some(v4) = embedded_ipv4(&v6) {
-                return ip_is_non_public(std::net::IpAddr::V4(v4));
-            }
-            let s = v6.segments();
-            v6.is_loopback() || v6.is_multicast() || v6.is_unspecified()
-                || s[0] & 0xfe00 == 0xfc00 // unique-local fc00::/7
-                || s[0] & 0xffc0 == 0xfe80 // link-local fe80::/10
-                || (s[0] == 0x2001 && s[1] == 0x0db8) // documentation 2001:db8::/32
-        }
-    }
-}
-
-/// Whether `url`'s host is private, link-local, loopback, or otherwise not a
-/// public destination a discovered endpoint may be steered to. Hostname
-/// hosts are refused only for the never-public name suffixes here; DNS
-/// resolution ([`validate_dns_targets`]) classifies the addresses a
-/// hostname actually resolves to.
-fn host_is_non_public(url: &Url) -> bool {
-    let Some(host) = url.host_str() else { return true };
-    let host = host.trim_matches(|c| c == '[' || c == ']');
-    let lowered = host.to_ascii_lowercase();
-    if lowered == "localhost"
-        || lowered.ends_with(".localhost")
-        || lowered.ends_with(".local")
-        || lowered.ends_with(".internal")
-    {
-        return true;
-    }
-    host.parse::<std::net::IpAddr>()
-        .is_ok_and(ip_is_non_public)
-}
-
-async fn resolve_host_addrs(
-    host: String,
-    port: u16,
-) -> std::result::Result<Vec<std::net::IpAddr>, anyhow::Error> {
-    let addrs = tokio::net::lookup_host((host.as_str(), port)).await?;
-    Ok(addrs.into_iter().map(|addr| addr.ip()).collect())
-}
-
-/// Resolve every non-literal candidate host and refuse the set when any
-/// address is non-public, so a public server's discovered endpoints
-/// cannot be steered by DNS (rebinding, split-horizon) to loopback or
-/// private space. Configured loopback servers keep their loopback
-/// allowance and skip resolution entirely. The resolver is a parameter
-/// so tests can stub resolution without a controllable DNS.
-async fn validate_dns_targets<F, Fut>(
-    targets: &[Url],
-    configured: &Url,
-    resolve: F,
-) -> Result<()>
-where
-    F: Fn(String, u16) -> Fut,
-    Fut: std::future::Future<
-        Output = std::result::Result<Vec<std::net::IpAddr>, anyhow::Error>,
-    >,
-{
-    if is_loopback_url(configured) {
-        return Ok(());
-    }
-    let mut checked: Vec<String> = Vec::new();
-    for url in targets {
-        let Some(host) = url.host_str() else { continue };
-        let host = host.trim_matches(|c| c == '[' || c == ']');
-        if host.parse::<std::net::IpAddr>().is_ok() {
-            continue; // literals are classified synchronously
-        }
-        let key = host.to_ascii_lowercase();
-        if checked.contains(&key) {
-            continue;
-        }
-        checked.push(key);
-        let port = url
-            .port()
-            .unwrap_or(if url.scheme() == "https" { 443 } else { 80 });
-        let addrs = resolve(host.to_owned(), port)
-            .await
-            .with_context(|| format!("OAuth endpoint host '{host}' could not be resolved"))?;
-        ensure!(
-            !addrs.is_empty() && addrs.iter().all(|ip| !ip_is_non_public(*ip)),
-            "OAuth endpoint host '{host}' does not resolve to a public address"
-        );
-    }
-    Ok(())
-}
-
-async fn validate_dns_real(targets: &[Url], configured: &Url) -> Result<()> {
-    validate_dns_targets(targets, configured, |host, port| {
-        resolve_host_addrs(host, port)
-    })
-    .await
-}
-
-/// Whether a metadata-derived endpoint may be used. Same-origin with the
-/// discovered issuer is allowed over HTTPS (or loopback HTTP); a different
-/// origin must be public HTTPS. Plain HTTP is allowed only when the
-/// configured server URL itself is loopback and the endpoint is loopback
-/// (local development stubs).
-fn endpoint_allowed(endpoint: &Url, issuer: &Url, configured: &Url) -> bool {
-    if !endpoint.username().is_empty() || endpoint.password().is_some() {
-        return false;
-    }
-    if endpoint.origin() == issuer.origin() {
-        return endpoint.scheme() == "https"
-            || (endpoint.scheme() == "http" && is_loopback_url(endpoint));
-    }
-    if endpoint.scheme() == "https" && !host_is_non_public(endpoint) {
-        return true;
-    }
-    endpoint.scheme() == "http" && is_loopback_url(configured) && is_loopback_url(endpoint)
-}
-
-/// The discovered issuer itself is held to the configured server's origin:
-/// the same-origin exception must not let a public server point discovery
-/// at a loopback or private issuer and then claim same-origin endpoints.
-fn issuer_allowed(issuer: &Url, configured: &Url) -> bool {
-    endpoint_allowed(issuer, configured, configured)
-}
-
-fn validate_discovered_endpoint(
-    value: &str,
-    issuer: &Url,
-    configured: &Url,
-    what: &str,
-) -> Result<Url> {
-    let url = Url::parse(value).with_context(|| format!("Invalid OAuth {what} endpoint"))?;
-    ensure!(
-        endpoint_allowed(&url, issuer, configured),
-        "OAuth discovery returned an unacceptable {what} endpoint"
-    );
-    Ok(url)
-}
-
-/// Refuse discovery metadata whose endpoints steer the flow somewhere a
-/// public server may not point it (loopback, private, or plain-HTTP
-/// endpoints). Only string fields that are present are checked here;
-/// missing endpoints fail at their point of use as before.
-fn validate_metadata_endpoints(meta: &Value, issuer: &Url, configured: &Url) -> Result<()> {
-    for (field, what) in [
-        ("authorization_endpoint", "authorization"),
-        ("token_endpoint", "token"),
-        ("registration_endpoint", "registration"),
-    ] {
-        if let Some(value) = meta[field].as_str() {
-            validate_discovered_endpoint(value, issuer, configured, what)?;
-        }
-    }
-    Ok(())
-}
-
-fn check_deadline(deadline: std::time::Instant) -> Result<()> {
-    ensure!(std::time::Instant::now() < deadline, "OAuth discovery timed out");
-    Ok(())
-}
-
-fn remaining(deadline: std::time::Instant) -> Result<Duration> {
-    check_deadline(deadline)?;
-    Ok(deadline - std::time::Instant::now())
-}
-
-/// Issuer identity for exact `iss` binding: the full normalized issuer
-/// URL (scheme, host, and path), with trailing slashes dropped. URL
-/// parsing itself normalizes case and default ports, so string equality
-/// after this normalization is exact issuer equality.
-fn normalized_issuer(url: &Url) -> String {
-    url.as_str().trim_end_matches('/').to_owned()
-}
-
-/// Largest OAuth JSON body read into memory. Discovery, registration,
-/// and token responses are small documents; anything bigger is refused
-/// instead of buffered unboundedly.
-const MAX_OAUTH_JSON_BYTES: usize = 128 * 1024;
-
-/// Read a response body under [`MAX_OAUTH_JSON_BYTES`] and parse it as
-/// JSON. The declared content length is refused up front and the
-/// streamed chunks are counted, so chunked or misdeclared oversized
-/// bodies never materialize in memory either.
-async fn json_capped(mut response: reqwest::Response) -> Result<Value> {
-    ensure!(
-        response
-            .content_length()
-            .is_none_or(|len| len <= MAX_OAUTH_JSON_BYTES as u64),
-        "OAuth response too large"
-    );
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        ensure!(
-            body.len() + chunk.len() <= MAX_OAUTH_JSON_BYTES,
-            "OAuth response too large"
-        );
-        body.extend_from_slice(&chunk);
-    }
-    Ok(serde_json::from_slice(&body)?)
-}
-
 pub(crate) fn token_path(data: &Path, server: &str) -> PathBuf {
     let safe: String = server.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
     data.join(format!("oauth-{safe}.json"))
@@ -342,7 +77,7 @@ async fn discover_until(
             && let Some(first) = meta["authorization_servers"].as_array().and_then(|a| a.first()).and_then(Value::as_str) {
             let discovered = Url::parse(first.trim_end_matches('/')).context("Invalid OAuth issuer")?;
             ensure!(issuer_allowed(&discovered, server), "OAuth discovery returned an unacceptable issuer");
-            validate_dns_real(std::slice::from_ref(&discovered), server).await?;
+            tokio::time::timeout(remaining(deadline)?, validate_dns_real(std::slice::from_ref(&discovered), server)).await??;
             issuer = discovered;
             break;
         }
@@ -366,7 +101,7 @@ async fn discover_until(
                     targets.push(Url::parse(value).context("Invalid OAuth endpoint")?);
                 }
             }
-            validate_dns_real(&targets, server).await?;
+            tokio::time::timeout(remaining(deadline)?, validate_dns_real(&targets, server)).await??;
             return Ok((meta, issuer));
         }
     }
@@ -437,8 +172,8 @@ fn validated_client_redirect(uri: &str) -> std::result::Result<String, FlowError
 pub async fn sign_in(data: &Path, server: &str, url: &str, open: impl Fn(&str)) -> Result<()> {
     let client = client()?;
     let server_url = https(url)?;
-    // One aggregate deadline bounds discovery, registration, and the
-    // token exchange of this sign-in.
+    // One aggregate deadline bounds discovery and registration. The
+    // token exchange has a separate deadline after user interaction.
     let deadline = std::time::Instant::now() + DISCOVERY_BUDGET;
     let (meta, issuer) = discover_until(&client, &server_url, deadline).await?;
     let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -456,7 +191,6 @@ pub async fn sign_in(data: &Path, server: &str, url: &str, open: impl Fn(&str)) 
         &server_url,
         "token",
     )?;
-    validate_dns_real(std::slice::from_ref(&token_endpoint), &server_url).await?;
     // A secret the provider issued at registration is presented with
     // client_secret_post; with no registered secret none is sent.
     let mut form: Vec<(&str, &str)> = vec![("grant_type", "authorization_code"), ("code", code.as_str()), ("redirect_uri", redirect.as_str()),
@@ -898,9 +632,6 @@ impl Flows {
                 "token",
             )
             .map_err(|error| FlowError::Discovery(error.to_string()))?;
-            validate_dns_real(std::slice::from_ref(&token_endpoint), &server_url)
-                .await
-                .map_err(|error| FlowError::Discovery(error.to_string()))?;
             let (client_id, client_secret) = register_client(&http, &meta, &issuer, &server_url, &redirect, deadline)
                 .await
                 .map_err(|error| FlowError::Discovery(error.to_string()))?;
@@ -1171,20 +902,6 @@ impl Flows {
         // Phase two: exchange the code. Failures land in the flow as the
         // static exchange message while it is still exchanging; provider
         // bodies are never surfaced.
-        // Point-of-use DNS re-check of the validated endpoint host for
-        // public configured servers (a no-op allowance for loopback).
-        let dns_ok = match Url::parse(&resource) {
-            Ok(configured_url) => {
-                validate_dns_real(std::slice::from_ref(&token_endpoint), &configured_url).await.is_ok()
-            }
-            Err(_) => false,
-        };
-        if !dns_ok {
-            if self.fail_if_exchanging(session_id, FlowError::ExchangeFailed.to_string()) {
-                return Err(FlowError::ExchangeFailed);
-            }
-            return Err(FlowError::Ended);
-        }
         let access_token = exchange_code(
             &token_endpoint,
             &client_id,
@@ -1401,6 +1118,13 @@ pub(crate) async fn authorization(data: &Path, server: &str) -> Result<Option<Au
     if state["expires_at"].as_i64().unwrap_or(0) > now() + 60 { return authorization_from_state(&state).map(Some); }
     let Some(refresh) = state["refresh_token"].as_str().map(str::to_owned) else { return Ok(None) };
     let endpoint = https(state["token_endpoint"].as_str().context("No token endpoint")?)?;
+    if is_loopback_url(&endpoint) {
+        let configured = https(state["resource"].as_str().context("Missing OAuth resource for loopback refresh")?)?;
+        ensure!(
+            is_loopback_url(&configured),
+            "Public OAuth grants cannot refresh through loopback"
+        );
+    }
     let response = client()?.post(endpoint.as_str()).form(&[("grant_type", "refresh_token"), ("refresh_token", refresh.as_str()),
         ("client_id", state["client_id"].as_str().unwrap_or_default()), ("resource", state["resource"].as_str().unwrap_or_default())]).send().await?;
     if !response.status().is_success() { return Ok(None); }
@@ -1422,4 +1146,4 @@ pub(crate) async fn authorization(data: &Path, server: &str) -> Result<Option<Au
 mod tests;
 
 #[cfg(test)]
-mod endpoint_tests;
+mod ssrf_tests;
