@@ -1,5 +1,6 @@
 //! Port of official v0.23.3 (caafe5389) `app/artifacts/artifact-utils.ts`.
 //! Native adapters supply saved engine turns and explicit imported archive rows.
+use crate::i18n::tr;
 use mercury_engine::{Entry, History};
 use mercury_library::{UpstreamArchive, Library, SessionSummary};
 use percent_encoding::percent_decode_str;
@@ -36,10 +37,10 @@ impl Filter {
     pub const ALL: [Self; 4] = [Self::All, Self::Images, Self::Files, Self::Links];
     pub fn label(self) -> &'static str {
         match self {
-            Self::All => "All",
-            Self::Images => "Images",
-            Self::Files => "Files",
-            Self::Links => "Links",
+            Self::All => tr("All"),
+            Self::Images => tr("Images"),
+            Self::Files => tr("Files"),
+            Self::Links => tr("Links"),
         }
     }
     pub fn accepts(self, kind: Kind) -> bool {
@@ -475,7 +476,7 @@ pub fn collect(
                 value,
                 session_id: session.id.clone(),
                 session_title: if session.title.trim().is_empty() {
-                    "Untitled session".to_owned()
+                    tr("Untitled session").to_owned()
                 } else {
                     session.title.clone()
                 },
@@ -580,10 +581,10 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
         .map_err(|error| error.to_string())?
         .is_file()
     {
-        return Err("Session transcript is not a regular file".to_owned());
+        return Err(tr("Session transcript is not a regular file").to_owned());
     }
     if file.metadata().map_err(|error| error.to_string())?.len() > SAFE_LOAD_BYTES {
-        return Err("Session exceeds the Desktop safe-load limit".to_owned());
+        return Err(tr("Session exceeds the Desktop safe-load limit").to_owned());
     }
     serde_json::from_reader(file.take(SAFE_LOAD_BYTES + 1)).map_err(|error| error.to_string())
 }
@@ -627,7 +628,7 @@ pub fn load(library: &Library, live: Option<(SessionSummary, History)>) -> Resul
                     .sum::<usize>()
                     > 16 * 1024 * 1024
             {
-                return Err("Session artifact index exceeds the Desktop safe-load limit".to_owned());
+                return Err(tr("Session artifact index exceeds the Desktop safe-load limit").to_owned());
             }
             Ok(artifacts)
         })();
@@ -637,7 +638,7 @@ pub fn load(library: &Library, live: Option<(SessionSummary, History)>) -> Resul
             }
             Ok(_) => index.failures.push((
                 summary.title,
-                "Artifact count exceeds the Desktop safe-load limit".to_owned(),
+                tr("Artifact count exceeds the Desktop safe-load limit").to_owned(),
             )),
             Err(error) => index.failures.push((summary.title, error)),
         }
@@ -652,16 +653,16 @@ pub fn load(library: &Library, live: Option<(SessionSummary, History)>) -> Resul
 
 pub fn local_path(artifact: &Artifact) -> Result<PathBuf, String> {
     if web(&artifact.value) || artifact.value.starts_with("data:") {
-        return Err("This artifact is not a local file".to_owned());
+        return Err(tr("This artifact is not a local file").to_owned());
     }
     let value = &artifact.value;
     let path = if value.to_ascii_lowercase().starts_with("file:") {
         Url::parse(value)
             .map_err(|error| error.to_string())?
             .to_file_path()
-            .map_err(|_| "This file URL is not a local path on this system".to_owned())?
+            .map_err(|_| tr("This file URL is not a local path on this system").to_owned())?
     } else if value.starts_with("~/") || value.starts_with("~\\") {
-        PathBuf::from(std::env::var_os("HOME").ok_or("Could not find your home directory")?)
+        PathBuf::from(std::env::var_os("HOME").ok_or(tr("Could not find your home directory"))?)
             .join(&value[2..])
     } else {
         #[cfg(not(windows))]
@@ -672,7 +673,7 @@ pub fn local_path(artifact: &Artifact) -> Result<PathBuf, String> {
                 .is_some_and(|byte| matches!(byte, b'/' | b'\\')))
             || value.starts_with("\\\\")
         {
-            return Err("This artifact belongs to a Windows filesystem".to_owned());
+            return Err(tr("This artifact belongs to a Windows filesystem").to_owned());
         }
         let value = Path::new(value);
         if value.is_absolute() {

@@ -1658,6 +1658,14 @@ mod tests {
         let ids = |rows: &[Value]| rows.iter().map(|row| row["row_id"].as_u64().unwrap()).collect::<Vec<_>>();
         assert_eq!(ids(current["messages"].as_array().unwrap()), [1, 2, 7, 8]);
         assert_eq!(read("/7").await.json::<Value>().await.unwrap()["message"]["content"], "after-rewind");
+        assert_eq!(read("/6").await.status(), StatusCode::NOT_FOUND);
+        let newest = read("?order=latest&limit=2").await.json::<Value>().await.unwrap();
+        assert_eq!(ids(newest["messages"].as_array().unwrap()), [7, 8]);
+        let cursor = newest["pagination"]["next_cursor"].as_str().unwrap();
+        let older = read(&format!("?order=latest&limit=2&before_cursor={cursor}"))
+            .await.error_for_status().unwrap().json::<Value>().await.unwrap();
+        assert_eq!(ids(older["messages"].as_array().unwrap()), [1, 2]);
+        assert_eq!(older["pagination"]["has_more"], false);
 
         // Replay the last admission as the active run with an out-of-date epoch.
         let admission = {
@@ -1684,6 +1692,8 @@ mod tests {
         let saved = read_record(&session.dir).unwrap();
         assert_eq!(ids(&transcript(&sid, &saved.history, saved.authority.as_ref())), [9, 10]);
         assert_eq!(read("/7").await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(read("/9").await.json::<Value>().await.unwrap()["message"]["content"], "replacement");
+        assert_eq!(read(&format!("?order=latest&limit=2&before_cursor={cursor}")).await.status(), StatusCode::BAD_REQUEST);
         gateway.shutdown().await.unwrap();
         server.abort();
     }

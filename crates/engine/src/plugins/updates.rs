@@ -5,10 +5,7 @@
 //! never to a repository's newest commit. Each update goes through `install`, which keeps the
 //! working copy when anything fails and keeps a switched-off plugin off. A plugin the catalog
 //! withdraws is no longer offered or updated; an installed copy is reported, not removed.
-use super::{
-    CatalogEntry, Field, Installed, PluginSource, config_path, config_schema, dir, installed,
-    same_effective_config, saved_config, valid_name, validate_config,
-};
+use super::{CatalogEntry, Installed, PluginSource, dir, installed, valid_name};
 use anyhow::{Context, Result, ensure};
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
@@ -235,61 +232,7 @@ pub fn apply_pending_updates(root: &Path, catalog: &[Row]) -> Result<Vec<Outcome
     })
 }
 
-/// Patch a plugin's non-secret settings over the saved config, preserving
-/// every secret entry untouched at the sealed level. `values` is validated
-/// against the schema, then overlaid on the existing sealed map: supplied
-/// non-secret keys replace their saved values, omitted keys keep theirs,
-/// and secret entries are copied verbatim (ciphertext is never decrypted,
-/// re-sealed, or dropped just because the caller did not re-supply them).
-/// Supplied secret keys are ignored rather than applied — callers that
-/// accept secrets from users must refuse them first (the gateway's
-/// `plugins.manage` settings action does). Clearing a secret stays with
-/// [`super::save_config_form`]; a full replacement that drops omitted
-/// readable secrets stays with [`super::set_config`].
-pub fn merge_config(root: &Path, name: &str, values: &serde_json::Map<String, Value>, expected: Option<&str>) -> Result<()> {
-    ensure!(valid_name(name), "That plugin name is not valid");
-    crate::profile_home::ensure_live(root, expected)?;
-    let schema = config_schema(root, name);
-    let validated = validate_config(&schema, values)?;
-    let secret_keys: std::collections::BTreeSet<String> = schema
-        .iter()
-        .filter(|field| field.secret)
-        .map(|field| field.key.trim().to_ascii_lowercase())
-        .collect();
-    let mut merged = saved_config(root, name);
-    for (key, value) in validated {
-        let normalized = key.trim().to_ascii_lowercase();
-        if !secret_keys.contains(&normalized) {
-            merged.insert(key, value);
-        }
-    }
-    write_sealed_map(root, name, &schema, merged)
-}
-
-/// Persist an already-sealed config map (`config.json` at rest), advancing
-/// the memory-provider revision only when the effective config changed.
-/// Callers build the map at the sealed level: secret entries stay as the
-/// ciphertext copied from the saved map, never as re-sealed plaintext.
-pub(crate) fn write_sealed_map(
-    root: &Path,
-    name: &str,
-    schema: &[Field],
-    next_sealed: serde_json::Map<String, Value>,
-) -> Result<()> {
-    let before = saved_config(root, name);
-    if !same_effective_config(&before, &next_sealed, schema) {
-        crate::settings::ProfileSettings::invalidate_plugin_memory(root, name)?;
-    }
-    let path = config_path(root, name);
-    fs::create_dir_all(path.parent().context("No data directory")?)?;
-    let temp = tempfile::NamedTempFile::new_in(path.parent().context("No data directory")?)?;
-    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o600))?; }
-    serde_json::to_writer_pretty(temp.as_file(), &next_sealed)?;
-    temp.persist(path)?;
-    Ok(())
-}
-
-/// A failed update leaves its existing installation in place and allows the next one to run.
+2/// A failed update leaves its existing installation in place and allows the next one to run.
 fn update_all(
     root: &Path,
     catalog: &[Row],

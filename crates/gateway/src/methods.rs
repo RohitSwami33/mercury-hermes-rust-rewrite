@@ -43,6 +43,7 @@ pub(super) const METHODS: &[&str] = &[
     "mcp.servers.list",
     "model.options",
     "onboarding.state",
+    "plugins.catalog.lookup",
     "plugins.list",
     "plugins.manage",
     "profiles.configure",
@@ -1315,8 +1316,7 @@ fn unlink_profile_assets(dir: &Path, asset: &str) -> Result<usize> {
 }
 
 mod dispatch;
-mod plugins_manage;
-
+12
 /// One `cron.manage` list row, shared with the native cron methods.
 fn cron_job_row(job: &cron::Job) -> Value {
     json!({"job_id":job.id,"name":job.name,"prompt_preview":job.prompt.chars().take(120).collect::<String>(),"model":job.model,"provider":job.provider,
