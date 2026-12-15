@@ -55,6 +55,8 @@ struct Document {
     #[serde(flatten)]
     extra: BTreeMap<String, serde_json::Value>,
 }
+mod imports;
+
 const DOCUMENT: &str = "routines";
 /// Where routines and their runs were kept before the profile's database.
 const LEGACY: &str = "jobs.json";
@@ -407,6 +409,7 @@ impl Store {
     pub fn resume(&self, id: &str, now: DateTime<Utc>) -> Result<()> {
         self.transaction(|document| {
             let job = find(document, id)?;
+            ensure!(!job.import_review_pending(), "Review and activate the imported routine first");
             // Resuming a job that is already running on schedule keeps its next run.
             if job.enabled && job.next_run_at.is_some() {
                 return Ok(());
@@ -949,6 +952,10 @@ fn build(mut draft: Draft, now: DateTime<Utc>, previous: Option<&Job>) -> Result
     );
     ensure!(!draft.no_agent || !script.is_empty(), "A script-only job needs a script");
     ensure!(script.len() <= 1024 && monitor.len() <= 2048, "The script or monitor is too long");
+    if previous.is_some_and(Job::import_review_pending) {
+        ensure!(draft.paused && script.is_empty() && monitor.is_empty() && !draft.no_agent,
+            "Keep the import paused and free of scripts until it is reviewed");
+    }
     let mut extra = previous.map_or_else(BTreeMap::new, |job| job.extra.clone());
     // An explicit empty list distinguishes a new scratch job from an old briefing.
     extra.insert("required_skills".into(), serde_json::json!(draft.required_skills));
@@ -1109,6 +1116,7 @@ fn claim(
     request_id: Option<&str>,
 ) -> Result<Claim> {
     let job = &mut document.jobs[index];
+    ensure!(!job.import_review_pending(), "Review and activate the imported routine first");
     let run_id = id();
     let scheduled_instant = if manual {
         None
