@@ -13,6 +13,7 @@ pub(super) const METHODS: &[&str] = &[
     "bot_relay.roster.sync",
     "bot_relay.settle",
     "command.complete",
+    "command.dispatch",
     "command.resolve",
     "complete.path",
     "complete.slash",
@@ -1324,6 +1325,7 @@ fn unlink_profile_assets(dir: &Path, asset: &str) -> Result<usize> {
 mod btw;
 mod dispatch;
 mod external_routine;
+mod native_cron;
 mod session_undo;
 mod terminal;
 
