@@ -589,8 +589,8 @@ impl Library {
             let summary = self.summary(&record);
             if !record.archived {
                 catalog.active_session = Some(record.id.clone());
+                catalog.selected_project = record.project_id.clone();
             }
-            catalog.selected_project = record.project_id.clone();
             catalog.sessions.push(record);
             Ok((summary, true))
         })

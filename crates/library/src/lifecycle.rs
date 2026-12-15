@@ -792,7 +792,11 @@ mod tests {
         crate::tests::save_history(&parent.directory, &history);
         library.set_hidden(&parent.id, true).unwrap();
         library.set_archived(&parent.id, true).unwrap();
+        let project = library.add_project(temp.path()).unwrap();
+        let active = library.create_session(Some(&project.id), Some("Still here")).unwrap();
         let child = library.branch_session_keyed(&parent.id, None, None, None).unwrap();
+        assert_eq!(library.active_session().unwrap().unwrap().id, active.id);
+        assert_eq!(library.selected_project().unwrap().map(|p| p.id), Some(project.id));
         assert!(child.hidden, "branching must not resurface a hidden chat");
         assert!(child.archived, "branching must not resurface an archived chat");
         assert!(library.session(&child.id).unwrap().hidden);
@@ -815,6 +819,12 @@ mod tests {
         let parent = library.create_session(None, Some("Popular parent")).unwrap();
         crate::tests::save_history(&parent.directory, &history);
         let keyed = library.branch_session_keyed(&parent.id, None, None, Some("retry-me")).unwrap();
+        assert_eq!(library.active_session().unwrap().unwrap().id, keyed.id);
+        // Older branches may keep their origin without a parent_id.
+        library.with_catalog(true, |catalog| {
+            find_session_mut(catalog, &keyed.id)?.parent_id = None;
+            Ok(())
+        }).unwrap();
         for _ in 0..31 {
             library.branch_session_keyed(&parent.id, None, None, None).unwrap();
         }
