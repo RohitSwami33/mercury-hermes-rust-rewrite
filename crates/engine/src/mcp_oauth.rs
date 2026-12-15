@@ -586,7 +586,7 @@ impl Flows {
         now: i64,
     ) -> std::result::Result<StartedFlow, FlowError> {
         let began = std::time::Instant::now();
-        let server = crate::connector::server(root, name)
+        let server = crate::connector::stored_server(root, name)
             .map_err(|error| FlowError::Discovery(error.to_string()))?
             .ok_or_else(|| FlowError::ServerNotFound(name.to_owned()))?;
         let redirect = match client_redirect_uri {
@@ -609,9 +609,7 @@ impl Flows {
         let server_url = https(&server.url).map_err(|error| FlowError::Discovery(error.to_string()))?;
         // Snapshot the stored credential shape before reserving, from
         // the same raw view the persist CAS will compare against.
-        let credential_snapshot = crate::connector::credential_snapshot(root, name)
-            .map_err(|error| FlowError::Discovery(error.to_string()))?
-            .ok_or_else(|| FlowError::ServerNotFound(name.to_owned()))?;
+        let credential_snapshot = crate::mcp_store::CredentialSnapshot::of(&server);
         self.purge(now);
         // Atomic reserve: the placeholder is visible to concurrent starts
         // (and counts against the caps) from this lock acquisition on.
