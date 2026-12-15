@@ -54,6 +54,33 @@ async fn stored_session_verbs_hide_and_save() {
     gateway.shutdown().await.unwrap();
 }
 
+#[test]
+fn simultaneous_exports_in_the_same_second_preserve_both_documents() {
+    use crate::methods::stored_sessions::publish_export;
+    use std::sync::Barrier;
+
+    let dir = tempfile::tempdir().unwrap();
+    let stamp = "20261214_120000";
+    let docs = ["First chat", "Second chat"].map(|id| {
+        json!({"id":id,"title":id,"messages":[{"role":"user","content":id}]})
+    });
+    let barrier = Barrier::new(2);
+    let paths = std::thread::scope(|scope| {
+        let writers = docs.each_ref().map(|document| {
+            scope.spawn(|| {
+                barrier.wait();
+                publish_export(dir.path(), stamp, document).unwrap()
+            })
+        });
+        writers.map(|writer| writer.join().unwrap())
+    });
+    assert_ne!(paths[0], paths[1]);
+    for (path, document) in paths.iter().zip(&docs) {
+        let saved: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(&saved, document);
+    }
+}
+
 #[tokio::test]
 async fn stored_branch_follows_the_stored_parent() {
     let dir = tempfile::tempdir().unwrap();
