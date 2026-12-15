@@ -22,6 +22,8 @@ struct Guard { remote_pid: Mutex<Option<String>>, files: String, ssh: Ssh, forwa
 impl Drop for Guard {
     fn drop(&mut self) {
         if let Ok(mut forward) = self.forward.lock() && let Some(mut child) = forward.take() { let _ = child.kill(); let _ = child.wait(); }
+        // A fixture owns nothing on the remote side, so it runs no ssh command when it goes.
+        if self.files.is_empty() { return; }
         // The token is worth nothing once its server is gone, and neither is the log.
         // The PID file is written on the remote side before the reply: a reply lost on the way back
         // still lets the server be stopped.
@@ -182,6 +184,23 @@ impl std::fmt::Debug for Tunnel {
 impl Tunnel {
     /// Close the forward and stop the serve we started (only that pid).
     pub fn close(self) { drop(self) }
+
+    /// A tunnel-shaped stand-in carrying the URL and owning SSH configuration a live tunnel
+    /// would, for tests that only ask which row owns it. It owns nothing remote.
+    #[cfg(test)]
+    pub(super) fn fixture(url: &str, ssh: Ssh) -> Self {
+        Self {
+            url: url.to_owned(),
+            token: String::new(),
+            host: ssh.host.clone(),
+            _guard: Arc::new(Guard {
+                remote_pid: Mutex::new(None),
+                files: String::new(),
+                ssh,
+                forward: Mutex::new(None),
+            }),
+        }
+    }
 }
 
 #[cfg(test)]
