@@ -175,6 +175,12 @@ async fn plugins_manage_settings_writes_non_secret_only() {
     })
     .to_string();
     plugin_fixture(&root, &example_entry(), &"f".repeat(40), true, &manifest);
+    let mut records = plugins::installed(&root).unwrap();
+    let sibling = plugins::CatalogEntry { name: "sibling".into(), ..example_entry() };
+    plugin_fixture(&root, &sibling, &"e".repeat(40), true, &manifest);
+    records.extend(plugins::installed(&root).unwrap());
+    fs::write(root.join("plugins/installed.json"), serde_json::to_vec(&records).unwrap()).unwrap();
+    plugins::merge_config(&root, "sibling", json!({"greeting":"keep me"}).as_object().unwrap(), None).unwrap();
     let local = peer(true);
     let call = async |params: Value| gateway.shared.dispatch("plugins.manage", &params, &local).await;
 
@@ -188,6 +194,7 @@ async fn plugins_manage_settings_writes_non_secret_only() {
     assert_eq!(saved["ok"], true);
     assert_eq!(saved["written"], json!(["greeting"]));
     assert_eq!(plugins::config(&root, "example")["greeting"], json!("hello"));
+    assert_eq!(plugins::config(&root, "sibling")["greeting"], json!("keep me"));
 
     let secret = call(json!({"action":"settings","key":"example","values":{"api_token":"x"}})).await.unwrap_err();
     assert!(secret.message.contains("secret"), "{}", secret.message);
@@ -279,6 +286,7 @@ async fn plugins_manage_settings_preserve_secrets_and_refuse_unknown() {
     assert_eq!(plugins::secret_states(&root, "example")["api_token"], plugins::SecretState::Saved);
     assert_eq!(plugins::config(&root, "example")["api_token"], json!("s3cr3t-value"));
     assert_eq!(plugins::config(&root, "example")["greeting"], json!("hello"));
+    assert_eq!(plugins::config(&root, "sibling")["greeting"], json!("keep me"));
     let listed = call(json!({"action":"list"})).await.unwrap();
     let schema = listed["plugins"][0]["settings_schema"].as_array().unwrap();
     let token = schema.iter().find(|field| field["key"] == "api_token").unwrap();
@@ -297,6 +305,7 @@ async fn plugins_manage_settings_preserve_secrets_and_refuse_unknown() {
     // Untouched by every refusal above.
     assert_eq!(plugins::secret_states(&root, "example")["api_token"], plugins::SecretState::Saved);
     assert_eq!(plugins::config(&root, "example")["greeting"], json!("hello"));
+    assert_eq!(plugins::config(&root, "sibling")["greeting"], json!("keep me"));
 
     // Padded non-secret keys normalize (trim) like the action does.
     let padded = call(json!({"action":"settings","key":"example","values":{" greeting ":"again"}})).await.unwrap();

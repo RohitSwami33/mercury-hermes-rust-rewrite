@@ -232,7 +232,7 @@ pub fn apply_pending_updates(root: &Path, catalog: &[Row]) -> Result<Vec<Outcome
     })
 }
 
-2/// A failed update leaves its existing installation in place and allows the next one to run.
+/// A failed update leaves its existing installation in place and allows the next one to run.
 fn update_all(
     root: &Path,
     catalog: &[Row],

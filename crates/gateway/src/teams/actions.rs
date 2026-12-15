@@ -226,7 +226,21 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         }
         "tools.list" | "tools.show" | "toolsets.list" => on(Profile, &["discover_tools"]),
         "tools.configure" => on(Profile, &["configure_tools"]),
-1        "mcp.servers.list" => on(Profile, &["discover_mcp_servers"]),
+        "plugins.list" | "plugins.catalog.lookup" => on(Profile, &["discover_plugins"]),
+        "plugins.manage" => match params.get("action") {
+            None | Some(Value::Null) => on(Profile, &["discover_plugins"]),
+            Some(action) => match action.as_str().map(str::trim) {
+                Some("" | "list" | "inspect" | "onboarding" | "presence") => {
+                    on(Profile, &["discover_plugins"])
+                }
+                Some(
+                    "toggle" | "install" | "install_desktop" | "remove_desktop" | "update"
+                    | "remove" | "settings" | "update_all" | "auto_update",
+                ) => on(Profile, &["manage_plugins"]),
+                _ => return Err(UnknownAction),
+            },
+        },
+        "mcp.servers.list" => on(Profile, &["discover_mcp_servers"]),
         "memory.providers" => on(Profile, &["discover_memory_providers"]),
         "reload.env" => on(Profile, &["reload_env"]),
         "reload.mcp" => on(Profile, &["reload_mcp"]),

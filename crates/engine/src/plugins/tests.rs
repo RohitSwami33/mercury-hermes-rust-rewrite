@@ -183,7 +183,7 @@ fn python_updates_stage_a_new_package_generation_without_touching_loaded_files()
         ..Default::default()
     }).unwrap();
     let mut failed_stage = PathBuf::new();
-    let result = install_checkout(&root, &entry, &source, None, |stage, _| {
+    let result = install_checkout(&root, &entry, &source, None, None, |stage, _| {
         failed_stage = stage.to_owned();
         fs::write(stage.join("native.pyd"), "partial install")?;
         bail!("synthetic dependency failure")
@@ -193,7 +193,7 @@ fn python_updates_stage_a_new_package_generation_without_touching_loaded_files()
     assert_eq!(installed(&root).unwrap(), vec![old]);
     assert_eq!(fs::read_to_string(installed_checkout.join("__init__.py")).unwrap(), "old checkout");
 
-    let missing = install_checkout(&root, &entry, &source, None, |stage, _| {
+    let missing = install_checkout(&root, &entry, &source, None, None, |stage, _| {
         fs::remove_dir(stage)?;
         Ok(())
     });
@@ -207,7 +207,7 @@ fn python_updates_stage_a_new_package_generation_without_touching_loaded_files()
         let (finished, published) = std::sync::mpsc::channel();
         let (root, entry, source, legacy) = (&root, &entry, &source, &legacy);
         let installer = threads.spawn(move || {
-            let result = install_checkout(root, entry, source, None, |stage, requirements| {
+            let result = install_checkout(root, entry, source, None, None, |stage, requirements| {
                 assert_eq!(requirements, ["local-fixture"]);
                 assert_ne!(stage, legacy);
                 fs::write(stage.join("native.pyd"), "new native image")?;
@@ -236,7 +236,7 @@ fn python_updates_stage_a_new_package_generation_without_touching_loaded_files()
     let held = options.open(first_path.join("native.pyd")).unwrap();
     fs::write(source.join("plugin.yaml"), "name: fixture\n").unwrap();
     let second_entry = CatalogEntry { sha: "b".repeat(40), ..entry };
-    let second = install_checkout(&root, &second_entry, &source, None, |_, _| {
+    let second = install_checkout(&root, &second_entry, &source, None, None, |_, _| {
         panic!("a plugin without dependencies does not run the package installer")
     }).unwrap();
     let second_path = python_packages::selected(&data, second.python_package_generation.as_deref()).unwrap();
@@ -668,4 +668,60 @@ fn git_runner_drains_a_full_diagnostic_pipe_before_process_exit() {
     let (retained, truncated) = drain_git_pipe(&[b'x'; GIT_OUTPUT_BYTES + 1][..]).unwrap();
     assert_eq!(retained.len(), GIT_OUTPUT_BYTES);
     assert!(truncated);
+}
+
+#[tokio::test]
+async fn plugin_checkout_publishes_activation_or_restores_the_previous_live_server() {
+    use axum::{Json, Router, response::IntoResponse, routing::post};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let route = post(|Json(request): Json<Value>| async move {
+        let result = match request["method"].as_str() {
+            Some("initialize") => serde_json::json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}),
+            Some("tools/list") => serde_json::json!({"tools":[{"name":"still_live","inputSchema":{"type":"object"}}]}),
+            _ => return axum::http::StatusCode::ACCEPTED.into_response(),
+        };
+        Json(serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":result})).into_response()
+    });
+    tokio::spawn(async move { axum::serve(listener, Router::new().route("/mcp", route)).await.unwrap() });
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("profile");
+    let source = fixture.path().join("source");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("plugin.json"), r#"{"name":"kit"}"#).unwrap();
+    fs::write(source.join("mcp.json"), serde_json::json!({
+        "mcpServers":{"kit":{"type":"streamable-http","url":url}}
+    }).to_string()).unwrap();
+    let first = CatalogEntry {
+        name: "kit".into(), repo: "https://example.test/fixtures/kit".into(), sha: "a".repeat(40),
+        ..Default::default()
+    };
+    let old = install_checkout(&root, &first, &source, None, Some(true), |_, _| Ok(())).unwrap();
+    assert!(old.enabled);
+
+    let fault = root.join("agent-settings.lock");
+    if fault.is_file() {
+        fs::remove_file(&fault).unwrap();
+    }
+    fs::create_dir(&fault).unwrap();
+    let replacement = CatalogEntry { sha: "b".repeat(40), ..first };
+    let refused = install_checkout(&root, &replacement, &source, None, Some(false), |_, _| Ok(()));
+    assert!(refused.is_err());
+    fs::remove_dir(&fault).unwrap();
+
+    let restored = installed(&root).unwrap();
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].sha, old.sha);
+    assert_eq!(restored[0].revision, old.revision);
+    assert!(restored[0].enabled);
+    let (live, errors) = connect_all(&root).await;
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(live.iter().any(|server| server.tool_summaries().iter().any(|tool| tool["name"] == "still_live")));
+
+    let next = install_checkout(&root, &replacement, &source, None, Some(false), |_, _| Ok(())).unwrap();
+    assert_eq!(next.sha, replacement.sha);
+    assert!(!next.enabled);
+    assert!(!installed(&root).unwrap()[0].enabled);
+    assert!(connect_all(&root).await.0.is_empty());
 }

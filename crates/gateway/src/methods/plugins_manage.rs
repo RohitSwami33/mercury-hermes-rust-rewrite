@@ -452,16 +452,7 @@ impl Shared {
                         }
                         let reviewed = plugins::review_catalog_plugin(&root, &entry)?;
                         let warnings = reviewed.unavailable_desktop_areas.clone();
-                        let mut record = reviewed.install(&root)?;
-                        if let Some(on) = enable
-                            && record.enabled != on
-                        {
-                            plugins::set_enabled(&root, &record.name, on)?;
-                            record = plugins::installed(&root)?
-                                .into_iter()
-                                .find(|plugin| plugin.name == record.name)
-                                .ok_or_else(|| anyhow::anyhow!("That plugin is not installed"))?;
-                        }
+                        let record = reviewed.install_with_enabled(&root, enable)?;
                         let missing_env: Vec<String> = plugins::secret_states(&root, &record.name)
                             .into_iter()
                             .filter(|(_, state)| *state == plugins::SecretState::Unset)

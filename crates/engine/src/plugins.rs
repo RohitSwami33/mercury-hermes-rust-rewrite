@@ -235,7 +235,7 @@ fn install_checked(root: &Path, entry: &CatalogEntry, expected: Option<&PluginSo
     fs::create_dir_all(dir(root))?;
     let staging = tempfile::tempdir_in(dir(root))?;
     let source = checked_catalog_source(staging.path(), entry, &pin)?;
-    install_checkout(root, entry, &source, expected, install_python_dependencies)
+    install_checkout(root, entry, &source, expected, None, install_python_dependencies)
 }
 
 /// The pinned package inspected during catalog review. Dropping it discards the temporary files.
@@ -249,10 +249,16 @@ pub struct ReviewedCatalogPlugin {
 
 impl ReviewedCatalogPlugin {
     pub fn install(&self, root: &Path) -> Result<Installed> {
+        self.install_with_enabled(root, None)
+    }
+
+    /// Publish the checkout and requested activation in one installation.
+    /// When omitted, keep the previous activation or enable a new plugin.
+    pub fn install_with_enabled(&self, root: &Path, enabled: Option<bool>) -> Result<Installed> {
         let home = root.canonicalize().context("The plugin profile no longer exists")?;
         ensure!(home == self.profile, "This plugin was reviewed for a different profile");
         let _profiles = lock_profile_plugin_install(&home)?;
-        install_checkout(&home, &self.entry, self.checkout.path(), None, install_python_dependencies)
+        install_checkout(&home, &self.entry, self.checkout.path(), None, enabled, install_python_dependencies)
     }
 }
 
@@ -423,6 +429,7 @@ fn install_checkout(
     entry: &CatalogEntry,
     source: &Path,
     expected: Option<&PluginSource>,
+    requested_enabled: Option<bool>,
     install_dependencies: impl FnOnce(&Path, &[String]) -> Result<()>,
 ) -> Result<Installed> {
     ensure!(valid_name(&entry.name), "That plugin name is not valid");
@@ -463,7 +470,7 @@ fn install_checkout(
     check_update_source(&previous, &entry.name, &provenance.source, expected)?;
     let old = previous.iter().find(|plugin| plugin.name == entry.name);
     let revision = old.map_or(0, |plugin| plugin.revision).saturating_add(1);
-    let enabled = old.is_none_or(|plugin| plugin.enabled);
+    let enabled = requested_enabled.unwrap_or_else(|| old.is_none_or(|plugin| plugin.enabled));
     let record = Installed {
         name: entry.name.clone(),
         title: if entry.title.is_empty() { package.name.clone() } else { entry.title.clone() },
@@ -496,7 +503,8 @@ fn install_checkout(
             let mut next = previous.clone();
             next.retain(|plugin| plugin.name != entry.name);
             next.push(record.clone());
-            crate::skill_catalog::publish_plugin_documents(root, &prefix, docs, || {
+            let reenabled = enabled && old.is_some_and(|plugin| !plugin.enabled);
+            crate::skill_catalog::publish_plugin_documents(root, &prefix, docs, reenabled, || {
                 if old.is_some() {
                     crate::settings::ProfileSettings::invalidate_plugin_memory(root, &entry.name)?;
                 }
@@ -885,7 +893,31 @@ fn write_sealed_config(
     cleared_secrets: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<()> {
     let next_sealed = sealed_config(root, name, schema, validated, cleared_secrets)?;
-2}
+    write_sealed_map(root, name, schema, next_sealed)
+}
+
+/// Persist an already-sealed config map (`config.json` at rest), advancing
+/// the memory-provider revision only when the effective config changed.
+/// Callers build the map at the sealed level: secret entries stay as the
+/// ciphertext copied from the saved map, never as re-sealed plaintext.
+fn write_sealed_map(
+    root: &Path,
+    name: &str,
+    schema: &[Field],
+    next_sealed: serde_json::Map<String, Value>,
+) -> Result<()> {
+    let before = saved_config(root, name);
+    if !same_effective_config(&before, &next_sealed, schema) {
+        crate::settings::ProfileSettings::invalidate_plugin_memory(root, name)?;
+    }
+    let path = config_path(root, name);
+    fs::create_dir_all(path.parent().context("No data directory")?)?;
+    let temp = tempfile::NamedTempFile::new_in(path.parent().context("No data directory")?)?;
+    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o600))?; }
+    serde_json::to_writer_pretty(temp.as_file(), &next_sealed)?;
+    temp.persist(path)?;
+    Ok(())
+}
 
 /// `values` with the plugin's secrets encrypted. Blank secrets are never persisted; an unreadable
 /// secret (and any untouched saved secret when saving a form) is preserved unless explicitly cleared.
