@@ -187,6 +187,8 @@ pub(super) struct State {
     catalog_retry_at: Option<Instant>,
     /// A catalog notification arrived while a refresh was in flight; one more follows its reply.
     catalog_pending: bool,
+    /// An explicit provider action may apply a new recommended route to its gateway.
+    catalog_apply_route: bool,
     vault: Option<EndpointStore>,
     dir: Option<PathBuf>,
     saved: SavedOptions,
@@ -220,6 +222,7 @@ impl Default for State {
             catalog_at: None,
             catalog_retry_at: None,
             catalog_pending: false,
+            catalog_apply_route: false,
             vault: None,
             dir: None,
             saved: SavedOptions::default(),
@@ -423,6 +426,7 @@ impl State {
         self.catalog_at = None;
         self.catalog_retry_at = None;
         self.catalog_pending = false;
+        self.catalog_apply_route = false;
         self.error = None;
     }
     pub fn load_options(&mut self, config: &Config) {
@@ -569,6 +573,7 @@ impl Mercury {
         };
         self.models.generation = self.models.generation.wrapping_add(1);
         self.models.loading = true;
+        self.models.catalog_apply_route = refresh;
         self.models.error = None;
         let request = CatalogRequest {
             generation: self.models.generation,
@@ -778,6 +783,11 @@ impl Mercury {
                 }
                 self.models.loading = false;
                 let coalesced = std::mem::take(&mut self.models.catalog_pending);
+                let explicit = std::mem::take(&mut self.models.catalog_apply_route);
+                let remote = matches!(self.connections.config.mode, connections::Mode::Remote | connections::Mode::Ssh);
+                // A passive refresh reads the desktop's provider. It cannot establish ownership
+                // of the remote route, especially after a different client changed the gateway.
+                let apply_route = !remote || (explicit && !coalesced);
                 let mut next = Task::none();
                 match result {
                     Ok((endpoint, catalog)) => {
@@ -788,7 +798,7 @@ impl Mercury {
                         self.models.catalog_retry_at = None;
                         self.models.error = None;
                         self.portal_connected = portal::is_available();
-                        if self.config.kind.uses_catalog_route() {
+                        if apply_route && self.config.kind.uses_catalog_route() {
                             let mut route_changed = false;
                             if let Some(model) = self.models.catalog.iter().find(|model| model.id == self.config.model) {
                                 let before = self.models.options.native_route();
@@ -3019,6 +3029,7 @@ mod tests {
             let recommended = vec![route_model("kimi-k3", "responses", &[])];
             // The picker's own task is what carries `provider.set`: nothing to push means no
             // task at all, which is how the picker settles after an unchanged refresh.
+            let _ = app.discover_models();
             let request = app.catalog_request();
             let task = app.models_update(Action::Loaded(
                 request,
@@ -3032,6 +3043,7 @@ mod tests {
             let first_route = app.models.options.native_route();
 
             // The same recommendation again: nothing changes, so no push task is queued.
+            let _ = app.discover_models();
             let request = app.catalog_request();
             let task = app.models_update(Action::Loaded(
                 request,
@@ -3043,8 +3055,22 @@ mod tests {
                 "an unchanged recommendation settles instead of pushing again"
             );
 
-            // A recommendation for another protocol moves the route and propagates.
+            // A notification from another gateway client refreshes the rows. The desktop's
+            // saved endpoint cannot replace the provider that client just selected.
+            app.models.picker = true;
+            let notice = app.chat.route_event_key();
+            let _ = app.models_update(Action::CatalogChanged(notice));
+            assert!(app.models.loading);
+            let request = app.catalog_request();
             let moved = vec![route_model("kimi-k3", "messages", &[])];
+            let task = app.models_update(Action::Loaded(request, Ok((source.clone(), moved))));
+            assert!(iced_runtime::task::into_stream(task).is_none());
+            assert_eq!(app.models.options.native_route(), first_route);
+            assert_eq!(app.models.catalog[0].recommended_api.as_deref(), Some("messages"));
+
+            // Explicit discovery still applies and propagates a changed recommendation.
+            let moved = vec![route_model("kimi-k3", "messages", &[])];
+            let _ = app.discover_models();
             let request = app.catalog_request();
             let task = app.models_update(Action::Loaded(request, Ok((source, moved))));
             assert!(
