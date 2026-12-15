@@ -58,11 +58,30 @@ async fn resume_queue_releases_the_parked_fifo() {
         assert_eq!(statuses, vec!["parked", "parked"]);
     }
 
+    // Let the release commit, then fail the independent queue claim write.
+    let db = rusqlite::Connection::open(dir.path().join("mercury.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_resumed_claim BEFORE UPDATE OF body ON receipts
+         WHEN json_extract(OLD.body, '$.status') = 'queued'
+           AND json_extract(NEW.body, '$.status') = 'started'
+         BEGIN SELECT RAISE(ABORT, 'fixture rejected resumed claim'); END;",
+    ).unwrap();
+    assert!(call("prompt.resume_queue", json!({"session_id":sid})).await.is_err());
+    let failed_generation = {
+        let session = gateway.shared.session(&sid).await.unwrap();
+        let view = lock(&session.view);
+        assert!(view.authority.receipts.iter().all(|receipt| receipt.status == "queued"));
+        assert!(view.queued_claim_failure().is_some());
+        view.generation
+    };
+    db.execute_batch("DROP TRIGGER reject_resumed_claim;").unwrap();
+
     let handle = call("prompt.resume_queue", json!({"session_id":sid})).await.unwrap();
     assert_eq!(handle["ref"]["session_id"], sid.as_str());
     assert_eq!(handle["ref"]["profile_id"], gateway.shared.profile_id.as_str());
     assert_eq!(handle["instance_id"], gateway.shared.instance_id.as_str());
     assert_eq!(handle["authority_epoch"], gateway.shared.authority_epoch);
+    assert!(handle["execution_generation"].as_u64().unwrap() > failed_generation);
     assert!(matches!(
         handle["execution_state"].as_str(),
         Some("running" | "waiting" | "idle")

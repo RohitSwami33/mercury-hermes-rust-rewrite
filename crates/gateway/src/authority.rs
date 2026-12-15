@@ -1659,7 +1659,7 @@ impl Shared {
             return Err(RpcError::new(4004, "not_found", "This bot no longer exists; the queue remains parked"));
         }
         let sid = summary.id.clone();
-        let released = {
+        let should_wake = {
             let _admissions = lock(&self.admissions);
             let mut view = lock(&session.view);
             peer.check_native_route(&view)?;
@@ -1670,7 +1670,7 @@ impl Shared {
                 .filter(|receipt| receipt.status == "parked")
                 .map(|receipt| receipt.id.clone()).collect();
             if parked.is_empty() {
-                false
+                view.queued_claim_failure().is_some()
             } else {
                 let mut next = view.authority.clone();
                 if let Some(head) = next.receipts.iter().find(|receipt| receipt.status != "terminal")
@@ -1708,7 +1708,7 @@ impl Shared {
                 true
             }
         };
-        if released {
+        if should_wake {
             self.start_next(session.clone()).map_err(RpcError::internal)?;
             self.emit(&session, "session.info", self.info(&session));
         }
