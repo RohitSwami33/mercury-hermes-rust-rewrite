@@ -286,4 +286,7 @@ fn only_a_local_gateway_can_run_a_provider_sign_in() {
         },
     }));
     assert!(!pane.local(), "a remote viewer must not run (or inherit) a local sign-in");
+    let _ = pane.account_shell("provider-fixture".into());
+    assert!(pane.tabs.is_empty());
+    assert_eq!(pane.error.as_deref(), Some(tr("Select the local gateway to sign in to a local provider CLI.")));
 }

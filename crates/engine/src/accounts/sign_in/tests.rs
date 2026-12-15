@@ -271,3 +271,28 @@ fn only_a_provider_authorization_link_can_reach_the_card() {
         assert!(sign_in_url(link).is_none(), "{link}");
     }
 }
+
+#[tokio::test]
+async fn exit_drains_a_final_page_but_cancel_does_not_reveal_it() {
+    let root = tempfile::tempdir().unwrap();
+    mode(root.path(), "url");
+    let mut child = start(root.path()).await;
+    child.exit = Some(child.child.wait().await);
+    assert_eq!(url(&mut child).await.as_deref(), Some("https://claude.ai/oauth/authorize?state=ABCD"));
+    assert_eq!(outcome(&mut child).await, Outcome::Unconfirmed);
+    let mut child = start(root.path()).await;
+    child.exit = Some(child.child.wait().await);
+    child.cancel();
+    assert_eq!(next(&mut child).await, Step::Exited(Outcome::Cancelled));
+}
+
+#[tokio::test]
+async fn a_long_cli_line_cannot_supply_a_partial_link_or_hide_the_next_one() {
+    let page = "https://claude.ai/oauth/authorize";
+    let line = |n: usize| format!("{}{page}"," ".repeat(n - page.len()));
+    let text = format!("{}\n{}\n{}\n{page}?state=next\n", line(8191), line(8192), line(16400));
+    let (tx, rx) = async_channel::unbounded();
+    read_pages(text.as_bytes(), tx).await;
+    let pages: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok().map(|p| p.url)).collect();
+    assert_eq!(pages, [page, &format!("{page}?state=next")]);
+}

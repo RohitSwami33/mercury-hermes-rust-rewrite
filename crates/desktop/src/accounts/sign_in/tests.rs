@@ -124,7 +124,7 @@ fn the_account_card_only_reports_the_current_profile_and_attempt() {
         assert!(app.accounts.attempt.is_none());
         assert!(status(&app, provider).logged_in);
         let notice = app.accounts.notice.as_deref().unwrap();
-        assert!(notice.contains(name(id)) && notice.contains(tr("CLI sign-in")));
+        assert!(notice.contains(tr(provider.name)) && notice.contains(tr("CLI sign-in")));
         checked(&mut app, run, root.join("other"), id, false, None);
         assert!(status(&app, provider).logged_in);
         checked(&mut app, run, root, id, false, Some(true));
@@ -144,6 +144,19 @@ fn sign_in_card_distinguishes_provider_login_from_terminal_and_retry() {
         assert!(labels.iter().any(|line| line == tr(provider.description)), "{labels:?}");
         assert!(labels.iter().any(|line| line.contains("qwen") && line.contains("terminal")));
         assert!(labels.iter().all(|line| !line.contains(provider.cli_command)));
+        let click = |app: &Mercury| click_label(super::super::view(app), tr(provider.name));
+        assert!(matches!(click(&app).as_slice(), [Message::Account(Action::External("claude-code"))]));
+        app.accounts.signing_out = true;
+        assert!(click(&app).is_empty());
+        app.accounts.signing_out = false;
+        app.connections.config.mode = crate::connections::Mode::Remote;
+        assert!(click(&app).is_empty());
+        app.connections.config.mode = crate::connections::Mode::Local;
+        app.accounts.starting = Some("openai-codex");
+        assert!(click(&app).is_empty());
+        let _ = begin(&mut app, id);
+        assert!(app.accounts.attempt.is_none());
+        app.accounts.starting = None;
         let _ = super::super::update(&mut app, Action::External(id));
         let run = app.accounts.run;
         let _ = progress(&mut app, run, Progress::Started);
@@ -155,7 +168,7 @@ fn sign_in_card_distinguishes_provider_login_from_terminal_and_retry() {
         assert!(!labels.iter().any(|line| line == tr("Try again")));
         let _ = progress(&mut app, run, Progress::Done(Outcome::Failed(Some(37))));
         let labels = element_texts(super::super::view(&app));
-        assert!(labels.iter().any(|line| line.contains(name(id)) && line.contains("37")));
+        assert!(labels.iter().any(|line| line.contains(tr(provider.name)) && line.contains("37")));
         assert!(labels.iter().all(|line| line != tr("Submit code") && line != tr("Open sign-in page")));
         let retry = click_label(super::super::view(&app), tr("Try again"));
         assert!(matches!(retry.as_slice(), [Message::Account(Action::Retry(n))] if *n == run));
@@ -187,7 +200,7 @@ fn sign_out_checks_the_account_and_preserves_an_unconfirmed_status() {
         assert!(run > old && app.accounts.signing_out);
         let _ = super::super::update(&mut app, Action::Start("openai-codex"));
         assert!(app.accounts.starting.is_none());
-        checked(&mut app, run, root.clone(), id, true, Some(true));
+        let _ = super::super::update(&mut app, Action::Checked(run, root.clone(), id, true, Some(true)));
         assert!(!app.accounts.signing_out && status(&app, provider).logged_in);
         assert!(app.accounts.error.is_some());
         app.accounts.error = None;
