@@ -38,6 +38,8 @@ pub use tls::TlsConfig;
 mod auth;
 mod http_runs;
 mod rest;
+mod mobile;
+mod openai;
 mod run_projection;
 mod teams;
 mod roster_sessions;
@@ -251,6 +253,8 @@ pub struct GatewayConfig {
     pub provider: Config,
     /// Enables hosted-room execution for callers with native or hosted-peer authority.
     pub hosted_rooms: bool,
+    /// Explicit per-profile opt-in to the inbound OpenAI HTTP adapter.
+    pub openai_server: bool,
     pub adapters: Vec<messaging::AdapterConfig>,
     pub stock_adapters: Vec<messaging::StockAdapter>,
     pub teams_plugin: Option<stock_plugins::TeamsPlugin>,
@@ -271,6 +275,7 @@ impl GatewayConfig {
             tls: None,
             provider,
             hosted_rooms: false,
+            openai_server: false,
             adapters: Vec::new(),
             stock_adapters: Vec::new(),
             teams_plugin: None,
@@ -698,7 +703,7 @@ impl Gateway {
             shared.memory.wake.notify_one();
         }
         readiness::Readiness::start(&shared).await;
-        let router = profile_router(shared.clone());
+        let router = profile_router(shared.clone(), config.openai_server);
         let services = shared.clone();
         let services_task = tokio::spawn(async move {
             services.shutdown.cancelled().await;
@@ -741,8 +746,9 @@ async fn serve_listener(listener: TcpListener, router: Router, stop: Cancellatio
         .context("Gateway listener failed")
 }
 
-fn profile_router(shared: Arc<Shared>) -> Router {
-    Router::new()
+fn profile_router(shared: Arc<Shared>, openai_server: bool) -> Router {
+    let router = if openai_server { openai::routes() } else { Router::new() };
+    router
             .route("/health", get(health))
             .route("/", get(auth::landing))
             .route("/api/status", get(auth::status))
@@ -762,6 +768,7 @@ fn profile_router(shared: Arc<Shared>) -> Router {
             .route("/auth/mercury/handoff/approve", post(auth::mercury::handoff_approve).layer(axum::extract::DefaultBodyLimit::max(1024)))
             .route("/auth/mercury/handoff/redeem", post(auth::mercury::handoff_redeem).layer(axum::extract::DefaultBodyLimit::max(1024)))
             .route("/auth/logout", post(auth::logout))
+            .merge(mobile::routes())
             .route("/api/profiles", get(rest::profiles))
             .route("/api/profiles/active", get(rest::active))
             .route("/api/profiles/sessions", get(rest::profile_sessions))
@@ -928,6 +935,10 @@ struct Peer {
 }
 
 impl Peer {
+    fn stock_profile_reader(&self) -> bool {
+        !self.canonical && self.provider_admin && !self.scoped() && self.member.is_none()
+    }
+
     fn grant(&self) -> Option<&SessionGrant> {
         self.principal.as_ref().and_then(|principal| principal.grant.as_deref())
     }

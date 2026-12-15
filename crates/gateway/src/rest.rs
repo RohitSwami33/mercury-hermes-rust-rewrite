@@ -522,6 +522,9 @@ pub(super) async fn history(
         message["session_id"] = json!(id);
         message["message_uid"] = message["message_id"].clone();
         message["active"] = json!(1);
+        // Stock clients require this nullable key. Mercury keeps replay-only
+        // context private and has no separate display-safe API sidecar.
+        message["api_content"] = Value::Null;
         if message.get("timestamp").is_none() {
             message["timestamp"] = json!(epoch_time(&summary.created_at));
         }
@@ -600,6 +603,11 @@ mod listing_tests {
         assert_eq!(profile["profiles"][0]["skill_count"],library.profiles().unwrap()[0].skill_count);
         let rows = get(&format!("/api/sessions/{}/messages",good.id)).await;
         assert_eq!(rows["messages"].as_array().unwrap().len(),4);
+        for row in rows["messages"].as_array().unwrap() {
+            assert_eq!(row.get("api_content"), Some(&Value::Null));
+        }
+        let single = get(&format!("/api/sessions/{}/messages/1",good.id)).await;
+        assert_eq!(single["message"].get("api_content"), Some(&Value::Null));
         assert_eq!(rows["messages"].as_array().unwrap().iter().filter(|row|row["compacted"]==1).count(),2);
         let active = format!("/api/sessions/{}/messages?limit=1&order=latest&include_compacted=false", good.id);
         let newest = get(&active).await;

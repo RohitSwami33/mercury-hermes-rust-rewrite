@@ -336,7 +336,17 @@ impl Shared {
         }
         // Stock Desktop probes readiness on its legacy connection before opening a chat.
         let startup_read = matches!(method, "onboarding.state" | "setup.runtime_check" | "setup.status");
-        if !peer.canonical && !startup_read {
+        // Token-authenticated stock clients open the agent and its saved
+        // sessions before they have a native chat. Keep writes native-only.
+        let stock_read = peer.stock_profile_reader()
+            && (matches!(method, "projects.tree" | "projects.list" | "projects.get"
+                | "profiles.list" | "profiles.describe" | "complete.slash" | "command.complete"
+                | "command.resolve" | "command.dispatch"
+                | "projects.project_sessions" | "session.most_recent" | "model.options"
+                | "plugins.list" | "mcp.servers.list" | "cron.status")
+                || (matches!(method, "plugins.manage" | "cron.manage")
+                    && (params["action"].is_null() || params["action"] == "list")));
+        if !peer.canonical && !startup_read && !stock_read {
             return Err(RpcError::unsupported("A native session is required"));
         }
         // Writes need the private local client, like `cron.manage` changes. Upstream
@@ -499,7 +509,7 @@ impl Shared {
                 // bot_mode_protocol: true — the engine injects the roster
                 // protocol section + message_agent tool into canonical Bot
                 // Chat sessions (gateway marks them at open; engine gate).
-                let hosted = !self.mount.is_empty();
+                let hosted = !self.mount.is_empty() || !peer.canonical;
                 let profiles = blocking(move || {
                     if hosted { Ok(vec![library.current_profile()]) } else { library.registry()?.profiles() }
                 }).await?;
@@ -517,7 +527,7 @@ impl Shared {
             }
             "profiles.describe" => {
                 let requested = optional_string(params, "name")?;
-                let hosted = !self.mount.is_empty();
+                let hosted = !self.mount.is_empty() || !peer.canonical;
                 if hosted && requested.is_some_and(|name| name != self.profile_name && name != self.profile_id && name != "current") {
                     return Err(RpcError::new(4403, "permission_denied", "This authority describes its own profile"));
                 }

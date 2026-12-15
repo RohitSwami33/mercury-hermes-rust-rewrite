@@ -38,7 +38,7 @@ fn help(language: Language) -> String {
         language.select("Mercury gateway", "Mercury 网关", "Mercury 閘道"),
         "\n\n",
         language.select("Usage: ", "用法：", "用法："),
-        "mercury-gateway [--host 127.0.0.1] [--port 8765] [--data-dir PATH] [--token-file PATH] [--allow-remote --tls-cert PATH --tls-key PATH] [--hosted-rooms]
+        "mercury-gateway [--host 127.0.0.1] [--port 8765] [--data-dir PATH] [--token-file PATH] [--allow-remote --tls-cert PATH --tls-key PATH] [--hosted-rooms] [--openai-server]
        mercury-gateway client --url URL [--token TOKEN] [--token-file PATH] [--tls-ca PATH | --accept-cert] [--method NAME] [--params JSON]\n\n",
         language.select("Provider: ", "提供商：", "供應商："),
         "MERCURY_BASE_URL, MERCURY_MODEL, MERCURY_API_KEY\n",
@@ -114,6 +114,7 @@ pub async fn serve(
     let mut root = None;
     let mut ephemeral = false;
     let mut hosted_rooms = false;
+    let mut openai_server = false;
     let mut bound_provider = false;
     let mut token_file = None;
     let mut args = args.into_iter().peekable();
@@ -150,6 +151,7 @@ pub async fn serve(
         match arg.as_str() {
             "--ephemeral-token" => ephemeral = true,
             "--hosted-rooms" => hosted_rooms = true,
+            "--openai-server" => openai_server = true,
             "--version" | "-V" => {
                 println!("mercury-gateway {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
@@ -231,6 +233,7 @@ pub async fn serve(
     let provider = Config::from_profile_env((!bound_provider).then_some(root.as_path()));
     let mut config = GatewayConfig::new(&root, provider);
     config.hosted_rooms = hosted_rooms;
+    config.openai_server = openai_server;
     configure_stock_plugins(&mut config);
     config.bind = (host, port).into();
     config.allow_remote = allow_remote;

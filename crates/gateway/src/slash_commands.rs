@@ -165,7 +165,7 @@ impl CommandCatalog {
             .collect();
         json!({"pairs":pairs,"canon":self.canon,"commands":self.commands,"categories":categories,
             "plugin_commands":self.plugin_commands,"plugin_status":self.plugin_status,
-            "skills":[],"subscriptions":[]})
+            "skills":{},"skill_count":0,"subscriptions":[]})
     }
 }
 
@@ -202,8 +202,8 @@ fn private_command() -> RpcError {
     )
 }
 
-fn native_command(peer: &Peer) -> Result<(), RpcError> {
-    if peer.canonical {
+fn command_reader(peer: &Peer) -> Result<(), RpcError> {
+    if peer.canonical || peer.stock_profile_reader() {
         Ok(())
     } else {
         Err(RpcError::new(
@@ -314,7 +314,7 @@ impl Shared {
         peer: &Peer,
     ) -> Result<CommandCatalog, RpcError> {
         let mut catalog = CommandCatalog::default();
-        if !peer.canonical || peer.member.is_some() {
+        if command_reader(peer).is_err() || peer.member.is_some() {
             return Ok(catalog);
         }
         let selected = optional_string(params, "session_id")?;
@@ -333,6 +333,9 @@ impl Shared {
         let checkpoints = chat && self.command_enabled(Gate::Checkpoints);
 
         for definition in DEFINITIONS {
+            if !peer.canonical && !matches!(definition.action, Action::Status) {
+                continue;
+            }
             let available = match definition.gate {
                 Gate::Always => true,
                 Gate::Cpa => cpa,
@@ -396,13 +399,13 @@ impl Shared {
     }
 
     pub(super) async fn command_resolve(&self, params: &Value, peer: &Peer) -> RpcResult {
-        native_command(peer)?;
+        command_reader(peer)?;
         let name = required_string(params, "name")?;
         self.command_catalog(params, peer).await?.resolve(name)
     }
 
     pub(super) async fn command_complete(&self, params: &Value, peer: &Peer) -> RpcResult {
-        native_command(peer)?;
+        command_reader(peer)?;
         let raw = optional_string(params, "prefix")?.unwrap_or_default();
         let mut prefix = format!("/{}", normalized_path(raw));
         if prefix.len() > 1 && raw.ends_with(char::is_whitespace) {
@@ -427,7 +430,7 @@ impl Shared {
     /// the Mercury-native `canonical`/`description` fields, plus `replace_from`.
     /// `session_id`/`profile` scope the catalog through `command_catalog` unchanged.
     pub(super) async fn complete_slash(&self, params: &Value, peer: &Peer) -> RpcResult {
-        native_command(peer)?;
+        command_reader(peer)?;
         // Stock callers send the composer `text`; a Mercury-native caller may send the
         // bare `prefix` `command.complete` accepts. Stock semantics: a `text` that does
         // not start with `/` completes nothing.
@@ -498,7 +501,7 @@ impl Shared {
     }
 
     pub(crate) async fn slash_exec(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
-        native_command(peer)?;
+        command_reader(peer)?;
         match parse(required_string(params, "command")?) {
             Parsed::Builtin { definition, args } => {
                 self.execute_native(definition, args, params, peer).await
@@ -527,7 +530,7 @@ impl Shared {
     /// fabricated; retired, reserved, and malformed names keep the typed
     /// errors `slash.exec` already returns.
     pub(super) async fn command_dispatch(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
-        native_command(peer)?;
+        command_reader(peer)?;
         let name = required_string(params, "name")?;
         let arg = optional_string(params, "arg")?.unwrap_or_default();
         let line = if arg.is_empty() {
@@ -568,6 +571,9 @@ impl Shared {
         params: &Value,
         peer: &Peer,
     ) -> RpcResult {
+        if !peer.canonical && !matches!(definition.action, Action::Status) {
+            return Err(private_command());
+        }
         if definition.access == Access::Private && !peer.local_native {
             return Err(private_command());
         }
@@ -862,6 +868,13 @@ mod tests {
         .unwrap();
         assert_eq!(argument["replace_from"], 8);
         gateway.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn mobile_catalog_uses_a_skill_map() {
+        let catalog = CommandCatalog::default().manifest();
+        assert_eq!(catalog["skills"], json!({}));
+        assert_eq!(catalog["skill_count"], 0);
     }
 
     #[test]
