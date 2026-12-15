@@ -94,6 +94,7 @@ pub(super) const METHODS: &[&str] = &[
     "session.search.rebuild",
     "session.undo",
     "session.usage",
+    "session.workspace.move",
     "setup.runtime_check",
     "setup.status",
     "skill.curator.configure",
@@ -136,7 +137,7 @@ pub(super) const METHODS: &[&str] = &[
 const PRIVATE: &[&str] = &[
     "session.search.rebuild",
     "profiles.configure", "profiles.create", "profiles.set_asset", "projects.add_folder", "projects.archive", "projects.create", "projects.delete", "projects.record_repos", "projects.remove_folder", "projects.set_active", "projects.set_primary", "projects.update", "rollback.restore", "spawn_tree.save",
-    "session.archive", "session.context.refresh", "session.delete", "session.prune", "terminal.resize", "llm.oneshot", "complete.path", "rollback.diff", "config.set", "tools.configure",
+    "session.archive", "session.context.refresh", "session.delete", "session.prune", "session.workspace.move", "terminal.resize", "llm.oneshot", "complete.path", "rollback.diff", "config.set", "tools.configure",
     "skill.curator.configure", "skill.curator.consolidate", "skill.curator.pause", "skill.curator.pin", "skill.curator.restore",
     "skill.curator.resume", "skill.curator.status", "skill.learning.graph",
     "free_tier.provision", "free_tier.ack_notice", "free_tier.challenge_result",
@@ -1358,6 +1359,7 @@ mod projects;
 mod session_undo;
 mod small_verbs;
 mod terminal;
+mod workspace_move;
 
 #[cfg(test)]
 use small_verbs::{
