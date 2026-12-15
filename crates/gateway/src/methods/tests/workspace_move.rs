@@ -30,10 +30,19 @@ async fn workspace_move_rehomes_stored_and_live_sessions_with_validation() {
     assert!(smuggled.message.contains("disagree"), "{smuggled:?}");
     assert_eq!(gateway.shared.library.workspace_for_session(&kept_sid).unwrap(), None);
     assert_eq!(gateway.shared.library.workspace_for_session(&live_sid).unwrap(), None);
+    assert!(!gateway.shared.sessions.lock().await.contains_key(&kept_sid));
+    let kept_dir = gateway.shared.library.session_dir(&kept_sid).unwrap();
+    let mut saved = Settings::read(&kept_dir).unwrap();
+    saved.cwd = Some(dir.path().to_owned());
+    saved.cwd_explicit = true;
+    saved.save(&kept_dir).unwrap();
     let moved = call("session.workspace.move", json!({"session_key":kept_sid,"cwd":folder})).await.unwrap();
     assert_eq!(moved["cwd"], json!(canonical));
     assert_eq!(moved["branch"], Value::Null, "a plain folder has no git branch: {moved:?}");
     assert_eq!(gateway.shared.library.workspace_for_session(&kept_sid).unwrap(), Some(canonical.clone()));
+    let reopened = gateway.shared.session(&kept_sid).await.unwrap();
+    assert_eq!(lock(&reopened.settings).cwd.as_deref(), Some(canonical.as_path()));
+    drop(reopened);
     // A live session follows the move in its own info view.
     let live_moved = call("session.workspace.move", json!({"session_key":live_sid,"cwd":folder})).await.unwrap();
     assert_eq!(live_moved["cwd"], json!(canonical));
@@ -163,6 +172,17 @@ async fn a_member_cannot_smuggle_a_move_across_scopes() {
         .unwrap();
     call("session.workspace.move", json!({"session_id":site_parent.id,"cwd":docs})).await.unwrap();
     assert_eq!(library.session(&site_parent.id).unwrap().project_id.as_deref(), Some(docs_project.id.as_str()));
+
+    // Replace the authorized destination at the same path between pre-auth and the handler.
+    let pending = library.create_session(Some(&site_project.id), Some("Pending move")).unwrap();
+    let params = json!({"session_id":pending.id,"cwd":docs});
+    shared.authorize_member_rpc(peer.member.as_ref().unwrap(), "session.workspace.move", &params).unwrap();
+    library.delete_project(&docs_project.id, |_| Ok(())).unwrap();
+    let replacement = library.create_project(&docs, Some("New Docs"), false).unwrap();
+    assert_ne!(replacement.id, docs_project.id);
+    let refused = shared.session_workspace_move(&params, &peer).await.unwrap_err();
+    assert_eq!(refused.code, 4403, "{refused:?}");
+    assert_eq!(library.session(&pending.id).unwrap().project_id.as_deref(), Some(site_project.id.as_str()));
     drop(shared);
     gateway.shutdown().await.unwrap();
 }

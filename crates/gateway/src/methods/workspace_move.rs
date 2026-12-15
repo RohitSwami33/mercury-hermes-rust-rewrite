@@ -58,7 +58,7 @@ async fn git_info(cwd: &std::path::Path) -> (Option<String>, Option<String>) {
 /// The addressed session: `session_id` wins over `session_key`, matching
 /// member authorization, and a request carrying both names for different
 /// chats is refused rather than resolved by precedence.
-fn session_address(params: &Value, missing: &str) -> std::result::Result<String, RpcError> {
+pub(super) fn session_address(params: &Value, missing: &str) -> std::result::Result<String, RpcError> {
     let by_id = optional_string(params, "session_id")?.filter(|value| !value.is_empty());
     let by_key = optional_string(params, "session_key")?.filter(|value| !value.is_empty());
     match (by_id, by_key) {
@@ -73,11 +73,39 @@ fn session_address(params: &Value, missing: &str) -> std::result::Result<String,
 
 /// Absolute-path validation shared with `session.cwd.set` and with
 /// member authorization's destination resolution (`normalize_cwd`).
-fn workspace_target(params: &Value) -> std::result::Result<std::path::PathBuf, RpcError> {
+pub(super) fn workspace_target(params: &Value) -> std::result::Result<std::path::PathBuf, RpcError> {
     normalize_cwd(required_string(params, "cwd")?)
 }
 
+fn settings_at_workspace(mut settings: Settings, cwd: &std::path::Path) -> Settings {
+    settings.cwd = Some(cwd.to_owned());
+    settings.cwd_explicit = true;
+    settings.metadata_revision += 1;
+    if let Some(policy) = &mut settings.shell_policy {
+        policy.cwd = cwd.to_owned();
+    }
+    settings
+}
+
 impl Shared {
+    /// Recheck policy on the exact project that the catalog write will pin.
+    pub(super) fn authorize_workspace_destination(
+        &self,
+        peer: &Peer,
+        cwd: &std::path::Path,
+        actions: &[&str],
+    ) -> std::result::Result<Option<String>, RpcError> {
+        let Some(actor) = &peer.member else { return Ok(None) };
+        let project = self.library.projects().map_err(RpcError::internal)?
+            .into_iter().find(|project| project.path == cwd)
+            .ok_or_else(crate::teams::denied)?;
+        let scope = crate::teams::resource_scope(
+            actor.profile(), reliquary_governance::ScopeKind::Project, &project.id,
+        );
+        self.member_scope_access(actor, scope, actions)?;
+        Ok(Some(project.id))
+    }
+
     /// `session.workspace.move`: re-home a stored session at a new cwd. The
     /// catalog records the move first; a live agent then follows, even while
     /// its turn runs, so tools never keep the workspace the session left.
@@ -88,85 +116,61 @@ impl Shared {
     ) -> RpcResult {
         let target = session_address(params, "session_key required")?;
         let cwd = workspace_target(params)?;
-        // Resolve the addressed chat before any await: dispatch pre-auth
-        // resolved the same name moments ago, and resolving only after the
-        // git probe would let a rename in between switch the move's target
-        // (a title is a name, not an identity).
+        let expected = self.authorize_workspace_destination(peer, &cwd, &["set_session_cwd"])?;
+        self.move_session_to_workspace(target, cwd, peer, expected).await
+    }
+
+    /// Rehome an explicitly addressed chat or the child just created by a stored branch.
+    /// A member's destination was authorized against a pinned project ID.
+    pub(super) async fn move_session_to_workspace(
+        self: &Arc<Self>,
+        target: String,
+        cwd: std::path::PathBuf,
+        peer: &Peer,
+        expected_project: Option<String>,
+    ) -> RpcResult {
         let library = self.library.clone();
         let target_for_store = target.clone();
-        let stored = blocking(move || Ok(library.resolve_session_id(&target_for_store)?)).await?;
-        // A draft has no row yet in upstream; Mercury drafts do, but a live
-        // session without a catalog row still takes the live re-home below.
-        let live_first = {
-            let sessions = self.sessions.lock().await;
-            match &stored {
-                Some(id) => sessions.get(id).cloned(),
-                None => sessions.get(&target).cloned(),
-            }
-        };
-        let live_id = live_first.as_ref().map(|session| lock(&session.summary).id.clone());
-        // Pin the destination project dispatch pre-auth authorized. The
-        // git probe below awaits, and the checked catalog move revalidates
-        // under the catalog lock, so a destination deleted and recreated
-        // (new project id) in either window cannot inherit the old
-        // scope's authorization.
-        let expected_project: Option<String> = if peer.member.is_some() {
+        let stored = blocking(move || {
+            library.resolve_session_id(&target_for_store)?
+                .map(|id| library.session(&id))
+                .transpose()
+        }).await?;
+        if let Some(actor) = &peer.member {
+            let source = stored.as_ref().ok_or_else(crate::teams::denied)?;
+            self.authorize_member_session(actor, source, &["set_session_cwd"])?;
+        }
+        let (branch, root) = git_info(&cwd).await;
+        // Serialize with session open: a stored-only chat's settings must move
+        // with its catalog record before anyone can reopen its old explicit cwd.
+        let sessions = self.sessions.lock().await;
+        let live = sessions.get(stored.as_ref().map_or(&target, |summary| &summary.id)).cloned();
+        let moved = if let Some(original) = stored {
             let library = self.library.clone();
-            let cwd_pin = cwd.clone();
-            let found = blocking(move || {
-                Ok(library
-                    .projects()?
-                    .into_iter()
-                    .find(|project| project.path == cwd_pin)
-                    .map(|project| project.id))
-            })
-            .await?;
-            Some(found.ok_or_else(crate::teams::denied)?)
+            let cwd = cwd.clone();
+            let stored_only = live.is_none();
+            Some(blocking(move || {
+                let saved = stored_only.then(|| Settings::read(&original.directory)).transpose()?
+                    .map(|settings| settings_at_workspace(settings, &cwd));
+                let moved = match expected_project {
+                    Some(expected) => library.move_session_workspace_checked(&original.id, &cwd, &expected)?,
+                    None => library.move_session_workspace(&original.id, &cwd)?,
+                };
+                if let Some(saved) = saved
+                    && let Err(error) = saved.save(&moved.directory)
+                {
+                    library.move_session(&original.id, original.project_id.as_deref())
+                        .with_context(|| format!("Could not restore the previous project after saving the workspace failed: {error:#}"))?;
+                    return Err(error);
+                }
+                Ok(moved)
+            }).await?)
+        } else if live.is_none() {
+            return Err(not_found("session not found"));
         } else {
             None
         };
-        let (branch, root) = git_info(&cwd).await;
-        if let Some(expected) = &expected_project {
-            let library = self.library.clone();
-            let cwd_pin = cwd.clone();
-            let current = blocking(move || {
-                Ok(library
-                    .projects()?
-                    .into_iter()
-                    .find(|project| project.path == cwd_pin)
-                    .map(|project| project.id))
-            })
-            .await?;
-            if current.as_deref() != Some(expected.as_str()) {
-                return Err(crate::teams::denied());
-            }
-        }
-        let cwd_for_store = cwd.clone();
-        let moved = match &stored {
-            Some(id) => {
-                let library = self.library.clone();
-                let id = id.clone();
-                let cwd = cwd_for_store.clone();
-                let moved = match &expected_project {
-                    Some(expected) => {
-                        let expected = expected.clone();
-                        blocking(move || library.move_session_workspace_checked(&id, &cwd, &expected)).await?
-                    }
-                    None => blocking(move || library.move_session_workspace(&id, &cwd)).await?,
-                };
-                Some(moved)
-            }
-            None if live_id.is_none() => return Err(not_found("session not found")),
-            None => None,
-        };
-        let stored_id = moved
-            .as_ref()
-            .map(|summary| summary.id.clone())
-            .or_else(|| live_id.clone());
-        let live = match &stored_id {
-            Some(id) => self.sessions.lock().await.get(id).cloned(),
-            None => live_first,
-        };
+        drop(sessions);
         if let Some(session) = live {
             {
                 let mut engine = session.engine.lock().await;
@@ -185,13 +189,7 @@ impl Shared {
                 let mut settings = lock(&session.settings);
                 let _config = lock(&session.config);
                 let mut view = lock(&session.view);
-                let mut saved = settings.clone();
-                saved.cwd = Some(cwd.clone());
-                saved.cwd_explicit = true;
-                saved.metadata_revision += 1;
-                if let Some(policy) = &mut saved.shell_policy {
-                    policy.cwd = cwd.clone();
-                }
+                let saved = settings_at_workspace(settings.clone(), &cwd);
                 let result = saved.save(&session.dir);
                 if result.is_ok() {
                     *settings = saved;
