@@ -23,6 +23,7 @@ Read [How a chat runs](architecture.md) for the relationship between the desktop
 | Embedded Python plugin startup, protocol, or registration | [Host protocol](../crates/python-host/README.md), [host executable](../crates/python-host/src/main.rs), and [plugin setup](../README.md#python-plugins) | [Host process tests](../crates/python-host/tests/plugin.rs) with the configured Python runtime |
 | Reliquary enrollment or memory retrieval | [Gateway profile memory](../crates/gateway/src/profile_memory.rs), [Reliquary integration](../crates/plugins/reliquary), and [operator guide](../crates/gateway/README.md#profile-memory-provider) | [Reliquary checks](../crates/gateway/README.md#verification) |
 | CLIProxyAPI provider or launchers | [Provider plugin](../crates/providers/cliproxyapi/src/lib.rs), [launcher](../crates/providers/cliproxyapi-launcher/src/bin/gateway.rs), and [parity spec](../crates/providers/cliproxyapi/PARITY_SPEC.md) | [Plugin completion gates](../crates/providers/cliproxyapi/PARITY_SPEC.md#plugin-completion-gates) |
+| Settings › About versions, a saved machine's version, or the app updater | [App updater](../crates/desktop/src/updates.rs) and [per-machine versions](../crates/desktop/src/machine_versions.rs) | [Version disclosure tests](../crates/desktop/src/machine_versions/tests.rs) |
 | Build, install, or release behavior | [Build instructions](../README.md#build-from-source), [packaging scripts](../scripts), and [Build workflow](../.github/workflows/build.yml) | [Development and release](development.md) |
 
 ## Related docs
