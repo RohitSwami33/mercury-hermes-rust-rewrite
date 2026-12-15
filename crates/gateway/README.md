@@ -24,6 +24,14 @@ Use the JSON-RPC methods `provider.get` and `provider.set` to read or replace th
 
 The CLI creates a random, private `gateway.token` in the selected data directory. On Unix it requires mode `0600` for an existing token file. `--token-file PATH` selects another file; `MERCURY_GATEWAY_SERVER_TOKEN` supplies a token without writing it. An explicit token file takes precedence over the server environment setting. Tokens must contain 32–512 printable ASCII characters without spaces. The secret is never printed by the server.
 
+### Docker deployment
+
+Run `docker compose up --build -d` from the repository root. The gateway listens on loopback inside the container and stores profile data in the `gateway-data` volume. Use `docker compose exec gateway mercury-gateway gateway status` for readiness and `docker compose exec gateway mercury-gateway gateway drain` before an orderly stop.
+
+The gateway generates its server token by default. To supply a server token, set `MERCURY_GATEWAY_SERVER_TOKEN` in the local, ignored `.env` file. Leave the variable unset for file-based token generation.
+
+Publishing the default loopback listener can grant host processes local owner access on Docker platforms that collapse peer addresses to loopback. Leave ports unpublished for this configuration. For remote access, use a non-loopback bind with `--allow-remote`, mounted `--tls-cert` and `--tls-key` files, and the authentication settings in [Published gateway](#published-gateway). On Unix, use mode `0600` or `0440` for the key and give the gateway user permission to read it. Configure an HTTPS health check for that deployment.
+
 ### Shared profile listener
 
 ```sh
