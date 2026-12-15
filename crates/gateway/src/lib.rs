@@ -645,6 +645,7 @@ impl Gateway {
             gateway_tasks: tokio_util::task::TaskTracker::new(),
             scheduler: scheduler_store.clone(),
             scheduler_notify: tokio::sync::Notify::new(),
+            catalog_changed: tokio::sync::broadcast::channel(8).0,
             skill_curator: skill_curator::SkillCurator::new(),
             webhook_watches: Mutex::new(std::collections::HashSet::new()),
             webhook_coalescer: Mutex::new(webhooks::Coalescer::default()),
@@ -876,6 +877,9 @@ struct Shared {
     gateway_tasks: tokio_util::task::TaskTracker,
     scheduler: mercury_engine::cron::Store,
     scheduler_notify: tokio::sync::Notify,
+    /// Every connected client re-reads the model list when this profile's provider record is
+    /// replaced, so an open picker does not keep showing the previous owner's models.
+    catalog_changed: tokio::sync::broadcast::Sender<()>,
     skill_curator: skill_curator::SkillCurator,
     webhook_watches: Mutex<std::collections::HashSet<(String, String)>>,
     webhook_coalescer: Mutex<webhooks::Coalescer>,
@@ -5213,12 +5217,28 @@ impl Shared {
     fn provider_route(&self) -> NativeRoute {
         lock(&self.provider).route.clone()
     }
-    fn replace_provider(&self, config: Config, route: NativeRoute) -> (Config, NativeRoute) {
+    fn replace_provider(&self, config: Config, route: NativeRoute) -> (Config, NativeRoute, bool) {
         let mut state = lock(&self.provider);
+        // The model catalog belongs to the provider record, not to the selected model: writing
+        // the same endpoint, credential and route again (or only moving the selection) leaves
+        // the list every picker already holds valid.
+        let catalog_changed = state.source != provider::Source::Profile
+            || state.config.kind != config.kind
+            || state.config.base_url != config.base_url
+            || state.config.api_key != config.api_key
+            || state.config.cliproxyapi != config.cliproxyapi
+            || state.route != route;
         let old = std::mem::replace(&mut state.config, config);
         let old_route = std::mem::replace(&mut state.route, route);
         state.source = provider::Source::Profile;
-        (old, old_route)
+        (old, old_route, catalog_changed)
+    }
+
+    /// Announce that this profile's model catalog owner changed, so every connected client
+    /// re-reads the model list instead of keeping the replaced provider's models. The payload is
+    /// empty like the stock gateway's: the notification names nothing a client must trust.
+    pub(crate) fn announce_catalog_change(&self) {
+        let _ = self.catalog_changed.send(());
     }
 }
 
@@ -5394,6 +5414,7 @@ async fn serve_socket(shared: Arc<Shared>, socket: WebSocket, canonical: bool, t
     let writer_shared = Arc::clone(&shared);
     let writer_peer = peer.clone();
     let events = peer.events.clone();
+    let mut catalog_changed = shared.catalog_changed.subscribe();
     let writer = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(200));
         let mut observed = writer_peer.member.and_then(|actor| writer_shared.auth.teams.current(&actor).ok());
@@ -5433,6 +5454,19 @@ async fn serve_socket(shared: Arc<Shared>, socket: WebSocket, canonical: bool, t
                         &writer_shared, &mut sink, &writer_peer, &event, &writer_revoked,
                     ).await.is_err() {
                         break;
+                    }
+                }
+                // A replaced catalog is not session-scoped: every socket on this profile hears it,
+                // and a client on a backend that never sends it simply revalidates on open.
+                changed = catalog_changed.recv() => {
+                    if changed.is_ok() {
+                        let notice = json!({"jsonrpc":"2.0","method":"event","params":{
+                            "type":"model_catalog.changed","payload":{}}});
+                        if publish_socket_frame(
+                            &writer_shared, &mut sink, &writer_peer, notice.into(), &writer_revoked,
+                        ).await.is_err() {
+                            break;
+                        }
                     }
                 }
             }
