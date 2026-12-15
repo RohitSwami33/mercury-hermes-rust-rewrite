@@ -1,6 +1,7 @@
 //! Bot Mode screens: port of plugins/mercury-bots roster pane, create dialog
 //! and edit-profile dialog; the open bot's Screen card heads the roster (`bot_screen`). A bot row always opens that bot's
 //! canonical "Bot Chat" (resolved by name in the library, every time).
+use crate::i18n::tr;
 use super::{Mercury, Message, Screen, ui};
 use crate::appearance::text;
 use mercury_library::Bot;
@@ -91,8 +92,8 @@ impl State {
                 .and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
             self.toasts = prefs.activity_toasts.unwrap_or(true);
             self.sections = prefs.sections; self.assigned = prefs.assigned;
-            match library.bots() { Ok(bots) => self.bots = bots, Err(e) => self.error = Some(format!("Could not read your bots: {e:#}")) }
-            match library.groups() { Ok(groups) => self.groups = groups, Err(e) => self.error = Some(format!("Could not read your group chats: {e:#}")) }
+            match library.bots() { Ok(bots) => self.bots = bots, Err(e) => self.error = Some(crate::tr_format!("Could not read your bots: {e:#}", "无法读取机器人列表。{e:#}", "無法讀取機器人清單。{e:#}")) }
+            match library.groups() { Ok(groups) => self.groups = groups, Err(e) => self.error = Some(crate::tr_format!("Could not read your group chats: {e:#}", "无法读取群聊列表。{e:#}", "無法讀取群組聊天清單。{e:#}")) }
         }
     }
     fn save(&self, library: &mercury_library::Library) -> Result<(), String> {
@@ -121,17 +122,17 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         }
         Action::Open(name) => {
             let Some(library) = library else { return Task::none() };
-            if app.running { state.error = Some("Stop the current response before switching chats.".into()); return Task::none(); }
+            if app.running { state.error = Some(tr("Stop the current response before switching chats.").into()); return Task::none(); }
             match library.bot_chat(&name) {
                 Ok(summary) => { state.error = None; app.banner = None; app.open_chat(summary); app.screen = Screen::Chat;
                     return iced::widget::operation::focus(super::COMPOSER_ID); }
-                Err(e) => state.error = Some(format!("Could not open this bot's chat: {e:#}")),
+                Err(e) => state.error = Some(crate::tr_format!("Could not open this bot's chat: {e:#}", "无法打开此机器人的聊天。{e:#}", "無法開啟此機器人的聊天。{e:#}")),
             }
         }
         Action::Menu => state.menu = !state.menu,
         Action::Toasts => {
             state.toasts = !state.toasts;
-            if let Some(library) = &library && let Err(e) = state.save(library) { state.error = Some(format!("Could not save the notification setting: {e}")); }
+            if let Some(library) = &library && let Err(e) = state.save(library) { state.error = Some(crate::tr_format!("Could not save the notification setting: {e}", "无法保存通知设置。{e}", "無法儲存通知設定。{e}")); }
         }
         Action::NewSection(bot) => { state.menu = false; state.row_menu = None; state.dialog = Some(SectionDialog { renaming: None, name: String::new(), bot }); }
         Action::RenameSection(id) => {
@@ -186,10 +187,10 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         }
         Action::OpenGroup(id) => {
             let Some(library) = library else { return Task::none() };
-            if app.running { state.error = Some("Stop the current response before switching chats.".into()); return Task::none(); }
+            if app.running { state.error = Some(tr("Stop the current response before switching chats.").into()); return Task::none(); }
             match library.group_chat(&id) {
                 Ok(summary) => { state.error = None; app.banner = None; app.open_chat(summary); app.screen = Screen::Chat; return iced::widget::operation::focus(super::COMPOSER_ID); }
-                Err(e) => state.error = Some(format!("Could not open this group chat: {e:#}")),
+                Err(e) => state.error = Some(crate::tr_format!("Could not open this group chat: {e:#}", "无法打开该群聊。{e:#}", "無法開啟該群組聊天。{e:#}")),
             }
         }
         Action::DeleteGroup(id) => { state.deleting = Some(format!("group:{id}")); state.form = None; app.screen = Screen::Bots; }
@@ -223,7 +224,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             match result {
                 Ok(bot) => { let created = form.editing.is_none(); state.form = None; state.error = None; state.refresh(Some(&library));
                     if created { return update(app, Action::Open(bot.name)); } app.screen = Screen::Chat;
-                    app.note(super::profiles::INSTRUCTION_SAVE_NOTICE);
+                    app.note(tr(super::profiles::INSTRUCTION_SAVE_NOTICE));
                     if let Some(profile) = refresh_profile { return super::profiles::refresh_instructions(app, profile); }
                 }
                 Err(e) => state.error = Some(format!("{e:#}")),
@@ -234,7 +235,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             let (Some(library), Some(name)) = (library, state.deleting.take()) else { return Task::none() };
             let open = app.current.as_ref().is_some_and(|c| c.bot.as_deref() == Some(name.as_str())
                 || name.strip_prefix("group:").is_some_and(|group| c.bot.as_deref() == Some(&format!("group:{group}"))));
-            if open && app.running { state.error = Some("Stop the current response before deleting this bot.".into()); return Task::none(); }
+            if open && app.running { state.error = Some(tr("Stop the current response before deleting this bot.").into()); return Task::none(); }
             if let Some(id) = name.strip_prefix("group:") {
                 match library.delete_group(id) {
                     Ok(()) => {
@@ -266,12 +267,12 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
                         app.screen = Screen::Bots;
                     }
                     if outcome["retained_profile"].is_string() {
-                        app.note(format!("Bot removed. Its files are available under {name} in Profiles."));
+                        app.note(crate::tr_format!("Bot removed. Its files are available under {name} in Profiles.", "已移除机器人。文件保留在个人资料中的 {name} 下。", "已移除機器人。檔案保留在設定檔中的 {name} 下。"));
                     }
                 }
                 Err(error) => {
                     state.deleting = Some(name);
-                    state.error = Some(format!("Could not delete bot: {error}"));
+                    state.error = Some(crate::tr_format!("Could not delete bot: {error}", "无法删除机器人。{error}", "無法刪除機器人。{error}"));
                 }
             }
         }
@@ -303,18 +304,18 @@ mod remote_tests {
     }
 }
 fn roster_summary(root:&std::path::Path,key:&str,bot:bool,id:&str,value:&Value)->Result<mercury_library::SessionSummary,String> {
-    let session=value["session_id"].as_str().filter(|s|!s.is_empty()&&s.len()<=256).ok_or("The gateway returned no chat.")?;
+    let session=value["session_id"].as_str().filter(|s|!s.is_empty()&&s.len()<=256).ok_or(tr("The gateway returned no chat."))?;
     let entry=if bot {&value["bot"]} else {&value["group"]};
-    if entry["id"].as_str()!=Some(id) {return Err("The gateway returned a different roster entry.".into());}
+    if entry["id"].as_str()!=Some(id) {return Err(tr("The gateway returned a different roster entry.").into());}
     let audience=if bot {
-        let name=entry["name"].as_str().filter(|s|!s.is_empty()).ok_or("The gateway returned an invalid bot.")?;
+        let name=entry["name"].as_str().filter(|s|!s.is_empty()).ok_or(tr("The gateway returned an invalid bot."))?;
         mercury_library::RosterAudience::Bot {registration_id:id.into(),profile_name:name.into()}
     } else {mercury_library::RosterAudience::Group {group_id:id.into()}};
     let title=entry["display_name"].as_str().or_else(||entry["name"].as_str()).unwrap_or("Chat");
-    super::remote::remote_summary(root,key,&json!({"id":session,"title":title,"project_id":null,"roster_audience":audience})).ok_or_else(||"The gateway returned an invalid chat.".into())
+    super::remote::remote_summary(root,key,&json!({"id":session,"title":title,"project_id":null,"roster_audience":audience})).ok_or_else(||tr("The gateway returned an invalid chat.").into())
 }
 fn remote_refresh(app:&mut Mercury)->Task<Message> {
-    let (Some(key),Some(conn))=(app.chat.route_key(),app.chat.connection()) else { app.bots.error=Some("Select a signed-in gateway first.".into()); return Task::none() };
+    let (Some(key),Some(conn))=(app.chat.route_key(),app.chat.connection()) else { app.bots.error=Some(tr("Select a signed-in gateway first.").into()); return Task::none() };
     if app.bots.remote_key!=key { app.bots.clear_remote(); app.bots.remote_key=key.clone(); }
     app.bots.error=None;
     app.bots.remote_revision=app.bots.remote_revision.wrapping_add(1);
@@ -326,7 +327,7 @@ fn remote_refresh(app:&mut Mercury)->Task<Message> {
     ])
 }
 fn remote_open(app:&mut Mercury,id:String,bot:bool)->Task<Message> {
-    if app.running || app.bots.remote_busy { app.bots.error=Some("Wait for the current work before switching chats.".into()); return Task::none(); }
+    if app.running || app.bots.remote_busy { app.bots.error=Some(tr("Wait for the current work before switching chats.").into()); return Task::none(); }
     let (Some(key),Some(conn))=(app.chat.route_key(),app.chat.connection()) else { return Task::none() };
     if app.bots.remote_key!=key { return Task::none(); }
     app.bots.remote_open=app.bots.remote_open.wrapping_add(1); let serial=app.bots.remote_open; let epoch=app.run_id;
@@ -344,7 +345,7 @@ fn remote_write(app:&mut Mercury,method:&'static str,params:Value,deleted:bool,i
 pub(super) fn update_remote(app:&mut Mercury,action:Action)->Task<Message> {
     match action {
         Action::Roster(on)=>{
-            if !on && app.chat.roster_audience.is_some() && app.running {app.note("Wait for the current turn before changing scope.");return Task::none();}
+            if !on && app.chat.roster_audience.is_some() && app.running {app.note(tr("Wait for the current turn before changing scope."));return Task::none();}
             app.bots.roster=on; app.bots.menu=false;
             if on { return remote_refresh(app); }
             app.bots.remote_open=app.bots.remote_open.wrapping_add(1);
@@ -355,8 +356,8 @@ pub(super) fn update_remote(app:&mut Mercury,action:Action)->Task<Message> {
         }
         Action::RemoteRefresh=>return remote_refresh(app),
         Action::RemoteLoaded(key,epoch,revision,bot,result) if remote_current(app,&key,epoch) && app.bots.remote_revision==revision=>match result {
-            Ok(value) if bot=>match serde_json::from_value::<Vec<RemoteBot>>(value["bots"].clone()) {Ok(rows)=>app.bots.remote_bots=rows,Err(_)=>app.bots.error=Some("The gateway returned an invalid bot list.".into())},
-            Ok(value)=>match serde_json::from_value::<Vec<RemoteGroup>>(value["groups"].clone()) {Ok(rows)=>app.bots.remote_groups=rows,Err(_)=>app.bots.error=Some("The gateway returned an invalid group list.".into())},
+            Ok(value) if bot=>match serde_json::from_value::<Vec<RemoteBot>>(value["bots"].clone()) {Ok(rows)=>app.bots.remote_bots=rows,Err(_)=>app.bots.error=Some(tr("The gateway returned an invalid bot list.").into())},
+            Ok(value)=>match serde_json::from_value::<Vec<RemoteGroup>>(value["groups"].clone()) {Ok(rows)=>app.bots.remote_groups=rows,Err(_)=>app.bots.error=Some(tr("The gateway returned an invalid group list.").into())},
             Err(error)=>{if bot {app.bots.remote_bots.clear()} else {app.bots.remote_groups.clear()} app.bots.error=Some(error);}
         },
         Action::Open(id)=>return remote_open(app,id,true),
@@ -390,7 +391,7 @@ pub(super) fn update_remote(app:&mut Mercury,action:Action)->Task<Message> {
                 Ok(value)=>{
                     let created=!deleted && app.bots.remote_editing.is_none();
                     app.bots.group_form=None;app.bots.remote_editing=None;app.bots.deleting=None;app.bots.error=None;app.screen=Screen::Chat;
-                    if created && value["group"]["scope_id"].is_string() {app.note("Group created. An administrator must register its scope and grant access in Teams.");}
+                    if created && value["group"]["scope_id"].is_string() {app.note(tr("Group created. An administrator must register its scope and grant access in Teams."));}
                     if deleted && matches!(&app.chat.roster_audience,Some(mercury_library::RosterAudience::Group{group_id}) if *group_id==id) {app.close_deleted_roster();}
                     return remote_refresh(app);
                 }
@@ -406,23 +407,23 @@ pub(super) fn update_remote(app:&mut Mercury,action:Action)->Task<Message> {
 
 fn remote_sidebar(app:&Mercury)->Element<'_,Message> {
     let state=&app.bots; let p=ui::palette(app.dark);
-    let mut content=column![row![text("GATEWAY BOTS").size(11).font(ui::medium()).color(p.muted),Space::new().width(Fill),
-        button(text("Refresh").size(11)).padding([4,6]).style(ui::quiet_button).on_press(Message::Bot(Action::RemoteRefresh)),
-        button(text("New group").size(11)).padding([4,6]).style(ui::quiet_button).on_press(Message::Bot(Action::NewGroup))].align_y(Alignment::Center)].spacing(6);
+    let mut content=column![row![text(tr("GATEWAY BOTS")).size(11).font(ui::medium()).color(p.muted),Space::new().width(Fill),
+        button(text(tr("Refresh")).size(11)).padding([4,6]).style(ui::quiet_button).on_press(Message::Bot(Action::RemoteRefresh)),
+        button(text(tr("New group")).size(11)).padding([4,6]).style(ui::quiet_button).on_press(Message::Bot(Action::NewGroup))].align_y(Alignment::Center)].spacing(6);
     if let Some(error)=&state.error {content=content.push(text(error).size(12).color(Color::from_rgb8(220,80,80)));}
     for bot in &state.remote_bots {
         let label=if bot.emoji.is_empty() {bot.display_name.clone()} else {format!("{} {}",bot.emoji,bot.display_name)};
         let selected=matches!(&app.chat.roster_audience,Some(mercury_library::RosterAudience::Bot{registration_id,..}) if registration_id==&bot.id);
         content=content.push(button(text(label).size(13)).padding([6,8]).width(Fill).style(move |theme,status|{let mut style=ui::quiet_button(theme,status);if selected {style.background=Some(Color{a:0.08,..p.accent}.into());}style}).on_press(Message::Bot(Action::Open(bot.id.clone()))));
     }
-    if !state.remote_groups.is_empty(){content=content.push(text("GROUP CHATS").size(11).font(ui::medium()).color(p.muted));}
+    if !state.remote_groups.is_empty(){content=content.push(text(tr("GROUP CHATS")).size(11).font(ui::medium()).color(p.muted));}
     for group in &state.remote_groups {
         let selected=matches!(&app.chat.roster_audience,Some(mercury_library::RosterAudience::Group{group_id}) if group_id==&group.id);
         content=content.push(row![button(text(&group.name).size(13)).padding([6,8]).width(Fill).style(move |theme,status|{let mut style=ui::quiet_button(theme,status);if selected {style.background=Some(Color{a:0.08,..p.accent}.into());}style}).on_press(Message::Bot(Action::OpenGroup(group.id.clone()))),
-            button(text("Edit").size(11)).padding([4,6]).style(ui::quiet_button).on_press(Message::Bot(Action::EditGroup(group.id.clone()))),
-            button(text("Delete").size(11)).padding([4,6]).style(ui::quiet_button).on_press(Message::Bot(Action::DeleteGroup(group.id.clone())))].align_y(Alignment::Center));
+            button(text(tr("Edit")).size(11)).padding([4,6]).style(ui::quiet_button).on_press(Message::Bot(Action::EditGroup(group.id.clone()))),
+            button(text(tr("Delete")).size(11)).padding([4,6]).style(ui::quiet_button).on_press(Message::Bot(Action::DeleteGroup(group.id.clone())))].align_y(Alignment::Center));
     }
-    if state.remote_bots.is_empty() && state.remote_groups.is_empty() && state.error.is_none() {content=content.push(text("No accessible bots or groups.").size(12).color(p.muted));}
+    if state.remote_bots.is_empty() && state.remote_groups.is_empty() && state.error.is_none() {content=content.push(text(tr("No accessible bots or groups.")).size(12).color(p.muted));}
     scrollable(container(content).padding([8,10])).height(Fill).into()
 }
 
@@ -431,18 +432,18 @@ fn remote_view(app:&Mercury)->Element<'_,Message> {
     let mut body=column![].spacing(14).max_width(720);
     if let Some(error)=&state.error {body=body.push(text(error).size(12).color(Color::from_rgb8(220,80,80)));}
     if let Some((name,members))=&state.group_form {
-        body=body.push(text(if state.remote_editing.is_some(){"Edit group"}else{"New group"}).size(20).font(ui::medium()))
-            .push(text_input("Group name",name).size(13).padding(8).on_input(|v|Message::Bot(Action::GroupName(v))))
-            .push(text("Bot members").size(12).font(ui::medium()));
+        body=body.push(text(if state.remote_editing.is_some(){tr("Edit group")}else{tr("New group")}).size(20).font(ui::medium()))
+            .push(text_input(tr("Group name"),name).size(13).padding(8).on_input(|v|Message::Bot(Action::GroupName(v))))
+            .push(text(tr("Bot members")).size(12).font(ui::medium()));
         for bot in &state.remote_bots {let id=bot.id.clone();body=body.push(iced::widget::checkbox(members.contains(&id)).label(bot.display_name.clone()).on_toggle(move |on|Message::Bot(Action::GroupMember(id.clone(),on))).text_size(13));}
-        body=body.push(row![button(text("Cancel").size(12)).style(ui::quiet_button).on_press(Message::Bot(Action::Cancel)),
-            button(text(if state.remote_busy {"Saving…"}else{"Save group"}).size(12)).padding([6,12]).on_press_maybe((!state.remote_busy&&!name.trim().is_empty()&&(2..=32).contains(&members.len())).then_some(Message::Bot(Action::SaveGroup)))].spacing(8));
+        body=body.push(row![button(text(tr("Cancel")).size(12)).style(ui::quiet_button).on_press(Message::Bot(Action::Cancel)),
+            button(text(if state.remote_busy {tr("Saving…")}else{tr("Save group")}).size(12)).padding([6,12]).on_press_maybe((!state.remote_busy&&!name.trim().is_empty()&&(2..=32).contains(&members.len())).then_some(Message::Bot(Action::SaveGroup)))].spacing(8));
     } else if let Some(id)=&state.deleting {
-        let name=state.remote_groups.iter().find(|g|&g.id==id).map(|g|g.name.as_str()).unwrap_or("group");
-        body=body.push(text(format!("Delete {name}?")).size(20).font(ui::medium()))
-            .push(row![button(text("Cancel").size(12)).style(ui::quiet_button).on_press(Message::Bot(Action::Cancel)),
-                button(text("Delete group").size(12)).padding([6,12]).on_press_maybe((!state.remote_busy).then_some(Message::Bot(Action::ConfirmDelete)))].spacing(8));
-    } else {body=body.push(text("Select a gateway bot or group from the roster.").size(13).color(p.muted));}
+        let name=state.remote_groups.iter().find(|g|&g.id==id).map(|g|g.name.as_str()).unwrap_or(tr("group"));
+        body=body.push(text(crate::tr_format!("Delete {name}?", "确定删除{name}吗？", "確定刪除{name}嗎？")).size(20).font(ui::medium()))
+            .push(row![button(text(tr("Cancel")).size(12)).style(ui::quiet_button).on_press(Message::Bot(Action::Cancel)),
+                button(text(tr("Delete group")).size(12)).padding([6,12]).on_press_maybe((!state.remote_busy).then_some(Message::Bot(Action::ConfirmDelete)))].spacing(8));
+    } else {body=body.push(text(tr("Select a gateway bot or group from the roster.")).size(13).color(p.muted));}
     scrollable(container(body).padding([28,40]).center_x(Fill)).height(Fill).into()
 }
 
@@ -476,11 +477,11 @@ pub(super) fn sidebar(app: &Mercury) -> Element<'_, Message> {
     let active = state.active(app).map(|b| b.name.clone());
     let tool = |glyph: &'static str, message: Message| button(ui::icon(glyph, 14, p.muted)).padding(4).style(ui::quiet_button).on_press(message);
     let header = row![
-        text("BOTS").size(11).font(ui::medium()).color(p.ink(0.55)),
+        text(tr("BOTS")).size(11).font(ui::medium()).color(p.ink(0.55)),
         Space::new().width(Fill),
         iced::widget::tooltip(tool(if state.toasts { "bell" } else { "bell-slash" }, Message::Bot(Action::Toasts)),
-            text(if state.toasts { "Bot activity notifications on" } else { "Bot activity notifications off" }).size(11), iced::widget::tooltip::Position::Bottom),
-        iced::widget::tooltip(tool("add", Message::Bot(Action::Menu)), text("New bot or group chat").size(11), iced::widget::tooltip::Position::Bottom),
+            text(if state.toasts { tr("Bot activity notifications on") } else { tr("Bot activity notifications off") }).size(11), iced::widget::tooltip::Position::Bottom),
+        iced::widget::tooltip(tool("add", Message::Bot(Action::Menu)), text(tr("New bot or group chat")).size(11), iced::widget::tooltip::Position::Bottom),
     ].spacing(2).align_y(Alignment::Center).padding(iced::Padding { top: 10.0, right: 10.0, bottom: 6.0, left: 10.0 });
     let mut col = column![header];
     if let Some(bot) = state.active(app) && let Some(home) = app.library.as_ref().and_then(|l| l.bot_profile(&bot.name).ok()) {
@@ -490,23 +491,23 @@ pub(super) fn sidebar(app: &Mercury) -> Element<'_, Message> {
         let item = |glyph: &'static str, label: &'static str, message: Option<Message>| button(row![ui::icon(glyph, 13, p.muted), text(label).size(12)].spacing(8).align_y(Alignment::Center))
             .padding([6, 8]).width(Fill).style(ui::quiet_button).on_press_maybe(message);
         col = col.push(container(column![
-            item("hubot", "New bot", Some(Message::Bot(Action::New))),
-            item("organization", "New group chat", (state.bots.len() >= 2).then_some(Message::Bot(Action::NewGroup))),
+            item("hubot", tr("New bot"), Some(Message::Bot(Action::New))),
+            item("organization", tr("New group chat"), (state.bots.len() >= 2).then_some(Message::Bot(Action::NewGroup))),
             rule::horizontal(1),
-            item("new-folder", "New section", Some(Message::Bot(Action::NewSection(None)))),
+            item("new-folder", tr("New section"), Some(Message::Bot(Action::NewSection(None)))),
         ].spacing(1)).padding(4).width(Fill).style(move |_| ui::panel(p.card, 6.0, Some(p.border))));
     }
     if state.bots.is_empty() && state.groups.is_empty() {
-        col = col.push(container(column![ui::icon("hubot", 22, p.ink(0.4)), text("No bots yet").size(13).font(ui::medium()),
-            text("Create your first bot.").size(12).color(p.muted)].spacing(6).align_x(Alignment::Center)).center_x(Fill).center_y(Fill).height(Fill));
+        col = col.push(container(column![ui::icon("hubot", 22, p.ink(0.4)), text(tr("No bots yet")).size(13).font(ui::medium()),
+            text(tr("Create your first bot.")).size(12).color(p.muted)].spacing(6).align_x(Alignment::Center)).center_x(Fill).center_y(Fill).height(Fill));
         return col.into();
     }
     if let Some(dialog) = &state.dialog {
         col = col.push(container(column![
-            text(if dialog.renaming.is_some() { "Rename section" } else { "New section" }).size(12).font(ui::medium()),
-            text_input("e.g. Clients", &dialog.name).size(13).padding([6, 8]).on_input(|v| Message::Bot(Action::SectionName(v))).on_submit(Message::Bot(Action::SaveSection)),
-            row![Space::new().width(Fill), button(text("Cancel").size(12)).padding([4, 10]).style(ui::quiet_button).on_press(Message::Bot(Action::Cancel)),
-                button(text(if dialog.renaming.is_some() { "Rename" } else { "Create" }).size(12)).padding([4, 10]).on_press_maybe((!dialog.name.trim().is_empty()).then_some(Message::Bot(Action::SaveSection)))].spacing(6),
+            text(if dialog.renaming.is_some() { tr("Rename section") } else { tr("New section") }).size(12).font(ui::medium()),
+            text_input(tr("e.g. Clients"), &dialog.name).size(13).padding([6, 8]).on_input(|v| Message::Bot(Action::SectionName(v))).on_submit(Message::Bot(Action::SaveSection)),
+            row![Space::new().width(Fill), button(text(tr("Cancel")).size(12)).padding([4, 10]).style(ui::quiet_button).on_press(Message::Bot(Action::Cancel)),
+                button(text(if dialog.renaming.is_some() { tr("Rename") } else { tr("Create") }).size(12)).padding([4, 10]).on_press_maybe((!dialog.name.trim().is_empty()).then_some(Message::Bot(Action::SaveSection)))].spacing(6),
         ].spacing(8)).padding(8).style(move |_| ui::panel(p.card, 6.0, Some(p.border))));
     }
     let section_of = |bot: &Bot| state.assigned.get(&bot.name).filter(|id| state.sections.iter().any(|s| &s.id == *id)).cloned();
@@ -515,18 +516,18 @@ pub(super) fn sidebar(app: &Mercury) -> Element<'_, Message> {
     let mut list = column![].spacing(1);
     for (section, bots) in groups {
         if !state.sections.is_empty() {
-            let label = section.map_or("Unassigned".to_owned(), |s| s.name.clone());
+            let label = section.map_or(tr("Unassigned").to_owned(), |s| s.name.clone());
             let mut head = row![text(label.to_uppercase()).size(11).font(ui::medium()).color(p.ink(0.55)), Space::new().width(Fill)].align_y(Alignment::Center);
             if let Some(section) = section { head = head.push(button(ui::icon("ellipsis", 12, p.muted)).padding(2).style(ui::quiet_button).on_press(Message::Bot(Action::SectionMenu(section.id.clone())))); }
             list = list.push(container(head).padding(iced::Padding { top: 10.0, right: 4.0, bottom: 4.0, left: 8.0 }));
             if let Some(section) = section && state.section_menu.as_deref() == Some(section.id.as_str()) {
                 let id = section.id.clone();
                 let item = |label: &'static str, message: Message| button(text(label).size(12)).padding([5, 8]).width(Fill).style(ui::quiet_button).on_press(message);
-                list = list.push(container(column![item("Rename…", Message::Bot(Action::RenameSection(id.clone()))), item("Move up", Message::Bot(Action::MoveSection(id.clone(), -1))),
-                    item("Move down", Message::Bot(Action::MoveSection(id.clone(), 1))), item("Delete section", Message::Bot(Action::DeleteSection(id)))].spacing(1))
+                list = list.push(container(column![item(tr("Rename…"), Message::Bot(Action::RenameSection(id.clone()))), item(tr("Move up"), Message::Bot(Action::MoveSection(id.clone(), -1))),
+                    item(tr("Move down"), Message::Bot(Action::MoveSection(id.clone(), 1))), item(tr("Delete section"), Message::Bot(Action::DeleteSection(id)))].spacing(1))
                     .padding(4).style(move |_| ui::panel(p.card, 6.0, Some(p.border))));
             }
-            if section.is_some() && bots.is_empty() { list = list.push(container(text("Right-click a bot to move it here").size(11).color(p.muted)).padding([2, 8])); }
+            if section.is_some() && bots.is_empty() { list = list.push(container(text(tr("Right-click a bot to move it here")).size(11).color(p.muted)).padding([2, 8])); }
         }
         for bot in bots {
         let selected = active.as_deref() == Some(bot.name.as_str()) && app.screen == Screen::Chat;
@@ -539,18 +540,18 @@ pub(super) fn sidebar(app: &Mercury) -> Element<'_, Message> {
         if state.row_menu.as_deref() == Some(bot.name.as_str()) {
             let name = bot.name.clone();
             let item = |label: String, message: Message| button(text(label).size(12)).padding([5, 8]).width(Fill).style(ui::quiet_button).on_press(message);
-            let mut menu = column![item("Edit…".into(), Message::Bot(Action::Edit(name.clone())))].spacing(1);
-            menu = menu.push(container(text("Move to section").size(11).color(p.muted)).padding([4, 8]));
+            let mut menu = column![item(tr("Edit…").into(), Message::Bot(Action::Edit(name.clone())))].spacing(1);
+            menu = menu.push(container(text(tr("Move to section")).size(11).color(p.muted)).padding([4, 8]));
             for section in &state.sections { menu = menu.push(item(format!("  {}", section.name), Message::Bot(Action::MoveTo(name.clone(), Some(section.id.clone()))))); }
-            menu = menu.push(item("  New section…".into(), Message::Bot(Action::NewSection(Some(name.clone())))));
-            if section_of(bot).is_some() { menu = menu.push(item("Remove from section".into(), Message::Bot(Action::MoveTo(name.clone(), None)))); }
-            menu = menu.push(rule::horizontal(1)).push(item("Delete…".into(), Message::Bot(Action::Delete(name))));
+            menu = menu.push(item(tr("  New section…").into(), Message::Bot(Action::NewSection(Some(name.clone())))));
+            if section_of(bot).is_some() { menu = menu.push(item(tr("Remove from section").into(), Message::Bot(Action::MoveTo(name.clone(), None)))); }
+            menu = menu.push(rule::horizontal(1)).push(item(tr("Delete…").into(), Message::Bot(Action::Delete(name))));
             list = list.push(container(menu).padding(4).style(move |_| ui::panel(p.card, 6.0, Some(p.border))));
         }
         }
     }
     if !state.groups.is_empty() {
-        list = list.push(container(text("GROUP CHATS").size(11).font(ui::medium()).color(p.ink(0.55))).padding(iced::Padding { top: 12.0, right: 4.0, bottom: 4.0, left: 8.0 }));
+        list = list.push(container(text(tr("GROUP CHATS")).size(11).font(ui::medium()).color(p.ink(0.55))).padding(iced::Padding { top: 12.0, right: 4.0, bottom: 4.0, left: 8.0 }));
         let open = app.current.as_ref().and_then(|c| c.bot.clone());
         for group in &state.groups {
             let selected = open.as_deref() == Some(format!("group:{}", group.id).as_str()) && app.screen == Screen::Chat;
@@ -579,60 +580,60 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
         body = body.push(app.banner_view(banner));
     }
     if let Some((name, members)) = &state.group_form {
-        body = body.push(text("New group chat").size(22).font(ui::medium()))
-            .push(column![text("Name").size(12).font(ui::medium()), text_input("Research team", name).on_input(|v| Message::Bot(Action::GroupName(v))).size(13).padding(8)].spacing(6))
-            .push(text("Members · each one replies in turn, in its own voice").size(12).font(ui::medium()));
+        body = body.push(text(tr("New group chat")).size(22).font(ui::medium()))
+            .push(column![text(tr("Name")).size(12).font(ui::medium()), text_input(tr("Research team"), name).on_input(|v| Message::Bot(Action::GroupName(v))).size(13).padding(8)].spacing(6))
+            .push(text(tr("Members · each one replies in turn, in its own voice")).size(12).font(ui::medium()));
         for bot in &state.bots {
             let on = members.contains(&bot.name); let id = bot.name.clone();
             body = body.push(iced::widget::checkbox(on).label(bot.display_name.clone()).on_toggle(move |v| Message::Bot(Action::GroupMember(id.clone(), v))).text_size(13));
         }
-        body = body.push(row![Space::new().width(Fill), button(text("Cancel").size(13)).padding([7, 14]).style(ui::quiet_button).on_press(Message::Bot(Action::Cancel)),
-            button(text("Create group chat").size(13)).padding([7, 14]).on_press_maybe((!name.trim().is_empty() && members.len() >= 2).then_some(Message::Bot(Action::SaveGroup)))].spacing(8));
+        body = body.push(row![Space::new().width(Fill), button(text(tr("Cancel")).size(13)).padding([7, 14]).style(ui::quiet_button).on_press(Message::Bot(Action::Cancel)),
+            button(text(tr("Create group chat")).size(13)).padding([7, 14]).on_press_maybe((!name.trim().is_empty() && members.len() >= 2).then_some(Message::Bot(Action::SaveGroup)))].spacing(8));
         return scrollable(container(body).padding([28, 40]).center_x(Fill)).height(Fill).into();
     }
     if let Some(form) = &state.form {
-        let title = if form.editing.is_some() { "Edit bot" } else { "New bot" };
+        let title = if form.editing.is_some() { tr("Edit bot") } else { tr("New bot") };
         let field = |label: &'static str, hint: &'static str| column![text(label).size(12).font(ui::medium()), text(hint).size(11).color(p.muted)].spacing(2);
         let can_save = !form.name.trim().is_empty();
-        let mut actions = row![Space::new().width(Fill), button(text("Cancel").size(13)).padding([7, 14]).style(ui::quiet_button).on_press(Message::Bot(Action::Cancel))].spacing(8);
+        let mut actions = row![Space::new().width(Fill), button(text(tr("Cancel")).size(13)).padding([7, 14]).style(ui::quiet_button).on_press(Message::Bot(Action::Cancel))].spacing(8);
         if form.editing.is_some() {
-            actions = actions.push(button(text("Save and refresh current chat").size(13)).padding([7, 14]).style(ui::quiet_button)
+            actions = actions.push(button(text(tr("Save and refresh current chat")).size(13)).padding([7, 14]).style(ui::quiet_button)
                 .on_press_maybe(form.refresh_profile(app).map(|_| Message::Bot(Action::SaveAndRefresh))));
         }
-        actions = actions.push(button(text(if form.editing.is_some() { "Save" } else { "Create bot" }).size(13)).padding([7, 14]).on_press_maybe(can_save.then_some(Message::Bot(Action::Save))));
+        actions = actions.push(button(text(if form.editing.is_some() { tr("Save") } else { tr("Create bot") }).size(13)).padding([7, 14]).on_press_maybe(can_save.then_some(Message::Bot(Action::Save))));
         body = body.push(text(title).size(22).font(ui::medium()))
             .push(row![
-                column![field("Icon", "An emoji."), text_input("🤖", &form.emoji).on_input(|v| Message::Bot(Action::Emoji(v))).size(16).padding(8).width(70)].spacing(6),
-                column![field("Name", "How you and other agents address it."), text_input("Research Helper", &form.name).on_input(|v| Message::Bot(Action::Name(v))).size(13).padding(8)].spacing(6).width(Fill),
+                column![field(tr("Icon"), tr("An emoji.")), text_input("🤖", &form.emoji).on_input(|v| Message::Bot(Action::Emoji(v))).size(16).padding(8).width(70)].spacing(6),
+                column![field(tr("Name"), tr("How you and other agents address it.")), text_input(tr("Research Helper"), &form.name).on_input(|v| Message::Bot(Action::Name(v))).size(13).padding(8)].spacing(6).width(Fill),
             ].spacing(14))
-            .push(column![field("Description", "One line shown in the roster."), text_input("Finds and summarizes papers", &form.description).on_input(|v| Message::Bot(Action::Description(v))).size(13).padding(8)].spacing(6))
-            .push(column![field(if form.editing.is_some() { "SOUL.md" } else { "Instructions" }, "Its personality and how it should work. Saved to the bot's SOUL.md."),
+            .push(column![field(tr("Description"), tr("One line shown in the roster.")), text_input(tr("Finds and summarizes papers"), &form.description).on_input(|v| Message::Bot(Action::Description(v))).size(13).padding(8)].spacing(6))
+            .push(column![field(if form.editing.is_some() { "SOUL.md" } else { tr("Instructions") }, tr("Its personality and how it should work. Saved to the bot's SOUL.md.")),
                 text_editor(&form.soul).on_action(|a| Message::Bot(Action::Soul(a))).height(200).size(13).padding(10)].spacing(6))
-            .push(text(super::profiles::INSTRUCTION_SAVE_HINT).size(12).color(p.muted))
+            .push(text(tr(super::profiles::INSTRUCTION_SAVE_HINT)).size(12).color(p.muted))
             .push(actions);
         return scrollable(container(body).padding([28, 40]).center_x(Fill)).height(Fill).into();
     }
     if let Some(name) = &state.deleting {
         let label = state.bots.iter().find(|b| &b.name == name).map_or(name.clone(), |b| b.display_name.clone());
         let (description, action) = if name.starts_with("group:") {
-            ("Its conversation moves to Archived sessions.", "Delete group")
+            (tr("Its conversation moves to Archived sessions."), tr("Delete group"))
         } else {
-            ("Its chat moves to Archived sessions. Mercury deletes the profile files only when it can verify this bot owns them.", "Delete bot")
+            (tr("Its chat moves to Archived sessions. Mercury deletes the profile files only when it can verify this bot owns them."), tr("Delete bot"))
         };
-        body = body.push(text(format!("Delete {label}?")).size(20).font(ui::medium()))
+        body = body.push(text(crate::tr_format!("Delete {label}?", "确定删除{label}吗？", "確定刪除{label}嗎？")).size(20).font(ui::medium()))
             .push(text(description).size(13).color(p.muted))
-            .push(row![button(text("Cancel").size(13)).padding([7, 14]).style(ui::quiet_button).on_press(Message::Bot(Action::Cancel)),
+            .push(row![button(text(tr("Cancel")).size(13)).padding([7, 14]).style(ui::quiet_button).on_press(Message::Bot(Action::Cancel)),
                 button(text(action).size(13)).padding([7, 14]).on_press(Message::Bot(Action::ConfirmDelete))].spacing(8));
         return container(body).padding([28, 40]).center_x(Fill).into();
     }
-    body = body.push(row![column![text("Bots").size(40).font(crate::appearance::DISPLAY_FONT).line_height(1.1),
-            text("Named agents with their own personality, memory and settings. Each bot keeps one ongoing chat.").size(13).color(p.muted)].spacing(4).width(Fill),
-        button(row![ui::icon("add", 13, Color::WHITE), text("New bot").size(13).color(Color::WHITE)].spacing(6).align_y(Alignment::Center)).padding([7, 14])
+    body = body.push(row![column![text(tr("Bots")).size(40).font(crate::appearance::DISPLAY_FONT).line_height(1.1),
+            text(tr("Named agents with their own personality, memory and settings. Each bot keeps one ongoing chat.")).size(13).color(p.muted)].spacing(4).width(Fill),
+        button(row![ui::icon("add", 13, Color::WHITE), text(tr("New bot")).size(13).color(Color::WHITE)].spacing(6).align_y(Alignment::Center)).padding([7, 14])
             .on_press(Message::Bot(Action::New)).style(move |_, s| button::Style { background: Some(Color { a: if s == button::Status::Hovered { 0.85 } else { 1.0 }, ..p.accent }.into()),
                 text_color: Color::WHITE, border: Border { radius: 6.0.into(), ..Default::default() }, ..Default::default() })].align_y(Alignment::Center));
     if state.bots.is_empty() {
-        body = body.push(container(column![ui::icon("robot", 28, p.muted), text("No bots yet").size(15).font(ui::medium()),
-            text("Create a bot to give an agent a name, a personality and a chat of its own.").size(13).color(p.muted)].spacing(8).align_x(Alignment::Center))
+        body = body.push(container(column![ui::icon("robot", 28, p.muted), text(tr("No bots yet")).size(15).font(ui::medium()),
+            text(tr("Create a bot to give an agent a name, a personality and a chat of its own.")).size(13).color(p.muted)].spacing(8).align_x(Alignment::Center))
             .padding(40).center_x(Fill).style(move |_| ui::panel(p.card, 10.0, Some(p.border))));
     }
     for chunk in state.bots.chunks(2) {
@@ -640,11 +641,11 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
         for bot in chunk {
             let card = column![
                 row![avatar(bot, 36, p), column![text(bot.display_name.clone()).size(15).font(ui::medium()), text(format!("@{}", bot.name)).size(11).color(p.muted)].spacing(2)].spacing(10).align_y(Alignment::Center),
-                text(if bot.description.is_empty() { "No description".to_owned() } else { bot.description.clone() }).size(12).color(p.muted),
+                text(if bot.description.is_empty() { tr("No description").to_owned() } else { bot.description.clone() }).size(12).color(p.muted),
                 rule::horizontal(1),
-                row![button(text("Chat").size(12)).padding([4, 12]).on_press(Message::Bot(Action::Open(bot.name.clone()))), Space::new().width(Fill),
-                    button(text("Edit").size(12)).padding([4, 10]).style(ui::quiet_button).on_press(Message::Bot(Action::Edit(bot.name.clone()))),
-                    button(text("Delete").size(12)).padding([4, 10]).style(ui::quiet_button).on_press(Message::Bot(Action::Delete(bot.name.clone())))].spacing(4).align_y(Alignment::Center),
+                row![button(text(tr("Chat")).size(12)).padding([4, 12]).on_press(Message::Bot(Action::Open(bot.name.clone()))), Space::new().width(Fill),
+                    button(text(tr("Edit")).size(12)).padding([4, 10]).style(ui::quiet_button).on_press(Message::Bot(Action::Edit(bot.name.clone()))),
+                    button(text(tr("Delete")).size(12)).padding([4, 10]).style(ui::quiet_button).on_press(Message::Bot(Action::Delete(bot.name.clone())))].spacing(4).align_y(Alignment::Center),
             ].spacing(10);
             line = line.push(container(card).padding(14).width(Fill).style(move |_| ui::panel(p.card, 10.0, Some(p.border))));
         }

@@ -176,10 +176,10 @@ impl Library {
         })
     }
 
-    fn matching_sessions<'a>(&self, catalog: &'a Catalog, query: &SessionQuery) -> Result<Vec<&'a SessionRecord>> {
+    pub(super) fn matching_sessions<'a>(&self, catalog: &'a Catalog, query: &'a SessionQuery) -> Result<impl Iterator<Item = &'a SessionRecord>> {
         if let Some(id) = &query.project_id { ensure_project(catalog, id)?; }
         let search = query.search.trim().to_lowercase();
-        Ok(catalog.sessions.iter().filter(|session| {
+        Ok(catalog.sessions.iter().filter(move |session| {
             if query.project_id.as_deref().is_some_and(|id| session.project_id.as_deref() != Some(id)) { return false; }
             if matches!(query.archive, ArchiveFilter::Active) && session.archived { return false; }
             if matches!(query.archive, ArchiveFilter::Archived) && !session.archived { return false; }
@@ -188,18 +188,11 @@ impl Library {
             if query.hide_empty && session.last_active.is_none() && matches!(session.source, SessionSource::Native) { return false; }
             search.is_empty() || session.title.to_lowercase().contains(&search) || session.id.to_lowercase().contains(&search)
                 || matches!(&session.source, SessionSource::Upstream {session_id,..} if session_id.to_lowercase().contains(&search))
-        }).collect())
+        }))
     }
 
     pub fn list_sessions(&self, query: &SessionQuery) -> Result<Vec<SessionSummary>> {
-        self.with_catalog(false, |catalog| {
-            let pin_order: HashMap<_, _> = catalog.pinned_order.iter().enumerate().map(|(index,id)|(id.as_str(),index)).collect();
-            let mut sessions: Vec<_> = self.matching_sessions(catalog, query)?.into_iter().map(|session| self.summary(session)).collect();
-            sessions.sort_by(|a,b| b.pinned.cmp(&a.pinned)
-                .then_with(|| if a.pinned && b.pinned { pin_order.get(a.id.as_str()).copied().unwrap_or(usize::MAX).cmp(&pin_order.get(b.id.as_str()).copied().unwrap_or(usize::MAX)) } else { std::cmp::Ordering::Equal })
-                .then_with(|| b.recency().cmp(a.recency())).then_with(|| b.created_at.cmp(&a.created_at)).then_with(|| a.id.cmp(&b.id)));
-            Ok(sessions)
-        })
+        self.catalog_snapshot()?.list_sessions(query)
     }
 
     /// Search only catalog-visible sessions while the catalog lock prevents scope changes.
@@ -208,7 +201,7 @@ impl Library {
             if filter.project_id.as_ref().is_some_and(|id| ensure_project(catalog, id).is_err()) {
                 return Err(UnknownSearchProject.into());
             }
-            let mut sessions = self.matching_sessions(catalog, filter)?;
+            let mut sessions: Vec<_> = self.matching_sessions(catalog, filter)?.collect();
             fn recency(session: &SessionRecord) -> &str {
                 session.last_active.as_deref().unwrap_or(&session.created_at).max(&session.created_at)
             }
@@ -303,7 +296,7 @@ impl Library {
     pub fn rebuild_history_search(&self) -> Result<usize> {
         self.with_catalog(false, |catalog| {
             let filter = SessionQuery { archive: ArchiveFilter::All, ..Default::default() };
-            let ids = self.matching_sessions(catalog, &filter)?.into_iter().map(|session| session.id.clone()).collect::<Vec<_>>();
+            let ids = self.matching_sessions(catalog, &filter)?.map(|session| session.id.clone()).collect::<Vec<_>>();
             mercury_engine::history_search::rebuild(self.root(), &ids)
         })
     }

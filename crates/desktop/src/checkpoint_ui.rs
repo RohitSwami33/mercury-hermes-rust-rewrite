@@ -1,4 +1,5 @@
 //! Manual rollback surface attached to stock Settings → Safety.
+use crate::i18n::tr;
 use super::{Mercury, Message, ui};
 use crate::appearance::text;
 use mercury_engine::{
@@ -33,7 +34,7 @@ fn store(app: &Mercury) -> Result<Store, String> {
     let root = app
         .library
         .as_ref()
-        .ok_or("Open a local profile first")?
+        .ok_or(tr("Open a local profile first"))?
         .root();
     let settings = ProfileSettings::load(root).map_err(|error| error.to_string())?;
     Store::open(root, settings.checkpoint_max_snapshots).map_err(|error| format!("{error:#}"))
@@ -150,8 +151,8 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             app.checkpoints.plan = None;
             match result {
                 Ok(summary) => {
-                    app.checkpoints.feedback = Some(Ok(format!(
-                        "Restored {}. A pre-rollback checkpoint was saved.",
+                    app.checkpoints.feedback = Some(Ok(crate::tr_format!(
+                        "Restored {}. A pre-rollback checkpoint was saved.", "已恢复 {}。已保存回滚前的检查点。", "已還原 {}。已儲存回覆前的檢查點。",
                         summary.path.display()
                     )));
                     return update(app, Action::Refresh);
@@ -166,8 +167,8 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
 pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark);
     let state = &app.checkpoints;
-    let mut body=column![row![text("Filesystem checkpoints").size(14).width(Fill),button(text(if state.busy{"Loading..."}else{"Refresh checkpoints"}).size(11)).on_press_maybe((!state.busy).then_some(Message::Checkpoint(Action::Refresh))).style(button::text)].spacing(10).align_y(Alignment::Center),
-        text("Snapshots cover approved native file writes when checkpoints are enabled. Restore refuses files changed after the saved write. Your project's Git repository is unchanged.").size(11).color(p.muted)].spacing(10).width(Fill);
+    let mut body=column![row![text(tr("Filesystem checkpoints")).size(14).width(Fill),button(text(if state.busy{tr("Loading...")}else{tr("Refresh checkpoints")}).size(11)).on_press_maybe((!state.busy).then_some(Message::Checkpoint(Action::Refresh))).style(button::text)].spacing(10).align_y(Alignment::Center),
+        text(tr("Snapshots cover approved native file writes when checkpoints are enabled. Restore refuses files changed after the saved write. Your project's Git repository is unchanged.")).size(11).color(p.muted)].spacing(10).width(Fill);
     if let Some(feedback) = &state.feedback {
         body = body.push(
             text(match feedback {
@@ -187,11 +188,11 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     }
     if let Some(plan) = &state.plan {
         body = body
-            .push(text("Restore to this checkpoint?").size(14))
+            .push(text(tr("Restore to this checkpoint?")).size(14))
             .push(text(&plan.description).size(12))
             .push(
-                text(format!(
-                    "Workspace: {}\nFile: {}",
+                text(crate::tr_format!(
+                    "Workspace: {}\nFile: {}", "工作区：{}\n文件：{}", "工作區：{}\n檔案：{}",
                     plan.workspace.display(),
                     plan.path.display()
                 ))
@@ -202,12 +203,12 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
             .push(
                 row![
                     Space::new().width(Fill),
-                    button(text("Cancel").size(12))
+                    button(text(tr("Cancel")).size(12))
                         .on_press_maybe(
                             (!state.busy).then_some(Message::Checkpoint(Action::Cancel))
                         )
                         .style(button::text),
-                    button(text("Restore checkpoint").size(12))
+                    button(text(tr("Restore checkpoint")).size(12))
                         .on_press_maybe(
                             (!state.busy).then_some(Message::Checkpoint(Action::Confirm))
                         )
@@ -217,7 +218,7 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
             );
     } else if state.records.is_empty() {
         body = body.push(
-            text("No filesystem checkpoints yet.")
+            text(tr("No filesystem checkpoints yet."))
                 .size(12)
                 .color(p.muted),
         );
@@ -225,11 +226,11 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
         let mut records = column![].spacing(6);
         for record in &state.records {
             let action: Element<'_, Message> = if record.restored {
-                text("Restored").size(11).color(p.muted).into()
+                text(tr("Restored")).size(11).color(p.muted).into()
             } else if !record.ready {
-                text("Write not completed").size(11).color(p.muted).into()
+                text(tr("Write not completed")).size(11).color(p.muted).into()
             } else {
-                button(text("Review restore").size(11))
+                button(text(tr("Review restore")).size(11))
                     .on_press_maybe(
                         (!state.busy)
                             .then(|| Message::Checkpoint(Action::Review(record.id.clone()))),
@@ -241,8 +242,8 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
                 row![
                     column![
                         text(record.path.to_string_lossy().into_owned()).size(12),
-                        text(format!(
-                            "{} · {} · {} → {} bytes",
+                        text(crate::tr_format!(
+                            "{} · {} · {} → {} bytes", "{} · {} · {} → {} 字节", "{} · {} · {} → {} 位元組",
                             record.created_at,
                             record.label,
                             record.before_bytes,

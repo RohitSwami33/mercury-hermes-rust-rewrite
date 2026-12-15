@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::json;
+use std::{fs, io::Write};
 
 fn record(turn: usize, input: u64, cache_read: u64) -> Record {
     Record {
@@ -127,9 +128,17 @@ fn a_new_request_replaces_only_the_incomplete_tail_even_inside_a_utf8_character(
         .append(true)
         .open(&ledger)
         .unwrap()
-        .write_all(b"{\"turn\":1")
+        .write_all(&[0xc3; 20_000])
         .unwrap();
     append(dir.path(), &next).unwrap();
+    // A reader ignores partial records. Inspect the bytes as well so a
+    // shorter replacement cannot leave a hidden tail on disk.
+    let expected = format!(
+        "{}\n{}\n",
+        serde_json::to_string(&first).unwrap(),
+        serde_json::to_string(&next).unwrap()
+    );
+    assert_eq!(fs::read(&ledger).unwrap(), expected.as_bytes());
     assert_eq!(read(dir.path()).unwrap(), [first, next]);
 }
 
@@ -182,4 +191,158 @@ fn a_ledger_that_cannot_be_read_is_an_error_not_an_empty_history() {
             .to_string()
             .contains("Could not read token usage")
     );
+}
+
+#[test]
+fn summaries_stream_once_and_apply_local_appends_without_redecoding_the_ledger() {
+    use crate::prompt_cache::Tier;
+    let dir = tempfile::tempdir().unwrap();
+    let mut history = Vec::new();
+    let path = dir.path().join(LEDGER);
+    let mut file = fs::File::create(&path).unwrap();
+    for i in 0..4000 {
+        let mut row = record(i, 300, 70);
+        if i == 100 {
+            row.cache_ttl = Some(Tier::OneHour);
+        }
+        serde_json::to_writer(&mut file, &row).unwrap();
+        file.write_all(b"\n").unwrap();
+        history.push(row);
+    }
+    drop(file);
+    let decoded = || ledger::DECODED.with(|c| c.get());
+    let start = decoded();
+    let first = summary(dir.path()).unwrap();
+    assert_eq!(first.total, total(&history));
+    assert_eq!(decoded() - start, history.len());
+    assert_eq!(first.latest_mark, Some(Tier::OneHour));
+    assert!(first.used_hour);
+    let mut next = record(4000, 40, 60);
+    next.cache_ttl = Some(Tier::FiveMinutes);
+    append(dir.path(), &next).unwrap();
+    history.push(next);
+    append(dir.path(), &record(4001, 30, 70)).unwrap();
+    history.push(record(4001, 30, 70));
+    let now = summary(dir.path()).unwrap();
+    assert_eq!(now.total, total(&history));
+    assert_eq!(now.last_at_ms, Some(5001));
+    assert_eq!(now.latest_mark, Some(Tier::FiveMinutes));
+    assert_eq!(Tier::from_summary("auto", false, &now, 5100), Tier::OneHour);
+    assert_eq!(summary(dir.path()).unwrap(), now);
+    // A platform without stable file stamps can always use the streaming fallback.
+    #[cfg(unix)]
+    assert_eq!(decoded() - start, 4000);
+    assert_eq!(read(dir.path()).unwrap(), history);
+}
+
+#[test]
+fn a_second_writer_replacement_torn_tail_and_corruption_never_reuse_stale_totals() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(LEDGER);
+    let first = record(0, 12, 4);
+    append(dir.path(), &first).unwrap();
+    assert_eq!(summary(dir.path()).unwrap().total.input, 12);
+    let second = record(1, 15, 9);
+    let mut other = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    writeln!(other, "{}", serde_json::to_string(&second).unwrap()).unwrap();
+    other.write_all(&vec![0xC3; 20000]).unwrap();
+    drop(other);
+    assert_eq!(summary(dir.path()).unwrap().total.input, 27);
+    append(dir.path(), &record(2, 2, 3)).unwrap();
+    assert_eq!(summary(dir.path()).unwrap().total.input, 29);
+    assert_eq!(read(dir.path()).unwrap().len(), 3);
+    fs::write(&path, b"bad row\n").unwrap();
+    assert!(summary(dir.path()).is_err());
+    fs::write(&path, b"").unwrap();
+    assert_eq!(summary(dir.path()).unwrap(), Summary::default());
+    append(dir.path(), &first).unwrap();
+    let replacement = dir.path().join("replacement");
+    fs::write(
+        &replacement,
+        format!("{}\n", serde_json::to_string(&second).unwrap()),
+    )
+    .unwrap();
+    assert_eq!(
+        fs::metadata(&replacement).unwrap().len(),
+        fs::metadata(&path).unwrap().len()
+    );
+    // Reproduce filesystems where a fast replacement has identical timestamps.
+    let original = fs::metadata(&path).unwrap();
+    let times = fs::FileTimes::new().set_modified(original.modified().unwrap());
+    #[cfg(windows)]
+    let times = {
+        use std::os::windows::fs::FileTimesExt;
+        times.set_created(original.created().unwrap())
+    };
+    fs::File::options()
+        .write(true)
+        .open(&replacement)
+        .unwrap()
+        .set_times(times)
+        .unwrap();
+    fs::rename(replacement, &path).unwrap();
+    assert_eq!(summary(dir.path()).unwrap().total, second.usage);
+    fs::remove_file(&path).unwrap();
+    assert_eq!(summary(dir.path()).unwrap(), Summary::default());
+}
+
+#[test]
+fn concurrent_profiles_keep_independent_usage_without_lost_appends() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    std::thread::scope(|scope| {
+        for (dir, tokens) in [(a.path(), 2), (b.path(), 9), (a.path(), 3)] {
+            scope.spawn(move || {
+                for i in 0..36 {
+                    append(dir, &record(i, tokens, i as u64)).unwrap();
+                    assert!(summary(dir).unwrap().total.input >= tokens);
+                }
+            });
+        }
+    });
+    assert_eq!(summary(a.path()).unwrap().total.input, 180);
+    assert_eq!(summary(b.path()).unwrap().total.input, 324);
+    assert_eq!(
+        summary(a.path()).unwrap().total,
+        total(&read(a.path()).unwrap())
+    );
+}
+
+#[test]
+fn rewriting_the_last_timestamp_in_place_invalidates_idle_time_at_the_same_file_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut row = record(1, 73, 0);
+    row.at_ms = 1_777_777_777_777;
+    append(dir.path(), &row).unwrap();
+    assert_eq!(summary(dir.path()).unwrap().last_at_ms, Some(row.at_ms));
+    let path = dir.path().join(LEDGER);
+    let previous = fs::metadata(&path).unwrap();
+    row.at_ms -= 600_000;
+    let mut file = fs::File::create(&path).unwrap();
+    writeln!(&mut file, "{}", serde_json::to_string(&row).unwrap()).unwrap();
+    assert_eq!(file.metadata().unwrap().len(), previous.len());
+    file.set_modified(previous.modified().unwrap()).unwrap();
+    drop(file);
+    assert_eq!(summary(dir.path()).unwrap().last_at_ms, Some(row.at_ms));
+}
+
+#[test]
+fn editing_the_prefix_with_the_original_timestamp_invalidates_totals_before_append() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(LEDGER);
+    for turn in 0..80 {
+        append(dir.path(), &record(turn, 1, 0)).unwrap();
+    }
+    assert_eq!(summary(dir.path()).unwrap().total.input, 80);
+    let original = fs::metadata(&path).unwrap();
+    let first = serde_json::to_string(&record(0, 7, 0)).unwrap();
+    assert!(original.len() > first.len() as u64 + 4096);
+    let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    writeln!(file, "{first}").unwrap();
+    file.set_modified(original.modified().unwrap()).unwrap();
+    drop(file);
+    assert_eq!(summary(dir.path()).unwrap().total.input, 86);
+    append(dir.path(), &record(80, 3, 0)).unwrap();
+    assert_eq!(summary(dir.path()).unwrap().total.input, 89);
+    assert_eq!(read(dir.path()).unwrap()[0].usage.input, 7);
 }
