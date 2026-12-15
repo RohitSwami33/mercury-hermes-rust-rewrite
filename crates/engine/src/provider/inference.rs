@@ -81,7 +81,7 @@ impl Provider {
                 body["text"] = json!({"format":{"type":"json_schema", "name":name,
                     "strict":true, "schema":schema}});
                 let mut content = String::new();
-                let (output, _) = self.request_stream(&mut body, None, false, Some(INFERENCE_TIMEOUT), |delta| {
+                let (output, _) = self.request_stream(&mut body, None, false, Some(INFERENCE_TIMEOUT), false, |delta| {
                     content.push_str(delta);
                     Ok(())
                 }).await?;
@@ -221,7 +221,7 @@ impl Provider {
                 }
                 Protocol::Responses => {
                     let mut text = String::new();
-                    let (output, scope) = self.request_stream(&mut body, replay.as_deref(), true, Some(INFERENCE_TIMEOUT), |delta| {
+                    let (output, scope) = self.request_stream(&mut body, replay.as_deref(), true, Some(INFERENCE_TIMEOUT), false, |delta| {
                         text.push_str(delta);
                         Ok(())
                     }).await?;

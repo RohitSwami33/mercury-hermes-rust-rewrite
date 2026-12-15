@@ -27,7 +27,8 @@ impl ProviderContinuation {
     pub(crate) fn clear_reasoning(continuation: &mut Option<Self>) {
         if let Some(saved) = continuation {
             saved.reasoning_content.clear();
-            saved.parts.retain(|part| !matches!(part, crate::provider::ResponsePart::Reasoning { .. }));
+            saved.parts.retain(|part| !matches!(part,
+                crate::provider::ResponsePart::Reasoning { .. } | crate::provider::ResponsePart::Checkpoint { .. }));
             if saved.parts.is_empty() { *continuation = None; }
         }
     }
