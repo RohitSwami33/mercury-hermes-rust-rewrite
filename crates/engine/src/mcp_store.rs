@@ -385,7 +385,7 @@ fn store_path(root: &Path) -> std::path::PathBuf {
     root.join(STORE_FILE)
 }
 
-fn optional_file_result<T>(result: std::io::Result<T>) -> Result<Option<T>> {
+pub(crate) fn optional_file_result<T>(result: std::io::Result<T>) -> Result<Option<T>> {
     match result {
         Ok(value) => Ok(Some(value)),
         Err(error) => match error.kind() {

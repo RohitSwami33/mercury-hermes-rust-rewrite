@@ -179,6 +179,11 @@ fn reservations_count_towards_the_pending_limit_until_they_expire() {
     assert!(matches!(reserve("server-0", 0), Err(FlowError::InProgress(_))));
     assert!(matches!(reserve("extra", FLOW_TTL_SECONDS - 1), Err(FlowError::TooMany)));
     reserve("extra", FLOW_TTL_SECONDS).unwrap();
+    assert_eq!(flows.lock().len(), 1);
+    flows.purge(2 * FLOW_TTL_SECONDS - 1);
+    assert_eq!(flows.lock().len(), 1);
+    flows.purge(2 * FLOW_TTL_SECONDS);
+    assert!(flows.lock().is_empty());
 }
 
 #[tokio::test]
@@ -257,15 +262,20 @@ async fn oauth_named_flows_expire_and_cancelled_flows_refuse_callbacks() {
     let flows = Flows::default();
     let redirect = Some("http://127.0.0.1:40123/callback");
 
-    let started = flows.start_at(data.path(), "files", redirect, false, 1_000).await.unwrap();
-    assert_eq!(started.expires_at, 1_000 + FLOW_TTL_SECONDS);
+    // Time spent waiting on discovery must not consume the sign-in window.
+    let start = flows.start_at(data.path(), "files", redirect, false, 1_000);
+    tokio::pin!(start);
+    assert!(futures_util::poll!(&mut start).is_pending());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let started = start.await.unwrap();
+    assert!(started.expires_at >= 1_001 + FLOW_TTL_SECONDS);
     let state = oauth_state(&started.auth_url);
     let expired = flows
-        .callback_at(data.path(), &started.session_id, "files", Some("code-1"), Some(&state), None, None, 1_000 + FLOW_TTL_SECONDS + 1)
+        .callback_at(data.path(), &started.session_id, "files", Some("code-1"), Some(&state), None, None, started.expires_at + 1)
         .await
         .unwrap_err();
     assert!(matches!(expired, FlowError::Expired), "{expired:?}");
-    let snapshot = flows.poll_at(&started.session_id, "files", 1_000 + FLOW_TTL_SECONDS + 1);
+    let snapshot = flows.poll_at(&started.session_id, "files", started.expires_at + 1);
     assert_eq!(snapshot.status, "error");
     assert!(snapshot.error_message.as_deref().is_some_and(|m| m.contains("expired")), "{snapshot:?}");
     assert!(!crate::connector::server(data.path(), "files").unwrap().unwrap().has_token());
