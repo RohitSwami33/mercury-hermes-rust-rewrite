@@ -406,7 +406,9 @@ impl Store {
         let mut out = Vec::new();
         let mut total = 0usize;
         for p in paths {
-            let p = relative(p)?;
+            let p = relative(p).context(
+                "Select individual workspace files in checkpoint_paths. Omit the field or pass [] when no files need rollback",
+            )?;
             ensure!(p.to_str().is_some(), "Checkpoint paths must be UTF-8");
             ensure!(
                 !p.components()
