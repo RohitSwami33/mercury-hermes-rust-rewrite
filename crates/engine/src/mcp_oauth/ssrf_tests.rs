@@ -225,15 +225,19 @@ async fn discovery_resolves_each_domain_once_and_skips_ip_literals() {
         Url::parse("https://93.184.216.34/token").unwrap(),
         Url::parse("https://auth.example.com:8443/authorize").unwrap(),
         Url::parse("https://AUTH.example.com:8443/token").unwrap(),
+        Url::parse("https://issuer.example.com/token").unwrap(),
     ];
     let calls = std::cell::Cell::new(0);
     validate_dns_targets(&targets, &configured, |host, port| {
-        assert_eq!(host, "auth.example.com");
-        assert_eq!(port, 8443);
+        match host.as_str() {
+            "auth.example.com" => assert_eq!(port, 8443),
+            "issuer.example.com" => assert_eq!(port, 443),
+            _ => panic!("unexpected DNS target {host}"),
+        }
         calls.set(calls.get() + 1);
         async { Ok(vec![v4(93, 184, 216, 34)]) }
     }).await.unwrap();
-    assert_eq!(calls.get(), 1);
+    assert_eq!(calls.get(), 2);
 }
 
 #[tokio::test]
