@@ -10,6 +10,12 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
+use std::ops::Range;
+
+use super::{
+    Authority, Entry, History, Receipt, message_count, transcript_turn_id, turn_transcript,
+};
 
 /// The rows a read asked for: `include_compacted` picks the display view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,14 +107,185 @@ impl Cursor {
     }
 }
 
-/// The page `request` selects from `messages`, the transcript rows in order.
-pub(crate) fn window(
-    messages: &[Value],
+/// The last receipt for a turn wins, including after a retry.
+pub(super) fn receipts_for(
+    authority: Option<&Authority>,
+    turns: Range<usize>,
+) -> HashMap<usize, &Receipt> {
+    authority
+        .into_iter()
+        .flat_map(|a| a.receipts.iter())
+        .filter_map(|r| r.turn_index.filter(|n| turns.contains(n)).map(|n| (n, r)))
+        .collect()
+}
+
+/// The prompt occupies ordinal zero. Both the transcript and its counters use
+/// the original message time, then the admission time, then the restored time.
+pub(super) fn entries<'a>(
+    turn: &'a mercury_engine::Turn,
+    receipt: Option<&'a Receipt>,
+    restored_at: Option<i64>,
+    ordinals: Range<usize>,
+) -> impl Iterator<Item = (usize, Option<&'a Entry>, Option<f64>)> + 'a {
+    let sent = receipt
+        .map(|r| r.admitted_ns)
+        .filter(|ns| *ns > 0)
+        .or(restored_at);
+    ordinals.map(move |ordinal| {
+        let entry = ordinal.checked_sub(1).map(|index| &turn.entries[index]);
+        let timestamp = turn
+            .message_times
+            .get(ordinal)
+            .copied()
+            .flatten()
+            .filter(|ns| *ns > 0)
+            .or(sent)
+            .map(|ns| {
+                let seconds = ns / 1_000_000_000;
+                let nanos = ns % 1_000_000_000;
+                seconds as f64 + nanos as f64 / 1_000_000_000.0
+            });
+        (ordinal, entry, timestamp)
+    })
+}
+
+/// Project a zero-based range without cloning prompts or tool results outside the page.
+/// A partial turn keeps its original row IDs, message ordinals and timestamps.
+pub(super) fn project(
+    sid: &str,
+    history: &History,
+    authority: Option<&Authority>,
+    rows: Range<usize>,
+) -> Vec<Value> {
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let mut offset = 0;
+    let mut first = 0usize;
+    for turn in &history.turns {
+        let end = offset + 1 + turn.entries.len();
+        if end > rows.start {
+            break;
+        }
+        offset = end;
+        first += 1;
+    }
+    // Each turn contributes at least one row. Bound the receipt index by the page size.
+    let turns = first..first.saturating_add(rows.len()).min(history.turns.len());
+    let mut messages = Vec::with_capacity(rows.len());
+    let receipts = receipts_for(authority, turns.clone());
+    let gaps = authority
+        .map(Authority::transcript_gaps)
+        .unwrap_or_default();
+    let mut retired: usize = gaps.range(..first).map(|(_, count)| count).sum();
+    for turn_index in turns {
+        retired += gaps.get(&turn_index).copied().unwrap_or_default();
+        let receipt = receipts.get(&turn_index).copied();
+        let turn_id = transcript_turn_id(sid, turn_index, receipt);
+        let restored_at =
+            authority.and_then(|authority| authority.restored_times.get(&turn_index).copied());
+        let skip = rows.start.saturating_sub(offset);
+        // Skipping a mapped iterator still constructs its skipped JSON rows.
+        // Select ordinals before looking up timestamps or projecting values.
+        let count = 1 + history.turns[turn_index].entries.len();
+        let ordinals = skip..(rows.end - offset).min(count);
+        messages.extend(turn_transcript(
+            history,
+            turn_index,
+            &turn_id,
+            receipt,
+            restored_at,
+            offset + retired,
+            ordinals,
+        ));
+        offset += count;
+        if offset >= rows.end {
+            break;
+        }
+    }
+    messages
+}
+
+/// Compaction always hides a prefix of complete turns. Count that prefix without
+/// projecting it, so the remaining rows retain their absolute one-based IDs.
+pub(crate) fn read(
+    history: &History,
+    authority: Option<&Authority>,
     scope: Scope<'_>,
     request: Request<'_>,
-) -> Result<Window, &'static str> {
-    let len = messages.len();
-    let (start, end) = match request.before_cursor {
+) -> Result<(Window, Vec<Value>), &'static str> {
+    let visible = hidden(history, scope.view)..message_count(history);
+    select(
+        visible,
+        scope,
+        request,
+        |row| position(history, authority, row),
+        |range| project(scope.session, history, authority, range),
+    )
+}
+
+pub(super) fn hidden(history: &History, view: View) -> usize {
+    match (view, history.active_summary()) {
+        (View::Active, Some(summary)) => history.turns[..summary.through]
+            .iter()
+            .map(|turn| 1 + turn.entries.len())
+            .sum(),
+        _ => 0,
+    }
+}
+
+// A rewind retires a range of IDs at a turn boundary. Only surviving
+// rows consume space in the page, including for a cursor before a gap.
+fn position(history: &History, authority: Option<&Authority>, row: u64) -> Option<usize> {
+    let mut index = usize::try_from(row).ok()?.checked_sub(1)?;
+    let mut offset = 0;
+    let mut first = 0;
+    if let Some(authority) = authority {
+        for (turn, retired) in authority.transcript_gaps() {
+            let boundary = turn.min(history.turns.len());
+            offset += history.turns[first..boundary]
+                .iter()
+                .map(|t| 1 + t.entries.len())
+                .sum::<usize>();
+            if index < offset {
+                break;
+            }
+            index = index.checked_sub(retired)?;
+            if index < offset {
+                return None;
+            }
+            first = boundary;
+        }
+    }
+    Some(index)
+}
+
+pub(super) fn single(
+    history: &History,
+    authority: Option<&Authority>,
+    scope: Scope<'_>,
+    row: u64,
+) -> Option<Value> {
+    let index = position(history, authority, row)?;
+    if !(hidden(history, scope.view)..message_count(history)).contains(&index) {
+        return None;
+    }
+    project(scope.session, history, authority, index..index + 1).pop()
+}
+
+const STALE: &str = "before_cursor no longer matches this transcript";
+
+/// Window positions are relative to the chosen view. Projection uses absolute
+/// positions, including at most one extra row to verify the incoming cursor.
+fn select(
+    visible: Range<usize>,
+    scope: Scope<'_>,
+    request: Request<'_>,
+    position: impl FnOnce(u64) -> Option<usize>,
+    project: impl FnOnce(Range<usize>) -> Vec<Value>,
+) -> Result<(Window, Vec<Value>), &'static str> {
+    let len = visible.len();
+    let (start, end, anchor) = match request.before_cursor {
         Some(text) => {
             if !request.latest {
                 return Err("before_cursor pages backward and needs order=latest");
@@ -116,33 +293,44 @@ pub(crate) fn window(
             if request.offset > 0 {
                 return Err("before_cursor is incompatible with offset");
             }
-            let end = anchor(messages, scope, text)?;
-            (end.saturating_sub(request.limit), end)
+            let cursor = decode_anchor(scope, text)?;
+            let index = position(cursor.row)
+                .filter(|index| visible.contains(index))
+                .ok_or(STALE)?;
+            let end = index - visible.start;
+            (end.saturating_sub(request.limit), end, Some(cursor))
         }
         None if request.latest => {
             let end = len.saturating_sub(request.offset);
-            (end.saturating_sub(request.limit), end)
+            (end.saturating_sub(request.limit), end, None)
         }
         None => {
             let start = request.offset.min(len);
-            (start, start.saturating_add(request.limit).min(len))
+            (start, start.saturating_add(request.limit).min(len), None)
         }
     };
+    let until = visible.start + end + usize::from(anchor.is_some());
+    let mut messages = project(visible.start + start..until);
+    if let Some(cursor) = anchor
+        && Cursor::at(scope, &messages.pop().ok_or(STALE)?) != Some(cursor)
+    {
+        return Err(STALE);
+    }
     let has_more = if request.latest { start > 0 } else { end < len };
     let next_cursor = (request.latest && has_more && start < end)
-        .then(|| Cursor::at(scope, &messages[start]))
+        .then(|| Cursor::at(scope, &messages[0]))
         .flatten()
         .map(|cursor| cursor.encode());
-    Ok(Window {
+    let window = Window {
         start,
         end,
         has_more,
         next_cursor,
-    })
+    };
+    Ok((window, messages))
 }
 
-/// The index of the row a cursor names, which is where the page before it ends.
-fn anchor(messages: &[Value], scope: Scope<'_>, text: &str) -> Result<usize, &'static str> {
+fn decode_anchor(scope: Scope<'_>, text: &str) -> Result<Cursor, &'static str> {
     let cursor = Cursor::decode(text).filter(|cursor| cursor.v == 1);
     let Some(cursor) = cursor else {
         return Err("before_cursor is not a transcript cursor");
@@ -153,12 +341,12 @@ fn anchor(messages: &[Value], scope: Scope<'_>, text: &str) -> Result<usize, &'s
     if cursor.view != scope.view {
         return Err("before_cursor was made for a different transcript view");
     }
-    // Row IDs stay stable when compacted turns are hidden.
-    let index = messages
-        .binary_search_by_key(&Some(cursor.row), |row| row["row_id"].as_u64())
-        .ok()
-        .filter(|&index| Cursor::at(scope, &messages[index]).as_ref() == Some(&cursor));
-    index.ok_or("before_cursor no longer matches this transcript")
+    Ok(cursor)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static PROJECTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

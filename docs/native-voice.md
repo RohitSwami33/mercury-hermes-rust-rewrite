@@ -12,11 +12,21 @@ Windows and Linux use Mercury's Rust recognizer for dictation and conversation i
 
 ## Get started
 
-1. Open **Voice & Audio** and use the microphone button. Mercury downloads about 77 MiB of model files on first use and verifies them before loading. Subsequent recognition works offline.
-2. To listen while Mercury is idle on Windows or Linux, enter a phrase like **Hey Mercury**, save, and turn on **Listen for a wake phrase**. The microphone is not armed at startup unless wake listening was enabled. Existing wake preferences are preserved.
-3. Say the phrase on its own to start a voice conversation, or continue with your request in the same breath. If you already have a draft, the request is appended without sending it. On macOS, use the fixed **Hey Mercury** phrase via `/wake on` if the system recognizer is available.
+1. Review **Settings → Voice** and use the microphone button in chat. On Windows and Linux, Mercury downloads about 77 MiB of model files on first use and verifies them before loading. Subsequent recognition works offline.
+2. On Windows or Linux, leave **Wake phrase** blank for the language default or enter a custom phrase. Select **Save voice settings**, then turn on **Listen for a wake phrase**. Mercury listens at startup only if you enabled this option.
+3. Say the phrase on its own to start a voice conversation, or continue with your request in the same breath. If you already have a draft, the request is appended without sending it. On macOS, enable `/wake on`, say the default phrase, then wait for recording to start before speaking your request.
 
-For dictation, leave Language blank for language detection, or set a code such as `fr`. For wake detection, blank uses English; set the language explicitly for a phrase in another language.
+Leave **Language** blank to follow the app language. In English, Whisper detects the dictation language and uses English for wake detection. macOS uses its system recognizer. Enter a locale such as `fr` to override these defaults.
+
+On Windows and Linux, the **Hey Mercury** default saved by older versions follows the app language when **Language** is blank. To keep that exact phrase across language changes, type **Hey Mercury** in **Wake phrase** and save. Clear the field and save to restore the automatic choice.
+
+## Chinese speech · 中文语音 / 中文語音
+
+The Simplified and Traditional Chinese interfaces default to `zh-CN` and `zh-TW` respectively. Both use **你好水星** as the default wake phrase. Windows and Linux accept a continuous request such as **你好水星打开笔记** or **你好水星打開筆記**.
+
+Whisper uses the same Chinese model token for both locales and may transcribe either script. For macOS, install the appropriate on-device dictation language. Read-aloud prefers an installed Mandarin voice for the selected region, then another Mandarin voice, then the system default. Choosing a specific voice overrides this selection.
+
+If a microphone disconnects, cannot open, or loses permission, Mercury turns off wake listening. **Settings → Voice** shows the reason. Reconnect the device or grant permission, then choose **Retry wake listening** or enter `/wake on`. Changing chats and restarting the app leave listening off. A quiet recording or a temporary recognizer error can still rearm automatically. If this app build cannot start dictation, automatic listening pauses for this launch and your saved preference stays intact.
 
 The recognizer works in memory. Only the model files are downloaded. Audio is not uploaded by the recognizer. Once you submit a transcribed command, its text is handled like any other message and may be sent to your configured model provider.
 
@@ -43,4 +53,6 @@ You can preinstall the three pinned files below under `speech-models/whisper-bas
 
 ## Notes
 
-Wake matching uses the exact words at the start of the transcript, ignoring punctuation and case. It waits for a pause and stops listening during inference, dictation and speech playback. Quiet or very long utterances and names that the model spells differently can still be missed. Turn off the wake listener in Voice & Audio or with `/wake off`. The quantized model stays in RAM after first use.
+Windows and Linux match the wake phrase at the start of an utterance, ignoring punctuation and case. They wait for a pause before processing the request. The quantized model stays in RAM after first use. macOS looks for the greeting anywhere in the live transcript.
+
+Wake listening pauses during inference, dictation and speech playback. Quiet or very long utterances and names that the model spells differently can still be missed. Turn off the wake listener with `/wake off` or, on Windows and Linux, under **Settings → Voice**.

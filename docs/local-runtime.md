@@ -40,6 +40,15 @@ Mercury saves a custom SSH executable path in `connection.json` as `ssh.agent_pa
 
 For native backups, open the backup screen, choose the JSON file and review the preview before restoring. New files end in `.mercury-native.json` and use `mercury.native.profile-backup` version 1. Existing `.hermes-native.json` files with the old format ID still open. For a profile archive, use the profile importer with either `.mercury-profile.tar.gz` or `.hermes-profile.tar.gz`. Keep the original export until you have checked the restored profile.
 
+## Review imported messaging settings
+
+When using the [whole-profile importer](../crates/library/README.md#review-messaging-connections), check the platform entries in the returned `pending` list. Confirm the source account, channel and allowlist against the original profile. Keep that profile until you have reviewed every destination. A paused routine with an old channel target needs a new destination before you resume it.
+
+- **Feishu/Lark, Weixin and QQ Bot** use upstream catalog packages. Check the package in **Capabilities → Plugins** for the destination profile. If the report flags an unavailable, withdrawn or unverified package, leave it inactive. An enabled package alone cannot deliver messages through this gateway. Reauthorize only when a compatible transport is available and you have reviewed the account and routing.
+- **DingTalk, WeCom and Yuanbao** are unsupported upstream Labs integrations. Their settings stay in the source profile. No sign-in is required in Mercury.
+
+Desktop keeps earlier local settings intact. [Messaging notices](first-chat.md#check-a-messaging-connection) never start connections or show old enabled flags as live status.
+
 ## Choose an SSH profile
 
 In **Settings → Gateways → SSH**, leave **Remote profile** blank to use the remote machine's default selection. Enter a profile ID to launch that profile with the stock CLI's profile flag. An explicit **default** selects its default home. Both save actions check the name. The launch trims spaces and converts ASCII letters to lowercase. Use 1–64 ASCII letters, digits, hyphens or underscores, starting with a letter or digit. The CLI reserves **hermes**, **test**, **tmp**, **root** and **sudo**.

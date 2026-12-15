@@ -3,6 +3,7 @@
 //! app/settings/keybind-settings.tsx, app/hooks/use-keybinds.ts and i18n/en.ts.
 //! Only implemented native actions are registered. The reference is read-only.
 
+use crate::i18n::tr;
 use crate::appearance::text;
 use crate::{Mercury, Message as AppMessage, commands, ui};
 use iced::{
@@ -53,10 +54,10 @@ pub enum Category {
 impl Category {
     fn label(self) -> &'static str {
         match self {
-            Self::Composer => "Composer",
-            Self::Session => "Session",
-            Self::Navigation => "Navigation",
-            Self::View => "View",
+            Self::Composer => tr("Composer"),
+            Self::Session => tr("Session"),
+            Self::Navigation => tr("Navigation"),
+            Self::View => tr("View"),
         }
     }
 }
@@ -242,15 +243,15 @@ impl Bindings {
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(error) => return Err(format!("Could not read keyboard shortcuts: {error}")),
+            Err(error) => return Err(crate::tr_format!("Could not read keyboard shortcuts: {error}", "无法读取键盘快捷键。{error}", "無法讀取鍵盤快速鍵。{error}")),
         };
         if bytes.len() > 262144 {
-            return Err("The keyboard shortcut file is too large".into());
+            return Err(tr("The keyboard shortcut file is too large").into());
         }
         let Value::Object(values) = serde_json::from_slice::<Value>(&bytes)
-            .map_err(|_| "Could not read keyboard shortcuts".to_owned())?
+            .map_err(|_| tr("Could not read keyboard shortcuts").to_owned())?
         else {
-            return Err("Could not read keyboard shortcuts".into());
+            return Err(tr("Could not read keyboard shortcuts").into());
         };
         let mut bindings = Self::default();
         for (id, value) in values {
@@ -327,7 +328,7 @@ impl State {
         let path = state.path.as_ref().expect("assigned path");
         match Bindings::read(path) {
             Ok(bindings) => state.bindings = bindings,
-            Err(error) => state.error = Some(format!("{error}. Defaults are active.")),
+            Err(error) => state.error = Some(crate::tr_format!("{error}. Defaults are active.", "{error}。已启用默认设置。", "{error}。已啟用預設設定。")),
         }
         state
     }
@@ -443,8 +444,8 @@ impl State {
             let path = self
                 .path
                 .as_ref()
-                .ok_or("Open the native library before saving shortcuts")?;
-            let parent = path.parent().ok_or("Missing shortcut directory")?;
+                .ok_or(tr("Open the native library before saving shortcuts"))?;
+            let parent = path.parent().ok_or(tr("Missing shortcut directory"))?;
             // The lock survives atomic replacement of the settings file.
             let lock = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
                 .open(parent.join("desktop-keybinds.lock")).map_err(|e| e.to_string())?;
@@ -467,7 +468,7 @@ impl State {
                 self.bindings = next;
                 self.error = None;
             }
-            Err(error) => self.error = Some(format!("Could not save keyboard shortcuts: {error}")),
+            Err(error) => self.error = Some(crate::tr_format!("Could not save keyboard shortcuts: {error}", "无法保存键盘快捷键。{error}", "無法儲存鍵盤快速鍵。{error}")),
         }
     }
     fn conflict(&self, action: Action) -> Option<&'static str> {
@@ -481,7 +482,7 @@ impl State {
                             .any(|own| canonicalize(own) == canonicalize(combo))
                     })
             })
-            .map(|spec| spec.label)
+            .map(|spec| tr(spec.label))
     }
 }
 fn spec_for(action: Action) -> &'static Spec {
@@ -711,28 +712,58 @@ fn shortcut_labels_use_platform_key_names() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn shortcut_search_matches_chinese_english_and_action_ids_but_displays_the_local_label() {
+    use crate::i18n::{Language, activate};
+    use crate::interaction_tests::{element_texts, isolated_ui_test};
+
+    isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        app.shortcuts.set(Action::Settings, Vec::new());
+        for (language, local, expected, send) in [
+            (Language::Simplified, "设置", "打开设置", "发送消息"),
+            (Language::Traditional, "設定", "開啟設定", "傳送訊息"),
+        ] {
+            activate(Some(language));
+            for query in [local, "OPEN SETTINGS", "nav.settings"] {
+                let _ = app.shortcuts.update(Message::Query(query.into()));
+                let labels = element_texts(view(&app));
+                assert!(labels.iter().any(|label| label == expected), "{query}: {labels:?}");
+                assert!(labels.iter().any(|label| label == local));
+                assert!(!labels.iter().any(|label| label == tr("Focus composer")));
+                assert!(!labels.iter().any(|label| label == send));
+            }
+            for query in [send, "send message"] {
+                let _ = app.shortcuts.update(Message::Query(query.into()));
+                assert!(element_texts(view(&app)).iter().any(|label| label == send));
+            }
+        }
+    });
+}
+
 pub fn view(app: &Mercury) -> Element<'_, AppMessage> {
     let state = &app.shortcuts;
     let p = ui::palette(app.dark);
     let hint = if let Some(opener) = state.shortcut_label(Action::Shortcuts) {
         // Only the shortcut itself is set in the key-symbol face.
         row![
-            text("Click a shortcut to rebind it · ").size(11).color(p.muted),
+            text(tr("Click a shortcut to rebind it · ")).size(11).color(p.muted),
             text(opener).size(11).color(p.muted),
-            text(" reopens this panel.").size(11).color(p.muted),
+            text(tr(" reopens this panel.")).size(11).color(p.muted),
         ]
     } else {
-        row![text("Click a shortcut to rebind it.").size(11).color(p.muted)]
+        row![text(tr("Click a shortcut to rebind it.")).size(11).color(p.muted)]
     };
     let header = row![
         hint.align_y(Alignment::Center),
         Space::new().width(Fill),
-        button(text("Reset all").size(12))
+        button(text(tr("Reset all")).size(12))
             .on_press(AppMessage::Shortcuts(Message::ResetAll))
             .style(button::text)
     ]
     .align_y(Alignment::Center);
-    let search = text_input("Search shortcuts…", &state.query)
+    let search = text_input(tr("Search shortcuts…"), &state.query)
         .on_input(|query| AppMessage::Shortcuts(Message::Query(query)))
         .size(13)
         .padding(8);
@@ -758,6 +789,7 @@ pub fn view(app: &Mercury) -> Element<'_, AppMessage> {
                 spec.category == category
                     && spec.action != Action::Shortcuts
                     && (!searching
+                        || tr(spec.label).to_lowercase().contains(&query)
                         || spec.label.to_lowercase().contains(&query)
                         || spec.id.contains(&query))
             })
@@ -795,9 +827,9 @@ pub fn view(app: &Mercury) -> Element<'_, AppMessage> {
                 .collect::<Vec<String>>();
             let is_default = combos == defaults;
             let label = if capturing {
-                "Press a key…".into()
+                tr("Press a key…").into()
             } else if combos.is_empty() {
-                "set".into()
+                tr("set").into()
             } else {
                 combos
                     .iter()
@@ -818,10 +850,10 @@ pub fn view(app: &Mercury) -> Element<'_, AppMessage> {
                     },
                     ..button::text(&ui::theme_for(app.dark), status)
                 });
-            let mut line = row![text(spec.label).size(13), Space::new().width(Fill)];
+            let mut line = row![text(tr(spec.label)).size(13), Space::new().width(Fill)];
             if let Some(conflict) = state.conflict(spec.action) {
                 line = line.push(
-                    text(format!("Also bound to “{conflict}”"))
+                    text(crate::tr_format!("Also bound to “{conflict}”", "也绑定到“{conflict}”", "也繫結到「{conflict}」"))
                         .size(10)
                         .color(p.muted),
                 );
@@ -829,13 +861,13 @@ pub fn view(app: &Mercury) -> Element<'_, AppMessage> {
             line = line.push(shortcut);
             if is_default && !combos.is_empty() {
                 line = line.push(
-                    button(text("Clear").size(11))
+                    button(text(tr("Clear")).size(11))
                         .on_press(AppMessage::Shortcuts(Message::Clear(spec.action)))
                         .style(button::text),
                 );
             } else if !is_default {
                 line = line.push(
-                    button(text("Reset to default").size(11))
+                    button(text(tr("Reset to default")).size(11))
                         .on_press(AppMessage::Shortcuts(Message::Reset(spec.action)))
                         .style(button::text),
                 );
@@ -855,15 +887,15 @@ pub fn view(app: &Mercury) -> Element<'_, AppMessage> {
     ];
     let rows = readonly
         .into_iter()
-        .filter(|(label, _)| !searching || label.to_lowercase().contains(&query))
+        .filter(|(label, _)| !searching || [*label, tr(label)].iter().any(|s| s.to_lowercase().contains(&query)))
         .collect::<Vec<_>>();
     if !rows.is_empty() {
-        body = body.push(text("COMPOSER · FIXED").size(10).color(p.muted));
+        body = body.push(text(tr("COMPOSER · FIXED")).size(10).color(p.muted));
         for (label, combo) in rows {
             body = body.push(
                 container(
                     row![
-                        text(label).size(13).color(p.muted),
+                        text(tr(label)).size(13).color(p.muted),
                         Space::new().width(Fill),
                         text(format_combo(combo)).size(12).color(p.muted)
                     ]

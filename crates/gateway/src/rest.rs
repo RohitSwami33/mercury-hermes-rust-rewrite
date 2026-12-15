@@ -438,6 +438,12 @@ pub(super) async fn sidebar(
 }
 
 #[derive(Deserialize)]
+pub(super) struct HistoryPath {
+    session_id: String,
+    message_id: Option<u64>,
+}
+
+#[derive(Deserialize)]
 pub(super) struct HistoryQuery {
     profile: Option<String>,
     limit: Option<usize>,
@@ -451,7 +457,7 @@ pub(super) struct HistoryQuery {
 pub(super) async fn history(
     access: Access,
     State(shared): State<Arc<Shared>>,
-    RoutePath(requested): RoutePath<String>,
+    RoutePath(HistoryPath { session_id: requested, message_id }): RoutePath<HistoryPath>,
     Query(query): Query<HistoryQuery>,
 ) -> Response {
     if !profile_matches(&shared, query.profile.as_deref(), false) {
@@ -502,20 +508,6 @@ pub(super) async fn history(
         }
     } else { None };
     let id = summary.id;
-    let live = shared.sessions.lock().await.get(&id).cloned();
-    let messages = if let Some(session) = live {
-        let view = lock(&session.view);
-        transcript(&id, &view.history, Some(&view.authority))
-    } else {
-        let result = shared.library.session_dir(&id).and_then(|directory| {
-            read_record(&directory)
-                .map(|record| transcript(&id, &record.history, record.authority.as_ref()))
-        });
-        match result {
-            Ok(messages) => messages,
-            Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable"),
-        }
-    };
     let limit = query.limit.unwrap_or(500).min(500);
     let offset = query.offset.unwrap_or(0);
     let scope = transcript_page::Scope {
@@ -524,47 +516,64 @@ pub(super) async fn history(
         // Reads without a view flag have always included compacted rows.
         view: transcript_page::View::from_include_compacted(query.include_compacted.unwrap_or(true)),
     };
-    let mut messages = messages;
-    if scope.view == transcript_page::View::Active {
-        messages.retain(|row| row["compacted"] == 0);
-    }
+    let project = |mut message: Value| {
+        message["id"] = message["row_id"].clone();
+        message["session_id"] = json!(id);
+        message["message_uid"] = message["message_id"].clone();
+        message["active"] = json!(1);
+        if message.get("timestamp").is_none() {
+            message["timestamp"] = json!(epoch_time(&summary.created_at));
+        }
+        if let Some(name) = message.get("name").cloned() {
+            message["tool_name"] = name;
+        }
+        message
+    };
     let request = transcript_page::Request {
         latest: order == "latest",
         limit,
         offset,
         before_cursor: query.before_cursor.as_deref(),
     };
-    let transcript_page::Window { start, end, has_more, next_cursor } =
-        match transcript_page::window(&messages, scope, request) {
-            Ok(window) => window,
-            Err(detail) => return error(StatusCode::BAD_REQUEST, detail),
+    let render = |history: &History, authority: Option<&Authority>| -> Result<Value, Response> {
+        if let Some(row_id) = message_id {
+            let Some(row) = transcript_page::single(history, authority, scope, row_id) else {
+                return Err(error(StatusCode::NOT_FOUND, "Message not found"));
+            };
+            return Ok(json!({
+                "session_id":id, "profile":shared.profile_name, "message":project(row)
+            }));
+        }
+        let (transcript_page::Window { start, end, has_more, next_cursor }, mut messages) =
+            match transcript_page::read(history, authority, scope, request) {
+                Ok(page) => page,
+                Err(detail) => return Err(error(StatusCode::BAD_REQUEST, detail)),
+            };
+        if let Some(limit) = query.tool_preview_chars {
+            let first = transcript_page::hidden(history, scope.view) + start;
+            tool_preview::bound_page(history, first, &mut messages, limit);
+        }
+        let page: Vec<_> = messages.into_iter().map(project).collect();
+        Ok(json!({"session_id":id,"profile":shared.profile_name,"messages":page,
+            "pagination":{"limit":limit,"offset":offset,"order":order,"returned":end-start,
+                "has_more":has_more,"next_cursor":next_cursor}}),
+        )
+    };
+    let live = shared.sessions.lock().await.get(&id).cloned();
+    let body = if let Some(session) = live {
+        let view = lock(&session.view);
+        render(&view.history, Some(&view.authority))
+    } else {
+        let record = shared.library.session_dir(&id).and_then(|directory| read_record(&directory));
+        let Ok(record) = record else {
+            return error(StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable");
         };
-    let mut page: Vec<_> = messages
-        .into_iter()
-        .skip(start)
-        .take(end - start)
-        .map(|mut message| {
-            message["id"] = message["row_id"].clone();
-            message["session_id"] = json!(id);
-            message["message_uid"] = message["message_id"].clone();
-            message["active"] = json!(1);
-            if message.get("timestamp").is_none() {
-                message["timestamp"] = json!(epoch_time(&summary.created_at));
-            }
-            if let Some(name) = message.get("name").cloned() {
-                message["tool_name"] = name;
-            }
-            message
-        })
-        .collect();
-    if let Some(limit) = query.tool_preview_chars {
-        tool_preview::bound(&mut page, limit);
+        render(&record.history, record.authority.as_ref())
+    };
+    match body {
+        Ok(value) => protected_read(&shared, member, revision, value),
+        Err(response) => response,
     }
-    protected_read(
-        &shared, member, revision, json!({"session_id":id,"profile":shared.profile_name,"messages":page,
-        "pagination":{"limit":limit,"offset":offset,"order":order,"returned":end-start,
-            "has_more":has_more,"next_cursor":next_cursor}}),
-    )
 }
 
 #[cfg(test)]
@@ -749,6 +758,63 @@ mod listing_tests {
         assert_eq!(status, StatusCode::BAD_REQUEST, "same positions can hold rewritten turns");
         let (status, _) = read(&chat.id, "&offset=3").await;
         assert_eq!(status, StatusCode::OK, "offset paging still works for clients without cursors");
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn previews_expand_to_the_original_row_and_keep_media_across_page_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let chat = library.create_session(None, Some("Previews")).unwrap();
+        let result = json!({"output":"x".repeat(6000), "exit_code":7, "status":"exited", "stderr":"final error"}).to_string();
+        let mut run = turn("draw");
+        run.entries = vec![
+            Entry::Tool { id: "run".into(), name: "terminal".into(), approved: true, result: result.clone(), content: None },
+            Entry::Tool { id: "draw".into(), name: "sample__draw".into(), approved: true, result: "y".repeat(6000), content: None },
+            Entry::Assistant { continuation: None, text: "MEDIA:/tmp/chart.png".into(), calls: vec![] },
+        ];
+        mercury_engine::restore_conversation(&chat.directory, json!({
+            "version":1, "turns":[turn("earlier"), run], "summary":{"through":1, "text":"earlier"}
+        })).unwrap();
+        let gateway = Gateway::start(GatewayConfig::new(dir.path(), Config {
+            base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(),
+            ..Default::default()
+        })).await.unwrap();
+        let url = format!("{}/api/sessions/{}/messages", gateway.http_url(), chat.id);
+        let client = reqwest::Client::new();
+        let get = async |suffix: &str| client.get(format!("{url}{suffix}"))
+            .bearer_auth(gateway.token()).send().await.unwrap();
+        let page = async |query: &str| get(&format!("?order=latest&tool_preview_chars=2048&{query}")).await
+            .error_for_status().unwrap().json::<Value>().await.unwrap();
+        let window = page("limit=120&include_compacted=true").await;
+        let terminal = &window["messages"][3];
+        assert_eq!(terminal["content_truncated"], true);
+        let shown: Value = serde_json::from_str(terminal["content"].as_str().unwrap()).unwrap();
+        assert_eq!(shown, json!({"output":"x".repeat(2048), "exit_code":7, "status":"exited", "stderr":"final error"}));
+        let id = terminal["row_id"].as_u64().unwrap();
+        let expanded = get(&format!("/{id}?profile=current")).await.error_for_status().unwrap().json::<Value>().await.unwrap();
+        let original = get("?limit=10").await.json::<Value>().await.unwrap();
+        assert_eq!(expanded["message"], original["messages"][3]);
+        assert_eq!(expanded["message"]["content"], result);
+        assert_eq!(expanded["message"]["text"], result);
+        assert_eq!(expanded["session_id"], chat.id);
+        assert_eq!(get(&format!("/{id}?profile=other")).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(get("/1?include_compacted=false").await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(get("/9999").await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(get("/0").await.status(), StatusCode::NOT_FOUND);
+
+        let producer = &window["messages"][4];
+        assert_eq!(producer["content"], "y".repeat(6000));
+        let newest = page("limit=1").await;
+        let cursor = newest["pagination"]["next_cursor"].as_str().unwrap();
+        let previous = page(&format!("limit=1&before_cursor={cursor}")).await;
+        assert_eq!(&previous["messages"][0], producer);
+        assert_eq!(&page("limit=1&offset=1").await["messages"][0], producer);
+        let active = page("limit=2&offset=1&include_compacted=false").await;
+        assert_eq!(&active["messages"][0], terminal);
+        let cursor = active["pagination"]["next_cursor"].as_str().unwrap();
+        let oldest = page(&format!("limit=2&include_compacted=false&before_cursor={cursor}")).await;
+        assert_eq!(oldest["messages"][0]["content"], "draw");
         gateway.shutdown().await.unwrap();
     }
 
