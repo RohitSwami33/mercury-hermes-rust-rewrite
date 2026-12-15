@@ -547,13 +547,26 @@ fn file_items(root: &Path) -> Result<Vec<PreviewItem>> {
             "The persona is copied as it is",
         ));
     }
-    if root.join("config.yaml").is_file() {
+    // Model review and the messaging and skill plans must see the same source bytes.
+    let config_bytes = read_small(&root.join("config.yaml"))?;
+    if let Some(bytes) = config_bytes.as_deref() {
+        let mut reason =
+            "Supported settings carry over. Choose models and sign in again in Mercury".to_owned();
+        match serde_yaml::from_slice::<Value>(bytes) {
+            Ok(config) => {
+                if let Some(note) = super::settings::model_note(&config) {
+                    reason.push_str(". ");
+                    reason.push_str(&note);
+                }
+            }
+            Err(_) => reason = super::settings::INVALID_CONFIG.into(),
+        }
         items.push(file(
             PreviewKind::Settings,
             "config.yaml",
             Disposition::Transform,
             Some("profile settings"),
-            "Supported settings carry over; provider and model choices are confirmed in Mercury",
+            &reason,
         ));
     }
     if root.join("auth.json").is_file() {
@@ -565,7 +578,7 @@ fn file_items(root: &Path) -> Result<Vec<PreviewItem>> {
             "Provider sign-ins are not transferred; sign in again in Mercury",
         ));
     }
-    let config = read_small(&root.join("config.yaml"))?
+    let config = config_bytes
         .and_then(|bytes| serde_yaml::from_slice::<serde_yaml::Value>(&bytes).ok())
         .unwrap_or_default();
     items.extend(messaging::items(root, &config)?);
@@ -607,7 +620,7 @@ fn file_items(root: &Path) -> Result<Vec<PreviewItem>> {
                 (
                     Disposition::Preserve,
                     Some(skill.clone()),
-                    "The skill folder is copied as it is",
+                    "Skill files are staged for review. A new skill stays inactive until approved",
                 )
             };
             items.push(PreviewItem {
@@ -790,15 +803,16 @@ fn routine_items(path: &Path) -> Result<Vec<PreviewItem>> {
         .iter()
         .enumerate()
         .map(|(index, job)| {
-            let id = job
-                .get("id")
-                .and_then(Value::as_str)
-                .map_or_else(|| format!("#{index}"), str::to_owned);
+            let id = super::routines::source_id(job, index);
             let name = job
                 .get("name")
                 .and_then(Value::as_str)
-                .filter(|name| !name.trim().is_empty())
+                .filter(|name| !name.trim().is_empty() && super::routines::display_name(name))
                 .map_or_else(|| id.clone(), str::to_owned);
+            let (destination, reason) = match super::routines::preview_reason(job) {
+                Ok(reason) => (Some(format!("routine {name} (paused)")), reason),
+                Err(reason) => (None, reason),
+            };
             PreviewItem {
                 folders: vec![],
                 workspace: None,
@@ -806,9 +820,8 @@ fn routine_items(path: &Path) -> Result<Vec<PreviewItem>> {
                 origin: format!("upstream:routine:{id}"),
                 label: name.clone(),
                 disposition: Disposition::Transform,
-                destination: Some(format!("routine {name} (paused)")),
-                reason: "Imported paused so it cannot run twice; resume it after checking where it delivers"
-                    .into(),
+                destination,
+                reason,
             }
         })
         .collect())

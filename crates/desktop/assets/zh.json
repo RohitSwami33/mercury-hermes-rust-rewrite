@@ -65,6 +65,7 @@
   ["Account", "账户", "帳戶"],
   ["Accounts", "账号", "帳號"],
   ["Acknowledge platform start pings without a reply", "确认平台启动信号，不发送回复", "確認平台啟動訊號，不傳送回覆"],
+  ["Activate locally", "在本机激活", "在本機啟用"],
   ["Active in this window", "当前窗口正在使用", "目前視窗使用中"],
   ["Active now", "当前生效", "目前生效"],
   ["Active sessions", "活跃会话", "使用中的工作階段"],
