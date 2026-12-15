@@ -8,6 +8,7 @@
 //! introduction once it has been seen, a check-in that was dismissed unanswered, and the usage-stats
 //! question until it has an answer. The hosted Portal's sign up and the browser reload have no
 //! counterpart here.
+use crate::i18n::tr;
 use super::{Mercury, Message, Session, onboarding, settings, updates};
 use crate::appearance::{DISPLAY_FONT, text};
 use crate::portal_shell::{mono, roles};
@@ -142,16 +143,16 @@ pub(super) fn bell<'a>(app: &Mercury, face: Element<'a, Message>) -> Element<'a,
 /// chevron, then the × that clears it.
 fn card<'a>(item: Item, unseen: bool, renamed: bool, dark: bool) -> Element<'a, Message> {
     let (glyph, title, line, action) = match item {
-        Item::AppUpdate => ("zap", "Update available", "Install when you’re ready", "Update"),
-        Item::Introduction if renamed => ("sparkle", "Mercury got a new look", "New names, familiar concepts.", "Open"),
-        Item::Introduction => ("sparkle", "Meet Mercury", "See what your agent can do.", "Open"),
-        Item::UsageStats => ("graph-line", "Share usage stats?", "Help improve Mercury. Your chats and files are never shared.", "Review"),
-        Item::CheckIn => ("comment-discussion", "How’s Mercury going so far?", "Keep going with what works, or try something new.", "Open"),
+        Item::AppUpdate => ("zap", tr("Update available"), tr("Install when you’re ready"), tr("Update")),
+        Item::Introduction if renamed => ("sparkle", tr("Mercury got a new look"), tr("New names, familiar concepts."), tr("Open")),
+        Item::Introduction => ("sparkle", tr("Meet Mercury"), tr("See what your agent can do."), tr("Open")),
+        Item::UsageStats => ("graph-line", tr("Share usage stats?"), tr("Help improve Mercury. Your chats and files are never shared."), tr("Review")),
+        Item::CheckIn => ("comment-discussion", tr("How’s Mercury going so far?"), tr("Keep going with what works, or try something new."), tr("Open")),
     };
     let mut heading = row![text(title).size(14).color(roles::ink(dark, 0.95))].spacing(8).align_y(Alignment::Center);
     if unseen {
         let brand = crate::shell_art::accent().fill();
-        heading = heading.push(container(text("New").size(10).font(medium()).color(Color::WHITE)).padding([1, 6])
+        heading = heading.push(container(text(tr("New")).size(10).font(medium()).color(Color::WHITE)).padding([1, 6])
             .style(move |_| crate::ui::panel(brand, 3.0, None)));
     }
     let run = button(row![text(action).size(13).font(medium()), icon("chevron-right", 11, roles::ink(dark, 0.7))].spacing(3).align_y(Alignment::Center))
@@ -161,7 +162,7 @@ fn card<'a>(item: Item, unseen: bool, renamed: bool, dark: bool) -> Element<'a, 
     let clear = tooltip(button(container(icon("close", 11, roles::ink(dark, 0.55))).center_x(22).center_y(22)).padding(0)
         .on_press(Message::Tray(Action::Clear(item)))
         .style(move |_, status| button::Style { background: matches!(status, button::Status::Hovered).then(|| roles::ink(dark, 0.07).into()),
-            border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() }), text("Dismiss").size(11), tooltip::Position::Top);
+            border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() }), text(tr("Dismiss")).size(11), tooltip::Position::Top);
     row![
         icon(glyph, 16, roles::ink(dark, 0.6)),
         column![heading, text(line).size(12).color(roles::ink(dark, 0.55))].spacing(3).width(Fill),
@@ -182,9 +183,9 @@ pub(super) fn popover(app: &Mercury, left: f32, bottom: f32) -> Option<Element<'
     if !app.tray.open { return None; }
     let dark = app.dark;
     let rows = listed(app);
-    let mut body = column![container(text("Notifications & updates").size(30).font(DISPLAY_FONT).line_height(1.1)).padding([0, 16])].spacing(24);
+    let mut body = column![container(text(tr("Notifications & updates")).size(30).font(DISPLAY_FONT).line_height(1.1)).padding([0, 16])].spacing(24);
     if rows.is_empty() {
-        body = body.push(container(text("Nothing new right now.").size(13).color(roles::ink(dark, 0.7))).padding([0, 16]));
+        body = body.push(container(text(tr("Nothing new right now.")).size(13).color(roles::ink(dark, 0.7))).padding([0, 16]));
     } else {
         let mut list = column![];
         for (index, (item, _)) in rows.iter().enumerate() {
@@ -197,21 +198,21 @@ pub(super) fn popover(app: &Mercury, left: f32, bottom: f32) -> Option<Element<'
             let mut actions = row![].spacing(12);
             if introduction {
                 let brand = crate::shell_art::accent().fill();
-                actions = actions.push(button(container(text("Open introduction").size(14).font(medium())).center_y(44)).padding([0, 16])
+                actions = actions.push(button(container(text(tr("Open introduction")).size(14).font(medium())).center_y(44)).padding([0, 16])
                     .on_press(Message::Tray(Action::Run(Item::Introduction)))
                     .style(move |_, status| button::Style {
                         background: Some(if matches!(status, button::Status::Hovered) { crate::appearance::srgb_mix(brand, Color::WHITE, 0.12) } else { brand }.into()),
                         text_color: Color::WHITE, border: Border { radius: 6.0.into(), ..Default::default() }, ..Default::default() }));
             }
             if !app.tray.new_on_open.is_empty() {
-                actions = actions.push(button(container(text("Mark all read").size(14).font(medium())).center_y(44)).padding([0, 16])
+                actions = actions.push(button(container(text(tr("Mark all read")).size(14).font(medium())).center_y(44)).padding([0, 16])
                     .on_press(Message::Tray(Action::MarkAllRead))
                     .style(move |_, status| button::Style { background: Some(roles::ink(dark, if matches!(status, button::Status::Hovered) { 0.1 } else { 0.06 }).into()),
                         text_color: roles::ink(dark, 0.95), border: Border { radius: 6.0.into(), ..Default::default() }, ..Default::default() }));
             }
             body = body.push(container(actions).padding([0, 16]));
         }
-        body = body.push(container(text("Updates stay here until you clear them.").size(12).font(mono()).color(roles::ink(dark, 0.45))).padding([0, 16]));
+        body = body.push(container(text(tr("Updates stay here until you clear them.")).size(12).font(mono()).color(roles::ink(dark, 0.45))).padding([0, 16]));
     }
     let panel = container(body).width(432).padding([24, 16]).style(move |_| container::Style {
         background: Some(roles::sidebar(dark).into()),

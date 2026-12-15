@@ -110,7 +110,7 @@ pub(super) struct PythonSlot {
     delivery_warning: StdMutex<Option<PythonSelection>>,
     recovery: StdMutex<Option<Result<(), String>>>,
     recovered: tokio::sync::Notify,
-    task: Mutex<Option<JoinHandle<()>>>,
+    pub(super) task: StdMutex<Option<JoinHandle<()>>>,
     wake: tokio::sync::Notify,
 }
 
@@ -776,9 +776,9 @@ impl Shared {
         }
     }
 
-    pub(super) async fn start_python_memory(self: &Arc<Self>) {
+    pub(super) fn start_python_memory(self: &Arc<Self>) {
         let owner = self.clone();
-        *self.python_memory.task.lock().await = Some(tokio::spawn(async move {
+        *lock(&self.python_memory.task) = Some(tokio::spawn(async move {
             let recovery = owner.clone();
             let result = tokio::task::spawn_blocking(move || recovery.recover_python_work()).await;
             let ready = matches!(result, Ok(Ok(())));
@@ -795,14 +795,25 @@ impl Shared {
         }));
     }
 
-    pub(super) async fn stop_python_memory(&self) {
-        if let Some(task) = self.python_memory.task.lock().await.take() {
-            let _ = task.await;
-        }
+    pub(super) async fn close_python_memory_sessions(&self) {
         let sessions = std::mem::take(&mut *self.python_memory.sessions.lock().await);
-        for session in sessions.into_values() {
-            session.lock().await.close().await;
-        }
+        let items: Vec<(String, super::shutdown_bound::ShutdownFuture)> = sessions
+            .into_iter()
+            .map(|(id, session)| {
+                (
+                    format!("python_memory_session[{id}]"),
+                    Box::pin(async move {
+                        session.lock().await.close().await;
+                    }) as super::shutdown_bound::ShutdownFuture,
+                )
+            })
+            .collect();
+        let _ = super::shutdown_bound::await_shutdown_group(
+            "python_memory_session",
+            super::shutdown_bound::SHUTDOWN_PHASE_TIMEOUT,
+            items,
+        )
+        .await;
     }
 
     async fn run_python_memory(&self) {

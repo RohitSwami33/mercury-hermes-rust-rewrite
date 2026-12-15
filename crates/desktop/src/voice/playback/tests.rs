@@ -9,18 +9,20 @@ struct OutputLog {
     stops: usize,
     polls: usize,
     failed: bool,
+    speech: Option<(String, f32)>,
 }
 
 #[derive(Clone, Default)]
 struct Fake(Rc<RefCell<OutputLog>>);
 impl Sink for Fake {
-    fn play(&self, body: &str, _: &Preferences) -> Result<(), String> {
+    fn play(&self, body: &str, voice_id: &str, speed: f32) -> Result<(), String> {
         let mut log = self.0.borrow_mut();
         if log.failed {
             return Err("Speaker unavailable".into());
         }
         log.playing = true;
         log.messages.push(body.into());
+        log.speech = Some((voice_id.into(), speed));
         Ok(())
     }
 
@@ -70,11 +72,24 @@ fn fixture() -> (Mercury, Fake) {
     app.voice.voices = vec![Voice {
         id: "test".into(),
         name: "Test".into(),
+        locale: String::new(),
     }];
     app.voice.preferences.auto_read = true;
     let fake = Fake::default();
     app.voice.output = Some(Box::new(fake.clone()));
     (app, fake)
+}
+
+#[test]
+fn automatic_playback_uses_the_locale_voice_and_configured_speed() {
+    isolated_ui_test(|| {
+        let (mut app, fake) = fixture();
+        app.voice.voices[0].locale = "zh-TW".into();
+        app.voice.preferences.locale = "zh-TW".into();
+        app.voice.preferences.speed = 1.5;
+        let _ = app.read_finished_reply();
+        assert_eq!(fake.0.borrow().speech, Some(("test".into(), 1.5)));
+    });
 }
 
 #[test]
@@ -254,6 +269,7 @@ fn playback_only_defers_or_restarts_for_the_matching_input_state() {
         voice.voices.push(Voice {
             id: "test".into(),
             name: "Test".into(),
+            locale: String::new(),
         });
         voice.conversation = true;
         assert!(!voice.defer_automatic_reply());

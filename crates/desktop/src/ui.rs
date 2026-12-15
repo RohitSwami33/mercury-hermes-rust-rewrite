@@ -1,5 +1,6 @@
 //! Native projection of the official desktop shell (apps/desktop/src).
 //! Palette: shared/src/theme-presets.ts; geometry: shell/titlebar.ts and styles.css.
+use crate::i18n::tr;
 use super::*;
 use crate::appearance::text;
 use mercury_engine::Status;
@@ -127,16 +128,16 @@ impl Mercury {
     /// A plugin's own page. The webview covers the pane (webview.rs).
     fn plugin_page_view(&self) -> Element<'_, Message> {
         let p = palette(self.dark);
-        let title = self.plugin_page.as_ref().map_or("Plugin", |(id, _)| id.as_str());
+        let title = self.plugin_page.as_ref().map_or(tr("Plugin"), |(id, _)| id.as_str());
         let mut body = column![row![text(title).size(18).font(medium()), Space::new().width(Fill),
-            button(text("Back to plugins").size(12)).style(quiet_button).on_press(Message::Navigate(Screen::Tools))].align_y(Alignment::Center)].spacing(8).padding(16).height(Fill);
+            button(text(tr("Back to plugins")).size(12)).style(quiet_button).on_press(Message::Navigate(Screen::Tools))].align_y(Alignment::Center)].spacing(8).padding(16).height(Fill);
         if let Some(link) = self.webview.offered_link() {
-            body = body.push(row![text("This page wants to open").size(12).color(p.muted), text(link.chars().take(80).collect::<String>()).size(12), Space::new().width(Fill),
-                button(text("Open in browser").size(12)).padding([4, 10]).on_press(Message::OpenPluginLink(link.clone()))].spacing(6).align_y(Alignment::Center));
+            body = body.push(row![text(tr("This page wants to open")).size(12).color(p.muted), text(link.chars().take(80).collect::<String>()).size(12), Space::new().width(Fill),
+                button(text(tr("Open in browser")).size(12)).padding([4, 10]).on_press(Message::OpenPluginLink(link.clone()))].spacing(6).align_y(Alignment::Center));
         }
         body.push(container(Space::new().width(Fill).height(Fill)).id(super::webview::PANE).width(Fill).height(Fill)
             .style(move |_| container::Style { background: Some(p.background.into()), ..Default::default() }))
-            .push(text("This page runs without network access or access to your chats and files.").size(11).color(p.muted)).into()
+            .push(text(tr("This page runs without network access or access to your chats and files.")).size(11).color(p.muted)).into()
     }
     pub(super) fn view_window(&self, window: iced::window::Id) -> Element<'_, Message> {
         if self.overlays.pet == Some(window) { return super::overlays::pet_view(self); }
@@ -175,21 +176,21 @@ impl Mercury {
             Screen::Tools => self.capabilities(),
             Screen::Messaging | Screen::Webhooks => {
                 let tabs = super::portal_shell::page_tabs(vec![
-                    ("Messaging", None, Some(Message::Navigate(Screen::Messaging)), self.screen == Screen::Messaging),
-                    ("Webhooks", None, Some(Message::Navigate(Screen::Webhooks)), self.screen == Screen::Webhooks),
+                    (tr("Messaging"), None, Some(Message::Navigate(Screen::Messaging)), self.screen == Screen::Messaging),
+                    (tr("Webhooks"), None, Some(Message::Navigate(Screen::Webhooks)), self.screen == Screen::Webhooks),
                 ], self.dark);
                 let content = if self.screen == Screen::Messaging {
                     self.messaging.view(self.dark).map(Message::Messaging)
                 } else { super::webhooks::view(self) };
-                column![page_title("Connections"),
+                column![page_title(tr("Connections")),
                     container(tabs).padding(Padding { right: 40.0, bottom: 12.0, left: 40.0, ..Padding::ZERO }), content,
                 ].height(Fill).into()
             },
             Screen::Profiles if portal_list_page => page_stage(super::profiles::portal_stage(self)),
-            Screen::Profiles => column![page_title("Agents"), super::profiles::view(self)].height(Fill).into(),
-            Screen::Starmap => column![page_title("Star map"), super::starmap::view(self)].height(Fill).into(),
+            Screen::Profiles => column![page_title(tr("Agents")), super::profiles::view(self)].height(Fill).into(),
+            Screen::Starmap => column![page_title(tr("Star map")), super::starmap::view(self)].height(Fill).into(),
             Screen::PluginPage => self.plugin_page_view(),
-            Screen::Pets => column![page_title("Pets"), super::pets::view(self)].height(Fill).into(),
+            Screen::Pets => column![page_title(tr("Pets")), super::pets::view(self)].height(Fill).into(),
             Screen::Artifacts if self.artwork.is_some() => page_stage(self.artifacts.portal_stage(self.dark).map(Message::Artifacts)),
             Screen::Artifacts => self.artifacts(),
             Screen::Bots => bots::view(self),
@@ -216,11 +217,11 @@ impl Mercury {
             let stage = if !settings_page { main } else if self.screen == Screen::Import { settings::imports(self) } else { settings::provider(self) };
             // A list→detail page carries its list in the frame's leading panel, as Chats does.
             let page_panel = match self.screen {
-                Screen::Cron => Some(self.page_panel("Routines",
-                    ("add", "New routine", self.scheduled.can_create().then_some(Message::Scheduled(scheduled::Action::New))),
+                Screen::Cron => Some(self.page_panel(tr("Routines"),
+                    ("add", tr("New routine"), self.scheduled.can_create().then_some(Message::Scheduled(scheduled::Action::New))),
                     self.scheduled.portal_list(dark).map(Message::Scheduled))),
-                Screen::Profiles => Some(self.page_panel("Agents", ("add", "New agent", Some(Message::Profile(super::profiles::Action::New))), super::profiles::portal_list(self))),
-                Screen::Artifacts => Some(self.page_panel_with("Library", Some(self.artifacts.portal_summary()),
+                Screen::Profiles => Some(self.page_panel(tr("Agents"), ("add", tr("New agent"), Some(Message::Profile(super::profiles::Action::New))), super::profiles::portal_list(self))),
+                Screen::Artifacts => Some(self.page_panel_with(tr("Library"), Some(self.artifacts.portal_summary()),
                     Some(super::artifacts::Artifacts::portal_search(dark).map(Message::Artifacts)), None, self.artifacts.portal_panel(dark).map(Message::Artifacts))),
                 _ => None,
             };
@@ -252,12 +253,12 @@ impl Mercury {
             })).push(container(self.reveal.surface(card, p.background, 8.0)).width(Fill).height(Fill)
                 .padding(Padding { top: 32.0 + self.reveal.rise(), right: 46.0, bottom: 46.0 - self.reveal.rise(), left: 46.0 }));
         } else if self.layout_menu {
-            let menu = container(column![text("Layout").size(12).font(medium()),
-                menu_action("layout-sidebar-left", "Sessions", Message::ToggleSidebar, p),
-                menu_action("files", "Files", Message::Navigate(Screen::Files), p),
-                menu_action("git-branch", "Review", Message::Navigate(Screen::Git), p),
-                menu_action("terminal", "Terminal", Message::Navigate(Screen::Terminal), p),
-                menu_action("arrow-swap", "Flip panes", Message::FlipPanes, p),
+            let menu = container(column![text(tr("Layout")).size(12).font(medium()),
+                menu_action("layout-sidebar-left", tr("Sessions"), Message::ToggleSidebar, p),
+                menu_action("files", tr("Files"), Message::Navigate(Screen::Files), p),
+                menu_action("git-branch", tr("Review"), Message::Navigate(Screen::Git), p),
+                menu_action("terminal", tr("Terminal"), Message::Navigate(Screen::Terminal), p),
+                menu_action("arrow-swap", tr("Flip panes"), Message::FlipPanes, p),
             ].spacing(4)).padding(8).width(200).style(move |_| panel(p.background, 6.0, Some(p.border)));
             layers = layers.push(container(self.reveal.surface(menu.into(), p.background, 6.0)).width(Fill).height(Fill).align_right(Fill)
                 .padding(Padding { top: 34.0 + self.reveal.rise(), right: 14.0, bottom: 0.0, left: 0.0 }));
@@ -267,7 +268,7 @@ impl Mercury {
                 .padding(Padding { top: 0.0, right: 6.0, bottom: 22.0 - self.reveal.rise(), left: 6.0 })).on_press(Message::Statusbar(statusbar::Action::Close)));
         }
         if self.onboarding.open { layers = layers.push(onboarding::view(self)); }
-        if self.commands.is_open() { layers = layers.push(self.commands.view(self.dark).map(Message::Commands)); }
+        if self.commands.is_open() { layers = layers.push(self.commands.view(self.dark, portal).map(Message::Commands)); }
         if self.models.picker {
             let scrim = self.reveal.scrim(0.22);
             layers=layers.push(container(Space::new().width(Fill).height(Fill)).style(move |_|container::Style {background:Some(Color {a:scrim,..Color::BLACK}.into()),..Default::default()}))
@@ -295,7 +296,7 @@ impl Mercury {
         let next = |j: &mercury_engine::cron::Job| j.next_run_at.as_deref().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map(|t| t.with_timezone(&chrono::Utc));
         let mut jobs: Vec<&mercury_engine::cron::Job> = self.scheduled.jobs().iter().collect();
         jobs.sort_by(|a, b| match (next(a), next(b)) { (Some(x), Some(y)) if x != y => x.cmp(&y), (None, Some(_)) => std::cmp::Ordering::Greater, (Some(_), None) => std::cmp::Ordering::Less, _ => a.title().cmp(b.title()) });
-        let header = button(row![text(spaced("CRON JOBS")).size(10).font(medium()).color(p.accent), text(jobs.len().to_string()).size(10).color(p.muted),
+        let header = button(row![text(spaced(tr("CRON JOBS"))).size(10).font(medium()).color(p.accent), text(jobs.len().to_string()).size(10).color(p.muted),
             icon(if ui_state.open { "chevron-down" } else { "chevron-right" }, 10, p.muted)].spacing(6).align_y(Alignment::Center))
             .padding([6, 4]).style(button::text).on_press(Message::Cron(CronUi::Toggle));
         let mut col = column![header].spacing(1);
@@ -306,17 +307,17 @@ impl Mercury {
             let running = self.scheduled.running_for(&id);
             let paused = job.state == "paused" || !job.enabled;
             let failed = job.last_status.as_deref().is_some_and(|s| matches!(s, "error" | "failed")) || job.state == "error";
-            let (dot, meta) = if let Some(secs) = running { (p.accent, format!("Running · {}", if secs >= 60 { format!("{}m", secs / 60) } else { format!("{secs}s") })) }
-                else if job.state == "completed" { (p.muted, "Completed".into()) }
-                else if paused { (Color::from_rgb8(0xc2, 0x7c, 0x0e), "Paused".into()) }
-                else if failed { (Color::from_rgb8(0xd1, 0x43, 0x43), "Failed".into()) }
-                else if let Some(t) = next(job) { let d = (t - now).num_seconds(); if d < -60 { (Color::from_rgb8(0xd1, 0x43, 0x43), format!("Overdue {}", relative(d))) } else { (Color::from_rgb8(0x1f, 0x8a, 0x65), format!("in {}", relative(d))) } }
+            let (dot, meta) = if let Some(secs) = running { (p.accent, crate::tr_format!("Running · {}", "运行中 · {}", "執行中 · {}", if secs >= 60 { format!("{}m", secs / 60) } else { format!("{secs}s") })) }
+                else if job.state == "completed" { (p.muted, tr("Completed").into()) }
+                else if paused { (Color::from_rgb8(0xc2, 0x7c, 0x0e), tr("Paused").into()) }
+                else if failed { (Color::from_rgb8(0xd1, 0x43, 0x43), tr("Failed").into()) }
+                else if let Some(t) = next(job) { let d = (t - now).num_seconds(); if d < -60 { (Color::from_rgb8(0xd1, 0x43, 0x43), crate::tr_format!("Overdue {}", "已逾期 {}", "已逾期 {}", relative(d))) } else { (Color::from_rgb8(0x1f, 0x8a, 0x65), crate::tr_format!("in {}", "{} 后", "{} 後", relative(d))) } }
                 else { (p.muted, "—".into()) };
             let hovered = ui_state.hover.as_deref() == Some(id.as_str());
             let peeking = ui_state.peek.as_deref() == Some(id.as_str());
             let trailing: Element<'_, Message> = if hovered {
-                row![tooltip(button(icon("zap", 11, p.muted)).padding(3).style(quiet_button).on_press_maybe(running.is_none().then(|| Message::Cron(CronUi::Trigger(id.clone())))), text("Trigger now").size(11), tooltip::Position::Top),
-                    tooltip(button(icon("watch", 11, p.muted)).padding(3).style(quiet_button).on_press(Message::Cron(CronUi::Manage(id.clone()))), text("Manage").size(11), tooltip::Position::Top)].spacing(1).into()
+                row![tooltip(button(icon("zap", 11, p.muted)).padding(3).style(quiet_button).on_press_maybe(running.is_none().then(|| Message::Cron(CronUi::Trigger(id.clone())))), text(tr("Trigger now")).size(11), tooltip::Position::Top),
+                    tooltip(button(icon("watch", 11, p.muted)).padding(3).style(quiet_button).on_press(Message::Cron(CronUi::Manage(id.clone()))), text(tr("Manage")).size(11), tooltip::Position::Top)].spacing(1).into()
             } else { text(meta).size(10).color(p.muted).into() };
             let dot_size = if running.is_some() { 7.0 } else { 5.0 };
             let body = button(row![container(Space::new().width(dot_size).height(dot_size)).style(move |_| panel(dot, 4.0, None)),
@@ -328,35 +329,35 @@ impl Mercury {
                 .on_enter(Message::Cron(CronUi::Hover(Some(id.clone())))).on_exit(Message::Cron(CronUi::Hover(None))).on_right_press(Message::Cron(CronUi::Menu(id.clone()))));
             if ui_state.menu.as_deref() == Some(id.as_str()) {
                 col = col.push(container(column![
-                    menu_action("zap", "Trigger now", Message::Cron(CronUi::Trigger(id.clone())), p),
-                    menu_action(if paused { "play" } else { "debug-pause" }, if paused { "Resume" } else { "Pause" }, Message::Cron(CronUi::Pause(id.clone(), !paused)), p),
-                    menu_action("watch", "Manage", Message::Cron(CronUi::Manage(id.clone())), p),
-                    menu_action("trash", "Delete", Message::Cron(CronUi::Delete(id.clone())), p),
+                    menu_action("zap", tr("Trigger now"), Message::Cron(CronUi::Trigger(id.clone())), p),
+                    menu_action(if paused { "play" } else { "debug-pause" }, if paused { tr("Resume") } else { tr("Pause") }, Message::Cron(CronUi::Pause(id.clone(), !paused)), p),
+                    menu_action("watch", tr("Manage"), Message::Cron(CronUi::Manage(id.clone())), p),
+                    menu_action("trash", tr("Delete"), Message::Cron(CronUi::Delete(id.clone())), p),
                 ].spacing(1)).padding(5).width(Fill).style(move |_| panel(p.background, 5.0, Some(p.border))));
             }
             if peeking {
                 let runs = self.scheduled.recent_runs(&id, 5);
                 let mut peek = column![].spacing(1).padding(Padding { top: 0.0, right: 0.0, bottom: 4.0, left: 22.0 });
-                if runs.is_empty() { peek = peek.push(text("No runs yet").size(11).color(p.muted)); }
+                if runs.is_empty() { peek = peek.push(text(tr("No runs yet")).size(11).color(p.muted)); }
                 for (_, at) in runs {
-                    let when = chrono::DateTime::parse_from_rfc3339(&at).map(|t| t.with_timezone(&chrono::Local).format("%a %b %-d, %H:%M").to_string()).unwrap_or(at);
+                    let when = chrono::DateTime::parse_from_rfc3339(&at).map(|t| t.with_timezone(&chrono::Local).format(tr("%a %b %-d, %H:%M")).to_string()).unwrap_or(at);
                     peek = peek.push(button(text(when).size(11).color(p.muted)).padding([2, 6]).width(Fill).style(quiet_button).on_press(Message::OpenRoutineChat(id.clone())));
                 }
                 col = col.push(peek);
             }
         }
         if jobs.len() > ui_state.visible {
-            col = col.push(button(text(format!("Show {} more", (jobs.len() - ui_state.visible).min(10))).size(11).color(p.muted)).padding([3, 6]).style(button::text).on_press(Message::Cron(CronUi::More)));
+            col = col.push(button(text(crate::tr_format!("Show {} more", "再显示 {} 项", "再顯示 {} 項", (jobs.len() - ui_state.visible).min(10))).size(11).color(p.muted)).padding([3, 6]).style(button::text).on_press(Message::Cron(CronUi::More)));
         }
         container(col).padding(Padding { top: 10.0, right: 0.0, bottom: 6.0, left: 0.0 }).into()
     }
 
     fn sidebar(&self) -> Element<'_, Message> {
         let p = palette(self.dark);
-        let top = row![Space::new().width(75), icon_button("layout-sidebar-left", "Hide sidebar", Message::ToggleSidebar, p), Space::new().width(Fill)].height(34).align_y(Alignment::Center);
+        let top = row![Space::new().width(75), icon_button("layout-sidebar-left", tr("Hide sidebar"), Message::ToggleSidebar, p), Space::new().width(Fill)].height(34).align_y(Alignment::Center);
         let mut new_label = row![
             icon("robot", 16, p.muted),
-            text("New session").size(13),
+            text(tr("New session")).size(13),
             Space::new().width(Fill),
         ].spacing(8).align_y(Alignment::Center);
         if let Some(shortcut) = self.shortcuts.shortcut_label(shortcuts::Action::NewSession) {
@@ -366,27 +367,27 @@ impl Mercury {
             .height(28).padding([0, 8]).width(Fill).style(quiet_button);
         if !self.running { new_session = new_session.on_press(Message::NewChat); }
         let nav = column![new_session,
-            self.nav("symbol-misc", "Capabilities", Screen::Tools), self.nav("comment", "Messaging", Screen::Messaging),
-            self.nav("files", "Artifacts", Screen::Artifacts), self.nav("watch", "Routines", Screen::Cron), self.nav("plug", "Webhooks", Screen::Webhooks), self.nav("account", "Profiles", Screen::Profiles), self.nav("sparkle", "Star map", Screen::Starmap),
+            self.nav("symbol-misc", tr("Capabilities"), Screen::Tools), self.nav("comment", tr("Messaging"), Screen::Messaging),
+            self.nav("files", tr("Artifacts"), Screen::Artifacts), self.nav("watch", tr("Routines"), Screen::Cron), self.nav("plug", tr("Webhooks"), Screen::Webhooks), self.nav("account", tr("Profiles"), Screen::Profiles), self.nav("sparkle", tr("Star map"), Screen::Starmap),
         ].spacing(1);
-        let search = row![icon("search", 14, p.muted), text_input("Search sessions…", &self.search).id("mercury-session-search").on_input(Message::Search).size(13).padding([5, 0]).style(search_input)]
+        let search = row![icon("search", 14, p.muted), text_input(tr("Search sessions…"), &self.search).id("mercury-session-search").on_input(Message::Search).size(13).padding([5, 0]).style(search_input)]
             .spacing(7).align_y(Alignment::Center);
-        let mut pinned = column![section_label("PINNED", None, p)].spacing(2);
+        let mut pinned = column![section_label(tr("PINNED"), None, p)].spacing(2);
         let mut chats = column![].spacing(1);
         let query = self.search.to_lowercase();
         let visible: Vec<_> = self.sessions.iter().filter(|s| self.visible_session(s)).collect();
         if visible.is_empty() {
             let empty = if !query.is_empty() {
-                "No sessions match this search."
+                tr("No sessions match this search.")
             } else if self.archive_filter == ArchiveFilter::Active && self.has_archived_sessions {
-                "No active sessions"
+                tr("No active sessions")
             } else {
-                "No sessions yet"
+                tr("No sessions yet")
             };
             chats = chats.push(container(text(empty).size(12).color(p.muted)).padding([10, 8]));
             if query.is_empty() && self.archive_filter == ArchiveFilter::Active && self.has_archived_sessions {
                 chats = chats.push(container(
-                    button(row![icon("archive", 12, p.muted), text("View archived sessions").size(12).color(p.muted)].spacing(6).align_y(Alignment::Center))
+                    button(row![icon("archive", 12, p.muted), text(tr("View archived sessions")).size(12).color(p.muted)].spacing(6).align_y(Alignment::Center))
                         .on_press(Message::ArchiveFilter(ArchiveFilter::Archived)).padding([5, 8]).style(quiet_button),
                 ).padding([0, 4]));
             }
@@ -408,27 +409,27 @@ impl Mercury {
             chats = chats.push(self.session_row(summary));
         }
         if !self.sessions.iter().any(|summary| summary.pinned) {
-            pinned = pinned.push(container(row![icon("pinned", 11, p.muted), text("Shift-click a chat to pin").size(12).color(p.muted)].spacing(7)).padding([4, 8]));
+            pinned = pinned.push(container(row![icon("pinned", 11, p.muted), text(tr("Shift-click a chat to pin")).size(12).color(p.muted)].spacing(7)).padding([4, 8]));
         }
         let count = format!("{}", self.sessions.iter().filter(|s| !s.pinned && self.visible_session(s)).count());
-        let projects_label = if self.chat.is_remote() { "Gateway scopes" } else { "New project" };
-        let sessions_header = row![section_label(if self.search.is_empty() { "SESSIONS" } else { "RESULTS" }, Some(count), p),
+        let projects_label = if self.chat.is_remote() { tr("Gateway scopes") } else { tr("New project") };
+        let sessions_header = row![section_label(if self.search.is_empty() { tr("SESSIONS") } else { tr("RESULTS") }, Some(count), p),
             Space::new().width(Fill), icon_button("add", projects_label, Message::Navigate(Screen::Workspaces), p),
-            icon_button("list-filter", "Session filters", Message::ToggleSessionFilter, p)].align_y(Alignment::Center);
+            icon_button("list-filter", tr("Session filters"), Message::ToggleSessionFilter, p)].align_y(Alignment::Center);
         let rail = row![
             button(icon("home", 14, p.foreground)).on_press(if self.connections.config.mode == super::connections::Mode::Local { Message::SelectWorkspace(None) } else { Message::GatewayScope(None) }).padding(4).style(move |theme, status| nav_button(theme, status, true)),
             Space::new().width(Fill),
             icon_button("add", projects_label, Message::Navigate(Screen::Workspaces), p),
-            icon_button("cloud", "Gateways", Message::SettingsView(settings::View::Gateways), p),
-            icon_button("ellipsis", "Import sessions", Message::Navigate(Screen::Import), p),
-            icon_button("plug", "Backend", Message::Statusbar(statusbar::Action::Backend), p),
+            icon_button("cloud", tr("Gateways"), Message::SettingsView(settings::View::Gateways), p),
+            icon_button("ellipsis", tr("Import sessions"), Message::Navigate(Screen::Import), p),
+            icon_button("plug", tr("Backend"), Message::Statusbar(statusbar::Action::Backend), p),
         ].spacing(2).align_y(Alignment::Center).height(29);
         let roster = self.bots.roster;
         let tab = |label: &'static str, active: bool, message: Message| button(column![
                 container(text(spaced(label)).size(11).font(medium()).color(if active { p.foreground } else { p.muted })).padding([0, 8]).height(26).center_y(26),
                 container(Space::new().height(2)).width(Fill).style(move |_| panel(if active { p.accent } else { Color::TRANSPARENT }, 0.0, None))].spacing(0))
             .on_press(message).padding(0).width(Length::Shrink).style(quiet_button);
-        let tabs = row![tab("SESSIONS", !roster, Message::Bot(bots::Action::Roster(false))), tab("BOTS", roster, Message::Bot(bots::Action::Roster(true)))]
+        let tabs = row![tab(tr("SESSIONS"), !roster, Message::Bot(bots::Action::Roster(false))), tab(tr("BOTS"), roster, Message::Bot(bots::Action::Roster(true)))]
             .height(28).spacing(0).align_y(Alignment::Start);
         if roster {
             let body = column![top, tabs, bots::sidebar(self), container(rail).padding([2, 12])];
@@ -440,10 +441,15 @@ impl Mercury {
             && self.archive_filter == ArchiveFilter::Active
             && self.sessions.iter().all(|s| !self.visible_session(s));
         let mut body = column![top, tabs, container(nav).padding(Padding { top: 4.0, right: 10.0, bottom: 8.0, left: 10.0 })];
-        if no_sessions {
+        if self.has_other_machines() {
+            body = body.push(container(self.machine_toggle()).padding([0, 10]));
+        }
+        if self.show_machine_chats() {
+            body = body.push(scrollable(self.machine_chats()).height(Fill));
+        } else if no_sessions {
             body = body.push(container(column![icon("root-folder", 20, p.ink(0.36)),
-                text("No sessions yet").size(12).color(p.ink(0.54)),
-                button(row![icon("add", 12, p.muted), text("New project").size(12).color(p.muted)].spacing(5).align_y(Alignment::Center))
+                text(tr("No sessions yet")).size(12).color(p.ink(0.54)),
+                button(row![icon("add", 12, p.muted), text(tr("New project")).size(12).color(p.muted)].spacing(5).align_y(Alignment::Center))
                     .on_press(Message::Navigate(Screen::Workspaces)).padding([6, 9]).style(quiet_button),
             ].spacing(8).align_x(Alignment::Center)).center_x(Fill).center_y(Fill).height(Fill));
         } else {
@@ -455,11 +461,11 @@ impl Mercury {
                     menu_action(if current == filter { "check" } else { name }, label, Message::ArchiveFilter(filter), p)
                 };
                 let mut menu = column![
-                    container(text("Show").size(11).color(p.muted)).padding([4, 8]),
-                    show("circle-filled", "Active sessions", ArchiveFilter::Active),
-                    show("archive", "Archived sessions", ArchiveFilter::Archived),
-                    show("list-unordered", "All sessions", ArchiveFilter::All),
-                    container(text("Order by").size(11).color(p.muted)).padding([4, 8]),
+                    container(text(tr("Show")).size(11).color(p.muted)).padding([4, 8]),
+                    show("circle-filled", tr("Active sessions"), ArchiveFilter::Active),
+                    show("archive", tr("Archived sessions"), ArchiveFilter::Archived),
+                    show("list-unordered", tr("All sessions"), ArchiveFilter::All),
+                    container(text(tr("Order by")).size(11).color(p.muted)).padding([4, 8]),
                 ].spacing(1);
                 for order in session_order::SessionOrder::ALL {
                     let icon = if order == self.session_order { "check" } else { order.icon() };
@@ -484,12 +490,12 @@ impl Mercury {
         let mut row = column![mouse_area(chat).on_right_press(Message::SessionMenu(summary.id.clone()))];
         if self.session_menu.as_ref() == Some(&summary.id) {
             let mut menu = column![
-                menu_action("pinned", if summary.pinned { "Unpin" } else { "Pin" }, Message::TogglePin(summary.id.clone()), p),
-                menu_action("edit", "Rename", Message::RenameFor(summary.id.clone()), p),
-                menu_action("multiple-windows", "Open in new window", Message::OpenInWindow(summary.id.clone()), p),
+                menu_action("pinned", if summary.pinned { tr("Unpin") } else { tr("Pin") }, Message::TogglePin(summary.id.clone()), p),
+                menu_action("edit", tr("Rename"), Message::RenameFor(summary.id.clone()), p),
+                menu_action("multiple-windows", tr("Open in new window"), Message::OpenInWindow(summary.id.clone()), p),
             ].spacing(1);
             if self.connections.config.mode == connections::Mode::Local {
-                menu = menu.push(menu_action("archive", if summary.archived { "Unarchive" } else { "Archive" }, Message::ArchiveSession(summary.id.clone(), !summary.archived), p));
+                menu = menu.push(menu_action("archive", if summary.archived { tr("Unarchive") } else { tr("Archive") }, Message::ArchiveSession(summary.id.clone(), !summary.archived), p));
             }
             row = row.push(container(menu).padding(5).width(Fill).style(move |_| panel(p.background, 5.0, Some(p.border))));
         }
@@ -507,17 +513,17 @@ impl Mercury {
         let mut tab_menu_target: Option<(String, usize)> = None;
         let title:Element<'_,Message>=if self.screen==Screen::Tools {Space::new().width(Fill).into()}
         else if let Some(rename)=&self.rename {
-            row![text_input("Session title",rename).on_input(Message::RenameChanged).on_submit(Message::RenameSave).width(180),button("Save").on_press(Message::RenameSave)].into()
+            row![text_input(tr("Session title"),rename).on_input(Message::RenameChanged).on_submit(Message::RenameSave).width(180),button(tr("Save")).on_press(Message::RenameSave)].into()
         }else{
             let mut strip=row![].align_y(Alignment::Center);
             for tab in &self.tabs.entries {
                 let active=self.tabs.active.as_ref()==Some(&tab.id);
-                let label=spaced(&if tab.draft{"NEW SESSION".to_owned()}else{short(&tab.title,19).to_uppercase()});
+                let label=spaced(&if tab.draft{tr("NEW SESSION").to_owned()}else{short(&tab.title,19).to_uppercase()});
                 // Pressing selects the tab and starts a drag; ⌘-press closes it.
                 let label=mouse_area(container(row![tab_dot(active, p), text(label).size(11).font(medium()).color(if active{p.foreground}else{p.muted})].spacing(6).align_y(Alignment::Center))
                     .width(Fill).height(30).padding([0,5]).align_y(Alignment::Center)).on_press(Message::Tab(tabs::Action::Press(tab.id.clone())));
                 let mut line=row![label].height(30).align_y(Alignment::Center);
-                if self.tabs.entries.len()>1 {line=line.push(icon_button("close","Close tab",Message::Tab(tabs::Action::Close(tab.id.clone())),p));}
+                if self.tabs.entries.len()>1 {line=line.push(icon_button("close",tr("Close tab"),Message::Tab(tabs::Action::Close(tab.id.clone())),p));}
                 let underline=container(Space::new().width(Fill).height(2)).style(move |_|panel(if active{p.accent}else{p.background},0.,None));
                 strip=strip.push(mouse_area(container(column![line,underline]).width(tabs::tab_width(tab)))
                     .on_right_press(Message::Tab(tabs::Action::Menu(tab.id.clone())))
@@ -529,20 +535,20 @@ impl Mercury {
                 .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(1)))
                 .on_scroll(|viewport| Message::Tab(tabs::Action::Scroll(viewport.absolute_offset().x)))
                 .width(visible),
-                icon_button("add","New session",Message::NewChat,p)].align_y(Alignment::Center);
+                icon_button("add",tr("New session"),Message::NewChat,p)].align_y(Alignment::Center);
             tab_menu_target = self.tabs.menu.as_ref().and_then(|id|self.tabs.entries.iter().position(|tab|&tab.id==id).map(|index|(id.clone(),index)));
             tabs_row.into()
         };
         let mut controls = row![].spacing(0).align_y(Alignment::Center);
         if !overlay {
-            if !self.sidebar_open { controls = controls.push(icon_button("layout-sidebar-left", "Show sidebar", Message::ToggleSidebar, p)); }
-            controls = controls.push(icon_button("settings-gear", "Settings", Message::Navigate(Screen::Provider), p))
-                .push(icon_button("layout", "Layout", Message::ToggleLayout, p))
-                .push(icon_button("arrow-swap", "Flip panes", Message::FlipPanes, p))
-                .push(icon_button("layout-sidebar-right", "Files", Message::Navigate(Screen::Files), p))
+            if !self.sidebar_open { controls = controls.push(icon_button("layout-sidebar-left", tr("Show sidebar"), Message::ToggleSidebar, p)); }
+            controls = controls.push(icon_button("settings-gear", tr("Settings"), Message::Navigate(Screen::Provider), p))
+                .push(icon_button("layout", tr("Layout"), Message::ToggleLayout, p))
+                .push(icon_button("arrow-swap", tr("Flip panes"), Message::FlipPanes, p))
+                .push(icon_button("layout-sidebar-right", tr("Files"), Message::Navigate(Screen::Files), p))
                 .push(icon_button(
                     "comment-discussion",
-                    shortcut_tooltip("Enter HUD mode", self.shortcuts.shortcut_label(shortcuts::Action::Hud)),
+                    shortcut_tooltip(tr("Enter HUD mode"), self.shortcuts.shortcut_label(shortcuts::Action::Hud)),
                     Message::Hud(super::hud::Action::Toggle),
                     p,
                 ));
@@ -572,20 +578,20 @@ impl Mercury {
         let command = tooltip(button(container(icon("terminal", 12, p.muted)).center_x(Fill).center_y(Fill))
                 .on_press(Message::Navigate(Screen::CommandCenter)).padding(0).width(28).height(20)
                 .style(move |t, s| bar_button(t, s, self.screen == Screen::CommandCenter)),
-            text("Open Command Center").size(11), tooltip::Position::Top);
+            text(tr("Open Command Center")).size(11), tooltip::Position::Top);
         let mut left = row![command].spacing(2).height(20).align_y(Alignment::Center);
         if sb.shows("gateway-health") {
-            left = left.push(bar_item(if backend_ready { "pulse" } else { "warning" }, if backend_ready { "Backend ready" } else { "Backend unavailable" }.into(), "Backend", Message::Statusbar(statusbar::Action::Backend), false, p));
+            left = left.push(bar_item(if backend_ready { "pulse" } else { "warning" }, if backend_ready { tr("Backend ready") } else { tr("Backend unavailable") }.into(), tr("Backend"), Message::Statusbar(statusbar::Action::Backend), false, p));
         }
         if sb.shows("workspace-cwd") && let Some(project) = self.chat_project() {
-            left = left.push(bar_item("folder-opened", project.name.clone(), "Change workspace", Message::Navigate(Screen::Workspaces), false, p));
+            left = left.push(bar_item("folder-opened", project.name.clone(), tr("Change workspace"), Message::Navigate(Screen::Workspaces), false, p));
         }
-        if sb.shows("agents") { left = left.push(bar_item("robot", "Agents".into(), "Open agents", Message::Navigate(Screen::Agents), self.screen == Screen::Agents, p)); }
-        if sb.shows("cron") { left = left.push(bar_item("watch", "Scheduled".into(), "Scheduled jobs", Message::Navigate(Screen::Cron), self.screen == Screen::Cron, p)); }
+        if sb.shows("agents") { left = left.push(bar_item("robot", tr("Agents").into(), tr("Open agents"), Message::Navigate(Screen::Agents), self.screen == Screen::Agents, p)); }
+        if sb.shows("cron") { left = left.push(bar_item("watch", tr("Scheduled").into(), tr("Scheduled jobs"), Message::Navigate(Screen::Cron), self.screen == Screen::Cron, p)); }
         // Right: live turn metrics, resources, approval mode, terminal, version.
         let mut right = row![].spacing(2).height(20).align_y(Alignment::Center);
         if sb.shows("running-timer") && let Some(started) = sb.turn_started {
-            right = right.push(bar_item("loading", format!("Running {}", statusbar::duration(started)), "Turn running", Message::Statusbar(statusbar::Action::Close), false, p));
+            right = right.push(bar_item("loading", crate::tr_format!("Running {}", "运行中 {}", "執行中 {}", statusbar::duration(started)), tr("Turn running"), Message::Statusbar(statusbar::Action::Close), false, p));
         }
         if sb.shows("context-usage") {
             let used = self.context_parts().iter().map(|(_, tokens)| tokens).sum::<u64>();
@@ -594,30 +600,30 @@ impl Mercury {
                 _ if used > 0 => statusbar::tokens(used),
                 _ => "—".into(),
             };
-            right = right.push(bar_item("layout", label, "Context usage", Message::Statusbar(statusbar::Action::Context), sb.menu == Some(statusbar::Menu::Context), p));
+            right = right.push(bar_item("layout", label, tr("Context usage"), Message::Statusbar(statusbar::Action::Context), sb.menu == Some(statusbar::Menu::Context), p));
         }
         if sb.shows("cache-hit-rate") {
             let cache = sb.cache;
             right = right.push(bar_item("layers", cache.label(), cache.tooltip(), Message::Statusbar(statusbar::Action::Close), false, p));
         }
         if sb.shows("tokens-per-second") {
-            let label = sb.tokens_per_second.map_or("—".into(), |tps| format!("{tps:.0} tok/s"));
-            right = right.push(bar_item("zap", label, "Output speed of the latest reply (estimated)", Message::Statusbar(statusbar::Action::Close), false, p));
+            let label = sb.tokens_per_second.map_or("—".into(), |tps| crate::tr_format!("{tps:.0} tok/s", "{tps:.0} 词元/秒", "{tps:.0} 詞元/秒"));
+            right = right.push(bar_item("zap", label, tr("Output speed of the latest reply (estimated)"), Message::Statusbar(statusbar::Action::Close), false, p));
         }
         if sb.shows("session-timer") && let Some(opened) = sb.opened {
-            right = right.push(bar_item("watch", format!("Focused {}", statusbar::duration(opened)), "Time since this window opened", Message::Statusbar(statusbar::Action::Close), false, p));
+            right = right.push(bar_item("watch", crate::tr_format!("Focused {}", "已专注 {}", "已專注 {}", statusbar::duration(opened)), tr("Time since this window opened"), Message::Statusbar(statusbar::Action::Close), false, p));
         }
         if sb.shows("system-resources") {
             let label = sb.memory.map_or("RAM —".into(), |(used, total)| format!("RAM {}/{}", statusbar::gigabytes(used), statusbar::gigabytes(total)));
-            right = right.push(bar_item("pulse", label, "System resources", Message::Statusbar(statusbar::Action::Resources), sb.menu == Some(statusbar::Menu::Resources), p));
+            right = right.push(bar_item("pulse", label, tr("System resources"), Message::Statusbar(statusbar::Action::Resources), sb.menu == Some(statusbar::Menu::Resources), p));
         }
         if backend_ready && sb.shows("approval-mode") {
             let mode = self.profile_settings.saved.approval_mode.as_str();
             let (_, label, _) = statusbar::APPROVAL_MODES.iter().find(|(v, _, _)| *v == mode).copied().unwrap_or(statusbar::APPROVAL_MODES[1]);
-            right = right.push(bar_item("zap", label.into(), "Approval mode", Message::Statusbar(statusbar::Action::Approval), mode == "off" || sb.menu == Some(statusbar::Menu::Approval), p));
+            right = right.push(bar_item("zap", tr(label).into(), tr("Approval mode"), Message::Statusbar(statusbar::Action::Approval), mode == "off" || sb.menu == Some(statusbar::Menu::Approval), p));
         }
         if sb.shows("terminal") && self.screen == Screen::Chat {
-            right = right.push(bar_item("terminal", String::new(), "Show terminal", Message::Navigate(Screen::Terminal), false, p));
+            right = right.push(bar_item("terminal", String::new(), tr("Show terminal"), Message::Navigate(Screen::Terminal), false, p));
         }
         if let Some((label, title)) = statusbar::build_label() {
             right = right.push(bar_item("hash", label, &title, Message::Navigate(Screen::About), false, p));
@@ -685,30 +691,30 @@ impl Mercury {
                     _ => None,
                 };
                 let (label, detail) = match self.connections.config.mode {
-                    connections::Mode::Ssh => ("SSH Rust backend", self.connections.config.ssh.host.trim()),
-                    connections::Mode::Cloud => ("Hermes Cloud backend", self.connections.config.url.trim()),
-                    connections::Mode::Remote => ("Remote Rust backend", route_origin.unwrap_or_else(|| self.connections.config.url.trim())),
+                    connections::Mode::Ssh => (tr("SSH Rust backend"), self.connections.config.ssh.host.trim()),
+                    connections::Mode::Cloud => (tr("Hermes Cloud backend"), self.connections.config.url.trim()),
+                    connections::Mode::Remote => (tr("Remote Rust backend"), route_origin.unwrap_or_else(|| self.connections.config.url.trim())),
                     connections::Mode::Local => match route_origin {
-                        Some(origin) => ("Remote Rust backend", origin),
-                        None => ("Local Rust backend", ""),
+                        Some(origin) => (tr("Remote Rust backend"), origin),
+                        None => (tr("Local Rust backend"), ""),
                     },
                 };
-                content = content.push(heading("Backend")).push(rule::horizontal(1)).push(container(row![text(label).size(12), Space::new().width(Fill),
-                        text(if self.chat.ready { "Ready" } else { "Unavailable" }).size(12).color(p.muted)].spacing(10)).padding(8));
+                content = content.push(heading(tr("Backend"))).push(rule::horizontal(1)).push(container(row![text(label).size(12), Space::new().width(Fill),
+                        text(if self.chat.ready { tr("Ready") } else { tr("Unavailable") }).size(12).color(p.muted)].spacing(10)).padding(8));
                 if !detail.is_empty() {
                     content = content.push(container(text(detail).size(11).color(p.muted)).padding(Padding { top: 0.0, right: 8.0, bottom: 6.0, left: 8.0 }));
                 }
-                content = content.push(menu_action("settings-gear", "Provider settings", Message::SettingsView(settings::View::Models), p))
-                    .push(menu_action("folder", "Change workspace", Message::Navigate(Screen::Workspaces), p));
+                content = content.push(menu_action("settings-gear", tr("Provider settings"), Message::SettingsView(settings::View::Models), p))
+                    .push(menu_action("folder", tr("Change workspace"), Message::Navigate(Screen::Workspaces), p));
             }
             statusbar::Menu::Approval => {
                 let current = self.profile_settings.saved.approval_mode.as_str();
-                content = content.push(heading("Approval mode")).push(rule::horizontal(1));
+                content = content.push(heading(tr("Approval mode"))).push(rule::horizontal(1));
                 for (value, label, description) in statusbar::APPROVAL_MODES {
                     let selected = current == value;
                     content = content.push(button(row![
                         container(if selected { icon("circle-filled", 7, p.foreground) } else { text("") }).width(14).center_x(14).padding(iced::Padding { top: 4.0, ..Default::default() }),
-                        column![text(label).size(12), text(description).size(11).color(p.muted)].spacing(2)].spacing(6).align_y(Alignment::Start))
+                        column![text(tr(label)).size(12), text(tr(description)).size(11).color(p.muted)].spacing(2)].spacing(6).align_y(Alignment::Start))
                         .on_press(Message::Statusbar(statusbar::Action::SetApproval(value))).padding([6, 8]).width(Fill)
                         .style(move |t, s| bar_button(t, s, false)));
                 }
@@ -731,20 +737,20 @@ impl Mercury {
                     if free > 0 { bar = bar.push(Space::new().width(iced::Length::FillPortion(free))); }
                 }
                 let mut panel_body = column![
-                    row![text("Context").size(12).font(medium()), Space::new().width(Fill),
-                        text(format!("~{} / {} tokens", statusbar::tokens(used), window.map_or("—".into(), statusbar::tokens))).size(11).color(p.muted)].align_y(Alignment::Center),
-                    text(percent.map_or("Context window unknown for this model".into(), |pc| format!("~{pc}% full"))).size(11),
+                    row![text(tr("Context")).size(12).font(medium()), Space::new().width(Fill),
+                        text(crate::tr_format!("~{} / {} tokens", "约 {} / {} 词元", "約 {} / {} 詞元", statusbar::tokens(used), window.map_or("—".into(), statusbar::tokens))).size(11).color(p.muted)].align_y(Alignment::Center),
+                    text(percent.map_or(tr("Context window unknown for this model").into(), |pc| crate::tr_format!("~{pc}% full", "已用约 {pc}%", "已用約 {pc}%"))).size(11),
                     container(bar).width(Fill).height(6).clip(true).style(move |_| panel(p.border, 3.0, None)),
                 ].spacing(10);
                 for ((label, tokens), color) in parts.iter().zip(colors) {
                     if *label == "Summary" && *tokens == 0 { continue; }
                     panel_body = panel_body.push(row![container(Space::new().width(8).height(8)).style(move |_| panel(color, 2.0, None)),
-                        text(*label).size(12).color(p.muted).width(Fill), text(format!("~{}", statusbar::tokens(*tokens))).size(12)].spacing(8).align_y(Alignment::Center));
+                        text(tr(label)).size(12).color(p.muted).width(Fill), text(format!("~{}", statusbar::tokens(*tokens))).size(12)].spacing(8).align_y(Alignment::Center));
                 }
-                if used == 0 { panel_body = panel_body.push(text("Nothing in this conversation yet.").size(11).color(p.muted)); }
+                if used == 0 { panel_body = panel_body.push(text(tr("Nothing in this conversation yet.")).size(11).color(p.muted)); }
                 panel_body = panel_body.push(rule::horizontal(1))
-                    .push(text(if self.running { "Compacting waits until this reply finishes." } else { "Summarise earlier turns to free up room." }).size(11).color(p.muted))
-                    .push(button(row![icon("layers", 12, p.foreground), text("Compact conversation").size(12)].spacing(6).align_y(Alignment::Center))
+                    .push(text(if self.running { tr("Compacting waits until this reply finishes.") } else { tr("Summarise earlier turns to free up room.") }).size(11).color(p.muted))
+                    .push(button(row![icon("layers", 12, p.foreground), text(tr("Compact conversation")).size(12)].spacing(6).align_y(Alignment::Center))
                         .on_press_maybe((!self.running && used > 0).then_some(Message::Statusbar(statusbar::Action::Compact))).padding([5, 8]).width(Fill)
                         .style(move |t, s| bar_button(t, s, false)));
                 content = content.push(container(panel_body).padding(8));
@@ -761,30 +767,30 @@ impl Mercury {
                 };
                 let (value, percent) = self.statusbar.memory.map_or(("—".to_owned(), None), |(used, total)|
                     (format!("{} / {}", statusbar::gigabytes(used), statusbar::gigabytes(total)), (total > 0).then(|| used as f32 * 100.0 / total as f32)));
-                let mut rows = column![text("System resources").size(12).font(medium()), meter("Memory", value, percent)].spacing(10);
+                let mut rows = column![text(tr("System resources")).size(12).font(medium()), meter(crate::i18n::language().select("Memory", "内存", "記憶體"), value, percent)].spacing(10);
                 match self.statusbar.gpu {
                     Some(gpu) => {
                         rows = rows.push(meter("GPU", format!("{}%", gpu.percent), Some(gpu.percent as f32)));
                         let vram = match gpu.memory_total {
                             Some(total) if total > 0 => meter("VRAM", format!("{:.1} GB / {:.1} GB", gpu.memory_used as f64 / (1u64 << 30) as f64, total as f64 / (1u64 << 30) as f64), Some(gpu.memory_used as f32 * 100.0 / total as f32)),
-                            _ => meter("GPU memory", format!("{:.1} GB", gpu.memory_used as f64 / (1u64 << 30) as f64), None),
+                            _ => meter(tr("GPU memory"), format!("{:.1} GB", gpu.memory_used as f64 / (1u64 << 30) as f64), None),
                         };
                         rows = rows.push(vram);
                     }
                     None => rows = rows.push(meter("GPU", "—".into(), None)),
                 }
                 content = content.push(container(column![rows,
-                    text("Sampled every few seconds while the status bar shows it.").size(11).color(p.muted)].spacing(10)).padding(8));
+                    text(tr("Sampled every few seconds while the status bar shows it.")).size(11).color(p.muted)].spacing(10)).padding(8));
             }
             statusbar::Menu::Customize => {
-                content = content.push(heading("Customize status bar")).push(rule::horizontal(1));
+                content = content.push(heading(tr("Customize status bar"))).push(rule::horizontal(1));
                 for (id, label) in statusbar::ITEMS {
                     let on = self.statusbar.shows(id);
-                    content = content.push(button(row![container(if on { icon("check", 12, p.foreground) } else { text("") }).width(16), text(label).size(12)].spacing(6).align_y(Alignment::Center))
+                    content = content.push(button(row![container(if on { icon("check", 12, p.foreground) } else { text("") }).width(16), text(tr(label)).size(12)].spacing(6).align_y(Alignment::Center))
                         .on_press(Message::Statusbar(statusbar::Action::ToggleItem(id))).padding([5, 8]).width(Fill).style(move |t, s| bar_button(t, s, false)));
                 }
-                content = content.push(rule::horizontal(1)).push(menu_action("refresh", "Reset to default", Message::Statusbar(statusbar::Action::Reset), p))
-                    .push(menu_action("eye-closed", "Hide status bar", Message::Statusbar(statusbar::Action::ToggleVisible), p));
+                content = content.push(rule::horizontal(1)).push(menu_action("refresh", tr("Reset to default"), Message::Statusbar(statusbar::Action::Reset), p))
+                    .push(menu_action("eye-closed", tr("Hide status bar"), Message::Statusbar(statusbar::Action::ToggleVisible), p));
             }
         }
         let width = if menu == statusbar::Menu::Customize { 208 } else { 288 };
@@ -802,10 +808,10 @@ impl Mercury {
         if self.attach_menu {
             let p = palette(self.dark);
             content = content.push(container(column![
-                menu_action("files", "Attach file…", Message::Attachment(attachments::Action::Choose), p),
-                menu_action("folder", "Folders", Message::Navigate(Screen::Workspaces), p),
-                menu_action("files", "Files", Message::Navigate(Screen::Files), p),
-                menu_action("symbol-misc", "Skills & Tools", Message::Navigate(Screen::Tools), p),
+                menu_action("files", tr("Attach file…"), Message::Attachment(attachments::Action::Choose), p),
+                menu_action("folder", tr("Folders"), Message::Navigate(Screen::Workspaces), p),
+                menu_action("files", tr("Files"), Message::Navigate(Screen::Files), p),
+                menu_action("symbol-misc", tr("Skills & Tools"), Message::Navigate(Screen::Tools), p),
             ].spacing(3)).padding(6).width(180).style(move |_| panel(p.background, 8.0, Some(p.border))));
         }
         if !self.follow_stream && self.running {
@@ -823,8 +829,8 @@ impl Mercury {
                 results = results.push(column![text(rel).size(12).font(medium()), text(excerpt).size(12)].spacing(3));
             }
             content = content.push(container(column![
-                row![text("Archive results").size(13).font(medium()), Space::new().width(Fill),
-                    icon_button("close", "Dismiss results", Message::DismissArchiveResults, p)].align_y(Alignment::Center),
+                row![text(tr("Archive results")).size(13).font(medium()), Space::new().width(Fill),
+                    icon_button("close", tr("Dismiss results"), Message::DismissArchiveResults, p)].align_y(Alignment::Center),
                 scrollable(results).height(iced::Length::Shrink).width(Fill),
             ].spacing(8)).padding([8, 20]).max_height(230).width(Fill).style(move |_| panel(p.background, 0.0, Some(p.border))));
         }
@@ -836,7 +842,7 @@ impl Mercury {
                     // An opened chat whose transcript has not landed yet says so instead of
                     // drawing the welcome screen over it.
                     None if self.current.is_some() && !self.fresh_draft && !self.chat.ready =>
-                        content = content.push(container(text("Opening conversation…").size(13)
+                        content = content.push(container(text(tr("Opening conversation…")).size(13)
                             .color(palette(self.dark).muted)).center_x(Fill)),
                     None => {}
                 }
@@ -852,19 +858,19 @@ impl Mercury {
     pub(super) fn banner_view<'a>(&self, banner: &'a Banner) -> Element<'a, Message> {
         let p = palette(self.dark);
         container(row![text(&banner.text).size(12).color(if banner.error { hex(0xcf222e) } else { p.muted }).width(Fill),
-            icon_button("close", "Dismiss", Message::Dismiss, p)].spacing(10).align_y(Alignment::Center)).padding([8, 20]).width(Fill)
+            icon_button("close", tr("Dismiss"), Message::Dismiss, p)].spacing(10).align_y(Alignment::Center)).padding([8, 20]).width(Fill)
             .style(move |_| panel(p.background, 0.0, Some(p.border))).into()
     }
 
     /// HUD mode: a drag strip, the composer on top, the transcript hanging below.
     pub(super) fn hud_view(&self) -> Element<'_, Message> {
         let p = palette(self.dark);
-        let title = self.current.as_ref().map_or("New chat".to_owned(), |c| c.title.clone());
+        let title = self.current.as_ref().map_or(tr("New chat").to_owned(), |c| c.title.clone());
         let strip = mouse_area(container(row![Space::new().width(10), icon("comment-discussion", 12, p.muted), text(short(&title, 48)).size(11).color(p.muted),
             Space::new().width(Fill),
             icon_button(
                 "screen-normal",
-                shortcut_tooltip("Leave HUD mode", self.shortcuts.shortcut_label(shortcuts::Action::Hud)),
+                shortcut_tooltip(tr("Leave HUD mode"), self.shortcuts.shortcut_label(shortcuts::Action::Hud)),
                 Message::Hud(super::hud::Action::Toggle),
                 p,
             )]
@@ -875,10 +881,10 @@ impl Mercury {
         // The composer's + menu opens under it, as the main window's opens above it.
         if self.attach_menu {
             band = band.push(container(container(column![
-                menu_action("files", "Attach file…", Message::Attachment(attachments::Action::Choose), p),
-                menu_action("folder", "Folders", Message::Navigate(Screen::Workspaces), p),
-                menu_action("files", "Files", Message::Navigate(Screen::Files), p),
-                menu_action("symbol-misc", "Skills & Tools", Message::Navigate(Screen::Tools), p),
+                menu_action("files", tr("Attach file…"), Message::Attachment(attachments::Action::Choose), p),
+                menu_action("folder", tr("Folders"), Message::Navigate(Screen::Workspaces), p),
+                menu_action("files", tr("Files"), Message::Navigate(Screen::Files), p),
+                menu_action("symbol-misc", tr("Skills & Tools"), Message::Navigate(Screen::Tools), p),
             ].spacing(3)).padding(6).width(180).style(move |_| panel(p.background, 8.0, Some(p.border)))).padding([0, 10]));
         }
         if !self.draft_files.files.is_empty() || self.draft_files.pending > 0 {
@@ -892,7 +898,7 @@ impl Mercury {
             .style(move |_| panel(tint, 12.0, Some(p.border)));
         // The composer's pickers live in this window while the HUD is up (the app window is hidden).
         let mut layers = stack![band];
-        if self.commands.is_open() { layers = layers.push(self.commands.view(self.dark).map(Message::Commands)); }
+        if self.commands.is_open() { layers = layers.push(self.commands.view(self.dark, self.artwork.is_some()).map(Message::Commands)); }
         if self.models.picker {
             layers = layers.push(container(Space::new().width(Fill).height(Fill)).style(|_| container::Style { background: Some(Color { a: 0.22, ..Color::BLACK }.into()), border: iced::Border { radius: 12.0.into(), ..Default::default() }, ..Default::default() }))
                 .push(container(models::picker(self)).width(Fill).height(Fill).center_x(Fill).padding(10));
@@ -906,7 +912,7 @@ impl Mercury {
         let p = palette(self.dark);
         let imported = self.current.as_ref().is_some_and(|s| matches!(s.source, mercury_library::SessionSource::Upstream { .. }));
         let mut messages = column![].spacing(18).padding([20, 24]);
-        if imported { messages = messages.push(text("Imported session · Historical tool records do not establish approval in this app.").size(11).color(p.muted)); }
+        if imported { messages = messages.push(text(tr("Imported session · Historical tool records do not establish approval in this app.")).size(11).color(p.muted)); }
         for (turn_index, turn) in self.history.turns.iter().enumerate() {
             let mut turn_block = column![].spacing(18).width(Fill);
             let (visible, speaker) = super::group_prompt(&turn.prompt);
@@ -917,8 +923,8 @@ impl Mercury {
                 let mut user_block = column![mouse_area(user).on_right_press(Message::MessageMenu(self.run_id, turn_index, usize::MAX))].spacing(4);
                 if self.message_menu == Some((self.run_id, turn_index, usize::MAX)) {
                     let mut menu = column![];
-                    if !visible.is_empty() { menu = menu.push(menu_action("copy", "Copy", Message::Copy(visible.to_owned()), p)); }
-                    menu = menu.push(menu_action("arrow-up", "Resend", Message::Resend(self.run_id, turn_index), p));
+                    if !visible.is_empty() { menu = menu.push(menu_action("copy", tr("Copy"), Message::Copy(visible.to_owned()), p)); }
+                    menu = menu.push(menu_action("arrow-up", tr("Resend"), Message::Resend(self.run_id, turn_index), p));
                     user_block = user_block.push(container(menu).padding(5).width(Fill).style(move |_| panel(p.background, 5.0, Some(p.border))));
                 }
                 turn_block = turn_block.push(user_block);
@@ -939,7 +945,7 @@ impl Mercury {
                         {
                             let open = self.thinking_open.contains(&(turn_index, entry_index));
                             assistant = assistant.push(
-                                button(row![icon("brain", 12, p.muted), text(if open { "Hide thinking" } else { "Thinking" }).size(11).color(p.muted),
+                                button(row![icon("brain", 12, p.muted), text(if open { tr("Hide thinking") } else { tr("Thinking") }).size(11).color(p.muted),
                                     icon(if open { "chevron-up" } else { "chevron-down" }, 10, p.muted)]
                                     .spacing(5).align_y(Alignment::Center))
                                     .padding([2, 0]).style(quiet_button)
@@ -953,7 +959,7 @@ impl Mercury {
                             }
                         }
                         if body.is_empty() && calls.is_empty() {
-                            assistant = assistant.push(text(if turn.status == Status::Running { "Thinking…" } else { "No text response." }).size(12).color(p.muted));
+                            assistant = assistant.push(text(if turn.status == Status::Running { tr("Thinking…") } else { tr("No text response.") }).size(12).color(p.muted));
                         } else if let Some(Some(content)) = self.rendered.get(turn_index).and_then(|r| r.get(entry_index)) {
                             let mut settings = markdown::Settings::with_text_size(appearance::chat_size(13.0), theme_for(self.dark));
                             settings.style.font = appearance::font();
@@ -970,19 +976,19 @@ impl Mercury {
                             assistant = assistant.push(row![icon("chevron-right", 11, p.muted), icon("tools", 12, p.muted), text(tool_label(&call.name)).size(11).color(p.muted)].spacing(5).align_y(Alignment::Center));
                         }
                         if !body.is_empty() && turn.status != Status::Running {
-                            let mut actions=row![tooltip(button(icon("copy", 12, p.muted)).on_press(Message::Copy(body.clone())).padding(3).style(quiet_button), text("Copy").size(11), tooltip::Position::Bottom)].spacing(5);
+                            let mut actions=row![tooltip(button(icon("copy", 12, p.muted)).on_press(Message::Copy(body.clone())).padding(3).style(quiet_button), text(tr("Copy")).size(11), tooltip::Position::Bottom)].spacing(5);
                             if self.voice.speech_unavailable().is_none() {
                                 let id=format!("{turn_index}:{entry_index}");
                                 let speaking=self.voice.speaking.as_ref()==Some(&id);
-                                actions=actions.push(icon_button(if speaking {"primitive-square"} else {"unmute"},if speaking {"Stop speaking"} else {"Read aloud"},Message::Voice(if speaking {voice::Action::StopSpeaking} else {voice::Action::Speak(id,body.clone())}),p));
+                                actions=actions.push(icon_button(if speaking {"primitive-square"} else {"unmute"},if speaking {tr("Stop speaking")} else {tr("Read aloud")},Message::Voice(if speaking {voice::Action::StopSpeaking} else {voice::Action::Speak(id,body.clone())}),p));
                             }
                             assistant = assistant.push(actions);
                         }
                         let mut assistant_block = column![mouse_area(container(assistant).padding([0, 12]).width(Fill)).on_right_press(Message::MessageMenu(self.run_id, turn_index, entry_index))].spacing(4);
                         if self.message_menu == Some((self.run_id, turn_index, entry_index)) {
                             let mut menu = column![];
-                            if !body.is_empty() { menu = menu.push(menu_action("copy", "Copy", Message::Copy(body.clone()), p)); }
-                            menu = menu.push(menu_action("arrow-up", "Resend prompt", Message::Resend(self.run_id, turn_index), p));
+                            if !body.is_empty() { menu = menu.push(menu_action("copy", tr("Copy"), Message::Copy(body.clone()), p)); }
+                            menu = menu.push(menu_action("arrow-up", tr("Resend prompt"), Message::Resend(self.run_id, turn_index), p));
                             assistant_block = assistant_block.push(container(menu).padding(5).width(Fill).style(move |_| panel(p.background, 5.0, Some(p.border))));
                         }
                         turn_block = turn_block.push(assistant_block);
@@ -998,13 +1004,13 @@ impl Mercury {
                         }
                         if !run_open { continue; }
                         let failed = tool_failed(name, result);
-                        let state = if failed && *approved { "Failed" } else if *approved { "" } else if imported { "Historical record" } else { "Denied / not run" };
+                        let state = if failed && *approved { tr("Failed") } else if *approved { "" } else if imported { "Historical record" } else { "Denied / not run" };
                         let mut header = row![icon("chevron-right", 11, p.muted), icon(if *approved { "check" } else { "close" }, 11, p.muted),
                             text(tool_label(name)).size(11).color(p.muted), text(state).size(10).color(p.muted), Space::new().width(Fill),
                             button(icon("copy", 11, p.muted)).on_press(Message::Copy(super::tool_summary::readable(result))).padding(2).style(quiet_button)].spacing(5).align_y(Alignment::Center);
                         if *approved && !failed {
                             if let Some(session_id) = agent_pty_session_id(turn, id, name, result) {
-                                header = header.push(button(text("Open terminal").size(10)).on_press(Message::OpenAgentTerminal(session_id)).padding([3, 7]).style(quiet_button));
+                                header = header.push(button(text(tr("Open terminal")).size(10)).on_press(Message::OpenAgentTerminal(session_id)).padding([3, 7]).style(quiet_button));
                             }
                         }
                         turn_block = turn_block.push(container(column![header,
@@ -1014,10 +1020,10 @@ impl Mercury {
             }
             match &turn.status {
                 Status::Interrupted if turn_index + 1 == self.history.turns.len() && self.chat.pause.active() => {
-                    turn_block = turn_block.push(text("Continuing…").size(11).color(p.muted));
+                    turn_block = turn_block.push(text(tr("Continuing…")).size(11).color(p.muted));
                 }
-                Status::Interrupted => turn_block = turn_block.push(text("Stopped. Partial response saved.").size(11).color(p.muted)),
-                Status::Failed(reason) => turn_block = turn_block.push(container(column![text(reason).size(12).color(hex(0xcf222e)), text("Send a follow-up to try again.").size(11).color(p.muted)].spacing(5)).padding([8, 12])),
+                Status::Interrupted => turn_block = turn_block.push(text(tr("Stopped. Partial response saved.")).size(11).color(p.muted)),
+                Status::Failed(reason) => turn_block = turn_block.push(container(column![text(reason).size(12).color(hex(0xcf222e)), text(tr("Send a follow-up to try again.")).size(11).color(p.muted)].spacing(5)).padding([8, 12])),
                 _ => {},
             }
             messages = messages.push(container(turn_block).id(super::chat_scroll::turn_id(hud, turn_index)).width(Fill));
@@ -1025,7 +1031,7 @@ impl Mercury {
         // A routine's chat shows its run live while the scheduler executes it; the finished turn replaces this.
         if let (Some(current), Some(library)) = (&self.current, &self.library) && current.title.starts_with("Routine · ")
             && let Some(job) = super::routine_chats::job_of(library, &current.id) && let Some(secs) = self.scheduled.live(&job) {
-            let status = format!("Running now · {}:{:02}", secs / 60, secs % 60);
+            let status = crate::tr_format!("Running now · {}:{:02}", "运行中 · {}:{:02}", "執行中 · {}:{:02}", secs / 60, secs % 60);
             messages = messages.push(container(row![icon("watch", 12, p.accent), text(status).size(11).font(medium()).color(p.accent)].spacing(6).align_y(Alignment::Center)).padding([0, 12]));
         }
         for approval in &self.approvals { messages = messages.push(self.approval_view(approval)); }
@@ -1038,11 +1044,11 @@ impl Mercury {
     fn approval_view<'a>(&self, approval: &'a Approval) -> Element<'a, Message> {
         let p = palette(self.dark);
         let args = serde_json::from_str::<serde_json::Value>(&approval.call.arguments).ok().and_then(|v| serde_json::to_string_pretty(&v).ok()).unwrap_or_else(|| approval.call.arguments.clone());
-        container(column![row![icon("shield", 15, p.accent), text("Approval required").size(13).font(medium())].spacing(8).align_y(Alignment::Center),
+        container(column![row![icon("shield", 15, p.accent), text(tr("Approval required")).size(13).font(medium())].spacing(8).align_y(Alignment::Center),
             text(tool_label(&approval.call.name)).size(12),
             scrollable(text(args).size(11).font(Font::MONOSPACE)).height(130),
-            row![Space::new().width(Fill), button(text("Deny").size(12)).on_press(Message::Approve(approval.call.id.clone(), approval.generation, false)).padding([6, 12]).style(outline_button),
-                button(text("Allow once").size(12)).on_press(Message::Approve(approval.call.id.clone(), approval.generation, true)).padding([6, 12]).style(primary_button)].spacing(8),
+            row![Space::new().width(Fill), button(text(tr("Deny")).size(12)).on_press(Message::Approve(approval.call.id.clone(), approval.generation, false)).padding([6, 12]).style(outline_button),
+                button(text(tr("Allow once")).size(12)).on_press(Message::Approve(approval.call.id.clone(), approval.generation, true)).padding([6, 12]).style(primary_button)].spacing(8),
         ].spacing(10)).padding(14).width(Fill).style(move |_| panel(p.background, 8.0, Some(p.border))).into()
     }
 
@@ -1057,6 +1063,7 @@ impl Mercury {
             .placeholder(composer_placeholder(self.current.as_ref().map(|c| c.id.as_str()), self.history.turns.is_empty())).font(appearance::font()).size(appearance::chat_size(13.0)).line_height(1.38).padding([4, 3]).height(height)
             .key_binding(move |press| {
                 use keyboard::key::Named;
+                if !matches!(press.status, text_editor::Status::Focused { .. }) { return None; }
                 // While the slash popup is open it owns the arrows, Tab, Enter and Escape.
                 if slash_open && !press.modifiers.command() && !press.modifiers.shift() {
                     match press.key {
@@ -1090,14 +1097,14 @@ impl Mercury {
         if self.offers_queue(has_payload) {
             controls = controls.push(icon_button(
                 "layers",
-                format!("Queue message · {}", shortcuts::format_combo("mod+enter")),
+                crate::tr_format!("Queue message · {}", "消息加入队列 · {}", "將訊息加入佇列 · {}", shortcuts::format_combo("mod+enter")),
                 Message::QueueCurrent,
                 p,
             ));
         }
         // Wake-word listening keeps the mic open but is not dictation.
         let dictation_busy=(self.voice.recording && !self.voice.wake_listening) || (self.voice.authorizing && !self.voice.wake_listening) || self.voice.finishing;
-        let dictation_label=if self.voice.recording {"Finish dictation"} else if self.voice.authorizing || self.voice.finishing {"Cancel dictation"} else {self.voice.dictation_unavailable().unwrap_or("Dictate")};
+        let dictation_label=if self.voice.recording {tr("Finish dictation")} else if self.voice.authorizing || self.voice.finishing {tr("Cancel dictation")} else {self.voice.dictation_unavailable().unwrap_or(tr("Dictate"))};
         let dictation_action=if self.voice.recording && !self.voice.wake_listening {voice::Action::StopRecord} else if dictation_busy {voice::Action::CancelRecord} else {voice::Action::Record};
         let microphone=button(icon(if self.voice.recording {"primitive-square"} else {"mic"},13,if dictation_busy {p.accent} else {p.muted})).padding(5).style(quiet_button)
             .on_press_maybe((dictation_busy || self.voice.dictation_unavailable().is_none()).then_some(Message::Voice(dictation_action)));
@@ -1108,9 +1115,9 @@ impl Mercury {
             let voice = button(icon("pulse", 14, if on { shell_art::accent().on() } else { p.background })).width(26).height(26).padding(6)
                 .on_press(Message::Voice(voice::Action::Conversation(!on)))
                 .style(move |theme, status| { let mut s = send_button(theme, status); if on { s.background = Some(shell_art::accent().fill().into()); } s });
-            controls = controls.push(tooltip(voice, text(if on { "End voice conversation" } else { "Start voice conversation" }).size(11), tooltip::Position::Top));
+            controls = controls.push(tooltip(voice, text(if on { tr("End voice conversation") } else { tr("Start voice conversation") }).size(11), tooltip::Position::Top));
         } else {
-            controls = controls.push(tooltip(action, text(if show_stop { "Stop" } else if self.running { "Queue message" } else { "Send" }).size(11), tooltip::Position::Top));
+            controls = controls.push(tooltip(action, text(if show_stop { tr("Stop") } else if self.running { tr("Queue message") } else { tr("Send") }).size(11), tooltip::Position::Top));
         }
         let has_selection = self.composer.selection().is_some();
         let editor = mouse_area(crate::wayland::composer_input(editor)).on_right_press(Message::ComposerMenu);
@@ -1118,38 +1125,38 @@ impl Mercury {
             self.portal_composer(editor.into(), has_payload, show_stop)
         } else {
             container(row![
-                icon_button("add", "Attach", Message::ToggleAttach, p), editor, controls,
+                icon_button("add", tr("Attach"), Message::ToggleAttach, p), editor, controls,
             ].spacing(4).align_y(Alignment::Center)).padding([8, 10]).width(Fill).style(move |_| panel(p.card, 4.0,
                 Some(if has_payload || self.running { p.accent } else if self.dark { Color { a: 0.4, ..p.accent } } else { p.border }))).into()
         };
         let mut dock = column![].spacing(6);
         if self.voice.conversation {
-            let state = if self.voice.speaking.is_some() { "Speaking…" } else if self.running { "Thinking…" } else if self.voice.recording { "Listening… pause to send" } else { "Voice conversation" };
+            let state = if self.voice.speaking.is_some() { tr("Speaking…") } else if self.running { tr("Thinking…") } else if self.voice.recording { tr("Listening… pause to send") } else { tr("Voice conversation") };
             dock = dock.push(row![icon("pulse", 12, p.accent), text(state).size(12).color(p.muted), Space::new().width(Fill),
-                button(text("End").size(11)).on_press(Message::Voice(voice::Action::Conversation(false))).padding([3, 8]).style(quiet_button)].spacing(6).align_y(Alignment::Center));
+                button(text(tr("End")).size(11)).on_press(Message::Voice(voice::Action::Conversation(false))).padding([3, 8]).style(quiet_button)].spacing(6).align_y(Alignment::Center));
         }
         if dictation_busy {
-            let label=if self.voice.authorizing {"Waiting for microphone and speech permission…"} else if self.voice.finishing {"Finishing dictation…"} else if self.voice.transcript.is_empty() {"Listening…"} else {&self.voice.transcript};
-            dock=dock.push(row![icon("mic",12,p.accent),text(label).size(12).color(p.muted),Space::new().width(Fill),button(text("Cancel").size(11)).on_press(Message::Voice(voice::Action::CancelRecord)).padding([3,6]).style(quiet_button)].spacing(6).align_y(Alignment::Center));
+            let label=if self.voice.authorizing {tr("Waiting for microphone and speech permission…")} else if self.voice.finishing {tr("Finishing dictation…")} else if self.voice.transcript.is_empty() {tr("Listening…")} else {&self.voice.transcript};
+            dock=dock.push(row![icon("mic",12,p.accent),text(label).size(12).color(p.muted),Space::new().width(Fill),button(text(tr("Cancel")).size(11)).on_press(Message::Voice(voice::Action::CancelRecord)).padding([3,6]).style(quiet_button)].spacing(6).align_y(Alignment::Center));
         }
         if let Some(error)=&self.voice.error {dock=dock.push(text(error).size(11).color(p.muted));}
         if let Some(current) = &self.current {
             for entry in &self.chat.pending_queue {
                 let mut item = row![text(format!("{} · {}", entry.status, short(&entry.text, 100))).size(12).color(p.muted), Space::new().width(Fill)].spacing(6);
                 if entry.status == "parked" {
-                    item = item.push(button(text("Resume").size(11)).on_press(Message::GatewayQueue(current.id.clone(), entry.id.clone(), super::chat_view::QueueAction::Resume)).style(quiet_button));
+                    item = item.push(button(text(tr("Resume")).size(11)).on_press(Message::GatewayQueue(current.id.clone(), entry.id.clone(), super::chat_view::QueueAction::Resume)).style(quiet_button));
                 }
                 if matches!(entry.status.as_str(), "queued" | "parked") {
-                    item = item.push(icon_button("close", "Cancel queued message", Message::GatewayQueue(current.id.clone(), entry.id.clone(), super::chat_view::QueueAction::Cancel), p));
+                    item = item.push(icon_button("close", tr("Cancel queued message"), Message::GatewayQueue(current.id.clone(), entry.id.clone(), super::chat_view::QueueAction::Cancel), p));
                 }
                 if entry.status == "unknown" {
-                    item = item.push(button(text("Mark interrupted and resume queue").size(11)).on_press(Message::GatewayQueue(current.id.clone(), entry.id.clone(), super::chat_view::QueueAction::MarkInterrupted(entry.generation))).style(quiet_button));
+                    item = item.push(button(text(tr("Mark interrupted and resume queue")).size(11)).on_press(Message::GatewayQueue(current.id.clone(), entry.id.clone(), super::chat_view::QueueAction::MarkInterrupted(entry.generation))).style(quiet_button));
                 }
                 dock = dock.push(item);
             }
         }
         if self.chat_project().is_some() {
-            let branch = self.git.branch_label().unwrap_or(self.chat_project().map(|p| p.name.as_str()).unwrap_or("No workspace"));
+            let branch = self.git.branch_label().unwrap_or(self.chat_project().map(|p| p.name.as_str()).unwrap_or(tr("No workspace")));
             dock = dock.push(button(row![icon("git-branch", 12, hex(0x1f8a65)), text(branch).size(11).color(p.muted)].spacing(5).align_y(Alignment::Center))
                 .on_press(Message::Navigate(Screen::Git)).padding([2, 6]).style(quiet_button));
         }
@@ -1157,10 +1164,10 @@ impl Mercury {
         if self.composer_menu {
             let has_text = !self.composer.is_empty();
             let mut menu = column![];
-            if has_selection { menu = menu.push(menu_action("content-cut", "Cut", Message::ComposerCut, p)); }
-            if has_selection { menu = menu.push(menu_action("copy", "Copy", Message::ComposerCopy, p)); }
-            menu = menu.push(menu_action("clipboard", "Paste", Message::ComposerPaste, p));
-            if has_text { menu = menu.push(menu_action("select-all", "Select all", Message::ComposerSelectAll, p)); }
+            if has_selection { menu = menu.push(menu_action("content-cut", tr("Cut"), Message::ComposerCut, p)); }
+            if has_selection { menu = menu.push(menu_action("copy", tr("Copy"), Message::ComposerCopy, p)); }
+            menu = menu.push(menu_action("clipboard", tr("Paste"), Message::ComposerPaste, p));
+            if has_text { menu = menu.push(menu_action("select-all", tr("Select all"), Message::ComposerSelectAll, p)); }
             dock = dock.push(container(menu).padding(5).width(Fill).style(move |_| panel(p.background, 5.0, Some(p.border))));
         }
         // Keep the editor at a stable tree position as menus, suggestions and queued turns change.
@@ -1175,24 +1182,24 @@ impl Mercury {
     fn artifacts(&self) -> Element<'_, Message> {
         // The portal shell shows the redesign's Library page instead (artifacts/portal.rs).
         let library = self.artifacts.view(self.dark, false, self.running, self.webview.offered_link()).map(Message::Artifacts);
-        column![page_title("Library"), library].height(Fill).into()
+        column![page_title(tr("Library")), library].height(Fill).into()
     }
 
 
     fn workspaces(&self) -> Element<'_, Message> {
         let p = palette(self.dark);
         if self.connections.config.mode != super::connections::Mode::Local {
-            let mut scopes = column![text("Gateway scopes").size(18).font(medium())].spacing(8);
+            let mut scopes = column![text(tr("Gateway scopes")).size(18).font(medium())].spacing(8);
             if self.chat.scopes_available {
-                scopes = scopes.push(button(text(if self.chat.scope.is_none() { "General · selected" } else { "General" }).size(13)).padding(10).width(Fill).style(quiet_button).on_press_maybe((!self.running).then_some(Message::GatewayScope(None))));
+                scopes = scopes.push(button(text(if self.chat.scope.is_none() { tr("General · selected") } else { tr("General") }).size(13)).padding(10).width(Fill).style(quiet_button).on_press_maybe((!self.running).then_some(Message::GatewayScope(None))));
                 for (id, name) in &self.chat.remote_projects {
-                    let label = if self.chat.scope.as_ref() == Some(id) { format!("{name} · selected") } else { name.clone() };
+                    let label = if self.chat.scope.as_ref() == Some(id) { crate::tr_format!("{name} · selected", "{name} · 已选中", "{name} · 已選取") } else { name.clone() };
                     scopes = scopes.push(button(text(label).size(13)).padding(10).width(Fill).style(quiet_button).on_press_maybe((!self.running).then(|| Message::GatewayScope(Some(id.clone())))));
                 }
             } else {
-                scopes = scopes.push(text("This gateway does not advertise project-scoped chat lists.").size(13).color(p.muted));
+                scopes = scopes.push(text(tr("This gateway does not advertise project-scoped chat lists.")).size(13).color(p.muted));
             }
-            scopes = scopes.push(button(text("Close").size(12)).style(quiet_button).on_press(Message::Navigate(Screen::Chat)));
+            scopes = scopes.push(button(text(tr("Close")).size(12)).style(quiet_button).on_press(Message::Navigate(Screen::Chat)));
             return container(container(scopes).padding(24).width(560).style(move |_| panel(p.background, 9.0, Some(p.border)))).center_x(Fill).center_y(Fill).height(Fill).into();
         }
         let mut list = column![].spacing(6);
@@ -1200,10 +1207,10 @@ impl Mercury {
         for (index, project) in self.projects.iter().enumerate() {
             if let Some((id, name)) = &self.workspace_rename && id == &project.id {
                 list = list.push(row![
-                    text_input("Project name", name).size(13).padding(9).style(field_input)
+                    text_input(tr("Project name"), name).size(13).padding(9).style(field_input)
                         .on_input(Message::WorkspaceName).on_submit(Message::SaveWorkspaceName),
-                    button(text("Save").size(12)).style(primary_button).on_press(Message::SaveWorkspaceName),
-                    button(text("Cancel").size(12)).style(quiet_button).on_press(Message::CancelWorkspaceRename),
+                    button(text(tr("Save")).size(12)).style(primary_button).on_press(Message::SaveWorkspaceName),
+                    button(text(tr("Cancel")).size(12)).style(quiet_button).on_press(Message::CancelWorkspaceRename),
                 ].spacing(8).align_y(Alignment::Center));
                 continue;
             }
@@ -1211,16 +1218,16 @@ impl Mercury {
                 .padding(10).width(Fill).style(quiet_button);
             if !self.running { item = item.on_press(Message::SelectWorkspace(Some(project.id.clone()))); }
             let mut actions = row![item].align_y(Alignment::Center);
-            if index > 0 { actions = actions.push(icon_button("arrow-up", "Move up", Message::MoveWorkspace(project.id.clone(), true), p)); }
-            if index < last { actions = actions.push(icon_button("arrow-down", "Move down", Message::MoveWorkspace(project.id.clone(), false), p)); }
-            list = list.push(actions.push(icon_button("edit", "Rename project", Message::RenameWorkspace(project.id.clone()), p)));
+            if index > 0 { actions = actions.push(icon_button("arrow-up", tr("Move up"), Message::MoveWorkspace(project.id.clone(), true), p)); }
+            if index < last { actions = actions.push(icon_button("arrow-down", tr("Move down"), Message::MoveWorkspace(project.id.clone(), false), p)); }
+            list = list.push(actions.push(icon_button("edit", tr("Rename project"), Message::RenameWorkspace(project.id.clone()), p)));
         }
-        let mut path = text_input("Project folder", &self.workspace_path).padding(9).size(13).style(field_input);
-        let mut browse = button(text("Browse…").size(12)).padding([8, 12]).style(outline_button);
-        let mut add = button(text("Add project").size(12)).padding([8, 12]).style(primary_button);
+        let mut path = text_input(tr("Project folder"), &self.workspace_path).padding(9).size(13).style(field_input);
+        let mut browse = button(text(tr("Browse…")).size(12)).padding([8, 12]).style(outline_button);
+        let mut add = button(text(tr("Add project")).size(12)).padding([8, 12]).style(primary_button);
         if !self.running { path = path.on_input(Message::WorkspacePath).on_submit(Message::AddWorkspace); browse = browse.on_press(Message::BrowseWorkspace); if !self.workspace_path.trim().is_empty() { add = add.on_press(Message::AddWorkspace); } }
-        let content = container(scrollable(column![row![text("Projects").size(18).font(medium()), Space::new().width(Fill), icon_button("close", "Close", Message::Navigate(Screen::Chat), p)].align_y(Alignment::Center),
-            list, text("Project folder").size(12), path, row![browse, Space::new().width(Fill), add].spacing(8),
+        let content = container(scrollable(column![row![text(tr("Projects")).size(18).font(medium()), Space::new().width(Fill), icon_button("close", tr("Close"), Message::Navigate(Screen::Chat), p)].align_y(Alignment::Center),
+            list, text(tr("Project folder")).size(12), path, row![browse, Space::new().width(Fill), add].spacing(8),
             super::project_discovery::suggestions(self),
         ].spacing(16))).padding(24).width(560).max_height(640).style(move |_| panel(p.background, 9.0, Some(p.border)));
         container(content).center_x(Fill).center_y(Fill).height(Fill).into()
@@ -1229,17 +1236,31 @@ impl Mercury {
     fn about(&self) -> Element<'_, Message> {
         let p = palette(self.dark);
         let data = Session::default_dir().map(|p| p.display().to_string()).unwrap_or_default();
-        container(container(column![row![text("About Mercury").size(20).font(medium()), Space::new().width(Fill), icon_button("close", "Close", Message::Navigate(Screen::Chat), p)].align_y(Alignment::Center),
-            text(format!("Mercury {}", crate::updates::current())).size(13), text(format!("Local profile: {}", super::profiles::current_name())).size(13),
+        container(container(column![row![text(tr("About Mercury")).size(20).font(medium()), Space::new().width(Fill), icon_button("close", tr("Close"), Message::Navigate(Screen::Chat), p)].align_y(Alignment::Center),
+            text(format!("Mercury {}", crate::updates::current())).size(13), text(crate::tr_format!("Local profile: {}", "本地配置文件：{}", "本機設定檔：{}", super::profiles::current_name())).size(13),
             text(data).size(11).font(Font::MONOSPACE).color(p.muted),
-            button(text("Import sessions").size(12)).on_press(Message::Navigate(Screen::Import)).padding([7, 10]).style(outline_button),
+            button(text(tr("Import sessions")).size(12)).on_press(Message::Navigate(Screen::Import)).padding([7, 10]).style(outline_button),
         ].spacing(18)).padding(26).width(600).style(move |_| panel(p.background, 9.0, Some(p.border)))).center_x(Fill).center_y(Fill).height(Fill).into()
     }
 }
 
 pub(super) fn medium() -> Font { Font { weight: iced::font::Weight::Medium, ..appearance::font() } }
-pub(super) fn short(value: &str, limit: usize) -> String { if value.chars().count() > limit { format!("{}…", value.chars().take(limit.saturating_sub(1)).collect::<String>()) } else { value.into() } }
-pub(super) fn tool_label(name: &str) -> &str { match name { "get_current_time" => "Read system clock", "read_file" => "Read file", "list_directory" => "List directory", "search_files" => "Search files", "write_file" => "Write file", "skills_list" => "Skills", "skill_view" => "Read skill", _ => name } }
+/// Fit a label to display columns without splitting a grapheme or its variation selector.
+pub(super) fn short(value: &str, limit: usize) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+
+    if limit == 0 { return String::new(); }
+    let mut columns = 0;
+    let mut cut = 0;
+    for (offset, cluster) in value.grapheme_indices(true) {
+        columns += cluster.width();
+        if columns > limit { return format!("{}…", &value[..cut]); }
+        if columns < limit { cut = offset + cluster.len(); }
+    }
+    value.into()
+}
+pub(super) fn tool_label(name: &str) -> &str { match name { "get_current_time" => tr("Read system clock"), "read_file" => tr("Read file"), "list_directory" => tr("List directory"), "search_files" => tr("Search files"), "write_file" => tr("Write file"), "skills_list" => tr("Skills"), "skill_view" => tr("Read skill"), _ => name } }
 fn section_label(label: &str, count: Option<String>, p: Palette) -> Element<'_, Message> {
     // sidebar-label.tsx: an 8px dithered square in the theme primary, not a glyph.
     let dot = container(Space::new().width(8).height(8)).style(move |_| container::Style {
@@ -1292,15 +1313,15 @@ pub(super) fn session_tab_menu<'a>(
     };
     responsive(move |size| {
         let (left, width) = tabs::menu_layout(offset, scroll, size.width, inset);
-        let mut menu = column![menu_action("close", "Close", Message::Tab(tabs::Action::Close(id.clone())), p)].spacing(1);
+        let mut menu = column![menu_action("close", tr("Close"), Message::Tab(tabs::Action::Close(id.clone())), p)].spacing(1);
         if has_others {
-            menu = menu.push(menu_action("close", "Close others", Message::Tab(tabs::Action::CloseOthers(id.clone())), p));
+            menu = menu.push(menu_action("close", tr("Close others"), Message::Tab(tabs::Action::CloseOthers(id.clone())), p));
         }
         if has_right {
-            menu = menu.push(menu_action("chevron-right", "Close to the right", Message::Tab(tabs::Action::CloseToRight(id.clone())), p));
+            menu = menu.push(menu_action("chevron-right", tr("Close to the right"), Message::Tab(tabs::Action::CloseToRight(id.clone())), p));
         }
-        menu = menu.push(menu_action("close", "Close all", Message::Tab(tabs::Action::CloseAll), p))
-            .push(menu_action("close", "Dismiss", Message::Tab(tabs::Action::Dismiss), p));
+        menu = menu.push(menu_action("close", tr("Close all"), Message::Tab(tabs::Action::CloseAll), p))
+            .push(menu_action("close", tr("Dismiss"), Message::Tab(tabs::Action::Dismiss), p));
         let card = container(menu).width(width).padding(4).style(move |_| panel(p.background, 5.0, Some(p.border)));
         container(card).padding(Padding { top: 2.0, right: inset, bottom: 4.0, left }).width(Fill).into()
     }).height(Length::Shrink).into()
@@ -1333,7 +1354,7 @@ fn composer_placeholder(conversation: Option<&str>, fresh: bool) -> &'static str
     const FOLLOW_UPS: [&str; 7] = ["Send a follow-up", "Add more context", "Refine the request", "What's next?", "Keep it going", "Push it further", "Adjust or continue"];
     let list = if fresh { &STARTERS } else { &FOLLOW_UPS };
     let seed = conversation.unwrap_or_default().bytes().fold(5381u32, |h, b| h.wrapping_mul(33) ^ b as u32);
-    list[seed as usize % list.len()]
+    tr(list[seed as usize % list.len()])
 }
 /// PageHeader H1: the display face at 40px on the page's 60px top.
 /// A portal page's stage: its column centred at the page width, the page's own top inset.
@@ -1429,6 +1450,40 @@ mod composer_focus_tests {
         assert_eq!(composer_placeholder(Some("chat-3"), true), "Give Mercury a task");
         assert_eq!(composer_placeholder(Some("chat-3"), false), "Add more context");
         assert_eq!(composer_placeholder(None, true), "Ask anything");
+    }
+
+    #[test]
+    fn only_the_focused_composer_handles_ime_commit_and_enter() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            use iced::advanced::{clipboard, input_method, mouse, renderer::Headless, widget::operation::focusable};
+            use iced::keyboard::{Key, key::{Code, Named, Physical}};
+            use iced_runtime::{UserInterface, user_interface::Cache};
+
+            let (app, _boot) = Mercury::new();
+            let mut renderer = iced::futures::executor::block_on(
+                iced::Renderer::new(appearance::UI_FONT, 14.into(), Some("tiny-skia"))
+            ).unwrap();
+            let mut ui = UserInterface::build(app.composer_view(), iced::Size::new(900., 180.), Cache::new(), &mut renderer);
+            let events = [
+                iced::Event::InputMethod(input_method::Event::Commit("中文".into())),
+                iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: Key::Named(Named::Enter), modified_key: Key::Named(Named::Enter),
+                    physical_key: Physical::Code(Code::Enter), location: keyboard::Location::Standard,
+                    modifiers: keyboard::Modifiers::empty(), text: None, repeat: false,
+                }),
+            ];
+            for focused in [false, true] {
+                if focused {
+                    ui.operate(&renderer, &mut focusable::focus(iced::advanced::widget::Id::new(COMPOSER_ID)));
+                }
+                let mut messages = Vec::new();
+                let _ = ui.update(&events, mouse::Cursor::Unavailable, &mut renderer, &mut clipboard::Null, &mut messages);
+                assert_eq!(messages.iter().any(|m| matches!(m, Message::Send)), focused);
+                assert_eq!(messages.iter().any(|m| matches!(m,
+                    Message::Edit(text_editor::Action::Edit(text_editor::Edit::Paste(value))) if value.as_str() == "中文"
+                )), focused);
+            }
+        });
     }
 
     #[test]

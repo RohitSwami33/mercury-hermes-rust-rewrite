@@ -1,0 +1,2 @@
+"NSMicrophoneUsageDescription" = "Mercury uses your microphone for dictation and voice conversations. If you enable a wake phrase, Mercury also listens for it while idle.";
+"NSSpeechRecognitionUsageDescription" = "Mercury recognizes the wake phrase and transcribes speech on this Mac. Recordings are not sent to a model provider.";

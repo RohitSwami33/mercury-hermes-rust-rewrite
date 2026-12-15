@@ -11,14 +11,14 @@ use system::Output;
 mod tests;
 
 pub(super) trait Sink {
-    fn play(&self, body: &str, preferences: &Preferences) -> Result<(), String>;
+    fn play(&self, body: &str, voice_id: &str, speed: f32) -> Result<(), String>;
     fn busy(&self) -> Result<bool, String>;
     fn stop(&self);
 }
 
 impl Sink for Output {
-    fn play(&self, body: &str, preferences: &Preferences) -> Result<(), String> {
-        self.speak(body, preferences)
+    fn play(&self, body: &str, voice_id: &str, speed: f32) -> Result<(), String> {
+        self.speak(body, voice_id, speed)
     }
 
     fn busy(&self) -> Result<bool, String> {
@@ -166,7 +166,8 @@ impl Mercury {
             .voice
             .output
             .get_or_insert_with(|| Box::new(Output::new()));
-        match output.play(&body, &self.voice.preferences) {
+        let voice_id = self.voice.preferences.output_voice_id(&self.voice.voices);
+        match output.play(&body, voice_id, self.voice.preferences.speed) {
             Ok(()) => {
                 self.voice.speaking = Some(id);
                 self.voice.speech_owner = Some(owner);
