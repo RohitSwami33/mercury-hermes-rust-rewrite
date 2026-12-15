@@ -180,7 +180,7 @@ pub struct McpServerSettings {
 /// Which of a server's tools the agent may use, by the server's own tool names. Entries are exact
 /// names or `*`/`?` patterns. `include` keeps only matching tools (an empty list keeps none) and
 /// wins over `exclude`, which drops matching tools.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct McpToolFilter {
     // Keep explicit clears visible when config.set checks the round trip.
@@ -197,7 +197,7 @@ impl McpToolFilter {
         }
     }
 
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         let entries: Vec<&String> = self.include.iter().flatten().chain(&self.exclude).collect();
         ensure!(entries.len() <= 256, "An MCP tool filter can hold at most 256 names");
         ensure!(

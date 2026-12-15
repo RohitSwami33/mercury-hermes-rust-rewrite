@@ -91,6 +91,12 @@ fn is_whole_template(value: &str) -> bool {
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Server {
     pub name: String,
+    /// Fresh on creation, including when a removed server is added back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_id: Option<String>,
+    /// Named filters are installed with the entry. Legacy rows use the URL settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<crate::settings::McpToolFilter>,
     /// Canonical URL as produced by `connector::validated`.
     pub url: String,
     #[serde(default)]
@@ -192,6 +198,7 @@ impl Server {
 /// a raw store read presents them.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CredentialSnapshot {
+    pub entry_binding: String,
     pub url: String,
     pub token: Option<String>,
     pub env_token: bool,
@@ -217,7 +224,12 @@ impl std::fmt::Debug for CredentialSnapshot {
 
 impl CredentialSnapshot {
     pub fn of(server: &Server) -> Self {
+        let mut binding = vec![server.name.as_str(), server.entry_id.as_deref().unwrap_or_default()];
+        for (name, value) in &server.headers {
+            binding.extend([name.as_str(), value.as_str()]);
+        }
         Self {
+            entry_binding: crate::prompt_snapshot::identity(&binding),
             url: server.url.clone(),
             token: server.token.clone(),
             env_token: server.env_token,
@@ -242,6 +254,7 @@ impl CredentialSnapshot {
 /// is restricted to a short tool-safe token.
 pub fn validate_name(name: &str) -> Result<String> {
     let name = name.trim();
+    ensure!(!name.contains("__") && !name.ends_with('_'), "MCP server name conflicts with the '__' tool separator");
     ensure!(
         !name.is_empty()
             && name.len() <= 48
@@ -488,6 +501,9 @@ pub fn read(root: &Path) -> Result<Vec<Server>> {
             server.name
         );
         validate_headers(&server.headers)?;
+        if let Some(tools) = &server.tools {
+            tools.validate()?;
+        }
         let mut header_names = std::collections::BTreeSet::new();
         for name in server.headers.keys() {
             ensure!(
@@ -659,6 +675,9 @@ pub(crate) fn mutate_locked_conditional(
     for server in &mut servers {
         normalize_header_names(&mut server.headers)?;
         validate_headers(&server.headers)?;
+        if let Some(tools) = &server.tools {
+            tools.validate()?;
+        }
         // An environment-sourced token is never copied to disk, even when
         // an unrelated mutation carries the materialized entry through.
         if server.env_token {
@@ -805,6 +824,8 @@ mod tests {
     fn entry(name: &str, url: &str) -> Server {
         Server {
             name: name.into(),
+            entry_id: None,
+            tools: None,
             url: url.into(),
             headers: BTreeMap::new(),
             token: None,
@@ -818,6 +839,9 @@ mod tests {
         assert_eq!(validate_name("  filesystem ").unwrap(), "filesystem");
         assert!(validate_name("").is_err());
         assert!(validate_name("-bad").is_err());
+        assert!(validate_name("a__b").is_err());
+        assert!(validate_name("a_").is_err());
+        assert_eq!(validate_name("a_b").unwrap(), "a_b");
         assert!(validate_name("has space").is_err());
         assert!(validate_name(&"x".repeat(49)).is_err());
         assert_eq!(env_var_for("mcp"), "MCP_MCP_API_KEY");

@@ -544,6 +544,7 @@ fn oauth_terminal_flows_are_retained_by_count_not_expiry() {
             auth_url: "http://127.0.0.1/authorize".to_owned(),
             issuer: String::new(),
             credential_snapshot: crate::mcp_store::CredentialSnapshot {
+                entry_binding: String::new(),
                 url: String::new(),
                 token: None,
                 env_token: false,
@@ -1256,6 +1257,7 @@ fn oauth_entry_points_purge_expired_flows_and_terminal_flows_drop_secrets() {
             auth_url: "https://auth.example.com/authorize?state=state-secret".to_owned(),
             issuer: String::new(),
             credential_snapshot: crate::mcp_store::CredentialSnapshot {
+                entry_binding: String::new(),
                 url: String::new(),
                 token: Some("sealed-token".to_owned()),
                 env_token: false,

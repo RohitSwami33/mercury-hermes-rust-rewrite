@@ -321,6 +321,51 @@ fn oauth_state_from(auth_url: &str) -> String {
 }
 
 #[tokio::test]
+async fn shared_endpoint_keeps_each_named_tool_policy_and_refuses_ambiguous_prefixes() {
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = start_gateway(dir.path()).await;
+    let local = peer(true);
+    let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &local).await;
+    let url = fixture_mcp_server().await;
+    for (name, tool) in [("viewer", "read_file"), ("editor", "write_file")] {
+        call("mcp.servers.add", json!({"name":name,"config":{"url":url,"tools":{"include":[tool]}}})).await.unwrap();
+    }
+    for (name, tool) in [("viewer", "read_file"), ("editor", "write_file")] {
+        let result = call("mcp.servers.test", json!({"name":name})).await.unwrap();
+        assert_eq!(result["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(result["tools"][0]["name"], tool);
+    }
+    call("mcp.servers.add", json!({"name":"a","config":{"url":url}})).await.unwrap();
+    // a/b__c and a__b/c would both publish a__b__c.
+    assert!(call("mcp.servers.add", json!({"name":"a__b","config":{"url":url}})).await.is_err());
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn oauth_cannot_authorize_a_recreated_entry_even_with_identical_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = start_gateway(dir.path()).await;
+    let local = peer(true);
+    let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &local).await;
+    let base = oauth_fixture_provider().await;
+    let entry = |tenant: &str| json!({"name":"files","config":{"url":format!("{base}/mcp"),"headers":{"X-Tenant":tenant}}});
+    call("mcp.servers.add", entry("one")).await.unwrap();
+    for tenant in ["one", "two"] {
+        let started = call("mcp.servers.oauth.start", json!({"name":"files","client_redirect_uri":"http://127.0.0.1:40123/callback"})).await.unwrap();
+        let state = oauth_state_from(started["auth_url"].as_str().unwrap());
+        call("mcp.servers.remove", json!({"name":"files"})).await.unwrap();
+        call("mcp.servers.add", entry(tenant)).await.unwrap();
+        let error = call("mcp.servers.oauth.callback", json!({
+            "name":"files", "session_id":started["session_id"], "state":state, "code":"code-1", "iss":base
+        })).await.unwrap_err();
+        assert!(error.message.contains("server changed"), "{error:?}");
+        let replacement = mercury_engine::connector::server(dir.path(), "files").unwrap().unwrap();
+        assert!(!replacement.has_token());
+    }
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn oauth_flow_round_trip_persists_a_token_without_echo() {
     let dir = tempfile::tempdir().unwrap();
     let gateway = start_gateway(dir.path()).await;
@@ -638,8 +683,7 @@ async fn add_with_tools_rolls_back_when_the_settings_write_fails() {
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0]["name"], "read_file");
 
-    // Corrupt the settings file: the store commit succeeds, the locked
-    // settings write fails, and the add must roll its entry back.
+    // Unreadable profile settings must fail the add before publishing the entry.
     fs::write(dir.path().join("agent-settings.json"), "not json").unwrap();
     let failed = call("mcp.servers.add", json!({"name":"doomed","config":{"url":url,"tools":{"include":["read_file"]}}})).await.unwrap_err();
     assert_ne!(failed.code, -32601);
@@ -687,6 +731,8 @@ fn rollback_identity_requires_the_just_added_url_and_token() {
     use mercury_engine::mcp_store::Server;
     let entry = |name: &str, url: &str, token: Option<&str>| Server {
         name: name.to_owned(),
+        entry_id: None,
+        tools: None,
         url: url.to_owned(),
         headers: Default::default(),
         token: token.map(str::to_owned),
