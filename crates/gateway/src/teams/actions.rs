@@ -84,7 +84,11 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "clarify.respond" => on(Session, &["clarify_turn"]),
         "session.control" => on(Session, &["control_session"]),
         "prompt.resolve_unknown" => on(Session, &["resolve_unknown_turn"]),
-        "prompt.resume_parked" => on(Session, &["resume_parked_turn"]),
+        // Cross-session by bare request id, with no session to scope it to:
+        // owner-only, like the other unscoped profile effects. A member who
+        // missed a prompt frame answers through the session-scoped verbs.
+        "request.answer" => on(UnscopedProfile, &[]),
+        "prompt.resume_parked" | "prompt.resume_queue" => on(Session, &["resume_parked_turn"]),
         "session.title" => on(Session, &["rename_session"]),
         "session.cwd.set" => on(Session, &["set_session_cwd"]),
         "session.mutate" => match params["operation"].as_str() {
@@ -106,6 +110,8 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "session.prune" => on(BulkSessions, &["delete_session"]),
         "session.archive" => on(Session, &["archive_session"]),
         "session.undo" => on(Session, &["rewind_session"]),
+        "terminal.resize" if params["cols"].is_null() => on(Session, &["view_session"]),
+        "terminal.resize" => on(Session, &["control_session"]),
         "catalog.session.delete" | "session.delete" => on(Session, &["delete_session"]),
         "session.compress" => on(Session, &["compress_session"]),
         "session.rewind.preview" => on(UnscopedProfile, &[]),
@@ -206,7 +212,10 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         | "bot_relay.outbox.drain"
         | "bot_relay.reply"
         | "bot_relay.roster.sync"
-        | "bot_relay.settle" => on(UnscopedProfile, &[]),
+        | "bot_relay.settle"
+        | "worker.adopt"
+        | "worker.persist"
+        | "worker.register" => on(UnscopedProfile, &[]),
         "insights.get" | "usage.bars" => on(Profile, &["view_gateway_diagnostics"]),
         "setup.status" => on(Profile, &["view_setup"]),
         "verification.status" => on(Profile, &["view_setup"]),

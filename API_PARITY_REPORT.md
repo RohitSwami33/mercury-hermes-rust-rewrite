@@ -27,14 +27,14 @@ The [HTTP Runs API](crates/gateway/src/http_runs.rs) accepts submissions, approv
 The default gateway combines the [gateway](crates/gateway/src/lib.rs), [profile](crates/gateway/src/methods.rs), [Teams](crates/gateway/src/teams.rs), [roster](crates/gateway/src/roster_sessions.rs) and [governed memory](crates/gateway/src/governed_memory.rs) tables. This includes the Reliquary method `plugins.memory.source_read`. The four-table comparison at `e2fef0cd09` counted 209 distinct names before adding that conditional registration.
 
 <!-- gateway-inventory:begin -->
-Mercury declares **212** static methods in the default build. **130** match names in the pinned contract and **82** fall outside its two lists.
+Mercury declares **218** static methods in the default build. **135** match names in the pinned contract and **83** fall outside its two lists.
 
 | Stock list | Unique names | In Mercury's static tables | Absent |
 | --- | ---: | ---: | ---: |
-| `methods` | 265 | 108 | 157 |
-| `x-canonical-methods` | 54 | 37 | 17 |
+| `methods` | 265 | 110 | 155 |
+| `x-canonical-methods` | 54 | 40 | 14 |
 | In both | 25 | 15 | 10 |
-| Either list | 294 | 130 | 164 |
+| Either list | 294 | 135 | 159 |
 <!-- gateway-inventory:end -->
 
 The [Rust inventory check](docs/development.md#refresh-the-gateway-inventory) compares exact, case-sensitive names in the OpenRPC arrays with the compiled registrations. The last row counts each shared name once. A name match still requires validation of the payload, events, permissions, retries and side effects. [Full inventory](FEATURE_PARITY.md#gateway-contract-inventory)

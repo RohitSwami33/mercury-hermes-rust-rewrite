@@ -1076,6 +1076,7 @@ fn member_session_effect(method: &str, params: &Value) -> bool {
         | "prompt.cancel"
         | "prompt.resolve_unknown"
         | "prompt.resume_parked"
+        | "prompt.resume_queue"
         | "session.interrupt"
         | "approval.pending"
         | "approval.received"
@@ -1108,7 +1109,7 @@ mod tests {
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 194);
+        assert_eq!(methods.len(), 200);
         assert!(!member_profile_read("profiles.configure"));
         assert!(member_profile_read("spawn_tree.list"));
         assert!(member_profile_read("spawn_tree.load"));
@@ -1118,6 +1119,9 @@ mod tests {
         assert!(!member_profile_read("profiles.create"));
         assert_eq!(actions::classify("reload.env", &json!({})).unwrap(), actions::Operation { target: Target::Profile, actions: &["reload_env"] });
         assert_eq!(actions::classify("session.context.refresh", &json!({})).unwrap().target, Target::UnscopedProfile);
+        // `request.answer` settles prompts by bare id across sessions, so it
+        // has no session scope to authorize: members stay refused.
+        assert_eq!(actions::classify("request.answer", &json!({})).unwrap().target, Target::UnscopedProfile);
         for method in methods {
             let params = match method {
                 "session.mutate" => json!({"operation":"rename"}),

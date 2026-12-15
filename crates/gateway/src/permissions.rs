@@ -286,7 +286,7 @@ pub(crate) fn operation(method: &str) -> Option<SessionOperation> {
         "prompt.background" => Submit,
         "session.interrupt" | "prompt.cancel" | "prompt.replace_queued" | "prompt.steer_queued" | "session.steer" |
         "session.redirect" | "clarify.respond" | "session.control" | "session.cwd.set" | "approval.respond" | "prompt.resolve_unknown" |
-        "prompt.resume_parked" => Control,
+        "prompt.resume_parked" | "prompt.resume_queue" => Control,
         _ => return None,
     })
 }
