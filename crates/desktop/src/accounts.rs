@@ -1,10 +1,10 @@
 //! Settings › Providers › Accounts, beyond the featured Nous Portal card: the
 //! Electron OAuthPicker's provider rows ("Connected" / "Other providers"
-//! disclosure). Device-code providers sign in here; external ones run their
-//! CLI in the Terminal pane, as Electron does.
+//! disclosure). Device-code providers and supported CLI accounts sign in here.
+//! Other external providers still run in the terminal.
 use crate::i18n::tr;
 use super::{Mercury, Message, Screen, settings, ui};
-mod sign_in;
+pub(super) mod sign_in;
 use crate::appearance::text;
 use mercury_engine::{CancellationToken, Config, accounts::{self, DeviceLogin, Flow}};
 use iced::{Alignment, Border, Color, Element, Fill, Font, Task, widget::{Space, button, column, container, row}};
@@ -14,23 +14,36 @@ pub(super) enum Action {
     Start(&'static str), Started(u64, Result<DeviceLogin, String>), Finished(u64, &'static str, Result<(), String>),
     Cancel, Use(&'static str), Disconnect(&'static str), External(&'static str), ToggleAll,
     /// One report from the CLI sign-in `u64` identifies, and the user's side of it.
-    Progress(u64, sign_in::Progress), Code(String), Submit, CancelAttempt, Retry, GatewayDown,
+    Progress(u64, sign_in::Progress), Code(u64, sign_in::Code), Submit(u64), CancelAttempt(u64), Retry(u64), Open(u64),
+    Checked(u64, std::path::PathBuf, &'static str, bool, Option<bool>),
 }
 
 #[derive(Default)]
 pub(super) struct State {
     login: Option<DeviceLogin>, starting: Option<&'static str>, cancel: Option<CancellationToken>, run: u64,
     error: Option<String>, notice: Option<String>, show_all: bool,
-    attempt: Option<sign_in::Attempt>, code: String,
+    attempt: Option<sign_in::Attempt>,
+    cli_account: Option<(std::path::PathBuf, &'static str)>,
+    signing_out: bool,
 }
 
 pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
-    // A CLI sign-in replaces the terminal flow for the providers Mercury can drive, but only on
-    // the computer that hosts the profile.
-    if let Action::External(id) = &action
-        && sign_in::can_run(&app.terminal, id)
+    sign_in::retain_local(app);
+    if app.accounts.signing_out && !matches!(action, Action::Checked(..)) { return Task::none(); }
+    if matches!(action, Action::External(_) | Action::Start(_) | Action::Use(_) | Action::Disconnect(_)) {
+        sign_in::stop(&mut app.accounts.attempt);
+        app.accounts.error = None;
+        app.accounts.notice = None;
+    }
+    if let Action::External(id) = action
+        && accounts::provider(id).is_some_and(|p| p.login.is_some())
     {
         return sign_in::begin(app, id);
+    }
+    if let Action::Disconnect(id) = action
+        && accounts::provider(id).is_some_and(|p| p.login.is_some())
+    {
+        return sign_in::refresh(app, Some(id));
     }
     let state = &mut app.accounts;
     match action {
@@ -87,11 +100,21 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         }
         Action::ToggleAll => state.show_all = !state.show_all,
         Action::Progress(generation, progress) => return sign_in::progress(app, generation, progress),
-        Action::Code(code) => state.code = code,
-        Action::Submit => return sign_in::submit(app),
-        Action::CancelAttempt => return sign_in::cancel(app),
-        Action::Retry => return sign_in::retry(app),
-        Action::GatewayDown => return sign_in::gateway_down(app),
+        Action::Checked(run, profile, id, connected, logout) => {
+            sign_in::checked(app, run, profile, id, connected, logout);
+        }
+        Action::Code(run, code) => if let Some(attempt) = sign_in::current(state, run) { attempt.code = code.0; },
+        Action::Submit(run) => sign_in::submit(state, run),
+        Action::CancelAttempt(run) => if sign_in::current(state, run).is_some() {
+            sign_in::stop(&mut state.attempt);
+            state.notice = Some(tr("Sign-in cancelled.").into());
+        },
+        Action::Retry(run) => if let Some(id) = sign_in::current(state, run).map(|a| a.provider) {
+            return sign_in::begin(app, id);
+        },
+        Action::Open(run) => if let Some(url) = sign_in::current(state, run).and_then(|a| a.url.as_ref()) {
+            let _ = super::open_url(url);
+        },
     }
     Task::none()
 }
@@ -109,12 +132,12 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
                 text(tr("Waiting for you to authorize…")).size(12).color(p.muted),
                 button(text(tr("Cancel")).size(12)).style(button::text).on_press(Message::Account(Action::Cancel))].spacing(12).align_y(Alignment::Center),
         ].spacing(8)).push(Space::new().height(8));
-    } else if let Some(attempt) = &state.attempt {
-        col = col.push(sign_in::card(attempt, &state.code, app.dark)).push(Space::new().height(8));
+    } else if let Some(attempt) = &state.attempt && sign_in::local(app) == Some(attempt.profile.as_path()) {
+        col = col.push(sign_in::card(attempt, app.dark)).push(Space::new().height(8));
     } else if let Some(id) = state.starting {
         col = col.push(text(crate::tr_format!("Starting sign-in for {}…", "正在启动 {} 登录…", "正在啟動 {} 登入…", accounts::provider(id).map_or(id, |p| tr(p.name)))).size(13).color(p.muted));
     }
-    let rows: Vec<_> = accounts::CATALOG.iter().map(|provider| (provider, accounts::status(provider.id))).collect();
+    let rows: Vec<_> = accounts::CATALOG.iter().map(|provider| (provider, sign_in::status(app, provider))).collect();
     let (connected, others): (Vec<_>, Vec<_>) = rows.into_iter().partition(|(_, s)| s.logged_in);
     let active = |id: &str| accounts::for_base_url(&app.config.base_url).is_some_and(|p| p.id == id);
     if !connected.is_empty() {
@@ -134,8 +157,8 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
         if !connected.is_empty() { col = col.push(group_label(tr("Other providers"), app.dark)); }
         for (provider, _) in &others {
             let press = match provider.flow { Flow::DeviceCode => Action::Start(provider.id), Flow::External => Action::External(provider.id) };
-            let hint = if provider.flow == Flow::External { crate::tr_format!("{} · runs `{}` in the terminal", "{} · 在终端中运行 `{}`", "{} · 在終端機中執行 `{}`", tr(provider.description), provider.cli_command) } else { tr(provider.description).into() };
-            col = col.push(provider_row(provider.name, hint, None, (state.login.is_none() && state.starting.is_none()).then_some(Message::Account(press)), app.dark));
+            let hint = if provider.flow == Flow::External && provider.login.is_none() { crate::tr_format!("{} · runs `{}` in the terminal", "{} · 在终端中运行 `{}`", "{} · 在終端機中執行 `{}`", tr(provider.description), provider.cli_command) } else { tr(provider.description).into() };
+            col = col.push(provider_row(provider.name, hint, None, (state.login.is_none() && state.starting.is_none() && !state.signing_out && (provider.login.is_none() || sign_in::local(app).is_some())).then_some(Message::Account(press)), app.dark));
         }
         for (name, hint, press) in [
             ("Fireworks", tr("Fast open models with one API key"), Message::SettingsView(settings::View::ApiKeys)),

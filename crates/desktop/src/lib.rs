@@ -1284,6 +1284,7 @@ impl Mercury {
         if self.hud.on && matches!(&message, Message::Edit(_) | Message::Send | Message::Gateway(..)) { self.hud.touch(); }
         if matches!(&message,Message::Models(models::Action::Disconnected(_))|Message::PortalStart){self.billing.clear();}
         let work = self.update_inner(message);
+        accounts::sign_in::retain_local(self);
         let after = (self.config.kind, self.config.base_url.clone(), self.config.model.clone(), self.config.api_key.clone(), self.config.cliproxyapi.clone(), serde_json::json!(self.models.options));
         let changed = before != after;
         if changed { self.chat.settings_explicit = true; }
@@ -2119,6 +2120,9 @@ impl Mercury {
                 return self.scheduled.update(action, self.config.clone()).map(Message::Scheduled);
             }
             Message::LocalGateway(action) => {
+                if matches!(action, local_gateway::Action::Stop | local_gateway::Action::Restart) {
+                    accounts::sign_in::gateway_down(self);
+                }
                 let profile = self.library.as_ref().map(|library| library.root().to_path_buf());
                 return self.local_gateway.update(action, profile, self.config.clone()).map(Message::LocalGateway);
             }
@@ -2169,6 +2173,7 @@ impl Mercury {
                 if let Some(library) = &self.library && let Err(error) = self.appearance.flush(library.root()) { self.error(crate::tr_format!("Could not save appearance settings: {error}", "无法保存外观设置：{error}", "無法儲存外觀設定：{error}")); return Task::none(); }
                 if let Err(error) = self.save_draft() { self.error(crate::tr_format!("Could not save your draft: {error}", "无法保存草稿：{error}", "無法儲存草稿：{error}")); return Task::none(); }
                 if let Some(detach) = self.chat.detach.take() { detach.cancel(); }
+                accounts::sign_in::gateway_down(self);
                 self.messaging.shutdown();
                 self.project_discovery.stop();
                 if let Some(cancel) = self.portal_cancel.take() { cancel.cancel(); }
@@ -2373,6 +2378,7 @@ impl Mercury {
                 if view==settings::View::Vault { self.profile_settings.feedback=None; self.settings_view=view; self.screen=Screen::Provider; return vault::update(self,vault::Message::Refresh); }
                 if view==settings::View::Sessions && let Some(lib)=&self.library {self.profile_settings.archived(lib);}
                 self.profile_settings.feedback=None; self.settings_view = view; self.screen = Screen::Provider;
+                if view==settings::View::Accounts { return accounts::sign_in::refresh(self, None); }
                 if view==settings::View::Safety{return checkpoint_ui::update(self,checkpoint_ui::Action::Refresh);}
                 if view==settings::View::Billing{return billing::update(self,billing::Action::Refresh);}
                 if view==settings::View::About{return machine_versions::update(self,machine_versions::Action::Refresh);}

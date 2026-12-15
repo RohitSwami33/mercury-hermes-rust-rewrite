@@ -4,7 +4,7 @@ fn attempt(profile: &str, generation: u64) -> Attempt {
     let (codes, _codes_in) = async_channel::bounded(1);
     Attempt {
         profile: PathBuf::from(profile), provider: "claude-code", generation, phase: Phase::Running,
-        url: None, lines: Vec::new(), error: None, notice: None, cancel: CancellationToken::new(), codes,
+        url: None, code: String::new(), error: None, notice: None, cancel: CancellationToken::new(), codes,
     }
 }
 
@@ -50,10 +50,81 @@ fn a_replaced_attempt_gets_no_more_codes() {
 }
 
 #[test]
-fn the_card_keeps_only_the_last_few_lines() {
-    let mut lines = Vec::new();
-    for n in 0..(LINES + 3) { keep_line(&mut lines, format!("line {n}")); }
-    assert_eq!(lines.len(), LINES);
-    assert_eq!(lines.first().unwrap(), "line 3");
-    assert_eq!(lines.last().unwrap(), &format!("line {}", LINES + 2));
+fn late_messages_and_a_remote_viewer_cannot_inherit_an_attempt() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        let root = app.library.as_ref().unwrap().root().to_owned();
+        let id = "claude-code";
+        let provider = accounts::provider(id).unwrap();
+        let (old, _, _) = replace(&mut app.accounts, root.clone(), id);
+        let (run, cancel, codes) = replace(&mut app.accounts, root.clone(), id);
+        let done = Progress::Done(Outcome::SignedIn(accounts::Status { logged_in: true, source: "CLI sign-in".into() }));
+        let _ = super::super::update(&mut app, Action::Progress(old, done.clone()));
+        checked(&mut app, old, root.clone(), id, true, None);
+        assert!(!status(&app, provider).logged_in);
+        let _ = super::super::update(&mut app, Action::Code(old, Code("stale".into())));
+        submit(&mut app.accounts, run);
+        assert!(codes.try_recv().is_err());
+        let code = Action::Code(run, Code("private-code".into()));
+        assert!(!format!("{code:?}").contains("private-code"));
+        let _ = super::super::update(&mut app, code);
+        submit(&mut app.accounts, old);
+        assert!(codes.try_recv().is_err());
+        submit(&mut app.accounts, run);
+        assert_eq!(codes.try_recv().unwrap(), "private-code");
+        assert!(app.accounts.attempt.as_ref().unwrap().code.is_empty());
+        app.connections.config.mode = crate::connections::Mode::Remote;
+        let _ = super::super::update(&mut app, Action::Progress(run, done));
+        assert!(cancel.is_cancelled());
+        assert!(app.accounts.attempt.is_none());
+        assert!(!status(&app, provider).logged_in);
+        let _ = super::super::update(&mut app, Action::External(id));
+        assert!(app.accounts.attempt.is_none());
+        checked(&mut app, run, root, id, true, None);
+        assert!(app.accounts.cli_account.is_none());
+    });
+}
+
+#[test]
+fn gateway_shutdown_and_device_login_cancel_the_active_cli() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        let root = app.library.as_ref().unwrap().root().to_owned();
+        let id = "claude-code";
+        let (_, cancel, _) = replace(&mut app.accounts, root.clone(), id);
+        let _ = app.update(Message::LocalGateway(crate::local_gateway::Action::Stop));
+        assert!(cancel.is_cancelled());
+        assert!(app.accounts.attempt.is_none());
+        let (_, cancel, _) = replace(&mut app.accounts, root.clone(), id);
+        let _ = app.gateway_update(crate::remote::Update::Offline("closed".into()));
+        assert!(cancel.is_cancelled());
+        let (_, cancel, _) = replace(&mut app.accounts, root, id);
+        let _ = super::super::update(&mut app, Action::Start("openai-codex"));
+        assert!(cancel.is_cancelled());
+        assert_eq!(app.accounts.starting, Some("openai-codex"));
+        assert!(app.accounts.attempt.is_none());
+    });
+}
+
+#[test]
+fn the_account_card_only_reports_the_current_profile_and_attempt() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        let root = app.library.as_ref().unwrap().root().to_owned();
+        let id = "claude-code";
+        let provider = accounts::provider(id).unwrap();
+        let (run, _, _) = replace(&mut app.accounts, root.clone(), id);
+        let _ = progress(&mut app, run, Progress::Done(Outcome::Unconfirmed));
+        assert_eq!(app.accounts.attempt.as_ref().unwrap().phase, Phase::Failed);
+        assert!(!status(&app, provider).logged_in);
+        let (run, _, _) = replace(&mut app.accounts, root.clone(), id);
+        let result = Outcome::SignedIn(accounts::Status { logged_in: true, source: "CLI sign-in".into() });
+        let _ = progress(&mut app, run, Progress::Done(result));
+        assert!(app.accounts.attempt.is_none());
+        assert!(status(&app, provider).logged_in);
+        checked(&mut app, run, root.join("other"), id, false, None);
+        assert!(status(&app, provider).logged_in);
+        checked(&mut app, run, root, id, false, Some(true));
+        assert!(!status(&app, provider).logged_in);
+    });
 }
