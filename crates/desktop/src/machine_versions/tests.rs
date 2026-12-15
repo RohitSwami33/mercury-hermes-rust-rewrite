@@ -473,4 +473,3 @@ fn the_window_marks_the_ssh_machine_its_tunnel_holds() {
         assert!(!shown[2].window, "a sibling SSH machine is not marked");
     });
 }
-
