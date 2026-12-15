@@ -950,6 +950,12 @@ mod tests {
             ("x-trace".to_owned(), "on".to_owned()),
         ]);
         add_server(root, "mcp", "https://mcp.example/mcp", headers, None, true).unwrap();
+        save(root, "https://mcp.example/mcp", "", false).unwrap();
+        let unchanged = server(root, "mcp").unwrap().unwrap();
+        assert_eq!(
+            crate::secret::unseal(&unchanged.headers["authorization"]).unwrap(),
+            "Basic basic-secret"
+        );
         save(root, "https://mcp.example/mcp", "fresh-secret", false).unwrap();
         let entry = server(root, "mcp").unwrap().unwrap();
         assert_eq!(
