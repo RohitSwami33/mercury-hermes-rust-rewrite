@@ -12,7 +12,9 @@ The [contributor guide](../CONTRIBUTING.md) starts with a local library test. Us
 
 ## What CI runs
 
-[PR triage](../.github/workflows/pr-triage.yml) updates one comment with the current commit, change size and review prompts. It reads GitHub metadata using [the default branch's script](../scripts/pr_triage.py). Opening, reopening, editing the draft state or pushing to a PR starts no builds.
+The [PR activity workflow](../.github/workflows/pr-activity.yml) signals PR opens, reopens, draft changes, pushes and CI requests. It has no token permissions and checks out no code. [PR triage](../.github/workflows/pr-triage.yml) runs on the default branch and verifies the source repository, branch and commit through the API before updating one comment with the change size and review prompts. Only the [trusted script](../scripts/pr_triage.py) can write the comment or clear the request label.
+
+To refresh a missing summary, run `gh workflow run pr-triage.yml --ref main -f pr=NUMBER`. This works even when a merge conflict or pending fork approval prevents the activity workflow from running. Refreshing triage does not start CI.
 
 After reviewing the current diff, apply the **run-ci** label in GitHub or run `gh pr edit NUMBER --add-label run-ci`. This requests Build, Standards and Security together on the PR merge revision, including for forks. A fork may also need GitHub's **Approve and run workflows** action. Triage removes the label so it can be applied again. A new push always needs another review and request. If the label is still present, remove and reapply it. Resolve merge conflicts before requesting CI.
 

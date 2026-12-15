@@ -254,7 +254,7 @@ Issue a hosted lease ticket with `OwnerConnection::mint_hosted_room`. Use `peer.
 | `session.interrupt` | Cancel streaming/model/tool approval work and persist interruption. Native controls require the current execution generation, so an older control cannot stop a newer turn. |
 | `session.events.since` | Read-only bounded replay with sequence and session `replay_epoch`. A gap, stale epoch or nonzero cursor without an epoch requests a fresh snapshot. |
 | `session.title`, `session.mutate` | Rename; canonical `session.mutate` also changes the model at an idle boundary. Canonical edits require revision fences and request IDs. Model changes and the private profile client's `rewind` also require execution generation. Rewind keeps `payload.keep_turns` committed turns and stores its retry receipt with the shortened transcript. Rename and model retries are deduplicated within retained process state. |
-| `session.usage` | Return the chat's recorded token totals and context estimate. Usage events carry the latest request. The local `usage.jsonl` ledger keeps complete requests across restarts. A failed write warns without cancelling the reply. |
+| `session.usage` | Return the chat's recorded token totals and context estimate. Usage events carry the latest request. The local `usage.jsonl` ledger keeps complete requests across restarts. Totals are streamed once and updated on each append. A failed write warns without cancelling the reply. |
 | `session.context.refresh` | Schedule a fresh system prompt and tool snapshot for the next model request. Requires the private profile client attached to an idle, unarchived conversation. |
 | `catalog.session.move` | Move a closed stored conversation into another project, or out of every project with `project_id: null`. The chat keeps its folder, transcript, attachments and lineage; a bound memory capture moves to the destination project, and the destination's workspace and project instruction files apply from the next resume. A member needs the chat's metadata permission in its own scope and the destination project's create/view permission, so a destination they cannot publish into is `permission_denied` with nothing changed. An open chat is refused with `session_busy`. |
 | `shell.exec` | Capture local composer commands from a private native attachment to a locally created session with a frozen local backend. See the supported command forms below. |
@@ -417,6 +417,12 @@ Every admission records who asked for it: the profile, the session, the workspac
 The backend roadmap covers wider shared-host profile routing, history workflows, service readiness and owner-backed HTTP APIs. Optional MCP servers connect through the Rust engine. [Backend parity plan](../../BACKEND_PARITY_PLAN.md)
 
 Check [native operations](#supported-operations) and the [parity inventory](../../FEATURE_PARITY.md#gateway-contract-inventory) before relying on a stock method or mutation.
+
+## Messaging reply files
+
+A tool-enabled channel can request up to eight workspace files per reply with one `MEDIA:` line per file. Each file must be nonempty and at most 4 MiB. The connection must support attachments. The gateway accepts common UTF-8 reports and tables, PDFs, images, audio and video with supported signatures. It refuses hidden or protected names, links, suspected credentials, unknown formats and files that change during staging.
+
+Workspace `.gitignore` and `.hermesignore` rules apply in that order at each directory. A more specific directory can override parent rules for reachable files. Unreadable or unsupported rules stop staging. The gateway preserves ordinary reply text and reports a refusal once without exposing the local path. A delivery retry reuses the approved snapshot for that connection.
 
 ## Scheduled output
 
