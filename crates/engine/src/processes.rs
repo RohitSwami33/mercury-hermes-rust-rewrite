@@ -1023,9 +1023,7 @@ pub(crate) fn wrap_process_group(command: &mut CommandWrap) {
 mod windows_shell;
 
 #[cfg(windows)]
-pub(crate) fn shell() -> Result<PathBuf> {
-    windows_shell::shell()
-}
+pub(crate) use windows_shell::shell;
 
 #[cfg(unix)]
 pub(crate) fn shell() -> Result<PathBuf> {

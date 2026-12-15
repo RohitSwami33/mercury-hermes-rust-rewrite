@@ -4,7 +4,7 @@ use std::{
     path::{Component, Path, PathBuf, Prefix},
 };
 
-pub(super) fn shell() -> Result<PathBuf> {
+pub(crate) fn shell() -> Result<PathBuf> {
     let env_roots: Vec<PathBuf> = [
         "ProgramW6432",
         "ProgramFiles",
