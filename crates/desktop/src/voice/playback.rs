@@ -11,14 +11,32 @@ use system::Output;
 mod tests;
 
 pub(super) trait Sink {
-    fn play(&self, body: &str, voice_id: &str, speed: f32) -> Result<(), String>;
+    fn play(
+        &self,
+        body: &str,
+        voice_id: &str,
+        speed: f32,
+        output: &devices::Choice,
+    ) -> Result<(), String>;
     fn busy(&self) -> Result<bool, String>;
     fn stop(&self);
 }
 
 impl Sink for Output {
-    fn play(&self, body: &str, voice_id: &str, speed: f32) -> Result<(), String> {
-        self.speak(body, voice_id, speed)
+    fn play(
+        &self,
+        body: &str,
+        voice_id: &str,
+        speed: f32,
+        output: &devices::Choice,
+    ) -> Result<(), String> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            output.require_system_output()?;
+            self.speak(body, voice_id, speed)
+        }
+        #[cfg(target_os = "linux")]
+        self.speak(body, voice_id, speed, output)
     }
 
     fn busy(&self) -> Result<bool, String> {
@@ -166,8 +184,16 @@ impl Mercury {
             .voice
             .output
             .get_or_insert_with(|| Box::new(Output::new()));
+        let route = match self.voice.devices.output() {
+            Ok(route) => route,
+            Err(reason) => {
+                self.voice.conversation = false;
+                self.voice.error = Some(reason.into());
+                return Task::none();
+            }
+        };
         let voice_id = self.voice.preferences.output_voice_id(&self.voice.voices);
-        match output.play(&body, voice_id, self.voice.preferences.speed) {
+        match output.play(&body, voice_id, self.voice.preferences.speed, route) {
             Ok(()) => {
                 self.voice.speaking = Some(id);
                 self.voice.speech_owner = Some(owner);
