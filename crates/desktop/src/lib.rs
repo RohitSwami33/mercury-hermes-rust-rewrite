@@ -993,6 +993,8 @@ impl Mercury {
             Command::Settings => self.update(Message::Navigate(Screen::Provider)),
             Command::Capabilities => self.update(Message::Navigate(Screen::Tools)),
             Command::Artifacts => self.update(Message::Navigate(Screen::Artifacts)),
+            Command::Routines => self.update(Message::Navigate(Screen::Cron)),
+            Command::Starmap => self.update(Message::Navigate(Screen::Starmap)),
             Command::OpenFolder => { self.screen = Screen::Workspaces; self.palette_open_folder = true; self.update(Message::BrowseWorkspace) }
             Command::SessionsImport => self.update(Message::Navigate(Screen::Import)),
             Command::Models => self.update(Message::SettingsView(settings::View::Models)),

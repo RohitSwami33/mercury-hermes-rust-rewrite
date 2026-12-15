@@ -102,6 +102,9 @@ When a turn reaches a tool requiring approval, Mercury shows **Approval required
 | Queue a message while a turn runs | Ctrl+Enter | Command+Return |
 | Open a new session | Ctrl+N | Command+N |
 | Open the model picker | Ctrl+Shift+M | Command+Shift+M |
+| Open the command palette | Ctrl+K or Ctrl+P | Command+K or Command+P |
+
+In the palette, type **Routines** or **Star map** and press Enter to open that page. **Library** and **Artifacts** find the same page in either layout. You can also search for **Cron jobs** to open Routines.
 
 When the terminal pane is open beside chat, click the pane you want to type in. A focused terminal also accepts text committed by an input method.
 
