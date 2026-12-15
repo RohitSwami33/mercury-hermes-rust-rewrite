@@ -63,6 +63,7 @@ mod status_report;
 pub use status_report::capture_report_environment;
 mod socket_events;
 mod turn_control;
+mod worker_executions;
 use authority::{Authority, Receipt};
 pub use host::GatewayHost;
 use shutdown_bound::{
@@ -1005,6 +1006,12 @@ struct Settings {
     /// project workspace, matching upstream's pinned session cwd.
     #[serde(default)]
     cwd_explicit: bool,
+    /// The client column width last recorded by `terminal.resize`.
+    /// Absent until a client names one. Recorded only: no server-side
+    /// renderer reads this value at this revision (host-terminal attach
+    /// uses its own per-request cols).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cols: Option<u16>,
     #[serde(default)]
     creation_key: Option<String>,
     #[serde(default)]
@@ -1951,7 +1958,9 @@ impl Shared {
         // receipt lives under. None is this gateway's routing label, so the
         // label check would refuse every cross-profile relay call before its
         // handler resolves the name (unknown names still answer 4092 there).
-        if !matches!(method, "bot_relay.deliver" | "bot_delivery.list" | "bot_relay.cancel" | "bot_relay.settle")
+        // `worker.*` likewise names its serving profile as a claim field;
+        // the handler answers `profile_mismatch` for a foreign profile.
+        if !matches!(method, "bot_relay.deliver" | "bot_delivery.list" | "bot_relay.cancel" | "bot_relay.settle" | "worker.register" | "worker.adopt" | "worker.persist")
             && (label.is_some_and(|p| p != self.profile_name && p != self.profile_id)
                 || [explicit, nested].into_iter().flatten().any(|p| p != self.profile_id))
         {
@@ -2811,7 +2820,7 @@ impl Shared {
             }
             let model = model.or_else(|| provider.endpoint.as_ref().map(|_| provider.config.model));
             let mut prepared = Settings {
-                source: source.into(), channel_route: None, model, model_endpoint: provider.endpoint, cwd, cwd_explicit: false, creation_key: key.clone(),
+                source: source.into(), channel_route: None, model, model_endpoint: provider.endpoint, cwd, cwd_explicit: false, cols: None, creation_key: key.clone(),
                 creation_fingerprint: Some(fingerprint.clone()), metadata_revision: 0,
                 execution_generation: 0, generation_options: options, memory_binding: None, governed_memory: None, shell_policy: None,
             };

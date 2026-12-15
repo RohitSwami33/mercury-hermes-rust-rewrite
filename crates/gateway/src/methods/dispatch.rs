@@ -349,7 +349,7 @@ impl Shared {
                 && params.get("request_id").is_none_or(|value| value.is_null()));
         if !peer.local_native
             && (changes || PRIVATE.contains(&method))
-            && !(peer.member.is_some() && matches!(method, "session.archive" | "session.delete" | "llm.oneshot"))
+            && !(peer.member.is_some() && matches!(method, "session.archive" | "session.delete" | "terminal.resize" | "llm.oneshot"))
         {
             return Err(RpcError::new(4403, "permission_denied", "This needs the private profile client"));
         }
@@ -429,6 +429,7 @@ impl Shared {
                 Ok(json!({"deleted":id}))
             }
             "session.prune" => self.prune_sessions(params, peer).await,
+            "terminal.resize" => self.terminal_resize(params).await,
             "session.most_recent" => {
                 let sessions = blocking(move || library.sessions(None)).await?;
                 let latest = sessions.into_iter().filter(|s| !s.archived && s.bot.is_none() && peer.member.is_none_or(|actor| self.member_views_session(&actor, s))).max_by(|a, b| a.recency().cmp(b.recency()))
@@ -1362,6 +1363,9 @@ impl Shared {
                     None => Err(RpcError::new(4094, "not_found", format!("no delivery '{id}' on this gateway"))),
                 }
             }
+            "worker.register" => self.worker_register(params, peer).await,
+            "worker.adopt" => self.worker_adopt(params, peer).await,
+            "worker.persist" => self.worker_persist(params, peer).await,
             "bot_delivery.list" => {
                 let requested = optional_string(params, "profile")?.map(str::trim).filter(|value| !value.is_empty())
                     .unwrap_or("default").to_owned();

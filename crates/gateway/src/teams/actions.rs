@@ -109,6 +109,8 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "catalog.archive_inactive" => on(BulkSessions, &["archive_session"]),
         "session.prune" => on(BulkSessions, &["delete_session"]),
         "session.archive" => on(Session, &["archive_session"]),
+        "terminal.resize" if params["cols"].is_null() => on(Session, &["view_session"]),
+        "terminal.resize" => on(Session, &["control_session"]),
         "catalog.session.delete" | "session.delete" => on(Session, &["delete_session"]),
         "session.compress" => on(Session, &["compress_session"]),
         "session.rewind.preview" => on(UnscopedProfile, &[]),
@@ -209,7 +211,10 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         | "bot_relay.outbox.drain"
         | "bot_relay.reply"
         | "bot_relay.roster.sync"
-        | "bot_relay.settle" => on(UnscopedProfile, &[]),
+        | "bot_relay.settle"
+        | "worker.adopt"
+        | "worker.persist"
+        | "worker.register" => on(UnscopedProfile, &[]),
         "insights.get" | "usage.bars" => on(Profile, &["view_gateway_diagnostics"]),
         "setup.status" => on(Profile, &["view_setup"]),
         "verification.status" => on(Profile, &["view_setup"]),
