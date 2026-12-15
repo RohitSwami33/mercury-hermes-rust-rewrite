@@ -1,6 +1,7 @@
 //! Published v0.23.3 Command Center session list / Agents panel projected onto
 //! the native runtime's real local catalog and single interactive session.
 //! Sources: app/command-center/index.tsx, app/agents/index.tsx, overlay primitives.
+use crate::i18n::tr;
 use crate::appearance::text;
 use super::{Mercury, Message, Screen, ui};
 use mercury_engine::{Entry, Status};
@@ -21,10 +22,10 @@ pub(super) enum Source {
 impl Source {
     fn label(self) -> &'static str {
         match self {
-            Self::All => "All sources",
-            Self::Native => "Local",
-            Self::Imported => "Imported",
-            Self::Archived => "Archived",
+            Self::All => tr("All sources"),
+            Self::Native => tr("Local"),
+            Self::Imported => tr("Imported"),
+            Self::Archived => tr("Archived"),
         }
     }
     fn matches(self, session: &SessionSummary) -> bool {
@@ -94,9 +95,9 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
         content = content.push(
             container(
                 text(if query.is_empty() && app.command_source == Source::All {
-                    "No sessions yet."
+                    tr("No sessions yet.")
                 } else {
-                    "No matching results found."
+                    tr("No matching results found.")
                 })
                 .size(13)
                 .color(p.muted),
@@ -111,10 +112,10 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
             content = content.push(session_row(app, session));
         }
         if total > 250 {
-            content=content.push(container(text(format!("Showing 250 of {total} matching sessions. Search by title, session ID, project, or source to narrow the list.")).size(11).color(p.muted)).padding([16,0]));
+            content=content.push(container(text(crate::tr_format!("Showing 250 of {total} matching sessions. Search by title, session ID, project, or source to narrow the list.", "共 {total} 个匹配的会话，显示其中 250 个。按标题、会话 ID、项目或来源搜索以缩小范围。", "共 {total} 個匹配的工作階段，顯示其中 250 個。按標題、工作階段 ID、專案或來源搜尋以縮小範圍。")).size(11).color(p.muted)).padding([16,0]));
         }
     }
-    let search = text_input("Search sessions", &app.command_search)
+    let search = text_input(tr("Search sessions"), &app.command_search)
         .on_input(Message::CommandSearch)
         .size(12)
         .padding([6, 8])
@@ -132,7 +133,7 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
             row![
                 search,
                 Space::new().width(Fill),
-                text(format!("{total} sessions")).size(11).color(p.muted)
+                text(crate::tr_format!("{total} sessions", "{total} 个会话", "{total} 個工作階段")).size(11).color(p.muted)
             ]
             .align_y(Alignment::Center)
         )
@@ -145,30 +146,30 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
         scrollable(container(content).padding([0, 32]).width(Fill)).height(Fill)
     ]
     .height(Fill);
-    shell(app, "Sessions", body.into(), false)
+    shell(app, tr("Sessions"), body.into(), false)
 }
 
 pub(super) fn agents(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark);
     let state = if app.stopping {
-        "Stop requested"
+        tr("Stop requested")
     } else if !app.approvals.is_empty() {
-        "Awaiting approval"
+        tr("Awaiting approval")
     } else if app.running {
-        "Running"
+        tr("Running")
     } else {
-        "Idle"
+        tr("Idle")
     };
     let mut content = column![
-        text("Local").size(18).font(medium()),
+        text(tr("Local")).size(18).font(medium()),
         text(state)
             .size(12)
             .color(if app.running { p.accent } else { p.muted }),
         Space::new().height(12),
-        metadata("Profile", "default".to_owned(), p),
-        metadata("Provider", provider_label(app).to_owned(), p),
+        metadata(tr("Profile"), "default".to_owned(), p),
+        metadata(tr("Provider"), provider_label(app).to_owned(), p),
         metadata(
-            "Model",
+            tr("Model"),
             app.history
                 .turns
                 .last()
@@ -183,14 +184,14 @@ pub(super) fn agents(app: &Mercury) -> Element<'_, Message> {
         content = content
             .push(Space::new().height(16))
             .push(text(&session.title).size(14).font(medium()))
-            .push(metadata("Session", session.id.clone(), p))
+            .push(metadata(tr("Session"), session.id.clone(), p))
             .push(metadata(
-                "Source",
+                tr("Source"),
                 source_label(&session.source).to_owned(),
                 p,
             ));
         if let Some(project) = app.chat_project() {
-            content = content.push(metadata("Project", project.name.clone(), p));
+            content = content.push(metadata(tr("Project"), project.name.clone(), p));
         }
         if let Some(turn) = app.history.turns.last() {
             content = content.push(text(short(super::group_prompt(&turn.prompt).0, 900)).size(12).color(p.muted));
@@ -199,7 +200,7 @@ pub(super) fn agents(app: &Mercury) -> Element<'_, Message> {
             }
         }
         let mut actions = row![
-            button(text("Open session").size(12))
+            button(text(tr("Open session")).size(12))
                 .on_press(Message::Navigate(Screen::Chat))
                 .padding([6, 10])
                 .style(button::secondary)
@@ -208,9 +209,9 @@ pub(super) fn agents(app: &Mercury) -> Element<'_, Message> {
         if app.running {
             let mut stop = button(
                 text(if app.stopping {
-                    "Stop requested"
+                    tr("Stop requested")
                 } else {
-                    "Stop"
+                    tr("Stop")
                 })
                 .size(12),
             )
@@ -223,7 +224,7 @@ pub(super) fn agents(app: &Mercury) -> Element<'_, Message> {
         }
         content = content.push(actions);
     } else {
-        content = content.push(text("No session selected.").size(12).color(p.muted));
+        content = content.push(text(tr("No session selected.")).size(12).color(p.muted));
     }
     if let Some(approval) = app.approvals.first() {
         let arguments = serde_json::from_str::<serde_json::Value>(&approval.call.arguments)
@@ -231,7 +232,7 @@ pub(super) fn agents(app: &Mercury) -> Element<'_, Message> {
             .unwrap_or_else(|_| approval.call.arguments.clone());
         content = content
             .push(Space::new().height(18))
-            .push(text("Approval required").size(14).font(medium()))
+            .push(text(tr("Approval required")).size(14).font(medium()))
             .push(text(&approval.call.name).size(12).font(Font::MONOSPACE))
             .push(
                 scrollable(
@@ -247,11 +248,11 @@ pub(super) fn agents(app: &Mercury) -> Element<'_, Message> {
             )
             .push(
                 row![
-                    button(text("Deny").size(12))
+                    button(text(tr("Deny")).size(12))
                         .on_press(Message::Approve(approval.call.id.clone(), approval.generation, false))
                         .padding([6, 10])
                         .style(button::secondary),
-                    button(text("Allow once").size(12))
+                    button(text(tr("Allow once")).size(12))
                         .on_press(Message::Approve(approval.call.id.clone(), approval.generation, true))
                         .padding([6, 10])
                         .style(button::primary)
@@ -269,14 +270,14 @@ pub(super) fn agents(app: &Mercury) -> Element<'_, Message> {
         .count();
     if records > 0 {
         content = content.push(Space::new().height(12)).push(
-            text(format!("{records} tool results recorded in this session"))
+            text(crate::tr_format!("{records} tool results recorded in this session", "本次会话已记录 {records} 条工具结果", "本次工作階段已記錄 {records} 條工具結果"))
                 .size(11)
                 .color(p.muted),
         );
     }
     shell(
         app,
-        "Agents",
+        tr("Agents"),
         scrollable(container(content).padding([12, 32]).width(Fill))
             .height(Fill)
             .into(),
@@ -293,18 +294,18 @@ fn session_row<'a>(app: &'a Mercury, session: &'a SessionSummary) -> Element<'a,
     let live = current && app.running;
     let state = if live {
         if !app.approvals.is_empty() {
-            "Awaiting approval"
+            tr("Awaiting approval")
         } else if app.stopping {
-            "Stop requested"
+            tr("Stop requested")
         } else {
-            "Running"
+            tr("Running")
         }
     } else if session.archived {
-        "Archived"
+        tr("Archived")
     } else if current && app.fresh_draft {
-        "Draft"
+        tr("Draft")
     } else {
-        "Saved"
+        tr("Saved")
     };
     let mut details = format!("{} · {}", source_label(&session.source), session.updated_at);
     if let Some(project) = session
@@ -342,7 +343,7 @@ fn session_row<'a>(app: &'a Mercury, session: &'a SessionSummary) -> Element<'a,
     .align_y(Alignment::Center);
     if live && !app.stopping {
         controls = controls.push(
-            button(text("Stop").size(11))
+            button(text(tr("Stop")).size(11))
                 .on_press(Message::Stop)
                 .padding([4, 8])
                 .style(button::text),
@@ -365,18 +366,18 @@ fn shell<'a>(
     let p = ui::palette(app.dark);
     let rail = container(
         column![
-            button(row![glyph('\u{ea6b}', 14, p.muted), text("Sessions").size(12)].spacing(8))
+            button(row![glyph('\u{ea6b}', 14, p.muted), text(tr("Sessions")).size(12)].spacing(8))
                 .on_press(Message::Navigate(Screen::CommandCenter))
                 .padding([8, 10])
                 .width(Fill)
                 .style(move |_, status| choice_style(p, !agents, status)),
-            button(row![glyph('\u{eb08}', 14, p.muted), text("Agents").size(12)].spacing(8))
+            button(row![glyph('\u{eb08}', 14, p.muted), text(tr("Agents")).size(12)].spacing(8))
                 .on_press(Message::Navigate(Screen::Agents))
                 .padding([8, 10])
                 .width(Fill)
                 .style(move |_, status| choice_style(p, agents, status)),
             Space::new().height(Fill),
-            text("Local").size(11).color(p.muted),
+            text(tr("Local")).size(11).color(p.muted),
         ]
         .spacing(5),
     )
@@ -388,7 +389,7 @@ fn shell<'a>(
         ..Default::default()
     });
     let header = row![
-        text("Command Center").size(12).color(p.muted),
+        text(tr("Command Center")).size(12).color(p.muted),
         glyph('\u{eab6}', 12, p.muted),
         text(section).size(12),
         Space::new().width(Fill),
@@ -442,9 +443,9 @@ fn metadata(label: &'static str, value: String, p: ui::Palette) -> Element<'stat
 }
 fn source_label(source: &SessionSource) -> &'static str {
     match source {
-        SessionSource::Native => "Local",
-        SessionSource::LegacyRust => "Legacy Rust",
-        SessionSource::Upstream { .. } => "Imported",
+        SessionSource::Native => tr("Local"),
+        SessionSource::LegacyRust => tr("Legacy Rust"),
+        SessionSource::Upstream { .. } => tr("Imported"),
     }
 }
 fn provider_label(app: &Mercury) -> &'static str {
@@ -461,7 +462,7 @@ fn provider_label(app: &Mercury) -> &'static str {
     } else if app.config.base_url.contains("api.openai.com") {
         "OpenAI"
     } else {
-        "Custom endpoint"
+        tr("Custom endpoint")
     }
 }
 fn medium() -> Font {
@@ -503,19 +504,19 @@ fn choice_style(p: ui::Palette, selected: bool, status: button::Status) -> butto
 fn spawn_tree(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark);
     let list = &app.subagents;
-    let mut col = column![text("Spawn tree").size(14).font(medium()), text("Live subagent activity for the current turn.").size(12).color(p.muted)].spacing(6);
+    let mut col = column![text(tr("Spawn tree")).size(14).font(medium()), text(tr("Live subagent activity for the current turn.")).size(12).color(p.muted)].spacing(6);
     if list.is_empty() {
-        return col.push(container(column![ui::icon("hubot", 20, p.muted), text("No live subagents").size(13), text("When a turn delegates work, child agents stream their progress here.").size(12).color(p.muted)]
+        return col.push(container(column![ui::icon("hubot", 20, p.muted), text(tr("No live subagents")).size(13), text(tr("When a turn delegates work, child agents stream their progress here.")).size(12).color(p.muted)]
             .spacing(5).align_x(Alignment::Center)).padding(24).center_x(Fill)).into();
     }
     let active = list.iter().filter(|s| s.status == "running" || s.status == "queued").count();
     let failed = list.iter().filter(|s| s.status == "failed").count();
-    col = col.push(text(format!("{} agents{}{}", list.len(), if active > 0 { format!(" · {active} active") } else { String::new() }, if failed > 0 { format!(" · {failed} failed") } else { String::new() })).size(11).color(p.muted));
+    col = col.push(text(crate::tr_format!("{} agents{}{}", "{} 个智能体{}{}", "{} 個代理程式{}{}", list.len(), if active > 0 { crate::tr_format!(" · {active} active", " · {active} 个活跃", " · {active} 個活躍") } else { String::new() }, if failed > 0 { crate::tr_format!(" · {failed} failed", " · {failed} 个失败", " · {failed} 個失敗") } else { String::new() })).size(11).color(p.muted));
     let mut seen = std::collections::HashSet::new();
     let groups = list.iter().map(|s| s.delegation_id.as_str()).filter(|id| seen.insert(*id));
     let now = chrono::Utc::now().timestamp();
     for (n, group) in groups.enumerate() {
-        col = col.push(text(format!("DELEGATION {}", n + 1)).size(10).font(medium()).color(p.muted));
+        col = col.push(text(crate::tr_format!("DELEGATION {}", "委派 {}", "委派 {}", n + 1)).size(10).font(medium()).color(p.muted));
         for agent in list.iter().filter(|s| s.delegation_id == group) {
             let (glyph, color) = match agent.status.as_str() {
                 "completed" => ("check", Color::from_rgb8(0x1f, 0x8a, 0x65)),
@@ -525,14 +526,14 @@ fn spawn_tree(app: &Mercury) -> Element<'_, Message> {
                 _ => ("loading", p.accent),
             };
             let elapsed = (if matches!(agent.status.as_str(), "running" | "queued") { now } else { agent.updated_at }) - agent.started_at;
-            let mut meta = vec![format!("{}s", elapsed.max(0))];
-            if agent.tool_count > 0 { meta.push(format!("{} tool call{}", agent.tool_count, if agent.tool_count == 1 { "" } else { "s" })); }
-            if let Some(tool) = &agent.current_tool { meta.push(format!("running {tool}")); }
+            let mut meta = vec![crate::tr_format!("{}s", "{} 秒", "{} 秒", elapsed.max(0))];
+            if agent.tool_count > 0 { meta.push(crate::tr_format!("{} tool call{}", "{} 次工具调用{}", "{} 次工具呼叫{}", agent.tool_count, crate::i18n::plural(agent.tool_count))); }
+            if let Some(tool) = &agent.current_tool { meta.push(crate::tr_format!("running {tool}", "正在运行 {tool}", "正在執行 {tool}")); }
             let open = app.subagent_open.as_deref() == Some(agent.id.as_str());
             let mut card = column![
                 row![ui::icon(glyph, 13, color), text(short(&agent.goal, 140)).size(13).width(Fill),
                     text(format!("{}/{}", agent.task_index + 1, agent.task_count)).size(11).color(p.muted),
-                    button(text(if open { "Hide" } else { "Details" }).size(11)).padding([2, 6]).style(button::text)
+                    button(text(if open { tr("Hide") } else { tr("Details") }).size(11)).padding([2, 6]).style(button::text)
                         .on_press(Message::SubagentOpen(if open { None } else { Some(agent.id.clone()) }))].spacing(8).align_y(Alignment::Center),
                 text(meta.join(" · ")).size(11).color(p.muted),
             ].spacing(4);
@@ -545,7 +546,7 @@ fn spawn_tree(app: &Mercury) -> Element<'_, Message> {
                     for entry in history.turns.iter().flat_map(|t| &t.entries) {
                         let line = match entry {
                             Entry::Assistant { calls, .. } if !calls.is_empty() => calls.iter().map(|c| format!("→ {}", c.name)).collect::<Vec<_>>().join("  "),
-                            Entry::Tool { name, approved, .. } => format!("← {name}{}", if *approved { "" } else { " (denied)" }),
+                            Entry::Tool { name, approved, .. } => format!("← {name}{}", if *approved { "" } else { tr(" (denied)") }),
                             _ => continue,
                         };
                         card = card.push(text(line).size(11).font(Font::MONOSPACE).color(p.muted));
@@ -636,6 +637,7 @@ fn the_spawn_tree_groups_interleaved_delegations_and_reads_only_local_child_hist
         };
         let mut first = row("a", "First task");
         first.session_dir = profile.path().into();
+        first.tool_count = 2;
         let rows = vec![first, row("b", "Separate task"), row("a", "Later-started task")];
         app.subagents = rows.clone();
         app.subagent_open = Some("First task".into());
@@ -647,6 +649,12 @@ fn the_spawn_tree_groups_interleaved_delegations_and_reads_only_local_child_hist
         assert!(position("Later-started task") < position("DELEGATION 2"));
         assert!(position("DELEGATION 2") < position("Separate task"));
         assert!(visible.iter().any(|line| line.contains("local-fixture-tool")));
+        assert!(visible.iter().any(|line| line.contains("2 tool calls")));
+        crate::i18n::activate(Some(crate::i18n::Language::Traditional));
+        let localized = element_texts(spawn_tree(&app));
+        assert!(localized.iter().any(|line| line.contains("2 次工具呼叫")));
+        assert!(localized.iter().all(|line| !line.contains("0 次工具呼叫")));
+        crate::i18n::activate(None);
 
         let origin = "https://untrusted.example";
         use crate::connections::{Action, Mode};

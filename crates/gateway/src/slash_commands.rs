@@ -1183,6 +1183,58 @@ def register(host):
     }
 
     #[tokio::test]
+    async fn command_queue_worker_outlives_nested_dispatch() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let allow_reply = release.clone();
+        let app = Router::new().route("/v1/chat/completions", post(move || {
+            let allow_reply = allow_reply.clone();
+            async move {
+                allow_reply.notified().await;
+                let chunk = json!({"choices":[{"index":0,"delta":{"content":"Queue survived"},"finish_reason":"stop"}]});
+                ([("content-type", "text/event-stream")], format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+            }
+        }));
+        let model = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let home = TempDir::new().unwrap();
+        let config = Config {
+            base_url: format!("http://{address}/v1"),
+            model: "fixture".into(),
+            api_key: "fixture".into(),
+            ..Default::default()
+        };
+        let gateway = Gateway::start(GatewayConfig::new(home.path(), config)).await.unwrap();
+        let peer = local_peer();
+        let shared = &gateway.shared;
+        let created = rpc(shared, &peer, "session.create", json!({"source":"gui"})).await.unwrap();
+        let sid = created["session_id"].as_str().unwrap();
+        rpc(shared, &peer, "session.resume", json!({"session_id":sid})).await.unwrap();
+        let result = rpc(shared, &peer, "command.dispatch",
+            json!({"session_id":sid,"name":"queue","arg":"Finish this","submission_id":"slash-queue"}),
+        ).await.unwrap();
+        assert_eq!(result["type"], "exec");
+        release.notify_one();
+
+        let session = shared.session(sid).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if crate::lock(&session.view).authority.receipts.iter().any(|receipt| receipt.status == "terminal") {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.expect("queued work must settle after dispatch returns");
+        {
+            let view = crate::lock(&session.view);
+            assert_eq!(view.authority.receipts[0].outcome.as_deref(), Some("complete"));
+        }
+        drop(session);
+        gateway.shutdown().await.unwrap();
+        model.abort();
+    }
+
+    #[tokio::test]
     async fn command_dispatch_runs_plugin_command_as_plugin_directive() {
         if mercury_engine::plugins::python_host().is_none() {
             return;

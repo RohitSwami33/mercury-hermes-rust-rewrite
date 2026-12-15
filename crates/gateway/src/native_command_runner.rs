@@ -75,10 +75,9 @@ impl Shared {
     /// the polling thread; in debug builds those frames are large enough
     /// to overflow small stacks (the Windows websocket test thread dies
     /// with STATUS_STACK_OVERFLOW inside the first nested dispatch).
-    /// The dispatch future is not `Send`, so `tokio::spawn` is not
-    /// available; a scoped thread with its own current-thread runtime
-    /// resets the stack base for the inner call, and the blocking pool
-    /// awaits its join without stalling an async worker.
+    /// The dispatch future is not `Send`, so poll it on a dedicated thread
+    /// with a larger stack. Use the gateway's runtime handle so that turn
+    /// workers spawned during dispatch outlive the command thread.
     async fn dispatch_spawned(
         self: &Arc<Self>,
         method: &str,
@@ -89,15 +88,12 @@ impl Shared {
         let method = method.to_owned();
         let payload = payload.clone();
         let peer = peer.clone();
+        let runtime = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || -> RpcResult {
             let handle = std::thread::Builder::new()
                 .name("slash-dispatch".into())
                 .stack_size(16 * 1024 * 1024)
                 .spawn(move || -> RpcResult {
-                    let runtime = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .map_err(RpcError::internal)?;
                     runtime.block_on(async move { this.dispatch(&method, &payload, &peer).await })
                 })
                 .map_err(RpcError::internal)?;

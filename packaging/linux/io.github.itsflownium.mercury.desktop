@@ -1,6 +1,13 @@
 [Desktop Entry]
 Type=Application
 Name=Mercury
+Comment=Chat with AI agents and manage projects
+Comment[zh]=与 AI 智能体聊天并管理项目
+Comment[zh_CN]=与 AI 智能体聊天并管理项目
+Comment[zh_SG]=与 AI 智能体聊天并管理项目
+Comment[zh_TW]=與 AI 代理程式聊天並管理專案
+Comment[zh_HK]=與 AI 代理程式聊天並管理專案
+Comment[zh_MO]=與 AI 代理程式聊天並管理專案
 Exec=mercury %u
 Icon=io.github.itsflownium.mercury
 Terminal=false
