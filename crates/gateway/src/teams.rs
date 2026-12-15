@@ -1073,6 +1073,7 @@ fn member_session_effect(method: &str, params: &Value) -> bool {
         | "plugins.memory.archive_search"
         | "prompt.submit"
         | "prompt.background"
+        | "prompt.btw"
         | "prompt.cancel"
         | "prompt.resolve_unknown"
         | "prompt.resume_parked"

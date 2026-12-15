@@ -90,7 +90,7 @@ async fn btw_answers_from_snapshot_without_touching_history() {
     let live = shared.session(&sid).await.unwrap();
     lock(&live.view).history.turns.push(mercury_engine::Turn {
         message_times: vec![],
-        context: String::new(),
+        context: "private execution context fixture".into(),
         attachments: vec![],
         prompt: "original question".to_owned(),
         model: "fixture".to_owned(),
@@ -132,6 +132,7 @@ async fn btw_answers_from_snapshot_without_touching_history() {
     let messages = sent["messages"].as_array().unwrap();
     assert!(messages[0]["content"].as_str().unwrap().contains("SIDE question"));
     assert!(messages[1]["content"].as_str().unwrap().contains("USER: original question"));
+    assert!(!messages[1]["content"].as_str().unwrap().contains("private execution context fixture"));
     assert!(messages[1]["content"].as_str().unwrap().contains("ASSISTANT: original answer"));
     assert!(messages[1]["content"].as_str().unwrap().contains("Side question: what did I ask?"));
     assert!(sent.get("tools").is_none_or(|tools| tools.as_array().is_some_and(|t| t.is_empty())));
@@ -197,8 +198,13 @@ async fn btw_provider_failure_delivers_an_error_event_not_an_rpc_error() {
         .unwrap();
     let task_id = reply["task_id"].as_str().unwrap().to_owned();
     let event = wait_btw_complete(shared, &sid, &task_id).await;
-    assert!(event["payload"]["text"].as_str().unwrap().starts_with("error:"), "{event}");
+    assert_eq!(event["payload"]["text"], "error: the side-question provider failed");
     assert!(lock(&shared.session(&sid).await.unwrap().view).history.turns.is_empty());
+
+    shared.fence_admission();
+    let drained = shared.dispatch("prompt.btw", &json!({"session_id":sid,"text":"anything?"}), &local)
+        .await.unwrap_err();
+    assert_eq!(drained.data["reason"], "owner_draining");
     gateway.shutdown().await.unwrap();
 }
 

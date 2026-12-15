@@ -2,6 +2,7 @@ use super::*;
 
 mod btw;
 mod client_hello;
+mod external_routine;
 mod profile;
 
 fn peer(local_native: bool) -> Peer {
@@ -556,6 +557,9 @@ async fn the_chat_list_says_which_chats_are_pinned() {
     call("session.create", json!({"title":"Loose"})).await;
     call("catalog.session.set", json!({"session_id":pinned,"pinned":true})).await;
     let rows = call("session.list", json!({"scope":"stored"})).await;
+    assert_eq!(rows["profile_name"], gateway.shared.profile_name);
+    let live = call("session.active_list", json!({})).await;
+    assert_eq!(live["profile_name"], rows["profile_name"]);
     let pin = |title: &str| rows["sessions"].as_array().unwrap().iter().find(|row| row["title"] == title).unwrap()["pinned"].clone();
     assert_eq!((pin("Pinned"), pin("Loose")), (json!(true), json!(false)));
     gateway.shutdown().await.unwrap();

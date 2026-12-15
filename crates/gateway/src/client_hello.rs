@@ -40,6 +40,7 @@ const HELLO_KEYS: &[&str] = &[
 const CAPABILITY_KEYS: &[&str] = &["server_requests", "desktop_local", "client", "device"];
 const CLIENT_KEYS: &[&str] = &["name", "version", "kind"];
 const MAX_HELLO_MAP: usize = 256;
+const MAX_HELLO_REPLAY_BYTES: usize = 4 * super::MAX_REPLAY_BYTES;
 
 fn hello_watermarks(params: &Value) -> Result<BTreeMap<String, u64>, RpcError> {
     let mut watermarks = BTreeMap::new();
@@ -146,6 +147,7 @@ impl Shared {
         let epoch_stale = gateway_epoch.is_some_and(|epoch| epoch != self.epoch);
 
         let mut rows = Vec::new();
+        let mut bytes_left = MAX_HELLO_REPLAY_BYTES;
         for (session_id, cursor) in watermarks {
             if peer.grant().is_some_and(|grant| !grant.sessions.contains(&session_id)) {
                 continue;
@@ -171,21 +173,32 @@ impl Shared {
                     }
                     let can_view_requests = self.can_view_replay_approvals(peer, &summary);
                     let view = lock(&session.view);
-                    let truncated = profile_stale
+                    let mut truncated = profile_stale
                         || epoch_stale
                         || view.replay_requires_snapshot(
                             cursor,
                             session_epochs.get(&session_id).map(String::as_str),
                         );
-                    let events: Vec<Value> = if truncated {
-                        Vec::new()
-                    } else {
-                        view.replay_after(cursor)
-                            .map(|event| {
-                                project_event(&visible_replay_event(event, can_view_requests), peer.scoped())
-                            })
-                            .collect()
-                    };
+                    let mut events = Vec::new();
+                    if !truncated {
+                        let mut row_bytes = 0;
+                        for event in view.replay_after(cursor) {
+                            let event = project_event(
+                                &visible_replay_event(event, can_view_requests),
+                                peer.scoped(),
+                            );
+                            row_bytes += event.to_string().len() + 1;
+                            if row_bytes > bytes_left {
+                                events.clear();
+                                truncated = true;
+                                break;
+                            }
+                            events.push(event);
+                        }
+                        if !truncated {
+                            bytes_left -= row_bytes;
+                        }
+                    }
                     let count = events.len();
                     rows.push(json!({
                         "events": events,
@@ -196,7 +209,6 @@ impl Shared {
                         "truncated": truncated,
                         "snapshot_required": truncated,
                         "count": count,
-                        "open_requests": Value::Null,
                         "session_id": session_id,
                         "error": Value::Null,
                     }));
@@ -222,7 +234,6 @@ impl Shared {
                         "truncated": true,
                         "snapshot_required": true,
                         "count": 0,
-                        "open_requests": Value::Null,
                         "session_id": session_id,
                         "error": Value::Null,
                     }));

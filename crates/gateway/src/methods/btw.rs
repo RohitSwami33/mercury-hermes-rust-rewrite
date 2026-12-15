@@ -15,6 +15,7 @@ Rules:\n\
 /// The side-question bundle cap, enforced on instruction, transcript and
 /// question lengths before the input is formatted.
 const BTW_MAX_INPUT: usize = 256 * 1024;
+const BTW_MAX_RESPONSE: usize = 16 * 1024;
 
 /// Plain-text snapshot of recent conversation for `prompt.btw`: the active
 /// summary pinned first, then the newest turns that fit the remaining
@@ -39,9 +40,6 @@ fn btw_snapshot(history: &mercury_engine::History) -> String {
     let mut lines: Vec<String> = Vec::new();
     for turn in &history.turns[through..] {
         lines.push(format!("USER: {}", clip(&turn.prompt)));
-        if !turn.context.trim().is_empty() {
-            lines.push(format!("CONTEXT: {}", clip(&turn.context)));
-        }
         for entry in &turn.entries {
             match entry {
                 Entry::User { text } => lines.push(format!("USER: {}", clip(text))),
@@ -107,10 +105,12 @@ async fn btw_answer(
         "Conversation transcript (snapshot):\n-----\n{transcript}\n-----\n\nSide question: {question}"
     );
     let _foreground = shared.skill_foreground();
-    let call = mercury_engine::oneshot_with_options(config, BTW_INSTRUCTIONS, &input, options, None);
+    let call = mercury_engine::oneshot_with_options(
+        config, BTW_INSTRUCTIONS, &input, options, Some(BTW_MAX_RESPONSE),
+    );
     match tokio::time::timeout(std::time::Duration::from_secs(180), call).await {
         Ok(Ok(text)) => text,
-        Ok(Err(error)) => format!("error: {error}"),
+        Ok(Err(_)) => "error: the side-question provider failed".to_owned(),
         Err(_) => "error: side question timed out".to_owned(),
     }
 }
@@ -134,11 +134,25 @@ impl Shared {
     pub(super) async fn prompt_btw(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
         let session = self.attached(params, peer).await?;
         let raw = match optional_string(params, "text")? {
+            Some(text) if text.len() > BTW_MAX_INPUT => {
+                return Err(RpcError::invalid("text exceeds 256 KiB"));
+            }
             Some(text) if !text.is_empty() => text.to_owned(),
             _ => return Err(RpcError::invalid("text is required")),
         };
-        let history = lock(&session.view).history.clone();
-        let transcript = btw_snapshot(&history);
+        let admission = self.admit_operation()?;
+        let actor = peer.member;
+        let transcript = {
+            let summary = lock(&session.summary);
+            let view = lock(&session.view);
+            peer.check_native_route(&view)?;
+            if view.authority.route.peer.is_some() {
+                return Err(RpcError::new(4001, "stale_route", "Side questions require the native route"));
+            }
+            self.member_session_publication(actor, &summary, &["use_session"], || {
+                Ok(btw_snapshot(&view.history))
+            })?
+        };
         let (config, mut options) = {
             let settings = lock(&session.settings);
             let config = lock(&session.config).clone();
@@ -147,19 +161,23 @@ impl Shared {
         if let Ok(engine) = session.engine.try_lock() {
             options.session_id = engine.opencode_session_id();
         }
-        let task_id = format!("btw_{}", &new_id()[..6]);
+        let task_id = format!("btw_{}", new_id());
         let event_task_id = task_id.clone();
         let shared = self.clone();
         let side_session = session.clone();
         self.gateway_tasks.spawn(async move {
+            let _admission = admission;
             let text = btw_answer(shared.clone(), config, options, &transcript, &raw).await;
-            let id = lock(&side_session.summary).id.clone();
+            let summary = lock(&side_session.summary);
             let mut view = lock(&side_session.view);
-            shared.emit_scoped_locked(
-                &side_session, &id, &mut view, "btw.complete",
-                json!({"task_id": event_task_id, "question": raw, "text": text}),
-                EventScope::Session,
-            );
+            let _ = shared.member_session_publication(actor, &summary, &["use_session"], || {
+                shared.emit_scoped_locked(
+                    &side_session, &summary.id, &mut view, "btw.complete",
+                    json!({"task_id": event_task_id, "question": raw, "text": text}),
+                    EventScope::Session,
+                );
+                Ok(())
+            });
         });
         Ok(json!({"task_id": task_id}))
     }

@@ -120,3 +120,31 @@ async fn client_hello_replays_live_watermarks_and_marks_the_rest() {
     );
     gateway.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn client_hello_caps_combined_replay_without_partial_windows() {
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = start_gateway(&dir).await;
+    let local = peer(true);
+    let mut watermarks = std::collections::BTreeMap::new();
+    let payload = "x".repeat(450_000);
+    for _ in 0..5 {
+        let created = gateway.shared.dispatch("session.create", &json!({"title":"Window"}), &local).await.unwrap();
+        let sid = created["session_id"].as_str().unwrap();
+        let session = gateway.shared.session(sid).await.unwrap();
+        gateway.shared.emit(&session, "message.delta", json!({"text":payload}));
+        watermarks.insert(sid.to_owned(), 0);
+    }
+    let reply = gateway.shared.dispatch(
+        "client.hello", &json!({"watermarks":watermarks}), &local,
+    ).await.unwrap();
+    let rows = reply["per_session_replay"].as_array().unwrap();
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows.iter().filter(|row| row["count"] == 1).count(), 4);
+    let last = &rows[4];
+    assert_eq!(last["count"], 0);
+    assert_eq!(last["events"], json!([]));
+    assert_eq!(last["snapshot_required"], true);
+    assert_eq!(last["truncated"], true);
+    gateway.shutdown().await.unwrap();
+}

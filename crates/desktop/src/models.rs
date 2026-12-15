@@ -1,4 +1,5 @@
 //! Native model/account flows from stock0284ce17 model-picker and model settings.
+use crate::i18n::tr;
 use crate::appearance::text;
 use super::{Config, Mercury, Message, Preferences, Screen, Session, connections, settings, ui};
 use mercury_engine::{
@@ -260,7 +261,7 @@ impl State {
                 Ok(bytes) => {
                     anyhow::ensure!(
                         bytes.len() <= 1_048_576,
-                        "Saved model options are too large"
+                        tr("Saved model options are too large")
                     );
                     state.saved = serde_json::from_slice(&bytes)?;
                 }
@@ -272,7 +273,7 @@ impl State {
             Ok(())
         })();
         if let Err(error) = result {
-            state.error = Some(format!("Could not load provider settings: {error}"));
+            state.error = Some(crate::tr_format!("Could not load provider settings: {error}", "无法加载提供商设置：{error}", "無法載入供應商設定：{error}"));
             state.options_readable = false;
         }
         state.restore_catalog(config);
@@ -332,7 +333,7 @@ impl State {
         self.catalog.iter().find(|model| model.id == config.model)
             .map(|model| model.name.as_str())
             .unwrap_or(if config.model == portal::AUTO_MODEL {
-                "Auto"
+                tr("Auto")
             } else {
                 config.model.rsplit('/').next().unwrap_or(&config.model)
             })
@@ -340,7 +341,7 @@ impl State {
     pub fn reasoning_label(&self, kind: ProviderKind) -> &str {
         let effort = self.options.reasoning_effort.as_deref();
         if kind == ProviderKind::CliProxyApi && effort == Some("ultra") {
-            "Ultra"
+            tr("Ultra")
         } else {
             super::reasoning::short(effort.or((kind == ProviderKind::CliProxyApi).then_some("default")))
         }
@@ -425,7 +426,7 @@ impl State {
     pub(super) fn save_options(&mut self, config: &Config) -> Result<(), String> {
         if !self.options_readable {
             return Err(
-                "Saved model options could not be read; existing values were left unchanged."
+                tr("Saved model options could not be read; existing values were left unchanged.")
                     .into(),
             );
         }
@@ -441,7 +442,7 @@ impl State {
             entry.options = self.options.clone();
         } else {
             if self.saved.entries.len() >= 512 {
-                return Err("Model settings storage limit reached".into());
+                return Err(tr("Model settings storage limit reached").into());
             }
             self.saved.entries.push(OptionEntry {
                 scope: wanted,
@@ -454,10 +455,10 @@ impl State {
         let dir = self
             .dir
             .as_ref()
-            .ok_or("Private provider storage is unavailable")?;
+            .ok_or(tr("Private provider storage is unavailable"))?;
         let path = dir.join("model-options.json");
         if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
-            return Err("Model settings file must not be a link".into());
+            return Err(tr("Model settings file must not be a link").into());
         }
         let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
         serde_json::to_writer_pretty(&mut file, &self.saved).map_err(|e| e.to_string())?;
@@ -525,7 +526,7 @@ impl Mercury {
             connections::Mode::Remote | connections::Mode::Ssh => {}
         }
         if self.is_portal() {
-            self.models.error = Some("Nous Portal sign-in stays local; save the remote gateway's own endpoint and key instead.".into());
+            self.models.error = Some(tr("Nous Portal sign-in stays local; save the remote gateway's own endpoint and key instead.").into());
             return Task::none();
         }
         let conn = match self.chat_connection() {
@@ -563,7 +564,7 @@ impl Mercury {
                     async move {
                         conn.request("provider.usage", serde_json::json!({})).await
                             .and_then(|value| serde_json::from_value(value)
-                                .map_err(|error| format!("Invalid OpenCode Go usage: {error}")))
+                                .map_err(|error| crate::tr_format!("Invalid OpenCode Go usage: {error}", "OpenCode Go 用量无效：{error}", "OpenCode Go 用量無效：{error}")))
                     },
                     |result| Message::Models(Action::UsageLoaded(result)),
                 )
@@ -727,7 +728,7 @@ impl Mercury {
                         self.hold_provider_push();
                         Task::none()
                     } else {
-                        self.note("Model selected");
+                        self.note(tr("Model selected"));
                         self.push_provider_to_remote()
                     };
                     return Task::batch([restore, push]);
@@ -791,7 +792,7 @@ impl Mercury {
                     .models
                     .vault
                     .as_ref()
-                    .ok_or_else(|| "Private provider storage is unavailable".to_owned())
+                    .ok_or_else(|| tr("Private provider storage is unavailable").to_owned())
                     .and_then(|vault| vault.config(&id).map_err(|e| e.to_string()))
                 {
                     Ok(config) => {
@@ -837,7 +838,7 @@ impl Mercury {
                     .models
                     .vault
                     .as_ref()
-                    .ok_or_else(|| "Private provider storage is unavailable".to_owned())
+                    .ok_or_else(|| tr("Private provider storage is unavailable").to_owned())
                     .and_then(|vault| vault.remove(&id).map_err(|e| e.to_string()));
                 match result {
                     Ok(()) => {
@@ -849,7 +850,7 @@ impl Mercury {
                             self.models.invalidate();
                         }
                         self.models.reload_endpoints();
-                        self.note("Endpoint disconnected");
+                        self.note(tr("Endpoint disconnected"));
                         return self.refresh_perception_runtime();
                     }
                     Err(error) => self.models.error = Some(error),
@@ -859,7 +860,7 @@ impl Mercury {
                 let close = matches!(action, Action::ApplyProvider(true));
                 match self.persist_provider(close) {
                     Ok(()) => {
-                        self.note("Provider settings saved");
+                        self.note(tr("Provider settings saved"));
                         let refresh = self.refresh_perception_runtime();
                         let push = self.push_provider_to_remote();
                         if !close {
@@ -892,7 +893,7 @@ impl Mercury {
                             self.config.api_key.clear();
                             self.models.invalidate();
                         }
-                        self.note("Nous Portal disconnected");
+                        self.note(tr("Nous Portal disconnected"));
                     }
                     Err(error) => self.models.error = Some(error),
                 }
@@ -917,7 +918,7 @@ impl Mercury {
                 if let Err(error) = self.models.save_options(&self.config) {
                     self.models.error = Some(error);
                 } else {
-                    self.note("Model defaults restored");
+                    self.note(tr("Model defaults restored"));
                 }
             }
             Action::ToggleZdr if !self.running && self.config.kind.is_commandcode() => {
@@ -942,7 +943,7 @@ impl Mercury {
                     let model = self
                         .models
                         .current_model(&self.config)
-                        .ok_or("Refresh the model catalog before changing model options")?;
+                        .ok_or(tr("Refresh the model catalog before changing model options"))?;
                     let parse = |text: &str| -> Result<Option<f64>, String> {
                         if text.trim().is_empty() {
                             Ok(None)
@@ -950,7 +951,7 @@ impl Mercury {
                             text.trim()
                                 .parse()
                                 .map(Some)
-                                .map_err(|_| "Enter a valid temperature".into())
+                                .map_err(|_| tr("Enter a valid temperature").into())
                         }
                     };
                     let max = if self.models.max_output.trim().is_empty() {
@@ -961,13 +962,13 @@ impl Mercury {
                                 .max_output
                                 .trim()
                                 .parse::<u32>()
-                                .map_err(|_| "Enter a whole number of output tokens")?,
+                                .map_err(|_| tr("Enter a whole number of output tokens"))?,
                         )
                     };
                     if let (Some(max), Some(limit)) = (max, model.max_output_tokens) {
                         if u64::from(max) > limit {
-                            return Err(format!(
-                                "This model supports at most {limit} output tokens"
+                            return Err(crate::tr_format!(
+                                "This model supports at most {limit} output tokens", "此模型最多支持输出 {limit} 个词元", "此模型最多支援輸出 {limit} 個Token"
                             ));
                         }
                     }
@@ -1003,7 +1004,7 @@ impl Mercury {
                     self.models.save_options(&self.config)
                 })();
                 match result {
-                    Ok(()) => self.note("Model settings saved"),
+                    Ok(()) => self.note(tr("Model settings saved")),
                     Err(error) => self.models.error = Some(error),
                 }
             }
@@ -1020,7 +1021,7 @@ impl Mercury {
             }
             Action::ProviderPushed(result) => match result {
                 Ok(_) => {
-                    self.note("Provider applied to the remote gateway");
+                    self.note(tr("Provider applied to the remote gateway"));
                     return self.refresh_gateway_chat();
                 }
                 Err(error) => self.models.error = Some(error),
@@ -1033,7 +1034,7 @@ impl Mercury {
         self.config.validate().map_err(|e| e.to_string())?;
         if !self.is_portal() {
             let name = if self.models.endpoint_name.trim().is_empty() {
-                "Custom endpoint"
+                tr("Custom endpoint")
             } else {
                 &self.models.endpoint_name
             };
@@ -1041,7 +1042,7 @@ impl Mercury {
                 .models
                 .vault
                 .as_ref()
-                .ok_or("Private provider storage is unavailable")?;
+                .ok_or(tr("Private provider storage is unavailable"))?;
             let saved = vault
                 .save(self.models.selected_endpoint.as_deref(), name, &self.config)
                 .map_err(|e| e.to_string())?;
@@ -1064,7 +1065,7 @@ impl Mercury {
 pub(super) fn picker(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark);
     let head = row![
-        text("Select a model").size(16).font(medium()),
+        text(tr("Select a model")).size(16).font(medium()),
         Space::new().width(Fill),
         button(text("×").size(20))
             .on_press(Message::Models(Action::Close))
@@ -1072,7 +1073,7 @@ pub(super) fn picker(app: &Mercury) -> Element<'_, Message> {
             .style(button::text)
     ]
     .align_y(Alignment::Center);
-    let search = text_input("Search models…", &app.models.query)
+    let search = text_input(tr("Search models…"), &app.models.query)
         .id(SEARCH_INPUT)
         .on_input(|value| Message::Models(Action::Query(value)))
         .size(13)
@@ -1081,9 +1082,9 @@ pub(super) fn picker(app: &Mercury) -> Element<'_, Message> {
         search,
         button(
             text(if app.models.loading {
-                "Loading…"
+                tr("Loading…")
             } else {
-                "Refresh"
+                tr("Refresh")
             })
             .size(12)
         )
@@ -1094,12 +1095,12 @@ pub(super) fn picker(app: &Mercury) -> Element<'_, Message> {
     .spacing(6);
     let mut list = column![].spacing(2);
     if app.is_portal() {
-        list = list.push(model_button(app, portal::AUTO_MODEL, "Auto", None, None));
+        list = list.push(model_button(app, portal::AUTO_MODEL, tr("Auto"), None, None));
     }
     let query = normalize(&app.models.query);
     let mut count = 0;
     for (group, models) in catalog_groups(app) {
-        let label = group.map_or("Default route", |name| group_label(&app.config, name));
+        let label = group.map_or(tr("Default route"), |name| group_label(&app.config, name));
         let mut matches = models.into_iter().filter(|model| {
             query.is_empty() || normalize(&format!("{} {} {label}", model.id, model.name)).contains(&query)
         }).take(150 - count).peekable();
@@ -1116,9 +1117,9 @@ pub(super) fn picker(app: &Mercury) -> Element<'_, Message> {
     if let Some(error) = &app.models.error {
         list = list.push(text(error).size(12).color(p.muted));
     } else if app.models.loading && app.models.catalog.is_empty() {
-        list = list.push(text("Loading models…").size(12).color(p.muted));
+        list = list.push(text(tr("Loading models…")).size(12).color(p.muted));
     } else if count == 0 {
-        list = list.push(text("No matching models.").size(12).color(p.muted));
+        list = list.push(text(tr("No matching models.")).size(12).color(p.muted));
     }
     let mut footer = row![
         text(provider_label(app)).size(11).color(p.muted),
@@ -1128,7 +1129,7 @@ pub(super) fn picker(app: &Mercury) -> Element<'_, Message> {
         footer = footer.push(zdr_badge(app));
     }
     footer = footer.push(Space::new().width(Fill)).push(
-        button(text("Manage providers").size(11))
+        button(text(tr("Manage providers")).size(11))
             .on_press(Message::SettingsView(settings::View::Accounts))
             .padding(5)
             .style(button::text),
@@ -1158,23 +1159,23 @@ const MAX_OUTPUT_INPUT: &str = "settings-model-max-output";
 fn model_detail_lines(model: &Model) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(limit) = model.context_length {
-        lines.push(format!("Context: {limit} tokens"));
+        lines.push(crate::tr_format!("Context: {limit} tokens", "上下文：{limit} 个词元", "上下文：{limit} 個Token"));
     }
     if let Some(limit) = model.max_output_tokens {
-        lines.push(format!("Output limit · {limit} tokens"));
+        lines.push(crate::tr_format!("Output limit · {limit} tokens", "输出上限 · {limit} 个词元", "輸出上限 · {limit} 個Token"));
     }
     if let Some(go) = &model.go {
         if let Some(usage) = go.monthly_usage.get("go") {
-            lines.push(format!("OpenCode Go monthly usage weight · {usage}"));
+            lines.push(crate::tr_format!("OpenCode Go monthly usage weight · {usage}", "OpenCode Go 每月用量权重 · {usage}", "OpenCode Go 每月用量權重 · {usage}"));
         }
         if go.training == Some(true) {
-            lines.push("Data handling: this model may train on requests".into());
+            lines.push(tr("Data handling: this model may train on requests").into());
         }
         if go.zdr == Some(false) {
-            lines.push("Data handling: zero data retention is unavailable".into());
+            lines.push(tr("Data handling: zero data retention is unavailable").into());
         }
         if go.limited_regions == Some(true) {
-            lines.push("Availability: limited regions".into());
+            lines.push(tr("Availability: limited regions").into());
         }
     }
     lines
@@ -1193,9 +1194,9 @@ fn shows_commandcode_studio_note(kind: ProviderKind) -> bool {
 fn zdr_badge<'a>(app: &'a Mercury) -> Element<'a, Message> {
     let p = ui::palette(app.dark);
     if app.models.options.zdr {
-        text("ZDR enforced").size(11).color(p.accent).into()
+        text(tr("ZDR enforced")).size(11).color(p.accent).into()
     } else {
-        text("ZDR off").size(11).color(p.muted).into()
+        text(tr("ZDR off")).size(11).color(p.muted).into()
     }
 }
 
@@ -1205,9 +1206,9 @@ fn zdr_control<'a>(app: &'a Mercury) -> Element<'a, Message> {
     let p = ui::palette(app.dark);
     let on = app.models.options.zdr;
     let badge = if on {
-        text("ZDR enforced").size(11).color(p.accent)
+        text(tr("ZDR enforced")).size(11).color(p.accent)
     } else {
-        text("ZDR off").size(11).color(p.muted)
+        text(tr("ZDR off")).size(11).color(p.muted)
     };
     let toggle = if app.running {
         toggler(on).size(17)
@@ -1216,7 +1217,7 @@ fn zdr_control<'a>(app: &'a Mercury) -> Element<'a, Message> {
     };
     column![
         row![
-            text("Zero Data Retention").size(12),
+            text(tr("Zero Data Retention")).size(12),
             Space::new().width(Fill),
             badge,
             toggle,
@@ -1278,10 +1279,10 @@ pub(super) fn model_rows<'a>(app: &'a Mercury, compact: bool) -> Element<'a, Mes
         });
         // Open the searchable model picker so large provider catalogs can be filtered.
         let model_label = if app.models.loading && app.models.catalog.is_empty() {
-            "Loading models…".to_owned()
+            tr("Loading models…").to_owned()
         } else if app.config.kind == ProviderKind::CliProxyApi {
             let route = app.models.options.provider_group.as_deref().map_or(
-                "Default route",
+                tr("Default route"),
                 |group| group_label(&app.config, group),
             );
             format!("{route} · {}", app.models.model_label(&app.config))
@@ -1310,19 +1311,19 @@ pub(super) fn model_rows<'a>(app: &'a Mercury, compact: bool) -> Element<'a, Mes
         })
         .into();
         let label = column![
-            text("Model ID").size(13),
-            text("The exact ID sent to the provider.").size(11).color(p.muted),
+            text(tr("Model ID")).size(13),
+            text(tr("The exact ID sent to the provider.")).size(11).color(p.muted),
         ]
         .spacing(2)
         .width(Fill);
-        let input = text_input("Custom model ID", &app.config.model)
+        let input = text_input(tr("Custom model ID"), &app.config.model)
             .id(MODEL_ID_INPUT)
             .on_input_maybe((!app.running).then_some(Message::Model))
             .size(12)
             .padding([7, 10])
             .width(Fill);
         let apply = container(
-            button(text("Use ID").size(12))
+            button(text(tr("Use ID")).size(12))
                 .on_press_maybe((!app.running).then_some(Message::Models(Action::ApplyProvider(false))))
                 .padding([7, 12]),
         )
@@ -1342,7 +1343,7 @@ pub(super) fn model_rows<'a>(app: &'a Mercury, compact: bool) -> Element<'a, Mes
             .align_y(Alignment::Center)
             .into()
         };
-        column![field("Provider", provider.into()), field("Model", picker), manual]
+        column![field(tr("Provider"), provider.into()), field(tr("Model"), picker), manual]
             .spacing(8)
             .into()
     })
@@ -1353,7 +1354,7 @@ pub(super) fn model_rows<'a>(app: &'a Mercury, compact: bool) -> Element<'a, Mes
     }
     if shows_commandcode_studio_note(app.config.kind) {
         content = content.push(
-            text("Billing and usage are in Command Code Studio · https://commandcode.ai/studio")
+            text(tr("Billing and usage are in Command Code Studio · https://commandcode.ai/studio"))
                 .size(11)
                 .color(p.muted),
         );
@@ -1365,9 +1366,9 @@ pub(super) fn model_rows<'a>(app: &'a Mercury, compact: bool) -> Element<'a, Mes
         if shows_opencode_go_usage(app.config.kind) {
             content = content.push(
                 row![
-                    text("OpenCode Go usage").size(12),
+                    text(tr("OpenCode Go usage")).size(12),
                     Space::new().width(Fill),
-                    button(text(if app.models.usage_loading { "Loading…" } else { "Refresh" }).size(11))
+                    button(text(if app.models.usage_loading { tr("Loading…") } else { tr("Refresh") }).size(11))
                         .on_press_maybe((!app.running && !app.models.usage_loading)
                             .then_some(Message::Models(Action::RefreshUsage)))
                         .padding([4, 8])
@@ -1379,32 +1380,32 @@ pub(super) fn model_rows<'a>(app: &'a Mercury, compact: bool) -> Element<'a, Mes
                 content = content.push(text(error).size(11).color(p.muted));
             } else if let Some(usage) = &app.models.usage {
                 for (label, window) in [
-                    ("5-hour limit", usage.rolling.as_ref()),
-                    ("Weekly limit", usage.weekly.as_ref()),
-                    ("Monthly limit", usage.monthly.as_ref()),
+                    (tr("5-hour limit"), usage.rolling.as_ref()),
+                    (tr("Weekly limit"), usage.weekly.as_ref()),
+                    (tr("Monthly limit"), usage.monthly.as_ref()),
                 ] {
                     let Some(window) = window else { continue };
                     let percent = window.percent.map_or_else(|| "—".to_owned(), |percent| format!("{percent:.0}%"));
-                    let status = if window.limited() { "limit reached".to_owned() } else { window.status.clone().unwrap_or_else(|| "ok".into()) };
-                    let reset = window.resets_at.as_deref().map(|reset| format!(" · resets {reset}")).unwrap_or_default();
+                    let status = if window.limited() { tr("limit reached").to_owned() } else { window.status.clone().unwrap_or_else(|| "ok".into()) };
+                    let reset = window.resets_at.as_deref().map(|reset| crate::tr_format!(" · resets {reset}", " · 重置时间 {reset}", " · 重設時間 {reset}")).unwrap_or_default();
                     content = content.push(text(format!("{label}: {percent} · {status}{reset}")).size(11).color(p.muted));
                 }
             }
         }
         if let Some(vision) = model.supports_vision {
-            content = content.push(text(if vision { "Image input supported" } else { "Image input unavailable" }).size(11).color(p.muted));
+            content = content.push(text(if vision { tr("Image input supported") } else { tr("Image input unavailable") }).size(11).color(p.muted));
         }
         if model.supports_pdf == Some(true) {
-            content = content.push(text("PDF input supported").size(11).color(p.muted));
+            content = content.push(text(tr("PDF input supported")).size(11).color(p.muted));
         }
         if model.supports_structured_output == Some(true) {
-            content = content.push(text("Structured output supported").size(11).color(p.muted));
+            content = content.push(text(tr("Structured output supported")).size(11).color(p.muted));
         }
         if model.supports("temperature") {
             content = content.push(setting_input(
                 TEMPERATURE_INPUT,
-                "Temperature",
-                "Default",
+                tr("Temperature"),
+                tr("Default"),
                 &app.models.temperature,
                 Action::Temperature,
                 app.running,
@@ -1413,15 +1414,15 @@ pub(super) fn model_rows<'a>(app: &'a Mercury, compact: bool) -> Element<'a, Mes
         if model.supports("max_tokens") || model.supports("max_completion_tokens") {
             content = content.push(setting_input(
                 MAX_OUTPUT_INPUT,
-                "Maximum output tokens",
-                "Default",
+                tr("Maximum output tokens"),
+                tr("Default"),
                 &app.models.max_output,
                 Action::MaxOutput,
                 app.running,
             ));
         }
         if model.supports("reasoning") || model.supports("reasoning_effort") {
-            let mut choices = row![text("Reasoning effort").size(12), Space::new().width(Fill)]
+            let mut choices = row![text(tr("Reasoning effort")).size(12), Space::new().width(Fill)]
                 .spacing(4)
                 .align_y(Alignment::Center);
             let mut levels = vec![("", "Default")];
@@ -1437,7 +1438,7 @@ pub(super) fn model_rows<'a>(app: &'a Mercury, compact: bool) -> Element<'a, Mes
             for (id, label) in levels {
                 let active = app.models.reasoning == id;
                 choices = choices.push(
-                    button(text(label).size(11))
+                    button(text(tr(label)).size(11))
                         .on_press_maybe(
                             (!app.running).then_some(Message::Models(Action::Reasoning(id.into()))),
                         )
@@ -1461,13 +1462,13 @@ pub(super) fn model_rows<'a>(app: &'a Mercury, compact: bool) -> Element<'a, Mes
         {
             content = content.push(
                 row![
-                    button(text("Reset to defaults").size(11))
+                    button(text(tr("Reset to defaults")).size(11))
                         .on_press_maybe(
                             (!app.running).then_some(Message::Models(Action::ResetOptions))
                         )
                         .style(button::text),
                     Space::new().width(Fill),
-                    button(text("Save model settings").size(12))
+                    button(text(tr("Save model settings")).size(12))
                         .on_press_maybe(
                             (!app.running).then_some(Message::Models(Action::SaveOptions))
                         )
@@ -1505,16 +1506,16 @@ pub(super) fn endpoint_rows(app: &Mercury) -> Element<'_, Message> {
                     .style(button::text),
                     text(
                         if app.models.selected_endpoint.as_deref() == Some(&endpoint.id) {
-                            "Selected"
+                            tr("Selected")
                         } else if endpoint.has_key {
-                            "Connected"
+                            tr("Connected")
                         } else {
-                            "Local"
+                            tr("Local")
                         }
                     )
                     .size(11)
                     .color(p.muted),
-                    button(text("Disconnect").size(11))
+                    button(text(tr("Disconnect")).size(11))
                         .on_press_maybe((!app.running).then_some(Message::Models(
                             Action::RemoveEndpoint(endpoint.id.clone())
                         )))
@@ -1548,7 +1549,7 @@ pub(super) fn provider_label(app: &Mercury) -> &str {
         } else if app.config.base_url.contains("api.anthropic.com") {
             "Anthropic"
         } else {
-            "Custom endpoint"
+            tr("Custom endpoint")
         })
 }
 fn model_button<'a>(
@@ -1562,10 +1563,10 @@ fn model_button<'a>(
     let selected = app.config.model == id && app.models.options.provider_group.as_deref() == group;
     let mut title = row![text(name.to_owned()).size(13), Space::new().width(Fill)].spacing(8);
     if model.is_some_and(|model| model.free) {
-        title = title.push(text("Free").size(10).color(p.accent));
+        title = title.push(text(tr("Free")).size(10).color(p.accent));
     }
     if let Some(api) = model.and_then(|model| model.recommended_api.as_deref()) {
-        title = title.push(text(format!("native: {api}")).size(10).color(p.muted));
+        title = title.push(text(crate::tr_format!("native: {api}", "原生：{api}", "原生：{api}")).size(10).color(p.muted));
     }
     if selected {
         title = title.push(text("✓").size(13).color(p.accent));
@@ -1574,13 +1575,13 @@ fn model_button<'a>(
         .map(|model| {
             let mut details = model.id.clone();
             if let Some(limit) = model.context_length {
-                details.push_str(&format!(" · {limit} context"));
+                details.push_str(&crate::tr_format!(" · {limit} context", " · 上下文 {limit}", " · 上下文 {limit}"));
             }
             if let Some(limit) = model.max_output_tokens {
-                details.push_str(&format!(" · {limit} output"));
+                details.push_str(&crate::tr_format!(" · {limit} output", " · 输出 {limit}", " · 輸出 {limit}"));
             }
             if let Some(usage) = model.go.as_ref().and_then(|go| go.monthly_usage.get("go")) {
-                details.push_str(&format!(" · Go usage weight {usage}"));
+                details.push_str(&crate::tr_format!(" · Go usage weight {usage}", " · Go 用量权重 {usage}", " · Go 用量權重 {usage}"));
             }
             details
         })

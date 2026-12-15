@@ -2,6 +2,7 @@
 //! plugins/platforms/*/plugin.yaml): name, description, required and optional
 //! fields. Settings are kept per library; secret fields go to a 0600 file and
 //! are never shown again. Native adapters run separately from this catalog.
+use crate::i18n::tr;
 use super::{credential_files, messaging::Message};
 use crate::appearance::text;
 use iced::{Alignment, Border, Color, Element, Fill, Padding, widget::{Space, button, column, container, row, rule, scrollable, text_input}};
@@ -47,8 +48,8 @@ type Secrets = BTreeMap<String, BTreeMap<String, String>>;
 
 fn read_json<T: Default + DeserializeOwned>(path: &Path) -> Result<T, String> {
     match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| format!(
-            "{} is damaged, so nothing was saved. Move it out of the Mercury data folder and enter these settings again.",
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| crate::tr_format!(
+            "{} is damaged, so nothing was saved. Move it out of the Mercury data folder and enter these settings again.", "{} 已损坏，未保存任何设置。请将其移出 Mercury 数据文件夹后重新输入设置。", "{} 已損壞，未儲存任何設定。請將其移出 Mercury 資料夾後重新輸入設定。",
             path.file_name().unwrap_or_default().to_string_lossy()
         )),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
@@ -103,11 +104,14 @@ impl State {
         if field.secret { self.secrets.get(platform).is_some_and(|s| s.contains(&field.name)) }
         else { self.saved.values.get(platform).and_then(|m| m.get(&field.name)).is_some_and(|v| !v.trim().is_empty()) }
     }
+    fn placeholder<'a>(&self, platform: &str, field: &'a Field) -> &'a str {
+        if field.secret && self.has_value(platform, field) { tr("Saved · paste to replace") } else { tr(&field.label) }
+    }
     fn enabled(&self, platform: &Platform) -> bool {
         platform.notice.is_none() && self.saved.enabled.contains(&platform.id)
     }
     fn persist(&mut self, enabled: Option<bool>) -> Result<(), String> {
-        let Some(root) = self.root.as_deref() else { return Err("The chat library is unavailable.".into()) };
+        let Some(root) = self.root.as_deref() else { return Err(tr("The chat library is unavailable.").into()) };
         let Some(platform) = self.platform() else { return Ok(()) };
         let path = secrets_path(root);
         if platform.fields.iter().any(|field| field.secret && self.draft.get(&field.name).is_some_and(|value| !value.trim().is_empty())) {
@@ -145,32 +149,33 @@ impl State {
             Action::Select(id) => { self.selected = Some(id); self.draft.clear(); self.dirty = false; self.note = None; }
             _ if self.platform().is_some_and(|p| p.notice.is_some()) => return,
             Action::Field(name, value) => { self.draft.insert(name, value); self.dirty = true; self.note = None; }
-            Action::Save => self.note = Some(self.persist(None).map(|_| "Saved.".into())),
+            Action::Save => self.note = Some(self.persist(None).map(|_| tr("Saved.").into())),
             Action::Toggle => {
                 let Some(platform) = self.platform() else { return };
                 if self.dirty && let Err(e) = self.persist(None) { self.note = Some(Err(e)); return; }
-                if !self.configured(platform) { self.note = Some(Err("Fill in the required fields first.".into())); return; }
+                if !self.configured(platform) { self.note = Some(Err(tr("Fill in the required fields first.").into())); return; }
                 let on = !self.saved.enabled.contains(&platform.id);
-                self.note = Some(self.persist(Some(on)).map(|_| if on { "Settings saved. This channel needs a running adapter before it can reply.".into() } else { "Disabled.".into() }));
+                self.note = Some(self.persist(Some(on)).map(|_| if on { tr("Settings saved. This channel needs a running adapter before it can reply.").into() } else { tr("Disabled.").into() }));
             }
         }
     }
 }
 
 fn status_label(state: &State, platform: &'static Platform) -> &'static str {
-    if let Some(label) = &platform.notice { return label; }
-    if state.enabled(platform) { "Enabled · not run here" } else if state.configured(platform) { "Ready" } else { "Needs setup" }
+    if let Some(label) = &platform.notice { return tr(label); }
+    if state.enabled(platform) { tr("Enabled · not run here") } else if state.configured(platform) { tr("Ready") } else { tr("Needs setup") }
 }
 
 /// Rail rows for every catalog platform matching the search.
 pub(super) fn rail_rows<'a>(state: &'a State, query: &str, p: super::ui::Palette) -> Vec<Element<'a, Message>> {
     let query = query.trim().to_lowercase();
-    CATALOG.iter().filter(|pl| query.is_empty() || pl.name.to_lowercase().contains(&query) || pl.id.contains(&query)).map(|platform| {
+    CATALOG.iter().filter(|pl| query.is_empty() || pl.name.to_lowercase().contains(&query)
+        || tr(&pl.name).to_lowercase().contains(&query) || pl.id.contains(&query)).map(|platform| {
         let selected = state.selected.as_deref() == Some(platform.id.as_str());
         let initial = platform.name.chars().next().unwrap_or('?').to_uppercase().to_string();
         let tile = container(text(initial).size(11).font(super::ui::medium()).color(p.muted)).width(20).height(20).center_x(20).center_y(20)
             .style(move |_| super::ui::panel(p.ink(0.08), 5.0, None));
-        rail_row(tile.into(), &platform.name, state.enabled(platform), selected, Message::Platform(Action::Select(platform.id.clone())), p)
+        rail_row(tile.into(), tr(&platform.name), state.enabled(platform), selected, Message::Platform(Action::Select(platform.id.clone())), p)
     }).collect()
 }
 
@@ -195,40 +200,40 @@ pub(super) fn detail<'a>(state: &'a State, dark: bool) -> Element<'a, Message> {
     let chip = |label: &'static str| container(text(label).size(11).color(p.muted)).padding([3, 7]).style(move |_| super::ui::panel(p.card, 6.0, None));
     let heading = |label: &'static str| text(label).size(11).font(super::ui::medium()).color(p.muted);
     let mut body = column![
-        row![text(platform.name.clone()).size(15).font(super::ui::medium()), chip(status_label(state, platform))].spacing(10).align_y(Alignment::Center),
-        text(platform.description.clone()).size(12).color(p.muted),
+        row![text(tr(&platform.name)).size(15).font(super::ui::medium()), chip(status_label(state, platform))].spacing(10).align_y(Alignment::Center),
+        text(tr(&platform.description)).size(12).color(p.muted),
     ].spacing(14);
     if platform.notice.is_some() {
         return scrollable(container(body).padding(20).max_width(720).width(Fill)).height(Fill).into();
     }
     if let Some(guide) = platform.fields.iter().find(|f| !f.url.is_empty()) {
-        body = body.push(heading("GET YOUR CREDENTIALS")).push(button(row![text("Open setup guide").size(12), super::ui::icon("link-external", 11, p.muted)].spacing(6))
+        body = body.push(heading(tr("GET YOUR CREDENTIALS"))).push(button(row![text(tr("Open setup guide")).size(12), super::ui::icon("link-external", 11, p.muted)].spacing(6))
             .padding(0).style(button::text).on_press(Message::OpenLink(guide.url.clone())));
     }
-    for (title, required) in [("REQUIRED", true), ("OPTIONAL", false)] {
+    for (title, required) in [(tr("REQUIRED"), true), (tr("OPTIONAL"), false)] {
         let fields: Vec<&Field> = platform.fields.iter().filter(|f| f.required == required).collect();
         if fields.is_empty() { continue; }
         body = body.push(heading(title));
         for field in fields {
             let saved = state.saved.values.get(&platform.id).and_then(|m| m.get(&field.name)).cloned().unwrap_or_default();
             let value = state.draft.get(&field.name).cloned().unwrap_or(if field.secret { String::new() } else { saved });
-            let placeholder = if field.secret && state.has_value(&platform.id, field) { "Saved · paste to replace".to_owned() } else { field.label.clone() };
+            let placeholder = state.placeholder(&platform.id, field);
             let name = field.name.clone();
-            let mut input = text_input(&placeholder, &value).size(13).padding([7, 10]).on_input(move |v| Message::Platform(Action::Field(name.clone(), v)));
+            let mut input = text_input(placeholder, &value).size(13).padding([7, 10]).on_input(move |v| Message::Platform(Action::Field(name.clone(), v)));
             if field.secret { input = input.secure(true); }
-            let mut block = column![text(field.label.clone()).size(13)].spacing(5);
-            if !field.description.is_empty() && field.description != field.label { block = block.push(text(field.description.clone()).size(12).color(p.muted)); }
+            let mut block = column![text(tr(&field.label)).size(13)].spacing(5);
+            if !field.description.is_empty() && field.description != field.label { block = block.push(text(tr(&field.description)).size(12).color(p.muted)); }
             body = body.push(block.push(input));
         }
     }
-    body = body.push(text("Saving these settings does not start the channel. Run its adapter separately to receive messages.").size(12).color(p.muted));
+    body = body.push(text(tr("Saving these settings does not start the channel. Run its adapter separately to receive messages.")).size(12).color(p.muted));
     if let Some(note) = &state.note {
         body = body.push(text(match note { Ok(s) | Err(s) => s.as_str() }).size(12).color(if note.is_ok() { p.muted } else { Color::from_rgb8(232, 98, 98) }));
     }
     let enabled = state.enabled(platform);
     let actions = row![text(status_label(state, platform)).size(12).color(p.muted), Space::new().width(Fill),
-        button(text("Save changes").size(12)).padding([7, 12]).on_press_maybe(state.dirty.then_some(Message::Platform(Action::Save))),
-        button(text(if enabled { "Disable" } else { "Enable" }).size(12)).padding([7, 12]).on_press(Message::Platform(Action::Toggle))].spacing(10).align_y(Alignment::Center);
+        button(text(tr("Save changes")).size(12)).padding([7, 12]).on_press_maybe(state.dirty.then_some(Message::Platform(Action::Save))),
+        button(text(if enabled { tr("Disable") } else { tr("Enable") }).size(12)).padding([7, 12]).on_press(Message::Platform(Action::Toggle))].spacing(10).align_y(Alignment::Center);
     column![
         scrollable(container(body).padding(Padding { top: 16.0, right: 24.0, bottom: 24.0, left: 24.0 }).max_width(720).width(Fill)).height(Fill),
         rule::horizontal(1), container(actions).padding([12, 20]),
@@ -278,6 +283,47 @@ mod tests {
         let error = state.note.clone().unwrap().unwrap_err();
         assert!(error.contains("messaging-platforms.json is damaged"), "{error}");
         assert_eq!(std::fs::read(values_path(dir.path())).unwrap(), b"{");
+    }
+
+    #[test]
+    fn chinese_channel_search_preserves_platform_ids_and_availability() {
+        use crate::i18n::{Language, activate};
+        let state = State::default();
+        let wecom = CATALOG.iter().find(|p| p.id == "wecom").unwrap();
+        let weixin = CATALOG.iter().find(|p| p.id == "weixin").unwrap();
+        for (language, query) in [(Language::Simplified, "企业微信"), (Language::Traditional, "企業微信")] {
+            activate(Some(language));
+            assert_eq!(rail_rows(&state, query, super::super::ui::palette(false)).len(), 1);
+            assert_eq!(tr(&wecom.name), query);
+            for platform in [wecom, weixin] {
+                assert_ne!(status_label(&state, platform), platform.notice.as_deref().unwrap());
+                assert!(!state.enabled(platform));
+            }
+        }
+        activate(None);
+    }
+
+    #[test]
+    fn chinese_channel_fields_mark_only_saved_secrets_and_show_distinct_help_once() {
+        use crate::i18n::{Language, activate};
+        activate(Some(Language::Simplified));
+        let mut state = State::default();
+        for query in [" sms ", "短信", "SMS (Twilio)"] {
+            assert_eq!(rail_rows(&state, query, crate::ui::palette(false)).len(), 1);
+        }
+        state.update(Action::Select("sms".into()));
+        let sms = state.platform().unwrap();
+        let token = sms.fields.iter().find(|f| f.name == "TWILIO_AUTH_TOKEN").unwrap();
+        let account = sms.fields.iter().find(|f| f.name == "TWILIO_ACCOUNT_SID").unwrap();
+        assert_eq!(state.placeholder("sms", token), "Twilio 身份验证令牌");
+        state.secrets.entry("sms".into()).or_default().insert(token.name.clone());
+        state.saved.values.entry("sms".into()).or_default().insert(account.name.clone(), "abc".into());
+        assert_eq!(state.placeholder("sms", token), "已保存 · 粘贴以替换");
+        assert_eq!(state.placeholder("sms", account), "Twilio 账户 SID");
+        let labels = crate::interaction_tests::element_texts(detail(&state, false).map(crate::Message::Messaging));
+        assert_eq!(labels.iter().filter(|s| *s == "Twilio 账户 SID").count(), 1);
+        assert!(labels.iter().any(|s| s == "Twilio 电话号码（支持短信，E.164 格式）"));
+        activate(None);
     }
 
     #[test]
