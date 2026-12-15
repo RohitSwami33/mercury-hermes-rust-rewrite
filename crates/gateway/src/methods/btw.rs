@@ -132,6 +132,12 @@ impl Shared {
     /// whitespace-only question spawns and completes with the error text,
     /// as the stock empty-question check does.
     pub(super) async fn prompt_btw(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
+        if !peer.canonical {
+            return Err(RpcError::unsupported("Side questions require the native gateway protocol"));
+        }
+        if peer.grant().is_some_and(|grant| !grant.operations.contains(&crate::permissions::SessionOperation::Read)) {
+            return Err(RpcError::new(4403, "permission_denied", "Side questions require permission to read this session"));
+        }
         let session = self.attached(params, peer).await?;
         let raw = match optional_string(params, "text")? {
             Some(text) if text.len() > BTW_MAX_INPUT => {
@@ -149,7 +155,7 @@ impl Shared {
             if view.authority.route.peer.is_some() {
                 return Err(RpcError::new(4001, "stale_route", "Side questions require the native route"));
             }
-            self.member_session_publication(actor, &summary, &["use_session"], || {
+            self.member_session_publication(actor, &summary, &["view_session", "use_session"], || {
                 Ok(btw_snapshot(&view.history))
             })?
         };
@@ -170,7 +176,7 @@ impl Shared {
             let text = btw_answer(shared.clone(), config, options, &transcript, &raw).await;
             let summary = lock(&side_session.summary);
             let mut view = lock(&side_session.view);
-            let _ = shared.member_session_publication(actor, &summary, &["use_session"], || {
+            let _ = shared.member_session_publication(actor, &summary, &["view_session", "use_session"], || {
                 shared.emit_scoped_locked(
                     &side_session, &summary.id, &mut view, "btw.complete",
                     json!({"task_id": event_task_id, "question": raw, "text": text}),

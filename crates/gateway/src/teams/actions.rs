@@ -75,7 +75,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "session.close" | "session.detach" => on(Session, &["view_session"]),
         "prompt.submit" => on(Session, &["use_session"]),
         "prompt.background" => on(Session, &["use_session"]),
-        "prompt.btw" => on(Session, &["use_session"]),
+        "prompt.btw" => on(Session, &["view_session", "use_session"]),
         "prompt.cancel" => on(Session, &["cancel_turn"]),
         "session.interrupt" => on(Session, &["interrupt_turn"]),
         "prompt.replace_queued" => on(Session, &["edit_queued_input"]),
@@ -396,7 +396,7 @@ mod tests {
         assert_eq!(steer_queued.actions, &["steer_turn"]);
         let btw = classify("prompt.btw", &json!({"session_id":"s", "text":"aside"})).unwrap();
         assert_eq!(btw.target, Target::Session);
-        assert_eq!(btw.actions, &["use_session"]);
+        assert_eq!(btw.actions, &["view_session", "use_session"]);
         let session_diff = classify("rollback.session_diff", &json!({"session_id":"s"})).unwrap();
         assert_eq!(session_diff.target, Target::Session);
         assert_eq!(session_diff.actions, &["view_session"]);

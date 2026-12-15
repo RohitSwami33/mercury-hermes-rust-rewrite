@@ -40,6 +40,7 @@ const HELLO_KEYS: &[&str] = &[
 const CAPABILITY_KEYS: &[&str] = &["server_requests", "desktop_local", "client", "device"];
 const CLIENT_KEYS: &[&str] = &["name", "version", "kind"];
 const MAX_HELLO_MAP: usize = 256;
+const MAX_HELLO_FIELD_BYTES: usize = 256;
 const MAX_HELLO_REPLAY_BYTES: usize = 4 * super::MAX_REPLAY_BYTES;
 
 fn hello_watermarks(params: &Value) -> Result<BTreeMap<String, u64>, RpcError> {
@@ -48,6 +49,9 @@ fn hello_watermarks(params: &Value) -> Result<BTreeMap<String, u64>, RpcError> {
         None | Some(Value::Null) => {}
         Some(Value::Object(fields)) if fields.len() <= MAX_HELLO_MAP => {
             for (session_id, cursor) in fields {
+                if session_id.is_empty() || session_id.len() > MAX_HELLO_FIELD_BYTES {
+                    return Err(RpcError::invalid("watermark session identifiers must contain 1–256 bytes"));
+                }
                 let cursor = cursor
                     .as_u64()
                     .ok_or_else(|| RpcError::invalid("watermarks must map sessions to integer sequences"))?;
@@ -65,9 +69,13 @@ fn hello_strings(params: &Value, field: &str) -> Result<BTreeMap<String, String>
         None | Some(Value::Null) => {}
         Some(Value::Object(fields)) if fields.len() <= MAX_HELLO_MAP => {
             for (key, value) in fields {
+                if key.is_empty() || key.len() > MAX_HELLO_FIELD_BYTES {
+                    return Err(RpcError::invalid("hello session identifiers must contain 1–256 bytes"));
+                }
                 let value = value
                     .as_str()
-                    .ok_or_else(|| RpcError::invalid("hello session maps must map sessions to strings"))?;
+                    .filter(|value| value.len() <= MAX_HELLO_FIELD_BYTES)
+                    .ok_or_else(|| RpcError::invalid("hello session maps must map sessions to strings of up to 256 bytes"))?;
                 values.insert(key.clone(), value.to_owned());
             }
         }
@@ -138,7 +146,8 @@ impl Shared {
             .map(|value| {
                 value
                     .as_str()
-                    .ok_or_else(|| RpcError::invalid("replay_epoch must be a string"))
+                    .filter(|epoch| epoch.len() <= MAX_HELLO_FIELD_BYTES)
+                    .ok_or_else(|| RpcError::invalid("replay_epoch must be a string of up to 256 bytes"))
             })
             .transpose()?;
         let watermarks = hello_watermarks(params)?;

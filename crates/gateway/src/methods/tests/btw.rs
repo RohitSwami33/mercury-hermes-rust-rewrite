@@ -275,7 +275,7 @@ async fn btw_snapshot_keeps_the_summary_when_turns_overflow_the_budget() {
 }
 
 #[tokio::test]
-async fn btw_refuses_a_member_without_use_session() {
+async fn btw_refuses_a_member_without_transcript_access() {
     use reliquary_governance::{
         Assignment, MemberId, MembershipSource, PolicyChange, PolicyMutation,
         RequestId, RoleDefinition, RoleId,
@@ -326,7 +326,7 @@ async fn btw_refuses_a_member_without_use_session() {
                         definition: RoleDefinition {
                             name: "Participate".into(),
                             tier: 0,
-                            permissions: [].into(),
+                            permissions: [teams::permission("use_session").unwrap()].into(),
                             scopes: [scope].into(),
                         },
                     },
@@ -351,8 +351,7 @@ async fn btw_refuses_a_member_without_use_session() {
     };
     let local = peer(true);
     let sid = shared.dispatch("session.create", &json!({"title":"Btw"}), &local).await.unwrap()["session_id"].as_str().unwrap().to_owned();
-    // No permissions on the member's role: the side question is refused
-    // like `prompt.submit` would be, before any model call.
+    // Use alone does not permit a transcript-backed side question.
     let refused = shared
         .dispatch("prompt.btw", &json!({"session_id":sid,"text":"aside?"}), &member)
         .await
