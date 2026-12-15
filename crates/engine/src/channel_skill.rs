@@ -28,6 +28,10 @@ impl Document {
     /// every page must belong to the same unchanged document: a source can revoke
     /// or rewrite a skill between two reads.
     pub(super) fn push(&mut self, page: &Value) -> Result<Option<usize>> {
+        // Workspace and managed pages echo their starting offset. Catalog pages omit it.
+        if let Some(start) = page.get("offset") {
+            ensure!(start.as_u64() == Some(self.delivered as u64 + 1), "Skill page cursor repeated or skipped lines");
+        }
         let content = page["content"].as_str().context("Skill document has no text")?;
         let returned = page["lines_returned"].as_u64().context("Skill document has no line count")? as usize;
         let lines = page["total_lines"].as_u64().context("Skill document has no total line count")? as usize;
@@ -43,13 +47,13 @@ impl Document {
             None => self.identity = Some((id.to_owned(), revision)),
         }
         ensure!(returned > 0 || lines == 0, "Skill document ended before its last line");
-        if self.open && returned > 0 {
+        if self.open {
             self.text.push('\n');
         }
         self.text.push_str(content);
         // A page whose last line is empty still ends with a newline; count the joined lines
         // instead of reading that newline as a terminator.
-        self.open = returned > 0 && !(content.ends_with('\n') && content.split('\n').count() > returned);
+        self.open = !(content.ends_with('\n') && content.split('\n').count() > returned);
         ensure!(self.text.len() <= LIMIT_BYTES, "Skill document exceeds the channel turn limit");
         self.delivered += returned;
         ensure!(self.delivered <= lines, "Skill document returned more lines than it has");
@@ -61,7 +65,7 @@ impl Document {
             return Ok(None);
         };
         let next = next as usize;
-        ensure!(next == self.delivered + 1, "Skill page cursor skipped the returned lines");
+        ensure!(self.delivered < lines && next == self.delivered + 1, "Skill page cursor skipped the returned lines");
         Ok(Some(next))
     }
 
@@ -83,7 +87,10 @@ pub(super) fn read(profile: &Path, context: &crate::tools::Context, name: &str) 
         let local = crate::tools::invoke("skill_view", &arguments, context);
         let page = crate::merge_skills(profile, "skill_view", &arguments, local)?;
         match document.push(&page)? {
-            Some(next) => offset = next,
+            Some(next) => {
+                ensure!(next > offset, "Skill page cursor did not advance");
+                offset = next;
+            }
             None => return document.record(profile),
         }
     }
@@ -125,8 +132,13 @@ mod tests {
     fn a_cursor_must_follow_the_lines_actually_returned() {
         let mut document = Document::default();
         document.push(&page("a\n", 1, 1, 4, Some(2))).unwrap();
-        let error = document.push(&page("c\n", 3, 1, 4, Some(4))).unwrap_err();
+        assert!(document.push(&page("a\n", 1, 1, 4, Some(3))).is_err());
+        assert!(document.push(&page("c\n", 3, 1, 4, Some(3))).is_err());
+        let error = document.push(&page("b\n", 2, 1, 4, Some(4))).unwrap_err();
         assert!(error.to_string().contains("cursor"), "{error}");
+        assert!(Document::default().push(&page("", 1, 0, 0, Some(1))).is_err());
+        assert!(Document::default().push(&page("a", 1, 1, 1, Some(2))).is_err());
+        assert!(Document::default().push(&page("a", 1, 1, 2, None)).is_err());
     }
 
     #[test]
@@ -257,12 +269,7 @@ mod tests {
         let id = "NousResearch/hermes-agent/skills/software-development/test-driven-development";
         let name = format!("catalog:{id}");
         let full = crate::merge_skills(profile.path(), "skill_view", &json!({"name":name,"offset":1,"limit":1000}), Err(anyhow::anyhow!("x"))).unwrap();
-        let expected = full["content"].as_str().unwrap().to_owned();
         let got = read(profile.path(), &context, &name).unwrap();
-        let a: Vec<_> = got.split('\n').collect();
-        let b: Vec<_> = expected.split('\n').collect();
-        let diff = a.iter().zip(&b).position(|(x, y)| x != y);
-        assert_eq!(diff, None, "lines {} vs {}: {:?} vs {:?}", a.len(), b.len(),
-            diff.map(|i| a[i]), diff.map(|i| b[i]));
+        assert_eq!(got, full["content"].as_str().unwrap());
     }
 }
