@@ -62,6 +62,9 @@ pub(super) struct State {
     pub update: Option<Update>,
     pub saved: Option<PathBuf>,
     pub note: Option<String>,
+    /// The last check finished without an error, so "You have the latest release" is a verified
+    /// answer rather than the absence of one. A failed check clears it.
+    pub checked: bool,
 }
 
 fn path() -> Option<PathBuf> {
@@ -237,6 +240,9 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         }
         Action::Checked(asked, result) => {
             state.busy = false;
+            // A check that failed proves nothing about this build, so it cannot leave a verified
+            // answer standing.
+            state.checked = result.is_ok();
             match result {
                 Ok(Some(update)) => {
                     let text = crate::tr_format!("Mercury {} is available.", "Mercury {} 已发布。", "Mercury {} 已發佈。", update.version);
