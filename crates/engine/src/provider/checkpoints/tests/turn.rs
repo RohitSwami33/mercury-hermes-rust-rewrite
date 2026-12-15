@@ -187,6 +187,10 @@ async fn a_late_opt_out_refits_plain_text_before_the_first_turn_post() {
     assert_eq!(plan, Replay);
     let mut messages = provider::conversation_messages(&session.history, root.path(), route.as_deref()).unwrap();
     assert!(crate::context::estimate(&messages, &[]) > budget);
+    // The turn loop drafts a reply after building the request, before the late settings check.
+    session.history.turns[1].entries.push(Entry::Assistant {
+        text: String::new(), calls: vec![], continuation: None,
+    });
     assert_eq!(plan.for_request(&mut owner, false, false), Local);
     let reply = owner.stream_with_replay(messages.clone(), &[], route.as_deref(), true, |_| Ok(())).await;
     let reason = RefitRequired::pending(&reply, false, false).unwrap();
