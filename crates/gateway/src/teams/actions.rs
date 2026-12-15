@@ -46,7 +46,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
     use Target::*;
 
     let operation = match method {
-        "ping" | "gateway.ping" | "i18n.languages" => on(Public, &[]),
+        "ping" | "gateway.ping" | "i18n.languages" | "i18n.catalog" => on(Public, &[]),
         "rpc.discover" | "runtime.describe" | "gateway.capabilities" | "client.capabilities" => {
             on(Admission, &[])
         }
@@ -109,6 +109,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "catalog.archive_inactive" => on(BulkSessions, &["archive_session"]),
         "session.prune" => on(BulkSessions, &["delete_session"]),
         "session.archive" => on(Session, &["archive_session"]),
+        "session.undo" => on(Session, &["rewind_session"]),
         "terminal.resize" if params["cols"].is_null() => on(Session, &["view_session"]),
         "terminal.resize" => on(Session, &["control_session"]),
         "catalog.session.delete" | "session.delete" => on(Session, &["delete_session"]),
@@ -330,6 +331,12 @@ mod tests {
                 .actions,
             &["rewind_session"]
         );
+        let undo = classify("session.undo", &json!({"session_id":"session-1"})).unwrap();
+        assert_eq!(undo.target, Target::Session);
+        assert_eq!(undo.actions, &["rewind_session"]);
+        let catalog = classify("i18n.catalog", &json!({"lang":"en"})).unwrap();
+        assert_eq!(catalog.target, Target::Public);
+        assert!(catalog.actions.is_empty());
         assert_eq!(
             classify("cron.manage", &json!({"action":"list"}))
                 .unwrap()

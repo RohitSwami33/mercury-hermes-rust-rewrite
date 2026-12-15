@@ -67,7 +67,7 @@ Where Iced differs from the browser the port adjusts rather than drops:
 The [pinned Hermes v0.23.5 OpenRPC contract](https://github.com/NousResearch/hermes-agent/blob/a428f5344f777ccafe389c79d5b09384abef1437/apps/shared/src/gateway-contract.openrpc.json) is compared with the default gateway including Reliquary, before role and scope filtering. The table groups regular names by namespace. The canonical-only lists follow it so every stock name appears once. [Comparison method and runtime filters](API_PARITY_REPORT.md#advertised-methods)
 
 <!-- gateway-inventory:begin -->
-The stock contract lists **265** regular and **54** canonical methods. **25** appear in both lists, giving **294** unique names. Mercury declares **216** static methods in the default build. **133** match names in the pinned contract and **83** fall outside its two lists.
+The stock contract lists **265** regular and **54** canonical methods. **25** appear in both lists, giving **294** unique names. Mercury declares **218** static methods in the default build. **135** match names in the pinned contract and **83** fall outside its two lists.
 
 | Regular namespace | In Mercury's static tables | Absent |
 | --- | --- | --- |
@@ -96,7 +96,7 @@ The stock contract lists **265** regular and **54** canonical methods. **25** ap
 | gateway | `gateway.capabilities` | — |
 | groups | `groups.create`, `groups.list` | `groups.approve`, `groups.attachment.download`, `groups.attachment.upload`, `groups.capabilities`, `groups.context`, `groups.continue`, `groups.demote`, `groups.disband`, `groups.discard`, `groups.log`, `groups.peer.invite`, `groups.peer.register`, `groups.peer.revoke`, `groups.promote`, `groups.rename`, `groups.replica_state`, `groups.replicate`, `groups.retry`, `groups.send`, `groups.state`, `groups.stop` |
 | handoff | — | `handoff.fail`, `handoff.request`, `handoff.state` |
-| i18n | `i18n.languages` | `i18n.catalog` |
+| i18n | `i18n.catalog`, `i18n.languages` | — |
 | image | — | `image.attach`, `image.attach_bytes`, `image.detach`, `image.generate`, `image.render` |
 | input | — | `input.detect_drop` |
 | insights | `insights.get` | — |
@@ -121,7 +121,7 @@ The stock contract lists **265** regular and **54** canonical methods. **25** ap
 | reload | `reload.env`, `reload.mcp` | — |
 | request | `request.answer` | — |
 | rollback | `rollback.diff`, `rollback.list`, `rollback.restore` | — |
-| session | `session.activate`, `session.active_list`, `session.archive`, `session.branch`, `session.branch_whole`, `session.close`, `session.compress`, `session.context_breakdown`, `session.control`, `session.control.read`, `session.create`, `session.cwd.set`, `session.delete`, `session.events.since`, `session.events.stats`, `session.history`, `session.interrupt`, `session.list`, `session.most_recent`, `session.redirect`, `session.resume`, `session.status`, `session.steer`, `session.title`, `session.usage` | `session.branch_stored`, `session.foreign.import`, `session.foreign.list`, `session.foreign.preview`, `session.save`, `session.set_hidden`, `session.undo`, `session.workspace.move` |
+| session | `session.activate`, `session.active_list`, `session.archive`, `session.branch`, `session.branch_whole`, `session.close`, `session.compress`, `session.context_breakdown`, `session.control`, `session.control.read`, `session.create`, `session.cwd.set`, `session.delete`, `session.events.since`, `session.events.stats`, `session.history`, `session.interrupt`, `session.list`, `session.most_recent`, `session.redirect`, `session.resume`, `session.status`, `session.steer`, `session.title`, `session.undo`, `session.usage` | `session.branch_stored`, `session.foreign.import`, `session.foreign.list`, `session.foreign.preview`, `session.save`, `session.set_hidden`, `session.workspace.move` |
 | setup | `setup.runtime_check`, `setup.status` | — |
 | shared_metrics | — | `shared_metrics.desktop_daily`, `shared_metrics.desktop_dislike`, `shared_metrics.desktop_feature_use`, `shared_metrics.desktop_friction`, `shared_metrics.desktop_long_frames`, `shared_metrics.desktop_onboarding`, `shared_metrics.set`, `shared_metrics.slash_command`, `shared_metrics.startup_latency`, `shared_metrics.status`, `shared_metrics.update_run` |
 | shell | `shell.exec` | — |

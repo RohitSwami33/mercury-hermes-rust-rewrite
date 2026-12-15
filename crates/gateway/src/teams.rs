@@ -1085,6 +1085,7 @@ fn member_session_effect(method: &str, params: &Value) -> bool {
         | "session.archive"
         | "catalog.session.set"
         | "catalog.session.move"
+        | "session.undo"
         | "catalog.session.delete"
         | "session.delete" => true,
         "session.title" => true,
@@ -1108,7 +1109,7 @@ mod tests {
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 198);
+        assert_eq!(methods.len(), 200);
         assert!(!member_profile_read("profiles.configure"));
         assert!(member_profile_read("spawn_tree.list"));
         assert!(member_profile_read("spawn_tree.load"));
