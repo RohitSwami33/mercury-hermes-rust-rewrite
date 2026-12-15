@@ -2,6 +2,7 @@ use super::*;
 use crate::interaction_tests::in_isolated_profile;
 use iced::futures::StreamExt;
 
+mod approval;
 mod ownership;
 
 #[test]
