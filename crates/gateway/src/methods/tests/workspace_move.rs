@@ -15,7 +15,7 @@ async fn workspace_move_rehomes_stored_and_live_sessions_with_validation() {
 
     let live_sid = call("session.create", json!({"title":"Live chat"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
     call("session.resume", json!({"session_id":live_sid})).await.unwrap();
-    let kept_sid = call("session.create", json!({"title":"Kept visible"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+    let kept_sid = gateway.shared.library.create_session(None, Some("Kept visible")).unwrap().id;
 
     // workspace.move: stored re-home, live follow, and validation.
     let folder = dir.path().join("moved-workspace");
