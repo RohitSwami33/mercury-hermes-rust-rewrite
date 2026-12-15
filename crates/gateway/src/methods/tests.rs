@@ -2,6 +2,7 @@ use super::*;
 
 mod external_routine;
 mod profile;
+mod terminal;
 mod worker_race;
 
 fn peer(local_native: bool) -> Peer {
@@ -782,6 +783,14 @@ async fn every_advertised_method_answers_in_its_published_shape() {
     }
 
     assert!(!crate::static_methods().any(|name| name == "kanban.run"));
+
+    // terminal.resize needs its session_id; it records the client width.
+    let terminal_sid = call("session.create", json!({"title":"Terminal shape"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        call("terminal.resize", json!({"session_id":terminal_sid,"cols":120})).await.unwrap(),
+        json!({"cols":120})
+    );
+
     let unanswered = [
         "llm.oneshot", "command.resolve", "skill.curator.consolidate",
         "free_tier.challenge_result", "display.start", "display.lease.acquire",
@@ -795,7 +804,7 @@ async fn every_advertised_method_answers_in_its_published_shape() {
         "skill.curator.configure", "skill.curator.pin", "skill.curator.restore",
         "skill.protect", "skill.review.get", "skill.review.approve", "skill.review.reject",
         "spawn_tree.load", "spawn_tree.save",
-        "inbox.read", "skill.rollback",
+        "inbox.read", "skill.rollback", "terminal.resize",
     ];
     for method in METHODS.iter().filter(|name| !name.starts_with("session.") && !name.starts_with("rollback.") && !unanswered.contains(name)
         && !exercised_with_arguments.contains(name))
