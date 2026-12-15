@@ -8,7 +8,7 @@
 //! dials one, so a machine that is asleep, offline or not connected is left unknown instead of
 //! being woken to answer. An answer belongs to where its row led when the question went out: an
 //! edited or removed row drops the old answer, and a slower probe never overwrites a newer one.
-use super::{Mercury, Message, connections::Mode, remote, ui, updates};
+use super::{Mercury, Message, connections::{self, Mode}, remote, ui, updates};
 use crate::appearance::text;
 use crate::i18n::{tr, tr_format};
 use crate::gateway_registry::Gateway;
@@ -105,6 +105,9 @@ impl State {
         if !current || !self.versions.contains_key(id) {
             self.versions.insert(id.to_owned(), Version::Asking);
         }
+        // The row reads as checking from the moment the question goes out, while a late reply or
+        // a row that moved still cannot claim an answer it does not own.
+        self.targets.insert(id.to_owned(), target.to_owned());
         probe
     }
 
@@ -138,14 +141,33 @@ impl State {
     }
 }
 
+/// One tunnel exists at a time, so only the SSH row whose mode and exact SSH configuration the
+/// live connection selection names owns it (`connections::row_connected`). A sibling row never
+/// borrows the tunnel's origin, and therefore never its socket or its version.
+fn ssh_tunnel_origin(live: &connections::Config, tunnel: Option<&str>, row: &Gateway) -> Option<String> {
+    let url = tunnel?;
+    (row.mode == Mode::Ssh && live.mode == Mode::Ssh && live.ssh == row.ssh)
+        .then(|| url.trim().trim_end_matches('/').to_owned())
+}
+
+/// Where a row's gateway is reachable if this window already has it open. A row with no open
+/// origin holds no socket, so asking it can be left alone instead of dialing a sleeping machine.
+fn open_origin(app: &Mercury, row: &Gateway) -> Option<String> {
+    match row.mode {
+        Mode::Local => None,
+        Mode::Remote | Mode::Cloud => Some(row.url.trim().trim_end_matches('/').to_owned()),
+        Mode::Ssh => ssh_tunnel_origin(
+            &app.connections.config,
+            app.connections.tunnel.as_ref().map(|tunnel| tunnel.url.as_str()),
+            row,
+        ),
+    }
+}
+
 /// A socket the row already holds open, if it holds one. Nothing here dials: asking a machine that
 /// is asleep would wake it only to be told its version.
 fn socket(app: &Mercury, row: &Gateway) -> Option<Arc<remote::Connection>> {
-    let origin = match row.mode {
-        Mode::Local => return None,
-        Mode::Remote | Mode::Cloud => row.url.trim().trim_end_matches('/').to_owned(),
-        Mode::Ssh => app.connections.tunnel.as_ref()?.url.trim_end_matches('/').to_owned(),
-    };
+    let origin = open_origin(app, row)?;
     let active = app.chat.connection();
     app.gateway_pool
         .values()

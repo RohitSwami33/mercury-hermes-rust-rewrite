@@ -25,6 +25,49 @@ fn row_of(app: &Mercury, id: &str) -> Gateway {
     app.connections.config.registry.get(id).expect("the saved row").clone()
 }
 
+/// The version the fixture gateway names in its own handshake.
+const ANSWERED: &str = "0.9.9";
+
+fn saved_ssh(app: &mut Mercury, label: &str, ssh: connections::Ssh) -> String {
+    let row = Gateway { mode: Mode::Ssh, label: label.into(), ssh, ..Gateway::default() };
+    app.connections.config.registry.insert(row).expect("a saved SSH machine")
+}
+
+/// A gateway on a loopback port that answers `rpc.discover` with `ANSWERED` and nothing else.
+async fn answering_gateway() -> (String, tokio::task::JoinHandle<()>) {
+    use axum::{
+        Json, Router,
+        extract::{WebSocketUpgrade, ws::Message as WsMessage},
+        http::HeaderMap,
+        routing::{get, post},
+    };
+    async fn ticket(_headers: HeaderMap) -> Json<Value> {
+        Json(serde_json::json!({"ticket":"version-fixture"}))
+    }
+    let router = Router::new()
+        .route("/api/auth/ws-ticket", post(ticket))
+        .route(
+            "/api/ws",
+            get(|ws: WebSocketUpgrade| async move {
+                ws.protocols(["hermes-gateway-v1"]).on_upgrade(|mut socket| async move {
+                    while let Some(Ok(WsMessage::Text(text))) = socket.recv().await {
+                        let request: Value = serde_json::from_str(&text).expect("a frame");
+                        assert_eq!(request["method"], "rpc.discover", "only the version handshake is asked");
+                        let reply = serde_json::json!({"jsonrpc":"2.0","id":request["id"],
+                            "result":{"version":ANSWERED}});
+                        if socket.send(WsMessage::Text(reply.to_string().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                })
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (base, server)
+}
+
 #[test]
 fn every_saved_machine_appears_once_with_its_own_version() {
     crate::interaction_tests::isolated_ui_test(|| {
@@ -258,38 +301,7 @@ async fn only_an_open_socket_is_asked_for_its_version() {
     if !crate::interaction_tests::in_isolated_profile() {
         return;
     }
-    use axum::{
-        Json, Router,
-        extract::{WebSocketUpgrade, ws::Message as WsMessage},
-        http::HeaderMap,
-        routing::{get, post},
-    };
-
-    const ANSWERED: &str = "0.9.9";
-    async fn ticket(_headers: HeaderMap) -> Json<Value> {
-        Json(serde_json::json!({"ticket":"version-fixture"}))
-    }
-    let router = Router::new()
-        .route("/api/auth/ws-ticket", post(ticket))
-        .route(
-            "/api/ws",
-            get(|ws: WebSocketUpgrade| async move {
-                ws.protocols(["hermes-gateway-v1"]).on_upgrade(|mut socket| async move {
-                    while let Some(Ok(WsMessage::Text(text))) = socket.recv().await {
-                        let request: Value = serde_json::from_str(&text).expect("a frame");
-                        assert_eq!(request["method"], "rpc.discover", "only the version handshake is asked");
-                        let reply = serde_json::json!({"jsonrpc":"2.0","id":request["id"],
-                            "result":{"version":ANSWERED}});
-                        if socket.send(WsMessage::Text(reply.to_string().into())).await.is_err() {
-                            break;
-                        }
-                    }
-                })
-            }),
-        );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let (base, server) = answering_gateway().await;
 
     let (mut app, _boot) = Mercury::new();
     let root = app.library.as_ref().expect("a profile").root().to_owned();
@@ -309,7 +321,12 @@ async fn only_an_open_socket_is_asked_for_its_version() {
     assert!(socket.is_open());
     assert_eq!(question(socket.clone()).await, Ok(ANSWERED.to_owned()));
 
-    let asked = outputs(update(&mut app, Action::Refresh)).await;
+    let pending = update(&mut app, Action::Refresh);
+    assert_eq!(
+        readings(&app)[1].version, "Checking…",
+        "about reads as checking while the question is in flight, not as not connected"
+    );
+    let asked = outputs(pending).await;
     assert_eq!(app.machine_versions.probes.get(&id).copied(), Some(1), "the open socket is asked once");
     match asked.as_slice() {
         [Message::MachineVersions(Action::Answered { id: answered, probe, target, result })] => {
@@ -325,6 +342,103 @@ async fn only_an_open_socket_is_asked_for_its_version() {
     assert_eq!(shown[1].version, format!("v{ANSWERED}"));
     assert_eq!(shown[1].note, "", "a gateway's own version carries no update claim");
     assert_eq!(shown[0].version, format!("v{}", updates::current()));
+    socket.close();
+    server.abort();
+}
+
+#[test]
+fn a_first_probe_reads_as_checking_until_its_answer_arrives() {
+    let mut state = State::default();
+    let row = Gateway {
+        id: "row".into(),
+        url: "https://studio.example".into(),
+        mode: Mode::Remote,
+        ..Gateway::default()
+    };
+    let target = leads_to(&row);
+    let first = state.begin("row", &target);
+    assert_eq!(
+        state.version(&row),
+        Some(&Version::Asking),
+        "a live request reads as checking at once, not as a machine that is not connected"
+    );
+
+    // A row edited while the question is out is not shown the old address's pending answer, and
+    // the late reply for where it used to lead is still dropped.
+    let mut moved = row.clone();
+    moved.url = "https://moved.example".into();
+    let elsewhere = leads_to(&moved);
+    assert_eq!(state.version(&moved), None, "a moved row does not inherit the pending probe");
+    let second = state.begin("row", &elsewhere);
+    assert_eq!(state.version(&moved), Some(&Version::Asking));
+    state.adopt("row", second, &elsewhere, Some(&elsewhere), Ok("0.2.0".into()));
+    assert_eq!(state.version(&moved), Some(&Version::Known("0.2.0".into())));
+    state.adopt("row", first, &target, Some(&elsewhere), Ok("0.1.9".into()));
+    assert_eq!(
+        state.version(&moved),
+        Some(&Version::Known("0.2.0".into())),
+        "a slower reply for the old place never overwrites the newer answer"
+    );
+}
+
+/// One tunnel exists at a time: only the SSH row whose exact configuration the live selection
+/// names owns it. A sibling SSH machine is never handed the tunnel's socket or its version, and
+/// nothing is dialed to find out.
+#[tokio::test]
+async fn an_ssh_row_without_its_own_tunnel_stays_unknown() {
+    if !crate::interaction_tests::in_isolated_profile() {
+        return;
+    }
+    let (base, server) = answering_gateway().await;
+
+    let (mut app, _boot) = Mercury::new();
+    let root = app.library.as_ref().expect("a profile").root().to_owned();
+    let laptop = connections::Ssh { host: "laptop.example".into(), user: "me".into(), ..Default::default() };
+    let tower = connections::Ssh { host: "tower.example".into(), user: "me".into(), ..Default::default() };
+    let laptop_id = saved_ssh(&mut app, "Laptop", laptop.clone());
+    let tower_id = saved_ssh(&mut app, "Tower", tower.clone());
+
+    // The window's live selection is Laptop's tunnel, and the pool holds the socket it opened.
+    app.connections.tunnel = Some(crate::ssh_tunnel::Tunnel::fixture(&base, laptop.clone()));
+    app.connections.config.mode = Mode::Ssh;
+    app.connections.config.ssh = laptop.clone();
+    connections::save_test_token(&root, &base, "fixture").expect("a saved sign-in");
+    let route = remote::Route::remote(&root, &base, "").expect("a route");
+    let socket = app.pooled_gateway(root, route);
+    app.chat.tasks.clear();
+    socket.connect().await.expect("the tunnel's gateway connects");
+    let held = app.gateway_pool.len();
+
+    let pending = update(&mut app, Action::Refresh);
+    let shown = readings(&app);
+    assert_eq!(shown.len(), 3, "this app and two saved SSH machines");
+    assert_eq!(shown[1].version, "Checking…", "the row that owns the tunnel is asked");
+    assert_eq!(shown[2].version, "Version unknown", "a sibling SSH row is not handed the tunnel");
+    assert_eq!(shown[2].note, "Not connected.");
+    assert!(!app.machine_versions.probes.contains_key(&tower_id), "the sibling is not asked");
+
+    for message in outputs(pending).await {
+        if let Message::MachineVersions(action) = message {
+            let _ = update(&mut app, action);
+        }
+    }
+    let shown = readings(&app);
+    assert_eq!(shown[1].version, format!("v{ANSWERED}"));
+    assert_eq!(shown[2].version, "Version unknown");
+    assert_eq!(shown[2].note, "Not connected.");
+    assert_eq!(app.machine_versions.probes.get(&laptop_id).copied(), Some(1));
+    assert!(!app.machine_versions.versions.contains_key(&tower_id));
+    assert_eq!(app.gateway_pool.len(), held, "no extra connection is opened for the sibling");
+
+    // Neither a live selection that is not SSH nor an SSH configuration that differs by one field
+    // lends the tunnel to a row.
+    app.connections.config.mode = Mode::Remote;
+    assert!(iced_runtime::task::into_stream(update(&mut app, Action::Refresh)).is_none(),
+        "with no live SSH selection no row may borrow the tunnel");
+    app.connections.config.mode = Mode::Ssh;
+    app.connections.config.ssh = connections::Ssh { user: "someone-else".into(), ..laptop.clone() };
+    assert_eq!(ssh_tunnel_origin(&app.connections.config, Some(&base), &row_of(&app, &laptop_id)), None);
+    assert_eq!(app.gateway_pool.len(), held, "no extra connection is opened to check either");
     socket.close();
     server.abort();
 }
