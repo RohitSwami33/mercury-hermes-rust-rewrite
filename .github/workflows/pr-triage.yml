@@ -1,0 +1,43 @@
+name: PR triage
+
+# Only the default branch reads PR metadata and writes comments or clears
+# run-ci. Never load code, caches or artifacts from the triggering workflow.
+on:
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    workflows: [PR activity]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Open pull request number to refresh
+        required: true
+        type: number
+permissions: {}
+
+jobs:
+  triage:
+    if: >-
+      github.ref_name == github.event.repository.default_branch &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.event == 'pull_request' &&
+        github.event.workflow_run.path == '.github/workflows/pr-activity.yml' &&
+        github.event.workflow_run.conclusion == 'success'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    concurrency:
+      group: triage-${{ github.event.workflow_run.display_title || format('PR {0}', inputs.pr) }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: scripts/pr_triage.py
+          sparse-checkout-cone-mode: false
+      - name: Summarize the current revision and clear one-shot CI requests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I scripts/pr_triage.py

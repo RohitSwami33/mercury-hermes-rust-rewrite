@@ -4,6 +4,7 @@
 //! Electron gives such a plugin the whole renderer. Here it is guest content: one generated file
 //! with no network, no other files, no IPC and an empty store (webview.rs). It gets React and the
 //! page part of the plugin SDK (assets/plugin-page/host.js).
+use crate::i18n::tr;
 use iced::Color;
 use regex::Regex;
 use std::{fmt::Write, fs, path::{Path, PathBuf}, sync::LazyLock};
@@ -47,10 +48,10 @@ fn script(source: &str) -> Result<String, String> {
     static DEFAULT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^[ \t]*export\s+default\s+").unwrap());
     static NAMED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^[ \t]*export\s+(const|let|var|function|class|async)\b").unwrap());
     if let Some(found) = BARE.captures(source) {
-        return Err(format!("It imports {}, which desktop plugins cannot", &found[1]));
+        return Err(crate::tr_format!("It imports {}, which desktop plugins cannot", "桌面插件无法导入 {}", "桌面外掛程式無法匯入 {}", &found[1]));
     }
     if DEFAULT.find_iter(source).count() != 1 {
-        return Err("It needs exactly one default export".into());
+        return Err(tr("It needs exactly one default export").into());
     }
     let text = IMPORT.replace_all(source, |found: &regex::Captures| {
         let module = serde_json::to_string(&found[4]).unwrap_or_default();
@@ -82,9 +83,9 @@ fn css(color: Color) -> String {
 
 /// Write the page's file and return it. `colors` are the background, foreground, muted and border.
 pub(super) fn build(data: &Path, page: &Page, colors: [Color; 4]) -> Result<PathBuf, String> {
-    let fail = |error: std::io::Error| format!("Could not open the plugin page: {error}");
+    let fail = |error: std::io::Error| crate::tr_format!("Could not open the plugin page: {error}", "无法打开插件页面。{error}", "無法開啟外掛程式頁面。{error}");
     if fs::metadata(&page.source).map_err(fail)?.len() > MAX_SOURCE {
-        return Err("The plugin's page is too large".into());
+        return Err(tr("The plugin's page is too large").into());
     }
     let source = fs::read_to_string(&page.source).map_err(fail)?;
     let [background, foreground, muted, border] = colors.map(css);

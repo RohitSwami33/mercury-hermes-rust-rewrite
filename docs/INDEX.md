@@ -1,6 +1,7 @@
 # Mercury documentation
 
 - [Run your first chat](first-chat.md) to connect an account and find your way around the desktop.
+- [简体中文入门](first-chat.zh-CN.md) · [繁體中文入門](first-chat.zh-TW.md)
 - [Contribute a change](../CONTRIBUTING.md) to run a focused test and get a working checkout.
 - [Find the code for a change](maintainer-map.md) by starting with the behavior you want to change.
 - [Follow a chat through Mercury](architecture.md) to understand the desktop, gateway, engine, storage, and recovery.
