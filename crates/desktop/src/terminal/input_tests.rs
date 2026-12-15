@@ -265,3 +265,25 @@ fn focused_keyboard_and_clipboard_bindings_keep_their_terminal_behavior() {
         assert!(input.try_recv().is_err());
     }
 }
+
+#[test]
+fn only_a_local_gateway_can_run_a_provider_sign_in() {
+    let root = PathBuf::from("/srv/profile");
+    let mut pane = TerminalPane::new();
+    assert!(!pane.local(), "no selected gateway is not local");
+    pane.bind(Some(Target {
+        root: root.clone(),
+        scope: Scope { route: "local".into(), workspace: None },
+        access: Access::Local { root: root.clone(), provider: mercury_engine::Config::default() },
+    }));
+    assert!(pane.local(), "a local gateway hosts the provider CLI");
+    pane.bind(Some(Target {
+        root: root.clone(),
+        scope: Scope { route: "remote".into(), workspace: None },
+        access: Access::Remote {
+            root, url: "https://example.invalid".into(), auth_origin: "https://example.invalid".into(),
+            token: "fixture-token".into(), profile: None, tls_ca: None, tls_pin: None,
+        },
+    }));
+    assert!(!pane.local(), "a remote viewer must not run (or inherit) a local sign-in");
+}

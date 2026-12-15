@@ -4,6 +4,7 @@
 //! CLI in the Terminal pane, as Electron does.
 use crate::i18n::tr;
 use super::{Mercury, Message, Screen, settings, ui};
+mod sign_in;
 use crate::appearance::text;
 use mercury_engine::{CancellationToken, Config, accounts::{self, DeviceLogin, Flow}};
 use iced::{Alignment, Border, Color, Element, Fill, Font, Task, widget::{Space, button, column, container, row}};
@@ -12,15 +13,25 @@ use iced::{Alignment, Border, Color, Element, Fill, Font, Task, widget::{Space, 
 pub(super) enum Action {
     Start(&'static str), Started(u64, Result<DeviceLogin, String>), Finished(u64, &'static str, Result<(), String>),
     Cancel, Use(&'static str), Disconnect(&'static str), External(&'static str), ToggleAll,
+    /// One report from the CLI sign-in `u64` identifies, and the user's side of it.
+    Progress(u64, sign_in::Progress), Code(String), Submit, CancelAttempt, Retry, GatewayDown,
 }
 
 #[derive(Default)]
 pub(super) struct State {
     login: Option<DeviceLogin>, starting: Option<&'static str>, cancel: Option<CancellationToken>, run: u64,
     error: Option<String>, notice: Option<String>, show_all: bool,
+    attempt: Option<sign_in::Attempt>, code: String,
 }
 
 pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
+    // A CLI sign-in replaces the terminal flow for the providers Mercury can drive, but only on
+    // the computer that hosts the profile.
+    if let Action::External(id) = &action
+        && sign_in::can_run(&app.terminal, id)
+    {
+        return sign_in::begin(app, id);
+    }
     let state = &mut app.accounts;
     match action {
         Action::Start(id) => {
@@ -75,6 +86,12 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             return app.terminal.account_shell(provider.cli_command.to_owned()).map(Message::Terminal);
         }
         Action::ToggleAll => state.show_all = !state.show_all,
+        Action::Progress(generation, progress) => return sign_in::progress(app, generation, progress),
+        Action::Code(code) => state.code = code,
+        Action::Submit => return sign_in::submit(app),
+        Action::CancelAttempt => return sign_in::cancel(app),
+        Action::Retry => return sign_in::retry(app),
+        Action::GatewayDown => return sign_in::gateway_down(app),
     }
     Task::none()
 }
@@ -92,6 +109,8 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
                 text(tr("Waiting for you to authorize…")).size(12).color(p.muted),
                 button(text(tr("Cancel")).size(12)).style(button::text).on_press(Message::Account(Action::Cancel))].spacing(12).align_y(Alignment::Center),
         ].spacing(8)).push(Space::new().height(8));
+    } else if let Some(attempt) = &state.attempt {
+        col = col.push(sign_in::card(attempt, &state.code, app.dark)).push(Space::new().height(8));
     } else if let Some(id) = state.starting {
         col = col.push(text(crate::tr_format!("Starting sign-in for {}…", "正在启动 {} 登录…", "正在啟動 {} 登入…", accounts::provider(id).map_or(id, |p| tr(p.name)))).size(13).color(p.muted));
     }
