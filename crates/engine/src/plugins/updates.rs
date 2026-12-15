@@ -302,9 +302,7 @@ fn apply_catalog(root: &Path, fetched: Result<Fetched>) -> Result<Status> {
     };
     match refreshed(root, fetched, &mut status) {
         Ok(rows) => {
-            status.outcomes = update_all(root, &rows, |root, entry, previous| {
-                super::install_checked(root, entry, Some(previous))
-            })?;
+            status.outcomes = apply_pending_updates(root, &rows)?;
             let list = installed(root)?;
             status.outcomes.extend(status.withdrawn.iter()
                 .filter(|gone| list.iter().any(|plugin| plugin.name == gone.name))
