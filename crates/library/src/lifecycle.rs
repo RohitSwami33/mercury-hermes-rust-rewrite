@@ -241,8 +241,27 @@ impl Library {
     /// through ``parent_id``), answering every flipped session's summary,
     /// target first.
     pub fn set_hidden_lineage(&self, id: &str, hidden: bool) -> Result<Vec<SessionSummary>> {
+        self.set_hidden_lineage_inner(id, hidden, None)
+    }
+
+    /// Apply a scoped change only while the authorized lineage still matches the catalog.
+    pub fn set_hidden_lineage_checked(
+        &self, id: &str, hidden: bool, expected: &[SessionSummary],
+    ) -> Result<Vec<SessionSummary>> {
+        self.set_hidden_lineage_inner(id, hidden, Some(expected))
+    }
+
+    fn set_hidden_lineage_inner(
+        &self, id: &str, hidden: bool, expected: Option<&[SessionSummary]>,
+    ) -> Result<Vec<SessionSummary>> {
         self.with_catalog(true, |catalog| {
             let lineage = Self::lineage_ids(catalog, id)?;
+            if let Some(expected) = expected {
+                let summaries = lineage.iter()
+                    .filter_map(|member| catalog.sessions.iter().find(|record| &record.id == member))
+                    .map(|record| self.summary(record));
+                ensure!(summaries.eq(expected.iter().cloned()), "The session lineage changed; retry the operation");
+            }
             for member in &lineage {
                 find_session_mut(catalog, member)?.hidden = hidden;
             }
@@ -716,12 +735,15 @@ mod tests {
         crate::tests::save_history(&grandparent.directory, &history);
         let parent = library.branch_session(&grandparent.id, 1, None).unwrap();
         let child = library.branch_session(&parent.id, 1, None).unwrap();
+        let expected = library.lineage_sessions(&child.id).unwrap();
         // Deleting the middle record must not break hiding the child: the
         // upward walk stops at the gap instead of failing the whole flip.
         library.with_catalog(true, |catalog| {
             catalog.sessions.retain(|record| record.id != parent.id);
             Ok(())
         }).unwrap();
+        assert!(library.set_hidden_lineage_checked(&child.id, true, &expected).is_err());
+        assert!(!library.session(&child.id).unwrap().hidden);
         let flipped = library.set_hidden_lineage(&child.id, true).unwrap();
         assert_eq!(flipped[0].id, child.id);
         assert!(flipped.iter().all(|summary| summary.hidden), "{flipped:?}");

@@ -62,7 +62,19 @@ impl Shared {
         let stored_for_flip = stored.clone();
         // The flip covers the whole lineage, so every flipped chat's live
         // summary is refreshed, not only the target's.
-        let flipped = blocking(move || Ok(library.set_hidden_lineage(&stored_for_flip, hidden)?)).await?;
+        let flipped = if let Some(actor) = &peer.member {
+            let expected = blocking({
+                let library = library.clone();
+                let id = stored_for_flip.clone();
+                move || library.lineage_sessions(&id)
+            }).await?;
+            for session in &expected {
+                self.authorize_member_session(actor, session, &["archive_session"])?;
+            }
+            blocking(move || library.set_hidden_lineage_checked(&stored_for_flip, hidden, &expected)).await?
+        } else {
+            blocking(move || library.set_hidden_lineage(&stored_for_flip, hidden)).await?
+        };
         let summary = flipped.first().expect("the target is in its own lineage").clone();
         for flipped_summary in &flipped {
             // Refetch every live session after the flip, the target
