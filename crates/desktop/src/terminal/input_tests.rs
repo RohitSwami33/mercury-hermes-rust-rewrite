@@ -177,9 +177,10 @@ async fn ime_commit_sends_utf8_without_editing_the_terminal_projection() {
     let _ = ui.update(
         &[
             Event::InputMethod(Ime::Opened),
-            Event::InputMethod(Ime::Preedit("日本".into(), Some(0..6))),
+            Event::InputMethod(Ime::Preedit("zhongwen".into(), Some(0..8))),
+            character_event("1"),
             Event::InputMethod(Ime::Preedit(String::new(), None)),
-            Event::InputMethod(Ime::Commit("日本".into())),
+            Event::InputMethod(Ime::Commit("简体中文／繁體中文／日本".into())),
         ],
         mouse::Cursor::Unavailable,
         &mut renderer,
@@ -190,7 +191,7 @@ async fn ime_commit_sends_utf8_without_editing_the_terminal_projection() {
     for action in messages {
         let _ = pane.update(action);
     }
-    assert!(matches!(input.try_recv(), Ok(Command::Input(bytes)) if bytes == "日本".as_bytes()));
+    assert!(matches!(input.try_recv(), Ok(Command::Input(bytes)) if bytes == "简体中文／繁體中文／日本".as_bytes()));
     assert!(input.try_recv().is_err());
     let tab = pane.current_mut().unwrap();
     assert_eq!(tab.editor.text(), contents);

@@ -49,3 +49,5 @@ python -B scripts/check_semantic_architecture.py --adapters "$LEXICON_ADAPTERS"
 In PowerShell use `$env:LEXICON_ADAPTERS` in that invocation. Pass `--lexicon`, `--arcana`, and `--pitlord` to use explicit executable paths.
 
 The wrapper validates policy, initializes or refreshes Rust facts, checks the current synchronized snapshot and graph evidence, and runs Pitlord. The tool stage bound is 120 seconds with a 300-second overall bound, and Pitlord graph requests have a 90-second deadline. Failures are reported by stage. Fix a missing executable, policy error, incomplete graph or timeout before relying on the result. State stays in ignored `.lexicon/` and `.arcana/` directories. The policy runs without a baseline.
+
+When moving authentication test fixtures, move their registered wire literals to the new test path and recount them there.

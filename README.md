@@ -1,5 +1,7 @@
 # Mercury
 
+[简体中文入门](docs/first-chat.zh-CN.md) · [繁體中文入門](docs/first-chat.zh-TW.md) · [Choose your language](docs/first-chat.md#choose-your-language)
+
 **Mercury is a native Rust desktop app and agent engine for Hermes. No Electron and no separate Python backend to install.**
 
 ## Why Mercury?

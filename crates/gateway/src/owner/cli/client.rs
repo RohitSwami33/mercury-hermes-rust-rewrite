@@ -2,29 +2,54 @@
 //! token and issue one JSON-RPC call. This is the same transport the desktop
 //! uses in Settings › Gateways › Remote.
 
+use super::Language;
 use crate::client::{ClientOptions, GatewayClient, TlsCertificate};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use mercury_engine::environment::nonempty;
 use std::{fs, io::{IsTerminal, Write}, path::{Path, PathBuf}, time::Duration};
 
-const USAGE: &str = "Mercury gateway client
-
-Usage: mercury-gateway client --url URL [OPTIONS]
-
-Options:
-  --url URL                Gateway origin, for example https://gateway.example.com
-  --token TOKEN            Deployment or session token
-  --token-file PATH        Read the token from a file
-  --tls-ca PATH            Additional PEM root certificate for a private gateway CA
-  --accept-cert            Accept the gateway certificate without prompting
-  --method NAME            JSON-RPC method to call (default: rpc.discover)
-  --params JSON            JSON object of method parameters (default: {})
-  --timeout SECONDS        Request timeout (default: 120)
-  -h, --help               Show this help
-
-The token defaults to $MERCURY_DASHBOARD_SESSION_TOKEN, then $MERCURY_GATEWAY_TOKEN.
-The gateway URL defaults to $MERCURY_GATEWAY_URL.";
+pub(super) fn help(language: Language) -> String {
+    [
+        language.select("Mercury gateway client", "Mercury 网关客户端", "Mercury 閘道用戶端"),
+        "\n\n",
+        language.select("Usage: ", "用法：", "用法："),
+        "mercury-gateway client --url URL [OPTIONS]\n\n",
+        language.select("Options:", "选项：", "選項："),
+        "\n  --url URL                ",
+        language.select(
+            "Gateway origin, for example https://gateway.example.com",
+            "网关地址，例如 https://gateway.example.com",
+            "閘道位址，例如 https://gateway.example.com",
+        ),
+        "\n  --token TOKEN            ",
+        language.select("Deployment or session token", "部署令牌或会话令牌", "部署權杖或工作階段權杖"),
+        "\n  --token-file PATH        ",
+        language.select("Read the token from a file", "从文件读取令牌", "從檔案讀取權杖"),
+        "\n  --tls-ca PATH            ",
+        language.select("Additional PEM root certificate for a private gateway CA", "私有网关 CA 的额外 PEM 根证书", "私有閘道 CA 的額外 PEM 根憑證"),
+        "\n  --accept-cert            ",
+        language.select("Accept the gateway certificate without prompting", "不经提示直接接受网关证书", "不經提示直接接受閘道憑證"),
+        "\n  --method NAME            ",
+        language.select(
+            "JSON-RPC method to call (default: rpc.discover)",
+            "调用的 JSON-RPC 方法（默认 rpc.discover）",
+            "呼叫的 JSON-RPC 方法（預設 rpc.discover）",
+        ),
+        "\n  --params JSON            ",
+        language.select("JSON object of method parameters (default: {})", "方法参数的 JSON 对象（默认 {}）", "方法參數的 JSON 物件（預設 {}）"),
+        "\n  --timeout SECONDS        ",
+        language.select("Request timeout (default: 120)", "请求超时秒数（默认 120）", "請求逾時秒數（預設 120）"),
+        "\n  -h, --help               ",
+        language.select("Show this help", "显示此帮助", "顯示此說明"),
+        "\n\n",
+        language.select(
+            "The token defaults to $MERCURY_DASHBOARD_SESSION_TOKEN, then $MERCURY_GATEWAY_TOKEN.\nThe gateway URL defaults to $MERCURY_GATEWAY_URL.",
+            "令牌默认取自 $MERCURY_DASHBOARD_SESSION_TOKEN，其次是 $MERCURY_GATEWAY_TOKEN。\n网关地址默认取自 $MERCURY_GATEWAY_URL。",
+            "權杖預設取自 $MERCURY_DASHBOARD_SESSION_TOKEN，其次是 $MERCURY_GATEWAY_TOKEN。\n閘道位址預設取自 $MERCURY_GATEWAY_URL。",
+        ),
+    ].concat()
+}
 
 pub(super) fn resolve_token(token: Option<String>, token_file: Option<&Path>) -> Result<String> {
     let token = match (token, token_file) {
@@ -83,7 +108,7 @@ pub(super) async fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
                 );
             }
             "--help" | "-h" => {
-                println!("{USAGE}");
+                println!("{}", help(Language::detect()));
                 return Ok(());
             }
             _ => bail!("Unknown option: {arg}. Use --help"),

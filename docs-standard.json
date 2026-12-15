@@ -35,7 +35,9 @@
     "assets/docs/keyboard-shortcuts.png"
   ],
   "section_exemptions": [
-    "docs/first-chat.md"
+    "docs/first-chat.md",
+    "docs/first-chat.zh-CN.md",
+    "docs/first-chat.zh-TW.md"
   ],
   "required_sections": [
     "Purpose",
