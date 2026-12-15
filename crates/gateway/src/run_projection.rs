@@ -45,14 +45,18 @@ impl Shared {
                     .iter()
                     .map(|turn| 1 + turn.entries.len())
                     .sum();
-                snapshot["messages"] = json!(turn_transcript(
-                    &view.history,
-                    index,
-                    admission_id,
-                    Some(receipt),
-                    None,
-                    retired + preceding_rows
-                ));
+                snapshot["messages"] = Value::Array(
+                    turn_transcript(
+                        &view.history,
+                        index,
+                        admission_id,
+                        Some(receipt),
+                        None,
+                        retired + preceding_rows,
+                        0..1 + view.history.turns[index].entries.len(),
+                    )
+                    .collect(),
+                );
             }
         }
         Ok(snapshot)

@@ -20,7 +20,6 @@ pub(super) fn starts_operation(method: &str, action: Option<&str>) -> bool {
         | "file.attach"
         | "cron.chat"
         | "cron.submit"
-        | "kanban.run"
         | "worker.register"
         | "worker.adopt"
         | "worker.persist"

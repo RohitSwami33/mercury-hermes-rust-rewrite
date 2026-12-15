@@ -186,8 +186,7 @@ fn register_reaps_a_dead_workers_execution() {
         .register(
             1,
             1,
-            0,
-            false,
+            || Ok((0, false)),
             "exec-dead",
             "session-1",
             Some(0),
@@ -205,8 +204,7 @@ fn register_reaps_a_dead_workers_execution() {
         .register(
             1,
             1,
-            0,
-            false,
+            || Ok((0, false)),
             "exec-new",
             "session-1",
             Some(0),
@@ -229,8 +227,7 @@ fn empty_registry_file_is_an_error_not_a_fresh_registry() {
         .register(
             1,
             1,
-            0,
-            false,
+            || Ok((0, false)),
             "exec-1",
             "session-1",
             Some(0),
@@ -251,8 +248,7 @@ fn registry_register_is_idempotent_conflicts_and_requires_idle() {
         .register(
             1,
             1,
-            0,
-            false,
+            || Ok((0, false)),
             "exec-1",
             "session-1",
             Some(0),
@@ -266,8 +262,7 @@ fn registry_register_is_idempotent_conflicts_and_requires_idle() {
         .register(
             1,
             1,
-            0,
-            false,
+            || Ok((0, false)),
             "exec-1",
             "session-1",
             Some(0),
@@ -283,8 +278,7 @@ fn registry_register_is_idempotent_conflicts_and_requires_idle() {
                 .register(
                     1,
                     1,
-                    0,
-                    false,
+                    || Ok((0, false)),
                     "exec-1",
                     "session-1",
                     Some(0),
@@ -301,8 +295,7 @@ fn registry_register_is_idempotent_conflicts_and_requires_idle() {
                 .register(
                     1,
                     1,
-                    0,
-                    false,
+                    || Ok((0, false)),
                     "exec-2",
                     "session-1",
                     Some(0),
@@ -319,8 +312,7 @@ fn registry_register_is_idempotent_conflicts_and_requires_idle() {
                 .register(
                     2,
                     1,
-                    0,
-                    false,
+                    || Ok((0, false)),
                     "exec-9",
                     "session-9",
                     Some(0),
@@ -336,8 +328,7 @@ fn registry_register_is_idempotent_conflicts_and_requires_idle() {
                 .register(
                     1,
                     1,
-                    0,
-                    false,
+                    || Ok((0, false)),
                     "exec-9",
                     "session-9",
                     Some(1),
@@ -354,8 +345,7 @@ fn registry_register_is_idempotent_conflicts_and_requires_idle() {
                 .register(
                     1,
                     1,
-                    0,
-                    true,
+                    || Ok((0, true)),
                     "exec-1",
                     "session-1",
                     Some(0),
@@ -375,8 +365,7 @@ fn registry_verify_and_adopt_reown_with_epoch_fences() {
         .register(
             1,
             1,
-            0,
-            false,
+            || Ok((0, false)),
             "exec-1",
             "session-1",
             Some(0),
@@ -418,14 +407,14 @@ fn registry_verify_and_adopt_reown_with_epoch_fences() {
     );
 
     let adopted = registry
-        .adopt(2, 2, 0, "exec-1", "session-1", Some(0), &secret)
+        .adopt(2, 2, || Ok(0), "exec-1", "session-1", Some(0), &secret)
         .unwrap();
     assert_eq!(adopted["status"], "running");
     assert_eq!(adopted["owner_epoch"], 2);
     assert_eq!(
         reason(
             &registry
-                .adopt(2, 2, 0, "exec-1", "session-1", Some(0), &wrong)
+                .adopt(2, 2, || Ok(0), "exec-1", "session-1", Some(0), &wrong)
                 .unwrap_err()
         ),
         "permission_denied"
@@ -446,8 +435,7 @@ fn registry_verify_and_adopt_reown_with_epoch_fences() {
         .register(
             1,
             1,
-            0,
-            false,
+            || Ok((0, false)),
             "admission-worker:abc",
             "session-1",
             Some(0),
@@ -461,8 +449,7 @@ fn registry_verify_and_adopt_reown_with_epoch_fences() {
         .register(
             1,
             1,
-            0,
-            false,
+            || Ok((0, false)),
             "admission-worker:abc",
             "session-1",
             Some(0),
@@ -475,7 +462,7 @@ fn registry_verify_and_adopt_reown_with_epoch_fences() {
                 .adopt(
                     2,
                     2,
-                    0,
+                    || Ok(0),
                     "admission-worker:abc",
                     "session-1",
                     Some(0),
@@ -489,7 +476,7 @@ fn registry_verify_and_adopt_reown_with_epoch_fences() {
         .adopt(
             1,
             1,
-            0,
+            || Ok(0),
             "admission-worker:abc",
             "session-1",
             Some(0),
@@ -507,8 +494,7 @@ fn registry_persist_replays_conflicts_and_retires_reads_on_finish() {
         .register(
             1,
             1,
-            0,
-            false,
+            || Ok((0, false)),
             "exec-1",
             "session-1",
             Some(0),
@@ -516,7 +502,7 @@ fn registry_persist_replays_conflicts_and_retires_reads_on_finish() {
             &secret, 0, 0.0)
         .unwrap();
     registry
-        .adopt(1, 1, 0, "exec-1", "session-1", Some(0), &secret)
+        .adopt(1, 1, || Ok(0), "exec-1", "session-1", Some(0), &secret)
         .unwrap();
 
     let calls = std::cell::Cell::new(0usize);
@@ -616,7 +602,7 @@ fn registry_persist_replays_conflicts_and_retires_reads_on_finish() {
     assert_eq!(
         reason(
             &registry
-                .adopt(1, 1, 0, "exec-1", "session-1", Some(0), &secret)
+                .adopt(1, 1, || Ok(0), "exec-1", "session-1", Some(0), &secret)
                 .unwrap_err()
         ),
         "stale_generation"
@@ -631,8 +617,7 @@ fn registry_persist_effect_refusal_commits_no_receipt() {
         .register(
             1,
             1,
-            0,
-            false,
+            || Ok((0, false)),
             "exec-1",
             "session-1",
             Some(0),

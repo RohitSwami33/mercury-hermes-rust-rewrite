@@ -206,7 +206,6 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         | "bot_relay.reply"
         | "bot_relay.roster.sync"
         | "bot_relay.settle"
-        | "kanban.run"
         | "worker.adopt"
         | "worker.persist"
         | "worker.register" => on(UnscopedProfile, &[]),
@@ -238,7 +237,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
                 Some("pause") => on(Routine, &["pause_routine", "view_routines"]),
                 Some("resume") => on(Routine, &["resume_routine", "view_routines"]),
                 Some("remove" | "delete") => on(Routine, &["delete_routine", "view_routines"]),
-                Some("run") => on(Routine, &["run_routine", "view_routines"]),
+                Some("run" | "arm" | "fire") => on(Routine, &["run_routine", "view_routines"]),
                 _ => return Err(UnknownAction),
             },
         },

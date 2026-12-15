@@ -27,9 +27,9 @@ fi
 head=$(gh api "repos/$repo/pulls/$pr" --jq .head.sha)
 [[ "$head" == "$sha" ]] || { echo "PR #$pr has moved on to $head; not reporting on $sha."; exit 0; }
 
-# The newest run of each reported workflow for this commit, then every job in it (latest attempt).
+# Ignore skipped label events before selecting the newest run of each workflow.
 runs=$(gh api "repos/$repo/actions/runs?head_sha=$sha&per_page=100" --paginate \
-  --jq '.workflow_runs[] | select(.event == "pull_request") | [.name, .id, .run_number, .run_attempt, .status, (.conclusion // "")] | @tsv' |
+  --jq '.workflow_runs[] | select(.event == "pull_request" and .conclusion != "skipped") | [.name, .id, .run_number, .run_attempt, .status, (.conclusion // "")] | @tsv' |
   sort -t$'\t' -k1,1 -k3,3nr -k4,4nr |
   awk -F'\t' -v workflows="$workflows" '
     BEGIN { split(workflows, names, "\n"); for (i in names) report[names[i]] = 1 }

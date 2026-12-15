@@ -3,6 +3,7 @@
 //! `/learn` and `skill_manage` stage managed-skill changes in the profile database; none is
 //! active until approved. The store settles an exact review revision in one transaction, so a
 //! proposal that changed after it was opened is refused rather than approved unseen.
+use crate::i18n::tr;
 use super::{Action as Capability, Mercury, Message, State as Capabilities, pressed, ui};
 use crate::appearance::text;
 use mercury_engine::managed_skills::{Review, ReviewChange, ReviewStatus, ReviewSummary, Store};
@@ -42,7 +43,7 @@ pub(super) fn refresh(state: &mut Capabilities, root: Option<&Path>) {
     }
     match Store::new(root).reviews() {
         Ok(pending) => state.review.pending = pending,
-        Err(e) => { state.review.pending.clear(); state.error = Some(format!("Could not read skills waiting for review: {e:#}")); }
+        Err(e) => { state.review.pending.clear(); state.error = Some(crate::tr_format!("Could not read skills waiting for review: {e:#}", "无法读取等待审阅的技能。{e:#}", "無法讀取等待審閱的技能。{e:#}")); }
     }
     if let Some(open) = &state.review.open && !state.review.pending.iter().any(|p| (&p.id, &p.revision) == (&open.id, &open.revision)) { state.review.open = None; }
 }
@@ -56,10 +57,10 @@ pub(super) fn update(state: &mut Capabilities, root: Option<&Path>, action: Acti
             match Store::new(root).review(&id) {
                 Ok(review) if review.status == ReviewStatus::Pending => state.review.open = Some(review),
                 Ok(_) => {
-                    state.error = Some("This proposal was already settled.".into());
+                    state.error = Some(tr("This proposal was already settled.").into());
                     refresh(state, Some(root));
                 }
-                Err(e) => { state.error = Some(format!("Could not open the proposal: {e:#}")); refresh(state, Some(root)); }
+                Err(e) => { state.error = Some(crate::tr_format!("Could not open the proposal: {e:#}", "无法打开该提案。{e:#}", "無法開啟該提案。{e:#}")); refresh(state, Some(root)); }
             }
         }
         Action::Close => state.review.close(),
@@ -69,11 +70,11 @@ pub(super) fn update(state: &mut Capabilities, root: Option<&Path>, action: Acti
             match Store::new(root).resolve(&id, &revision, approve) {
                 Ok(_) => {
                     state.error = None;
-                    state.notice = Some(if approve { format!("Approved {names}. Mercury can use it from your next message.") }
-                        else { format!("Rejected {names}. Nothing was changed.") });
+                    state.notice = Some(if approve { crate::tr_format!("Approved {names}. Mercury can use it from your next message.", "已批准 {names}。Mercury 可从下一条消息开始使用。", "已核准 {names}。Mercury 可從下一則訊息開始使用。") }
+                        else { crate::tr_format!("Rejected {names}. Nothing was changed.", "已拒绝 {names}。未进行任何更改。", "已拒絕 {names}。未進行任何更改。") });
                     state.review.open = None;
                 }
-                Err(e) => state.error = Some(format!("Could not {} {names}: {e:#}", if approve { "approve" } else { "reject" })),
+                Err(e) => state.error = Some(crate::tr_format!("Could not {} {names}: {e:#}", "无法{} {names}。{e:#}", "無法{} {names}。{e:#}", if approve { tr("approve") } else { tr("reject") })),
             }
             refresh(state, Some(root));
         }
@@ -95,10 +96,10 @@ pub(super) fn shelf(app: &Mercury) -> Option<Element<'_, Message>> {
     let pending = &current(app)?.pending;
     if pending.is_empty() { return None; }
     let p = ui::palette(app.dark);
-    let mut list = column![column![text("Waiting for your review").size(16).font(ui::medium()),
-        text("Skills proposed for this local profile. None is active until you approve it.").size(12).color(p.muted)].spacing(2)].spacing(8);
+    let mut list = column![column![text(tr("Waiting for your review")).size(16).font(ui::medium()),
+        text(tr("Skills proposed for this local profile. None is active until you approve it.")).size(12).color(p.muted)].spacing(2)].spacing(8);
     for proposal in pending {
-        let open = button(text("Review").size(12)).padding([4, 12]).on_press(review(Action::Open(proposal.id.clone())))
+        let open = button(text(tr("Review")).size(12)).padding([4, 12]).on_press(review(Action::Open(proposal.id.clone())))
             .style(move |_, status| review_button(p.accent, status));
         list = list.push(container(row![ui::icon("sparkle", 14, p.accent), text(proposal.skills.join(", ")).size(14).font(ui::medium()),
             Space::new().width(Fill), open].spacing(10).align_y(Alignment::Center)).padding([10, 12]).width(Fill)
@@ -109,10 +110,10 @@ pub(super) fn shelf(app: &Mercury) -> Option<Element<'_, Message>> {
 
 fn verb(change: &ReviewChange) -> &'static str {
     match (change.base_revision, change.before_archived, change.archived) {
-        (None, _, _) => "New skill",
-        (_, Some(false), true) => "Archive",
-        (_, Some(true), false) => "Restore",
-        _ => "Update",
+        (None, _, _) => tr("New skill"),
+        (_, Some(false), true) => tr("Archive"),
+        (_, Some(true), false) => tr("Restore"),
+        _ => tr("Update"),
     }
 }
 
@@ -126,16 +127,16 @@ fn block<'a>(label: &'a str, body: &'a str, p: ui::Palette) -> Element<'a, Messa
 pub(super) fn detail(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark);
     let Some(open) = current(app).and_then(|state| state.open.as_ref()) else { return Space::new().into() };
-    let back = button(row![ui::icon("chevron-left", 12, p.muted), text("Skills").size(12).color(p.muted)].spacing(4).align_y(Alignment::Center))
+    let back = button(row![ui::icon("chevron-left", 12, p.muted), text(tr("Skills")).size(12).color(p.muted)].spacing(4).align_y(Alignment::Center))
         .on_press(review(Action::Close)).style(ui::quiet_button);
     let settle = |approve: bool| Action::Resolve { id: open.id.clone(), revision: open.revision.clone(), approve };
     let actions = row![
-        button(text("Approve").size(12)).padding([5, 14]).on_press(review(settle(true)))
+        button(text(tr("Approve")).size(12)).padding([5, 14]).on_press(review(settle(true)))
             .style(move |_, status| review_button(p.accent, status)),
-        button(text("Reject").size(12)).padding([5, 14]).on_press(review(settle(false))).style(ui::quiet_button),
+        button(text(tr("Reject")).size(12)).padding([5, 14]).on_press(review(settle(false))).style(ui::quiet_button),
     ].spacing(8).align_y(Alignment::Center);
     let mut col = column![back, text(open.skills.join(", ")).size(24).font(ui::medium()),
-        text("Read what Mercury wants to save. Approving makes it available in new messages; rejecting discards it.").size(13).color(p.muted),
+        text(tr("Read what Mercury wants to save. Approving makes it available in new messages; rejecting discards it.")).size(13).color(p.muted),
         actions, rule::horizontal(1)].spacing(14);
     for change in &open.changes {
         col = col.push(row![text(verb(change)).size(11).font(ui::medium()).color(p.accent), text(change.name.as_str()).size(15).font(ui::medium())]
@@ -143,9 +144,9 @@ pub(super) fn detail(app: &Mercury) -> Element<'_, Message> {
         for file in &change.changed_files {
             col = col.push(text(file.path.as_str()).size(12).color(p.muted));
             match (&file.before, &file.after) {
-                (None, Some(after)) => col = col.push(block("Added", after, p)),
-                (Some(before), None) => col = col.push(block("Removed", before, p)),
-                (Some(before), Some(after)) => col = col.push(block("Before", before, p)).push(block("After", after, p)),
+                (None, Some(after)) => col = col.push(block(tr("Added"), after, p)),
+                (Some(before), None) => col = col.push(block(tr("Removed"), before, p)),
+                (Some(before), Some(after)) => col = col.push(block(tr("Before"), before, p)).push(block(tr("After"), after, p)),
                 (None, None) => {}
             }
         }

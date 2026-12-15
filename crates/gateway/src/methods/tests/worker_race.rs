@@ -2,7 +2,7 @@ use super::*;
 
 #[cfg(unix)]
 #[tokio::test]
-async fn worker_persist_blocked_on_the_registry_refuses_stale_generation_after_a_new_prompt() {
+async fn queued_worker_operations_refuse_a_stale_generation_after_a_new_prompt() {
     use fs2::FileExt as _;
 
     let mut child = std::process::Command::new("sleep")
@@ -39,7 +39,7 @@ async fn worker_persist_blocked_on_the_registry_refuses_stale_generation_after_a
     };
     let mut register_params = scope("compute-race");
     register_params["kind"] = json!("compute");
-    call("worker.register", register_params).await.unwrap();
+    call("worker.register", register_params.clone()).await.unwrap();
     call("worker.adopt", scope("compute-race")).await.unwrap();
 
     // Hold the registry file lock: the persist call blocks inside the
@@ -55,16 +55,18 @@ async fn worker_persist_blocked_on_the_registry_refuses_stale_generation_after_a
         .unwrap();
     registry_lock.lock_exclusive().unwrap();
 
-    let shared = gateway.shared.clone();
-    let peer = peer(true);
+    let dispatch = |method: &'static str, params: Value| {
+        let shared = gateway.shared.clone();
+        tokio::spawn(async move { shared.dispatch(method, &params, &peer(true)).await })
+    };
+    let register = dispatch("worker.register", register_params);
+    let adopt = dispatch("worker.adopt", scope("compute-race"));
     let mut persist_params = scope("compute-race");
     persist_params["epoch"] = json!(epoch);
     persist_params["sequence"] = json!(1);
     persist_params["operation"] = json!("session.title");
     persist_params["payload"] = json!({"title":"Stale Title","source":"user"});
-    let blocked = tokio::spawn(async move {
-        shared.dispatch("worker.persist", &persist_params, &peer).await
-    });
+    let blocked = dispatch("worker.persist", persist_params);
     // Give the blocked persist time to reach the registry lock, then admit
     // a new prompt: claiming it advances the session generation.
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -81,8 +83,10 @@ async fn worker_persist_blocked_on_the_registry_refuses_stale_generation_after_a
 
     registry_lock.unlock().unwrap();
     drop(registry_lock);
-    let refused = blocked.await.unwrap().unwrap_err();
-    assert_eq!(refused.data["reason"], "stale_generation", "{refused:?}");
+    for job in [register, adopt, blocked] {
+        let refused = job.await.unwrap().unwrap_err();
+        assert_eq!(refused.data["reason"], "stale_generation", "{refused:?}");
+    }
     assert_eq!(gateway.shared.library.session(&sid).unwrap().title, "Original Title");
     // No receipt was committed for the refused sequence.
     let registry_file: Value = serde_json::from_str(

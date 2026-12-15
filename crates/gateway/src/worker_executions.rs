@@ -579,8 +579,7 @@ impl Registry {
         &self,
         epoch: u64,
         current_epoch: u64,
-        session_generation: u64,
-        session_busy: bool,
+        session_state: impl FnOnce() -> Result<(u64, bool), RpcError>,
         execution_id: &str,
         session_id: &str,
         generation: Option<u64>,
@@ -593,6 +592,7 @@ impl Registry {
             if epoch != current_epoch {
                 return Err(refusal("stale_epoch", "Authority epoch is stale"));
             }
+            let (session_generation, session_busy) = session_state()?;
             if generation != Some(session_generation) {
                 return Err(refusal("stale_generation", "Session generation is stale"));
             }
@@ -697,7 +697,7 @@ impl Registry {
         &self,
         epoch: u64,
         current_epoch: u64,
-        session_generation: u64,
+        session_generation: impl FnOnce() -> Result<u64, RpcError>,
         execution_id: &str,
         session_id: &str,
         generation: Option<u64>,
@@ -713,7 +713,7 @@ impl Registry {
                     execution_id,
                     session_id,
                     generation,
-                    session_generation,
+                    session_generation()?,
                 )?;
                 (
                     row.status.clone(),
@@ -1097,26 +1097,21 @@ impl Shared {
             claim.birth,
         );
         worker_blocking(move || {
-            // Snapshot generation/idle and the authority epoch inside the
-            // locked section: the handler's awaits above can span a
-            // generation bump or a busy transition.
-            let (session_generation, busy) = {
-                let view = lock(&session.view);
-                (
-                    view.generation,
-                    view.running
-                        || view
-                            .authority
-                            .receipts
-                            .iter()
-                            .any(|r| r.status != "terminal"),
-                )
-            };
-            registry.register(
+            // Use the same registry -> admission -> view order as persistence.
+            // Keep both guards until the registry write has settled.
+            let mut guards = None;
+            let registered = registry.register(
                 shared.authority_epoch,
                 shared.authority_epoch,
-                session_generation,
-                busy,
+                || {
+                    let admissions = lock(&shared.admissions);
+                    shared.require_admission()?;
+                    let view = lock(&session.view);
+                    let busy = view.running || view.authority.receipts.iter().any(|r| r.status != "terminal");
+                    let generation = view.generation;
+                    guards = Some((admissions, view));
+                    Ok((generation, busy))
+                },
                 &eid,
                 &sid,
                 claim_gen,
@@ -1124,7 +1119,9 @@ impl Shared {
                 &digest,
                 pid,
                 birth,
-            )
+            );
+            drop(guards);
+            registered
         })
         .await
     }
@@ -1141,17 +1138,26 @@ impl Shared {
             claim.adoption_digest.clone(),
         );
         worker_blocking(move || {
-            let session_generation = lock(&session.view).generation;
+            let mut guards = None;
             registry.verify_claim(&eid, &sid, claim_gen, &digest)?;
-            registry.adopt(
+            let adopted = registry.adopt(
                 shared.authority_epoch,
                 shared.authority_epoch,
-                session_generation,
+                || {
+                    let admissions = lock(&shared.admissions);
+                    shared.require_admission()?;
+                    let view = lock(&session.view);
+                    let generation = view.generation;
+                    guards = Some((admissions, view));
+                    Ok(generation)
+                },
                 &eid,
                 &sid,
                 claim_gen,
                 &digest,
-            )
+            );
+            drop(guards);
+            adopted
         })
         .await
     }
@@ -1421,4 +1427,3 @@ fn tail_role_value(turns: &[mercury_engine::Turn]) -> Option<&'static str> {
 
 #[cfg(test)]
 mod worker_tests;
-

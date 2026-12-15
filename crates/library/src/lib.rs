@@ -5,23 +5,26 @@
 //! [`Library::touch_session`] after a turn to refresh its title and activity time.
 mod bots;
 mod branches;
+mod catalog_snapshot;
 mod projects;
 pub mod webhooks;
 pub mod profiles;
 pub mod memory_plugin;
 mod import;
-pub mod kanban;
 mod lifecycle;
 mod native_backup;
+mod storage;
 
 pub use import::{
     Disposition, UpstreamArchive, UpstreamHistory, UpstreamMessage, UpstreamSession, ImportPreview,
     ImportReport, PreviewItem, PreviewKind, ProfileImportReport, preview_upstream_profile, upstream_archive_path,
 };
 pub use branches::BranchOrigin;
+pub use catalog_snapshot::CatalogSnapshot;
 pub use bots::{Bot, BotDeletion, Group, RegisteredBot, RosterAudience, BOT_CHAT_TITLE};
 pub use lifecycle::{ArchiveFilter, HistorySearchHit, HistorySearchPage, MemoryDeletionSource, SessionQuery, UnknownSearchProject};
 pub use native_backup::{NativeBackupPlan, NativeBackupSummary, NativeRestoreReport, inspect_native_backup};
+pub use storage::{ProfileStorage, StorageTally, expired_web_upload};
 
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{SecondsFormat, Utc};
@@ -390,19 +393,6 @@ impl Library {
         initialize: impl FnOnce(&SessionSummary, Option<&Path>) -> Result<()>,
     ) -> Result<SessionSummary> {
         self.create_initialized(project_id, title, request_key, true, initialize)
-    }
-
-    /// The session `create_background_session` derives for `request_key`, when
-    /// that session already exists. Lets an idempotent retry (e.g. `kanban.run`)
-    /// find its first attempt without creating a second conversation.
-    pub fn session_for_request_key(&self, request_key: &str) -> Option<SessionSummary> {
-        use std::fmt::Write as _;
-        let digest = ring::digest::digest(&ring::digest::SHA256, request_key.as_bytes());
-        let mut id = String::from("session-create-");
-        for byte in digest.as_ref() {
-            write!(&mut id, "{byte:02x}").unwrap();
-        }
-        self.session(&id).ok()
     }
 
     /// Create a durable, idempotent conversation for a background producer.
@@ -867,6 +857,8 @@ impl Library {
     }
 
     fn with_catalog<T>(&self, save: bool, f: impl FnOnce(&mut Catalog) -> Result<T>) -> Result<T> {
+        #[cfg(test)]
+        catalog_snapshot::CATALOG_READS.set(catalog_snapshot::CATALOG_READS.get() + 1);
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)

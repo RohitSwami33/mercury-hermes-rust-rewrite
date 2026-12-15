@@ -39,7 +39,6 @@ pub(super) const METHODS: &[&str] = &[
     "inbox.list",
     "inbox.read",
     "insights.get",
-    "kanban.run",
     "llm.oneshot",
     "mcp.servers.list",
     "model.options",
@@ -1319,7 +1318,7 @@ fn unlink_profile_assets(dir: &Path, asset: &str) -> Result<usize> {
 }
 
 mod dispatch;
-mod kanban;
+mod external_routine;
 
 /// One `cron.manage` list row, shared with the native cron methods.
 fn cron_job_row(job: &cron::Job) -> Value {

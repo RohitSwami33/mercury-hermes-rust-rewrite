@@ -1,5 +1,6 @@
 use super::*;
 
+mod external_routine;
 mod profile;
 mod worker_race;
 
@@ -318,144 +319,6 @@ async fn native_cron_submit_status_and_cancel_match_the_admission_contract() {
 }
 
 #[tokio::test]
-async fn native_kanban_run_admits_a_claim_once_and_refuses_stale_or_foreign_claims() {
-    use mercury_library::kanban::{KanbanStore, NewTask, request_id_for};
-
-    let dir = tempfile::tempdir().unwrap();
-    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
-    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
-    let local = peer(true);
-    let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &local).await;
-    let root = gateway.shared.library.root().to_owned();
-    let store = KanbanStore::for_profile(&root, None).unwrap();
-    let profile = gateway.shared.profile_name.clone();
-    let now = chrono::Utc::now().timestamp();
-    let claim = |title: &str, body: Option<&str>, assignee: &str, claimed_at: i64| {
-        let created = store
-            .create_task(
-                &NewTask { board: "default", title, body, assignee: Some(assignee), priority: 0, created_by: None },
-                claimed_at,
-            )
-            .unwrap();
-        let claimed = store.claim_next_due("default", assignee, claimed_at).unwrap().unwrap();
-        assert_eq!(claimed.task.id, created.id);
-        (created.id, claimed.run_id, claimed.claim_lock)
-    };
-    let run_params = |board: &str, task_id: &str, run_id: i64, claim_lock: &str| {
-        json!({"board":board, "task_id":task_id, "run_id":run_id, "claim_lock":claim_lock})
-    };
-
-    let (task_id, run_id, claim_lock) = claim("Ship it", Some("details"), &profile, now);
-    let admitted = call("kanban.run", run_params("default", &task_id, run_id, &claim_lock)).await.unwrap();
-    let session_id = admitted["session_id"].as_str().unwrap().to_owned();
-    let receipt = &admitted["receipt"];
-    let keys: std::collections::BTreeSet<&str> =
-        receipt.as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(
-        keys,
-        ["admission_id", "authority_epoch", "execution_generation", "outcome", "ref", "sequence", "status"]
-            .into_iter()
-            .collect(),
-        "receipt carries exactly the AdmissionStatus keys"
-    );
-    let ref_keys: std::collections::BTreeSet<&str> =
-        receipt["ref"].as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(ref_keys, ["profile_id", "session_id"].into_iter().collect());
-    assert_eq!(receipt["ref"]["session_id"], session_id);
-    assert!(matches!(receipt["status"].as_str().unwrap(), "queued" | "started" | "terminal"));
-    assert!(!receipt["admission_id"].as_str().unwrap().is_empty());
-    let saved = store.owner_admission(&task_id, run_id).unwrap().unwrap();
-    assert_eq!(saved.session_id, session_id);
-    assert_eq!(saved.request_id, request_id_for("default", &task_id, run_id));
-
-    let again = call("kanban.run", run_params("default", &task_id, run_id, &claim_lock)).await.unwrap();
-    assert_eq!(again["session_id"], session_id);
-    assert_eq!(again["receipt"]["admission_id"], receipt["admission_id"]);
-
-    let (late_task, late_run, late_lock) = claim("Late retry", None, &profile, now - 2_000);
-    let late_request = request_id_for("default", &late_task, late_run);
-    let late_session = gateway
-        .shared
-        .library
-        .create_background_session("Kanban · Late retry", &late_request, |_| Ok(()))
-        .unwrap();
-    store
-        .record_owner_admitted(
-            "default",
-            &late_task,
-            late_run,
-            &late_lock,
-            &late_session.id,
-            &late_request,
-            now - 2_000,
-        )
-        .unwrap();
-    let refused = call("kanban.run", run_params("default", &late_task, late_run, &late_lock))
-        .await
-        .unwrap_err();
-    assert_eq!(refused.code, 4001, "{}", refused.message);
-    assert_eq!(refused.data["reason"], "stale_kanban_claim");
-
-    let mismatched = call("kanban.run", run_params("default", &task_id, run_id, "different-lock")).await.unwrap_err();
-    assert_eq!(mismatched.code, 4403, "{}", mismatched.message);
-    assert_eq!(mismatched.data["reason"], "permission_denied");
-
-    let (stale_task, stale_run, _) = claim("Stale lock", None, &profile, now);
-    let refused = call("kanban.run", run_params("default", &stale_task, stale_run, "wrong")).await.unwrap_err();
-    assert_eq!(refused.code, 4001, "{}", refused.message);
-    assert_eq!(refused.data["reason"], "stale_kanban_claim");
-
-    let (expired_task, expired_run, expired_lock) = claim("Expired", None, &profile, now - 2_000);
-    let refused = call("kanban.run", run_params("default", &expired_task, expired_run, &expired_lock)).await.unwrap_err();
-    assert_eq!(refused.code, 4001, "{}", refused.message);
-    assert_eq!(refused.data["reason"], "stale_kanban_claim");
-
-    let refused = call("kanban.run", run_params("default", "t-missing", 1, "lock")).await.unwrap_err();
-    assert_eq!(refused.code, 4001, "{}", refused.message);
-    assert_eq!(refused.data["reason"], "stale_kanban_claim");
-
-    let refused = call("kanban.run", run_params("../evil", &task_id, run_id, &claim_lock)).await.unwrap_err();
-    assert_eq!(refused.code, 4001, "{}", refused.message);
-    assert_eq!(refused.data["reason"], "invalid_kanban_claim");
-
-    let mut extra = run_params("default", &task_id, run_id, &claim_lock);
-    extra["surprise"] = json!(1);
-    let refused = call("kanban.run", extra).await.unwrap_err();
-    assert_eq!(refused.code, -32602, "{}", refused.message);
-    let refused = call("kanban.run", json!({"board":"default","task_id":task_id,"run_id":1.5,"claim_lock":claim_lock})).await.unwrap_err();
-    assert_eq!(refused.code, -32602, "{}", refused.message);
-
-    let (foreign_task, foreign_run, foreign_lock) = claim("Foreign", None, "other-profile", now);
-    let refused = call("kanban.run", run_params("default", &foreign_task, foreign_run, &foreign_lock)).await.unwrap_err();
-    assert_eq!(refused.code, 4403, "{}", refused.message);
-    assert_eq!(refused.data["reason"], "profile_mismatch");
-
-    let other_db = root.join("other.db");
-    std::fs::write(&other_db, []).unwrap();
-    let mut params = run_params("default", &task_id, run_id, &claim_lock);
-    params["db"] = json!(other_db.to_string_lossy());
-    let refused = gateway.shared.dispatch("kanban.run", &params, &local).await.unwrap_err();
-    assert_eq!(refused.code, 4001, "{}", refused.message);
-    assert_eq!(refused.data["reason"], "invalid_kanban_claim");
-
-    let huge = "x".repeat(MAX_PROMPT_BYTES);
-    let (big_task, big_run, big_lock) = claim("Huge", Some(&huge), &profile, now);
-    let refused = call("kanban.run", run_params("default", &big_task, big_run, &big_lock)).await.unwrap_err();
-    assert_eq!(refused.code, -32602, "{}", refused.message);
-    assert!(store.owner_admission(&big_task, big_run).unwrap().is_none());
-    assert!(
-        gateway.shared.library.session_for_request_key(&request_id_for("default", &big_task, big_run)).is_none(),
-        "no session was created for the refused oversize prompt"
-    );
-
-    let other = peer(false);
-    let (task_id2, run_id2, lock2) = claim("Second", None, &profile, now);
-    let refused = gateway.shared.dispatch("kanban.run", &run_params("default", &task_id2, run_id2, &lock2), &other).await.unwrap_err();
-    assert_eq!(refused.code, 4403, "{}", refused.message);
-    gateway.shutdown().await.unwrap();
-}
-
-#[tokio::test]
 async fn native_cron_submit_applies_extra_prompt_once_and_recover_refuses_a_mismatch() {
     let dir = tempfile::tempdir().unwrap();
     let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
@@ -693,6 +556,9 @@ async fn the_chat_list_says_which_chats_are_pinned() {
     call("session.create", json!({"title":"Loose"})).await;
     call("catalog.session.set", json!({"session_id":pinned,"pinned":true})).await;
     let rows = call("session.list", json!({"scope":"stored"})).await;
+    assert_eq!(rows["profile_name"], gateway.shared.profile_name);
+    let live = call("session.active_list", json!({})).await;
+    assert_eq!(live["profile_name"], rows["profile_name"]);
     let pin = |title: &str| rows["sessions"].as_array().unwrap().iter().find(|row| row["title"] == title).unwrap()["pinned"].clone();
     assert_eq!((pin("Pinned"), pin("Loose")), (json!(true), json!(false)));
     gateway.shutdown().await.unwrap();
@@ -915,12 +781,13 @@ async fn every_advertised_method_answers_in_its_published_shape() {
         child.wait().unwrap();
     }
 
+    assert!(!crate::static_methods().any(|name| name == "kanban.run"));
     let unanswered = [
         "llm.oneshot", "command.resolve", "skill.curator.consolidate",
         "free_tier.challenge_result", "display.start", "display.lease.acquire",
     ];
     let exercised_with_arguments = [
-        "cron.cancel", "cron.recover", "cron.status", "cron.submit", "kanban.run",
+        "cron.cancel", "cron.recover", "cron.status", "cron.submit",
         "worker.register", "worker.adopt", "worker.persist",
         "bot_relay.cancel", "bot_relay.deliver", "bot_relay.reply", "bot_relay.settle",
         "config.get", "config.set", "tools.configure",
