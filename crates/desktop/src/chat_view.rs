@@ -977,6 +977,7 @@ impl Mercury {
         let mut followup = Task::none();
         match update {
             Update::PolicyChanged | Update::AccessWithdrawn | Update::SignedOut => {
+                crate::accounts::sign_in::gateway_down(self);
                 if let Some(connection) = &self.chat.connection {
                     self.machines.invalidate(&connection.route);
                 }
@@ -1393,6 +1394,7 @@ impl Mercury {
                 }
             }
             Update::Offline(e) => {
+                crate::accounts::sign_in::gateway_down(self);
                 if matches!(self.chat.connection.as_ref().map(|c| &c.route), Some(remote::Route::Remote { .. })) {
                     if self.chat.ready { let _ = self.save_draft(); }
                     self.bots.clear_remote();
