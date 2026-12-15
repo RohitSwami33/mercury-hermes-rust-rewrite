@@ -585,7 +585,7 @@ struct LegacyEntry {
     attachments: Vec<Attachment>,
 }
 
-enum AdmissionOrigin {
+enum AdmissionOrigin<'a> {
     Loop(LoopOccurrence),
     Chat { login: Option<auth::mercury::VerifiedLogin>, expected_route_generation: Option<u64>, actor: EffectActor },
     Member {
@@ -593,13 +593,13 @@ enum AdmissionOrigin {
         login: auth::mercury::VerifiedLogin,
         expected_route_generation: Option<u64>,
     },
-    Background { unattended: bool, model_route_pinned: bool },
+    Background { unattended: bool, scheduled_route: Option<&'a provider_catalog::Selection> },
     Channel,
     Telegram,
     Peer { admission: PeerAdmission, grant: PeerRouteGrant },
 }
 
-impl AdmissionOrigin {
+impl AdmissionOrigin<'_> {
     /// The actor this admission belongs to. A producer class is never an operator:
     /// only an operator may settle its approvals or publish on its behalf.
     fn actor(&self) -> EffectActor {
@@ -742,7 +742,7 @@ impl Shared {
             submission_id.clone()
         };
         let receipt = self
-            .submit_background(session, text, input_id, false, false)
+            .submit_background(session, text, input_id, false, None)
             .await?;
         let mut result = if peer.canonical {
             receipt
@@ -896,11 +896,11 @@ impl Shared {
         self.admit(session, text.into(), Vec::new(), None, true, origin, None).await
     }
 
-    pub(crate) async fn submit_background(self: &Arc<Self>, session: Arc<LiveSession>, text: String, submission_id: String, unattended: bool, model_route_pinned: bool) -> RpcResult {
+    pub(crate) async fn submit_background(self: &Arc<Self>, session: Arc<LiveSession>, text: String, submission_id: String, unattended: bool, scheduled_route: Option<&provider_catalog::Selection>) -> RpcResult {
         if text.trim().is_empty() || text.len() > MAX_PROMPT_BYTES || submission_id.is_empty() || submission_id.len() > 256 {
             return Err(RpcError::invalid("Invalid background submission"));
         }
-        self.admit(session, text, Vec::new(), Some(submission_id), true, AdmissionOrigin::Background { unattended, model_route_pinned }, None).await
+        self.admit(session, text, Vec::new(), Some(submission_id), true, AdmissionOrigin::Background { unattended, scheduled_route }, None).await
     }
 
     pub(super) async fn submit_loop(
@@ -1046,7 +1046,7 @@ impl Shared {
         Ok(true)
     }
 
-    async fn admit(self: &Arc<Self>, session: Arc<LiveSession>, text:String, attachments:Vec<Attachment>, input:Option<String>, queue: bool, origin: AdmissionOrigin, fence: Option<SubmissionFence>) -> RpcResult {
+    async fn admit(self: &Arc<Self>, session: Arc<LiveSession>, text:String, attachments:Vec<Attachment>, input:Option<String>, queue: bool, origin: AdmissionOrigin<'_>, fence: Option<SubmissionFence>) -> RpcResult {
         let channel = matches!(origin, AdmissionOrigin::Channel);
         let telegram = matches!(origin, AdmissionOrigin::Telegram);
         let (session_is_channel, session_is_telegram) = {
@@ -1149,7 +1149,7 @@ impl Shared {
                 origin, AdmissionOrigin::Loop(_) | AdmissionOrigin::Peer { .. } | AdmissionOrigin::Background { unattended: true, .. }
             ),
             model_route_pinned: match origin {
-                AdmissionOrigin::Background { model_route_pinned, .. } => Some(model_route_pinned),
+                AdmissionOrigin::Background { scheduled_route, .. } => Some(scheduled_route.is_some()),
                 _ => None,
             },
             channel: None,
@@ -1222,6 +1222,19 @@ impl Shared {
                     return Ok(json!({"status":"stale"}));
                 };
                 candidate.text = state.wake_prompt(occurrence);
+            }
+            if let AdmissionOrigin::Background { scheduled_route: Some(route), .. } = &origin {
+                let expected = route.admission_endpoint().map_err(RpcError::internal)?;
+                if settings.model_endpoint.as_ref() != Some(&expected)
+                    || config.model != route.config.model
+                    || settings.generation_options.provider_group != route.group
+                    || provider_catalog::ModelEndpoint::new(expected.id.clone(), &config)
+                        .ok().as_ref() != Some(&expected)
+                {
+                    return Err(RpcError::fenced(
+                        "provider_changed", "The scheduled provider changed after preparation", &view,
+                    ));
+                }
             }
             // Snapshot settings while holding the same locks as session.mutate.
             // A concurrent model change must not slip between fencing and admission.

@@ -229,21 +229,27 @@ Mercury profile and listed in `copied`. A file Mercury already holds with
 different text is left alone and comes back in `pending`, with a reason asking
 the operator to merge the two. An empty Mercury file is filled in.
 
-Each skill folder becomes a managed-skill review, listed in `reviews`. Nothing
+A skill disabled in the source stays behind. Each enabled skill folder becomes
+a managed-skill review, listed in `reviews`. Nothing
 in it is used until that review is accepted. A skill Mercury already has with
 the same files counts as copied. A skill with a different version, or one that
 breaks the managed-skill rules (frontmatter, supporting folders, size), comes
 back in `pending` with the reason.
 
-Each routine in `cron/jobs.json` becomes a Mercury routine, created paused and
-listed in `routines` with its Mercury id, so a moved profile never runs the
-same job on both installations. Its schedule, time zone, prompt, model,
-provider, repeat count and catch-up settings carry over. A delivery target
-from Hermes is not a Mercury channel route, so the routine delivers locally
-until the operator chooses a channel, and the reason names the old target. A
-working folder missing on this computer is dropped and named the same way. A
-job that runs a script or watches for changes, or that has no prompt or no
-schedule Mercury reads, comes back in `pending` with the reason.
+Supported prompt routines in `cron/jobs.json` appear in `routines` with a
+Mercury id and a pending review. The preview shows the schedule, time zone,
+and whether a destination needs reconnecting. Only numeric Telegram and
+Discord chat identifiers are displayed. The original binding is never used.
+A missing working folder is dropped. Scripts, monitors, missing prompts and
+unrecognized schedules remain in `pending` for manual setup.
+
+A new import has no next run. Run now and Resume refuse it, even after a
+restart. Review the prompt, folder and schedule in Routines. **Activate
+locally** uses this profile's current model and local delivery. For a pinned
+model and an authorized channel, use the
+[gateway review action](../gateway/README.md#activate-an-imported-routine).
+Both choices check the reviewed revision and save the next occurrence in the
+routine's time zone. An elapsed one-shot needs a new future time.
 
 Supported `config.yaml` settings include time zone, maximum
 turns, approval mode and timeout, checkpoints, secret redaction, memory
@@ -253,7 +259,9 @@ Mercury's value, and a value Mercury refuses is named with the reason. Either
 puts `config.yaml` in `pending`; otherwise it is listed in `copied`. The
 reason lists what was applied. The model, provider and fallback providers are
 not copied, because their sign-ins do not move: a `model` item in `pending`
-names them so the operator can choose them in Mercury.
+names them so the operator can choose them in Mercury. Preview and report use
+model and provider identifiers for structured fallback entries. They omit
+credential fields, headers and endpoint URLs. Sign in again on this machine.
 
 Running it again reuses those projects, conversations, reviews and routines,
 and leaves settings that already match, so new Mercury turns and edits are

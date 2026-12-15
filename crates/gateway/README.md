@@ -452,6 +452,31 @@ The native timer stays active. An accepted fire and every valid duplicate share 
 
 Run history and native `cron.trigger` results expose `delivery` separately from the computation's `status`. A channel delivery can be `pending`, `queued`, `held`, or `missing_route`; a profile Inbox delivery moves from `pending` to `delivered`. The record includes the route and the outbox intent ID (or Inbox item ID) when one exists. Use a channel intent ID in `messaging.status` to inspect later transport outcomes.
 
+### Activate an imported routine
+
+Use a private profile client. Inspect the paused entry from `cron.manage`
+with `action` set to `list`. Check its `import_review_pending` flag,
+`definition_revision`, prompt and time zone. Select a direct API-key
+endpoint and model with `provider.set`. Confirm an active channel in this
+profile, or choose local delivery or the Inbox.
+
+Send `cron.manage` with `action` set to `activate_import`, the current
+`profile_id`, `job_id`, `definition_revision`, canonical `base_url`, `model`
+and an explicit `deliver` value of `local`, `inbox` or `channel:<route>`.
+The owner checks the configured endpoint's model list without running
+inference. If a saved profile default would send scheduled work to another
+provider or model, the routine stays paused and its occurrence remains available.
+The selected endpoint, model, revision and route must still match
+when the owner saves the schedule. The returned `job` includes the destination
+and `next_run_at`. A stale review or repeated request leaves the job unchanged.
+No API key belongs in this action.
+
+On restart, an older scheduled chat without an endpoint binding can resume
+before its first submission if its saved model and workspace match and the
+prepared provider still matches the job. Every new admission rechecks the prepared provider endpoint, model and
+provider group before it creates a receipt. An existing admission receipt
+takes precedence, so recovery never submits that occurrence twice.
+
 ### Profile Inbox consumer contract
 
 Set `deliver: "inbox"` when creating a scheduled routine (for example via `cron.manage` or `gateway admin routines create`) to publish completed results into the owning profile's durable Inbox in `mercury.db` without sending to external messaging channels. Explicit `channel:<route>` jobs continue to deliver only to their selected channel.
