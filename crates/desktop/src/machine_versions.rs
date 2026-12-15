@@ -233,14 +233,19 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
 fn attached(app: &Mercury) -> Option<&str> {
     let socket = app.chat.connection();
     let origin = socket.as_ref()?.route.auth_origin()?.trim().trim_end_matches('/').to_owned();
+    let live = &app.connections.config;
+    let tunnel = app.connections.tunnel.as_ref().map(|tunnel| tunnel.url.as_str());
     app.connections
         .config
         .registry
         .gateways
         .iter()
-        .find(|row| {
-            matches!(row.mode, Mode::Remote | Mode::Cloud)
-                && row.url.trim().trim_end_matches('/') == origin.as_str()
+        .find(|row| match row.mode {
+            Mode::Local => false,
+            // An SSH chat runs on the tunnel's URL: the row the live selection's tunnel belongs
+            // to is the machine the window is on, checked the same way `open_origin` does.
+            Mode::Ssh => ssh_tunnel_origin(live, tunnel, row).is_some_and(|held| held == origin),
+            Mode::Remote | Mode::Cloud => row.url.trim().trim_end_matches('/') == origin.as_str(),
         })
         .map(|row| row.id.as_str())
 }

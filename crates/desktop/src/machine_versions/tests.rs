@@ -442,3 +442,35 @@ async fn an_ssh_row_without_its_own_tunnel_stays_unknown() {
     socket.close();
     server.abort();
 }
+
+/// An SSH chat runs on the tunnel's URL: the window wears the **This window** mark on the SSH row
+/// whose tunnel is the live selection, never on this app and never on a sibling SSH machine.
+#[test]
+fn the_window_marks_the_ssh_machine_its_tunnel_holds() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let root = app.library.as_ref().expect("a profile").root().to_owned();
+        let laptop = connections::Ssh { host: "laptop.example".into(), user: "me".into(), ..Default::default() };
+        let tower = connections::Ssh { host: "tower.example".into(), user: "me".into(), ..Default::default() };
+        let laptop_id = saved_ssh(&mut app, "Laptop", laptop.clone());
+        saved_ssh(&mut app, "Tower", tower);
+
+        // The live selection is Laptop's tunnel; the chat runs on the route that tunnel selected.
+        app.connections.tunnel = Some(crate::ssh_tunnel::Tunnel::fixture("http://127.0.0.1:41234", laptop.clone()));
+        app.connections.config.mode = Mode::Ssh;
+        app.connections.config.ssh = laptop;
+        let route = remote::Route::selected(&root, &app.connections).expect("the tunnel's route");
+        let socket = app.pooled_gateway(root, route);
+        app.chat.tasks.clear();
+        app.chat.connection = Some(socket);
+
+        let shown = readings(&app);
+        assert!(shown[0].app);
+        assert!(!shown[0].window, "this app is not where the window's SSH chat runs");
+        assert_eq!(attached(&app), Some(laptop_id.as_str()));
+        assert!(shown[1].window, "the SSH machine whose tunnel holds the chat is marked");
+        assert_eq!(shown[1].label, "Laptop");
+        assert!(!shown[2].window, "a sibling SSH machine is not marked");
+    });
+}
+
