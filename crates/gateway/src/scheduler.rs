@@ -982,10 +982,11 @@ mod tests {
             session.clone(), "scheduled".into(), submission, false, Some(&route),
         ).await.unwrap();
         assert_eq!(admitted["admission_id"], replay["admission_id"]);
-        let view = lock(&session.view);
-        assert_eq!(view.authority.receipts.len(), 1);
-        assert_eq!(view.authority.receipts[0].model, route.config.model);
-        drop(view);
+        {
+            let view = lock(&session.view);
+            assert_eq!(view.authority.receipts.len(), 1);
+            assert_eq!(view.authority.receipts[0].model, route.config.model);
+        }
         gateway.shutdown().await.unwrap();
         server.abort();
     }
