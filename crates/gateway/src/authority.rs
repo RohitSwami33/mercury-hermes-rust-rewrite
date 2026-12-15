@@ -1619,6 +1619,60 @@ impl Shared {
         }));
     }
 
+    fn queue_parked_receipt(
+        &self, next: &mut Authority, index: usize, peer: &Peer, summary: &SessionSummary,
+    ) -> Result<Receipt, RpcError> {
+        let mut root = next.receipts[index].clone();
+        root.member_turn = self.refresh_member_turn(root.member_turn.as_ref(), peer, summary)?;
+        if let Some(login) = peer.verified_identity.as_ref()
+            && root.verified_login.as_ref().is_some_and(|prior| prior.identity() == login.identity())
+        {
+            root.verified_login = Some(login.clone());
+        }
+        root.status = "queued".into();
+        if root.model.is_empty() { root.model = self.provider().model.clone(); }
+        let mut children = Vec::new();
+        if let Some(group_id) = summary.bot.as_deref().and_then(|bot| bot.strip_prefix("group:"))
+            && root.group.is_none() {
+            let group = self.library.groups().map_err(RpcError::internal)?.into_iter().find(|group| group.id == group_id)
+                .ok_or_else(|| RpcError::new(4004, "not_found", "Group no longer exists; the prompt remains parked"))?;
+            if group.members.is_empty() { return Err(RpcError::invalid("Group has no members; the prompt remains parked")); }
+            let bots = self.library.bots().map_err(RpcError::internal)?;
+            let mut members = Vec::new();
+            for name in group.members {
+                let bot = bots.iter().find(|bot| bot.name == name).ok_or_else(|| RpcError::invalid("Group member no longer exists; the prompt remains parked"))?;
+                members.push((name, bot.display_name.clone()));
+            }
+            let pending = next.receipts.iter().filter(|receipt| receipt.status != "terminal").count();
+            if pending + members.len() - 1 > 51 { return Err(RpcError::new(4001, "queue_full", "Group round exceeds the queue limit; the prompt remains parked")); }
+            if next.receipts.iter().skip(index + 1).any(|receipt| receipt.status == "terminal") {
+                return Err(RpcError::unsupported("Cannot expand this legacy group prompt without changing completed receipts; the prompt remains parked"));
+            }
+            let (name, display) = members.remove(0);
+            root.group = Some(GroupMember { round: root.id.clone(), name, display, title: summary.title.clone(), first: true });
+            for (offset, (name, display)) in members.into_iter().enumerate() {
+                let mut child = root.clone();
+                child.id = new_id();
+                child.input_id = Some(format!("group-child:{}:legacy-{}", root.id, offset + 1));
+                child.text = format!("\u{2063}{display}\u{2063}@{display} — your turn. Reply to the group's last message in your own voice; the earlier replies above are from the other members.");
+                child.original_text_digest = None;
+                child.rewound_attachments_digest = None;
+                child.attachments.clear();
+                child.group = Some(GroupMember { round: root.id.clone(), name, display, title: summary.title.clone(), first: false });
+                children.push(child);
+            }
+        }
+        next.receipts[index] = root.clone();
+        let expanded = !children.is_empty();
+        for (offset, child) in children.into_iter().enumerate() { next.receipts.insert(index + 1 + offset, child); }
+        // Pending positions may shift; completed receipt sequences stay fixed.
+        if expanded {
+            let mut sequence = root.sequence;
+            for receipt in next.receipts.iter_mut().skip(index + 1) { sequence += 1; receipt.sequence = sequence; }
+        }
+        Ok(root)
+    }
+
     pub(super) async fn resume_parked(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
         if !peer.canonical {
             return Err(RpcError::unsupported("A native session is required"));
@@ -1669,54 +1723,7 @@ impl Shared {
                 return Ok(next.receipts[index].value(&self.profile_id, &sid, self.authority_epoch, false));
             }
             self.require_admission()?;
-            let mut root = next.receipts[index].clone();
-            root.member_turn = self.refresh_member_turn(root.member_turn.as_ref(), peer, &summary)?;
-            if let Some(login) = peer.verified_identity.as_ref()
-                && root.verified_login.as_ref().is_some_and(|prior| prior.identity() == login.identity())
-            {
-                root.verified_login = Some(login.clone());
-            }
-            root.status = "queued".into();
-            if root.model.is_empty() { root.model = self.provider().model.clone(); }
-            let mut children = Vec::new();
-            if let Some(group_id) = summary.bot.as_deref().and_then(|bot| bot.strip_prefix("group:"))
-                && root.group.is_none() {
-                let group = self.library.groups().map_err(RpcError::internal)?.into_iter().find(|group| group.id == group_id)
-                    .ok_or_else(|| RpcError::new(4004, "not_found", "Group no longer exists; the prompt remains parked"))?;
-                if group.members.is_empty() { return Err(RpcError::invalid("Group has no members; the prompt remains parked")); }
-                let bots = self.library.bots().map_err(RpcError::internal)?;
-                let mut members = Vec::new();
-                for name in group.members {
-                    let bot = bots.iter().find(|bot| bot.name == name).ok_or_else(|| RpcError::invalid("Group member no longer exists; the prompt remains parked"))?;
-                    members.push((name, bot.display_name.clone()));
-                }
-                let pending = next.receipts.iter().filter(|receipt| receipt.status != "terminal").count();
-                if pending + members.len() - 1 > 51 { return Err(RpcError::new(4001, "queue_full", "Group round exceeds the queue limit; the prompt remains parked")); }
-                if next.receipts.iter().skip(index + 1).any(|receipt| receipt.status == "terminal") {
-                    return Err(RpcError::unsupported("Cannot expand this legacy group prompt without changing completed receipts; the prompt remains parked"));
-                }
-                let (name, display) = members.remove(0);
-                root.group = Some(GroupMember { round: root.id.clone(), name, display, title: summary.title.clone(), first: true });
-                for (offset, (name, display)) in members.into_iter().enumerate() {
-                    let mut child = root.clone();
-                    child.id = new_id();
-                    child.input_id = Some(format!("group-child:{}:legacy-{}", root.id, offset + 1));
-                    child.text = format!("\u{2063}{display}\u{2063}@{display} — your turn. Reply to the group's last message in your own voice; the earlier replies above are from the other members.");
-                    child.original_text_digest = None;
-                    child.rewound_attachments_digest = None;
-                    child.attachments.clear();
-                    child.group = Some(GroupMember { round: root.id.clone(), name, display, title: summary.title.clone(), first: false });
-                    children.push(child);
-                }
-            }
-            next.receipts[index] = root.clone();
-            let expanded = !children.is_empty();
-            for (offset, child) in children.into_iter().enumerate() { next.receipts.insert(index + 1 + offset, child); }
-            // Pending positions may shift; completed receipt sequences stay fixed.
-            if expanded {
-                let mut sequence = root.sequence;
-                for receipt in next.receipts.iter_mut().skip(index + 1) { sequence += 1; receipt.sequence = sequence; }
-            }
+            let root = self.queue_parked_receipt(&mut next, index, peer, &summary)?;
             let result = root.value(&self.profile_id, &sid, self.authority_epoch, false);
             if peer.member.is_some() {
                 let actions: &[&str] = if root.attachments.is_empty() {
@@ -1738,6 +1745,114 @@ impl Shared {
         self.start_next(session.clone()).map_err(RpcError::internal)?;
         self.emit(&session, "session.info", self.info(&session));
         Ok(result)
+    }
+
+    /// `prompt.resume_queue`: release every admission `session.interrupt`
+    /// parked when it held the queue, then let the FIFO run through the
+    /// same claim path `resume_parked` wakes. A no-op answering the
+    /// current handle when nothing is parked; the canonical handle is
+    /// the `session.interrupt` result shape. Member turns in the
+    /// released set are refreshed and re-published exactly as the
+    /// per-admission twin does before the write lands.
+    pub(super) async fn resume_queue(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
+        if !peer.canonical {
+            return Err(RpcError::unsupported("A native session is required"));
+        }
+        let session = self.attached(params, peer).await?;
+        let summary = lock(&session.summary).clone();
+        let group_keys: Vec<_> = summary.bot.iter().filter(|owner| owner.starts_with("group:")).cloned().collect();
+        let _group_guards = self.bot_read_guards(&group_keys).await;
+        let bot_names = match summary.bot.as_deref() {
+            Some(name) if !name.starts_with("group:") => vec![name.to_owned()],
+            Some(name) if name.starts_with("group:") => self.library.groups().map_err(RpcError::internal)?
+                .into_iter().find(|group| group.id == name.trim_start_matches("group:"))
+                .map(|group| group.members).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let _bot_guards = self.bot_read_guards(&bot_names).await;
+        if summary.bot.is_some() {
+            let registered = self.library.session(&summary.id).ok().filter(|current| current.bot == summary.bot)
+                .and_then(|current| self.library.active_roster_audience(&current).ok().flatten());
+            if registered.is_none() {
+                return Err(RpcError::new(4004, "not_found", "The roster chat is no longer active"));
+            }
+        }
+        if let Some(name) = summary.bot.as_deref().filter(|name| !name.starts_with("group:"))
+            && !self.library.bots().map_err(RpcError::internal)?.iter().any(|bot| bot.name == name)
+        {
+            return Err(RpcError::new(4004, "not_found", "This bot no longer exists; the queue remains parked"));
+        }
+        let sid = summary.id.clone();
+        let should_wake = {
+            let _admissions = lock(&self.admissions);
+            let mut view = lock(&session.view);
+            peer.check_native_route(&view)?;
+            if view.authority.route.hosted_room.is_some() {
+                return Err(stale_route(&view));
+            }
+            let parked: Vec<String> = view.authority.receipts.iter()
+                .filter(|receipt| receipt.status == "parked")
+                .map(|receipt| receipt.id.clone()).collect();
+            if parked.is_empty() {
+                let retry_claim = view.queued_claim_failure().is_some();
+                if retry_claim {
+                    self.require_admission()?;
+                }
+                retry_claim
+            } else {
+                self.require_admission()?;
+                let mut next = view.authority.clone();
+                if next.receipts.iter().find(|receipt| receipt.status != "terminal")
+                    .is_some_and(|head| !next.route.matches_receipt(head))
+                    || next.receipts.iter().any(|receipt| receipt.status == "parked" && !next.route.matches_receipt(receipt))
+                {
+                    return Err(stale_route(&view));
+                }
+                let mut actions: Vec<&str> = vec!["resume_parked_turn", "use_session"];
+                for id in &parked {
+                    // A legacy group root can insert members and shift the following indices.
+                    let index = next.receipts.iter().position(|receipt| &receipt.id == id)
+                        .expect("expanding a parked round retains the other parked receipts");
+                    let receipt = self.queue_parked_receipt(&mut next, index, peer, &summary)?;
+                    if !receipt.attachments.is_empty() && !actions.contains(&"attach_files") {
+                        actions.push("attach_files");
+                    }
+                }
+                if peer.member.is_some() {
+                    self.member_session_publication(peer.member, &summary, &actions, || {
+                        next.persist(&session.writer, None).map_err(RpcError::internal)
+                    })?;
+                } else {
+                    // Every released member turn must still publish under
+                    // the current policy revision before the write lands;
+                    // the claim path rechecks each turn again as it runs.
+                    for id in &parked {
+                        let member = next.receipts.iter().find(|receipt| &receipt.id == id)
+                            .and_then(|receipt| receipt.member_turn.clone());
+                        self.publish_member_turn(member.as_ref(), || ())
+                            .map_err(|_| teams::denied())?;
+                    }
+                    next.persist(&session.writer, None).map_err(RpcError::internal)?;
+                }
+                view.authority = next;
+                view.revision += 1;
+                true
+            }
+        };
+        if should_wake {
+            self.start_next(session.clone()).map_err(RpcError::internal)?;
+            self.emit(&session, "session.info", self.info(&session));
+        }
+        let view = lock(&session.view);
+        let state = if view.running {
+            "running"
+        } else if view.authority.receipts.iter().any(|receipt| receipt.status != "terminal") {
+            "waiting"
+        } else {
+            "idle"
+        };
+        Ok(json!({"ref":{"profile_id":self.profile_id,"session_id":sid},"instance_id":self.instance_id,"authority_epoch":self.authority_epoch,
+            "revision":view.revision,"execution_generation":view.generation,"execution_state":state}))
     }
 
     pub(super) async fn resolve_unknown(
