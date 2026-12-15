@@ -85,6 +85,7 @@ fn server_reply(message: &Value) -> Option<Value> {
 }
 
 impl Mcp {
+    #[cfg(test)]
     pub(crate) async fn connect(url:&str,token:Option<String>)->Result<Self>{ Self::connect_http(url, token, vec![], "mcp").await }
     pub(crate) async fn connect_http(url:&str,token:Option<String>,headers:Vec<(String,String)>,prefix:&str)->Result<Self>{
         Self::open_http(url, token, headers, prefix, None).await

@@ -1,6 +1,6 @@
 use super::*;
 
-mod mcp;
+mod external_routine;
 mod profile;
 
 fn peer(local_native: bool) -> Peer {
@@ -555,6 +555,9 @@ async fn the_chat_list_says_which_chats_are_pinned() {
     call("session.create", json!({"title":"Loose"})).await;
     call("catalog.session.set", json!({"session_id":pinned,"pinned":true})).await;
     let rows = call("session.list", json!({"scope":"stored"})).await;
+    assert_eq!(rows["profile_name"], gateway.shared.profile_name);
+    let live = call("session.active_list", json!({})).await;
+    assert_eq!(live["profile_name"], rows["profile_name"]);
     let pin = |title: &str| rows["sessions"].as_array().unwrap().iter().find(|row| row["title"] == title).unwrap()["pinned"].clone();
     assert_eq!((pin("Pinned"), pin("Loose")), (json!(true), json!(false)));
     gateway.shutdown().await.unwrap();
@@ -726,12 +729,16 @@ async fn every_advertised_method_answers_in_its_published_shape() {
     let exercised_with_arguments = [
         "cron.cancel", "cron.recover", "cron.status", "cron.submit",
         "bot_relay.cancel", "bot_relay.deliver", "bot_relay.reply", "bot_relay.settle",
-        "config.get", "config.set", "tools.configure", "mcp.servers.test",
+        "config.get", "config.set", "tools.configure",
         "profiles.configure", "profiles.create", "profiles.get_asset", "profiles.set_asset", "projects.archive", "projects.create", "projects.delete", "projects.project_sessions", "projects.update", "projects.get",
         "skill.curator.configure", "skill.curator.pin", "skill.curator.restore",
         "skill.protect", "skill.review.get", "skill.review.approve", "skill.review.reject",
         "spawn_tree.load", "spawn_tree.save",
         "inbox.read", "skill.rollback",
+        // Covered with real arguments and a local HTTP fixture in `mcp`.
+        "mcp.servers.add", "mcp.servers.remove", "mcp.servers.set_api_key", "mcp.servers.test",
+        "mcp.servers.oauth.start", "mcp.servers.oauth.callback",
+        "mcp.servers.oauth.poll", "mcp.servers.oauth.cancel",
     ];
     for method in METHODS.iter().filter(|name| !name.starts_with("session.") && !name.starts_with("rollback.") && !unanswered.contains(name)
         && !exercised_with_arguments.contains(name))
@@ -1290,3 +1297,5 @@ async fn a_failed_prompt_refresh_aborts_the_move_and_a_retry_repairs_it() {
     drop(shared);
     gateway.shutdown().await.unwrap();
 }
+
+mod mcp;

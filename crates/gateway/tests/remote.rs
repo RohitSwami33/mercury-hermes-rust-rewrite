@@ -193,7 +193,7 @@ fn remote_mode_rejects_a_short_deployment_token() {
     failed(
         remote_command(home.path(), &cert, &key)
             .env("MERCURY_DASHBOARD_SESSION_TOKEN", "short-token"),
-        "remote mode requires",
+        "invalid dashboard session token: requires 32-512",
     );
 }
 

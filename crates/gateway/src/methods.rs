@@ -40,7 +40,15 @@ pub(super) const METHODS: &[&str] = &[
     "inbox.read",
     "insights.get",
     "llm.oneshot",
+    "mcp.catalog",
+    "mcp.servers.add",
     "mcp.servers.list",
+    "mcp.servers.oauth.callback",
+    "mcp.servers.oauth.cancel",
+    "mcp.servers.oauth.poll",
+    "mcp.servers.oauth.start",
+    "mcp.servers.remove",
+    "mcp.servers.set_api_key",
     "mcp.servers.status",
     "mcp.servers.test",
     "model.options",
@@ -108,6 +116,14 @@ pub(super) const METHODS: &[&str] = &[
 
 /// Methods reserved for the private profile client.
 const PRIVATE: &[&str] = &[
+    "mcp.servers.add",
+    "mcp.servers.oauth.callback",
+    "mcp.servers.oauth.cancel",
+    "mcp.servers.oauth.poll",
+    "mcp.servers.oauth.start",
+    "mcp.servers.remove",
+    "mcp.servers.set_api_key",
+    "mcp.servers.test",
     "session.search.rebuild",
     "profiles.configure", "profiles.create", "profiles.set_asset", "projects.archive", "projects.create", "projects.delete", "projects.set_active", "projects.update", "rollback.restore", "spawn_tree.save",
     "session.archive", "session.context.refresh", "session.delete", "session.prune", "llm.oneshot", "complete.path", "rollback.diff", "config.set", "tools.configure",
@@ -116,7 +132,6 @@ const PRIVATE: &[&str] = &[
     "free_tier.provision", "free_tier.ack_notice", "free_tier.challenge_result",
     "display.install", "display.lease.acquire", "display.lease.release", "display.start", "display.stop", "display.thumbnail",
     "skill.protect", "skill.review.approve", "skill.review.get", "skill.review.list", "skill.review.reject", "skill.rollback",
-    "mcp.servers.test",
 ];
 
 /// Settings keys a member peer may read, mirroring the `config.show` member filter.
@@ -1317,6 +1332,8 @@ fn unlink_profile_assets(dir: &Path, asset: &str) -> Result<usize> {
 }
 
 mod dispatch;
+mod mcp;
+mod external_routine;
 
 /// One `cron.manage` list row, shared with the native cron methods.
 fn cron_job_row(job: &cron::Job) -> Value {

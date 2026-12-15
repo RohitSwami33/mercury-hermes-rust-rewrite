@@ -1,3 +1,4 @@
+use crate::i18n::tr;
 use super::{Action as ModelAction, Mercury, Message};
 use crate::appearance::text;
 use mercury_engine::{ProviderKind, cliproxyapi::Wire, fallback::FallbackProvider};
@@ -15,8 +16,8 @@ pub(crate) enum Scope {
 impl std::fmt::Display for Scope {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Chat => "Chat",
-            Self::Delegation => "Delegation",
+            Self::Chat => tr("Chat"),
+            Self::Delegation => tr("Delegation"),
         })
     }
 }
@@ -38,7 +39,7 @@ impl std::fmt::Display for Endpoint {
 pub(crate) struct Protocol(Option<Wire>);
 impl std::fmt::Display for Protocol {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0.map_or("Discover automatically", Wire::as_str))
+        f.write_str(self.0.map_or(tr("Discover automatically"), Wire::as_str))
     }
 }
 
@@ -68,7 +69,7 @@ pub(crate) enum Action {
 fn choices(app: &Mercury) -> Vec<Endpoint> {
     let current = Endpoint {
         provider: "chat".into(),
-        label: "Current chat endpoint".into(),
+        label: tr("Current chat endpoint").into(),
         model: app.config.model.clone(),
         proxy: app.config.kind == ProviderKind::CliProxyApi,
     };
@@ -150,7 +151,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) {
         return;
     }
     let Some(library) = &app.library else {
-        draft.error = Some("Profile settings are unavailable".into());
+        draft.error = Some(tr("Profile settings are unavailable").into());
         return;
     };
     let field = if delegation {
@@ -187,7 +188,7 @@ pub(crate) fn view(app: &Mercury) -> Element<'_, Message> {
     let running = app.running;
     let mut ui = column![
         row![
-            text("Provider fallbacks").size(14).width(Fill),
+            text(tr("Provider fallbacks")).size(14).width(Fill),
             pick_list(
                 [Scope::Chat, Scope::Delegation],
                 Some(draft.scope),
@@ -200,7 +201,7 @@ pub(crate) fn view(app: &Mercury) -> Element<'_, Message> {
     ]
     .spacing(8);
     if delegation {
-        let toggle = toggler(inherit).label("Use the chat fallback chain");
+        let toggle = toggler(inherit).label(tr("Use the chat fallback chain"));
         ui = ui.push(if running {
             toggle
         } else {
@@ -228,18 +229,18 @@ pub(crate) fn view(app: &Mercury) -> Element<'_, Message> {
         ui = ui.push(
             row![
                 text(label).size(12).width(Fill),
-                button(text("Up").size(12))
+                button(text(tr("Up")).size(12))
                     .style(button::text)
                     .on_press_maybe(
                         (!running && index > 0).then_some(message(Action::Move(index, true)))
                     ),
-                button(text("Down").size(12))
+                button(text(tr("Down")).size(12))
                     .style(button::text)
                     .on_press_maybe(
                         (!running && index + 1 < routes.len())
                             .then_some(message(Action::Move(index, false)))
                     ),
-                button(text("Remove").size(12))
+                button(text(tr("Remove")).size(12))
                     .style(button::text)
                     .on_press_maybe((!running).then_some(message(Action::Remove(index)))),
             ]
@@ -252,9 +253,9 @@ pub(crate) fn view(app: &Mercury) -> Element<'_, Message> {
             pick_list(available, draft.endpoint.clone(), |endpoint| message(
                 Action::Endpoint(endpoint)
             ))
-            .placeholder("Choose endpoint")
+            .placeholder(tr("Choose endpoint"))
             .text_size(12),
-            text_input("Model ID", &draft.model)
+            text_input(tr("Model ID"), &draft.model)
                 .size(12)
                 .padding(7)
                 .on_input_maybe((!running).then_some(|model| message(Action::Model(model)))),
@@ -271,7 +272,7 @@ pub(crate) fn view(app: &Mercury) -> Element<'_, Message> {
             .collect();
         ui = ui.push(
             row![
-                text_input("Provider group (optional)", &draft.group)
+                text_input(tr("Provider group (optional)"), &draft.group)
                     .size(12)
                     .padding(7)
                     .on_input_maybe((!running).then_some(|group| message(Action::Group(group)))),
@@ -284,7 +285,7 @@ pub(crate) fn view(app: &Mercury) -> Element<'_, Message> {
         );
     }
     ui.push(
-        button(text("Add fallback").size(12))
+        button(text(tr("Add fallback")).size(12))
             .style(button::secondary)
             .on_press_maybe(
                 (!running && draft.endpoint.is_some() && !draft.model.trim().is_empty())

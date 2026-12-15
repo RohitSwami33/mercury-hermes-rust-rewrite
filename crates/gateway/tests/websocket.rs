@@ -4235,25 +4235,25 @@ async fn session_transcript_and_stats_match_history_and_refuse_unknown_sessions(
         assert_eq!(row["text"], message["text"], "{transcript} vs {history}");
         assert_eq!(row["row_id"], message["row_id"], "{transcript} vs {history}");
     }
-    let page = client
-        .ok("session.transcript", json!({"session_id":chat.id,"limit":2}))
-        .await;
-    assert_eq!(page["rows"].as_array().unwrap().len(), 2, "{page}");
-    assert_eq!(page["next_cursor"], "2", "{page}");
-    let rest = client
-        .ok("session.transcript", json!({"session_id":chat.id,"limit":2,"cursor":"2"}))
-        .await;
-    assert_eq!(rest["rows"].as_array().unwrap().len(), 1, "{rest}");
-    assert_eq!(rest["rows"][0]["role"], "tool", "{rest}");
-    assert!(rest["next_cursor"].is_null(), "{rest}");
-    let latest = client
-        .ok("session.transcript", json!({"session_id":chat.id,"limit":1,"order":"latest"}))
-        .await;
-    assert_eq!(latest["rows"][0]["role"], "tool", "{latest}");
+    for (mut params, expected, next) in [
+        (json!({"limit":2}), json!([rows[0], rows[1]]), Some("2")),
+        (json!({"limit":2,"cursor":"2"}), json!([rows[2]]), None),
+        (json!({"limit":1,"order":"latest"}), json!([rows[2]]), Some("1")),
+        (json!({"limit":2,"order":"latest","cursor":"1"}), json!([rows[1], rows[0]]), None),
+        (json!({"cursor":"3"}), json!([]), None),
+    ] {
+        params["session_id"] = json!(chat.id);
+        let page = client.ok("session.transcript", params).await;
+        assert_eq!(page["rows"], expected, "{page}");
+        assert_eq!(page["messages"], expected, "{page}");
+        assert_eq!(page["count"], expected.as_array().unwrap().len(), "{page}");
+        assert_eq!(page["next_cursor"], json!(next), "{page}");
+    }
     for params in [
         json!({"session_id":chat.id,"limit":0}),
         json!({"session_id":chat.id,"limit":501}),
         json!({"session_id":chat.id,"cursor":"bogus"}),
+        json!({"session_id":chat.id,"cursor":"4"}),
         json!({"session_id":chat.id,"order":"sideways"}),
     ] {
         let refused = client.call("session.transcript", params.clone()).await;

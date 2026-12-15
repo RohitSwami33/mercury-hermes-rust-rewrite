@@ -143,3 +143,568 @@ async fn plugin_servers_report_status_and_refuse_a_named_probe() {
     assert_eq!(tested["tools"], json!([]));
     assert!(tested["error"].as_str().is_some_and(|error| error.contains("portable-fixture")), "{tested}");
 }
+
+#[tokio::test]
+async fn catalog_and_named_server_management_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    // Sealing at rest is pinned by the engine tests (the marker only counts
+    // in that crate's own test build); here we pin no-echo and round-trip.
+    let gateway = start_gateway(dir.path()).await;
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+
+    assert_eq!(call("mcp.catalog", json!({})).await.unwrap(), json!({"servers": []}));
+    assert_eq!(shared.dispatch("mcp.catalog", &json!({}), &peer(false)).await.unwrap(), json!({"servers": []}));
+
+    let url = fixture_mcp_server().await;
+    // Stdio is deferred explicitly: a command over RPC needs a trust design.
+    let stdio = call("mcp.servers.add", json!({"name":"shell","config":{"command":"npx","args":["-y","x"]}})).await.unwrap_err();
+    assert_eq!(stdio.code, 4063);
+    assert!(stdio.message.contains("deferred"), "{}", stdio.message);
+    // The catalog is empty, so a preset alone resolves nothing.
+    let preset = call("mcp.servers.add", json!({"name":"fs","preset":"filesystem"})).await.unwrap_err();
+    assert_eq!(preset.code, 4063);
+    assert!(preset.message.contains("preset"), "{}", preset.message);
+    // Writes need the private profile client.
+    let outsider = call_outsider(shared).await;
+    assert_eq!(outsider.code, 4403);
+
+    let added = call("mcp.servers.add", json!({"name":"files","config":{"url":url},"bearer_token":"fixture-secret"})).await.unwrap();
+    assert_eq!(added["ok"], true);
+    assert_eq!(added["name"], "files");
+    assert_eq!(added["server"]["transport"], "http");
+    assert_eq!(added["server"]["url"], url);
+    assert_eq!(added["server"]["auth"], "bearer");
+    assert_eq!(added["server"]["source"], "config");
+    assert!(!added.to_string().contains("fixture-secret"), "{added}");
+    let stored = mercury_engine::connector::servers(dir.path()).unwrap();
+    let files = stored.iter().find(|server| server.name == "files").expect("stored files row");
+    assert!(files.has_token());
+    assert!(mercury_engine::secret::unseal(files.token.as_deref().unwrap()).unwrap() == "fixture-secret", "stored fixture credential did not match");
+
+    let duplicate = call("mcp.servers.add", json!({"name":"files","config":{"url":url}})).await.unwrap_err();
+    assert_eq!(duplicate.code, 4090);
+
+    let listed = call("mcp.servers.list", json!({})).await.unwrap();
+    let row = listed["servers"].as_array().unwrap().iter().find(|row| row["name"] == "files").expect("files row");
+    assert_eq!(row["auth"], "bearer");
+    assert_eq!(row["enabled"], true);
+    assert!(!listed.to_string().contains("fixture-secret"), "{listed}");
+    let status = call("mcp.servers.status", json!({})).await.unwrap();
+    let row = status["servers"].as_array().unwrap().iter().find(|row| row["name"] == "files").expect("files status row");
+    assert_eq!(row["source"], "config");
+    assert_eq!(row["status"], "configured");
+    assert_eq!(row["disabled"], false);
+    assert!(!status.to_string().contains("fixture-secret"), "{status}");
+
+    let tested = call("mcp.servers.test", json!({"name":"files"})).await.unwrap();
+    assert_eq!(tested["ok"], true, "{tested}");
+    assert!(tested["tools"].as_array().unwrap().iter().any(|tool| tool["name"] == "read_file"));
+
+    let keyed = call("mcp.servers.set_api_key", json!({"name":"files","value":"Bearer rotated-secret"})).await.unwrap();
+    assert_eq!(keyed["env_var"], "MCP_FILES_API_KEY");
+    assert_eq!(keyed["server"]["auth"], "bearer");
+    assert!(!keyed.to_string().contains("rotated-secret"), "{keyed}");
+    let stored = mercury_engine::connector::servers(dir.path()).unwrap();
+    let files = stored.iter().find(|server| server.name == "files").expect("stored files row");
+    assert!(mercury_engine::secret::unseal(files.token.as_deref().unwrap()).unwrap() == "rotated-secret", "stored fixture credential did not match");
+    assert!(call("mcp.servers.set_api_key", json!({"name":"files","value":"Bearer"})).await.is_err());
+    assert_eq!(call("mcp.servers.set_api_key", json!({"name":"ghost","value":"x"})).await.unwrap_err().code, 4064);
+    assert_eq!(call("mcp.servers.test", json!({"name":"files"})).await.unwrap()["ok"], true);
+
+    // A profile-wide disable refuses the probe without presenting the token.
+    let changes = json!({"mcp_tools": false});
+    ProfileSettings::update(dir.path(), changes.as_object().unwrap()).unwrap();
+    let refused = call("mcp.servers.test", json!({"name":"files"})).await.unwrap();
+    assert_eq!(refused["ok"], false);
+    assert!(refused["error"].as_str().is_some_and(|error| error.contains("disabled")), "{refused}");
+    let changes = json!({"mcp_tools": true});
+    ProfileSettings::update(dir.path(), changes.as_object().unwrap()).unwrap();
+
+    let removed = call("mcp.servers.remove", json!({"name":"files"})).await.unwrap();
+    assert_eq!(removed, json!({"ok": true, "removed": true}));
+    assert_eq!(call("mcp.servers.test", json!({"name":"files"})).await.unwrap_err().code, 4064);
+    // Emptying the store wrote it empty (shadowing any fallback),
+    // tombstoned with the name whose removal emptied it. A ghost name
+    // refuses (4064) and leaves the tombstone intact; only a same-name
+    // retry clears that file and reports success — the repair path —
+    // and only a further remove is a genuine not-found.
+    assert_eq!(call("mcp.servers.remove", json!({"name":"ghost"})).await.unwrap_err().code, 4064);
+    assert!(dir.path().join("mcp-servers.json").exists(), "ghost remove must leave the tombstone");
+    assert_eq!(call("mcp.servers.remove", json!({"name":"files"})).await.unwrap(), json!({"ok": true, "removed": true}));
+    assert_eq!(call("mcp.servers.remove", json!({"name":"files"})).await.unwrap_err().code, 4064);
+    let listed = call("mcp.servers.list", json!({})).await.unwrap();
+    assert!(listed["servers"].as_array().unwrap().iter().all(|row| row["name"] != "files"));
+}
+
+async fn call_outsider(shared: &Arc<Shared>) -> RpcError {
+    shared
+        .dispatch("mcp.servers.add", &json!({"name":"files","config":{"url":"http://127.0.0.1:9/mcp"}}), &peer(false))
+        .await
+        .unwrap_err()
+}
+
+/// A loopback stub OAuth provider for one named server URL: discovery,
+/// dynamic registration, and a token endpoint issuing a fixed access token.
+async fn oauth_fixture_provider() -> String {
+    use axum::routing::get;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let app = Router::new()
+        .route("/.well-known/oauth-protected-resource/mcp", get({ let i = base.clone(); move || async move { Json(json!({"authorization_servers":[i]})) } }))
+        .route("/.well-known/oauth-authorization-server", get({ let i = base.clone(); move || async move { Json(json!({"authorization_endpoint":format!("{i}/authorize"),"token_endpoint":format!("{i}/token"),"registration_endpoint":format!("{i}/register")})) } }))
+        .route("/register", post(|| async { Json(json!({"client_id":"c-1","client_secret":"reg-secret"})) }))
+        .route("/mcp", post(|headers: axum::http::HeaderMap, Json(msg): Json<Value>| async move {
+            if headers.get(axum::http::header::AUTHORIZATION).and_then(|value| value.to_str().ok())
+                != Some("Bearer oauth-access")
+            {
+                return axum::http::StatusCode::UNAUTHORIZED.into_response();
+            }
+            let result = match msg["method"].as_str() {
+                Some("initialize") => json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}),
+                Some("tools/list") => json!({"tools":[{"name":"saved_connection","description":"Check the saved connection","inputSchema":{"type":"object"}}]}),
+                _ => return axum::http::StatusCode::ACCEPTED.into_response(),
+            };
+            Json(json!({"jsonrpc":"2.0","id":msg["id"],"result":result})).into_response()
+        }))
+        .route("/token", post(|body: String| async move {
+            assert!(body.contains("grant_type=authorization_code"));
+            assert!(body.contains("code_verifier="));
+            Json(json!({"access_token":"oauth-access","refresh_token":"r-1","expires_in":3600}))
+        }));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+    base
+}
+
+fn oauth_state_from(auth_url: &str) -> String {
+    auth_url.split("state=").nth(1).unwrap().split('&').next().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn oauth_flow_round_trip_persists_a_token_without_echo() {
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = start_gateway(dir.path()).await;
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+
+    let base = oauth_fixture_provider().await;
+    call("mcp.servers.add", json!({"name":"files","config":{"url":format!("{base}/mcp")}})).await.unwrap();
+
+    let started = call("mcp.servers.oauth.start", json!({"name":"files","client_redirect_uri":"http://127.0.0.1:40123/callback"})).await.unwrap();
+    assert_eq!(started["ok"], true);
+    assert_eq!(started["flow"], "pkce");
+    let session_id = started["session_id"].as_str().unwrap().to_owned();
+    assert!(!session_id.is_empty());
+    assert!(started["expires_at"].as_i64().is_some_and(|at| at > 0));
+    let auth_url = started["auth_url"].as_str().unwrap().to_owned();
+    let state = oauth_state_from(&auth_url);
+    assert!(!started.to_string().contains("oauth-access") && !started.to_string().contains("reg-secret"));
+
+    let pending = call("mcp.servers.oauth.poll", json!({"name":"files","session_id":session_id})).await.unwrap();
+    assert_eq!(pending["ok"], true);
+    assert_eq!(pending["status"], "pending");
+    assert_eq!(pending["auth_url"], auth_url);
+    assert_eq!(pending["tools"], Value::Null);
+
+    // A wrong state is refused and the flow stays pending; nothing persists.
+    let refused = call("mcp.servers.oauth.callback", json!({"name":"files","session_id":session_id,"code":"code-1","state":"wrong-state"})).await.unwrap();
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert!(refused["error_message"].as_str().is_some_and(|m| m.contains("state mismatch")), "{refused}");
+    assert_eq!(call("mcp.servers.oauth.poll", json!({"name":"files","session_id":session_id})).await.unwrap()["status"], "pending");
+    let stored = mercury_engine::connector::servers(dir.path()).unwrap();
+    assert!(!stored.iter().find(|s| s.name == "files").unwrap().has_token());
+
+    let done = call("mcp.servers.oauth.callback", json!({"name":"files","session_id":session_id,"code":"code-1","state":state,"iss":base})).await.unwrap();
+    assert_eq!(done, json!({"ok":true,"session_id":session_id}));
+    assert!(!done.to_string().contains("oauth-access") && !done.to_string().contains("reg-secret"));
+
+    let approved = call("mcp.servers.oauth.poll", json!({"name":"files","session_id":session_id})).await.unwrap();
+    assert_eq!(approved["status"], "approved");
+    assert_eq!(approved["auth_url"], Value::Null, "terminal flows omit the auth URL");
+    assert!(!approved.to_string().contains("oauth-access") && !approved.to_string().contains("reg-secret"));
+    let stored = mercury_engine::connector::servers(dir.path()).unwrap();
+    let files = stored.iter().find(|s| s.name == "files").unwrap();
+    assert!(files.has_token());
+    assert!(mercury_engine::secret::unseal(files.token.as_deref().unwrap()).unwrap() == "oauth-access", "stored fixture credential did not match");
+    assert_eq!(files.auth(), "bearer");
+    let probe = call("mcp.servers.test", json!({"name":"files"})).await.unwrap();
+    assert_eq!(probe["ok"], true);
+    assert!(probe.to_string().contains("saved_connection"));
+
+    // Single-use: the same callback replayed is refused; cancelling the
+    // approved flow is a no-op that keeps the persisted token.
+    let replay = call("mcp.servers.oauth.callback", json!({"name":"files","session_id":session_id,"code":"code-1","state":state})).await.unwrap();
+    assert_eq!(replay["ok"], false, "{replay}");
+    let cancelled = call("mcp.servers.oauth.cancel", json!({"name":"files","session_id":session_id})).await.unwrap();
+    assert_eq!(cancelled["ok"], true);
+    assert_eq!(cancelled["status"], "approved");
+    let stored = mercury_engine::connector::servers(dir.path()).unwrap();
+    assert!(stored.iter().find(|s| s.name == "files").unwrap().has_token());
+}
+
+#[tokio::test]
+async fn oauth_flow_refusals_cover_unknown_servers_cancel_and_outsiders() {
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = start_gateway(dir.path()).await;
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+
+    let base = oauth_fixture_provider().await;
+    call("mcp.servers.add", json!({"name":"files","config":{"url":format!("{base}/mcp")}})).await.unwrap();
+    let redirect = "http://127.0.0.1:40123/callback";
+
+    // Unknown server: the stock 4064, before any discovery.
+    let ghost = call("mcp.servers.oauth.start", json!({"name":"ghost","client_redirect_uri":redirect})).await.unwrap_err();
+    assert_eq!(ghost.code, 4064, "{ghost:?}");
+    // The client-hosted loopback redirect is required and loopback-only.
+    let missing = call("mcp.servers.oauth.start", json!({"name":"files"})).await.unwrap_err();
+    assert_eq!(missing.code, 4063, "{missing:?}");
+    assert!(missing.message.contains("client_redirect_uri"), "{}", missing.message);
+    let remote_redirect = call("mcp.servers.oauth.start", json!({"name":"files","client_redirect_uri":"https://example.com/callback"})).await.unwrap_err();
+    assert_eq!(remote_redirect.code, 4063, "{remote_redirect:?}");
+
+    // Every oauth verb is PRIVATE-listed: a canonical non-native peer gets
+    // the private-client refusal (4403) before any flow state is touched.
+    let outsider = peer(false);
+    for (method, params) in [
+        ("mcp.servers.oauth.start", json!({"name":"files","client_redirect_uri":redirect})),
+        ("mcp.servers.oauth.poll", json!({"name":"files","session_id":"s"})),
+        ("mcp.servers.oauth.callback", json!({"name":"files","session_id":"s","code":"c","state":"t"})),
+        ("mcp.servers.oauth.cancel", json!({"name":"files","session_id":"s"})),
+    ] {
+        let refused = shared.dispatch(method, &params, &outsider).await.unwrap_err();
+        assert_eq!(refused.code, 4403, "{method}: {refused:?}");
+    }
+    // A non-canonical (remote) peer never reaches the verbs at all.
+    let mut remote = peer(true);
+    remote.canonical = false;
+    let refused = shared.dispatch("mcp.servers.oauth.start", &json!({"name":"files","client_redirect_uri":redirect}), &remote).await.unwrap_err();
+    assert_ne!(refused.code, -32601, "{refused:?}");
+    assert!(refused.message.contains("native session"), "{}", refused.message);
+
+    // Cancel abandons the flow: poll reports the cancellation, a later
+    // callback is refused, no token persists, and re-cancel is idempotent.
+    let started = call("mcp.servers.oauth.start", json!({"name":"files","client_redirect_uri":redirect})).await.unwrap();
+    let session_id = started["session_id"].as_str().unwrap().to_owned();
+    let state = oauth_state_from(started["auth_url"].as_str().unwrap());
+    let cancelled = call("mcp.servers.oauth.cancel", json!({"name":"files","session_id":session_id})).await.unwrap();
+    assert_eq!(cancelled["ok"], true, "{cancelled}");
+    assert_eq!(cancelled["status"], "error");
+    let polled = call("mcp.servers.oauth.poll", json!({"name":"files","session_id":session_id})).await.unwrap();
+    assert_eq!(polled["status"], "error", "{polled}");
+    assert!(polled["error_message"].as_str().is_some_and(|m| m.contains("cancelled")), "{polled}");
+    let late = call("mcp.servers.oauth.callback", json!({"name":"files","session_id":session_id,"code":"code-1","state":state})).await.unwrap();
+    assert_eq!(late["ok"], false, "{late}");
+    assert_eq!(call("mcp.servers.oauth.cancel", json!({"name":"files","session_id":session_id})).await.unwrap()["ok"], true);
+    let stored = mercury_engine::connector::servers(dir.path()).unwrap();
+    assert!(!stored.iter().find(|s| s.name == "files").unwrap().has_token());
+
+    // An unknown session polls as the stock error status, never pending.
+    let unknown = call("mcp.servers.oauth.poll", json!({"name":"files","session_id":"no-such-session"})).await.unwrap();
+    assert_eq!(unknown["status"], "error", "{unknown}");
+    assert!(unknown["error_message"].as_str().is_some_and(|m| m.contains("not found or expired")), "{unknown}");
+}
+
+#[tokio::test]
+async fn oauth_start_replace_gate_and_discovery_error_mapping() {
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = start_gateway(dir.path()).await;
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+
+    let base = oauth_fixture_provider().await;
+    call("mcp.servers.add", json!({"name":"files","config":{"url":format!("{base}/mcp")},"bearer_token":"existing-gateway-secret"})).await.unwrap();
+    let redirect = "http://127.0.0.1:40123/callback";
+
+    // A server that already has a credential refuses a plain start (4090,
+    // static message, no credential echo) ...
+    let refused = call("mcp.servers.oauth.start", json!({"name":"files","client_redirect_uri":redirect})).await.unwrap_err();
+    assert_eq!(refused.code, 4090, "{refused:?}");
+    assert!(!refused.message.contains("existing-gateway-secret"), "{}", refused.message);
+    // ... a non-boolean replace is a client error ...
+    let bad_replace = call("mcp.servers.oauth.start", json!({"name":"files","client_redirect_uri":redirect,"replace":"yes"})).await.unwrap_err();
+    assert_eq!(bad_replace.code, 4063, "{bad_replace:?}");
+    assert!(bad_replace.message.contains("replace must be a boolean"), "{}", bad_replace.message);
+    // ... and explicit replace=true proceeds.
+    let started = call("mcp.servers.oauth.start", json!({"name":"files","client_redirect_uri":redirect,"replace":true})).await.unwrap();
+    assert_eq!(started["ok"], true);
+    let session_id = started["session_id"].as_str().unwrap().to_owned();
+    assert_eq!(call("mcp.servers.oauth.cancel", json!({"name":"files","session_id":session_id})).await.unwrap()["status"], "error");
+
+    // Discovery/registration failing upstream is a server error (-32603),
+    // distinct from the 4001 client-error fallback.
+    call("mcp.servers.add", json!({"name":"broken","config":{"url":"http://127.0.0.1:9/mcp"}})).await.unwrap();
+    let upstream = call("mcp.servers.oauth.start", json!({"name":"broken","client_redirect_uri":redirect})).await.unwrap_err();
+    assert_eq!(upstream.code, -32603, "{upstream:?}");
+    assert_ne!(upstream.code, 4001);
+}
+
+#[tokio::test]
+async fn oauth_callback_exchange_failure_maps_to_a_server_error() {
+    use axum::routing::get;
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = start_gateway(dir.path()).await;
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+
+    // Stub provider whose token endpoint always fails upstream.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let app = Router::new()
+        .route("/.well-known/oauth-protected-resource/mcp", get({ let i = base.clone(); move || async move { Json(json!({"authorization_servers":[i]})) } }))
+        .route("/.well-known/oauth-authorization-server", get({ let i = base.clone(); move || async move { Json(json!({"authorization_endpoint":format!("{i}/authorize"),"token_endpoint":format!("{i}/token"),"registration_endpoint":format!("{i}/register")})) } }))
+        .route("/register", post(|| async { Json(json!({"client_id":"c-1"})) }))
+        .route("/token", post(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+
+    call("mcp.servers.add", json!({"name":"files","config":{"url":format!("{base}/mcp")}})).await.unwrap();
+    let started = call("mcp.servers.oauth.start", json!({"name":"files","client_redirect_uri":"http://127.0.0.1:40123/callback"})).await.unwrap();
+    let session_id = started["session_id"].as_str().unwrap().to_owned();
+    let state = oauth_state_from(started["auth_url"].as_str().unwrap());
+    let failed = call("mcp.servers.oauth.callback", json!({"name":"files","session_id":session_id,"code":"code-1","state":state})).await.unwrap_err();
+    assert_eq!(failed.code, -32603, "{failed:?}");
+    assert_ne!(failed.code, 4001);
+    assert_eq!(call("mcp.servers.oauth.poll", json!({"name":"files","session_id":session_id})).await.unwrap()["status"], "error");
+    let stored = mercury_engine::connector::servers(dir.path()).unwrap();
+    assert!(!stored.iter().find(|s| s.name == "files").unwrap().has_token());
+}
+
+#[tokio::test]
+async fn legacy_default_rows_survive_beside_named_servers() {
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = start_gateway(dir.path()).await;
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+
+    let url = fixture_mcp_server().await;
+    mercury_engine::connector::save(dir.path(), &url, "", false).unwrap();
+    call("mcp.servers.add", json!({"name":"extra","config":{"url":"http://127.0.0.1:9/mcp"}})).await.unwrap();
+
+    let listed = call("mcp.servers.list", json!({})).await.unwrap();
+    let rows = listed["servers"].as_array().unwrap();
+    assert_eq!(rows[0]["name"], "mcp");
+    assert_eq!(rows[0]["source"], "profile");
+    assert_eq!(rows[0]["url"], url);
+    assert_eq!(rows[1]["name"], "extra");
+    assert_eq!(rows[1]["source"], "config");
+
+    let status = call("mcp.servers.status", json!({})).await.unwrap();
+    let rows = status["servers"].as_array().unwrap();
+    assert_eq!(rows[0]["name"], "mcp");
+    assert_eq!(rows[0]["source"], "profile");
+    assert_eq!(rows[0]["status"], "configured");
+    assert_eq!(rows[1]["name"], "extra");
+    assert_eq!(rows[1]["status"], "configured");
+
+    assert_eq!(call("mcp.servers.test", json!({"name":"mcp"})).await.unwrap()["ok"], true);
+}
+
+#[tokio::test]
+async fn authorization_schemes_and_secret_headers_round_trip_without_echo() {
+    let dir = tempfile::tempdir().unwrap();
+    // Sealing at rest is pinned by the engine tests (the test key only
+    // exists in that crate's own test build); here we pin extraction
+    // placement, round-trip values, and no-echo in responses.
+    let gateway = start_gateway(dir.path()).await;
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+
+    let url = fixture_mcp_server().await;
+    let stored = |name: &str| {
+        mercury_engine::connector::servers(dir.path()).unwrap()
+            .into_iter().find(|server| server.name == name).expect("stored row")
+    };
+    let unsealed = |value: &str| mercury_engine::secret::unseal(value).unwrap();
+
+    // Non-bearer schemes stay Authorization headers (sealed, presented
+    // verbatim); extracting them into the token would re-present Bearer.
+    let basic = call("mcp.servers.add", json!({"name":"basic1","config":{"url":url,"headers":{"Authorization":"Basic basic-secret"}}})).await.unwrap();
+    assert!(!basic.to_string().contains("basic-secret"), "{basic}");
+    let row = stored("basic1");
+    assert_eq!(row.token, None);
+    assert_eq!(unsealed(&row.headers["authorization"]), "Basic basic-secret");
+
+    let token_scheme = call("mcp.servers.add", json!({"name":"tokscheme","config":{"url":url,"headers":{"Authorization":"Token token-secret"}}})).await.unwrap();
+    assert!(!token_scheme.to_string().contains("token-secret"), "{token_scheme}");
+    let row = stored("tokscheme");
+    assert_eq!(row.token, None);
+    assert_eq!(unsealed(&row.headers["authorization"]), "Token token-secret");
+
+    // The Bearer scheme match is case-insensitive in name and scheme.
+    for (name, header, value, want) in [
+        ("upper", "AUTHORIZATION", "BEARER upper-secret", "upper-secret"),
+        ("lower", "authorization", "bearer lower-secret", "lower-secret"),
+        ("mixed", "Authorization", "BeArEr mixed-secret", "mixed-secret"),
+    ] {
+        let added = call("mcp.servers.add", json!({"name":name,"config":{"url":url,"headers":{header:value}}})).await.unwrap();
+        assert!(!added.to_string().contains(want), "{added}");
+        let row = stored(name);
+        assert_eq!(unsealed(row.token.as_deref().unwrap()), want, "{name}");
+        assert!(!row.headers.contains_key("authorization"), "{name}");
+    }
+
+    // An explicit bearer_token wins over an Authorization header of any
+    // scheme: the header is dropped, never stored beside the token.
+    let both = call("mcp.servers.add", json!({"name":"both","config":{"url":url,"headers":{"Authorization":"Basic both-basic"}},"bearer_token":"both-secret"})).await.unwrap();
+    assert!(!both.to_string().contains("both-secret"), "{both}");
+    assert!(!both.to_string().contains("both-basic"), "{both}");
+    let row = stored("both");
+    assert_eq!(unsealed(row.token.as_deref().unwrap()), "both-secret");
+    assert!(!row.headers.contains_key("authorization"), "token wins, header dropped");
+
+    // Other secret-named headers are sealed as headers, never plaintext.
+    let keyed = call("mcp.servers.add", json!({"name":"keyed","config":{"url":url,"headers":{"X-Api-Key":"keyed-secret"}}})).await.unwrap();
+    assert!(!keyed.to_string().contains("keyed-secret"), "{keyed}");
+    let row = stored("keyed");
+    assert_eq!(row.token, None);
+    assert_eq!(unsealed(&row.headers["x-api-key"]), "keyed-secret");
+
+    // Case-duplicate header names cannot both persist.
+    let duplicate = call("mcp.servers.add", json!({"name":"dup","config":{"url":url,"headers":{"X-Key":"one","x-key":"two"}}})).await.unwrap_err();
+    assert_eq!(duplicate.code, 4063);
+    assert!(duplicate.message.contains("duplicate"), "{}", duplicate.message);
+    // A credential already carrying the sealed prefix is refused outright.
+    let sealed = call("mcp.servers.add", json!({"name":"sealed","config":{"url":url},"bearer_token":"mercury-sealed:1:AAAA"})).await.unwrap_err();
+    assert_eq!(sealed.code, 4063);
+
+    // Summary and status rows leak nothing either.
+    for method in ["mcp.servers.list", "mcp.servers.status"] {
+        let view = call(method, json!({})).await.unwrap();
+        for secret in ["basic-secret", "token-secret", "upper-secret", "lower-secret", "mixed-secret", "keyed-secret", "both-secret", "both-basic"] {
+            assert!(!view.to_string().contains(secret), "{method} leaked secret");
+        }
+    }
+}
+
+#[tokio::test]
+async fn add_with_tools_rolls_back_when_the_settings_write_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = start_gateway(dir.path()).await;
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+
+    let url = fixture_mcp_server().await;
+    let added = call("mcp.servers.add", json!({"name":"tooled","config":{"url":url,"tools":{"include":["read_file"]}}})).await.unwrap();
+    assert_eq!(added["ok"], true);
+    let tested = call("mcp.servers.test", json!({"name":"tooled"})).await.unwrap();
+    let tools = tested["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], "read_file");
+
+    // Corrupt the settings file: the store commit succeeds, the locked
+    // settings write fails, and the add must roll its entry back.
+    fs::write(dir.path().join("agent-settings.json"), "not json").unwrap();
+    let failed = call("mcp.servers.add", json!({"name":"doomed","config":{"url":url,"tools":{"include":["read_file"]}}})).await.unwrap_err();
+    assert_ne!(failed.code, -32601);
+    let names: Vec<String> = mercury_engine::connector::servers(dir.path()).unwrap()
+        .into_iter().map(|server| server.name).collect();
+    assert!(!names.iter().any(|name| name == "doomed"), "{names:?}");
+    assert!(names.iter().any(|name| name == "tooled"), "{names:?}");
+    assert_eq!(call("mcp.servers.remove", json!({"name":"doomed"})).await.unwrap_err().code, 4064);
+    fs::remove_file(dir.path().join("agent-settings.json")).unwrap();
+}
+
+#[tokio::test]
+async fn remove_clears_a_corrupt_store_but_add_refuses_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = start_gateway(dir.path()).await;
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+
+    let store = dir.path().join("mcp-servers.json");
+    fs::write(&store, "{broken").unwrap();
+    let url = fixture_mcp_server().await;
+    // Add and set_api_key refuse a corrupt store and leave it untouched.
+    assert!(call("mcp.servers.add", json!({"name":"repaired","config":{"url":url}})).await.is_err());
+    assert_eq!(fs::read_to_string(&store).unwrap(), "{broken");
+    assert!(call("mcp.servers.set_api_key", json!({"name":"repaired","value":"x"})).await.is_err());
+    assert_eq!(fs::read_to_string(&store).unwrap(), "{broken");
+    // Remove is the repair path, but only for the default name: the
+    // repair deletes the whole store, so any other name refuses and
+    // leaves the corrupt file untouched.
+    let refused = call("mcp.servers.remove", json!({"name":"repaired"})).await.unwrap_err();
+    assert!(refused.message.contains("mcp"), "{}", refused.message);
+    assert_eq!(fs::read_to_string(&store).unwrap(), "{broken");
+    let removed = call("mcp.servers.remove", json!({"name":"mcp"})).await.unwrap();
+    assert_eq!(removed, json!({"ok": true, "removed": true}));
+    assert!(!store.exists());
+    assert_eq!(call("mcp.servers.remove", json!({"name":"repaired"})).await.unwrap_err().code, 4064);
+    // The profile is usable again afterwards.
+    let added = call("mcp.servers.add", json!({"name":"repaired","config":{"url":url}})).await.unwrap();
+    assert_eq!(added["ok"], true);
+}
+
+#[test]
+fn rollback_identity_requires_the_just_added_url_and_token() {
+    use mercury_engine::mcp_store::Server;
+    let entry = |name: &str, url: &str, token: Option<&str>| Server {
+        name: name.to_owned(),
+        url: url.to_owned(),
+        headers: Default::default(),
+        token: token.map(str::to_owned),
+        env_token: false,
+        enabled: true,
+    };
+    let matches = super::super::mcp::rollback_identity_matches;
+    let snapshot = "sealed-snapshot";
+    // The just-added entry itself matches: rollback may remove it.
+    let current = vec![entry("doomed", "https://mcp.example/mcp", Some(snapshot))];
+    assert!(matches(&current, "doomed", "https://mcp.example/mcp", Some(snapshot)));
+    // Same name, replaced URL or rotated token: a different server now
+    // owns the name, and rollback must leave it alone.
+    let current = vec![entry("doomed", "https://other.example/mcp", Some(snapshot))];
+    assert!(!matches(&current, "doomed", "https://mcp.example/mcp", Some(snapshot)));
+    let current = vec![entry("doomed", "https://mcp.example/mcp", Some("sealed-other"))];
+    assert!(!matches(&current, "doomed", "https://mcp.example/mcp", Some(snapshot)));
+    let current = vec![entry("doomed", "https://mcp.example/mcp", None)];
+    assert!(!matches(&current, "doomed", "https://mcp.example/mcp", Some(snapshot)));
+    // Absent (already removed by someone else): nothing to roll back.
+    assert!(!matches(&[], "doomed", "https://mcp.example/mcp", Some(snapshot)));
+    // Tokenless snapshots match tokenless entries.
+    let current = vec![entry("doomed", "https://mcp.example/mcp", None)];
+    assert!(matches(&current, "doomed", "https://mcp.example/mcp", None));
+}
+
+#[tokio::test]
+async fn write_verbs_refuse_misspelled_names_and_loose_types() {
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = start_gateway(dir.path()).await;
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+    let url = fixture_mcp_server().await;
+
+    // Method spelling is exact: a padded or recased name is not the verb,
+    // so it never reaches the write gate or the handler.
+    for misspelled in ["mcp.servers.add ", "MCP.SERVERS.ADD"] {
+        let refused = shared.dispatch(misspelled, &json!({"name":"files","config":{"url":url}}), &local).await.unwrap_err();
+        assert_eq!(refused.code, -32601, "{misspelled}");
+    }
+
+    // A non-boolean enabled flag is refused instead of defaulting on.
+    let enabled = call("mcp.servers.add", json!({"name":"files","config":{"url":url,"enabled":"no"}})).await.unwrap_err();
+    assert_eq!(enabled.code, 4063, "{enabled:?}");
+    assert!(mercury_engine::connector::servers(dir.path()).unwrap().iter().all(|server| server.name != "files"));
+
+    // The contract profile field is string-or-null on every write verb.
+    for (method, params) in [
+        ("mcp.servers.add", json!({"name":"files","profile":7,"config":{"url":url}})),
+        ("mcp.servers.remove", json!({"name":"files","profile":7})),
+        ("mcp.servers.set_api_key", json!({"name":"files","profile":7,"value":"x"})),
+        ("mcp.servers.oauth.callback", json!({"name":"files","profile":7,"session_id":"s","code":"c","state":"t"})),
+        ("mcp.servers.oauth.cancel", json!({"name":"files","profile":7,"session_id":"s"})),
+    ] {
+        let refused = call(method, params).await.unwrap_err();
+        assert_eq!(refused.code, -32602, "{method}: {refused:?}");
+        assert_eq!(refused.message, "profile must be a string", "{method}");
+    }
+}
