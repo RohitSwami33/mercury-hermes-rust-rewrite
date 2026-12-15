@@ -1310,7 +1310,13 @@ async fn a_primary_client_that_cannot_start_sends_the_turn_to_the_next_fallback(
     };
     let (tx, events) = async_channel::unbounded();
     let mut session = Session::open_for_profile(chat.path(), None, profile.path()).unwrap();
-    session.turn(primary, "Use the fallback".into(), tx, CancellationToken::new()).await.unwrap();
+    // A delegate's wire belongs to the failed primary, not to the saved OpenAI fallback.
+    let controls = mercury_engine::TurnControls {
+        delegate_wire: Some(mercury_engine::cliproxyapi::Wire::AnthropicMessages), ..Default::default()
+    };
+    session.run_controlled_turn(
+        primary, Default::default(), "Use the fallback".into(), vec![], tx, CancellationToken::new(), controls,
+    ).await.unwrap();
 
     assert_eq!(session.history().turns[0].status, Status::Complete);
     assert_eq!(session.history().turns[0].model, "secondary");

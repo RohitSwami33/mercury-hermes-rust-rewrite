@@ -637,8 +637,8 @@ impl Session {
                     Ok(config) => {
                         hosted_effects::check()?;
                         let primary = fallbacks.start_primary(
-                            &self.profile_root, &mut tried, config, options, &original, &events,
-                        ).await?.override_wire(controls.delegate_wire)?.renewing(&original);
+                            &self.profile_root, &mut tried, config, options, controls.delegate_wire, &events,
+                        ).await?;
                         hosted_effects::check()?;
                         let identity = primary.cooldown_identity();
                         tried.insert(primary.route_identity());

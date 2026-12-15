@@ -535,12 +535,13 @@ impl Chain {
         seen: &mut HashSet<[u8; 32]>,
         config: Config,
         options: GenerationOptions,
-        original: &Config,
+        delegate_wire: Option<Wire>,
         events: &async_channel::Sender<crate::Event>,
     ) -> Result<Provider> {
         let error = match Provider::new_with_options(config, options) {
             Ok(provider) => match provider.with_model_route().await {
-                Ok(provider) => return Ok(provider),
+                // Each fallback already chose its own protocol and credential renewal in next().
+                Ok(provider) => return Ok(provider.override_wire(delegate_wire)?.renewing(&self.primary)),
                 Err(error) => error,
             },
             Err(error) => error,
@@ -554,7 +555,7 @@ impl Chain {
             "Could not start the primary provider. Using fallback model {} for this turn.",
             next.config().model
         )));
-        Ok(next.protect_fallback(original.credential_values().map(str::to_owned).collect()))
+        Ok(next.protect_fallback(self.primary.credential_values().map(str::to_owned).collect()))
     }
 
     pub(crate) async fn next(
@@ -1001,9 +1002,10 @@ mod route_selection_tests {
         ]);
         let (events, received) = async_channel::unbounded();
         let picked = chain.start_primary(
-            profile.path(), &mut HashSet::new(), primary.clone(), GenerationOptions::default(), &primary, &events,
+            profile.path(), &mut HashSet::new(), primary, GenerationOptions::default(), Some(Wire::AnthropicMessages), &events,
         ).await.unwrap();
         assert_eq!(picked.config().model, "primary");
+        assert_eq!(picked.endpoint().path(), "/v1/messages");
         assert!(received.try_recv().is_err(), "a started primary needs no switch notice");
     }
 
@@ -1020,7 +1022,7 @@ mod route_selection_tests {
         ]);
         let (events, received) = async_channel::unbounded();
         let picked = chain.start_primary(
-            profile.path(), &mut HashSet::new(), broken, GenerationOptions::default(), &primary, &events,
+            profile.path(), &mut HashSet::new(), broken, GenerationOptions::default(), None, &events,
         ).await.expect("the second fallback starts");
         assert_eq!(picked.config().model, "secondary");
         assert!(
@@ -1029,6 +1031,25 @@ mod route_selection_tests {
         );
         let crate::Event::Warning(notice) = received.try_recv().unwrap() else { panic!("expected a switch notice") };
         assert!(notice.contains("Could not start the primary provider") && notice.contains("secondary"), "{notice}");
+    }
+
+    #[tokio::test]
+    async fn a_fallback_keeps_its_own_account_when_the_primary_uses_managed_sign_in() {
+        let profile = sealed_profile();
+        let usable = saved_route(profile.path(), "secondary", "fallback-key");
+        let primary = Config {
+            base_url: crate::portal::INFERENCE.into(), model: String::new(), ..Default::default()
+        };
+        let broken = Config { api_key: "portal-token".into(), ..primary.clone() };
+        let mut chain = Chain::new(primary, GenerationOptions::default(), vec![
+            FallbackProvider { provider: format!("endpoint:{usable}"), model: "secondary".into(), provider_group: None, api_mode: None, base_url: None },
+        ]);
+        let (events, _received) = async_channel::unbounded();
+        let picked = chain.start_primary(
+            profile.path(), &mut HashSet::new(), broken, GenerationOptions::default(), None, &events,
+        ).await.unwrap();
+        assert_eq!(picked.turn_config().model, "secondary");
+        assert_eq!(picked.turn_config().api_key, "fallback-key");
     }
 
     #[tokio::test]
@@ -1046,7 +1067,7 @@ mod route_selection_tests {
         ]);
         let (events, _received) = async_channel::unbounded();
         let picked = chain.start_primary(
-            profile.path(), &mut HashSet::new(), primary.clone(), GenerationOptions::default(), &primary, &events,
+            profile.path(), &mut HashSet::new(), primary, GenerationOptions::default(), None, &events,
         ).await.expect("the fallback starts after the route fails");
         assert_eq!(picked.config().model, "secondary");
     }
@@ -1061,7 +1082,7 @@ mod route_selection_tests {
         ]);
         let (events, received) = async_channel::unbounded();
         let error = match chain.start_primary(
-            profile.path(), &mut HashSet::new(), broken, GenerationOptions::default(), &primary, &events,
+            profile.path(), &mut HashSet::new(), broken, GenerationOptions::default(), None, &events,
         ).await {
             Ok(_) => panic!("no route should start"),
             Err(error) => error.to_string(),
