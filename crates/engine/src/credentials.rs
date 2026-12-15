@@ -558,6 +558,10 @@ mod tests {
             cliproxyapi: Some(std::sync::Arc::new(settings)),
         };
         let public = store.save(Some("proxy"), "CLIProxyAPI", &config).unwrap();
+        store.save_cleared("empty-proxy", "Disconnected proxy", &config).unwrap();
+        let cleared = store.config("empty-proxy").unwrap();
+        assert!(cleared.api_key.is_empty());
+        assert!(cleared.cliproxyapi == config.cliproxyapi);
         let public = serde_json::to_string(&public).unwrap();
         let document = fs::read_to_string(dir.path().join("endpoints.json")).unwrap();
         for key in ["management-fixture", "billing-default-fixture", "billing-group-fixture", "proxy-client-fixture"] {
