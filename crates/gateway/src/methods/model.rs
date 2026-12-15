@@ -384,7 +384,9 @@ impl Shared {
                         config: config.clone(),
                     },
                 );
-                if previous.api_key != config.api_key {
+                if previous.api_key != config.api_key
+                    && crate::provider_catalog::is_listed_endpoint(&profile.id, profile.kind)
+                {
                     self.announce_catalog_change();
                 }
                 let mut response =
@@ -508,7 +510,9 @@ impl Shared {
                             config: cleared_config,
                         },
                     );
-                    self.announce_catalog_change();
+                    if crate::provider_catalog::is_listed_endpoint(&profile.id, profile.kind) {
+                        self.announce_catalog_change();
+                    }
                 }
                 (cleared, profile.name.clone())
             }

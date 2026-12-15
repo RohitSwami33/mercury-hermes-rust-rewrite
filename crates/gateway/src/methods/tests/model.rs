@@ -27,6 +27,48 @@ fn saved_key(root: &Path, id: &str) -> String {
 }
 
 #[tokio::test]
+async fn model_catalog_announces_real_visible_key_changes_once() {
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    let dir = tempfile::tempdir().unwrap();
+    seal_marker(dir.path());
+    let store = mercury_engine::credentials::EndpointStore::open(&dir.path().join("providers")).unwrap();
+    store.save(Some("catalog-go"), "Catalog Go", &Config {
+        kind: mercury_engine::ProviderKind::OpenCodeGo,
+        base_url: mercury_engine::OPENCODE_GO.into(),
+        model: "kimi-k3".into(),
+        api_key: "old-go-fixture".into(),
+        ..Default::default()
+    }).unwrap();
+    store.save(Some("unlisted"), "Unlisted", &Config {
+        base_url: "https://api.example.test/v1".into(),
+        model: "fixture".into(),
+        api_key: "old-unlisted-fixture".into(),
+        ..Default::default()
+    }).unwrap();
+    let gateway = Gateway::start(model_gateway_config(dir.path())).await.unwrap();
+    let local = peer(true);
+    let mut changes = gateway.shared.catalog_changed.subscribe();
+    for slug in ["current", "catalog-go", "unlisted"] {
+        let visible = slug != "unlisted";
+        let params = json!({"slug":slug,"api_key":"new-fixture"});
+        gateway.shared.dispatch("model.save_key", &params, &local).await.unwrap();
+        if visible { changes.try_recv().unwrap(); }
+        assert!(matches!(changes.try_recv(), Err(TryRecvError::Empty)));
+
+        gateway.shared.dispatch("model.save_key", &params, &local).await.unwrap();
+        assert!(matches!(changes.try_recv(), Err(TryRecvError::Empty)));
+
+        gateway.shared.dispatch("model.disconnect", &json!({"slug":slug}), &local).await.unwrap();
+        if visible { changes.try_recv().unwrap(); }
+        assert!(matches!(changes.try_recv(), Err(TryRecvError::Empty)));
+        assert!(gateway.shared.dispatch("model.disconnect", &json!({"slug":slug}), &local).await.is_err());
+        assert!(matches!(changes.try_recv(), Err(TryRecvError::Empty)));
+    }
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn model_key_mutations_refuse_a_concurrent_provider_switch() {
     for (method, key) in [
         ("model.save_key", Some("key-for-old-endpoint")),
