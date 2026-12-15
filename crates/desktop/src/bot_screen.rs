@@ -6,6 +6,7 @@
 //!
 //! Input reaches the screen only while this window holds the lease; the thumbnail is never taken
 //! while a person holds it. Screens run on Linux hosts; elsewhere the card says so.
+use crate::i18n::tr;
 use super::{Mercury, Message, Screen, ui};
 use crate::appearance::text;
 use crate::portal_shell::{mono, roles};
@@ -223,12 +224,12 @@ fn read_screen(home: &std::path::Path, viewer: String, slot: &Mutex<Option<rfb::
             }
         }
     };
-    match run() { Ok(()) => "the screen closed".into(), Err(error) => format!("{error:#}") }
+    match run() { Ok(()) => tr("the screen closed").into(), Err(error) => format!("{error:#}") }
 }
 #[cfg(not(unix))]
 fn read_screen(_: &std::path::Path, _: String, _: &Mutex<Option<rfb::Frame>>, _: &async_channel::Sender<Result<(), String>>,
     _: &mpsc::Sender<ScreenWrite>, _: mpsc::Receiver<ScreenWrite>, _: tokio::sync::oneshot::Sender<ScreenSocket>) -> String {
-    "Bot screens run on Linux hosts".into()
+    tr("Bot screens run on Linux hosts").into()
 }
 
 fn key_event(event: iced::Event, _: iced::event::Status, _: iced::window::Id) -> Option<Message> {
@@ -446,13 +447,13 @@ fn unsupported(snapshot: Option<&Snapshot>) -> bool { snapshot.map_or(!bot_deskt
 
 /// The one-line state of the screen (portalWatching / portalYouControl / …).
 fn line(state: &State, status: Option<&Snapshot>) -> &'static str {
-    if unsupported(status) { return "Not available on this host"; }
-    let Some(snapshot) = status else { return "Checking the screen…" };
-    if !snapshot.status.installed { return "Not installed on host"; }
-    if !snapshot.status.running { return "Stopped"; }
-    if snapshot.lease.held_by(&state.viewer) { "Live · you are in control" }
-    else if snapshot.lease.human() { "Live · another viewer in control" }
-    else { "Live · agent in control" }
+    if unsupported(status) { return tr("Not available on this host"); }
+    let Some(snapshot) = status else { return tr("Checking the screen…") };
+    if !snapshot.status.installed { return tr("Not installed on host"); }
+    if !snapshot.status.running { return tr("Stopped"); }
+    if snapshot.lease.held_by(&state.viewer) { tr("Live · you are in control") }
+    else if snapshot.lease.human() { tr("Live · another viewer in control") }
+    else { tr("Live · agent in control") }
 }
 
 fn action_button<'a>(label: &'a str, message: Option<Message>, dark: bool, primary: bool) -> Element<'a, Message> {
@@ -473,21 +474,21 @@ pub(super) fn hero<'a>(app: &'a Mercury, name: &str, home: &std::path::Path) -> 
     let live = snapshot.is_some_and(|s| s.status.running);
     let dot = if live { roles::online(dark) } else { roles::ink(dark, 0.35) };
     let head = row![
-        text("Screen").size(15).font(ui::medium()),
+        text(tr("Screen")).size(15).font(ui::medium()),
         container(Space::new().width(6).height(6)).style(move |_| ui::panel(dot, 3.0, None)),
         text(line(state, snapshot)).size(12).font(mono()).color(roles::ink(dark, 0.6)),
         Space::new().width(Fill),
     ].spacing(8).align_y(Alignment::Center);
     let placeholder = |words: &'static str| -> Element<'a, Message> { container(text(words).size(13).color(roles::ink(dark, 0.55))).center(Fill).into() };
     let picture: Element<'a, Message> = match snapshot {
-        _ if unsupported(snapshot) => placeholder("Bot screens run on Linux gateway hosts"),
-        None => placeholder("Checking the screen…"),
-        Some(s) if !s.status.running => placeholder("Screen is off"),
-        Some(s) if s.lease.human() => placeholder("Hidden while someone has control"),
+        _ if unsupported(snapshot) => placeholder(tr("Bot screens run on Linux gateway hosts")),
+        None => placeholder(tr("Checking the screen…")),
+        Some(s) if !s.status.running => placeholder(tr("Screen is off")),
+        Some(s) if s.lease.human() => placeholder(tr("Hidden while someone has control")),
         Some(s) => match &s.thumbnail {
             Some(handle) => image(handle.clone()).content_fit(iced::ContentFit::Contain).width(Fill).height(Fill).into(),
-            None if state.stale => placeholder("Last seen — screen unreachable"),
-            None => placeholder("Checking the screen…"),
+            None if state.stale => placeholder(tr("Last seen — screen unreachable")),
+            None => placeholder(tr("Checking the screen…")),
         },
     };
     let picture = container(picture).width(Fill).height(Length::Fixed(200.0)).clip(true)
@@ -495,9 +496,9 @@ pub(super) fn hero<'a>(app: &'a Mercury, name: &str, home: &std::path::Path) -> 
     let (name, home) = (name.to_owned(), home.to_path_buf());
     let open = Message::BotScreen(Action::OpenLive(name.clone(), home.clone()));
     let control: Element<'a, Message> = match snapshot {
-        Some(s) if s.status.running => action_button("Open live", Some(open), dark, true),
-        Some(s) if s.status.supported && s.status.installed => action_button("Start", (!state.busy).then(|| Message::BotScreen(Action::Start(name, home))), dark, true),
-        Some(s) if s.status.supported => action_button("Install", Some(open), dark, false),
+        Some(s) if s.status.running => action_button(tr("Open live"), Some(open), dark, true),
+        Some(s) if s.status.supported && s.status.installed => action_button(tr("Start"), (!state.busy).then(|| Message::BotScreen(Action::Start(name, home))), dark, true),
+        Some(s) if s.status.supported => action_button(tr("Install"), Some(open), dark, false),
         _ => Space::new().into(),
     };
     let mut body = column![head, picture, row![Space::new().width(Fill), control]].spacing(12);
@@ -515,38 +516,38 @@ pub(super) fn pane(app: &Mercury) -> Option<Element<'_, Message>> {
     let holding = state.holding(&live.home);
     let other = snapshot.is_some_and(|s| s.lease.human() && !holding);
     let running = snapshot.is_some_and(|s| s.status.running);
-    let who = if holding { "You are in control" } else if other { "Another viewer is in control" } else { "Agent is in control" };
+    let who = if holding { tr("You are in control") } else if other { tr("Another viewer is in control") } else { tr("Agent is in control") };
     let mut head = row![
-        text(format!("{} · Screen", live.name)).size(18).font(ui::medium()),
+        text(crate::tr_format!("{} · Screen", "{} · 屏幕", "{} · 螢幕", live.name)).size(18).font(ui::medium()),
         text(line(state, snapshot)).size(12).font(mono()).color(roles::ink(dark, 0.6)),
         Space::new().width(Fill),
     ].spacing(12).align_y(Alignment::Center);
     if running {
         head = head.push(text(who).size(12).color(if holding { roles::danger(dark) } else { roles::ink(dark, 0.6) }));
-        head = head.push(if holding { action_button("Hand back", Some(act(Action::HandBack(false))), dark, true) }
-            else if other { action_button("Hand back (force)", Some(act(Action::HandBack(true))), dark, false) }
-            else { action_button("Take over", Some(act(Action::TakeOver)), dark, true) });
-        head = head.push(action_button("Stop", (!state.busy).then_some(act(Action::Stop)), dark, false));
+        head = head.push(if holding { action_button(tr("Hand back"), Some(act(Action::HandBack(false))), dark, true) }
+            else if other { action_button(tr("Hand back (force)"), Some(act(Action::HandBack(true))), dark, false) }
+            else { action_button(tr("Take over"), Some(act(Action::TakeOver)), dark, true) });
+        head = head.push(action_button(tr("Stop"), (!state.busy).then_some(act(Action::Stop)), dark, false));
     }
-    head = head.push(action_button("Close", Some(act(Action::CloseLive)), dark, false));
+    head = head.push(action_button(tr("Close"), Some(act(Action::CloseLive)), dark, false));
     let note = |title: &'static str, body: String, extra: Option<Element<'static, Message>>| -> Element<'static, Message> {
         let mut col = column![text(title).size(20).font(crate::appearance::DISPLAY_FONT), text(body).size(14).color(roles::ink(dark, 0.7))].spacing(10).max_width(520).align_x(Alignment::Center);
         if let Some(extra) = extra { col = col.push(extra); }
         container(col).center(Fill).into()
     };
     let body: Element<'_, Message> = match snapshot {
-        _ if unsupported(snapshot) => note("No bot screen on this host", "Bot screens run on Linux gateway hosts. This bot uses the host’s own display.".into(), None),
-        None => note("Connecting to the screen…", String::new(), None),
+        _ if unsupported(snapshot) => note(tr("No bot screen on this host"), tr("Bot screens run on Linux gateway hosts. This bot uses the host’s own display.").into(), None),
+        None => note(tr("Connecting to the screen…"), String::new(), None),
         Some(s) if !s.status.installed => {
-            let command = s.status.install_command.clone().unwrap_or_else(|| "Install TigerVNC (Xvnc) and the Xfce core with this distro's tools.".into());
-            note("Screen packages missing", "The gateway host needs TigerVNC and the Xfce core to give this bot a screen. Run on the host:".into(),
+            let command = s.status.install_command.clone().unwrap_or_else(|| tr("Install TigerVNC (Xvnc) and the Xfce core with this distro's tools.").into());
+            note(tr("Screen packages missing"), tr("The gateway host needs TigerVNC and the Xfce core to give this bot a screen. Run on the host:").into(),
                 Some(container(iced::widget::text(command).size(12).font(mono())).padding(10).style(move |_| ui::panel(roles::ink(dark, 0.06), 6.0, None)).into()))
         }
-        Some(s) if !s.status.running => note("Screen is off", "Start this agent’s desktop to watch what it does and take over when it needs you.".into(),
-            Some(action_button("Start screen", (!state.busy).then(|| act(Action::Start(live.name.clone(), live.home.clone()))), dark, true))),
+        Some(s) if !s.status.running => note(tr("Screen is off"), tr("Start this agent’s desktop to watch what it does and take over when it needs you.").into(),
+            Some(action_button(tr("Start screen"), (!state.busy).then(|| act(Action::Start(live.name.clone(), live.home.clone()))), dark, true))),
         Some(_) => match (&live.lost, &live.frame) {
-            (Some(reason), _) => note("Screen stream ended", reason.clone(), Some(action_button("Reconnect", Some(act(Action::Reconnect)), dark, true))),
-            (None, None) => note("Connecting to the screen…", String::new(), None),
+            (Some(reason), _) => note(tr("Screen stream ended"), reason.clone(), Some(action_button(tr("Reconnect"), Some(act(Action::Reconnect)), dark, true))),
+            (None, None) => note(tr("Connecting to the screen…"), String::new(), None),
             (None, Some((handle, width, height))) => screen(handle.clone(), *width, *height, holding, dark),
         },
     };

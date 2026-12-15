@@ -7,7 +7,7 @@ use super::{
 use crate::{LiveSession, Settings, Shared, authority::ChannelExecution, lock};
 use mercury_engine::{Attachment, CancellationToken};
 use serde_json::Value;
-use std::{io::Read, path::Path, sync::Arc};
+use std::{path::Path, sync::Arc};
 
 pub(super) async fn advance(
     owner: &Arc<Shared>,
@@ -867,14 +867,19 @@ fn attachment_context(
 
 fn outbound_message(scope: &Ingress, session: &Path, text: &str, tools: bool) -> Message {
     let mut message = Message::text("");
+    let mut refused = false;
+    let mut requests = 0;
     for line in text.lines() {
         if let Some(path) = line.trim().strip_prefix("MEDIA:") {
+            requests += 1;
             if tools
                 && scope.capabilities().attachments
-                && message.attachments.len() < 8
+                && requests <= mercury_engine::MAX_ATTACHMENTS
                 && let Some(file) = reply_file(scope, &session.join("workspace"), path.trim())
             {
                 message.attachments.push(file);
+            } else {
+                refused = true;
             }
         } else {
             if !message.text.is_empty() {
@@ -883,29 +888,17 @@ fn outbound_message(scope: &Ingress, session: &Path, text: &str, tools: bool) ->
             message.text.push_str(line);
         }
     }
+    if refused {
+        if !message.text.is_empty() {
+            message.text.push('\n');
+        }
+        message.text.push_str("One or more reply files could not be sent.");
+    }
     message
 }
 
 fn reply_file(scope: &Ingress, workspace: &Path, path: &str) -> Option<AttachmentRef> {
-    const LIMIT: u64 = 4 * 1024 * 1024;
-    let workspace = workspace.canonicalize().ok()?;
-    let file = workspace.join(path).canonicalize().ok()?;
-    if file == workspace
-        || !file.starts_with(&workspace)
-        || !std::fs::metadata(&file).ok()?.is_file()
-    {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    std::fs::File::open(&file)
-        .ok()?
-        .take(LIMIT + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > LIMIT {
-        return None;
-    }
-    let name = file.file_name()?.to_str()?.to_owned();
+    let (name, bytes) = mercury_engine::ChannelAttachments::reply_snapshot(workspace, path)?;
     scope
         .store
         .put_attachment(&scope.connection, name, &bytes)

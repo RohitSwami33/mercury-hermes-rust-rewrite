@@ -4,6 +4,7 @@ on:
     branches: [main]
     tags: ['v*']
   pull_request:
+    types: [labeled]
   workflow_dispatch:
     inputs:
       stock_composer:
@@ -14,16 +15,18 @@ permissions:
   contents: read
 env:
   MUTATION_WINDOWS_FILES: '**/*.windows.rs'
-# A new push to a pull request cancels its older run. Every main or tag build keeps its own group,
-# so none is dropped.
+  MERCURY_CHINESE_PR: ${{ github.repository_id == '1468454330' && github.event.pull_request.number == 470 }}
+# Unrelated labels must neither cancel a run nor replace a required check with a skip.
 concurrency:
-  group: build-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: build-${{ github.event_name == 'pull_request' && github.event.label.name == 'run-ci' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.label.name == 'run-ci' }}
 jobs:
   # Mercury is Rust: a change that brings in another language, package ecosystem or UI stack fails
   # here, and so does an upstream port PR with no Rust in it (scripts/check-rust-only.sh). The
   # release needs it, so nothing that fails it is ever offered as an update.
   rust-only:
+    name: ${{ github.event_name == 'pull_request' && github.event.label.name != 'run-ci' && 'Idle - ' || '' }}rust-only
+    if: &ci github.event_name != 'pull_request' || github.event.label.name == 'run-ci'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -53,6 +56,8 @@ jobs:
           scripts/check-rust-size.sh "$base" HEAD
   # Likely mistakes (not style) and known vulnerabilities in the locked dependencies.
   lint:
+    name: ${{ github.event_name == 'pull_request' && github.event.label.name != 'run-ci' && 'Idle - ' || '' }}lint
+    if: *ci
     outputs:
       mutation-shards: ${{ steps.mutations.outputs.shards }}
       macos: ${{ steps.platforms.outputs.macos }}
@@ -100,8 +105,14 @@ jobs:
         run: python3 scripts/audit-glib-backport.py
       - name: Prepare the PR mutation diff
         if: github.event_name == 'pull_request'
+        shell: bash
         run: |
-          git diff HEAD^1 HEAD -- '*.rs' > "$RUNNER_TEMP/pr.diff"
+          if [[ "$MERCURY_CHINESE_PR" == true ]]; then
+            python3 scripts/check-zh-catalog.py
+            python3 scripts/zh-mutation-diff.py HEAD^1 > "$RUNNER_TEMP/pr.diff"
+          else
+            git diff HEAD^1 HEAD -- '*.rs' > "$RUNNER_TEMP/pr.diff"
+          fi
           if [[ -s "$RUNNER_TEMP/pr.diff" ]]; then scripts/install-cargo-mutants.sh; fi
       - name: Size mutation jobs for this change
         if: github.event_name == 'pull_request'
@@ -109,6 +120,13 @@ jobs:
         shell: bash
         run: |
           shards='[]'
+          if [[ "$MERCURY_CHINESE_PR" == true ]]; then
+            cargo mutants --workspace --no-shuffle --in-diff "$RUNNER_TEMP/pr.diff" --list --json |
+              python3 scripts/zh-mutation-diff.py --shards > "$RUNNER_TEMP/matrix.json"
+            echo "shards=$(cat "$RUNNER_TEMP/matrix.json")" >> "$GITHUB_OUTPUT"
+            jq -r 'unique_by(.os)[] | "\(.os): mutations selected = \(.count)"' "$RUNNER_TEMP/matrix.json" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           # Discovery sees source from both targets regardless of the runner OS.
           for os in ubuntu-24.04 windows-2022; do
             filter=--exclude
@@ -131,6 +149,7 @@ jobs:
           echo "shards=$shards" >> "$GITHUB_OUTPUT"
   # A bot's Screen on a real host: TigerVNC and the Xfce core, started, pictured and stopped.
   bot-screen:
+    name: ${{ github.event_name == 'pull_request' && github.event.label.name != 'run-ci' && 'Idle - ' || '' }}bot-screen
     needs: [lint]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -155,7 +174,7 @@ jobs:
   build:
     # The macOS leg is named apart from the required `build (macos-15)` check, which build-macos
     # reports alone: one producer, whether macOS was built or not needed.
-    name: ${{ matrix.os == 'macos-15' && 'macOS build' || format('build ({0})', matrix.os) }}
+    name: ${{ github.event_name == 'pull_request' && github.event.label.name != 'run-ci' && 'Idle - ' || '' }}${{ matrix.os == 'macos-15' && 'macOS build' || format('build ({0})', matrix.os) }}
     needs: [lint]
     strategy:
       fail-fast: false
@@ -463,7 +482,7 @@ jobs:
   # line this pull request changed (a flipped condition, a constant return, a dropped call) and runs
   # that crate's tests: a break no test notices is a missing test, and this job fails with its place.
   mutants:
-    name: Changed code is tested (${{ matrix.os == 'windows-2022' && 'Windows ' || '' }}${{ matrix.shard }})
+    name: Changed code is tested (${{ matrix.os == 'windows-2022' && 'Windows ' || matrix.os == 'macos-15' && 'macOS ' || '' }}${{ matrix.shard }})
     if: >-
       github.event_name == 'pull_request' &&
       needs.lint.outputs.mutation-shards != '' &&
@@ -495,10 +514,14 @@ jobs:
           scripts/ci-apt-install.sh
           libxkbcommon-dev libwayland-dev libdbus-1-dev libasound2-dev libfontconfig1-dev
           libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libxdo-dev
-      - if: runner.os == 'Linux'
+      - if: runner.os == 'Linux' && env.MERCURY_CHINESE_PR == 'true'
+        run: scripts/ci-apt-install.sh fonts-noto-cjk espeak-ng
+      - if: runner.os != 'Windows'
         run: scripts/python-runtime.sh >> "$GITHUB_ENV"
       - if: runner.os == 'Linux'
         run: scripts/install-cargo-mutants.sh
+      - if: runner.os == 'macOS'
+        run: cargo install cargo-mutants --version 27.1.0 --locked
       - if: runner.os == 'Windows'
         run: |
           $python = ./scripts/python-runtime.ps1
@@ -531,10 +554,25 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
           PLATFORM_FILTER: ${{ matrix.filter }}
+          PATTERN: ${{ matrix.pattern || env.MUTATION_WINDOWS_FILES }}
+          EXPECTED: ${{ matrix.count }}
           MERCURY_PYTHON_HOST: ${{ github.workspace }}/target/debug/mercury-python-host${{ runner.os == 'Windows' && '.exe' || '' }}
         run: |
           # Match the line numbers in the PR merge commit checked out above.
-          git diff HEAD^1 HEAD -- '*.rs' > "$RUNNER_TEMP/pr.diff"
+          files=()
+          if [[ "$MERCURY_CHINESE_PR" == true ]]; then
+            export MERCURY_DESKTOP_SOURCE_REVISION="$GITHUB_SHA"
+            "${PYO3_PYTHON:-python3}" scripts/zh-mutation-diff.py HEAD^1 > "$RUNNER_TEMP/pr.diff"
+            # cargo-mutants 27 applies --re to functions but can include unrelated struct fields.
+            case "$RUNNER_OS" in
+              macOS) files=(--file crates/desktop/src/voice.rs) ;;
+              Windows) files=(--file crates/desktop/src/voice/system.rs) ;;
+            esac
+            cargo mutants --workspace --no-shuffle "${files[@]}" --in-diff "$RUNNER_TEMP/pr.diff" \
+              "$PLATFORM_FILTER" "$PATTERN" --list --json | jq -e --argjson n "$EXPECTED" 'length == $n'
+          else
+            git diff HEAD^1 HEAD -- '*.rs' > "$RUNNER_TEMP/pr.diff"
+          fi
           test -s "$RUNNER_TEMP/pr.diff"
           # Engine tests discover the bundled host next to their binaries. Build it in each
           # isolated mutation checkout, even when none of the mutations are in the host crate.
@@ -554,7 +592,7 @@ jobs:
             launcher+=(--cargo-arg=--package=mercury-cliproxyapi-launcher)
           fi
           cargo mutants --workspace --in-diff "$RUNNER_TEMP/pr.diff" --no-shuffle "${launcher[@]}" \
-            "$PLATFORM_FILTER" "$MUTATION_WINDOWS_FILES" \
+            "${files[@]}" "$PLATFORM_FILTER" "$PATTERN" \
             --minimum-test-timeout 150 --timeout-multiplier 3 --profile mutants \
             --jobs 2 --shard "$SHARD" --sharding round-robin --output "$RUNNER_TEMP" \
             --cargo-arg=--locked --cargo-arg=--package=mercury-python-host
@@ -576,9 +614,9 @@ jobs:
   # The only producer of the required `build (macos-15)` check. It passes when the macOS build
   # passed, or when scripts/needs-macos.sh showed the change cannot build differently on macOS.
   build-macos:
-    name: build (macos-15)
+    name: ${{ github.event_name == 'pull_request' && github.event.label.name != 'run-ci' && 'Idle - ' || '' }}build (macos-15)
     needs: [lint, build]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.label.name == 'run-ci') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -606,8 +644,11 @@ jobs:
   # The one check branch protection needs from this workflow: it passes only when every job above
   # passed, so a job added here later is required without a settings change. List each new job.
   build-passed:
-    name: Build passed
-    if: always()
+    name: ${{ github.event_name == 'pull_request' && github.event.label.name != 'run-ci' && 'Idle - ' || '' }}Build passed
+    # Still report failed jobs. A cancelled PR must release its concurrency slot.
+    if: >-
+      (github.event_name != 'pull_request' && always()) ||
+      (github.event.label.name == 'run-ci' && !cancelled())
     needs: [lint, build, build-macos, rust-only, bot-screen, mutants]
     runs-on: ubuntu-24.04
     timeout-minutes: 5

@@ -656,6 +656,36 @@ async fn projects_archive_and_restore_match_the_stored_state() {
 }
 
 #[tokio::test]
+async fn approval_mode_hint_is_private_to_the_requesting_session_owner() {
+    let root = tempfile::tempdir().unwrap();
+    let gateway = Gateway::start(GatewayConfig::new(root.path(), Config::default())).await.unwrap();
+    let shared = &gateway.shared;
+    let owner = peer(true);
+    let reader = peer(false);
+    let created = shared.dispatch("session.create", &json!({"title":"Policy"}), &owner).await.unwrap();
+    let target = json!({"session_id":created["session_id"]});
+    for (client, editable) in [(&owner, true), (&reader, false)] {
+        let snapshot = shared.dispatch("session.resume", &target, client).await.unwrap();
+        assert_eq!(snapshot["info"]["approval_mode"], "smart");
+        assert_eq!(snapshot["info"]["approval_mode_editable"], editable);
+        let info = shared.dispatch("session.info", &target, client).await.unwrap();
+        assert_eq!(info["approval_mode_editable"], editable);
+    }
+    let change = json!({"key":"approval_mode","value":"manual"});
+    assert!(shared.dispatch("config.set", &change, &reader).await.is_err());
+    shared.dispatch("config.set", &change, &owner).await.unwrap();
+    let session = shared.resolve(&target).await.unwrap();
+    assert!(shared.info(&session).get("approval_mode_editable").is_none());
+    assert_eq!(shared.info(&session)["approval_mode"], "manual");
+    let mut bot = lock(&session.summary).clone();
+    bot.bot = Some("operator".into());
+    let mut info = json!({});
+    approval_hint(&mut info, &owner, &bot, &lock(&session.settings));
+    assert_eq!(info["approval_mode_editable"], false);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn config_get_and_set_roundtrip_settings_keys() {
     let dir = tempfile::tempdir().unwrap();
     let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };

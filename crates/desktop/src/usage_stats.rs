@@ -7,6 +7,7 @@
 //! the machine's OS family and architecture, the app version, and a single `hermes.client.active`
 //! counter for the day. No chats, files, prompts, models or names. The answer and the ID are kept
 //! in this agent's data folder, so each agent answers for itself as upstream's profile-scoped one does.
+use crate::i18n::tr;
 use super::{Mercury, Message, Session};
 use crate::appearance::{DISPLAY_FONT, text};
 use crate::portal_shell::roles;
@@ -74,7 +75,7 @@ fn read_saved(path: &Path) -> Result<Saved, String> {
 }
 
 pub(super) fn change_saved<T>(path: &Path, change: impl FnOnce(&mut Saved) -> T) -> Result<(Saved, T), String> {
-    let folder = path.parent().ok_or("No settings folder was found.")?;
+    let folder = path.parent().ok_or(tr("No settings folder was found."))?;
     std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
     let _lock = super::credential_files::lock(path)?;
     let mut saved = read_saved(path)?;
@@ -97,7 +98,7 @@ pub(super) fn install_id(path: &Path) -> Result<String, String> {
     let (saved, ()) = change_saved(path, |saved| {
         saved.install_id.get_or_insert_with(|| uuid::Uuid::new_v4().to_string());
     })?;
-    saved.install_id.ok_or_else(|| "No install ID was saved.".to_owned())
+    saved.install_id.ok_or_else(|| tr("No install ID was saved.").to_owned())
 }
 
 impl State {
@@ -106,7 +107,7 @@ impl State {
         Self { saved, ..Self::default() }
     }
     fn change<T>(&mut self, change: impl FnOnce(&mut Saved) -> T) -> Result<T, String> {
-        let path = path().ok_or("No settings folder was found.")?;
+        let path = path().ok_or(tr("No settings folder was found."))?;
         let (saved, result) = change_saved(&path, change)?;
         self.saved = saved;
         Ok(result)
@@ -201,7 +202,7 @@ pub(super) async fn send(url: &str, body: &Value) -> Result<(), String> {
 async fn post(path: &Path, id: &str, body: Value, url: &str) -> Result<(), String> {
     let saved = read_saved(path)?;
     if saved.answer != Some(Answer::Shared) || saved.package_id.as_deref() != Some(id) {
-        return Err("Usage sharing settings changed before sending.".into());
+        return Err(tr("Usage sharing settings changed before sending.").into());
     }
     send(url, &body).await
 }
@@ -252,20 +253,20 @@ pub(super) fn dialog(app: &Mercury) -> Option<Element<'_, Message>> {
     let act = Message::UsageStats;
     let brand = crate::shell_art::accent().fill();
     let line = |words: &'static str| text(words).size(14).color(roles::ink(dark, 0.72));
-    let share = button(text("Share stats").size(14).font(medium())).padding([10, 18]).on_press(act(Action::Answer(Answer::Shared)))
+    let share = button(text(tr("Share stats")).size(14).font(medium())).padding([10, 18]).on_press(act(Action::Answer(Answer::Shared)))
         .style(move |_, status| button::Style {
             background: Some(if matches!(status, button::Status::Hovered) { crate::appearance::srgb_mix(brand, Color::WHITE, 0.12) } else { brand }.into()),
             text_color: Color::WHITE, border: Border { radius: 6.0.into(), ..Default::default() }, ..Default::default() });
     let quiet = |label: &'static str, message: Message| button(text(label).size(14).font(medium())).padding([10, 18]).on_press(message)
         .style(move |_, status| button::Style { background: Some(roles::ink(dark, if matches!(status, button::Status::Hovered) { 0.1 } else { 0.06 }).into()),
             text_color: roles::ink(dark, 0.95), border: Border { radius: 6.0.into(), ..Default::default() }, ..Default::default() });
-    let link = button(text("See what’s shared").size(14).color(if dark { crate::appearance::srgb_mix(brand, Color::WHITE, 0.45) } else { brand })).padding(0).on_press(act(Action::OpenDocs)).style(|_, _| button::Style::default());
+    let link = button(text(tr("See what’s shared")).size(14).color(if dark { crate::appearance::srgb_mix(brand, Color::WHITE, 0.45) } else { brand })).padding(0).on_press(act(Action::OpenDocs)).style(|_, _| button::Style::default());
     let body = column![
-        text("Help improve Mercury").size(28).font(DISPLAY_FONT),
-        line("Share usage stats so we can find bugs and see what works. Your chats and files are never shared."),
-        line("Sent once a day with a random ID. Turn it off anytime in Settings."),
+        text(tr("Help improve Mercury")).size(28).font(DISPLAY_FONT),
+        line(tr("Share usage stats so we can find bugs and see what works. Your chats and files are never shared.")),
+        line(tr("Sent once a day with a random ID. Turn it off anytime in Settings.")),
         link,
-        row![Space::new().width(Fill), quiet("No thanks", act(Action::Answer(Answer::Declined))), quiet("Not now", act(Action::Close)), share].spacing(8).align_y(Alignment::Center),
+        row![Space::new().width(Fill), quiet(tr("No thanks"), act(Action::Answer(Answer::Declined))), quiet(tr("Not now"), act(Action::Close)), share].spacing(8).align_y(Alignment::Center),
     ].spacing(14);
     let panel = container(body).padding(28).max_width(460).style(move |_| container::Style {
         background: Some(roles::sidebar(dark).into()), border: Border { radius: 8.0.into(), width: 1.0, color: roles::ink(dark, 0.1) }, ..Default::default() });
