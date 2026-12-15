@@ -211,3 +211,73 @@ fn text_outside_the_bundled_fonts_falls_back_to_system_fonts() {
     // shaping for ASCII, shaping with font fallback for anything else.
     assert_eq!(iced::widget::text::Shaping::default(), iced::widget::text::Shaping::Auto);
 }
+
+#[test]
+fn language_choices_keep_their_own_names_and_localize_system_default() {
+    for (language, system, mode) in [
+        (Language::English, "System default", "System"),
+        (Language::Simplified, "系统默认", "跟随系统"),
+        (Language::Traditional, "系統預設", "跟隨系統"),
+    ] {
+        i18n::activate(Some(language));
+        assert_eq!(InterfaceLanguage(None).to_string(), system);
+        assert_eq!(Mode::System.to_string(), mode);
+        assert_eq!(InterfaceLanguage(Some(Language::English)).to_string(), "English");
+        assert_eq!(InterfaceLanguage(Some(Language::Simplified)).to_string(), "简体中文");
+        assert_eq!(InterfaceLanguage(Some(Language::Traditional)).to_string(), "繁體中文");
+    }
+}
+
+#[test]
+fn regional_fonts_follow_the_ui_language_unless_the_user_chose_a_font() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        use iced::advanced::graphics::text::font_system;
+        // Give the isolated font database both family names even on CI without CJK fonts.
+        // Actual glyph coverage is checked separately with installed fonts.
+        {
+            let mut system = font_system().write().unwrap();
+            let db = system.raw().db_mut();
+            db.load_font_data(UI_FONT_FILES[0].to_vec());
+            let face = db.faces().next().unwrap().clone();
+            for name in ["Microsoft YaHei UI", "Microsoft JhengHei UI"] {
+                let mut alias = face.clone();
+                alias.families[0].0 = name.to_owned();
+                db.push_face_info(alias);
+            }
+        }
+        let mut state = State::default();
+        for (language, expected) in [
+            (Language::Simplified, Font::with_name("Microsoft YaHei UI")),
+            (Language::Traditional, Font::with_name("Microsoft JhengHei UI")),
+            (Language::English, UI_FONT),
+        ] {
+            state.preferences.language = InterfaceLanguage(Some(language));
+            state.preferences.font_family.clear();
+            state.activate();
+            assert_eq!(font(), expected);
+            state.preferences.font_family = "monospace".into();
+            state.activate();
+            assert_eq!(font(), Font::MONOSPACE);
+        }
+    });
+}
+
+#[test]
+fn installed_chinese_ui_fonts_shape_both_scripts_without_missing_glyphs() {
+    use crate::i18n::Language;
+    use iced::advanced::graphics::text::{cosmic_text::{Attrs, Buffer, Family, Metrics, Shaping}, font_system};
+
+    assert_eq!(chinese_font(Language::English), None);
+    for (language, sample) in [(Language::Simplified, "简体中文，设置。"), (Language::Traditional, "繁體中文，設定。")] {
+        // CI hosts without an installed regional font still use Iced's regular fallback.
+        let Some(font) = chinese_font(language) else { continue };
+        let iced::font::Family::Name(name) = font.family else { panic!("expected a named family") };
+        let mut system = font_system().write().unwrap();
+        let fonts = system.raw();
+        let mut buffer = Buffer::new(fonts, Metrics::new(14., 20.));
+        buffer.set_text(fonts, sample, &Attrs::new().family(Family::Name(name)), Shaping::Advanced, None);
+        buffer.shape_until_scroll(fonts, false);
+        let glyphs: Vec<_> = buffer.layout_runs().flat_map(|run| run.glyphs).collect();
+        assert!(!glyphs.is_empty() && glyphs.iter().all(|glyph| glyph.glyph_id != 0), "{name}: {sample}");
+    }
+}

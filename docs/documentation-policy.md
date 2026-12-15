@@ -13,7 +13,7 @@ Mercury uses the shared [application profile](../.standards/docs/profiles.md) wi
 ## Own the current answer
 
 - Keep product and build entry points in the root README, gateway and library reference beside the owning crates, and cross-crate workflows under [docs](INDEX.md).
-- For a guide, start with the task, give exact commands or UI labels, show a successful outcome and link to the owning reference. [First chat](first-chat.md) uses that structure directly and is exempt from the reference-page section template.
+- For a guide, start with the task, give exact commands or UI labels, show a successful outcome and link to the owning reference. The first chat guides in [English](first-chat.md), [Simplified Chinese](first-chat.zh-CN.md) and [Traditional Chinese](first-chat.zh-TW.md) use that structure directly and are exempt from the reference-page section template.
 - Give architecture decisions, limitations, planned work and past evidence clear labels. Route common change intents in the [maintainer map](maintainer-map.md). Update [verification](verification.md) when responsibility or a protected contract changes.
 - Map production paths in [docs-standard.json](../docs-standard.json). Use focused change-impact rules for durable contracts and the checks protecting them.
 - List new pages in the index. Add links from guides or references where readers would need the new page. [Demon Docs](../demon-docs.toml) checks section anchors and flags pages without incoming links in the docs folder.
