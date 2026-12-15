@@ -214,6 +214,62 @@ fn native_command(peer: &Peer) -> Result<(), RpcError> {
     }
 }
 
+/// Project an executed command result onto the stock dispatch directive
+/// union. Built-ins execute through Mercury's own slash paths, which answer
+/// display text as `exec` output; a plugin result keeps its output under the
+/// `plugin` type. Only fields the directive carries are emitted, and a result
+/// with no honest directive is a typed error, never a fabricated `exec`.
+/// The `send`/`prefill`/`alias`/`skill` shapes pass through when a producer
+/// emits them, but no current Mercury path does: there is no quick-command,
+/// bundle, or interactive-skill substrate behind this gateway.
+fn dispatch_directive(plugin: bool, result: Value) -> RpcResult {
+    let unsupported = |detail: &str| {
+        RpcError::new(4018, "unsupported_dispatch_result", detail.to_owned())
+    };
+    let text = |key: &str| result[key].as_str().map(str::to_owned);
+    let keep = |out: &mut serde_json::Map<String, Value>, key: &str| {
+        if let Some(value) = text(key) { out.insert(key.into(), json!(value)); }
+    };
+    match result["type"].as_str() {
+        Some("exec" | "plugin") => {
+            let output = text("output").ok_or_else(|| unsupported("command produced exec output without text"))?;
+            Ok(json!({"type": if plugin { "plugin" } else { "exec" }, "output": output}))
+        }
+        Some("send") => {
+            let message = text("message").ok_or_else(|| unsupported("command produced a send directive without a message"))?;
+            let mut out = serde_json::Map::new();
+            out.insert("type".into(), json!("send"));
+            out.insert("message".into(), json!(message));
+            keep(&mut out, "notice");
+            keep(&mut out, "display");
+            Ok(Value::Object(out))
+        }
+        Some("prefill") => {
+            let message = text("message").ok_or_else(|| unsupported("command produced a prefill directive without a message"))?;
+            let mut out = serde_json::Map::new();
+            out.insert("type".into(), json!("prefill"));
+            out.insert("message".into(), json!(message));
+            keep(&mut out, "notice");
+            Ok(Value::Object(out))
+        }
+        Some("alias") => {
+            let target = text("target").ok_or_else(|| unsupported("command produced an alias directive without a target"))?;
+            Ok(json!({"type": "alias", "target": target}))
+        }
+        Some("skill") => {
+            let name = text("name").ok_or_else(|| unsupported("command produced a skill directive without a name"))?;
+            let mut out = serde_json::Map::new();
+            out.insert("type".into(), json!("skill"));
+            out.insert("name".into(), json!(name));
+            keep(&mut out, "message");
+            keep(&mut out, "notice");
+            keep(&mut out, "display");
+            Ok(Value::Object(out))
+        }
+        other => Err(unsupported(&format!("command produced an unsupported dispatch result: {}", other.unwrap_or("missing")))),
+    }
+}
+
 fn local_chat(session: &LiveSession) -> Result<(), RpcError> {
     if lock(&session.summary).archived {
         return Err(RpcError::new(
@@ -461,6 +517,48 @@ impl Shared {
                 "command must contain a slash command name",
             )),
         }
+    }
+
+    /// Stock `command.dispatch`: run the named slash command through the same
+    /// execution paths as `slash.exec` (aliases fold to their definition in
+    /// `parse`, exactly as the stock resolver folds them) and answer one
+    /// structured directive. Quick-command, bundle, and interactive-skill
+    /// stages have no Mercury substrate, so those directive types are never
+    /// fabricated; retired, reserved, and malformed names keep the typed
+    /// errors `slash.exec` already returns.
+    pub(super) async fn command_dispatch(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
+        native_command(peer)?;
+        let name = required_string(params, "name")?;
+        let arg = optional_string(params, "arg")?.unwrap_or_default();
+        let line = if arg.is_empty() {
+            format!("/{}", name.trim_start_matches('/'))
+        } else {
+            format!("/{} {}", name.trim_start_matches('/'), arg)
+        };
+        // The execution match mirrors slash_exec branch for branch (kept
+        // inline rather than shared: an extra async layer here overflowed
+        // the websocket busy/approval test's stack in debug builds).
+        let (plugin, result) = match parse(&line) {
+            Parsed::Builtin { definition, args } => {
+                (false, self.execute_native(definition, args, params, peer).await?)
+            }
+            Parsed::Retired { name } => return Err(retired_command(&name)),
+            Parsed::Reserved { name } => return Err(unknown_command(&format!("/{name}"))),
+            Parsed::Plugin { name, args } => {
+                if !peer.local_native {
+                    return Err(private_command());
+                }
+                let session = self.command_chat(params, peer).await?;
+                local_chat(&session)?;
+                (true, self.execute_plugin(&name, args, session).await?)
+            }
+            Parsed::Invalid => {
+                return Err(RpcError::invalid(
+                    "command must contain a slash command name",
+                ))
+            }
+        };
+        dispatch_directive(plugin, result)
     }
 
     async fn execute_native(
@@ -988,6 +1086,211 @@ def register(host):
             .await
             .is_err()
         );
+        assert_eq!(model_requests.load(Ordering::SeqCst), 0);
+        gateway.shutdown().await.unwrap();
+        model.abort();
+    }
+
+    #[test]
+    fn dispatch_directive_projects_only_stock_fields() {
+        // `exec` strips the extra result payload slash.exec carries.
+        let exec = dispatch_directive(false, json!({"type":"exec","output":"hi","result":{"x":1}})).unwrap();
+        assert_eq!(exec, json!({"type":"exec","output":"hi"}));
+        // Plugin output keeps its text under the plugin type.
+        let plugin = dispatch_directive(true, json!({"type":"exec","output":"hi"})).unwrap();
+        assert_eq!(plugin, json!({"type":"plugin","output":"hi"}));
+        // A send producer would keep only directive fields.
+        let send = dispatch_directive(false, json!({"type":"send","message":"m","notice":"n","display":"d","output":"drop"})).unwrap();
+        assert_eq!(send, json!({"type":"send","message":"m","notice":"n","display":"d"}));
+        // No honest directive: typed error, never a fabricated exec.
+        for result in [json!({"output":"hi"}), json!({"type":"exec"}), json!({"type":"mystery","output":"hi"}), json!({"type":"send"})] {
+            let err = dispatch_directive(false, result).unwrap_err();
+            assert_eq!(err.code, 4018);
+            assert_eq!(err.data["reason"], "unsupported_dispatch_result");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn command_dispatch_executes_builtins_and_refuses_unknown_kinds() {
+        let home = TempDir::new().unwrap();
+        let config = Config {
+            kind: Default::default(),
+            commandcode_env_zdr: None,
+            cliproxyapi: None,
+            base_url: "http://127.0.0.1:1/v1".into(),
+            model: "fixture-model".into(),
+            api_key: String::new(),
+        };
+        let gateway = Gateway::start(GatewayConfig::new(home.path(), config))
+            .await
+            .unwrap();
+        let peer = local_peer();
+        let shared = &gateway.shared;
+
+        // A profile-scoped built-in answers a bare exec directive: contract
+        // fields only, with no slash.exec result payload beside them.
+        let version = rpc(shared, &peer, "command.dispatch", json!({"name": "version"}))
+            .await
+            .unwrap();
+        assert_eq!(version["type"], "exec");
+        assert!(version["output"].as_str().unwrap().starts_with("Mercury gateway"));
+        assert_eq!(version.as_object().unwrap().len(), 2);
+        // Aliases fold to the same definition, as the stock resolver folds them.
+        let alias = rpc(shared, &peer, "command.dispatch", json!({"name": "/v"}))
+            .await
+            .unwrap();
+        assert_eq!(alias, version);
+        // Help with a topic is a display-only exec over the same catalog.
+        let help = rpc(shared, &peer, "command.dispatch", json!({"name": "help", "arg": "version"}))
+            .await
+            .unwrap();
+        assert_eq!(help["type"], "exec");
+        assert!(help["output"].as_str().unwrap().contains("Show the gateway version"));
+
+        // Unknown kinds stay typed errors with the slash.exec codes.
+        let help_missing = rpc(shared, &peer, "command.dispatch", json!({"name": "help", "arg": "no-such-command"}))
+            .await
+            .unwrap_err();
+        assert_eq!(help_missing.code, 4004);
+        assert_eq!(help_missing.data["reason"], "unknown_command");
+        assert!(rpc(shared, &peer, "command.dispatch", json!({})).await.is_err());
+        let empty = rpc(shared, &peer, "command.dispatch", json!({"name": ""})).await.unwrap_err();
+        assert!(empty.message.contains("slash command name"), "{}", empty.message);
+        let retired = rpc(shared, &peer, "command.dispatch", json!({"name": "heartbeat"})).await.unwrap_err();
+        assert_eq!(retired.code, 4004);
+        assert_eq!(retired.data["reason"], "command_retired");
+        let reserved = rpc(shared, &peer, "command.dispatch", json!({"name": "codex-runtime"})).await.unwrap_err();
+        assert_eq!(reserved.code, 4004);
+        assert_eq!(reserved.data["reason"], "unknown_command");
+
+        // An unknown plugin name needs an attached local chat first, then the
+        // plugin lookup refuses it by name.
+        assert!(rpc(shared, &peer, "command.dispatch", json!({"name": "no-such-plugin-command"})).await.is_err());
+        let created = rpc(shared, &peer, "session.create", json!({"source": "gui"})).await.unwrap();
+        let session_id = created["session_id"].as_str().or_else(|| created["stored_session_id"].as_str()).unwrap().to_owned();
+        let unknown = rpc(shared, &peer, "command.dispatch", json!({"name": "no-such-plugin-command", "session_id": session_id}))
+            .await
+            .unwrap_err();
+        assert_eq!(unknown.code, 4004);
+        assert_eq!(unknown.data["reason"], "unknown_command");
+
+        // Non-canonical peers never reach execution.
+        let mut remote = local_peer();
+        remote.canonical = false;
+        assert!(rpc(shared, &remote, "command.dispatch", json!({"name": "version"})).await.is_err());
+
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn command_queue_worker_outlives_nested_dispatch() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let allow_reply = release.clone();
+        let app = Router::new().route("/v1/chat/completions", post(move || {
+            let allow_reply = allow_reply.clone();
+            async move {
+                allow_reply.notified().await;
+                let chunk = json!({"choices":[{"index":0,"delta":{"content":"Queue survived"},"finish_reason":"stop"}]});
+                ([("content-type", "text/event-stream")], format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+            }
+        }));
+        let model = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let home = TempDir::new().unwrap();
+        let config = Config {
+            base_url: format!("http://{address}/v1"),
+            model: "fixture".into(),
+            api_key: "fixture".into(),
+            ..Default::default()
+        };
+        let gateway = Gateway::start(GatewayConfig::new(home.path(), config)).await.unwrap();
+        let peer = local_peer();
+        let shared = &gateway.shared;
+        let created = rpc(shared, &peer, "session.create", json!({"source":"gui"})).await.unwrap();
+        let sid = created["session_id"].as_str().unwrap();
+        rpc(shared, &peer, "session.resume", json!({"session_id":sid})).await.unwrap();
+        let result = rpc(shared, &peer, "command.dispatch",
+            json!({"session_id":sid,"name":"queue","arg":"Finish this","submission_id":"slash-queue"}),
+        ).await.unwrap();
+        assert_eq!(result["type"], "exec");
+        release.notify_one();
+
+        let session = shared.session(sid).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if crate::lock(&session.view).authority.receipts.iter().any(|receipt| receipt.status == "terminal") {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.expect("queued work must settle after dispatch returns");
+        {
+            let view = crate::lock(&session.view);
+            assert_eq!(view.authority.receipts[0].outcome.as_deref(), Some("complete"));
+        }
+        drop(session);
+        gateway.shutdown().await.unwrap();
+        model.abort();
+    }
+
+    #[tokio::test]
+    async fn command_dispatch_runs_plugin_command_as_plugin_directive() {
+        if mercury_engine::plugins::python_host().is_none() {
+            return;
+        }
+        let home = TempDir::new().unwrap();
+        let plugin_dir = home.path().join("plugins/fixture-dispatch");
+        fs::create_dir_all(&plugin_dir).unwrap();
+        fs::write(plugin_dir.join("plugin.yaml"), "name: fixture-dispatch\nversion: 0.0.1\n").unwrap();
+        fs::write(
+            plugin_dir.join("__init__.py"),
+            r#"
+import json
+
+def execute(args, *, source=None, session_id=None, session_key=None, platform=None):
+    return json.dumps({"args": args, "session_id": session_id})
+
+def register(host):
+    host.register_command("fixture-dispatch-greet", execute, description="Dispatch fixture", args_hint="<text>", argument_mode="mixed")
+"#,
+        )
+        .unwrap();
+        crate::install_python_fixture(home.path(), mercury_engine::plugins::Installed {
+            name: "fixture-dispatch".into(), title: "Fixture Dispatch".into(), version: "0.0.1".into(),
+            enabled: true, servers: vec!["python".into()], ..Default::default()
+        });
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let model_address = listener.local_addr().unwrap();
+        let model_requests = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route("/v1/chat/completions", post(model_request))
+            .with_state(model_requests.clone());
+        let model = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let config = Config {
+            kind: Default::default(),
+            commandcode_env_zdr: None,
+            cliproxyapi: None,
+            base_url: format!("http://{model_address}/v1"),
+            model: "fixture-model".into(),
+            api_key: "fixture-secret".into(),
+        };
+        let gateway = Gateway::start(GatewayConfig::new(home.path(), config)).await.unwrap();
+        let peer = local_peer();
+        let created = rpc(&gateway.shared, &peer, "session.create", json!({"source": "gui"})).await.unwrap();
+        let session_id = created["session_id"].as_str().or_else(|| created["stored_session_id"].as_str()).unwrap().to_owned();
+        let dispatched = rpc(
+            &gateway.shared,
+            &peer,
+            "command.dispatch",
+            json!({"name": "fixture-dispatch-greet", "arg": "hello world", "session_id": session_id}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dispatched["type"], "plugin");
+        let callback: Value = serde_json::from_str(dispatched["output"].as_str().unwrap()).unwrap();
+        assert_eq!(callback["args"], "hello world");
+        assert_eq!(callback["session_id"], session_id);
         assert_eq!(model_requests.load(Ordering::SeqCst), 0);
         gateway.shutdown().await.unwrap();
         model.abort();

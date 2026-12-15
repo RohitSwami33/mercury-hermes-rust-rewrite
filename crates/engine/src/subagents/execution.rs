@@ -90,6 +90,10 @@ async fn run(
         !background || (!parent.unattended && crate::hosted_effects::expires_at_ms().is_none()),
         "Background delegation requires an attended native conversation"
     );
+    ensure!(
+        !parent.controls.is_paused(),
+        "Delegation spawning is paused; clear the pause before spawning new children"
+    );
     use ring::rand::{SecureRandom, SystemRandom};
     let mut random = [0; 16];
     SystemRandom::new()
@@ -364,6 +368,34 @@ mod tests {
         drop(completion);
         assert!(tokens[1].is_cancelled());
         assert_eq!(controls.list(Some("second"))[0].status, "interrupted");
+    }
+
+    #[tokio::test]
+    async fn a_paused_spawn_is_refused_but_status_still_answers() {
+        let profile = tempfile::tempdir().unwrap();
+        let parent = parent(profile.path(), Default::default());
+        parent.controls.set_paused(true);
+        let (events, _rx) = async_channel::unbounded();
+        let refused = delegate(
+            json!({"tasks":[{"goal":"Should not run"}]}),
+            parent.clone(),
+            events.clone(),
+            CancellationToken::new(),
+        )
+        .await;
+        assert!(
+            refused["error"].as_str().unwrap().contains("paused"),
+            "{refused}"
+        );
+        assert!(parent.controls.list(None).is_empty());
+        let status = delegate(
+            json!({"action":"status"}),
+            parent,
+            events,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(status["results"], json!([]));
     }
 
     #[tokio::test]

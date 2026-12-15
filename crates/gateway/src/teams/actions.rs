@@ -56,8 +56,8 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
     use Target::*;
 
     let operation = match method {
-        "ping" | "gateway.ping" | "i18n.languages" => on(Public, &[]),
-        "rpc.discover" | "runtime.describe" | "gateway.capabilities" | "client.capabilities" => {
+        "ping" | "gateway.ping" | "i18n.languages" | "i18n.catalog" => on(Public, &[]),
+        "rpc.discover" | "runtime.describe" | "gateway.capabilities" | "client.capabilities" | "client.hello" => {
             on(Admission, &[])
         }
         "session.create" => on(SessionCreate, &["create_session", "view_session"]),
@@ -85,6 +85,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "session.close" | "session.detach" => on(Session, &["view_session"]),
         "prompt.submit" => on(Session, &["use_session"]),
         "prompt.background" => on(Session, &["use_session"]),
+        "prompt.btw" => on(Session, &["view_session", "use_session"]),
         "prompt.cancel" => on(Session, &["cancel_turn"]),
         "session.interrupt" => on(Session, &["interrupt_turn"]),
         "prompt.replace_queued" => on(Session, &["edit_queued_input"]),
@@ -94,7 +95,11 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "clarify.respond" => on(Session, &["clarify_turn"]),
         "session.control" => on(Session, &["control_session"]),
         "prompt.resolve_unknown" => on(Session, &["resolve_unknown_turn"]),
-        "prompt.resume_parked" => on(Session, &["resume_parked_turn"]),
+        // Cross-session by bare request id, with no session to scope it to:
+        // owner-only, like the other unscoped profile effects. A member who
+        // missed a prompt frame answers through the session-scoped verbs.
+        "request.answer" => on(UnscopedProfile, &[]),
+        "prompt.resume_parked" | "prompt.resume_queue" => on(Session, &["resume_parked_turn"]),
         "session.title" => on(Session, &["rename_session"]),
         "session.cwd.set" => on(Session, &["set_session_cwd"]),
         "session.mutate" => match params["operation"].as_str() {
@@ -115,6 +120,9 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "catalog.archive_inactive" => on(BulkSessions, &["archive_session"]),
         "session.prune" => on(BulkSessions, &["delete_session"]),
         "session.archive" => on(Session, &["archive_session"]),
+        "session.undo" => on(Session, &["rewind_session"]),
+        "terminal.resize" if params["cols"].is_null() => on(Session, &["view_session"]),
+        "terminal.resize" => on(Session, &["control_session"]),
         "catalog.session.delete" | "session.delete" => on(Session, &["delete_session"]),
         "session.compress" => on(Session, &["compress_session"]),
         "session.rewind.preview" => on(UnscopedProfile, &[]),
@@ -148,14 +156,23 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "groups.create" => on(Profile, &["create_group"]),
         "groups.update" => on(Group, &["edit_group"]),
         "groups.delete" => on(Group, &["delete_group"]),
+        "groups.capabilities" => on(Admission, &[]),
         "catalog.bot.delete" => on(Bot, &["delete_bot"]),
         "approval.pending" | "approval.received" => on(Session, &["view_approvals"]),
         "approval.respond" => on(Session, &["respond_to_approval"]),
         "file.attach" => on(Session, &["attach_files"]),
+        "image.attach_bytes" | "image.detach" => on(Session, &["attach_files"]),
         "complete.path" => on(Workspace, &["browse_workspace_paths"]),
         "shell.exec" => on(Workspace, &["run_shell"]),
         "process.list" => on(Session, &["list_processes"]),
-        "delegation.list" | "delegation.cancel" => on(UnscopedProfile, &[]),
+        "subagent.list" => on(Session, &["view_session"]),
+        "subagent.tail" => on(Session, &["view_session"]),
+        "subagent.steer" => on(Session, &["steer_turn"]),
+        "subagent.interrupt" => on(Session, &["interrupt_turn"]),
+        "subagent.roster" => on(Profile, &["view_profile"]),
+        "delegation.list" | "delegation.cancel" | "delegation.status" | "delegation.pause" => {
+            on(UnscopedProfile, &[])
+        }
         "process.stop" => on(Session, &["stop_process"]),
         "process.kill" => on(Session, &["kill_process"]),
         "rollback.list" => on(Session, &["view_snapshots"]),
@@ -215,13 +232,28 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         | "bot_relay.outbox.drain"
         | "bot_relay.reply"
         | "bot_relay.roster.sync"
-        | "bot_relay.settle" => on(UnscopedProfile, &[]),
+        | "bot_relay.settle"
+        // `image.attach` names a file on the gateway host: local-native
+        // only (the handler refuses non-local-native peers again); the
+        // bytes and detach variants above stage through the session
+        // like `file.attach`.
+        | "image.attach"
+        | "worker.adopt"
+        | "worker.persist"
+        | "worker.register" => on(UnscopedProfile, &[]),
         "insights.get" | "usage.bars" => on(Profile, &["view_gateway_diagnostics"]),
         "setup.status" => on(Profile, &["view_setup"]),
         "verification.status" => on(Profile, &["view_setup"]),
+        // Read-only workspace sniffing for a caller-named cwd, like
+        // verification.status's bare-cwd read: profile discover scope.
+        "project.facts" => on(Profile, &["view_setup"]),
         "setup.runtime_check" => on(Profile, &["check_runtime"]),
-        "system.battery" => on(Profile, &["view_system_status"]),
-        "commands.catalog" | "command.resolve" | "command.complete" | "complete.slash" => {
+        "system.battery" | "machine.facts" => on(Profile, &["view_system_status"]),
+        // command.dispatch shares command.resolve's classification, but it
+        // executes: the handler keeps every underlying gate (private access,
+        // session attachment, local-chat scope), and dispatch stays off
+        // member_profile_read, so members neither discover nor call it.
+        "commands.catalog" | "command.resolve" | "command.dispatch" | "command.complete" | "complete.slash" => {
             on(Profile, &["discover_commands"])
         }
         "tools.list" | "tools.show" | "toolsets.list" => on(Profile, &["discover_tools"]),
@@ -373,6 +405,12 @@ mod tests {
                 .actions,
             &["rewind_session"]
         );
+        let undo = classify("session.undo", &json!({"session_id":"session-1"})).unwrap();
+        assert_eq!(undo.target, Target::Session);
+        assert_eq!(undo.actions, &["rewind_session"]);
+        let catalog = classify("i18n.catalog", &json!({"lang":"en"})).unwrap();
+        assert_eq!(catalog.target, Target::Public);
+        assert!(catalog.actions.is_empty());
         assert_eq!(
             classify("cron.manage", &json!({"action":"list"}))
                 .unwrap()
@@ -446,13 +484,57 @@ mod tests {
         let steer_queued = classify("prompt.steer_queued", &json!({"session_id":"s", "admission_id":"a"})).unwrap();
         assert_eq!(steer_queued.target, Target::Session);
         assert_eq!(steer_queued.actions, &["steer_turn"]);
+        let capabilities = classify("groups.capabilities", &json!({})).unwrap();
+        assert_eq!(capabilities.target, Target::Admission);
+        assert!(capabilities.actions.is_empty());
+        for method in [
+            "groups.send",
+            "groups.state",
+            "groups.context",
+            "groups.log",
+            "groups.stop",
+            "groups.continue",
+            "groups.retry",
+            "groups.rename",
+            "groups.disband",
+            "groups.approve",
+            "groups.promote",
+            "groups.demote",
+            "groups.discard",
+        ] {
+            assert_eq!(
+                classify(method, &json!({"room_id":"g"})),
+                Err(ClassificationError::UnknownMethod),
+                "{method}"
+            );
+        }
+
+        let btw = classify("prompt.btw", &json!({"session_id":"s", "text":"aside"})).unwrap();
+        assert_eq!(btw.target, Target::Session);
+        assert_eq!(btw.actions, &["view_session", "use_session"]);
         let session_diff = classify("rollback.session_diff", &json!({"session_id":"s"})).unwrap();
         assert_eq!(session_diff.target, Target::Session);
         assert_eq!(session_diff.actions, &["view_session"]);
+        // Only local owners may read image paths on the host.
+        for method in ["image.attach_bytes", "image.detach"] {
+            let classified = classify(method, &json!({"session_id": "s"})).unwrap();
+            assert_eq!(classified.target, Target::Session, "{method}");
+            assert_eq!(classified.actions, &["attach_files"], "{method}");
+        }
+        let by_path = classify("image.attach", &json!({"session_id": "s", "path": "/tmp/x.png"})).unwrap();
+        assert_eq!(by_path.target, Target::UnscopedProfile);
+        assert!(by_path.actions.is_empty());
         assert_eq!(
             classify("unknown.operation", &json!({})),
             Err(ClassificationError::UnknownMethod)
         );
+        let machine = classify("machine.facts", &json!({})).unwrap();
+        assert_eq!(machine.target, Target::Profile);
+        assert_eq!(machine.actions, &["view_system_status"]);
+        let project = classify("project.facts", &json!({"cwd": "/tmp/x"})).unwrap();
+        assert_eq!(project.target, Target::Profile);
+        assert_eq!(project.actions, &["view_setup"]);
+
     }
 
     #[test]
