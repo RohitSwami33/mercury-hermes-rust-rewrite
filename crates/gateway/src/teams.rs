@@ -1450,7 +1450,11 @@ mod tests {
                             definition: RoleDefinition {
                                 name: "Participate".into(),
                                 tier: 0,
-                                permissions: [Permission::Access, Permission::Host(HostAction::new("mercury.rename_session").unwrap())].into(),
+                                permissions: [
+                                    Permission::Access,
+                                    Permission::Host(HostAction::new("mercury.rename_session").unwrap()),
+                                    Permission::Host(HostAction::new("mercury.archive_session").unwrap()),
+                                ].into(),
                                 scopes: [site_scope, docs_scope].into(),
                             },
                         },
@@ -1493,6 +1497,24 @@ mod tests {
             "the refused move leaves the chat's own settings untouched"
         );
 
+        // A branch can leave its parent's project. Hiding the parent still
+        // needs permission to affect that descendant in the other scope.
+        let lineage = library.create_session(Some(&site_project.id), Some("Lineage")).unwrap();
+        let mut history = mercury_engine::History::default();
+        history.turns.push(mercury_engine::Turn {
+            message_times: vec![], context: String::new(), attachments: vec![],
+            prompt: "Fixture prompt".into(), model: "fixture".into(), entries: vec![],
+            status: mercury_engine::Status::Complete,
+        });
+        mercury_engine::restore_conversation(&lineage.directory, serde_json::to_value(&history).unwrap()).unwrap();
+        let branch = library.branch_session_keyed(&lineage.id, None, None, None).unwrap();
+        library.move_session(&branch.id, Some(&docs_project.id)).unwrap();
+        let hide = json!({"session_id":lineage.id,"hidden":true});
+        let refused = shared.dispatch("session.set_hidden", &hide, &peer).await.unwrap_err();
+        assert_eq!(refused.code, 4403);
+        assert!(!library.session(&lineage.id).unwrap().hidden);
+        assert!(!library.session(&branch.id).unwrap().hidden);
+
         // Granting the destination scope allows the move, and the workspace follows it.
         catalog
             .apply(
@@ -1504,6 +1526,9 @@ mod tests {
                 },
             )
             .unwrap();
+        shared.dispatch("session.set_hidden", &hide, &peer).await.unwrap();
+        assert!(library.session(&lineage.id).unwrap().hidden);
+        assert!(library.session(&branch.id).unwrap().hidden);
         let moved = shared.dispatch("catalog.session.move", &json!({"session_id":id,"project_id":docs_project.id}), &peer).await.unwrap();
         assert_eq!(moved["session"]["project_id"], json!(docs_project.id));
         assert_eq!(
