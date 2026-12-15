@@ -748,13 +748,16 @@ async fn disabling_the_plugin_prevents_reuse_after_reopening() {
         &mut manual, f.provider.config().clone(), f.root.path(), &f.session,
     ).await.unwrap());
     assert_eq!(manual.active_summary().unwrap().text, "Inline fallback");
+    // The 4,200-byte first turn spans two 4,000-byte manual requests.
+    assert_eq!(f.count(), 3);
     let mut auto = f.history();
     auto.turns.push(Turn { status: Status::Running, ..turn("More") });
     assert!(compress(
         &mut auto, 3, &f.provider, 3000, f.settings().redact_secrets, &f.session, None,
     ).await.unwrap());
     assert_eq!(auto.active_summary().unwrap().text, "Inline fallback");
-    assert_eq!(f.count(), 3);
+    // Automatic compression fits the same turn in one 6,000-byte request.
+    assert_eq!(f.count(), 4);
     assert_eq!(usage::read(&f.session).unwrap().len(), 1);
 }
 
