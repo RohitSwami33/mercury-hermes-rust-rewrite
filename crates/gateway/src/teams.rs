@@ -1115,7 +1115,7 @@ mod tests {
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 216);
+        assert_eq!(methods.len(), 217);
         assert!(!member_profile_read("profiles.configure"));
         assert!(member_profile_read("subagent.roster"));
         for method in ["subagent.list", "subagent.tail", "subagent.steer", "subagent.interrupt"] {

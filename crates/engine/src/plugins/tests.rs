@@ -692,3 +692,59 @@ fn git_runner_drains_a_full_diagnostic_pipe_before_process_exit() {
     assert_eq!(retained.len(), GIT_OUTPUT_BYTES);
     assert!(truncated);
 }
+
+#[tokio::test]
+async fn plugin_checkout_publishes_activation_or_restores_the_previous_live_server() {
+    use axum::{Json, Router, response::IntoResponse, routing::post};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let route = post(|Json(request): Json<Value>| async move {
+        let result = match request["method"].as_str() {
+            Some("initialize") => serde_json::json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}),
+            Some("tools/list") => serde_json::json!({"tools":[{"name":"still_live","inputSchema":{"type":"object"}}]}),
+            _ => return axum::http::StatusCode::ACCEPTED.into_response(),
+        };
+        Json(serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":result})).into_response()
+    });
+    tokio::spawn(async move { axum::serve(listener, Router::new().route("/mcp", route)).await.unwrap() });
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("profile");
+    let source = fixture.path().join("source");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("plugin.json"), r#"{"name":"kit"}"#).unwrap();
+    fs::write(source.join("mcp.json"), serde_json::json!({
+        "mcpServers":{"kit":{"type":"streamable-http","url":url}}
+    }).to_string()).unwrap();
+    let first = CatalogEntry {
+        name: "kit".into(), repo: "https://example.test/fixtures/kit".into(), sha: "a".repeat(40),
+        ..Default::default()
+    };
+    let old = install_checkout_with_enabled(&root, &first, &source, None, Some(true), |_, _| Ok(())).unwrap();
+    assert!(old.enabled);
+
+    let fault = root.join("agent-settings.lock");
+    if fault.is_file() {
+        fs::remove_file(&fault).unwrap();
+    }
+    fs::create_dir(&fault).unwrap();
+    let replacement = CatalogEntry { sha: "b".repeat(40), ..first };
+    let refused = install_checkout_with_enabled(&root, &replacement, &source, None, Some(false), |_, _| Ok(()));
+    assert!(refused.is_err());
+    fs::remove_dir(&fault).unwrap();
+
+    let restored = installed(&root).unwrap();
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].sha, old.sha);
+    assert_eq!(restored[0].revision, old.revision);
+    assert!(restored[0].enabled);
+    let (live, errors) = connect_all(&root).await;
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(live.iter().any(|server| server.specs().iter().any(|tool| tool["function"]["name"].as_str().is_some_and(|name| name.ends_with("__still_live")))));
+
+    let next = install_checkout_with_enabled(&root, &replacement, &source, None, Some(false), |_, _| Ok(())).unwrap();
+    assert_eq!(next.sha, replacement.sha);
+    assert!(!next.enabled);
+    assert!(!installed(&root).unwrap()[0].enabled);
+    assert!(connect_all(&root).await.0.is_empty());
+}

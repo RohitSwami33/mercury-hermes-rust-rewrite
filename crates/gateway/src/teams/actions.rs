@@ -41,14 +41,12 @@ pub enum ClassificationError {
     UnknownAction,
 }
 
-/// The string a field names, Unicode-trimmed the way handlers trim it
-/// (`str::trim`). The dispatch write-gate and this classifier must read
-/// the field through the same normalization as the handler, or a
-/// whitespace-padded write slips past the gate/classifier as an unknown
-/// read while the handler still executes it as the write. Test-only in
-/// this slice (the payload-split classifiers that call it land with
-/// their verbs); the helper pins the shared normalization contract.
-#[cfg(test)]
+/// The string an `action` field names, Unicode-trimmed the way the
+/// `plugins.manage` handler trims it (`str::trim`). The dispatch
+/// write-gate and this classifier must read the action through the same
+/// normalization as the handler, or a whitespace-padded write action
+/// (`" toggle "`) slips past the gate/classifier as an unknown read
+/// while the handler still executes it as the write.
 pub(crate) fn trimmed_action<'a>(params: &'a Value, field: &str) -> Option<&'a str> {
     params.get(field)?.as_str().map(str::trim)
 }
@@ -261,6 +259,19 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "tools.list" | "tools.show" | "toolsets.list" => on(Profile, &["discover_tools"]),
         "tools.configure" => on(Profile, &["configure_tools"]),
         "plugins.list" | "plugins.catalog.lookup" => on(Profile, &["discover_plugins"]),
+        "plugins.manage" => match params.get("action") {
+            None | Some(Value::Null) => on(Profile, &["discover_plugins"]),
+            Some(action) => match action.as_str().map(str::trim) {
+                Some("" | "list" | "inspect" | "onboarding" | "presence") => {
+                    on(Profile, &["discover_plugins"])
+                }
+                Some(
+                    "toggle" | "install" | "install_desktop" | "remove_desktop" | "update"
+                    | "remove" | "settings" | "update_all" | "auto_update",
+                ) => on(Profile, &["manage_plugins"]),
+                _ => return Err(UnknownAction),
+            },
+        },
         "mcp.servers.list" => on(Profile, &["discover_mcp_servers"]),
         "memory.providers" => on(Profile, &["discover_memory_providers"]),
         "reload.env" => on(Profile, &["reload_env"]),
@@ -343,6 +354,36 @@ pub fn stock_adapter_operation(operation: &str) -> Result<Operation, Classificat
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn plugins_manage_reads_discover_and_writes_manage() {
+        for params in [json!({}), json!({"action":null}), json!({"action":"list"}), json!({"action":"inspect"})] {
+            let classified = classify("plugins.manage", &params).unwrap();
+            assert_eq!(classified.target, Target::Profile, "{params}");
+            assert_eq!(classified.actions, &["discover_plugins"], "{params}");
+        }
+        for action in ["toggle", "install", "install_desktop", "remove_desktop", "update", "remove", "settings", "update_all", "auto_update"] {
+            let classified = classify("plugins.manage", &json!({"action":action})).unwrap();
+            assert_eq!(classified.target, Target::Profile, "{action}");
+            assert_eq!(classified.actions, &["manage_plugins"], "{action}");
+        }
+        for action in [" toggle ", "\tsettings\n", " update_all "] {
+            let classified = classify("plugins.manage", &json!({"action":action})).unwrap();
+            assert_eq!(classified.actions, &["manage_plugins"], "{action:?}");
+        }
+        for action in [" list ", " inspect ", "  "] {
+            let classified = classify("plugins.manage", &json!({"action":action})).unwrap();
+            assert_eq!(classified.actions, &["discover_plugins"], "{action:?}");
+        }
+        assert_eq!(
+            classify("plugins.manage", &json!({"action":"explode"})),
+            Err(ClassificationError::UnknownAction)
+        );
+        assert_eq!(
+            classify("plugins.manage", &json!({"action":false})),
+            Err(ClassificationError::UnknownAction)
+        );
+    }
 
     #[test]
     fn mutations_require_every_supplied_effect() {

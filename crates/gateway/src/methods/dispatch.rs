@@ -342,12 +342,16 @@ impl Shared {
         // Writes need the private local client, like `cron.manage` changes. Upstream
         // `cron.status` and the observatory form of `cron.recover` only read admitted
         // work, so they stay open to any canonical peer; the boot scan settles runs.
-        // `image.attach` names a host file (like the `pdf.attach` path
-        // variant in b11): it joins `changes` here so a non-local-native
-        // peer is refused at the dispatch gate, trimmed the same way in
-        // the Teams classifier and handler. The bytes/detach/drop verbs
-        // stage through the session like `file.attach` and stay open.
+        let plugins_manage_action = crate::teams::actions::trimmed_action(params, "action")
+            .filter(|action| !action.is_empty())
+            .unwrap_or("list");
         let changes = (method == "cron.manage" && params["action"].as_str().is_some_and(|action| action != "list"))
+            || (method == "plugins.manage"
+                && matches!(
+                    plugins_manage_action,
+                    "toggle" | "install" | "install_desktop" | "remove_desktop" | "update" | "remove"
+                        | "settings" | "update_all" | "auto_update"
+                ))
             || matches!(method, "cron.submit" | "cron.cancel" | "image.attach")
             || (method == "cron.recover"
                 && params.get("job_id").is_none_or(|value| value.is_null())
@@ -881,6 +885,7 @@ impl Shared {
                     .flat_map(|(plugin, _)| plugin.servers.iter()).filter(|kind| *kind != "python").collect::<Vec<_>>()}))
             }
             "plugins.catalog.lookup" => self.rpc_plugins_catalog_lookup(params).await,
+            "plugins.manage" => self.rpc_plugins_manage(params).await,
             "mcp.servers.list" => {
                 let mut servers = Vec::new();
                 let root = library.root().to_owned();

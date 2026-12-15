@@ -2,10 +2,11 @@ use super::*;
 
 mod btw;
 mod client_hello;
-mod plugins_catalog;
 mod external_routine;
 mod groups;
 mod images;
+mod plugins_catalog;
+mod plugins_manage;
 mod profile;
 mod request_answer;
 mod resume_queue;

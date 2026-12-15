@@ -53,6 +53,7 @@ pub(super) const METHODS: &[&str] = &[
     "onboarding.state",
     "plugins.catalog.lookup",
     "plugins.list",
+    "plugins.manage",
     "profiles.configure",
     "profiles.create",
     "profiles.describe",
@@ -1338,10 +1339,11 @@ fn unlink_profile_assets(dir: &Path, asset: &str) -> Result<usize> {
 mod btw;
 mod delegation;
 mod dispatch;
-mod plugins_catalog;
 mod external_routine;
 mod images;
 mod native_cron;
+mod plugins_catalog;
+mod plugins_manage;
 mod session_undo;
 mod small_verbs;
 mod terminal;

@@ -249,10 +249,16 @@ pub struct ReviewedCatalogPlugin {
 
 impl ReviewedCatalogPlugin {
     pub fn install(&self, root: &Path) -> Result<Installed> {
+        self.install_with_enabled(root, None)
+    }
+
+    /// Publish the checkout and requested activation in one installation.
+    /// When omitted, keep the previous activation or enable a new plugin.
+    pub fn install_with_enabled(&self, root: &Path, enabled: Option<bool>) -> Result<Installed> {
         let home = root.canonicalize().context("The plugin profile no longer exists")?;
         ensure!(home == self.profile, "This plugin was reviewed for a different profile");
         let _profiles = lock_profile_plugin_install(&home)?;
-        install_checkout(&home, &self.entry, self.checkout.path(), None, install_python_dependencies)
+        install_checkout_with_enabled(&home, &self.entry, self.checkout.path(), None, enabled, install_python_dependencies)
     }
 }
 
@@ -426,6 +432,17 @@ fn install_checkout(
     expected: Option<&PluginSource>,
     install_dependencies: impl FnOnce(&Path, &[String]) -> Result<()>,
 ) -> Result<Installed> {
+    install_checkout_with_enabled(root, entry, source, expected, None, install_dependencies)
+}
+
+fn install_checkout_with_enabled(
+    root: &Path,
+    entry: &CatalogEntry,
+    source: &Path,
+    expected: Option<&PluginSource>,
+    requested_enabled: Option<bool>,
+    install_dependencies: impl FnOnce(&Path, &[String]) -> Result<()>,
+) -> Result<Installed> {
     ensure!(valid_name(&entry.name), "That plugin name is not valid");
     let pin = PluginSource::from_catalog(entry)?;
     let policy = PluginPolicy::read(root)?;
@@ -464,7 +481,7 @@ fn install_checkout(
     check_update_source(&previous, &entry.name, &provenance.source, expected)?;
     let old = previous.iter().find(|plugin| plugin.name == entry.name);
     let revision = old.map_or(0, |plugin| plugin.revision).saturating_add(1);
-    let enabled = old.is_none_or(|plugin| plugin.enabled);
+    let enabled = requested_enabled.unwrap_or_else(|| old.is_none_or(|plugin| plugin.enabled));
     let record = Installed {
         name: entry.name.clone(),
         title: if entry.title.is_empty() { package.name.clone() } else { entry.title.clone() },
@@ -497,7 +514,8 @@ fn install_checkout(
             let mut next = previous.clone();
             next.retain(|plugin| plugin.name != entry.name);
             next.push(record.clone());
-            crate::skill_catalog::publish_plugin_documents(root, &prefix, docs, || {
+            let reenabled = enabled && old.is_some_and(|plugin| !plugin.enabled);
+            crate::skill_catalog::publish_plugin_documents(root, &prefix, docs, reenabled, || {
                 if old.is_some() {
                     crate::settings::ProfileSettings::invalidate_plugin_memory(root, &entry.name)?;
                 }
