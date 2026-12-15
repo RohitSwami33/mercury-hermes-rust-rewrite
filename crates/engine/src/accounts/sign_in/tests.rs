@@ -223,11 +223,24 @@ async fn status_requires_provider_confirmation_in_the_selected_profile() {
     assert!(matches!(outcome(&mut start(root.path()).await).await, Outcome::SignedIn(_)));
     assert!(cli_connected(root.path(), &account).await);
     assert!(!cli_connected(other.path(), &account).await);
+    assert!(!cli_disconnect(other.path(), &account).await);
+    assert!(!login_dir(other.path(), PROVIDER).exists());
+    assert!(checked_dir(root.path(), "../other", true).is_err());
     assert!(cli_disconnect(root.path(), &account).await);
     assert!(!cli_connected(root.path(), &account).await);
     let device = provider("openai-codex").unwrap();
     assert!(!cli_connected(root.path(), device).await);
     assert!(!cli_disconnect(root.path(), device).await);
+}
+
+#[cfg(unix)]
+#[test]
+fn login_directory_cannot_be_redirected_to_another_profile() {
+    let root = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(other.path(), root.path().join("cli-logins")).unwrap();
+    assert!(checked_dir(root.path(), PROVIDER, true).is_err());
+    assert!(!other.path().join(PROVIDER).exists());
 }
 
 #[test]

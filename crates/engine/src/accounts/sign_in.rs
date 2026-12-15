@@ -14,6 +14,29 @@ use tokio::process::{Child, ChildStdin, Command};
 /// Where a CLI keeps one login for this profile: the same directory on every attempt and retry.
 fn login_dir(root: &Path, id: &str) -> PathBuf { root.join("cli-logins").join(id) }
 
+// A restored profile must not redirect sign-in or sign-out to another profile.
+fn checked_dir(root: &Path, id: &str, create: bool) -> std::io::Result<PathBuf> {
+    use std::io::{Error, ErrorKind};
+    if Path::new(id).file_name() != Some(id.as_ref()) {
+        return Err(Error::new(ErrorKind::InvalidInput, "Invalid provider name"));
+    }
+    let dir = login_dir(root, id);
+    let mut expected = root.canonicalize()?;
+    for name in ["cli-logins", id] {
+        expected.push(name);
+        if create {
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            builder.recursive(true).create(&expected)?;
+        }
+        if expected.canonicalize()? != expected {
+            return Err(Error::new(ErrorKind::InvalidInput, "Sign-in directory points outside this profile"));
+        }
+    }
+    Ok(dir)
+}
+
 /// The environment a sign-in keeps: enough to find and run the CLI, and nothing that carries a
 /// credential. `HOME`/`USERPROFILE` are replaced by the login directory in [`SignIn::start`].
 const INHERITED: &[&str] = &[
@@ -48,12 +71,14 @@ async fn succeeds(login: Login, args: &[&str], dir: &Path) -> bool {
 
 pub async fn cli_connected(root: &Path, account: &Provider) -> bool {
     let Some(login) = account.login else { return false };
-    succeeds(login, login.status, &login_dir(root, account.id)).await
+    let Ok(dir) = checked_dir(root, account.id, false) else { return false };
+    succeeds(login, login.status, &dir).await
 }
 
 pub async fn cli_disconnect(root: &Path, account: &Provider) -> bool {
     let Some(login) = account.login else { return false };
-    succeeds(login, login.logout, &login_dir(root, account.id)).await
+    let Ok(dir) = checked_dir(root, account.id, false) else { return false };
+    succeeds(login, login.logout, &dir).await
 }
 
 /// Why a sign-in could not start.
@@ -136,8 +161,7 @@ impl SignIn {
     }
 
     async fn start_spec(root: &Path, id: &'static str, login: Login) -> Result<Self, Start> {
-        let dir = login_dir(root, id);
-        std::fs::create_dir_all(&dir).map_err(|error| Start::Failed(error.to_string()))?;
+        let dir = checked_dir(root, id, true).map_err(|error| Start::Failed(error.to_string()))?;
         let mut command = command(login, login.args, &dir);
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = match command.spawn() {

@@ -8,7 +8,7 @@ use iced::{Alignment, Color, Element, Fill, Task, futures::{Stream, stream}, wid
 use std::path::{Path, PathBuf};
 
 #[derive(Clone)]
-pub(super) struct Code(pub(super) String);
+pub(crate) struct Code(pub(super) String);
 
 impl std::fmt::Debug for Code {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -20,7 +20,7 @@ impl std::fmt::Debug for Code {
 pub(super) enum Phase { Starting, Running, Failed }
 
 #[derive(Debug, Clone)]
-pub(super) enum Progress {
+pub(crate) enum Progress {
     Started,
     Event(accounts::Event),
     Notice(String),
