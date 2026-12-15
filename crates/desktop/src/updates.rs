@@ -1,6 +1,7 @@
 //! Settings › About › Updates. Mercury looks for a newer release when asked, or, if that was turned
 //! on, at startup and every few hours while it runs. It downloads when asked. Nothing is installed
 //! by itself.
+use crate::i18n::tr;
 use super::{Mercury, Message, Session};
 use iced::Task;
 use serde::{Deserialize, Serialize};
@@ -152,14 +153,14 @@ fn client() -> reqwest::Result<reqwest::Client> {
 
 async fn check() -> Result<Option<Update>, String> {
     let response = client().map_err(|e| e.to_string())?.get(LIST).header("accept", "application/vnd.github+json").send().await
-        .map_err(|_| "Could not reach GitHub to look for updates.".to_owned())?;
+        .map_err(|_| tr("Could not reach GitHub to look for updates.").to_owned())?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
     if !response.status().is_success() {
-        return Err(format!("GitHub answered {} when asked for updates.", response.status()));
+        return Err(crate::tr_format!("GitHub answered {} when asked for updates.", "检查更新时 GitHub 返回了 {}。", "檢查更新時 GitHub 傳回了 {}。", response.status()));
     }
-    let releases: Vec<Release> = response.json().await.map_err(|_| "The release information could not be read.".to_owned())?;
+    let releases: Vec<Release> = response.json().await.map_err(|_| tr("The release information could not be read.").to_owned())?;
     Ok(newest(releases).and_then(|release| newer(release, &current(), asset_name().unwrap_or_default())))
 }
 
@@ -170,27 +171,27 @@ fn newest(releases: Vec<Release>) -> Option<Release> {
 
 /// Where downloaded updates are saved: the person's Downloads folder, else their home folder.
 fn downloads() -> Result<PathBuf, String> {
-    let dirs = directories::UserDirs::new().ok_or("No Downloads folder was found.")?;
+    let dirs = directories::UserDirs::new().ok_or(tr("No Downloads folder was found."))?;
     Ok(dirs.download_dir().unwrap_or_else(|| dirs.home_dir()).to_path_buf())
 }
 
 async fn download(update: Update, folder: PathBuf) -> Result<PathBuf, String> {
     let mut response = client().map_err(|e| e.to_string())?.get(&update.url).send().await.and_then(reqwest::Response::error_for_status)
-        .map_err(|_| "The update could not be downloaded.".to_owned())?;
+        .map_err(|_| tr("The update could not be downloaded.").to_owned())?;
     let mut file = tempfile::NamedTempFile::new_in(&folder).map_err(|e| e.to_string())?;
     let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
     let mut size = 0;
-    while let Some(chunk) = response.chunk().await.map_err(|_| "The download was interrupted.".to_owned())? {
+    while let Some(chunk) = response.chunk().await.map_err(|_| tr("The download was interrupted.").to_owned())? {
         size += chunk.len() as u64;
         if size > MAX_DOWNLOAD {
-            return Err("The download is larger than expected.".into());
+            return Err(tr("The download is larger than expected.").into());
         }
         hash.update(&chunk);
         file.write_all(&chunk).map_err(|e| e.to_string())?;
     }
     let found: String = hash.finish().as_ref().iter().map(|byte| format!("{byte:02x}")).collect();
     if found != update.sha256 {
-        return Err("The download does not match the published checksum, so it was discarded.".into());
+        return Err(tr("The download does not match the published checksum, so it was discarded.").into());
     }
     let target = folder.join(format!("{}-{}", update.version, update.name));
     file.persist(&target).map_err(|e| e.error.to_string())?;
@@ -238,7 +239,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             state.busy = false;
             match result {
                 Ok(Some(update)) => {
-                    let text = format!("Mercury {} is available.", update.version);
+                    let text = crate::tr_format!("Mercury {} is available.", "Mercury {} 已发布。", "Mercury {} 已發佈。", update.version);
                     // A periodic look that finds the same release again says nothing new.
                     let fresh = state.update.as_ref().is_none_or(|known| known.version != update.version);
                     if !state.update.as_ref().is_some_and(|known| known.same_download(&update)) {
@@ -246,12 +247,12 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
                     }
                     state.note = Some(text.clone());
                     state.update = Some(update);
-                    if !asked && fresh { app.note(format!("{text} See Settings › About.")); }
+                    if !asked && fresh { app.note(crate::tr_format!("{text} See Settings › About.", "{text} 请查看设置 › 关于。", "{text} 請查看設定 › 關於。")); }
                 }
                 Ok(None) => {
                     state.update = None;
                     state.saved = None;
-                    if asked { state.note = Some("You have the latest release.".into()); }
+                    if asked { state.note = Some(tr("You have the latest release.").into()); }
                 }
                 Err(error) if asked => state.note = Some(error),
                 _ => {}
@@ -262,7 +263,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             if found.url.is_empty() {
                 return Task::done(Message::Link(found.page));
             }
-            (state.busy, state.note) = (true, Some("Downloading…".into()));
+            (state.busy, state.note) = (true, Some(tr("Downloading…").into()));
             let folder = match downloads() { Ok(folder) => folder, Err(error) => { (state.busy, state.note) = (false, Some(error)); return Task::none(); } };
             let selected = found.clone();
             return Task::perform(download(found, folder), move |result| Message::Updates(Action::Downloaded(selected.clone(), result)));
@@ -274,7 +275,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             state.busy = false;
             match result {
                 Ok(path) => {
-                    state.note = Some(format!("Saved and verified: {}.", path.display()));
+                    state.note = Some(crate::tr_format!("Saved and verified: {}.", "已保存并验证：{}。", "已儲存並驗證：{}。", path.display()));
                     state.saved = Some(path);
                 }
                 Err(error) => state.note = Some(error),
@@ -283,19 +284,19 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         Action::Install if !state.busy => {
             let Some(path) = state.saved.clone() else { return Task::none() };
             if app.running || !app.approvals.is_empty() {
-                state.note = Some("Wait for the current response, or stop it, before installing.".into());
+                state.note = Some(tr("Wait for the current response, or stop it, before installing.").into());
                 return Task::none();
             }
             return match open_installer(&path) {
                 Ok(true) => iced::exit(),
                 Ok(false) => Task::none(),
-                Err(error) => { state.note = Some(format!("Could not open {}: {error}", path.display())); Task::none() }
+                Err(error) => { state.note = Some(crate::tr_format!("Could not open {}: {error}", "无法打开 {}：{error}", "無法開啟 {}：{error}", path.display())); Task::none() }
             };
         }
         Action::AtStartup(on) => {
             state.at_startup = on;
-            let saved = path().ok_or("No data folder".to_owned()).and_then(|path| {
-                let folder = path.parent().ok_or("No data folder")?;
+            let saved = path().ok_or(tr("No data folder").to_owned()).and_then(|path| {
+                let folder = path.parent().ok_or(tr("No data folder"))?;
                 std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
                 let file = tempfile::NamedTempFile::new_in(folder).map_err(|e| e.to_string())?;
                 serde_json::to_writer(file.as_file(), &Preferences { at_startup: on }).map_err(|e| e.to_string())?;

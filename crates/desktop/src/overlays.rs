@@ -5,6 +5,7 @@
 //! - **Desktop pet**: the hatchling egg (components/pet/pet-egg-sheet.png) in
 //!   its own window, reacting to the agent — bouncing while it works, a bubble
 //!   when it needs you or finishes. Drag it anywhere; click to bring Mercury up.
+use crate::i18n::tr;
 use super::{Mercury, Message, ui};
 use crate::appearance::text;
 use iced::{Alignment, Color, Element, Fill, Point, Size, Subscription, Task, widget::{column, container, image, mouse_area}, window};
@@ -35,10 +36,10 @@ fn frames() -> Vec<image::Handle> {
 
 /// What the pet is doing, from the agent's live state.
 pub(super) fn mood(app: &Mercury) -> (&'static str, Option<&'static str>) {
-    if !app.approvals.is_empty() { return ("waiting", Some("I need your OK")); }
-    if app.running { return ("run", Some("Working on it…")); }
-    if app.overlays.celebrate_until.is_some_and(|t| t > std::time::Instant::now()) { return ("jump", Some("Done!")); }
-    if app.history.turns.last().is_some_and(|t| matches!(t.status, mercury_engine::Status::Failed(_))) { return ("failed", Some("That didn't work")); }
+    if !app.approvals.is_empty() { return ("waiting", Some(tr("I need your OK"))); }
+    if app.running { return ("run", Some(tr("Working on it…"))); }
+    if app.overlays.celebrate_until.is_some_and(|t| t > std::time::Instant::now()) { return ("jump", Some(tr("Done!"))); }
+    if app.history.turns.last().is_some_and(|t| matches!(t.status, mercury_engine::Status::Failed(_))) { return ("failed", Some(tr("That didn't work"))); }
     ("idle", None)
 }
 
@@ -128,7 +129,7 @@ pub(super) fn pet_view(app: &Mercury) -> Element<'_, Message> {
 pub(super) fn wake_view(app: &Mercury) -> Element<'_, Message> {
     let capturing = app.voice.recording;
     let glow = Color::from_rgba8(124, 58, 237, if capturing { 0.85 } else { 0.55 });
-    container(container(text(if capturing { "Listening" } else { "Mercury" }).size(12).color(Color::WHITE)).center(Fill)
+    container(container(text(if capturing { tr("Listening") } else { "Mercury" }).size(12).color(Color::WHITE)).center(Fill)
         .style(move |_| container::Style { background: Some(glow.into()), border: iced::Border { radius: 999.0.into(), width: 1.0, color: Color::from_rgba8(216, 180, 254, 0.82) }, ..Default::default() }))
         .padding(4).width(Fill).height(Fill).into()
 }

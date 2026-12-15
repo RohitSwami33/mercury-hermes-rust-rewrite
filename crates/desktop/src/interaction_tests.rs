@@ -1837,7 +1837,7 @@ fn scrolling_back_to_the_bottom_reanchors_once() {
 fn a_finished_reply_is_read_while_the_wake_listener_holds_the_microphone() {
     isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();
-        app.voice.voices = vec![voice::Voice { id: "v".into(), name: "Fixture".into() }];
+        app.voice.voices = vec![voice::Voice { id: "v".into(), name: "Fixture".into(), locale: String::new() }];
         let reads = |app: &mut Mercury, edit: &dyn Fn(&mut voice::State)| {
             let voice = &mut app.voice;
             (voice.preferences.auto_read, voice.conversation, voice.recording, voice.authorizing, voice.finishing, voice.wake_listening) =

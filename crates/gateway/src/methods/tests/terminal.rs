@@ -8,11 +8,14 @@ async fn terminal_resize_records_the_client_width_on_the_session() {
     let local = peer(true);
     let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &local).await;
 
-    // Classification: a session-effect verb on the view permission, like
-    // `session.save`.
+    // Reading is independent of permission to persist a client setting.
     let operation = crate::teams::actions::classify("terminal.resize", &json!({"session_id":"s"})).unwrap();
     assert_eq!(operation.target, crate::teams::actions::Target::Session);
     assert_eq!(operation.actions, &["view_session"]);
+    let write = crate::teams::actions::classify("terminal.resize", &json!({"session_id":"s","cols":120})).unwrap();
+    assert_eq!(write.target, crate::teams::actions::Target::Session);
+    assert_eq!(write.actions, &["control_session"]);
+    assert!(!crate::static_methods().any(|name| name == "browser.manage"));
 
     // Shape probes fail on params, never -32601 (the method is registered).
     let probe = call("terminal.resize", json!({})).await.unwrap_err();

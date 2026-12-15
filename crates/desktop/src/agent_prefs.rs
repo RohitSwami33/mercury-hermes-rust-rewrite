@@ -3,6 +3,7 @@
 //! sealed providers store), the same ones its window reads when it starts. Upstream edits them
 //! through the agent's backend; here no other agent's process is needed, as the files are local.
 //! This window's own model, voice and keys are never touched.
+use crate::i18n::tr;
 use super::{Message, Preferences, credential_files, settings, ui, voice};
 use crate::appearance::text;
 use mercury_engine::{Config, credentials::{EndpointProfile, EndpointStore}, portal};
@@ -88,13 +89,13 @@ impl State {
             self.model_draft.clone_from(&saved.model);
             self.model = saved;
         });
-        self.done(result, "Model saved.");
+        self.done(result, tr("Model saved."));
     }
 
     fn save_voice(&mut self, edit: impl FnOnce(&mut voice::Preferences)) {
         let result = credential_files::update_json(&self.root.join("voice-settings.json"), edit)
             .map(|saved| self.voice = saved);
-        self.done(result, "Voice saved.");
+        self.done(result, tr("Voice saved."));
     }
     fn done(&mut self, result: Result<(), String>, note: &str) {
         (self.note, self.error) = match result { Ok(()) => (Some(note.into()), None), Err(error) => (None, Some(error)) };
@@ -116,7 +117,7 @@ pub(super) fn update(state: &mut State, action: Action) {
         Action::ModelId(value) => state.model_draft = value,
         Action::SaveModel => {
             let id = state.model_draft.trim();
-            if id.is_empty() { state.error = Some("Enter a model ID.".into()); return; }
+            if id.is_empty() { state.error = Some(tr("Enter a model ID.").into()); return; }
             let id = id.to_owned();
             state.save_model(|saved| saved.model = id);
         }
@@ -133,7 +134,7 @@ pub(super) fn update(state: &mut State, action: Action) {
             let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: form.base_url.trim().into(), model: form.model.trim().into(), api_key: form.key.trim().into() };
             let saved = state.store().and_then(|store| store.save(None, form.name.trim(), &config).map_err(|e| format!("{e:#}")));
             match saved {
-                Ok(endpoint) => { state.note = Some(format!("{} saved.", endpoint.name)); state.error = None; state.reload_endpoints(); }
+                Ok(endpoint) => { state.note = Some(crate::tr_format!("{} saved.", "已保存 {}。", "已儲存 {}。", endpoint.name)); state.error = None; state.reload_endpoints(); }
                 // Keep what was typed, except the key, so a fix is one field away.
                 Err(error) => { state.error = Some(error); state.form = Form { key: String::new(), ..form }; }
             }
@@ -142,7 +143,7 @@ pub(super) fn update(state: &mut State, action: Action) {
             match state.store().and_then(|store| store.remove(&id).map_err(|e| format!("{e:#}"))) {
                 Ok(()) => {
                     state.reload_endpoints();
-                    state.note = Some("Endpoint removed.".into());
+                    state.note = Some(tr("Endpoint removed.").into());
                     // An agent left pointing at a removed endpoint goes back to Nous Portal.
                     let path = state.root.join("desktop-preferences.json");
                     if let Some(saved) = read::<Preferences>(&path) && saved.endpoint.as_deref() == Some(id.as_str()) {
@@ -179,16 +180,16 @@ pub(super) fn model_view(state: &State, dark: bool) -> Element<'_, Message> {
             .style(move |_, s| button::Style { background: Some(roles::ink(dark, if chosen { 0.08 } else if matches!(s, button::Status::Hovered) { 0.05 } else { 0.0 }).into()),
                 text_color: roles::ink(dark, 0.95), border: iced::Border { radius: 4.0.into(), ..Default::default() }, ..Default::default() }).into()
     };
-    let mut routes = column![choice("Nous Portal".into(), "Signed in through Nous; billed to its account".into(), state.model.endpoint.is_none() && portal::is_portal(&state.model.base_url), Action::Route(None))].spacing(4);
+    let mut routes = column![choice("Nous Portal".into(), tr("Signed in through Nous; billed to its account").into(), state.model.endpoint.is_none() && portal::is_portal(&state.model.base_url), Action::Route(None))].spacing(4);
     for endpoint in &state.endpoints {
-        routes = routes.push(choice(endpoint.name.clone(), format!("{} · {}", ui::short(&endpoint.base_url, 48), if endpoint.has_key { "key saved" } else { "no key" }),
+        routes = routes.push(choice(endpoint.name.clone(), format!("{} · {}", ui::short(&endpoint.base_url, 48), if endpoint.has_key { tr("key saved") } else { tr("no key") }),
             state.model.endpoint.as_deref() == Some(endpoint.id.as_str()), Action::Route(Some(endpoint.id.clone()))));
     }
-    let model_row = row![field("Model ID", &state.model_draft, Action::ModelId).on_submit(act(Action::SaveModel)).width(Fill),
-        button(text("Save").size(12)).padding([7, 14]).on_press(act(Action::SaveModel))].spacing(8).align_y(Alignment::Center);
+    let model_row = row![field(tr("Model ID"), &state.model_draft, Action::ModelId).on_submit(act(Action::SaveModel)).width(Fill),
+        button(text(tr("Save")).size(12)).padding([7, 14]).on_press(act(Action::SaveModel))].spacing(8).align_y(Alignment::Center);
     let mut body = column![
-        settings::card(vec![settings::card_row_stacked("Provider", "Where this agent's chats are sent.", routes.into(), dark)], dark),
-        settings::card(vec![settings::card_row_stacked("Model", "The model ID it asks that provider for.", model_row.into(), dark)], dark),
+        settings::card(vec![settings::card_row_stacked(tr("Provider"), tr("Where this agent's chats are sent."), routes.into(), dark)], dark),
+        settings::card(vec![settings::card_row_stacked(tr("Model"), tr("The model ID it asks that provider for."), model_row.into(), dark)], dark),
     ].spacing(16);
     if let Some(line) = status(state, dark) { body = body.push(line); }
     scrollable(body).height(Fill).into()
@@ -198,10 +199,10 @@ pub(super) fn voice_view(state: &State, dark: bool) -> Element<'_, Message> {
     let speed = row![slider(0.5..=2.0, state.voice.speed, |v| act(Action::Speed(v))).step(0.1_f32).width(160), text(format!("{:.1}×", state.voice.speed)).size(12)]
         .spacing(10).align_y(Alignment::Center);
     let mut body = column![settings::card(vec![
-        settings::card_row("Read replies aloud", "Speak each reply when it finishes.", settings::switch(state.voice.auto_read, |on| act(Action::AutoRead(on)), dark), dark),
-        settings::card_row("Wake word", "Listen for the configured wake phrase while its window is open.", settings::switch(state.voice.wake_word, |on| act(Action::WakeWord(on)), dark), dark),
-        settings::card_row("Speaking speed", "How fast replies are read.", speed.into(), dark),
-        settings::card_row("Language", "A locale such as en-US; empty follows the system.", field("System", &state.voice.locale, Action::Locale).width(160).into(), dark),
+        settings::card_row(tr("Read replies aloud"), tr("Speak each reply when it finishes."), settings::switch(state.voice.auto_read, |on| act(Action::AutoRead(on)), dark), dark),
+        settings::card_row(tr("Wake word"), tr("Listen for the configured wake phrase while its window is open."), settings::switch(state.voice.wake_word, |on| act(Action::WakeWord(on)), dark), dark),
+        settings::card_row(tr("Speaking speed"), tr("How fast replies are read."), speed.into(), dark),
+        settings::card_row(tr("Language"), tr("A locale such as en-US. Leave blank to follow the interface language."), field(tr("Interface language"), &state.voice.locale, Action::Locale).width(160).into(), dark),
     ], dark)].spacing(16);
     if let Some(line) = status(state, dark) { body = body.push(line); }
     scrollable(body).height(Fill).into()
@@ -210,18 +211,18 @@ pub(super) fn voice_view(state: &State, dark: bool) -> Element<'_, Message> {
 pub(super) fn providers_view(state: &State, dark: bool) -> Element<'_, Message> {
     use super::portal_shell::roles;
     let mut rows: Vec<Element<'_, Message>> = state.endpoints.iter().map(|endpoint| {
-        settings::card_row_owned(endpoint.name.clone(), format!("{} · {}", ui::short(&endpoint.base_url, 56), if endpoint.model.is_empty() { "any model" } else { &endpoint.model }),
-            button(text("Remove").size(12)).padding([6, 12]).style(button::danger).on_press(act(Action::Remove(endpoint.id.clone()))).into(), dark)
+        settings::card_row_owned(endpoint.name.clone(), format!("{} · {}", ui::short(&endpoint.base_url, 56), if endpoint.model.is_empty() { tr("any model") } else { &endpoint.model }),
+            button(text(tr("Remove")).size(12)).padding([6, 12]).style(button::danger).on_press(act(Action::Remove(endpoint.id.clone()))).into(), dark)
     }).collect();
-    if rows.is_empty() { rows.push(container(text("No custom endpoints yet.").size(13).color(roles::ink(dark, 0.55))).padding([12, 16]).into()); }
+    if rows.is_empty() { rows.push(container(text(tr("No custom endpoints yet.")).size(13).color(roles::ink(dark, 0.55))).padding([12, 16]).into()); }
     let form = column![
-        row![field("Name", &state.form.name, Action::FormName).width(Fill), field("Default model (optional)", &state.form.model, Action::FormModel).width(Fill)].spacing(8),
+        row![field(tr("Name"), &state.form.name, Action::FormName).width(Fill), field(tr("Default model (optional)"), &state.form.model, Action::FormModel).width(Fill)].spacing(8),
         field("https://provider.example/v1", &state.form.base_url, Action::FormUrl),
-        row![field("API key", &state.form.key, Action::FormKey).secure(true).width(Fill),
-            button(text("Add endpoint").size(12)).padding([7, 14]).on_press_maybe((!state.form.name.trim().is_empty() && !state.form.base_url.trim().is_empty()).then(|| act(Action::Add)))].spacing(8).align_y(Alignment::Center),
-        text("The key is sealed in this agent's own store; this window cannot read it back.").size(12).color(roles::ink(dark, 0.5)),
+        row![field(tr("API key"), &state.form.key, Action::FormKey).secure(true).width(Fill),
+            button(text(tr("Add endpoint")).size(12)).padding([7, 14]).on_press_maybe((!state.form.name.trim().is_empty() && !state.form.base_url.trim().is_empty()).then(|| act(Action::Add)))].spacing(8).align_y(Alignment::Center),
+        text(tr("The key is sealed in this agent's own store; this window cannot read it back.")).size(12).color(roles::ink(dark, 0.5)),
     ].spacing(8);
-    let mut body = column![settings::card(rows, dark), settings::card(vec![settings::card_row_stacked("Add a custom endpoint", "An OpenAI-compatible or Anthropic API.", form.into(), dark)], dark)].spacing(16);
+    let mut body = column![settings::card(rows, dark), settings::card(vec![settings::card_row_stacked(tr("Add a custom endpoint"), tr("An OpenAI-compatible or Anthropic API."), form.into(), dark)], dark)].spacing(16);
     if let Some(line) = status(state, dark) { body = body.push(line); }
     body = body.push(Space::new().height(8));
     scrollable(body).height(Fill).into()

@@ -12,7 +12,6 @@ pub(super) const METHODS: &[&str] = &[
     "bot_relay.reply",
     "bot_relay.roster.sync",
     "bot_relay.settle",
-    "browser.manage",
     "command.complete",
     "command.resolve",
     "complete.path",
@@ -1315,8 +1314,8 @@ fn unlink_profile_assets(dir: &Path, asset: &str) -> Result<usize> {
     Ok(removed)
 }
 
-mod browser;
 mod dispatch;
+mod external_routine;
 mod terminal;
 
 /// One `cron.manage` list row, shared with the native cron methods.
