@@ -25,7 +25,7 @@ async fn a_plain_responses_stream_cannot_inject_a_checkpoint() {
     local.protocol = Protocol::Responses;
     local.endpoint = format!("{base}/responses").parse().unwrap();
     let (output, _) = local
-        .request_stream(&mut initial(), None, true, None, |_| Ok(()))
+        .request_stream(&mut initial(), None, true, None, false, |_| Ok(()))
         .await
         .unwrap();
     server.abort();
@@ -165,6 +165,79 @@ fn retry_or_opt_out_requires_readable_input_and_disables_server_compaction() {
         assert_eq!(input, readable);
         assert_eq!(prepare(&owner, &mut readable).is_some(), expected == Replay);
     }
+}
+
+#[tokio::test]
+async fn a_late_opt_out_refits_plain_text_before_the_first_turn_post() {
+    let budget = 8192;
+    let root = tempfile::tempdir().unwrap();
+    let mut session = Session::open(root.path()).unwrap();
+    session.settings.subscription_compaction = true;
+    let mut owner = provider("fixture");
+    let mut route = owner.continuation_route();
+    let continuation = responses_reasoning::capture(route.as_deref().unwrap(), vec![item("sealed")]);
+    session.history = serde_json::from_value(json!({
+        "version": 1, "turns": [
+            {"prompt":"Earlier","model":"local","status":{"state":"complete"},
+             "entries":[Entry::Assistant { text: "long ".repeat(40_000), calls: vec![], continuation }]},
+            {"prompt":"Next question","model":"local","status":{"state":"complete"},"entries":[]}
+        ]
+    })).unwrap();
+    let plan = TurnCompaction::begin(&session, Native, &TurnControls::default(), &mut owner, budget);
+    assert_eq!(plan, Replay);
+    let mut messages = provider::conversation_messages(&session.history, root.path(), route.as_deref()).unwrap();
+    assert!(crate::context::estimate(&messages, &[]) > budget);
+    assert_eq!(plan.for_request(&mut owner, false, false), Local);
+    let reply = owner.stream_with_replay(messages.clone(), &[], route.as_deref(), true, |_| Ok(())).await;
+    let reason = RefitRequired::pending(&reply, false, false).unwrap();
+    assert_eq!(reason, RefitRequired::Unavailable);
+
+    let log = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let seen = Arc::clone(&log);
+    let app = Router::new().route("/responses", post(move |Json(body): Json<Value>| {
+        let seen = Arc::clone(&seen);
+        async move {
+            seen.lock().unwrap().push(body);
+            let delta = json!({"type":"response.output_text.delta","delta":"Saved summary."});
+            let end = json!({"type":"response.completed","response":{"output":[]}});
+            ([("content-type","text/event-stream")], format!("data: {delta}\n\ndata: {end}\n\n"))
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+    let mut local = Provider::new(Config {
+        base_url: base.clone(), model: "local".into(), api_key: "fixture".into(), ..Default::default()
+    }).unwrap();
+    local.protocol = Protocol::Responses;
+    local.endpoint = format!("{base}/responses").parse().unwrap();
+
+    let (events, _rx) = async_channel::unbounded();
+    session.refit_checkpoint(reason, &mut route, 1, &mut local, &mut messages, &[], budget, &events, true)
+        .await.unwrap();
+    local.stream_with_replay(messages, &[], route.as_deref(), false, |_| Ok(())).await.unwrap();
+    let requests = log.lock().unwrap();
+    let turn_requests: Vec<_> = requests.iter().filter(|body| body.to_string().contains("Next question")).collect();
+    assert_eq!(turn_requests.len(), 1);
+    let sent = turn_requests[0];
+    assert!(crate::context::estimate(sent["input"].as_array().unwrap(), &[]) <= budget);
+    assert!(sent.get("context_management").is_none());
+    assert!(!sent.to_string().contains("encrypted_content"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_checkpoint_with_an_unpaired_tail_is_rejected_before_sending() {
+    let owner = provider("fixture");
+    let route = owner.continuation_route();
+    let mut body = initial();
+    body["model"] = json!(owner.config.model);
+    body["input"].as_array_mut().unwrap().extend([
+        item("sealed"),
+        json!({"type":"function_call","call_id":"unpaired","name":"tool","arguments":"{}"}),
+    ]);
+    let reply = owner.request_stream(&mut body, route.as_deref(), true, None, true, |_| Ok(())).await;
+    assert_eq!(RefitRequired::pending(&reply, false, false), Some(RefitRequired::Unavailable));
 }
 
 #[test]

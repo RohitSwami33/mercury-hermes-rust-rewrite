@@ -188,7 +188,7 @@ async fn response_phases_survive_tool_continuation_and_saved_history() {
     provider.endpoint = format!("{base}/responses").parse().unwrap();
     let route = provider.continuation_route().unwrap();
     let mut text = String::new();
-    let output = provider.stream_with_replay(user_messages(), &[], Some(&route), |delta| {
+    let output = provider.stream_with_replay(user_messages(), &[], Some(&route), false, |delta| {
         text.push_str(delta); Ok(())
     }).await.unwrap();
     assert_eq!(output.replay_route.as_deref(), Some(route.as_str()));
@@ -210,7 +210,7 @@ async fn response_phases_survive_tool_continuation_and_saved_history() {
     assert_eq!(reopened, history);
     let messages = conversation_messages(&reopened, &directory, Some(&route)).unwrap();
     let mut text = String::new();
-    let output = provider.stream_with_replay(messages, &[], Some(&route), |delta| {
+    let output = provider.stream_with_replay(messages, &[], Some(&route), false, |delta| {
         text.push_str(delta); Ok(())
     }).await.unwrap();
     assert!(output.calls.is_empty());
@@ -218,7 +218,7 @@ async fn response_phases_survive_tool_continuation_and_saved_history() {
     store.save(&history).unwrap();
     drop(store);
     let (_, reopened) = crate::history::Store::open(&directory).unwrap();
-    provider.stream_with_replay(conversation_messages(&reopened, &directory, Some(&route)).unwrap(), &[], Some(&route), |_| Ok(())).await.unwrap();
+    provider.stream_with_replay(conversation_messages(&reopened, &directory, Some(&route)).unwrap(), &[], Some(&route), false, |_| Ok(())).await.unwrap();
 
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 3);
@@ -1334,7 +1334,7 @@ async fn auth_recovery_preserves_chat_and_rebinds_continuation_to_the_sent_crede
         json!({"role":"tool","tool_call_id":"c1","content":"committed result"}),
     ];
     let mut text = String::new();
-    let output = provider.stream_with_replay(messages, &[], Some(&old_scope), |delta| {
+    let output = provider.stream_with_replay(messages, &[], Some(&old_scope), false, |delta| {
         text.push_str(delta);
         Ok(())
     }).await.unwrap();
@@ -1369,7 +1369,7 @@ async fn routine_renewal_strips_replay_prepared_for_the_previous_key() {
         .unwrap().with_renewal(Some(renew));
     let scope = provider.continuation_route().unwrap();
     let messages = vec![json!({"role":"assistant","content":"transcript","reasoning_content":"prior private state"})];
-    provider.stream_with_replay(messages, &[], Some(&scope), |_| Ok(())).await.unwrap();
+    provider.stream_with_replay(messages, &[], Some(&scope), false, |_| Ok(())).await.unwrap();
     server.abort();
 }
 

@@ -20,6 +20,7 @@ const MAX_THRESHOLD: usize = 200_000;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RefitRequired {
     CredentialChanged,
+    Unavailable,
     Rejected,
 }
 
@@ -41,6 +42,7 @@ impl std::fmt::Display for RefitRequired {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::CredentialChanged => "Checkpoint no longer matches the active credential",
+            Self::Unavailable => "Checkpoint replay is unavailable for this request",
             Self::Rejected => "Provider rejected subscription compaction",
         })
     }
@@ -244,7 +246,7 @@ pub(super) struct Attempt {
     pub(super) wire: Value,
     scope: String,
     grant: String,
-    replayed: bool,
+    pub(super) replayed: bool,
 }
 
 impl Attempt {

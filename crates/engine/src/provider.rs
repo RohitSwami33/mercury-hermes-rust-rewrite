@@ -1601,7 +1601,7 @@ struct ActiveKeys {
 #[derive(Clone, Copy)]
 enum RequestFormat {
     Json { limit: usize },
-    Stream { keep_items: bool, timeout: Option<Duration> },
+    Stream { keep_items: bool, timeout: Option<Duration>, checkpoint_required: bool },
 }
 
 enum ModelResponse {
@@ -1975,7 +1975,7 @@ impl Provider {
         tools: &[Value],
         emit: impl FnMut(&str) -> Result<()>,
     ) -> Result<ProviderOutput> {
-        self.stream_with_replay(messages, tools, None, emit).await
+        self.stream_with_replay(messages, tools, None, false, emit).await
     }
 
     pub(crate) async fn stream_with_replay(
@@ -1983,6 +1983,7 @@ impl Provider {
         mut messages: Vec<Value>,
         tools: &[Value],
         replay: Option<&str>,
+        checkpoint_required: bool,
         mut emit: impl FnMut(&str) -> Result<()>,
     ) -> Result<ProviderOutput> {
         if self.fallback_credentials.is_some() {
@@ -1997,7 +1998,7 @@ impl Provider {
             body["include"] = json!(["reasoning.encrypted_content"]);
         }
         let (mut output, scope) = match self
-            .request_stream(&mut body, replay, keep_items, None, &mut emit)
+            .request_stream(&mut body, replay, keep_items, None, checkpoint_required, &mut emit)
             .await
         {
             Ok(pair) => pair,
@@ -2018,7 +2019,7 @@ impl Provider {
                     retry_body["include"] = json!(["reasoning.encrypted_content"]);
                 }
                 let (output, scope) = retry
-                    .request_stream(&mut retry_body, replay, keep_items, None, &mut emit)
+                    .request_stream(&mut retry_body, replay, keep_items, None, checkpoint_required, &mut emit)
                     .await?;
                 let mut output = output;
                 if keep_items {
@@ -2447,10 +2448,11 @@ impl Provider {
         replay: Option<&str>,
         keep_items: bool,
         timeout: Option<Duration>,
+        checkpoint_required: bool,
         emit: impl FnMut(&str) -> Result<()>,
     ) -> Result<(ProviderOutput, String)> {
         let (response, scope) = self.model_request(
-            &self.endpoint, body, replay, RequestFormat::Stream { keep_items, timeout }, emit,
+            &self.endpoint, body, replay, RequestFormat::Stream { keep_items, timeout, checkpoint_required }, emit,
         ).await?;
         let ModelResponse::Stream(output) = response else { unreachable!("expected model event stream") };
         Ok((output, scope))
@@ -2469,13 +2471,18 @@ impl Provider {
                 && body["model"].as_str() == Some(self.config.model.trim()),
             "The model request differs from its bound provider route"
         );
+        let mut compact = checkpoints::Attempt::prepare(self, body, replay);
+        if matches!(format, RequestFormat::Stream { checkpoint_required: true, .. })
+            && !compact.as_ref().is_some_and(|attempt| attempt.replayed)
+        {
+            return Err(RefitRequired::Unavailable.into());
+        }
         let mut credential = match &self.renew {
             Some(renew) => renew().await.map_err(|error| ProviderFailure::new(
                 FailureKind::Authentication, self.error_message(&format!("{error:#}")),
             ))?,
             None => RequestCredential::borrowed(self.key()),
         };
-        let mut compact = checkpoints::Attempt::prepare(self, body, replay);
         let mut transient_retry = false;
         let mut rejected_reasoning = false;
         let (accept, timeout) = match format {

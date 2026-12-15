@@ -1064,6 +1064,7 @@ impl Session {
                 context::shorten_tool_results(&mut messages, advertised, context::budget(&provider, size).await);
             }
             let mut retried = false;
+            let mut checkpoint_refitted = false;
             let output = loop {
                 let credentials = provider.failed_credentials();
                 ensure!(advertised.iter().all(|spec| prompt_snapshot::safe_tool_definition(spec, &credentials)),
@@ -1167,10 +1168,15 @@ impl Session {
                     None
                 };
                 let request_size = context::estimate(&request, advertised);
+                ensure!(
+                    !checkpoint_refitted || request_size <= budget,
+                    "The readable turn exceeds the context budget after losing checkpoint replay"
+                );
+                let checkpoint_required = compaction == TurnCompaction::Replay && !retried;
                 let mut streamed = false;
                 hosted_effects::check()?;
                 self.effective_route = Some(inference::effective_identity(&provider));
-                let reply = provider.stream_with_replay(request, advertised, continuation_route.as_deref(), |delta| {
+                let reply = provider.stream_with_replay(request, advertised, continuation_route.as_deref(), checkpoint_required, |delta| {
                     streamed = true;
                     if let Some(Entry::Assistant { text, .. }) = self.history.turns[index].entries.last_mut() {
                         text.push_str(delta);
@@ -1210,6 +1216,7 @@ impl Session {
                         native_memory::settle_context(query, handoff, false).await;
                     }
                     retried = true;
+                    checkpoint_refitted = true;
                     self.refit_checkpoint(reason, &mut continuation_route, index, &mut provider, &mut messages, advertised, budget, events, controls.restricted).await?;
                     continue;
                 }
