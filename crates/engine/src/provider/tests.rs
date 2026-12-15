@@ -3571,4 +3571,15 @@ async fn openrouter_length_preserves_usage_only_for_a_cache_refresh() {
     let usage = output.usage.unwrap();
     assert_eq!((usage.cache_read, usage.input, usage.output), (4000, 12, 1));
     assert!(output.calls.is_empty());
+    // A one-token refresh is expected to hit its limit. A provider refusal
+    // still carries the bill, but cannot count as a successful refresh.
+    assert!(output.maintenance_error.is_none());
+    let refused = axum::http::Response::builder()
+        .header("content-type", "text/event-stream")
+        .body(wire.replace("length", "content_filter")).unwrap().into();
+    let failed = provider.read_stream_with_items(refused, &mut |_| Ok(()), false, "", true)
+        .await.unwrap();
+    assert_eq!(failed.usage.unwrap().cache_read, 4000);
+    assert!(failed.calls.is_empty());
+    assert!(failed.maintenance_error.unwrap().to_string().contains("content filter"));
 }
