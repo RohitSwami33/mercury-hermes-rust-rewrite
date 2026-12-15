@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{path::PathBuf, time::Duration};
 
+mod budget;
 mod execution;
 mod ledger;
 mod policy;
