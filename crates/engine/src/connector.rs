@@ -455,7 +455,13 @@ pub async fn discover(root:&Path)->Result<Vec<String>>{
 }
 /// Connect once, list the server's tools and disconnect: the `mcp.servers.test` probe.
 pub async fn probe(root:&Path)->Result<Vec<serde_json::Value>>{
-2    let tools=server.tool_summaries();
+    probe_named(root,crate::mcp_store::DEFAULT_NAME).await
+}
+/// The `mcp.servers.test` probe for one named server.
+pub async fn probe_named(root:&Path,name:&str)->Result<Vec<serde_json::Value>>{
+    let entry=server(root,name)?.context("Configure an MCP server first")?;
+    let mut server=connect_entry(root,&entry).await?.context("Configure an MCP server first")?;
+    let tools=server.tool_summaries();
     server.close().await;Ok(tools)
 }
 
@@ -546,7 +552,658 @@ mod tests {
         assert!(!save(dir.path(), "https://other.example/mcp", "", false).unwrap().has_token);
     }
 
-2    #[tokio::test]
+    #[test]
+    fn legacy_endpoint_migrates_as_the_default_named_server() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".sealed-in-tests"), "").unwrap();
+        let root = dir.path();
+        fs::write(root.join("mcp-endpoint.json"), r#"{"url":"https://mcp.example/mcp","token":"fixture-token"}"#).unwrap();
+        let migrated = servers(root).unwrap();
+        assert_eq!(migrated.len(), 1);
+        assert_eq!(migrated[0].name, "mcp");
+        assert!(migrated[0].has_token());
+        assert!(!crate::mcp_store::exists(root), "reads must not write the store");
+
+        // The first mutation persists the migration with the token sealed.
+        add_server(root, "files", "http://127.0.0.1:9/mcp", BTreeMap::new(), None, true).unwrap();
+        let text = fs::read_to_string(root.join("mcp-servers.json")).unwrap();
+        assert!(!text.contains("fixture-token"), "{text}");
+        let now = servers(root).unwrap();
+        assert_eq!(now.len(), 2);
+        assert_eq!(
+            crate::secret::unseal(now[0].token.as_deref().unwrap()).unwrap(),
+            "fixture-token"
+        );
+        assert_eq!(summary(root).unwrap().url, "https://mcp.example/mcp");
+
+        // The legacy save path now edits the store's default entry.
+        assert!(save(root, "https://mcp.example/mcp", "", false).unwrap().has_token);
+        assert_eq!(servers(root).unwrap().len(), 2);
+        assert!(!save(root, "https://other.example/mcp", "", false).unwrap().has_token);
+
+        let keyed = set_server_api_key(root, "files", "Bearer files-secret").unwrap();
+        assert!(keyed.has_token());
+        let text = fs::read_to_string(root.join("mcp-servers.json")).unwrap();
+        assert!(!text.contains("files-secret"), "{text}");
+        assert_eq!(
+            crate::secret::unseal(servers(root).unwrap()[1].token.as_deref().unwrap()).unwrap(),
+            "files-secret"
+        );
+
+        assert!(remove_server(root, "mcp").unwrap());
+        assert_eq!(summary(root).unwrap().url, "");
+        assert!(!remove_server(root, "mcp").unwrap());
+        assert!(set_server_api_key(root, "mcp", "x").is_err());
+        assert!(add_server(root, "files", "http://127.0.0.1:9/mcp", BTreeMap::new(), None, true).is_err());
+    }
+
+    #[tokio::test]
+    async fn named_servers_connect_per_turn_with_their_own_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let alpha_url = three_tools().await;
+        let beta_url = three_tools().await;
+        add_server(root, "alpha", &alpha_url, BTreeMap::new(), None, true).unwrap();
+        add_server(root, "beta", &beta_url, BTreeMap::new(), None, true).unwrap();
+        let beta_canonical = validated(&beta_url).unwrap().to_string();
+        let settings = serde_json::json!({"mcp_server_settings":{(beta_canonical):{"tools":{"include":["read_file"]}}}});
+        crate::settings::ProfileSettings::update(root, settings.as_object().unwrap()).unwrap();
+
+        let (mut connected, failed) = connect_all(root).await.unwrap();
+        assert!(!failed);
+        assert_eq!(connected.len(), 2);
+        let mut exposed: Vec<String> = connected
+            .iter()
+            .flat_map(|server| server.specs().into_iter().filter_map(|spec| spec["function"]["name"].as_str().map(str::to_owned)).collect::<Vec<_>>())
+            .collect();
+        exposed.sort();
+        assert_eq!(
+            exposed,
+            [
+                "alpha__delete_file", "alpha__read_file", "alpha__write_file",
+                "beta__read_file",
+            ]
+        );
+        let settings = crate::settings::ProfileSettings::load(root).unwrap();
+        assert!(connected.iter().all(|server| server.current(root, &settings)));
+        assert!(remove_server(root, "beta").unwrap());
+        assert!(
+            connected.iter().any(|server| !server.current(root, &settings)),
+            "removing a server must unbind its live connection"
+        );
+        for server in &mut connected {
+            server.close().await;
+        }
+
+        let probed = probe_named(root, "alpha").await.unwrap();
+        assert_eq!(probed.len(), 3);
+        assert!(probe_named(root, "beta").await.is_err());
+    }
+
+    #[test]
+    fn environment_endpoint_is_shadowed_by_file_then_store() {
+        const CHILD: &str = "MERCURY_TEST_MCP_ENV_PRECEDENCE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            // No file and no store: the environment endpoint is the default.
+            let env_summary = summary(root).unwrap();
+            assert_eq!(env_summary.url, "http://127.0.0.1:4321/mcp");
+            assert!(env_summary.environment);
+            assert_eq!(servers(root).unwrap()[0].url, "http://127.0.0.1:4321/mcp");
+            // A legacy file shadows the environment, as before.
+            fs::write(root.join("mcp-endpoint.json"), r#"{"url":"https://file.example/mcp"}"#).unwrap();
+            let file_summary = summary(root).unwrap();
+            assert_eq!(file_summary.url, "https://file.example/mcp");
+            assert!(!file_summary.environment);
+            // Migrating into the store keeps the file's endpoint, not the env's.
+            add_server(root, "other", "http://127.0.0.1:9/mcp", BTreeMap::new(), None, true).unwrap();
+            let stored = servers(root).unwrap();
+            assert_eq!(stored[0].name, "mcp");
+            assert_eq!(stored[0].url, "https://file.example/mcp");
+            return;
+        }
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "connector::tests::environment_endpoint_is_shadowed_by_file_then_store"])
+            .env(CHILD, "1")
+            .env("MERCURY_MCP_URL", "http://127.0.0.1:4321/mcp")
+            .env_remove("HERMES_RUST_MCP_URL")
+            .env_remove("MERCURY_MCP_TOKEN")
+            .env_remove("HERMES_RUST_MCP_TOKEN")
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr),
+        );
+    }
+
+    #[test]
+    fn emptying_the_store_does_not_resurrect_the_legacy_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".sealed-in-tests"), "").unwrap();
+        let root = dir.path();
+        fs::write(root.join("mcp-endpoint.json"), r#"{"url":"https://mcp.example/mcp","token":"fixture-token"}"#).unwrap();
+        add_server(root, "files", "http://127.0.0.1:9/mcp", BTreeMap::new(), None, true).unwrap();
+        assert!(crate::mcp_store::exists(root));
+        assert!(remove_server(root, "files").unwrap());
+        assert!(crate::mcp_store::exists(root), "the migrated default entry remains");
+        assert!(remove_server(root, "mcp").unwrap());
+        assert!(
+            crate::mcp_store::exists(root),
+            "an emptied store is written empty under the lock, shadowing the legacy endpoint"
+        );
+        assert!(servers(root).unwrap().is_empty(), "the legacy endpoint must not resurrect");
+        assert_eq!(summary(root).unwrap().url, "");
+        assert!(!summary(root).unwrap().has_token);
+        // The empty file is tombstoned with "mcp", the removal that
+        // emptied it. A ghost remove — "files" never emptied the store,
+        // and "ghost" never existed — refuses and leaves the tombstone
+        // intact, so the legacy endpoint does not resurrect.
+        assert!(!remove_server(root, "files").unwrap());
+        assert!(crate::mcp_store::exists(root), "a ghost remove leaves the tombstone intact");
+        assert!(servers(root).unwrap().is_empty());
+        assert_eq!(summary(root).unwrap().url, "");
+        assert!(!remove_server(root, "ghost").unwrap());
+        assert!(crate::mcp_store::exists(root));
+        // A same-name retry is the legitimate repair: it clears the
+        // file and reports success, and only then does the legacy
+        // fallback resume (by design).
+        assert!(remove_server(root, "mcp").unwrap());
+        assert!(!crate::mcp_store::exists(root));
+        let resumed = servers(root).unwrap();
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(resumed[0].name, "mcp");
+        assert_eq!(resumed[0].url, "https://mcp.example/mcp");
+        assert_eq!(resumed[0].token.as_deref(), Some("fixture-token"));
+        assert_eq!(summary(root).unwrap().url, "https://mcp.example/mcp");
+    }
+
+    #[test]
+    fn save_preserves_a_rotated_token_and_drops_secret_headers_on_url_change() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".sealed-in-tests"), "").unwrap();
+        let root = dir.path();
+        let headers = BTreeMap::from([
+            ("x-trace".to_owned(), "on".to_owned()),
+            ("x-api-key".to_owned(), "header-secret".to_owned()),
+        ]);
+        add_server(root, "mcp", "https://mcp.example/mcp", headers, Some("first-secret"), true).unwrap();
+        set_server_api_key(root, "mcp", "rotated-secret").unwrap();
+        // Saving the same URL with no new key must not clobber the rotation.
+        save(root, "https://mcp.example/mcp", "", false).unwrap();
+        let entry = server(root, "mcp").unwrap().unwrap();
+        assert_eq!(
+            crate::secret::unseal(entry.token.as_deref().unwrap()).unwrap(),
+            "rotated-secret"
+        );
+        assert_eq!(
+            crate::secret::unseal(&entry.headers["x-api-key"]).unwrap(),
+            "header-secret"
+        );
+        // A URL change drops the token and the secret headers, keeps plain ones.
+        save(root, "https://other.example/mcp", "", false).unwrap();
+        let entry = server(root, "mcp").unwrap().unwrap();
+        assert!(!entry.has_token());
+        assert!(!entry.headers.contains_key("x-api-key"));
+        assert_eq!(entry.headers["x-trace"], "on");
+        save(root, "https://other.example/mcp", "new-secret", false).unwrap();
+        let entry = server(root, "mcp").unwrap().unwrap();
+        assert_eq!(
+            crate::secret::unseal(entry.token.as_deref().unwrap()).unwrap(),
+            "new-secret"
+        );
+        // An explicit same-URL clear_key also drops secret headers;
+        // plain headers survive.
+        crate::mcp_store::mutate(root, || servers(root), |servers| {
+            let entry = servers.iter_mut().find(|server| server.name == "mcp").unwrap();
+            entry.headers.insert("x-api-key".to_owned(), "clear-secret".to_owned());
+            Ok(())
+        })
+        .unwrap();
+        save(root, "https://other.example/mcp", "", true).unwrap();
+        let entry = server(root, "mcp").unwrap().unwrap();
+        assert!(!entry.has_token());
+        assert!(!entry.headers.contains_key("x-api-key"), "clear_key must drop secret headers at the same URL");
+        assert_eq!(entry.headers["x-trace"], "on");
+    }
+
+    #[test]
+    fn save_strips_the_bearer_scheme_from_a_new_key() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".sealed-in-tests"), "").unwrap();
+        let root = dir.path();
+        // Legacy (no-store) branch: the scheme is stripped identically to
+        // normalize_credential, case-insensitively, so the stored value
+        // is never presented as a double Bearer.
+        assert!(save(root, "https://mcp.example/mcp", "BEARER saved-secret", false).unwrap().has_token);
+        let endpoint: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(root.join("mcp-endpoint.json")).unwrap()).unwrap();
+        assert_eq!(
+            crate::secret::unseal(endpoint["token"].as_str().unwrap()).unwrap(),
+            "saved-secret"
+        );
+        // Clearing the legacy endpoint with an empty URL deletes its
+        // file instead of writing an empty one.
+        assert_eq!(save(root, "", "", false).unwrap().url, "");
+        assert!(!root.join("mcp-endpoint.json").exists());
+    }
+
+    #[test]
+    fn set_api_key_drops_a_stored_authorization_header() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".sealed-in-tests"), "").unwrap();
+        let root = dir.path();
+        let headers = BTreeMap::from([("authorization".to_owned(), "Basic basic-secret".to_owned())]);
+        add_server(root, "keyed", "http://127.0.0.1:9/mcp", headers, None, true).unwrap();
+        assert!(server(root, "keyed").unwrap().unwrap().headers.contains_key("authorization"));
+        set_server_api_key(root, "keyed", "token-secret").unwrap();
+        let entry = server(root, "keyed").unwrap().unwrap();
+        assert!(!entry.headers.contains_key("authorization"), "the token is the sole credential now");
+        assert_eq!(
+            crate::secret::unseal(entry.token.as_deref().unwrap()).unwrap(),
+            "token-secret"
+        );
+    }
+
+    #[test]
+    fn oauth_cas_set_server_api_key_only_when_url_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".sealed-in-tests"), "").unwrap();
+        let root = dir.path();
+        add_server(root, "files", "http://127.0.0.1:9/mcp", BTreeMap::new(), None, true).unwrap();
+        // Matching URL snapshot: the credential is set (and sealed).
+        let written = set_server_api_key_if_url_matches(root, "files", "tok-1", "http://127.0.0.1:9/mcp")
+            .unwrap()
+            .expect("matching URL writes");
+        assert!(crate::secret::unseal(written.token.as_deref().unwrap()).unwrap() == "tok-1", "stored fixture credential did not match");
+        // Mismatched snapshot: nothing is written, the old token survives.
+        assert!(
+            set_server_api_key_if_url_matches(root, "files", "tok-2", "http://127.0.0.1:1234/mcp")
+                .unwrap()
+                .is_none()
+        );
+        let entry = server(root, "files").unwrap().unwrap();
+        assert!(crate::secret::unseal(entry.token.as_deref().unwrap()).unwrap() == "tok-1", "stored fixture credential did not match");
+        // A substituted entry under the same name gets no token from the
+        // old flow's snapshot, and a missing entry writes nothing.
+        remove_server(root, "files").unwrap();
+        add_server(root, "files", "http://127.0.0.1:1234/mcp", BTreeMap::new(), None, true).unwrap();
+        assert!(
+            set_server_api_key_if_url_matches(root, "files", "tok-3", "http://127.0.0.1:9/mcp")
+                .unwrap()
+                .is_none()
+        );
+        assert!(!server(root, "files").unwrap().unwrap().has_token());
+        assert!(
+            set_server_api_key_if_url_matches(root, "ghost", "tok-4", "http://127.0.0.1:9/mcp")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn save_with_a_fresh_key_drops_the_authorization_header_at_the_same_url() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".sealed-in-tests"), "").unwrap();
+        let root = dir.path();
+        let headers = BTreeMap::from([
+            ("authorization".to_owned(), "Basic basic-secret".to_owned()),
+            ("x-api-key".to_owned(), "header-secret".to_owned()),
+            ("x-trace".to_owned(), "on".to_owned()),
+        ]);
+        add_server(root, "mcp", "https://mcp.example/mcp", headers, None, true).unwrap();
+        save(root, "https://mcp.example/mcp", "fresh-secret", false).unwrap();
+        let entry = server(root, "mcp").unwrap().unwrap();
+        assert_eq!(
+            crate::secret::unseal(entry.token.as_deref().unwrap()).unwrap(),
+            "fresh-secret"
+        );
+        assert!(
+            !entry.headers.contains_key("authorization"),
+            "a fresh key is the sole credential: no Authorization header beside the token"
+        );
+        // Distinct secret-header mechanisms survive, as token rotation does.
+        assert_eq!(
+            crate::secret::unseal(&entry.headers["x-api-key"]).unwrap(),
+            "header-secret"
+        );
+        assert_eq!(entry.headers["x-trace"], "on");
+    }
+
+    #[test]
+    fn add_server_with_a_token_drops_the_authorization_header() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".sealed-in-tests"), "").unwrap();
+        let root = dir.path();
+        let headers = BTreeMap::from([
+            ("authorization".to_owned(), "Basic basic-secret".to_owned()),
+            ("x-trace".to_owned(), "on".to_owned()),
+        ]);
+        add_server(root, "keyed", "http://127.0.0.1:9/mcp", headers.clone(), Some("token-secret"), true).unwrap();
+        let entry = server(root, "keyed").unwrap().unwrap();
+        assert_eq!(
+            crate::secret::unseal(entry.token.as_deref().unwrap()).unwrap(),
+            "token-secret"
+        );
+        assert!(
+            !entry.headers.contains_key("authorization"),
+            "the engine layer drops the header when a token is present"
+        );
+        assert_eq!(entry.headers["x-trace"], "on");
+        // Without a token the Authorization header is the credential and stays.
+        add_server(root, "headeronly", "http://127.0.0.1:9/mcp", headers, None, true).unwrap();
+        let entry = server(root, "headeronly").unwrap().unwrap();
+        assert!(!entry.has_token());
+        assert_eq!(
+            crate::secret::unseal(&entry.headers["authorization"]).unwrap(),
+            "Basic basic-secret"
+        );
+    }
+
+    #[test]
+    fn conditional_remove_only_removes_the_matched_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".sealed-in-tests"), "").unwrap();
+        let root = dir.path();
+        add_server(root, "doomed", "https://mcp.example/mcp", BTreeMap::new(), Some("snap-secret"), true).unwrap();
+        let snapshot = server(root, "doomed").unwrap().unwrap();
+        // Mismatched URL or token: no-op, entry intact.
+        assert!(!remove_server_matching(root, "doomed", "https://other.example/mcp", snapshot.token.as_deref()).unwrap());
+        assert!(!remove_server_matching(root, "doomed", &snapshot.url, Some("sealed-other")).unwrap());
+        assert!(server(root, "doomed").unwrap().is_some());
+        // A concurrent replacement under the same name is preserved:
+        // rolling back the stale snapshot must not delete it.
+        assert!(remove_server(root, "doomed").unwrap());
+        add_server(root, "doomed", "https://other.example/mcp", BTreeMap::new(), Some("replacement-secret"), true).unwrap();
+        assert!(!remove_server_matching(root, "doomed", &snapshot.url, snapshot.token.as_deref()).unwrap());
+        let replacement = server(root, "doomed").unwrap().unwrap();
+        assert_eq!(replacement.url, "https://other.example/mcp");
+        assert_eq!(
+            crate::secret::unseal(replacement.token.as_deref().unwrap()).unwrap(),
+            "replacement-secret"
+        );
+        // The exact snapshot match removes only that entry.
+        assert!(remove_server_matching(root, "doomed", &replacement.url, replacement.token.as_deref()).unwrap());
+        assert!(server(root, "doomed").unwrap().is_none());
+        // On the now-empty store a conditional remove is a no-op false
+        // and must not trigger the empty-store (tombstone) clear.
+        assert!(crate::mcp_store::exists(root));
+        assert!(!remove_server_matching(root, "doomed", "https://other.example/mcp", Some("anything")).unwrap());
+        assert!(
+            crate::mcp_store::exists(root),
+            "conditional remove must not clear the tombstone"
+        );
+    }
+
+    #[test]
+    fn corrupt_store_repair_by_remove_is_restricted_to_the_default_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let store = root.join("mcp-servers.json");
+        fs::write(&store, "{broken").unwrap();
+        // Any other name refuses with a clear error and leaves the
+        // corrupt file untouched for the 'mcp' repair.
+        let refused = remove_server(root, "files").unwrap_err();
+        assert!(format!("{refused:#}").contains("mcp"), "{refused:#}");
+        assert_eq!(fs::read_to_string(&store).unwrap(), "{broken");
+        assert!(remove_server(root, "mcp").unwrap());
+        assert!(!store.exists());
+    }
+
+    /// A server that only answers when both sealed headers arrive intact.
+    async fn header_checked_tools() -> String {
+        use axum::{Json, Router, http::HeaderMap, response::IntoResponse, routing::post};
+        let route = post(|headers: HeaderMap, Json(msg): Json<serde_json::Value>| async move {
+            let checked = headers.get("x-api-key").is_some_and(|value| value == "wire-secret")
+                && headers.get("authorization").is_some_and(|value| value == "Basic basic-wire");
+            if !checked {
+                return axum::http::StatusCode::UNAUTHORIZED.into_response();
+            }
+            let reply = |result: serde_json::Value| {
+                Json(serde_json::json!({"jsonrpc":"2.0","id":msg["id"],"result":result})).into_response()
+            };
+            match msg["method"].as_str().unwrap_or_default() {
+                "initialize" => reply(serde_json::json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}}})),
+                "tools/list" => {
+                    let tools = ["read_file", "write_file", "delete_file"]
+                        .map(|name| serde_json::json!({"name":name,"inputSchema":{"type":"object"}}));
+                    reply(serde_json::json!({ "tools": tools }))
+                }
+                _ => axum::http::StatusCode::ACCEPTED.into_response(),
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, Router::new().route("/mcp", route)).await.unwrap() });
+        url
+    }
+
+    #[tokio::test]
+    async fn secret_headers_round_trip_to_the_wire() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".sealed-in-tests"), "").unwrap();
+        let root = dir.path();
+        let url = header_checked_tools().await;
+        let headers = BTreeMap::from([
+            ("x-api-key".to_owned(), "wire-secret".to_owned()),
+            ("authorization".to_owned(), "Basic basic-wire".to_owned()),
+        ]);
+        add_server(root, "wire", &url, headers, None, true).unwrap();
+        let text = fs::read_to_string(root.join("mcp-servers.json")).unwrap();
+        assert!(!text.contains("wire-secret"), "{text}");
+        assert!(!text.contains("basic-wire"), "{text}");
+        assert_eq!(probe_named(root, "wire").await.unwrap().len(), 3);
+    }
+
+    /// A server that only answers when a plain header carrying a
+    /// sealed-looking value arrived byte-identical.
+    async fn plain_header_checked_tools() -> String {
+        use axum::{Json, Router, http::HeaderMap, response::IntoResponse, routing::post};
+        let route = post(|headers: HeaderMap, Json(msg): Json<serde_json::Value>| async move {
+            if !headers.get("x-trace").is_some_and(|value| value == "mercury-sealed:1:AAAA") {
+                return axum::http::StatusCode::UNAUTHORIZED.into_response();
+            }
+            let reply = |result: serde_json::Value| {
+                Json(serde_json::json!({"jsonrpc":"2.0","id":msg["id"],"result":result})).into_response()
+            };
+            match msg["method"].as_str().unwrap_or_default() {
+                "initialize" => reply(serde_json::json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}}})),
+                "tools/list" => {
+                    let tools = ["read_file", "write_file", "delete_file"]
+                        .map(|name| serde_json::json!({"name":name,"inputSchema":{"type":"object"}}));
+                    reply(serde_json::json!({ "tools": tools }))
+                }
+                _ => axum::http::StatusCode::ACCEPTED.into_response(),
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, Router::new().route("/mcp", route)).await.unwrap() });
+        url
+    }
+
+    #[tokio::test]
+    async fn plain_sealed_looking_headers_pass_verbatim_to_the_wire() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".sealed-in-tests"), "").unwrap();
+        let root = dir.path();
+        let url = plain_header_checked_tools().await;
+        // x-trace is not secret-named: its sealed-looking value is stored
+        // and presented verbatim, never fed to the unsealer at connect.
+        let headers = BTreeMap::from([("x-trace".to_owned(), "mercury-sealed:1:AAAA".to_owned())]);
+        add_server(root, "plain", &url, headers, None, true).unwrap();
+        assert_eq!(probe_named(root, "plain").await.unwrap().len(), 3);
+    }
+
+    /// A server that only answers when the mixed-template secret header
+    /// arrived unsealed and expanded.
+    async fn mixed_header_checked_tools() -> String {
+        use axum::{Json, Router, http::HeaderMap, response::IntoResponse, routing::post};
+        let route = post(|headers: HeaderMap, Json(msg): Json<serde_json::Value>| async move {
+            if !headers.get("x-auth-token").is_some_and(|value| value == "Bearer wire") {
+                return axum::http::StatusCode::UNAUTHORIZED.into_response();
+            }
+            let reply = |result: serde_json::Value| {
+                Json(serde_json::json!({"jsonrpc":"2.0","id":msg["id"],"result":result})).into_response()
+            };
+            match msg["method"].as_str().unwrap_or_default() {
+                "initialize" => reply(serde_json::json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}}})),
+                "tools/list" => {
+                    let tools = ["read_file", "write_file", "delete_file"]
+                        .map(|name| serde_json::json!({"name":name,"inputSchema":{"type":"object"}}));
+                    reply(serde_json::json!({ "tools": tools }))
+                }
+                _ => axum::http::StatusCode::ACCEPTED.into_response(),
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, Router::new().route("/mcp", route)).await.unwrap() });
+        url
+    }
+
+    #[tokio::test]
+    async fn mixed_template_secret_headers_unseal_then_expand_at_connect() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".sealed-in-tests"), "").unwrap();
+        let root = dir.path();
+        let url = mixed_header_checked_tools().await;
+        // Only this test uses the variable.
+        unsafe { std::env::set_var("MERCURY_TEST_MIXED_SUFFIX", "wire") };
+        let headers = BTreeMap::from([("x-auth-token".to_owned(), "Bearer ${MERCURY_TEST_MIXED_SUFFIX}".to_owned())]);
+        add_server(root, "mixedwire", &url, headers, None, true).unwrap();
+        let text = fs::read_to_string(root.join("mcp-servers.json")).unwrap();
+        assert!(!text.contains("MERCURY_TEST_MIXED_SUFFIX"), "{text}");
+        assert_eq!(probe_named(root, "mixedwire").await.unwrap().len(), 3);
+    }
+
+    #[test]
+    fn environment_token_is_never_persisted_and_rotation_is_seen() {
+        const CHILD: &str = "MERCURY_TEST_MCP_ENV_TOKEN_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            fs::write(root.join(".sealed-in-tests"), "").unwrap();
+            // No file and no store: the environment endpoint is env-sourced.
+            let initial = servers(root).unwrap();
+            assert_eq!(initial.len(), 1);
+            assert!(initial[0].env_token);
+            assert_eq!(initial[0].token.as_deref(), Some("env-token-one"));
+            assert!(summary(root).unwrap().has_token);
+            // Migrating through an unrelated add must not copy the env
+            // token into the store file.
+            add_server(root, "other", "http://127.0.0.1:9/mcp", BTreeMap::new(), None, true).unwrap();
+            let text = fs::read_to_string(root.join("mcp-servers.json")).unwrap();
+            assert!(!text.contains("env-token-one"), "{text}");
+            let stored = crate::mcp_store::read(root).unwrap();
+            let stored_default = stored.iter().find(|server| server.name == "mcp").unwrap();
+            assert!(stored_default.env_token);
+            assert_eq!(stored_default.token, None);
+            // Rotation is seen without any disk write. This child process
+            // runs only this test, so no concurrent reader can race it.
+            unsafe { std::env::set_var("MERCURY_MCP_TOKEN", "env-token-two") };
+            let rotated = server(root, "mcp").unwrap().unwrap();
+            assert_eq!(rotated.token.as_deref(), Some("env-token-two"));
+            assert!(summary(root).unwrap().has_token);
+            let text = fs::read_to_string(root.join("mcp-servers.json")).unwrap();
+            assert!(!text.contains("env-token-two"), "{text}");
+            // An explicit key takes the entry off environment sourcing.
+            set_server_api_key(root, "mcp", "explicit-secret").unwrap();
+            let explicit = server(root, "mcp").unwrap().unwrap();
+            assert!(!explicit.env_token);
+            assert_eq!(
+                crate::secret::unseal(explicit.token.as_deref().unwrap()).unwrap(),
+                "explicit-secret"
+            );
+            let text = fs::read_to_string(root.join("mcp-servers.json")).unwrap();
+            assert!(!text.contains("explicit-secret"), "{text}");
+            // Emptying the store writes it empty: the environment
+            // fallback does not resurrect.
+            assert!(remove_server(root, "other").unwrap());
+            assert!(remove_server(root, "mcp").unwrap());
+            assert!(crate::mcp_store::exists(root));
+            assert!(server(root, "mcp").unwrap().is_none());
+            // Only the same-name retry clears the tombstone left by
+            // "mcp" (the removal that emptied the store); "other" is a
+            // ghost here and must leave it intact.
+            assert!(!remove_server(root, "other").unwrap());
+            assert!(crate::mcp_store::exists(root));
+            assert!(remove_server(root, "mcp").unwrap());
+            assert!(!crate::mcp_store::exists(root));
+            let resumed = server(root, "mcp").unwrap().unwrap();
+            assert!(resumed.env_token);
+            assert_eq!(resumed.token.as_deref(), Some("env-token-two"));
+            return;
+        }
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "connector::tests::environment_token_is_never_persisted_and_rotation_is_seen"])
+            .env(CHILD, "1")
+            .env("MERCURY_MCP_URL", "http://127.0.0.1:4321/mcp")
+            .env("MERCURY_MCP_TOKEN", "env-token-one")
+            .env_remove("HERMES_RUST_MCP_URL")
+            .env_remove("HERMES_RUST_MCP_TOKEN")
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr),
+        );
+    }
+
+    #[test]
+    fn a_pinned_environment_token_is_normalized_back_to_env_sourced() {
+        const CHILD: &str = "MERCURY_TEST_MCP_PINNED_TOKEN_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            fs::write(root.join(".sealed-in-tests"), "").unwrap();
+            // Simulate the a844 shape by hand (a mutate would already
+            // normalize it): an ordinary sealed token, no env_token flag,
+            // whose plaintext equals the current MERCURY_MCP_TOKEN.
+            let sealed = crate::secret::seal(root, "pinned-secret").unwrap();
+            fs::write(
+                root.join("mcp-servers.json"),
+                serde_json::json!({"servers":[{"name":"mcp","url":"https://mcp.example/mcp","token":sealed}]}).to_string(),
+            )
+            .unwrap();
+            let loaded = server(root, "mcp").unwrap().unwrap();
+            assert!(loaded.env_token, "a token unsealing to the env value loads env-sourced");
+            assert_eq!(loaded.token.as_deref(), Some("pinned-secret"));
+            // The next mutation persists the normalized shape: no token
+            // copy on disk, rotation tracked from then on.
+            add_server(root, "other", "http://127.0.0.1:9/mcp", BTreeMap::new(), None, true).unwrap();
+            let stored = crate::mcp_store::read(root).unwrap();
+            let stored_default = stored.iter().find(|server| server.name == "mcp").unwrap();
+            assert!(stored_default.env_token);
+            assert_eq!(stored_default.token, None);
+            unsafe { std::env::set_var("MERCURY_MCP_TOKEN", "pinned-rotated") };
+            let rotated = server(root, "mcp").unwrap().unwrap();
+            assert_eq!(rotated.token.as_deref(), Some("pinned-rotated"));
+            return;
+        }
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "connector::tests::a_pinned_environment_token_is_normalized_back_to_env_sourced"])
+            .env(CHILD, "1")
+            .env("MERCURY_MCP_TOKEN", "pinned-secret")
+            .env_remove("HERMES_RUST_MCP_TOKEN")
+            .env_remove("MERCURY_MCP_URL")
+            .env_remove("HERMES_RUST_MCP_URL")
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr),
+        );
+    }
+
+    #[tokio::test]
     async fn probe_lists_the_servers_tools() {
         let dir = tempfile::tempdir().unwrap();
         let url = three_tools().await;
