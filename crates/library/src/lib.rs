@@ -138,6 +138,10 @@ pub struct SessionSummary {
     pub source: SessionSource,
     #[serde(default)]
     pub archived: bool,
+    /// Hidden chats leave the default list but stay resumable by their owner
+    /// (`session.set_hidden`), across the branch lineage.
+    #[serde(default)]
+    pub hidden: bool,
     #[serde(default)]
     pub pinned: bool,
     /// The session this chat was branched from (`session.branch`), if any.
@@ -179,6 +183,8 @@ struct SessionRecord {
     source: SessionSource,
     #[serde(default)]
     archived: bool,
+    #[serde(default)]
+    hidden: bool,
     #[serde(default)]
     pinned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -470,6 +476,19 @@ impl Library {
         count: Option<usize>,
         request_key: Option<&str>,
     ) -> Result<SessionSummary> {
+        self.branch_session_keyed_with_status(source_id, title, count, request_key)
+            .map(|(summary, _)| summary)
+    }
+
+    /// Return the child and whether this invocation created it. Only the
+    /// creating invocation owns cleanup when a later step fails.
+    pub fn branch_session_keyed_with_status(
+        &self,
+        source_id: &str,
+        title: Option<&str>,
+        count: Option<usize>,
+        request_key: Option<&str>,
+    ) -> Result<(SessionSummary, bool)> {
         self.with_catalog(true, |catalog| {
             let source = find_session(catalog, source_id)?.clone();
             // Roster chats (bot or group) carry a restricted audience the
@@ -495,8 +514,10 @@ impl Library {
             if let Some(id) = &deterministic_id
                 && let Some(existing) = catalog.sessions.iter().find(|record| &record.id == id)
             {
-                return Ok(self.summary(existing));
+                return Ok((self.summary(existing), false));
             }
+            // An idempotent retry returned above never reaches here.
+            ensure_branch_capacity(catalog, source_id)?;
             let source_dir = self.checked_directory(source_id)?;
             let (mut history, _) = mercury_engine::saved_conversation(&source_dir)?
                 .context("nothing to branch — send a message first")?;
@@ -530,6 +551,10 @@ impl Library {
                 turns: history.turns.len(),
             });
             record.member_readable = source.member_readable;
+            // A branch of a hidden or archived chat stays hidden or archived:
+            // copying must not resurface a chat its owner put away.
+            record.hidden = source.hidden;
+            record.archived = source.archived;
             record.last_active = source.last_active.clone();
             let directory = self.create_directory(&record.id).map_err(|error| {
                 let kind = error.downcast_ref::<std::io::Error>().map(std::io::Error::kind);
@@ -562,10 +587,12 @@ impl Library {
                 return Err(error);
             }
             let summary = self.summary(&record);
-            catalog.active_session = Some(record.id.clone());
-            catalog.selected_project = record.project_id.clone();
+            if !record.archived {
+                catalog.active_session = Some(record.id.clone());
+                catalog.selected_project = record.project_id.clone();
+            }
             catalog.sessions.push(record);
-            Ok(summary)
+            Ok((summary, true))
         })
     }
 
@@ -582,7 +609,7 @@ impl Library {
         self.with_catalog(true, |catalog| {
             let workspace = project_id.map(|id| ensure_project(catalog, id).map(|project| project.path.clone())).transpose()?;
             if request_key.is_none() && title.is_none() && let Some(existing) = catalog.sessions.iter().find(|record| {
-                record.last_active.is_none() && record.bot.is_none() && matches!(record.source, SessionSource::Native) && !record.archived && !record.pinned
+                record.last_active.is_none() && record.bot.is_none() && matches!(record.source, SessionSource::Native) && !record.archived && !record.hidden && !record.pinned
                     && record.title == "New chat" && record.project_id.as_deref() == project_id
                     && mercury_engine::has_conversation(&self.root.join("sessions").join(&record.id)).unwrap_or(false)
                     && mercury_engine::conversation_turns(&self.root.join("sessions").join(&record.id)).is_ok_and(|turns| turns == 0)
@@ -825,6 +852,7 @@ impl Library {
             updated_at: timestamp,
             source,
             archived: false,
+            hidden: false,
             pinned: false,
             parent_id: None,
             branched_from: None,
@@ -874,6 +902,7 @@ impl Library {
             roster_audience: record.roster_audience.clone(),
             source: record.source.clone(),
             archived: record.archived,
+            hidden: record.hidden,
             pinned: record.pinned,
             parent_id: record.parent_id.clone(),
         }
@@ -1114,6 +1143,26 @@ fn safe_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+}
+const MAX_BRANCHES_PER_PARENT: usize = 32;
+
+fn ensure_branch_capacity(catalog: &Catalog, parent_id: &str) -> Result<()> {
+    let children = catalog
+        .sessions
+        .iter()
+        .filter(|record| {
+            record.parent_id.as_deref() == Some(parent_id)
+                || record
+                    .branched_from
+                    .as_ref()
+                    .is_some_and(|origin| origin.session == parent_id)
+        })
+        .count();
+    ensure!(
+        children < MAX_BRANCHES_PER_PARENT,
+        "This conversation already has the maximum number of branches ({MAX_BRANCHES_PER_PARENT})"
+    );
+    Ok(())
 }
 fn ensure_project<'a>(catalog: &'a Catalog, id: &str) -> Result<&'a Project> {
     catalog

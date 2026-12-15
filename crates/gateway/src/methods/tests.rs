@@ -11,6 +11,7 @@ mod profile;
 mod request_answer;
 mod resume_queue;
 mod session_undo;
+mod stored_sessions;
 mod terminal;
 mod worker_race;
 mod workspace_move;

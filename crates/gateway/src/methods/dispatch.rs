@@ -358,7 +358,7 @@ impl Shared {
                 && params.get("request_id").is_none_or(|value| value.is_null()));
         if !peer.local_native
             && (changes || PRIVATE.contains(&method))
-            && !(peer.member.is_some() && matches!(method, "session.archive" | "session.delete" | "session.workspace.move" | "terminal.resize" | "llm.oneshot"))
+            && !(peer.member.is_some() && matches!(method, "session.archive" | "session.branch_stored" | "session.delete" | "session.save" | "session.set_hidden" | "session.workspace.move" | "terminal.resize" | "llm.oneshot"))
         {
             return Err(RpcError::new(4403, "permission_denied", "This needs the private profile client"));
         }
@@ -437,6 +437,9 @@ impl Shared {
                 self.catalog_edit("catalog.session.delete", &json!({"session_id":id}), peer).await?;
                 Ok(json!({"deleted":id}))
             }
+            "session.branch_stored" => self.session_branch_stored(params, peer).await,
+            "session.set_hidden" => self.session_set_hidden(params, peer).await,
+            "session.save" => self.session_save(params).await,
             "session.workspace.move" => self.session_workspace_move(params, peer).await,
             "session.undo" => self.session_undo(params, peer).await,
             "session.prune" => self.prune_sessions(params, peer).await,

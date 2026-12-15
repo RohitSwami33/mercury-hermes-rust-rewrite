@@ -106,6 +106,7 @@ impl Mercury {
             pinned: None,
             search: self.search.clone(),
             hide_empty: true,
+            include_hidden: false,
         }) {
             Ok(sessions) => self.sessions = sessions,
             Err(error) => self.error(crate::tr_format!("Could not list chats: {error:#}", "无法列出聊天：{error:#}", "無法列出聊天：{error:#}")),

@@ -1090,6 +1090,7 @@ pub fn remote_summary(
         bot: None,
         source: mercury_library::SessionSource::Native,
         archived: row["archived"].as_bool().unwrap_or(false),
+        hidden: row["hidden"].as_bool().unwrap_or(false),
         pinned: row["pinned"].as_bool().unwrap_or(false),
         parent_id: row["parent_id"].as_str().map(Into::into),
         member_readable: None,
