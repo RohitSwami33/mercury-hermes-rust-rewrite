@@ -3,6 +3,7 @@
 //! SSH host details with ~/.ssh/config aliases, saved connections, tests and
 //! diagnostics. Tests are real: the remote test calls the gateway's
 //! `/api/status`, the SSH test runs `ssh` and checks the remote agent's version.
+use crate::i18n::tr;
 use super::{Mercury, Message, credential_files, gateway_oauth::{self, Status}, gateway_registry::{Gateway, Registry, MAX_LABEL}, settings, ui};
 use crate::appearance::text;
 use iced::{Alignment, Color, Element, Fill, Length, Task, widget::{Space, button, column, container, pick_list, row, text_input}};
@@ -13,6 +14,17 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum Mode { #[default] Local, Remote, Cloud, Ssh }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum HostChoice { Alias(String), Manual }
+impl std::fmt::Display for HostChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Alias(host) => host,
+            Self::Manual => tr("Custom (enter manually)…"),
+        })
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -36,6 +48,7 @@ pub(super) struct Config {
 
 #[derive(Clone, Debug)]
 pub(super) enum Action {
+    ChooseHost(HostChoice),
     Mode(Mode), Url(String), Token(String), TlsCa(String), Host(String), User(String), Port(String), Key(String), AgentPath(String), RemoteProfile(String),
     Save, TestRemote, TestSsh, ConnectSsh, SshConnected(uuid::Uuid, Result<super::ssh_tunnel::Tunnel, String>), DisconnectSsh, Tested(u64, Result<String, String>), SaveAs(String), SaveNamed,
     UseSaved(String), ConnectSaved(String), DisconnectSaved(String), ConnectedSaved(String, String, Result<(), String>), RemoveSaved(String), TestSaved(String),
@@ -98,6 +111,7 @@ pub(super) struct State {
     selected_mode: Mode,
     draft_url: String,
     draft_ssh: Ssh,
+    manual_host: bool,
     draft_tls_ca: String,
     route_attempt: Option<uuid::Uuid>,
     token: String, has_token: bool, name: String, dirty: bool,
@@ -276,6 +290,16 @@ impl State {
             ..Default::default()
         }
     }
+    fn host_choice(&self) -> Option<HostChoice> {
+        let host = &self.draft_ssh.host;
+        if self.manual_host { return Some(HostChoice::Manual); }
+        if host.is_empty() { return None; }
+        Some(if self.aliases.contains(host) { HostChoice::Alias(host.clone()) } else { HostChoice::Manual })
+    }
+    fn choose_host(&mut self, choice: HostChoice) {
+        self.manual_host = matches!(choice, HostChoice::Manual);
+        self.draft_ssh.host = match choice { HostChoice::Alias(host) => host, HostChoice::Manual => String::new() };
+    }
     fn select_mode(&mut self, root: &Path, mode: Mode) {
         self.cancel_attempt();
         self.selected_mode = mode;
@@ -286,7 +310,7 @@ impl State {
                 // more; leaving the old URL behind would make the saved row and
                 // the live selection disagree.
                 let config = Config { mode: Mode::Local, url: String::new(), ssh: Ssh::default(), tls_ca: String::new(), ..self.config.clone() };
-                self.result = Some(self.install_config(root, config).map(|_| "Using local gateway on this computer.".into()));
+                self.result = Some(self.install_config(root, config).map(|_| tr("Using local gateway on this computer.").into()));
             } else {
                 self.dirty = false;
             }
@@ -296,7 +320,7 @@ impl State {
     }
     fn save_selected(&mut self, root: &Path) -> Result<String, String> {
         if self.selected_mode == Mode::Remote && self.draft_url.trim().is_empty() {
-            return Err("Enter a remote URL before saving.".into());
+            return Err(tr("Enter a remote URL before saving.").into());
         }
         let mut config = self.config.clone();
         config.mode = self.selected_mode;
@@ -319,11 +343,11 @@ impl State {
         if let Some(previous) = previous {
             let except = self.config.registry.active.clone();
             if let Err(error) = move_credentials(root, &self.config.registry, except.as_deref(), &previous.url, &self.draft_url) {
-                note = format!(" Its previous sign-in could not be retired: {error}");
+                note = crate::tr_format!(" Its previous sign-in could not be retired: {error}", " 无法撤销此前的登录：{error}", " 無法撤銷此前的登入：{error}");
             }
         }
         self.dirty = false;
-        Ok(format!("Saved for the next restart.{note}"))
+        Ok(crate::tr_format!("Saved for the next restart.{note}", "已保存，将在下次重启时生效。{note}", "已儲存，將在下次重新啟動時生效。{note}"))
     }
     fn adopt(&mut self, root: &Path, id: &str) -> Result<Gateway, String> {
         let mut config = self.config.clone();
@@ -336,6 +360,7 @@ impl State {
         self.selected_mode = entry.mode;
         self.draft_url = entry.url.clone();
         self.draft_ssh = entry.ssh.clone();
+        self.manual_host = false;
         self.draft_tls_ca = entry.tls_ca.clone();
         self.token.clear();
         self.has_token = token_path(root, &entry.url).is_file();
@@ -352,7 +377,7 @@ impl State {
                 *stored = config;
             } else {
                 stored.registry.apply_edits(&self.config.registry, &config.registry)?;
-                let active = stored.registry.active().ok_or("The selected gateway was removed in another window.")?;
+                let active = stored.registry.active().ok_or(tr("The selected gateway was removed in another window."))?;
                 stored.mode = active.mode;
                 stored.url = active.url.clone();
                 stored.ssh = active.ssh.clone();
@@ -420,35 +445,35 @@ const NOT_A_SIGN_IN_LINK: &str = "That is not a Mercury sign-in link. Copy the w
 /// re-serialize it, so an empty path ("/"), an empty fragment ("#") and surrounding
 /// whitespace all describe the same request.
 fn parse_handoff(uri: &str) -> Result<Handoff, String> {
-    let url = reqwest::Url::parse(uri.trim()).map_err(|_| NOT_A_SIGN_IN_LINK.to_owned())?;
+    let url = reqwest::Url::parse(uri.trim()).map_err(|_| tr(NOT_A_SIGN_IN_LINK).to_owned())?;
     if !matches!(
         (url.scheme(), url.host_str(), url.path(), url.fragment()),
         ("mercury", Some("gateway-sign-in"), "" | "/", None | Some(""))
     ) {
-        return Err(NOT_A_SIGN_IN_LINK.into());
+        return Err(tr(NOT_A_SIGN_IN_LINK).into());
     }
     let (mut gateway, mut request) = (None, None);
     for (name, value) in url.query_pairs() {
         let slot = match name.as_ref() {
             "gateway" => &mut gateway,
             "request" => &mut request,
-            _ => return Err(NOT_A_SIGN_IN_LINK.into()),
+            _ => return Err(tr(NOT_A_SIGN_IN_LINK).into()),
         };
-        if slot.replace(value.into_owned()).is_some() { return Err(NOT_A_SIGN_IN_LINK.into()); }
+        if slot.replace(value.into_owned()).is_some() { return Err(tr(NOT_A_SIGN_IN_LINK).into()); }
     }
-    let gateway = gateway.ok_or("The link names no gateway.")?.trim().trim_end_matches('/').to_owned();
-    let request = request.ok_or("The link carries no request.")?;
+    let gateway = gateway.ok_or(tr("The link names no gateway."))?.trim().trim_end_matches('/').to_owned();
+    let request = request.ok_or(tr("The link carries no request."))?;
     // Approving spends this desktop's sign-in for that gateway, so the link may only
     // name an address such a sign-in could have been saved for.
-    let address = reqwest::Url::parse(&gateway).map_err(|_| "The link's gateway is not an address.".to_owned())?;
+    let address = reqwest::Url::parse(&gateway).map_err(|_| tr("The link's gateway is not an address.").to_owned())?;
     if !matches!(
         (address.scheme(), address.host_str()),
         ("https", _) | ("http", Some("localhost" | "127.0.0.1" | "[::1]"))
     ) {
-        return Err("The link's gateway is not an HTTPS address.".into());
+        return Err(tr("The link's gateway is not an HTTPS address.").into());
     }
     if request.len() < 8 || !request.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
-        return Err("The link's request identifier is not valid.".into());
+        return Err(tr("The link's request identifier is not valid.").into());
     }
     Ok(Handoff { gateway, request })
 }
@@ -456,32 +481,32 @@ fn parse_handoff(uri: &str) -> Result<Handoff, String> {
 /// GET {url}/api/status with the saved session token (fetchConnectionStatus).
 async fn test_remote(url: String, token: String, tls_ca: String) -> Result<String, String> {
     let base = url.trim().trim_end_matches('/').to_owned();
-    if base.is_empty() { return Err("Enter a remote URL first.".into()); }
-    let parsed = reqwest::Url::parse(&base).map_err(|_| "That URL is not valid.".to_owned())?;
-    if !matches!(parsed.scheme(), "http" | "https") { return Err("Use an https:// URL.".into()); }
+    if base.is_empty() { return Err(tr("Enter a remote URL first.").into()); }
+    let parsed = reqwest::Url::parse(&base).map_err(|_| tr("That URL is not valid.").to_owned())?;
+    if !matches!(parsed.scheme(), "http" | "https") { return Err(tr("Use an https:// URL.").into()); }
     let loopback = parsed.host_str().is_some_and(|host| matches!(host, "localhost" | "127.0.0.1" | "[::1]"));
     if parsed.scheme() == "http" && !loopback {
-        return Err("Use an https:// URL for a remote gateway.".into());
+        return Err(tr("Use an https:// URL for a remote gateway.").into());
     }
     let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(8));
     if !tls_ca.trim().is_empty() {
-        let pem = std::fs::read(tls_ca.trim()).map_err(|e| format!("Could not read the CA certificate: {e}"))?;
-        for cert in reqwest::Certificate::from_pem_bundle(&pem).map_err(|_| "Could not parse the CA certificate".to_owned())? {
+        let pem = std::fs::read(tls_ca.trim()).map_err(|e| crate::tr_format!("Could not read the CA certificate: {e}", "无法读取 CA 证书：{e}", "無法讀取 CA 憑證：{e}"))?;
+        for cert in reqwest::Certificate::from_pem_bundle(&pem).map_err(|_| tr("Could not parse the CA certificate").to_owned())? {
             builder = builder.add_root_certificate(cert);
         }
     }
     let client = builder.build().map_err(|e| e.to_string())?;
     let mut request = client.get(format!("{base}/api/status"));
     if !token.trim().is_empty() { request = request.bearer_auth(token.trim()); }
-    let response = request.send().await.map_err(|e| if e.is_timeout() { "The gateway did not answer within 8 seconds.".to_owned() } else { "Could not reach that gateway.".to_owned() })?;
+    let response = request.send().await.map_err(|e| if e.is_timeout() { tr("The gateway did not answer within 8 seconds.").to_owned() } else { tr("Could not reach that gateway.").to_owned() })?;
     match response.status().as_u16() {
-        401 | 403 => return Err("The gateway refused this token. Sign in again or paste a new session token.".into()),
-        s if s >= 400 => return Err(format!("The gateway answered HTTP {s}.")),
+        401 | 403 => return Err(tr("The gateway refused this token. Sign in again or paste a new session token.").into()),
+        s if s >= 400 => return Err(crate::tr_format!("The gateway answered HTTP {s}.", "网关返回 HTTP {s}。", "閘道返回 HTTP {s}。")),
         _ => {}
     }
     let body: serde_json::Value = response.json().await.unwrap_or_default();
     let version = body["version"].as_str().or_else(|| body["hermes_version"].as_str()).unwrap_or_default();
-    Ok(format!("Connected to {base}{}", if version.is_empty() { String::new() } else { format!(" · {version}") }))
+    Ok(crate::tr_format!("Connected to {base}{}", "已连接到 {base}{}", "已連線到 {base}{}", if version.is_empty() { String::new() } else { format!(" · {version}") }))
 }
 
 fn provider_set_body(form: &ProviderForm) -> serde_json::Value {
@@ -538,8 +563,8 @@ fn probe_script(ssh: &Ssh) -> String {
 /// ssh into the host and look for the agent, like the desktop's SSH probe.
 fn test_ssh(ssh: Ssh) -> Result<String, String> {
     let host = ssh.host.trim();
-    if host.is_empty() { return Err("Enter an SSH host before connecting.".into()); }
-    if host.starts_with('-') || ssh.user.starts_with('-') { return Err("That host is not valid.".into()); }
+    if host.is_empty() { return Err(tr("Enter an SSH host before connecting.").into()); }
+    if host.starts_with('-') || ssh.user.starts_with('-') { return Err(tr("That host is not valid.").into()); }
     let target = if ssh.user.trim().is_empty() { host.to_owned() } else { format!("{}@{host}", ssh.user.trim()) };
 
     let mut command = std::process::Command::new("ssh");
@@ -551,17 +576,17 @@ fn test_ssh(ssh: Ssh) -> Result<String, String> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     if !output.status.success() && stdout.trim().is_empty() {
         let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
-        return Err(if stderr.contains("timed out") { "SSH connection timed out. The host may be unreachable or asleep.".into() }
-            else if stderr.contains("permission denied") { "The host refused this key. Check the user and identity file.".into() }
-            else { "Could not reach that host over SSH. Check the host, port, and your network.".into() });
+        return Err(if stderr.contains("timed out") { tr("SSH connection timed out. The host may be unreachable or asleep.").into() }
+            else if stderr.contains("permission denied") { tr("The host refused this key. Check the user and identity file.").into() }
+            else { tr("Could not reach that host over SSH. Check the host, port, and your network.").into() });
     }
     let mut lines = stdout.lines();
     let platform = lines.next().unwrap_or("unknown").trim().to_owned();
     let version = lines.next().unwrap_or_default().trim();
     if version.is_empty() || version.contains("not found") || version.contains("No such file") {
-        return Err(format!("Reachable: {host} ({platform}), but the remote agent was not found. Set the agent path."));
+        return Err(crate::tr_format!("Reachable: {host} ({platform}), but the remote agent was not found. Set the agent path.", "可连接到 {host}（{platform}），但找不到远程智能体。请设置智能体路径。", "可連線到 {host}（{platform}），但找不到遠端代理程式。請設定代理程式路徑。"));
     }
-    Ok(format!("Reachable: {host} ({platform}) — Agent found · {version}"))
+    Ok(crate::tr_format!("Reachable: {host} ({platform}) — Agent found · {version}", "可连接到 {host}（{platform}）· 已找到智能体 · {version}", "可連線到 {host}（{platform}）· 已找到代理程式 · {version}"))
 }
 
 pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
@@ -587,8 +612,8 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
                 }
                 return update(app, Action::ConnectSsh);
             }
-            Mode::Cloud => { app.connections.result = Some(Err("Hermes Cloud agents connect from the Cloud tab.".into())); }
-            Mode::Local => { app.connections.result = Some(Err("This computer is already the local gateway.".into())); }
+            Mode::Cloud => { app.connections.result = Some(Err(tr("Hermes Cloud agents connect from the Cloud tab.").into())); }
+            Mode::Local => { app.connections.result = Some(Err(tr("This computer is already the local gateway.").into())); }
         }
         return Task::none();
     }
@@ -598,11 +623,11 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
                 // The tunnel's URL is local, so the route sweep would report a
                 // disconnect while leaving it running.
                 Disconnect::Tunnel => return update(app, Action::DisconnectSsh),
-                Disconnect::NotConnected => app.connections.result = Some(Err(format!("“{}” is not connected.", saved.label))),
+                Disconnect::NotConnected => app.connections.result = Some(Err(crate::tr_format!("“{}” is not connected.", "“{}”未连接。", "「{}」未連線。", saved.label))),
                 Disconnect::Routes => {
                     let routes: Vec<_> = app.gateway_pool.keys().filter(|route| saved_route_matches(route, &saved.url)).cloned().collect();
                     for route in routes { if let Err(error) = app.disconnect_gateway(&route) { app.connections.result = Some(Err(error)); return Task::none(); } }
-                    app.connections.result = Some(Ok(format!("Disconnected “{}”.", saved.label)));
+                    app.connections.result = Some(Ok(crate::tr_format!("Disconnected “{}”.", "已断开与“{}”的连接。", "已中斷與「{}」的連線。", saved.label)));
                 }
             }
         }
@@ -653,7 +678,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             state.draft_url = url.clone();
             state.signing_in = true;
             state.pending_enrollment = None;
-            state.result = Some(Ok("Approve the sign-in in your browser…".into()));
+            state.result = Some(Ok(tr("Approve the sign-in in your browser…").into()));
             let (root, target) = (root.clone(), url.clone());
             return Task::perform(async move {
                 let status = gateway_oauth::flows(&target).await?;
@@ -672,14 +697,14 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
                     state.token.clear();
                     state.has_token = false;
                     state.clear_stock_profiles();
-                    state.save_selected(&root).map(|_| format!("Signed in to {url}."))
+                    state.save_selected(&root).map(|_| crate::tr_format!("Signed in to {url}.", "已登录 {url}。", "已登入 {url}。"))
                 }),
                 Err(e) if e.starts_with("TEAM_REQUEST:") => {
                     state.pending_enrollment=Some((url.clone(), e["TEAM_REQUEST:".len()..].to_owned()));
-                    Err("This account needs approval. Copy the enrollment code for a gateway administrator, then sign in again after approval.".into())
+                    Err(tr("This account needs approval. Copy the enrollment code for a gateway administrator, then sign in again after approval.").into())
                 }
                 Err(e) if e == "NO_NATIVE" => { state.dirty = true; let _ = super::open_url(&url);
-                    Err("This gateway has no browser sign-in. Paste the session token from its dashboard, then Save.".into()) }
+                    Err(tr("This gateway has no browser sign-in. Paste the session token from its dashboard, then Save.").into()) }
                 Err(e) => Err(e),
             });
         }
@@ -692,7 +717,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             if result.is_ok() && url.trim().trim_end_matches('/') == state.config.url.trim().trim_end_matches('/') {
                 state.clear_stock_profiles();
             }
-            state.result = Some(result.map(|_| "Signed out of this gateway.".into()));
+            state.result = Some(result.map(|_| tr("Signed out of this gateway.").into()));
         }
         Action::CopyEnrollmentCode => {
             if let Some((url, code))=&state.pending_enrollment && url.trim().trim_end_matches('/')==state.config.url.trim().trim_end_matches('/') { return iced::clipboard::write(code.clone()); }
@@ -704,14 +729,14 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             // The link names the gateway and the request, so approve them there. The Remote
             // URL field only decides which connection this desktop opens afterwards.
             let (root, gateway, request) = (root.clone(), handoff.gateway, handoff.request);
-            state.result = Some(Ok("Approving the browser sign-in…".into()));
+            state.result = Some(Ok(tr("Approving the browser sign-in…").into()));
             let done = gateway.clone();
             return Task::perform(async move { gateway_oauth::approve_handoff(&root, &gateway, &request).await },
                 move |result| Message::Connection(Action::HandoffApproved(done.clone(), result)));
         }
         Action::HandoffApproved(gateway, result) => {
             changed = false;
-            state.result = Some(result.map(|_| format!("Approved the browser sign-in for {gateway}.")));
+            state.result = Some(result.map(|_| crate::tr_format!("Approved the browser sign-in for {gateway}.", "已批准 {gateway} 的浏览器登录。", "已核准 {gateway} 的瀏覽器登入。")));
             if state.result.as_ref().is_some_and(Result::is_ok) { state.handoff_uri.clear(); }
         }
         Action::AskResetGatewaySignIns(ask) => { state.confirm_reset = ask; changed = false; }
@@ -719,12 +744,13 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             changed = false;
             state.confirm_reset = false;
             state.result = Some(gateway_oauth::reset_unreadable(&root)
-                .map(|_| "Saved gateway sign-ins were reset. Sign in again with your browser.".into()));
+                .map(|_| tr("Saved gateway sign-ins were reset. Sign in again with your browser.").into()));
         }
         Action::Url(v) => { if state.draft_url != v { state.token.clear(); } state.draft_url = v; state.has_token = token_path(&root, &state.draft_url).is_file(); }
         Action::Token(v) => state.token = v,
         Action::TlsCa(v) => state.draft_tls_ca = v,
-        Action::Host(v) => state.draft_ssh.host = if v == "Custom (enter manually)…" { String::new() } else { v },
+        Action::ChooseHost(choice) => state.choose_host(choice),
+        Action::Host(v) => state.draft_ssh.host = v,
         Action::User(v) => state.draft_ssh.user = v,
         Action::Port(v) => state.draft_ssh.port = v.chars().filter(char::is_ascii_digit).take(5).collect(),
         Action::Key(v) => state.draft_ssh.key = v,
@@ -752,14 +778,14 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
                     state.has_token = true;
                 }
                 state.name.clear();
-                Ok(format!("Saved “{label}”."))
+                Ok(crate::tr_format!("Saved “{label}”.", "已保存“{label}”。", "已儲存「{label}」。"))
             }));
         }
         Action::UseSaved(id) => {
             changed = false;
             state.cancel_attempt();
             state.provider = ProviderForm::default();
-            state.result = Some(state.adopt(&root, &id).map(|entry| format!("Using “{}”.", entry.label)));
+            state.result = Some(state.adopt(&root, &id).map(|entry| crate::tr_format!("Using “{}”.", "正在使用“{}”。", "正在使用「{}」。", entry.label)));
         }
         Action::ConnectedSaved(name, _, result) => {
             changed = false;
@@ -768,7 +794,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             {
                 tls_origin = Some(origin.to_owned());
             }
-            state.result = Some(result.map(|_| format!("Connected to “{name}”.")));
+            state.result = Some(result.map(|_| crate::tr_format!("Connected to “{name}”.", "已连接到“{name}”。", "已連線到「{name}」。")));
         }
         Action::ConnectSaved(_) | Action::DisconnectSaved(_) => unreachable!(),
         Action::RenameStart(id) => {
@@ -786,7 +812,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
                 Ok(()) => {
                     state.renaming = None;
                     let label = config.registry.get(&id).map(|gateway| gateway.label.clone()).unwrap_or_default();
-                    state.install_config(&root, config).map(|_| format!("Renamed to “{label}”."))
+                    state.install_config(&root, config).map(|_| crate::tr_format!("Renamed to “{label}”.", "已重命名为“{label}”。", "已重新命名為「{label}」。"))
                 }
                 Err(error) => Err(error),
             };
@@ -811,14 +837,15 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
                     state.selected_mode = Mode::Local;
                     state.draft_url.clear();
                     state.draft_ssh = Ssh::default();
+                    state.manual_host = false;
                     state.draft_tls_ca.clear();
                     state.has_token = false;
                 }
                 if owns_token(&removed) && state.config.registry.sharing_target(&removed.url, None).is_none() {
                     delete_token(&root, &removed.url)
-                        .map_err(|error| format!("Gateway removed, but its sign-in could not be cleared: {error}"))?;
+                        .map_err(|error| crate::tr_format!("Gateway removed, but its sign-in could not be cleared: {error}", "已移除网关，但无法清除登录信息：{error}", "已移除閘道，但無法清除登入資訊：{error}"))?;
                 }
-                Ok(if was_active { format!("Removed “{}”. Using this computer.", removed.label) } else { format!("Removed “{}”.", removed.label) })
+                Ok(if was_active { crate::tr_format!("Removed “{}”. Using this computer.", "已移除“{}”，正在使用此电脑。", "已移除「{}」，正在使用此電腦。", removed.label) } else { crate::tr_format!("Removed “{}”.", "已移除“{}”。", "已移除「{}」。", removed.label) })
             }));
         }
         Action::TestSaved(id) => {
@@ -841,7 +868,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
                     return Task::perform(async move { tokio::task::spawn_blocking(move || test_ssh(ssh)).await.map_err(|e| e.to_string()).and_then(|r| r) },
                         move |r| Message::Connection(Action::Tested(rev, r)));
                 }
-                Mode::Local => { state.testing = false; state.result = Some(Err("This computer needs no connection test.".into())); }
+                Mode::Local => { state.testing = false; state.result = Some(Err(tr("This computer needs no connection test.").into())); }
             }
         }
         Action::TestRemote => {
@@ -868,7 +895,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             let attempt = state.start_attempt();
             state.selected_mode = Mode::Ssh;
             state.connecting = true;
-            state.result = Some(Ok("Starting the agent on the remote machine…".into()));
+            state.result = Some(Ok(tr("Starting the agent on the remote machine…").into()));
             let ssh = state.draft_ssh.clone();
             return Task::perform(async move { tokio::task::spawn_blocking(move || super::ssh_tunnel::connect(&root, ssh)).await.map_err(|e| e.to_string()).and_then(|r| r) },
                 move |r| Message::Connection(Action::SshConnected(attempt, r)));
@@ -880,7 +907,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
                 state.result = Some(match result {
                     Ok(tunnel) => match state.save_selected(&root) {
                         Ok(_) => {
-                            let message = format!("Connected to {}. New messages run there.", tunnel.host);
+                            let message = crate::tr_format!("Connected to {}. New messages run there.", "已连接到 {}。新消息将在那里处理。", "已連線到 {}。新訊息將在那裡處理。", tunnel.host);
                             if let Some(previous) = state.tunnel.replace(tunnel) {
                                 std::thread::spawn(move || previous.close());
                             }
@@ -906,7 +933,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             let conn = match provider_connection {
                 Some(Ok(conn)) => conn,
                 Some(Err(error)) => { state.provider.result = Some(Err(error)); return Task::none(); }
-                None => { state.provider.result = Some(Err("Open a gateway connection first.".into())); return Task::none(); }
+                None => { state.provider.result = Some(Err(tr("Open a gateway connection first.").into())); return Task::none(); }
             };
             state.provider_revision = state.provider_revision.wrapping_add(1);
             let revision = state.provider_revision;
@@ -919,7 +946,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             changed = false;
             state.provider.loading = false;
             match result {
-                Ok(value) => provider_status(&mut state.provider, &value, "Loaded the gateway provider."),
+                Ok(value) => provider_status(&mut state.provider, &value, tr("Loaded the gateway provider.")),
                 Err(error) => {
                     if let Some((_, origin)) = error.split_once("TLS_CERT_REQUIRED:") {
                         tls_origin = Some(origin.trim().to_owned());
@@ -936,12 +963,12 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             let conn = match provider_connection {
                 Some(Ok(conn)) => conn,
                 Some(Err(error)) => { state.provider.result = Some(Err(error)); return Task::none(); }
-                None => { state.provider.result = Some(Err("Open a gateway connection first.".into())); return Task::none(); }
+                None => { state.provider.result = Some(Err(tr("Open a gateway connection first.").into())); return Task::none(); }
             };
             let base_url = state.provider.base_url.trim().to_owned();
             let model = state.provider.model.trim().to_owned();
             if base_url.is_empty() || model.is_empty() {
-                state.provider.result = Some(Err("Enter a provider URL and model first.".into()));
+                state.provider.result = Some(Err(tr("Enter a provider URL and model first.").into()));
                 return Task::none();
             }
             let body = provider_set_body(&state.provider);
@@ -957,7 +984,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             state.provider.saving = false;
             match result {
                 Ok(value) => {
-                    provider_status(&mut state.provider, &value, "Provider saved. The next turn uses it.");
+                    provider_status(&mut state.provider, &value, tr("Provider saved. The next turn uses it."));
                     refresh_chat = true;
                 }
                 Err(error) => {
@@ -972,7 +999,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         Action::OpenLogs => {
             changed = false;
             let opener = if cfg!(target_os = "macos") { "open" } else if cfg!(windows) { "explorer" } else { "xdg-open" };
-            if let Err(e) = std::process::Command::new(opener).arg(&root).spawn() { state.result = Some(Err(format!("Could not open the folder: {e}"))); }
+            if let Err(e) = std::process::Command::new(opener).arg(&root).spawn() { state.result = Some(Err(crate::tr_format!("Could not open the folder: {e}", "无法打开文件夹：{e}", "無法開啟資料夾：{e}"))); }
         }
     }
     if changed {
@@ -1076,29 +1103,29 @@ fn segment<'a>(label: &'static str, active: bool, message: Message, p: ui::Palet
 fn provider_card(state: &State, dark: bool) -> Element<'_, Message> {
     let p = ui::palette(dark);
     let form = &state.provider;
-    let key_hint = if form.has_key { "saved · paste to replace" } else { "Paste API key" };
+    let key_hint = if form.has_key { tr("saved · paste to replace") } else { tr("Paste API key") };
     let field = |placeholder: &'static str, value: &str, action: fn(String) -> Action| -> Element<'_, Message> {
         text_input(placeholder, value).size(13).padding([7, 10]).width(280)
             .style(settings::field_style(dark)).on_input(move |v| Message::Connection(action(v))).into()
     };
     let rows = vec![
-        settings::card_row("Provider base URL", "The endpoint the remote gateway uses for model calls. HTTPS, or HTTP on loopback.",
+        settings::card_row(tr("Provider base URL"), tr("The endpoint the remote gateway uses for model calls. HTTPS, or HTTP on loopback."),
             field("https://api.example.com/v1", &form.base_url, Action::ProviderBaseUrl), dark),
-        settings::card_row("Model", "The default model for new and idle remote sessions.",
+        settings::card_row(tr("Model"), tr("The default model for new and idle remote sessions."),
             field("model-id", &form.model, Action::ProviderModel), dark),
-        settings::card_row("API key", "Stored on the remote gateway and never returned. Leave blank to keep the saved key.",
+        settings::card_row(tr("API key"), tr("Stored on the remote gateway and never returned. Leave blank to keep the saved key."),
             text_input(key_hint, &form.api_key).secure(true).size(13).padding([7, 10]).width(280)
                 .style(settings::field_style(dark)).on_input(|v| Message::Connection(Action::ProviderApiKey(v))).into(), dark),
     ];
     let busy = form.loading || form.saving;
     let controls = row![
-        button(text(if form.loading { "Loading…" } else { "Load" }).size(12)).padding([5, 10]).style(ui::quiet_button)
+        button(text(if form.loading { tr("Loading…") } else { tr("Load") }).size(12)).padding([5, 10]).style(ui::quiet_button)
             .on_press_maybe((!busy).then_some(Message::Connection(Action::ProviderLoad))),
-        button(text(if form.saving { "Saving…" } else { "Save provider" }).size(12)).padding([5, 12])
+        button(text(if form.saving { tr("Saving…") } else { tr("Save provider") }).size(12)).padding([5, 12])
             .on_press_maybe((!busy).then_some(Message::Connection(Action::ProviderSave))),
     ].spacing(8).align_y(Alignment::Center);
     let mut card = column![
-        settings::section_title("Remote provider", dark),
+        settings::section_title(tr("Remote provider"), dark),
         settings::card(rows, dark),
         controls,
     ].spacing(8);
@@ -1106,10 +1133,10 @@ fn provider_card(state: &State, dark: bool) -> Element<'_, Message> {
         card = card.push(text(match result { Ok(message) | Err(message) => message.as_str() }).size(12)
             .color(if result.is_ok() { p.accent } else { Color::from_rgb8(232, 98, 98) }));
     } else if !form.source.is_empty() {
-        let source = if form.source == "profile" { "saved profile" } else { &form.source };
-        card = card.push(text(format!("Loaded from {source}. The key is not shown.")).size(12).color(p.muted));
+        let source = if form.source == "profile" { tr("saved profile") } else { &form.source };
+        card = card.push(text(crate::tr_format!("Loaded from {source}. The key is not shown.", "已从{source}加载。不显示密钥。", "已從{source}載入。不顯示金鑰。")).size(12).color(p.muted));
     } else {
-        card = card.push(text("Load the current provider or enter one and save it.").size(12).color(p.muted));
+        card = card.push(text(tr("Load the current provider or enter one and save it.")).size(12).color(p.muted));
     }
     card.into()
 }
@@ -1119,55 +1146,55 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     let input = |placeholder: &'static str, value: &str, on: fn(String) -> Action| text_input(placeholder, value).size(13).padding([7, 10]).width(280)
         .style(settings::field_style(dark)).on_input(move |v| Message::Connection(on(v)));
     let modes = container(row![
-        segment("Local", mode == Mode::Local, Message::Connection(Action::Mode(Mode::Local)), p),
-        segment("Remote", mode == Mode::Remote, Message::Connection(Action::Mode(Mode::Remote)), p),
+        segment(tr("Local"), mode == Mode::Local, Message::Connection(Action::Mode(Mode::Local)), p),
+        segment(tr("Remote"), mode == Mode::Remote, Message::Connection(Action::Mode(Mode::Remote)), p),
         segment("Hermes Cloud", mode == Mode::Cloud, Message::Connection(Action::Mode(Mode::Cloud)), p),
         segment("SSH", mode == Mode::Ssh, Message::Connection(Action::Mode(Mode::Ssh)), p),
     ].spacing(2)).padding(2).style(move |_| ui::panel(p.ink(0.03), 4.0, Some(p.ink(0.06))));
     let description = match mode {
-        Mode::Local => "Start a private Mercury backend on localhost. This is the default and works offline.",
-        Mode::Remote => "Connect Mercury to a remote gateway.",
-        Mode::Cloud => "Sign in once to Hermes Cloud and pick from the agents on your account — no URL to paste.",
-        Mode::Ssh => "Connect to an agent on another machine over SSH.",
+        Mode::Local => tr("Start a private Mercury backend on localhost. This is the default and works offline."),
+        Mode::Remote => tr("Connect Mercury to a remote gateway."),
+        Mode::Cloud => tr("Sign in once to Hermes Cloud and pick from the agents on your account — no URL to paste."),
+        Mode::Ssh => tr("Connect to an agent on another machine over SSH."),
     };
-    let mut body = column![settings::section_title("Connection mode", dark), modes, text(description).size(13).color(p.muted)].spacing(10);
+    let mut body = column![settings::section_title(tr("Connection mode"), dark), modes, text(description).size(13).color(p.muted)].spacing(10);
     if mode != Mode::Remote && !state.handoff_uri.is_empty() {
-        body = body.push(text("Browser sign-in is waiting. Open Remote to approve it.").size(12).color(p.muted));
+        body = body.push(text(tr("Browser sign-in is waiting. Open Remote to approve it.")).size(12).color(p.muted));
     }
     match mode {
         Mode::Local => { body = body.push(Space::new().height(8)).push(super::local_gateway::view(app)); }
         Mode::Remote => {
-            let token_hint = if state.has_token { "saved · paste to replace" } else { "Paste session token" };
+            let token_hint = if state.has_token { tr("saved · paste to replace") } else { tr("Paste session token") };
             body = body.push(Space::new().height(8)).push(settings::card(vec![
-                settings::card_row("Remote URL", "Base URL for the remote dashboard backend. Path prefixes are supported, for example /mercury.",
+                settings::card_row(tr("Remote URL"), tr("Base URL for the remote dashboard backend. Path prefixes are supported, for example /mercury."),
                     input("https://mercury.example.com", &state.draft_url, Action::Url).into(), dark),
-                settings::card_row("Session token", "The dashboard session token used for REST and WebSocket access. Leave blank to keep the saved token.",
+                settings::card_row(tr("Session token"), tr("The dashboard session token used for REST and WebSocket access. Leave blank to keep the saved token."),
                     text_input(token_hint, &state.token).secure(true).size(13).padding([7, 10]).width(280).style(settings::field_style(dark))
                         .on_input(|v| Message::Connection(Action::Token(v))).into(), dark),
-                settings::card_row("CA certificate", "Optional PEM file for a gateway signed by a private certificate authority.",
-                    input("Path to CA certificate", &state.draft_tls_ca, Action::TlsCa).into(), dark),
+                settings::card_row(tr("CA certificate"), tr("Optional PEM file for a gateway signed by a private certificate authority."),
+                    input(tr("Path to CA certificate"), &state.draft_tls_ca, Action::TlsCa).into(), dark),
             ], dark));
             let url = state.draft_url.trim().to_owned();
             let status = app.library.as_ref().map(|l| gateway_oauth::status(l.root(), &url)).unwrap_or_default();
             let signed = status == Status::SignedIn;
-            let mut oauth = row![text(if signed { "Signed in with the gateway's browser sign-in." } else { "Hosted gateways sign in with your browser; self-hosted ones may use a session token." }).size(12).color(p.muted).width(Fill)].spacing(8).align_y(Alignment::Center);
-            if signed { oauth = oauth.push(button(text("Sign out").size(12)).padding([5, 10]).style(ui::quiet_button).on_press(Message::Connection(Action::GatewaySignOut))); }
-            oauth = oauth.push(button(text(if state.signing_in { "Waiting for browser…" } else if signed { "Sign in again" } else { "Sign in with browser" }).size(12)).padding([5, 12])
+            let mut oauth = row![text(if signed { tr("Signed in with the gateway's browser sign-in.") } else { tr("Hosted gateways sign in with your browser; self-hosted ones may use a session token.") }).size(12).color(p.muted).width(Fill)].spacing(8).align_y(Alignment::Center);
+            if signed { oauth = oauth.push(button(text(tr("Sign out")).size(12)).padding([5, 10]).style(ui::quiet_button).on_press(Message::Connection(Action::GatewaySignOut))); }
+            oauth = oauth.push(button(text(if state.signing_in { tr("Waiting for browser…") } else if signed { tr("Sign in again") } else { tr("Sign in with browser") }).size(12)).padding([5, 12])
                 .on_press_maybe((!state.signing_in && !url.is_empty() && status != Status::ResetAvailable)
                     .then(|| Message::Connection(Action::GatewaySignIn(url.clone())))));
             body = body.push(Space::new().height(6)).push(oauth);
             if state.pending_enrollment.as_ref().is_some_and(|(base, _)| base.trim().trim_end_matches('/')==url.trim().trim_end_matches('/')) {
-                body=body.push(button(text("Copy enrollment code").size(12)).padding([5,10]).style(ui::quiet_button).on_press(Message::Connection(Action::CopyEnrollmentCode)));
+                body=body.push(button(text(tr("Copy enrollment code")).size(12)).padding([5,10]).style(ui::quiet_button).on_press(Message::Connection(Action::CopyEnrollmentCode)));
             }
-            body = body.push(text_input("Paste Mercury browser sign-in link", &state.handoff_uri).size(12).padding([7, 10]).on_input(|v| Message::Connection(Action::HandoffUri(v))));
+            body = body.push(text_input(tr("Paste Mercury browser sign-in link"), &state.handoff_uri).size(12).padding([7, 10]).on_input(|v| Message::Connection(Action::HandoffUri(v))));
             if !state.handoff_uri.is_empty() {
                 match parse_handoff(&state.handoff_uri) {
                     Ok(handoff) => {
-                        body = body.push(text(format!("Compare this code with the browser: {}", &handoff.request[..8])).size(12).color(p.muted));
+                        body = body.push(text(crate::tr_format!("Compare this code with the browser: {}", "请与浏览器中的验证码核对：{}", "請與瀏覽器中的驗證碼核對：{}", &handoff.request[..8])).size(12).color(p.muted));
                         if !handoff.is_for(&url) {
-                            body = body.push(text(format!("This link approves a browser sign-in to {}. Set that as the Remote URL to connect here.", handoff.gateway)).size(12).color(p.muted));
+                            body = body.push(text(crate::tr_format!("This link approves a browser sign-in to {}. Set that as the Remote URL to connect here.", "此链接将批准在浏览器中登录 {}。如需在此连接，请将其设为远程 URL。", "此連結將核准在瀏覽器中登入 {}。如需在此連線，請將其設為遠端 URL。", handoff.gateway)).size(12).color(p.muted));
                         }
-                        body = body.push(button(text("Codes match — approve browser sign-in").size(12)).padding([5, 12]).on_press(Message::Connection(Action::HandoffApprove)));
+                        body = body.push(button(text(tr("Codes match — approve browser sign-in")).size(12)).padding([5, 12]).on_press(Message::Connection(Action::HandoffApprove)));
                     }
                     Err(error) => body = body.push(text(error).size(12).color(p.muted)),
                 }
@@ -1177,45 +1204,50 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
                 let ask = |label, action| button(text(label).size(12)).padding([5, 10]).style(ui::quiet_button)
                     .on_press_maybe((!state.signing_in).then_some(Message::Connection(action)));
                 let (about, controls) = if state.confirm_reset {
-                    ("This deletes the sign-ins of every gateway in this profile and cannot be undone. Reset them?",
-                        row![ask("Cancel", Action::AskResetGatewaySignIns(false)), ask("Reset all gateway sign-ins", Action::ResetUnreadableGatewaySignIns)].spacing(8))
+                    (tr("This deletes the sign-ins of every gateway in this profile and cannot be undone. Reset them?"),
+                        row![ask(tr("Cancel"), Action::AskResetGatewaySignIns(false)), ask(tr("Reset all gateway sign-ins"), Action::ResetUnreadableGatewaySignIns)].spacing(8))
                 } else {
-                    ("Mercury could not open them. If your system's keychain is locked or Mercury was refused access, unlock it and restart Mercury. Reset them only if the key is lost.",
-                        row![ask("Reset…", Action::AskResetGatewaySignIns(true))])
+                    (tr("Mercury could not open them. If your system's keychain is locked or Mercury was refused access, unlock it and restart Mercury. Reset them only if the key is lost."),
+                        row![ask(tr("Reset…"), Action::AskResetGatewaySignIns(true))])
                 };
-                body = body.push(settings::card(vec![settings::card_row("Saved browser sign-ins are unreadable", about, controls.into(), dark)], dark));
+                body = body.push(settings::card(vec![settings::card_row(tr("Saved browser sign-ins are unreadable"), about, controls.into(), dark)], dark));
             }
             body = body.push(Space::new().height(12)).push(provider_card(state, dark));
         }
         Mode::Cloud => {
             let signed_in = app.portal_connected;
             body = body.push(Space::new().height(8)).push(settings::card(vec![settings::card_row(
-                if signed_in { "Signed in to Hermes Cloud" } else { "Hermes Cloud" },
-                if signed_in { "Your Nous account is signed in. Cloud agents on this account appear here once Hermes Cloud is enabled for it." }
-                    else { "Sign in to Hermes Cloud to discover the agents on your account." },
-                button(text(if signed_in { "Account" } else { "Sign in to Hermes Cloud" }).size(13)).padding([7, 12])
+                if signed_in { tr("Signed in to Hermes Cloud") } else { "Hermes Cloud" },
+                if signed_in { tr("Your Nous account is signed in. Cloud agents on this account appear here once Hermes Cloud is enabled for it.") }
+                    else { tr("Sign in to Hermes Cloud to discover the agents on your account.") },
+                button(text(if signed_in { tr("Account") } else { tr("Sign in to Hermes Cloud") }).size(13)).padding([7, 12])
                     .on_press(Message::SettingsView(settings::View::Accounts)).into(), dark)], dark));
             if signed_in { body = body.push(Space::new().height(12)).push(cloud_agents(state, dark)); }
             body = body.push(Space::new().height(12)).push(settings::card(vec![settings::card_row(
-                "Remote provider", "Provider changes require the deployment token. Browser sign-ins are read-only.",
-                text("Read-only").size(12).color(p.muted).into(), dark)], dark));
+                tr("Remote provider"), tr("Provider changes require the deployment token. Browser sign-ins are read-only."),
+                text(tr("Read-only")).size(12).color(p.muted).into(), dark)], dark));
         }
         Mode::Ssh => {
-            let mut hosts: Vec<String> = state.aliases.clone(); hosts.push("Custom (enter manually)…".into());
-            let selected = state.aliases.iter().find(|a| **a == state.draft_ssh.host).cloned();
-            let host_control: Element<'_, Message> = if state.aliases.is_empty() || (selected.is_none() && !state.draft_ssh.host.is_empty()) {
-                input("user@host or alias", &state.draft_ssh.host, Action::Host).into()
+            let host_input = || input(tr("user@host or alias"), &state.draft_ssh.host, Action::Host);
+            let host_control: Element<'_, Message> = if state.aliases.is_empty() {
+                host_input().into()
             } else {
-                pick_list(hosts, selected, |h| Message::Connection(Action::Host(h))).placeholder("Select a host…").text_size(13).padding([7, 10]).width(280).into()
+                let mut hosts: Vec<_> = state.aliases.iter().cloned().map(HostChoice::Alias).collect();
+                hosts.push(HostChoice::Manual);
+                let selected = state.host_choice();
+                let manual = matches!(selected, Some(HostChoice::Manual));
+                let picker = pick_list(hosts, selected, |h| Message::Connection(Action::ChooseHost(h)))
+                    .placeholder(tr("Select a host…")).text_size(13).padding([7, 10]).width(280);
+                if manual { column![picker, host_input()].spacing(6).into() } else { picker.into() }
             };
             body = body.push(Space::new().height(8)).push(settings::card(vec![
-                settings::card_row("Host", "A Host alias from ~/.ssh/config, or Custom to type one.", host_control, dark),
-                settings::card_row("User", "Blank = ~/.ssh/config or your current user.", input("from ~/.ssh/config", &state.draft_ssh.user, Action::User).into(), dark),
-                settings::card_row("Port", "Blank = 22 or the ~/.ssh/config port.", input("22", &state.draft_ssh.port, Action::Port).into(), dark),
-                settings::card_row("Identity file", "Private key path. Blank = ssh-agent or ~/.ssh/config.", input("~/.ssh/id_ed25519", &state.draft_ssh.key, Action::Key).into(), dark),
-                settings::card_row("Agent path (optional)", "Full path to the remote agent binary. Blank = auto-detect.", input("auto-detect", &state.draft_ssh.agent_path, Action::AgentPath).into(), dark),
-                settings::card_row("Remote profile (optional)", "Run a named profile on the remote machine. Blank uses its default profile.", input("default", &state.draft_ssh.profile, Action::RemoteProfile).into(), dark),
-            ], dark)).push(text("The first presented host key is trusted and pinned; later changes fail closed.").size(12).color(p.muted));
+                settings::card_row(tr("Host"), tr("A Host alias from ~/.ssh/config, or Custom to type one."), host_control, dark),
+                settings::card_row(tr("User"), tr("Blank = ~/.ssh/config or your current user."), input(tr("from ~/.ssh/config"), &state.draft_ssh.user, Action::User).into(), dark),
+                settings::card_row(tr("Port"), tr("Blank = 22 or the ~/.ssh/config port."), input("22", &state.draft_ssh.port, Action::Port).into(), dark),
+                settings::card_row(tr("Identity file"), tr("Private key path. Blank = ssh-agent or ~/.ssh/config."), input("~/.ssh/id_ed25519", &state.draft_ssh.key, Action::Key).into(), dark),
+                settings::card_row(tr("Agent path (optional)"), tr("Full path to the remote agent binary. Blank = auto-detect."), input("auto-detect", &state.draft_ssh.agent_path, Action::AgentPath).into(), dark),
+                settings::card_row(tr("Remote profile (optional)"), tr("Run a named profile on the remote machine. Blank uses its default profile."), input("default", &state.draft_ssh.profile, Action::RemoteProfile).into(), dark),
+            ], dark)).push(text(tr("The first presented host key is trusted and pinned; later changes fail closed.")).size(12).color(p.muted));
             body = body.push(Space::new().height(12)).push(provider_card(state, dark));
         }
     }
@@ -1223,26 +1255,26 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
         body = body.push(text(match result { Ok(s) | Err(s) => s.as_str() }).size(13).color(if result.is_ok() { p.accent } else { Color::from_rgb8(232, 98, 98) }));
     }
     if mode != Mode::Cloud && mode != Mode::Local {
-        let test: Option<(&str, Action)> = match mode { Mode::Remote => Some(("Test remote", Action::TestRemote)), Mode::Ssh => Some(("Test SSH", Action::TestSsh)), _ => None };
+        let test: Option<(&str, Action)> = match mode { Mode::Remote => Some((tr("Test remote"), Action::TestRemote)), Mode::Ssh => Some((tr("Test SSH"), Action::TestSsh)), _ => None };
         let mut actions = row![].spacing(12).align_y(Alignment::Center);
         if let Some((label, action)) = test {
-            actions = actions.push(button(text(if state.testing { "Testing…" } else { label }).size(13)).padding([7, 12]).style(ui::quiet_button)
+            actions = actions.push(button(text(if state.testing { tr("Testing…") } else { label }).size(13)).padding([7, 12]).style(ui::quiet_button)
                 .on_press_maybe((!state.testing).then_some(Message::Connection(action))));
         }
         if mode == Mode::Ssh {
             actions = actions.push(if state.tunnel.is_some() {
-                button(text("Disconnect").size(13)).padding([7, 14]).style(ui::quiet_button).on_press(Message::Connection(Action::DisconnectSsh))
+                button(text(tr("Disconnect")).size(13)).padding([7, 14]).style(ui::quiet_button).on_press(Message::Connection(Action::DisconnectSsh))
             } else {
-                button(text(if state.connecting { "Connecting…" } else { "Connect" }).size(13)).padding([7, 14])
+                button(text(if state.connecting { tr("Connecting…") } else { tr("Connect") }).size(13)).padding([7, 14])
                     .on_press_maybe((!state.connecting && !state.draft_ssh.host.trim().is_empty()).then_some(Message::Connection(Action::ConnectSsh)))
             });
         }
-        actions = actions.push(Space::new().width(Fill)).push(button(text("Save for next restart").size(13)).padding([7, 14])
+        actions = actions.push(Space::new().width(Fill)).push(button(text(tr("Save for next restart")).size(13)).padding([7, 14])
             .on_press_maybe(state.dirty.then_some(Message::Connection(Action::Save))));
         body = body.push(actions);
         body = body.push(text(match mode {
-            Mode::Remote => "Once saved with a URL and session token, new messages run on this gateway and their replies are kept in your local chat.",
-            _ => "Connect starts the agent on that machine over SSH and tunnels to it; while connected, new messages run there and their replies are kept in your local chat.",
+            Mode::Remote => tr("Once saved with a URL and session token, new messages run on this gateway and their replies are kept in your local chat."),
+            _ => tr("Connect starts the agent on that machine over SSH and tunnels to it; while connected, new messages run there and their replies are kept in your local chat."),
         }).size(12).color(p.muted));
     }
     // Saved connections (connections-registry.tsx). Every saved gateway is a row
@@ -1260,55 +1292,87 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
         if state.renaming.as_ref().is_some_and(|(renaming, _)| *renaming == id) {
             let draft = state.renaming.as_ref().map(|(_, draft)| draft.clone()).unwrap_or_default();
             saved_rows.push(container(row![
-                text_input("Name this connection", &draft).size(13).padding([7, 10]).width(Length::Fill)
+                text_input(tr("Name this connection"), &draft).size(13).padding([7, 10]).width(Length::Fill)
                     .style(settings::field_style(dark)).on_input(|v| Message::Connection(Action::RenameInput(v))),
-                button(text("Rename").size(13)).padding([7, 12]).on_press(Message::Connection(Action::RenameCommit)),
-                button(text("Cancel").size(13)).padding([7, 12]).style(ui::quiet_button).on_press(Message::Connection(Action::RenameCancel)),
+                button(text(tr("Rename")).size(13)).padding([7, 12]).on_press(Message::Connection(Action::RenameCommit)),
+                button(text(tr("Cancel")).size(13)).padding([7, 12]).style(ui::quiet_button).on_press(Message::Connection(Action::RenameCancel)),
             ].spacing(8).align_y(Alignment::Center)).padding([10, 16]).into());
             continue;
         }
-        let mut detail = format!("{} · {}", match entry.mode { Mode::Local => "Local", Mode::Remote => "Remote", Mode::Cloud => "Cloud", Mode::Ssh => "SSH" }, entry.target());
-        if row_in_use(active_row.as_deref(), &id) { detail.push_str(" · In use"); }
-        detail.push_str(if connected { " · Connected" } else { " · Disconnected" });
+        let mut detail = format!("{} · {}", match entry.mode { Mode::Local => tr("Local"), Mode::Remote => tr("Remote"), Mode::Cloud => tr("Cloud"), Mode::Ssh => "SSH" }, entry.target());
+        if row_in_use(active_row.as_deref(), &id) { detail.push_str(tr(" · In use")); }
+        detail.push_str(if connected { tr(" · Connected") } else { tr(" · Disconnected") });
         let dial = |label: &'static str, action: Action| button(text(label).size(12)).padding([5, 10]).on_press(Message::Connection(action));
         let mut controls = row![].spacing(6);
         match entry.mode {
             Mode::Remote | Mode::Ssh => {
                 controls = controls
-                    .push(button(text("Test").size(12)).padding([5, 10]).style(ui::quiet_button).on_press(Message::Connection(Action::TestSaved(id.clone()))))
-                    .push(dial(if connected { "Disconnect" } else { "Connect" }, if connected { Action::DisconnectSaved(id.clone()) } else { Action::ConnectSaved(id.clone()) }));
+                    .push(button(text(tr("Test")).size(12)).padding([5, 10]).style(ui::quiet_button).on_press(Message::Connection(Action::TestSaved(id.clone()))))
+                    .push(dial(if connected { tr("Disconnect") } else { tr("Connect") }, if connected { Action::DisconnectSaved(id.clone()) } else { Action::ConnectSaved(id.clone()) }));
             }
             Mode::Cloud | Mode::Local => {}
         }
         if !row_in_use(active_row.as_deref(), &id) {
-            controls = controls.push(dial("Use", Action::UseSaved(id.clone())));
+            controls = controls.push(dial(tr("Use"), Action::UseSaved(id.clone())));
         }
         controls = controls
-            .push(button(text("Rename").size(12)).padding([5, 10]).style(ui::quiet_button).on_press(Message::Connection(Action::RenameStart(id.clone()))))
-            .push(button(text("Remove").size(12)).padding([5, 10]).style(ui::quiet_button).on_press(Message::Connection(Action::RemoveSaved(id.clone()))));
+            .push(button(text(tr("Rename")).size(12)).padding([5, 10]).style(ui::quiet_button).on_press(Message::Connection(Action::RenameStart(id.clone()))))
+            .push(button(text(tr("Remove")).size(12)).padding([5, 10]).style(ui::quiet_button).on_press(Message::Connection(Action::RemoveSaved(id.clone()))));
         saved_rows.push(settings::card_row_owned(entry.label.clone(), detail, controls.into(), dark));
     }
     saved_rows.push(container(row![
-        text_input("Name this connection (blank names it after its host)", &state.name).size(13).padding([7, 10]).width(Length::Fill).style(settings::field_style(dark)).on_input(|v| Message::Connection(Action::SaveAs(v))),
-        button(text("Save connection").size(13)).padding([7, 12]).on_press(Message::Connection(Action::SaveNamed)),
+        text_input(tr("Name this connection (blank names it after its host)"), &state.name).size(13).padding([7, 10]).width(Length::Fill).style(settings::field_style(dark)).on_input(|v| Message::Connection(Action::SaveAs(v))),
+        button(text(tr("Save connection")).size(13)).padding([7, 12]).on_press(Message::Connection(Action::SaveNamed)),
     ].spacing(8).align_y(Alignment::Center)).padding([12, 16]).into());
     if shows_gateway_search(state.config.registry.gateways.len(), &state.filter) {
         // Keep the field while it narrows the list, even if a removal drops the
         // count below the threshold, or the filter would apply with no way to
         // clear it.
-        saved_rows.insert(0, container(text_input("Search gateways", &state.filter).size(13).padding([7, 10]).width(Length::Fill)
+        saved_rows.insert(0, container(text_input(tr("Search gateways"), &state.filter).size(13).padding([7, 10]).width(Length::Fill)
             .style(settings::field_style(dark)).on_input(|v| Message::Connection(Action::Filter(v)))).padding([12, 16]).into());
     }
-    body = body.push(Space::new().height(16)).push(settings::section_title("Saved connections", dark)).push(settings::card(saved_rows, dark));
-    body = body.push(Space::new().height(16)).push(settings::section_title("Diagnostics", dark)).push(settings::card(vec![settings::card_row(
-        "Open logs", "Reveal the desktop data folder in your file manager — useful when the gateway fails to start.",
-        button(text("Open logs").size(13)).padding([7, 12]).on_press(Message::Connection(Action::OpenLogs)).into(), dark)], dark));
+    body = body.push(Space::new().height(16)).push(settings::section_title(tr("Saved connections"), dark)).push(settings::card(saved_rows, dark));
+    body = body.push(Space::new().height(16)).push(settings::section_title(tr("Diagnostics"), dark)).push(settings::card(vec![settings::card_row(
+        tr("Open logs"), tr("Reveal the desktop data folder in your file manager — useful when the gateway fails to start."),
+        button(text(tr("Open logs")).size(13)).padding([7, 12]).on_press(Message::Connection(Action::OpenLogs)).into(), dark)], dark));
     settings::settings_content(body.into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssh_aliases_are_distinct_from_the_manual_choice_in_every_language() {
+        use crate::i18n::{Language, activate};
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = Mercury::new();
+            app.connections = State::default();
+            assert_eq!(app.connections.host_choice(), None);
+            app.connections.draft_ssh.host = "user@host".into();
+            assert_eq!(app.connections.host_choice(), Some(HostChoice::Manual));
+            for (language, label) in [
+                (Language::English, "Custom (enter manually)…"),
+                (Language::Simplified, "自定义（手动输入）…"),
+                (Language::Traditional, "自訂（手動輸入）…"),
+            ] {
+                activate(Some(language));
+                app.connections.aliases.push(label.into());
+                let alias = HostChoice::Alias(label.into());
+                assert_eq!(HostChoice::Manual.to_string(), label);
+                assert_eq!(alias.to_string(), label);
+                let _ = update(&mut app, Action::ChooseHost(HostChoice::Manual));
+                assert!(app.connections.draft_ssh.host.is_empty());
+                assert_eq!(app.connections.host_choice(), Some(HostChoice::Manual));
+                let _ = update(&mut app, Action::Host(label.into()));
+                assert_eq!(app.connections.host_choice(), Some(HostChoice::Manual));
+                let _ = update(&mut app, Action::ChooseHost(alias.clone()));
+                assert_eq!(app.connections.draft_ssh.host, label);
+                assert_eq!(app.connections.host_choice(), Some(alias));
+            }
+            activate(None);
+        });
+    }
 
     #[test]
     fn legacy_connection_probes_the_saved_agent_and_writes_only_agent_path() {
@@ -1719,35 +1783,35 @@ mod tests {
 fn cloud_agents(state: &State, dark: bool) -> Element<'_, Message> {
     use mercury_engine::portal::CloudDiscovery;
     let p = super::ui::palette(dark);
-    let mut header = row![text("Your agents").size(13).font(super::ui::medium()), Space::new().width(Fill)].spacing(6).align_y(iced::Alignment::Center);
-    if state.cloud_org.is_some() { header = header.push(button(text("Change org").size(12)).padding([3, 8]).style(super::ui::quiet_button).on_press(Message::Connection(Action::CloudDiscover(None)))); }
-    header = header.push(button(text(if state.cloud_loading { "Loading…" } else { "Refresh" }).size(12)).padding([3, 8]).style(super::ui::quiet_button)
+    let mut header = row![text(tr("Your agents")).size(13).font(super::ui::medium()), Space::new().width(Fill)].spacing(6).align_y(iced::Alignment::Center);
+    if state.cloud_org.is_some() { header = header.push(button(text(tr("Change org")).size(12)).padding([3, 8]).style(super::ui::quiet_button).on_press(Message::Connection(Action::CloudDiscover(None)))); }
+    header = header.push(button(text(if state.cloud_loading { tr("Loading…") } else { tr("Refresh") }).size(12)).padding([3, 8]).style(super::ui::quiet_button)
         .on_press_maybe((!state.cloud_loading).then(|| Message::Connection(Action::CloudDiscover(state.cloud_org.clone())))));
     let mut col = column![header].spacing(8);
     match &state.cloud {
-        _ if state.cloud_loading => col = col.push(text("Loading your agents…").size(12).color(p.muted)),
+        _ if state.cloud_loading => col = col.push(text(tr("Loading your agents…")).size(12).color(p.muted)),
         None => {}
         Some(Err(e)) => col = col.push(text(e.clone()).size(12).color(p.muted)),
         Some(Ok(CloudDiscovery::PickOrg(orgs))) => {
-            col = col.push(text("Choose an organization").size(12).color(p.muted));
-            let rows = orgs.iter().map(|o| settings::card_row_owned(o.name.clone(), format!("Role: {}", o.role),
-                button(text("Select").size(12)).padding([5, 12]).on_press(Message::Connection(Action::CloudDiscover(Some(o.slug.clone().unwrap_or(o.id.clone()))))).into(), dark)).collect();
+            col = col.push(text(tr("Choose an organization")).size(12).color(p.muted));
+            let rows = orgs.iter().map(|o| settings::card_row_owned(o.name.clone(), crate::tr_format!("Role: {}", "角色：{}", "角色：{}", o.role),
+                button(text(tr("Select")).size(12)).padding([5, 12]).on_press(Message::Connection(Action::CloudDiscover(Some(o.slug.clone().unwrap_or(o.id.clone()))))).into(), dark)).collect();
             col = col.push(settings::card(rows, dark));
         }
         Some(Ok(CloudDiscovery::Agents { agents, .. })) if agents.is_empty() => {
-            col = col.push(row![text("No agents found on this account. Create one in the ").size(12).color(p.muted),
-                button(text("Nous portal").size(12)).padding(0).style(super::ui::quiet_button).on_press(Message::Link("https://portal.nousresearch.com/agents".into())),
-                text(", then refresh.").size(12).color(p.muted)].align_y(iced::Alignment::Center));
+            col = col.push(row![text(tr("No agents found on this account. Create one in the ")).size(12).color(p.muted),
+                button(text(tr("Nous portal")).size(12)).padding(0).style(super::ui::quiet_button).on_press(Message::Link("https://portal.nousresearch.com/agents".into())),
+                text(tr(", then refresh.")).size(12).color(p.muted)].align_y(iced::Alignment::Center));
         }
         Some(Ok(CloudDiscovery::Agents { agents, .. })) => {
             let rows = agents.iter().map(|a| {
                 let active = a.dashboard_url.as_deref().is_some_and(|u| u.trim_end_matches('/') == state.config.url.trim().trim_end_matches('/') && state.config.mode == Mode::Remote);
-                let action: Element<'_, Message> = if active { text("Active in this window").size(12).color(p.accent).into() } else {
-                    button(text(if a.dashboard_url.is_some() { "Connect" } else { "Provisioning…" }).size(12)).padding([5, 12])
+                let action: Element<'_, Message> = if active { text(tr("Active in this window")).size(12).color(p.accent).into() } else {
+                    button(text(if a.dashboard_url.is_some() { tr("Connect") } else { tr("Provisioning…") }).size(12)).padding([5, 12])
                         .on_press_maybe(a.dashboard_url.clone().map(|u| Message::Connection(Action::CloudConnect(u)))).into()
                 };
                 let known = !a.gateway_state.trim().is_empty() && !a.gateway_state.eq_ignore_ascii_case("unknown");
-                settings::card_row_owned(a.name.clone(), if known { format!("Status: {}", a.gateway_state) } else { String::new() }, action, dark)
+                settings::card_row_owned(a.name.clone(), if known { crate::tr_format!("Status: {}", "状态：{}", "狀態：{}", a.gateway_state) } else { String::new() }, action, dark)
             }).collect();
             col = col.push(settings::card(rows, dark));
         }

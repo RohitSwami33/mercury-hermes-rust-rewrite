@@ -15,6 +15,9 @@ use std::{
     },
 };
 
+mod external;
+pub use external::{ExternalFire, ExternalReceipt, ExternalTicket};
+
 const MAX_JOBS: usize = 1000;
 const MAX_RUNS: usize = 5000;
 const MAX_INBOX: usize = 500;
@@ -386,7 +389,9 @@ impl Store {
                 .find(|job| job.id == id)
                 .context("Scheduled job not found")?;
             *job = build(draft, now, Some(job))?;
-            Ok(job.clone())
+            let updated = job.clone();
+            external::revoke(document, id)?;
+            Ok(updated)
         })
     }
     pub fn pause(&self, id: &str, now: DateTime<Utc>) -> Result<()> {
@@ -396,7 +401,7 @@ impl Store {
             job.state = "paused".into();
             job.paused_at = Some(stamp(now));
             job.next_run_at = None;
-            Ok(())
+            external::revoke(document, id)
         })
     }
     pub fn resume(&self, id: &str, now: DateTime<Utc>) -> Result<()> {
@@ -426,6 +431,7 @@ impl Store {
                 "Scheduled job not found"
             );
             document.jobs.retain(|job| job.id != id);
+            external::revoke(document, id)?;
             for run in &mut document.runs {
                 if run.job_id == id && run.status.live() {
                     run.cancel_requested = true;
@@ -515,11 +521,7 @@ impl Store {
                     continue;
                 }
                 let lateness = (now - at).num_seconds();
-                let grace = if job.grace_minutes == Some(0) {
-                    30
-                } else {
-                    grace_seconds(job, at)?
-                };
+                let grace = occurrence_grace(job, at)?;
                 if lateness > grace && (job.grace_minutes == Some(0) || job.catch_up != Some(true))
                 {
                     let job = &mut document.jobs[index];
@@ -1069,7 +1071,10 @@ fn same_timing(a: &Schedule, b: &Schedule) -> bool {
         _ => false,
     }
 }
-fn grace_seconds(job: &Job, at: DateTime<Utc>) -> Result<i64> {
+fn occurrence_grace(job: &Job, at: DateTime<Utc>) -> Result<i64> {
+    if job.grace_minutes == Some(0) {
+        return Ok(30);
+    }
     if let Some(minutes) = job.grace_minutes {
         return Ok(i64::from(minutes) * 60);
     }
@@ -1147,6 +1152,7 @@ fn claim(
         job: job.clone(),
         run: run.clone(),
     };
+    external::record_winner(document, &run)?;
     document.runs.push(run);
     Ok(claim)
 }

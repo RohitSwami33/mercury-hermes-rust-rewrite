@@ -17,6 +17,10 @@ use std::{
     time::Instant,
 };
 
+mod pool;
+pub use pool::CredentialPool;
+pub(crate) use pool::Member;
+
 static COOLDOWNS: LazyLock<Mutex<HashMap<[u8; 32], Instant>>> = LazyLock::new(Default::default);
 
 pub(crate) fn cooldown_until(identity: &[u8; 32]) -> Option<Instant> {
@@ -465,6 +469,7 @@ pub(crate) struct Chain {
     primary: Config,
     options: GenerationOptions,
     remaining: std::vec::IntoIter<FallbackProvider>,
+    pooled: bool,
     routing: ProviderRoutingPolicy,
     required: RequiredCapabilities,
     skipped: Vec<String>,
@@ -480,6 +485,7 @@ impl Chain {
             primary,
             options,
             remaining: routes.into_iter(),
+            pooled: false,
             routing: ProviderRoutingPolicy::default(),
             required: RequiredCapabilities::default(),
             skipped: Vec::new(),
@@ -523,6 +529,9 @@ impl Chain {
         profile: &Path,
         seen: &mut HashSet<[u8; 32]>,
     ) -> Option<Provider> {
+        if self.pooled {
+            return self.next_member(profile, seen).await;
+        }
         for route in self.remaining.by_ref() {
             let label = format!("{} ({})", route.model, route.provider);
             let Ok(target) = InferenceTarget::parse(&route.provider) else {

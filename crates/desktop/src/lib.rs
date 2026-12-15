@@ -1,4 +1,7 @@
 //! Native Mercury client. Execution and durable transcripts belong to the engine.
+mod i18n;
+use i18n::tr;
+pub(crate) use i18n::tr_format;
 mod ui;
 mod session_catalog;
 mod session_order;
@@ -111,11 +114,10 @@ const COMPOSER_ID: &str = "composer";
 struct CronSidebar { open: bool, visible: usize, hover: Option<String>, peek: Option<String>, menu: Option<String> }
 #[derive(Debug, Clone)]
 enum CronUi { Toggle, More, Hover(Option<String>), Peek(String), Menu(String), Trigger(String), Pause(String, bool), Manage(String), Delete(String) }
-/// Quick Entry dismisses on focus loss or Escape (only its own window acts on these).
+/// Quick Entry handles Escape in its input so IME cancellation keeps the draft.
 fn quick_entry_window_event(event: iced::Event, _status: iced::event::Status, id: iced::window::Id) -> Option<Message> {
     match event {
         iced::Event::Window(iced::window::Event::Unfocused) => Some(Message::QuickEntry(quick_entry::Action::Unfocused(id))),
-        iced::Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) => Some(Message::QuickEntry(quick_entry::Action::Unfocused(id))),
         _ => None,
     }
 }
@@ -272,7 +274,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         if role != Some("gateway") {
             println!("Mercury {}", updates::current());
             if matches!(role, Some("-h" | "--help")) {
-                println!("Usage: mercury [mercury://…]\n       mercury gateway --help\n       mercury --version");
+                let usage = mercury_engine::language::Language::detect().select("Usage: ", "用法：", "用法：");
+                println!("{usage}mercury [mercury://…]\n       mercury gateway --help\n       mercury --version");
             }
             return Ok(());
         }
@@ -280,7 +283,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             .and_then(|runtime| runtime.block_on(mercury_gateway::owner::serve(std::env::args().skip(2))));
         if let Err(error) = result {
             if !mercury_gateway::owner::report_operator_error(&error) {
-                eprintln!("Gateway startup failed: {error:#}");
+                let failure = mercury_engine::language::Language::detect().select("Gateway startup failed: ", "网关启动失败：", "閘道啟動失敗：");
+                eprintln!("{failure}{error:#}");
             }
             std::process::exit(1);
         }
@@ -642,7 +646,7 @@ impl Mercury {
             capabilities:capabilities::State::default(), billing:billing::State::default(), notifications:notifications::State::default(), profile_settings:profile_settings::State::default(), settings_view: settings::View::default(),
             settings_query: String::new(), settings_navigation_open: false, fresh_draft: false,
             models: models::State::default(),
-            voice: voice::State::open(),
+            voice: voice::State::default(),
             draft_files: attachments::DraftFiles::default(),
             agents_menu: false, thinking_open: Default::default(), session_menu: None, composer_menu: false, message_menu: None, tool_runs_open: std::collections::HashMap::new(), pinned_collapsed: false, agent_chats_folded: None, folded_folders: Default::default(), pin_drag: None, free_tier: free_tier::State::default(), reveal: motion::Reveal::default(), session_filter_menu: false, archive_filter: ArchiveFilter::Active, session_order: session_order::SessionOrder::default(), has_archived_sessions: false, modifiers: keyboard::Modifiers::default(),
             command_search: String::new(), command_source: command_center::Source::All, command_sessions: Vec::new(), command_error: None,
@@ -687,8 +691,9 @@ impl Mercury {
                 let active = app.startup_catalog(requested.as_deref());
                 app.restore_gateway_chat(active);
             }
-            Err(error) => app.error(format!("Could not open your chat library: {error:#}")),
+            Err(error) => app.error(crate::tr_format!("Could not open your chat library: {error:#}", "无法打开聊天库：{error:#}", "無法開啟聊天資料庫：{error:#}")),
         }
+        app.voice = voice::State::open();
         let mut initial = vec![];
         if app.profile_settings.saved.auto_archive { initial.push(Task::done(Message::ProfileSetting(profile_settings::Action::Maintain))); }
         let voice_events = iced::futures::stream::unfold(app.voice.events(), |receiver| async move { receiver.recv().await.ok().map(|event| (event, receiver)) });
@@ -886,7 +891,7 @@ impl Mercury {
     fn save_tabs(&mut self) {
         if self.secondary { return; }
         if self.connections.config.mode != connections::Mode::Local { return; }
-        if let Some(library) = &self.library && let Err(error) = self.tabs.save(library.root()) { self.error(format!("Could not save session tabs: {error}")); }
+        if let Some(library) = &self.library && let Err(error) = self.tabs.save(library.root()) { self.error(crate::tr_format!("Could not save session tabs: {error}", "无法保存会话标签页：{error}", "無法儲存工作階段分頁：{error}")); }
     }
     fn clear_draft_files(&mut self) {
         if !self.draft_files.files.is_empty() && let Some(current) = &self.current
@@ -934,7 +939,7 @@ impl Mercury {
     fn create_chat(&mut self) {
         if self.running { return; }
         if self.connections.config.mode != connections::Mode::Local { self.create_gateway_chat(); return; }
-        if self.draft_files.pending > 0 { self.note("Wait for the attachment to finish before opening another tab."); return; }
+        if self.draft_files.pending > 0 { self.note(tr("Wait for the attachment to finish before opening another tab.")); return; }
         self.voice.stop_all();
         if self.current.as_ref().is_some_and(|summary| draft_surface(summary, &self.history))
             && self.composer.text().trim().is_empty() && self.draft_files.files.is_empty()
@@ -989,6 +994,8 @@ impl Mercury {
             Command::Settings => self.update(Message::Navigate(Screen::Provider)),
             Command::Capabilities => self.update(Message::Navigate(Screen::Tools)),
             Command::Artifacts => self.update(Message::Navigate(Screen::Artifacts)),
+            Command::Routines => self.update(Message::Navigate(Screen::Cron)),
+            Command::Starmap => self.update(Message::Navigate(Screen::Starmap)),
             Command::OpenFolder => { self.screen = Screen::Workspaces; self.palette_open_folder = true; self.update(Message::BrowseWorkspace) }
             Command::SessionsImport => self.update(Message::Navigate(Screen::Import)),
             Command::Models => self.update(Message::SettingsView(settings::View::Models)),
@@ -1022,10 +1029,10 @@ impl Mercury {
                     self.fresh_draft = self.current.as_ref().is_some_and(|summary| draft_surface(summary, &self.history));
                     self.refresh_archived_availability();
                 } else {
-                    if self.running { self.note("Stop the current response before switching session tabs."); return Task::none(); }
-                    if self.draft_files.pending > 0 { self.note("Wait for the attachment to finish before switching tabs."); return Task::none(); }
+                    if self.running { self.note(tr("Stop the current response before switching session tabs.")); return Task::none(); }
+                    if self.draft_files.pending > 0 { self.note(tr("Wait for the attachment to finish before switching tabs.")); return Task::none(); }
                     let summary = self.find_chat(&id);
-                    if let Some(summary) = summary { self.open_chat(summary); } else { self.error("This session is no longer in the local library."); return Task::none(); }
+                    if let Some(summary) = summary { self.open_chat(summary); } else { self.error(tr("This session is no longer in the local library.")); return Task::none(); }
                 }
                 if pressed { self.tabs.dragging = Some(id.clone()); }
                 self.save_tabs();
@@ -1036,7 +1043,7 @@ impl Mercury {
             }
             Action::Close(id) => {
                 let current = self.current.as_ref().is_some_and(|current| current.id == id);
-                if current && (self.running || self.draft_files.pending > 0) { self.note("This session is still working. Stop the response before closing its tab."); return Task::none(); }
+                if current && (self.running || self.draft_files.pending > 0) { self.note(tr("This session is still working. Stop the response before closing its tab.")); return Task::none(); }
                 if current && let Err(error) = self.save_draft() { self.error(error); return Task::none(); }
                 let previous = self.tabs.clone();
                 let next = self.tabs.close(&id);
@@ -1045,7 +1052,7 @@ impl Mercury {
                         if let Some(summary) = self.find_chat(&next) {
                             self.open_chat(summary);
                             if self.current.as_ref().is_none_or(|current| current.id != next) { self.tabs = previous; return Task::none(); }
-                        } else { self.tabs = previous; self.error("Could not open the next session tab."); return Task::none(); }
+                        } else { self.tabs = previous; self.error(tr("Could not open the next session tab.")); return Task::none(); }
                     } else {
                         self.current = None; self.session = None; self.history = History::default(); self.rebuild_markdown();
                         self.composer = text_editor::Content::new();
@@ -1074,7 +1081,7 @@ impl Mercury {
                 }
             }
             Action::CloseAll => {
-                if self.running || self.draft_files.pending > 0 { self.note("Stop the current response before closing all session tabs."); return Task::none(); }
+                if self.running || self.draft_files.pending > 0 { self.note(tr("Stop the current response before closing all session tabs.")); return Task::none(); }
                 if let Err(error) = self.save_draft() { self.error(error); return Task::none(); }
                 let ids: Vec<_> = self.tabs.entries.iter().map(|tab| tab.id.clone()).collect();
                 for id in ids { self.tabs.close(&id); }
@@ -1083,7 +1090,7 @@ impl Mercury {
                 self.create_chat(); self.save_tabs();
             }
             Action::Reopen => {
-                if self.running { self.note("Stop the current response before reopening a session tab."); return Task::none(); }
+                if self.running { self.note(tr("Stop the current response before reopening a session tab.")); return Task::none(); }
                 while let Some(id) = self.tabs.reopen() {
                     if let Some(summary) = self.find_chat(&id) { self.open_chat(summary); break; }
                 }
@@ -1126,14 +1133,17 @@ impl Mercury {
         self.modifiers = match &event { keyboard::Event::KeyPressed { modifiers, .. } | keyboard::Event::KeyReleased { modifiers, .. } | keyboard::Event::ModifiersChanged(modifiers) => *modifiers };
         if self.shortcuts.is_capturing() { return self.shortcuts.update(shortcuts::Message::Capture(event)).map(Message::Shortcuts); }
         if self.vault.has_dialog() && matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) { return profiles::with_owner(self, |app| vault::update(app, vault::Message::Cancel)); }
-        if (self.voice.recording || self.voice.authorizing || self.voice.finishing) && matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) { return self.voice_update(voice::Action::CancelRecord); }
+        if (self.voice.recording || self.voice.authorizing || self.voice.finishing) && matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) {
+            if status == iced::event::Status::Ignored { return self.voice_update(voice::Action::CancelRecord); }
+            return Task::none();
+        }
         if let Some(task)=reasoning::keyboard(self,&event){return task;}
         if self.models.picker && matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) { return self.close_model_picker(); }
         let action = self.shortcuts.bindings().action_for_event(&event, status == iced::event::Status::Captured);
         if self.commands.is_open() {
             if action == Some(shortcuts::Action::Palette) { return self.update(Message::OpenCommands); }
-            if let Some(message) = commands::key_message(&event) {
-                if !matches!(message, commands::Message::Activate) || status == iced::event::Status::Ignored { return self.update(Message::Commands(message)); }
+            if status == iced::event::Status::Ignored && let Some(message) = commands::key_message(&event) {
+                return self.update(Message::Commands(message));
             }
             return Task::none();
         }
@@ -1252,11 +1262,11 @@ impl Mercury {
             | Message::Reasoning(reasoning::Action::Pick(_) | reasoning::Action::Fast | reasoning::Action::Toggle)
             | Message::Account(accounts::Action::Use(_)) | Message::SaveProvider);
         if self.chat.held.applying && edits_settings {
-            self.note("Wait for your new chat settings to apply before changing them again.");
+            self.note(tr("Wait for your new chat settings to apply before changing them again."));
             return Task::none();
         }
         if self.chat.submitting && edits_settings {
-            self.note("Wait for the message to be acknowledged before changing chat settings.");
+            self.note(tr("Wait for the message to be acknowledged before changing chat settings."));
             return Task::none();
         }
         let before = (self.config.kind, self.config.base_url.clone(), self.config.model.clone(), self.config.api_key.clone(), self.config.cliproxyapi.clone(), serde_json::json!(self.models.options));
@@ -1414,7 +1424,7 @@ impl Mercury {
             Message::DraftIdle(revision)=>{
                 if revision!=self.draft_revision { return self.draft_timer(); }
                 self.draft_save_pending=false;
-                if let Err(error)=self.save_draft(){self.error(format!("Could not save your draft: {error}"));}
+                if let Err(error)=self.save_draft(){self.error(crate::tr_format!("Could not save your draft: {error}", "无法保存草稿：{error}", "無法儲存草稿：{error}"));}
             }
             Message::Attachment(action) => return self.attachment_action(action),
             Message::Send => return self.send(),
@@ -1440,7 +1450,7 @@ impl Mercury {
                 self.machines.invalidate(route);
                 if self.chat.connection().as_ref().is_some_and(|active| Arc::ptr_eq(active, &conn)) {
                     self.bots.clear_remote(); teams::disconnected(self,route);
-                    return self.gateway_update(remote::Update::Offline("Gateway disconnected".into()));
+                    return self.gateway_update(remote::Update::Offline(tr("Gateway disconnected").into()));
                 }
             }
             Message::Teams(action) => return teams::update(self, action),
@@ -1472,13 +1482,13 @@ impl Mercury {
             Message::CommandRefresh => self.refresh_command_center(),
             Message::CommandOpenSession(id) => {
                 if self.current.as_ref().is_some_and(|current| current.id == id) { self.screen = Screen::Chat; }
-                else if self.running { self.command_error = Some("Stop the current response before switching sessions.".into()); }
+                else if self.running { self.command_error = Some(tr("Stop the current response before switching sessions.").into()); }
                 else if self.chat.is_remote() {
                     if let Some(summary) = self.find_chat(&id) { self.open_chat(summary); }
                 } else if let Some(library) = &self.library {
                     match library.session(&id) {
                         Ok(summary) => { self.banner = None; self.open_chat(summary); }
-                        Err(error) => self.command_error = Some(format!("Could not open that session: {error:#}")),
+                        Err(error) => self.command_error = Some(crate::tr_format!("Could not open that session: {error:#}", "无法打开会话：{error:#}", "無法開啟工作階段：{error:#}")),
                     }
                 }
                 return widget::operation::snap_to_end(SCROLL_ID);
@@ -1558,7 +1568,7 @@ impl Mercury {
                 self.agents_menu = false;
                 if self.connections.stock_profile() != profile {
                     if self.draft_files.pending > 0 {
-                        self.note("Wait for the attachment to finish before switching agents.");
+                        self.note(tr("Wait for the attachment to finish before switching agents."));
                         return Task::none();
                     }
                     self.connections.select_agent(&profile);
@@ -1583,7 +1593,7 @@ impl Mercury {
                                 if self.current.as_ref().is_some_and(|current| current.id == id) { self.current = Some(updated); }
                                 self.session_menu = None; self.refresh_sessions();
                             }
-                            Err(error) => self.error(format!("Could not update session pin: {error:#}")),
+                            Err(error) => self.error(crate::tr_format!("Could not update session pin: {error:#}", "无法更改置顶状态：{error:#}", "無法變更釘選狀態：{error:#}")),
                         }
                     }
                 }
@@ -1616,14 +1626,14 @@ impl Mercury {
                 } else if let Some(library) = &self.library {
                     match library.move_pinned(&id, before.as_deref()) {
                         Ok(()) => self.refresh_sessions(),
-                        Err(error) => self.error(format!("Could not move the pin: {error:#}")),
+                        Err(error) => self.error(crate::tr_format!("Could not move the pin: {error:#}", "无法移动置顶项：{error:#}", "無法移動釘選項目：{error:#}")),
                     }
                 }
             }
             Message::FreeTier(action) => return free_tier::update(self, action),
             Message::PinMoved(epoch, result) if epoch == self.run_id => match result {
                 Ok(_) => self.refresh_sessions(),
-                Err(error) => self.error(format!("Could not move the pin: {error}")),
+                Err(error) => self.error(crate::tr_format!("Could not move the pin: {error}", "无法移动置顶项：{error}", "無法移動釘選項目：{error}")),
             },
             Message::CatalogPinned(epoch, id, pinned, result) if epoch == self.run_id => match result {
                 Ok(_) => {
@@ -1633,14 +1643,14 @@ impl Mercury {
                     self.session_menu = None;
                     self.refresh_sessions();
                 }
-                Err(error) => self.error(format!("Could not update session pin: {error}")),
+                Err(error) => self.error(crate::tr_format!("Could not update session pin: {error}", "无法更改置顶状态：{error}", "無法變更釘選狀態：{error}")),
             },
             Message::ArchiveSession(id, archived) => {
                 let is_current = self.current.as_ref().is_some_and(|current| current.id == id);
-                if self.running && is_current { self.note("Stop the current response before archiving this session."); return Task::none(); }
-                if is_current && self.draft_files.archiving(&id, self.run_id) { self.note("This chat is still being archived."); return Task::none(); }
-                if archived && is_current && self.draft_files.pending > 0 { self.note("Wait for the attachment to finish before archiving this session."); return Task::none(); }
-                if archived && is_current && self.draft_files.picking(&id, self.run_id) { self.note("Finish choosing the attachment before archiving this session."); return Task::none(); }
+                if self.running && is_current { self.note(tr("Stop the current response before archiving this session.")); return Task::none(); }
+                if is_current && self.draft_files.archiving(&id, self.run_id) { self.note(tr("This chat is still being archived.")); return Task::none(); }
+                if archived && is_current && self.draft_files.pending > 0 { self.note(tr("Wait for the attachment to finish before archiving this session.")); return Task::none(); }
+                if archived && is_current && self.draft_files.picking(&id, self.run_id) { self.note(tr("Finish choosing the attachment before archiving this session.")); return Task::none(); }
                 if is_current && let Err(error) = self.save_draft() { self.error(error); return Task::none(); }
                 let summary = self.find_chat(&id).or_else(|| (!self.chat.is_remote()).then(|| self.library.as_ref().and_then(|library| library.session(&id).ok())).flatten());
                 if summary.as_ref().is_some_and(|summary| summary.source == SessionSource::Native) {
@@ -1665,7 +1675,7 @@ impl Mercury {
                             }
                             self.refresh_sessions();
                         }
-                        Err(error) => self.error(format!("Could not archive session: {error:#}")),
+                        Err(error) => self.error(crate::tr_format!("Could not archive session: {error:#}", "无法归档会话：{error:#}", "無法封存工作階段：{error:#}")),
                     }
                 }
             }
@@ -1685,7 +1695,7 @@ impl Mercury {
                         }
                         self.refresh_sessions();
                     }
-                    Err(error) => self.error(format!("Could not archive session: {error}")),
+                    Err(error) => self.error(crate::tr_format!("Could not archive session: {error}", "无法归档会话：{error}", "無法封存工作階段：{error}")),
                 }
             },
             Message::CatalogPinned(..) | Message::CatalogSessionChanged(..) | Message::PinMoved(..) => {},
@@ -1781,7 +1791,7 @@ impl Mercury {
                         let cancel = CancellationToken::new(); self.portal_cancel = Some(cancel.clone()); self.portal_login = Some(login.clone());
                         return Task::perform(async move { login.finish(cancel).await.map_err(|e| format!("{e:#}")) }, move |result| Message::PortalFinished(id, result));
                     }
-                    Err(error) => self.error(format!("Could not start Nous Portal sign in: {error}")),
+                    Err(error) => self.error(crate::tr_format!("Could not start Nous Portal sign in: {error}", "无法启动 Nous Portal 登录：{error}", "無法啟動 Nous Portal 登入：{error}")),
                 }
             }
             Message::PortalFinished(id, result) if id == self.portal_id => {
@@ -1794,7 +1804,7 @@ impl Mercury {
                         self.models.invalidate();self.models.load_options(&self.config);
                         if let Err(error) = Preferences::save(&self.config, None) { self.error(error); }
                         else {
-                            self.note("Signed in with Nous Portal.");
+                            self.note(tr("Signed in with Nous Portal."));
                             if std::mem::take(&mut self.return_to_composer){
                                 self.screen=Screen::Chat;
                                 let held=starter::release(self);
@@ -1803,13 +1813,13 @@ impl Mercury {
                             self.screen=Screen::Provider;self.settings_view=settings::View::Accounts;return self.discover_models();
                         }
                     }
-                    Err(error) => self.error(format!("Nous Portal sign in: {error}")),
+                    Err(error) => self.error(crate::tr_format!("Nous Portal sign in: {error}", "Nous Portal 登录：{error}", "Nous Portal 登入：{error}")),
                 }
             }
             Message::PortalCancel => {
                 if let Some(cancel) = self.portal_cancel.take() { cancel.cancel(); }
                 self.portal_id = self.portal_id.wrapping_add(1); self.portal_starting = false;
-                self.portal_login = None; self.note("Sign in cancelled.");
+                self.portal_login = None; self.note(tr("Sign in cancelled."));
             }
             Message::PortalBegun(..) | Message::PortalFinished(..) => {},
             Message::WorkspacePath(value) => self.workspace_path = value,
@@ -1826,7 +1836,7 @@ impl Mercury {
                                 self.sync_workspace_memory(root),
                             ]);
                         }
-                        Err(error) => self.error(format!("Could not add workspace: {error:#}")),
+                        Err(error) => self.error(crate::tr_format!("Could not add workspace: {error:#}", "无法添加工作区：{error:#}", "無法新增工作區：{error:#}")),
                     }
                 }
             }
@@ -1838,7 +1848,7 @@ impl Mercury {
                             if let Some(summary) = self.sessions.first().cloned() { self.open_chat(summary); } else { self.create_chat(); }
                             self.banner = None;
                         }
-                        Err(error) => self.error(format!("Could not select workspace: {error:#}")),
+                        Err(error) => self.error(crate::tr_format!("Could not select workspace: {error:#}", "无法选择工作区：{error:#}", "無法選擇工作區：{error:#}")),
                     }
                 }
             }
@@ -1851,7 +1861,7 @@ impl Mercury {
                 if let Some(library) = &self.library {
                     match library.move_project(&id, up) {
                         Ok(projects) => self.projects = projects,
-                        Err(error) => self.error(format!("Could not move project: {error:#}")),
+                        Err(error) => self.error(crate::tr_format!("Could not move project: {error:#}", "无法移动项目：{error:#}", "無法移動專案：{error:#}")),
                     }
                 }
             }
@@ -1870,15 +1880,15 @@ impl Mercury {
                             self.banner = None;
                             return self.sync_workspace_memory(root);
                         }
-                        Err(error) => self.error(format!("Could not rename project: {error:#}")),
+                        Err(error) => self.error(crate::tr_format!("Could not rename project: {error:#}", "无法重命名项目：{error:#}", "無法重新命名專案：{error:#}")),
                     }
                 }
             }
             Message::WorkspaceMemorySynced(Ok(value)) if value["projects_ready"] == false => {
-                self.note("Project saved. Its memory file will update after the current memory query.");
+                self.note(tr("Project saved. Its memory file will update after the current memory query."));
             }
             Message::WorkspaceMemorySynced(Err(error)) => {
-                self.error(format!("Project saved. Could not update project memory: {error}"));
+                self.error(crate::tr_format!("Project saved. Could not update project memory: {error}", "项目已保存。无法更新项目记忆：{error}", "專案已儲存。無法更新專案記憶：{error}"));
             }
             Message::WorkspaceMemorySynced(Ok(_)) => {}
             Message::ArchiveResults(scope, result) => {
@@ -1890,12 +1900,12 @@ impl Mercury {
                                 .collect();
                             if hits.is_empty() {
                                 self.archive_results = None;
-                                self.note("No Archive results.");
+                                self.note(tr("No Archive results."));
                             } else {
                                 self.archive_results = Some((scope, hits));
                             }
                         }
-                        Err(error) => self.error(format!("Archive search failed: {error}")),
+                        Err(error) => self.error(crate::tr_format!("Archive search failed: {error}", "归档搜索失败：{error}", "搜尋封存失敗：{error}")),
                     }
                 }
             }
@@ -1932,7 +1942,7 @@ impl Mercury {
                 if let (Some(current), Some(title)) = (&self.current, self.rename.clone()) {
                     let title = title.trim().to_owned();
                     if title.is_empty() || title.chars().count() > 200 {
-                        self.error("Chat titles must contain 1-200 characters.");
+                        self.error(tr("Chat titles must contain 1-200 characters."));
                     } else if current.source == SessionSource::Native {
                         match self.rename_gateway(title, self.run_id) {
                             Ok(task) => return task,
@@ -1941,7 +1951,7 @@ impl Mercury {
                     } else if let Some(library) = &self.library {
                         match library.rename_session(&current.id, &title) {
                             Ok(updated) => { self.current = Some(updated); self.rename = None; self.refresh_sessions(); }
-                            Err(error) => self.error(format!("Could not rename chat: {error:#}")),
+                            Err(error) => self.error(crate::tr_format!("Could not rename chat: {error:#}", "无法重命名聊天：{error:#}", "無法重新命名聊天：{error:#}")),
                         }
                     }
                 }
@@ -1949,7 +1959,7 @@ impl Mercury {
             Message::Copy(value) => return iced::clipboard::write(value),
             Message::Link(url) => {
                 if url.starts_with("https://") || url.starts_with("http://") { if let Err(error) = open_url(&url) { self.error(error); } }
-                else { self.note("Only HTTP and HTTPS links can be opened from a response."); }
+                else { self.note(tr("Only HTTP and HTTPS links can be opened from a response.")); }
             }
             Message::Scrolled(is_hud, bottom, offset) => {
                 if self.pending_scroll_restore || is_hud != self.hud_transcript_active() {
@@ -2006,7 +2016,7 @@ impl Mercury {
             }
             Message::OpenAgentTerminal(terminal_id) => {
                 if !mercury_engine::herdr::valid_id(&terminal_id) {
-                    self.error("This result does not contain a valid agent terminal ID.");
+                    self.error(tr("This result does not contain a valid agent terminal ID."));
                     return Task::none();
                 }
                 self.sync_terminal_context();
@@ -2024,15 +2034,15 @@ impl Mercury {
                         if let Some(library) = &self.library {
                             match library.session(&id) {
                                 Ok(summary) if !self.running => { self.open_chat(summary); Task::none() },
-                                Ok(_) => { self.note("Stop the current response before opening another session."); Task::none() },
-                                Err(error) => { self.error(format!("Could not open artifact session: {error:#}")); Task::none() },
+                                Ok(_) => { self.note(tr("Stop the current response before opening another session.")); Task::none() },
+                                Err(error) => { self.error(crate::tr_format!("Could not open artifact session: {error:#}", "无法打开生成内容所在的会话：{error:#}", "無法開啟產出內容所在的工作階段：{error:#}")); Task::none() },
                             }
                         } else { Task::none() }
                     }
                     Some(artifacts::Effect::OpenLink(url)) => { self.webview.clear_offer(); self.update(Message::Link(url)) }
                     Some(artifacts::Effect::OpenFile(path)) => {
                         let opener = if cfg!(target_os = "macos") { "open" } else if cfg!(windows) { "explorer" } else { "xdg-open" };
-                        if let Err(error) = std::process::Command::new(opener).arg(&path).spawn() { self.error(format!("Could not open the file: {error}")); }
+                        if let Err(error) = std::process::Command::new(opener).arg(&path).spawn() { self.error(crate::tr_format!("Could not open the file: {error}", "无法打开文件：{error}", "無法開啟檔案：{error}")); }
                         Task::none()
                     }
                     Some(artifacts::Effect::Copy(value)) => iced::clipboard::write(value),
@@ -2051,7 +2061,7 @@ impl Mercury {
                 let connection = remote::Connection::new(root, remote::Route::Local, self.config.clone());
                 return Task::perform(async move {
                     let reply = connection.request("cron.chat", serde_json::json!({"job_id":job})).await?;
-                    reply["session_id"].as_str().map(str::to_owned).ok_or_else(|| "Routine chat unavailable".to_owned())
+                    reply["session_id"].as_str().map(str::to_owned).ok_or_else(|| tr("Routine chat unavailable").to_owned())
                 }, |result| Message::Scheduled(scheduled::Action::OpenedRoutine(result)));
             }
             Message::Cron(action) => {
@@ -2084,7 +2094,7 @@ impl Mercury {
                     Ok(scheduled::TriggerResult::Chat(id)) => return self.update(Message::Scheduled(scheduled::Action::OpenedRoutine(Ok(id)))),
                     Ok(scheduled::TriggerResult::Completed { .. }) => {
                         self.screen = Screen::Cron;
-                        self.note("Scheduled script completed. Its output is shown in the run details.");
+                        self.note(tr("Scheduled script completed. Its output is shown in the run details."));
                     }
                     Err(error) => self.error(error),
                 }
@@ -2093,13 +2103,13 @@ impl Mercury {
             Message::Scheduled(scheduled::Action::OpenedRoutine(result)) => {
                 match result {
                     Ok(id) if !self.running => if let Some(library) = &self.library && let Ok(summary) = library.session(&id) { self.open_chat(summary); self.screen = Screen::Chat; },
-                    Ok(_) => self.note("Routine started. Open its run chat to review any approval requests."),
+                    Ok(_) => self.note(tr("Routine started. Open its run chat to review any approval requests.")),
                     Err(error) => self.error(error),
                 }
                 return self.scheduled.update(scheduled::Action::Refresh, self.config.clone()).map(Message::Scheduled);
             }
             Message::Scheduled(scheduled::Action::OpenRunChat(id)) => {
-                if self.running { self.note("Stop the current response before opening another session."); }
+                if self.running { self.note(tr("Stop the current response before opening another session.")); }
                 else if let Some(library) = &self.library && let Ok(summary) = library.session(&id) { self.open_chat(summary); self.screen = Screen::Chat; }
             }
             Message::Scheduled(action) => {
@@ -2128,7 +2138,7 @@ impl Mercury {
             Message::Backup(action) => {
                 let running = self.running;
                 if matches!(&action, backup::Action::Export | backup::Action::Import) && !running {
-                    if let Err(error) = self.save_draft() { self.error(format!("Could not save current chat before backup: {error}")); return Task::none(); }
+                    if let Err(error) = self.save_draft() { self.error(crate::tr_format!("Could not save current chat before backup: {error}", "备份前无法保存当前聊天：{error}", "備份前無法儲存目前聊天：{error}")); return Task::none(); }
                 }
                 let imported = matches!(&action, backup::Action::Imported(Ok(_)));
                 let task = self.backup.update(action, self.library.clone(), running).map(Message::Backup);
@@ -2152,9 +2162,9 @@ impl Mercury {
                 self.usage_frames.tick(chrono::Utc::now(), !self.minimized);
                 self.voice.stop_all();
                 #[cfg(target_os="macos")]
-                if let Some(library)=&self.library {if let Err(error)=window_bounds::save(library.root()){self.note(format!("Could not save window position: {error}"));}}
-                if let Some(library) = &self.library && let Err(error) = self.appearance.flush(library.root()) { self.error(format!("Could not save appearance settings: {error}")); return Task::none(); }
-                if let Err(error) = self.save_draft() { self.error(format!("Could not save your draft: {error}")); return Task::none(); }
+                if let Some(library)=&self.library {if let Err(error)=window_bounds::save(library.root()){self.note(crate::tr_format!("Could not save window position: {error}", "无法保存窗口位置：{error}", "無法儲存視窗位置：{error}"));}}
+                if let Some(library) = &self.library && let Err(error) = self.appearance.flush(library.root()) { self.error(crate::tr_format!("Could not save appearance settings: {error}", "无法保存外观设置：{error}", "無法儲存外觀設定：{error}")); return Task::none(); }
+                if let Err(error) = self.save_draft() { self.error(crate::tr_format!("Could not save your draft: {error}", "无法保存草稿：{error}", "無法儲存草稿：{error}")); return Task::none(); }
                 if let Some(detach) = self.chat.detach.take() { detach.cancel(); }
                 self.messaging.shutdown();
                 self.project_discovery.stop();
@@ -2260,7 +2270,7 @@ impl Mercury {
                 if switch { self.refresh_gateway_route(); teams::clear(self); }
                 else if disconnecting { teams::clear(self); }
                 for path in purge {
-                    if let Err(error) = std::fs::remove_dir_all(path) && error.kind() != std::io::ErrorKind::NotFound { self.error(format!("Could not remove the signed-out gateway cache: {error}")); }
+                    if let Err(error) = std::fs::remove_dir_all(path) && error.kind() != std::io::ErrorKind::NotFound { self.error(crate::tr_format!("Could not remove the signed-out gateway cache: {error}", "无法清除已退出登录的网关缓存：{error}", "無法清除已登出閘道的快取：{error}")); }
                 }
                 return connection;
             }
@@ -2281,18 +2291,18 @@ impl Mercury {
             Message::Starmap(action) => return starmap::update(self, action),
             Message::OpenInWindow(id) => {
                 if self.draft_files.pending > 0 {
-                    self.note("Wait for the attachment to finish before opening another window.");
+                    self.note(tr("Wait for the attachment to finish before opening another window."));
                     return Task::none();
                 }
                 if let Err(error) = self.save_draft() {
-                    self.error(format!("Could not save your draft: {error}"));
+                    self.error(crate::tr_format!("Could not save your draft: {error}", "无法保存草稿：{error}", "無法儲存草稿：{error}"));
                     return Task::none();
                 }
                 self.session_menu = None;
                 let args = self.window_scope(&id).args(&id);
                 match std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(args).spawn()) {
-                    Ok(_) => self.note("Opened in a new window"),
-                    Err(e) => self.error(format!("Could not open a new window: {e}")),
+                    Ok(_) => self.note(tr("Opened in a new window")),
+                    Err(e) => self.error(crate::tr_format!("Could not open a new window: {e}", "无法打开新窗口：{e}", "無法開啟新視窗：{e}")),
                 }
             }
             Message::SyncTick => sync::tick(self),
@@ -2334,16 +2344,16 @@ impl Mercury {
             Message::WebviewTick => {}
             Message::WebviewBounds(bounds) => if self.webview.measured(bounds) { return self.sync_webview(); },
             Message::PortalAccent(accent) => if let Some(library) = &self.library && let Err(e) = shell_art::choose(library.root(), shell_art::Choice { accent: Some(accent), ..Default::default() }) { self.error(format!("Could not save the color: {e}")); },
-            Message::PortalBackground(background) => if let Some(library) = &self.library && let Err(e) = shell_art::choose(library.root(), shell_art::Choice { background: Some(background), ..Default::default() }) { self.error(format!("Could not save the background: {e}")); },
+            Message::PortalBackground(background) => if let Some(library) = &self.library && let Err(e) = shell_art::choose(library.root(), shell_art::Choice { background: Some(background), ..Default::default() }) { self.error(crate::tr_format!("Could not save the background: {e}", "无法保存背景：{e}", "無法儲存背景：{e}")); },
             Message::ColorPicker(action) => return color_picker::update(self, action),
             Message::PortalArtwork(artwork) => {
                 // Choosing an artwork also leaves the classic layout, which has none.
-                if let Some(library) = &self.library && let Err(e) = shell_art::choose(library.root(), shell_art::Choice { artwork: Some(artwork), classic: Some(false), ..Default::default() }) { self.error(format!("Could not save the artwork: {e}")); }
+                if let Some(library) = &self.library && let Err(e) = shell_art::choose(library.root(), shell_art::Choice { artwork: Some(artwork), classic: Some(false), ..Default::default() }) { self.error(crate::tr_format!("Could not save the artwork: {e}", "无法保存插画：{e}", "無法儲存插畫：{e}")); }
                 self.artwork = Some(artwork);
             }
             Message::PortalLayout { classic } => {
                 let Some(root) = self.library.as_ref().map(|library| library.root().to_path_buf()) else { return Task::none() };
-                if let Err(e) = shell_art::choose(&root, shell_art::Choice { classic: Some(classic), ..Default::default() }) { self.error(format!("Could not save the layout: {e}")); }
+                if let Err(e) = shell_art::choose(&root, shell_art::Choice { classic: Some(classic), ..Default::default() }) { self.error(crate::tr_format!("Could not save the layout: {e}", "无法保存布局：{e}", "無法儲存版面配置：{e}")); }
                 self.artwork = shell_art::shell_artwork(&root, &shell_art::load_choices(&root));
             }
             Message::ProfileSetting(action)=>return profiles::with_owner(self, |app| profile_settings::update(app,action)),
@@ -2390,22 +2400,27 @@ impl Mercury {
             Message::Statusbar(action) => {
                 let compact = matches!(action, statusbar::Action::Compact);
                 let resources = matches!(action, statusbar::Action::Resources);
-                if let Err(error) = self.statusbar.update(action, self.library.as_ref().map(|library| library.root())) { self.error(format!("Could not save status bar layout: {error}")); }
+                if let Err(error) = self.statusbar.update(action, self.library.as_ref().map(|library| library.root())) { self.error(crate::tr_format!("Could not save status bar layout: {error}", "无法保存状态栏布局：{error}", "無法儲存狀態列版面：{error}")); }
                 if compact { return slash::run(self, "/compress").unwrap_or_else(|| self.submit_gateway("/compress".into())); }
                 if resources && self.statusbar.menu == Some(statusbar::Menu::Resources) {
                     return Task::perform(async { tokio::task::spawn_blocking(statusbar::sample_gpu).await.ok().flatten() }, |gpu| Message::Statusbar(statusbar::Action::Gpu(gpu)));
                 }
             }
             Message::Appearance(action) => {
-                let Some(library) = &self.library else { self.error("Appearance settings need an open local library."); return Task::none(); };
+                let Some(library) = &self.library else { self.error(tr("Appearance settings need an open local library.")); return Task::none(); };
+                let language = i18n::language();
                 let result = self.appearance.update(action, library.root());
                 self.dark = self.appearance.preferences.dark(self.system_dark);
-                return match result { Ok(task) => task.map(Message::Appearance), Err(error) => { self.error(format!("Could not save appearance settings: {error}")); Task::none() } };
+                // Re-arm the existing listener with the new locale on the next wake tick.
+                if language != i18n::language() && self.voice.wake_listening && self.voice.preferences.locale.trim().is_empty() {
+                    self.voice.cancel_input();
+                }
+                return match result { Ok(task) => task.map(Message::Appearance), Err(error) => { self.error(crate::tr_format!("Could not save appearance settings: {error}", "无法保存外观设置：{error}", "無法儲存外觀設定：{error}")); Task::none() } };
             }
             Message::QueueCurrent => {
                 if !self.running { return self.send(); }
                 // The admission carries only finished files, so a loading one would be left behind.
-                if self.draft_files.pending > 0 { self.note("Wait for the attachment to finish before queueing."); return Task::none(); }
+                if self.draft_files.pending > 0 { self.note(tr("Wait for the attachment to finish before queueing.")); return Task::none(); }
                 return self.submit_gateway(self.composer.text().trim().to_owned());
             }
             Message::QueueResume => {
@@ -2416,20 +2431,20 @@ impl Mercury {
                     .map(|entry| self.change_pending(current_id.clone(), entry.id.clone(), chat_view::QueueAction::Resume))
                     .collect();
                 if tasks.is_empty() {
-                    self.note("No parked gateway messages to resume.");
+                    self.note(tr("No parked gateway messages to resume."));
                     return Task::none();
                 }
                 return Task::batch(tasks);
             }
             Message::QueuePause => {
                 if self.running {
-                    self.note("Paused. Gateway queued messages will wait until resumed.");
+                    self.note(tr("Paused. Gateway queued messages will wait until resumed."));
                     return self.update(Message::Stop);
                 }
                 if self.chat.pending_queue.iter().any(|entry| entry.status == "parked") {
-                    self.note("Gateway queue is already paused.");
+                    self.note(tr("Gateway queue is already paused."));
                 } else {
-                    self.note("No active gateway turn to pause.");
+                    self.note(tr("No active gateway turn to pause."));
                 }
             }
             Message::DragWindow => return iced::window::oldest().and_then(iced::window::drag),
@@ -2487,7 +2502,7 @@ fn expand_path(value: &str) -> PathBuf {
 fn choose_folder(
     pick: impl FnOnce(&'static str, bool) -> Result<Option<PathBuf>, String>,
 ) -> Result<Option<PathBuf>, String> {
-    pick("Choose a Mercury workspace", true)
+    pick(tr("Choose a Mercury workspace"), true)
 }
 
 fn open_url(url: &str) -> Result<(), String> {
@@ -2497,7 +2512,7 @@ fn open_url(url: &str) -> Result<(), String> {
     let mut command = { let mut cmd = std::process::Command::new("rundll32"); cmd.arg("url.dll,FileProtocolHandler"); cmd };
     #[cfg(all(unix, not(target_os = "macos")))]
     let mut command = std::process::Command::new("xdg-open");
-    command.arg(url).spawn().map(|_| ()).map_err(|e| format!("Could not open link: {e}"))
+    command.arg(url).spawn().map(|_| ()).map_err(|e| crate::tr_format!("Could not open link: {e}", "无法打开链接：{e}", "無法開啟連結：{e}"))
 }
 
 #[cfg(test)]
@@ -2604,10 +2619,13 @@ mod tests {
         const NAME: &str = "tests::the_entry_point_hands_a_gateway_command_to_the_gateway_before_it_opens_a_window";
         if std::env::args().nth(1).as_deref() == Some("gateway") { let _ = run(); return; }
         let profile = tempfile::tempdir().unwrap();
-        let child = std::process::Command::new(std::env::current_exe().unwrap()).args(["gateway", NAME, "--exact", "--nocapture"])
-            .env("MERCURY_DATA_DIR", profile.path().join("data")).env("HERMES_HOME", profile.path().join("home")).output().unwrap();
-        assert_eq!(child.status.code(), Some(1), "the gateway's refusal ends the process");
-        assert!(String::from_utf8_lossy(&child.stderr).contains(&format!("Gateway startup failed: Unknown option: {NAME}")));
+        for (locale, prefix) in [("en", "Gateway startup failed: "), ("zh-CN", "网关启动失败："), ("zh-Hant", "閘道啟動失敗：")] {
+            let child = std::process::Command::new(std::env::current_exe().unwrap()).args(["gateway", NAME, "--exact", "--nocapture"])
+                .env("MERCURY_LANGUAGE", locale)
+                .env("MERCURY_DATA_DIR", profile.path().join("data")).env("HERMES_HOME", profile.path().join("home")).output().unwrap();
+            assert_eq!(child.status.code(), Some(1), "the gateway's refusal ends the process");
+            assert!(String::from_utf8_lossy(&child.stderr).contains(&format!("{prefix}Unknown option: {NAME}")));
+        }
     }
     #[cfg(target_os = "linux")]
     #[test]

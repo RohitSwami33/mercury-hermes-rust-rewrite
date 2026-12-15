@@ -132,25 +132,25 @@ impl Mercury {
     ) -> Result<(), String> {
         if self.running || self.chat.submitting || self.draft_files.pending > 0 {
             return Err(
-                "Wait for the current turn and attachments before switching machines.".into(),
+                tr("Wait for the current turn and attachments before switching machines.").into(),
             );
         }
-        const CHANGED: &str = "The chat owner changed. Refresh connected chats and try again.";
+        let changed = tr("The chat owner changed. Refresh connected chats and try again.");
         if !owner.present(self) {
-            return Err(CHANGED.into());
+            return Err(changed.into());
         }
         let route = if owner.socket.is_some() {
-            owner.connection(self).ok_or(CHANGED)?.route.clone()
+            owner.connection(self).ok_or(changed)?.route.clone()
         } else {
             // Re-read local metadata in case another window moved or removed it.
             let live = self
                 .library
                 .as_ref()
-                .ok_or(CHANGED)?
+                .ok_or(changed)?
                 .session(&summary.id)
-                .map_err(|_| CHANGED)?;
+                .map_err(|_| changed)?;
             if live.archived || live.directory != summary.directory || !personal_chat(&live) {
-                return Err(CHANGED.into());
+                return Err(changed.into());
             }
             summary = live;
             remote::Route::Local
@@ -159,7 +159,7 @@ impl Mercury {
         self.connections
             .choose_chat_owner(&owner.root, owner.saved_id.as_deref(), &route)?;
         if remote::Route::selected(&owner.root, &self.connections)? != route {
-            return Err(CHANGED.into());
+            return Err(changed.into());
         }
         self.machines = List::default();
         self.search.clear();

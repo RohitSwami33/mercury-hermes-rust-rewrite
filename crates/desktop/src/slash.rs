@@ -2,6 +2,7 @@
 //! Typing "/" opens a completion list above the composer: desktop commands and
 //! installed skills, filtered as you type. Sending a command runs it here;
 //! "/<skill> …" sends the prompt with that skill loaded.
+use crate::i18n::tr;
 use super::{Mercury, Message, Screen, models, reasoning, settings, ui};
 use crate::appearance::text;
 use iced::{Alignment, Element, Fill, Task, widget::{Space, button, column, container, row, scrollable, text_editor}};
@@ -106,7 +107,7 @@ impl State {
         if let Some(request) = self.skill_request.as_mut()
             && Arc::ptr_eq(&request.connection, &connection) && request.session_id == session_id
         {
-            if request.in_flight { return Err("A skill draft is already in progress."); }
+            if request.in_flight { return Err(tr("A skill draft is already in progress.")); }
             if request.command == command && request.from_composer == from_composer {
                 request.in_flight = true;
                 return Ok(request.request_id.clone());
@@ -146,12 +147,15 @@ pub(super) fn items(app: &Mercury) -> Vec<Item> {
     if app.slash.dismissed_for.as_deref() != Some(line) && let Some(refs) = reference_items(app, line) { return refs; }
     if !line.starts_with('/') || line.contains(char::is_whitespace) || app.slash.dismissed_for.as_deref() == Some(line) { return vec![]; }
     let query = line[1..].to_lowercase();
-    let mut out: Vec<Item> = COMMANDS.iter().filter(|(name, _, _, _)| *name != "/model").filter(|(name, aliases, _, _)| name[1..].starts_with(&query) || aliases.iter().any(|a| a[1..].starts_with(&query)))
-        .map(|(name, _, description, _)| Item { name: (*name).into(), description: (*description).into(), group: "Commands" }).collect();
+    let mut out: Vec<Item> = COMMANDS.iter().filter(|(name, _, _, _)| *name != "/model").filter(|(name, aliases, description, _)| {
+        name[1..].starts_with(&query) || aliases.iter().any(|a| a[1..].starts_with(&query))
+            || (!query.is_ascii() && tr(description).contains(&query))
+    })
+        .map(|(name, _, description, _)| Item { name: (*name).into(), description: tr(description).into(), group: "Commands" }).collect();
     out.extend(app.slash.catalog.iter().filter(|item| item.name[1..].to_lowercase().starts_with(&query)).cloned());
     if let Some(library) = &app.library && let Ok(status) = mercury_engine::skill_catalog::status(library.root()) {
         let mut skills: Vec<Item> = status.installed.iter().filter(|id| !status.disabled.contains(*id))
-            .filter_map(|id| { let slug = id.rsplit('/').next()?; slug.to_lowercase().contains(&query).then(|| Item { name: format!("/{slug}"), description: "Skill".into(), group: "Skills" }) })
+            .filter_map(|id| { let slug = id.rsplit('/').next()?; slug.to_lowercase().contains(&query).then(|| Item { name: format!("/{slug}"), description: tr("Skill").into(), group: "Skills" }) })
             .collect();
         skills.sort_by(|a, b| a.name.cmp(&b.name)); skills.truncate(20);
         out.extend(skills);
@@ -243,7 +247,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
                 let command=format!("/{name}");
                 let meta=commands.and_then(|map|map.get(&command));
                 if meta.and_then(|meta|meta["argument_mode"].as_str())==Some("none"){app.slash.plugin_no_args.insert(command.clone());}
-                let description=meta.and_then(|meta|meta["description"].as_str()).or_else(||description.as_str()).unwrap_or("Plugin command");
+                let description=meta.and_then(|meta|meta["description"].as_str()).or_else(||description.as_str()).unwrap_or(tr("Plugin command"));
                 (!name.is_empty()).then(||Item {name:command,description:description.to_owned(),group:"Plugins"})
             }).collect();
             app.slash.catalog.sort_by(|a,b|a.name.cmp(&b.name));
@@ -332,10 +336,10 @@ fn skill_result_text(value: &serde_json::Value) -> String {
     let result = value.get("result").unwrap_or(value);
     if let (Some(id), Some(revision)) = (result["review"]["id"].as_str(), result["review"]["revision"].as_str()) {
         let status = result["review"]["status"].as_str().unwrap_or("pending");
-        let bot = result["bot"].as_str().map(|bot| format!(" · Bot: {bot}")).unwrap_or_default();
-        return format!("Skill review {id} is {status}. Revision: {revision}{bot}");
+        let bot = result["bot"].as_str().map(|bot| crate::tr_format!(" · Bot: {bot}", " · 机器人：{bot}", " · 機器人：{bot}")).unwrap_or_default();
+        return crate::tr_format!("Skill review {id} is {status}. Revision: {revision}{bot}", "技能审核 {id} 的状态为 {status}。修订版本：{revision}{bot}", "技能審查 {id} 的狀態為 {status}。修訂版本：{revision}{bot}");
     }
-    result["output"].as_str().or_else(|| value["output"].as_str()).unwrap_or("No reusable skill change was proposed").to_owned()
+    result["output"].as_str().or_else(|| value["output"].as_str()).unwrap_or(tr("No reusable skill change was proposed")).to_owned()
 }
 
 #[cfg(test)]
@@ -390,11 +394,11 @@ pub(super) fn run_with_origin(app: &mut Mercury, line: &str, from_composer: bool
     let task = match canonical {
         Some("/archive" | "/archive-tree") => {
             if arg.is_empty() {
-                app.note("Enter an Archive search query after the command.");
+                app.note(tr("Enter an Archive search query after the command."));
                 return Some(Task::none());
             }
             let Some(scope) = app.archive_scope() else {
-                app.note("Open a chat before searching this gateway's Archive.");
+                app.note(tr("Open a chat before searching this gateway's Archive."));
                 return Some(Task::none());
             };
             let params = serde_json::json!({
@@ -421,7 +425,7 @@ pub(super) fn run_with_origin(app: &mut Mercury, line: &str, from_composer: bool
         Some("/new") => { clear(app); app.update(Message::NewChat) }
         Some("/stop") => { clear(app); app.update(Message::Stop) }
         Some("/retry") => {
-            let Some(last) = app.history.turns.last().map(|t| t.prompt.clone()) else { app.note("Nothing to retry yet."); return Some(Task::none()); };
+            let Some(last) = app.history.turns.last().map(|t| t.prompt.clone()) else { app.note(tr("Nothing to retry yet.")); return Some(Task::none()); };
             send_command_prompt(app, last, from_composer, false)
         }
         Some("/title") => {
@@ -437,9 +441,9 @@ pub(super) fn run_with_origin(app: &mut Mercury, line: &str, from_composer: bool
                 _ => {
                     let phrase = app.voice.preferences.active_wake_phrase();
                     let status = if app.voice.preferences.wake_word {
-                        if app.voice.wake_listening { format!("Wake word on · listening for “{phrase}”") }
-                        else { "Wake word on · not listening right now".into() }
-                    } else { format!("Wake word off · /wake on to listen for “{phrase}”") };
+                        if app.voice.wake_listening { crate::tr_format!("Wake word on · listening for “{phrase}”", "已启用唤醒词 · 正在监听「{phrase}」", "已啟用喚醒詞 · 正在監聽「{phrase}」") }
+                        else { tr("Wake word on · not listening right now").into() }
+                    } else { crate::tr_format!("Wake word off · /wake on to listen for “{phrase}”", "唤醒词已关闭 · 输入 /wake on 即可监听「{phrase}」", "喚醒詞已關閉 · 輸入 /wake on 即可監聽「{phrase}」") };
                     app.note(status);
                     Task::none()
                 }
@@ -448,24 +452,24 @@ pub(super) fn run_with_origin(app: &mut Mercury, line: &str, from_composer: bool
         Some("/reasoning") => {
             clear(app);
             let level = arg.to_lowercase();
-            if level.is_empty() { app.note(format!("Reasoning effort: {}", reasoning::effective(app))); return Some(Task::none()); }
-            if !["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"].contains(&level.as_str()) { app.error("Use /reasoning minimal|low|medium|high|xhigh|max|none."); return Some(Task::none()); }
+            if level.is_empty() { app.note(crate::tr_format!("Reasoning effort: {}", "推理强度：{}", "推理強度：{}", reasoning::effective(app))); return Some(Task::none()); }
+            if !["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"].contains(&level.as_str()) { app.error(tr("Use /reasoning minimal|low|medium|high|xhigh|max|none.")); return Some(Task::none()); }
             app.models.options.reasoning_effort = Some(level.clone());
-            match app.models.save_options(&app.config) { Ok(()) => app.note(format!("Reasoning effort set to {level}.")), Err(e) => app.error(e) }
+            match app.models.save_options(&app.config) { Ok(()) => app.note(crate::tr_format!("Reasoning effort set to {level}.", "已将推理强度设为 {level}。", "已將推理強度設為 {level}。")), Err(e) => app.error(e) }
             Task::none()
         }
         Some("/approvals") | Some("/yolo") => {
             clear(app);
             let mode = if word == "/yolo" { if app.approval_mode() == "off" { "smart".to_owned() } else { "off".to_owned() } } else { arg.to_lowercase() };
             if mode.is_empty() { return Some(app.refresh_approval(true)); }
-            let Some(value) = super::statusbar::APPROVAL_MODES.iter().find(|(v, _, _)| *v == mode).map(|(v, _, _)| *v) else { app.error("Use /approvals manual|smart|off."); return Some(Task::none()); };
+            let Some(value) = super::statusbar::APPROVAL_MODES.iter().find(|(v, _, _)| *v == mode).map(|(v, _, _)| *v) else { app.error(tr("Use /approvals manual|smart|off.")); return Some(Task::none()); };
             app.update(Message::Statusbar(super::statusbar::Action::SetApproval(value)))
         }
         Some("/personality") => {
             clear(app);
             let name = if arg.is_empty() { "default" } else { arg };
             if name != "default" && !mercury_engine::settings::PERSONALITIES.contains_key(name) {
-                app.error(format!("Unknown personality. Try: {}", mercury_engine::settings::PERSONALITIES.keys().cloned().collect::<Vec<_>>().join(", "))); return Some(Task::none());
+                app.error(crate::tr_format!("Unknown personality. Try: {}", "未知个性。请尝试：{}", "未知個性。請試試：{}", mercury_engine::settings::PERSONALITIES.keys().cloned().collect::<Vec<_>>().join(", "))); return Some(Task::none());
             }
             app.update(Message::ProfileSetting(super::profile_settings::Action::Set("personality", name.into(), settings::View::Chat)))
         }
@@ -474,15 +478,15 @@ pub(super) fn run_with_origin(app: &mut Mercury, line: &str, from_composer: bool
             let skins = super::appearance::Skin::ALL;
             let current = skins.iter().position(|s| *s == app.appearance.preferences.skin).unwrap_or(0);
             let next = if arg.is_empty() { skins[(current + 1) % skins.len()] } else {
-                match skins.iter().find(|s| s.label().eq_ignore_ascii_case(arg)) { Some(s) => *s, None => { app.error("Unknown theme."); return Some(Task::none()); } } };
+                match skins.iter().find(|s| s.label().eq_ignore_ascii_case(arg)) { Some(s) => *s, None => { app.error(tr("Unknown theme.")); return Some(Task::none()); } } };
             app.update(Message::Appearance(super::appearance::Action::Skin(next)))
         }
         Some("/queue") => {
-            if arg.is_empty() { clear(app); app.note("Use /queue <prompt>."); return Some(Task::none()); }
+            if arg.is_empty() { clear(app); app.note(tr("Use /queue <prompt>.")); return Some(Task::none()); }
             send_command_prompt(app, arg.to_owned(), from_composer, true)
         }
         Some("/steer") => {
-            if arg.is_empty() { clear(app); app.note("Use /steer <message>."); return Some(Task::none()); }
+            if arg.is_empty() { clear(app); app.note(tr("Use /steer <message>.")); return Some(Task::none()); }
             send_command_prompt(app, arg.to_owned(), from_composer, false)
         }
         Some("/resume") => { clear(app); app.update(Message::OpenCommands) }
@@ -490,7 +494,7 @@ pub(super) fn run_with_origin(app: &mut Mercury, line: &str, from_composer: bool
         Some("/status") => {
             clear(app);
             let title = app.current.as_ref().map_or("New chat".to_owned(), |c| c.title.clone());
-            app.note(format!("{title} · {} turns · model {} · approvals {}", app.history.turns.len(), app.models.model_label(&app.config), app.approval_mode()));
+            app.note(crate::tr_format!("{title} · {} turns · model {} · approvals {}", "{title} · {} 轮 · 模型 {} · 审批 {}", "{title} · {} 回合 · 模型 {} · 核准 {}", app.history.turns.len(), app.models.model_label(&app.config), app.approval_mode()));
             Task::none()
         }
         Some("/config") => { clear(app); app.update(Message::SettingsView(settings::View::Models)) }
@@ -508,7 +512,7 @@ pub(super) fn run_with_origin(app: &mut Mercury, line: &str, from_composer: bool
                 _ => format!("Add this criterion to the active goal:\n\n{arg}"),
             };
             if matches!(canonical, Some("/plan") | Some("/btw") | Some("/goal") | Some("/subgoal")) && arg.is_empty() {
-                clear(app); app.note(format!("Use {} <text>.", canonical.unwrap())); return Some(Task::none());
+                clear(app); app.note(crate::tr_format!("Use {} <text>.", "请使用 {} <文本>。", "請使用 {} <文字>。", canonical.unwrap())); return Some(Task::none());
             }
             send_command_prompt(app, instruction, from_composer, false)
         }
@@ -516,13 +520,13 @@ pub(super) fn run_with_origin(app: &mut Mercury, line: &str, from_composer: bool
         Some("/context") => {
             clear(app);
             if !app.statusbar.shows("context-usage") { let _ = app.update(Message::Statusbar(super::statusbar::Action::ToggleItem("context-usage"))); }
-            app.note("Context usage is shown in the status bar."); Task::none()
+            app.note(tr("Context usage is shown in the status bar.")); Task::none()
         }
         Some("/debug") => {
             clear(app);
-            let report = format!("Mercury {} (native Rust)\n{} / {}\nmodel {}\napprovals {}\nturns {}", crate::updates::current(), std::env::consts::OS, std::env::consts::ARCH,
+            let report = crate::tr_format!("Mercury {} (native Rust)\n{} / {}\nmodel {}\napprovals {}\nturns {}", "Mercury {}（原生 Rust）\n{} / {}\n模型 {}\n审批 {}\n轮次 {}", "Mercury {}（原生 Rust）\n{} / {}\n模型 {}\n核准 {}\n回合 {}", crate::updates::current(), std::env::consts::OS, std::env::consts::ARCH,
                 app.config.model, app.approval_mode(), app.history.turns.len());
-            app.note("Debug report copied. It has versions and settings only — no message text.");
+            app.note(tr("Debug report copied. It has versions and settings only — no message text."));
             iced::clipboard::write(report)
         }
         Some("/export") | Some("/import") => { clear(app); app.update(Message::SettingsView(settings::View::Backup)) }
@@ -539,8 +543,8 @@ pub(super) fn run_with_origin(app: &mut Mercury, line: &str, from_composer: bool
                 app.update(Message::QueuePause)
             }
         }
-        Some("/version") => { clear(app); app.note(format!("Mercury {} · native Rust build", crate::updates::current())); Task::none() }
-        Some("/whoami") => { clear(app); app.note("You are the local owner of this desktop: all commands are available."); Task::none() }
+        Some("/version") => { clear(app); app.note(crate::tr_format!("Mercury {} · native Rust build", "Mercury {} · 原生 Rust 版本", "Mercury {} · 原生 Rust 版本", crate::updates::current())); Task::none() }
+        Some("/whoami") => { clear(app); app.note(tr("You are the local owner of this desktop: all commands are available.")); Task::none() }
         Some("/save") => {
             clear(app);
             let title = app.current.as_ref().map_or("chat".to_owned(), |c| c.title.clone());
@@ -548,19 +552,19 @@ pub(super) fn run_with_origin(app: &mut Mercury, line: &str, from_composer: bool
             let dir = std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join("Downloads")).unwrap_or_else(std::env::temp_dir);
             let path = dir.join(format!("mercury-{safe}.json"));
             match serde_json::to_vec_pretty(&app.history).map_err(|e| e.to_string()).and_then(|b| std::fs::write(&path, b).map_err(|e| e.to_string())) {
-                Ok(()) => app.note(format!("Saved the transcript to {}", path.display())), Err(e) => app.error(format!("Could not save: {e}")),
+                Ok(()) => app.note(crate::tr_format!("Saved the transcript to {}", "聊天记录已保存至 {}", "聊天紀錄已儲存至 {}", path.display())), Err(e) => app.error(crate::tr_format!("Could not save: {e}", "无法保存：{e}", "無法儲存：{e}")),
             }
             Task::none()
         }
-        Some(name @ ("/bg" | "/loop" | "/heartbeat")) => { clear(app); app.note(format!("Use Scheduled jobs in Mercury for recurring or background prompts like {name}.")); app.update(Message::Navigate(Screen::Cron)) }
+        Some(name @ ("/bg" | "/loop" | "/heartbeat")) => { clear(app); app.note(crate::tr_format!("Use Scheduled jobs in Mercury for recurring or background prompts like {name}.", "请使用 Mercury 的定时任务来运行 {name} 等周期性或后台提示词。", "請使用 Mercury 的排程工作來執行 {name} 等週期性或背景提示詞。")); app.update(Message::Navigate(Screen::Cron)) }
         Some(name) if !matches!(name, "/help") => {
             clear(app);
-            app.note(format!("{name} is unavailable in this build of Mercury."));
+            app.note(crate::tr_format!("{name} is unavailable in this build of Mercury.", "当前 Mercury 版本不支持 {name}。", "目前的 Mercury 版本不支援 {name}。"));
             Task::none()
         }
         Some("/help") => {
             if from_composer { app.composer = text_editor::Content::with_text("/"); app.slash.reset_picker(); }
-            app.note("Slash commands: type / to browse them.");
+            app.note(tr("Slash commands: type / to browse them."));
             Task::batch([refresh(app), iced::widget::operation::focus(super::COMPOSER_ID)])
         }
         _ => {
@@ -568,13 +572,13 @@ pub(super) fn run_with_origin(app: &mut Mercury, line: &str, from_composer: bool
             let slug = &word[1..];
             let installed = app.library.as_ref().and_then(|l| mercury_engine::skill_catalog::status(l.root()).ok())
                 .and_then(|s| s.installed.iter().find(|id| id.rsplit('/').next() == Some(slug) && !s.disabled.contains(*id)).cloned());
-            if TERMINAL_ONLY.contains(&word.as_str()) { app.note(format!("{word} is available only in the upstream CLI.")); return Some(Task::none()); }
+            if TERMINAL_ONLY.contains(&word.as_str()) { app.note(crate::tr_format!("{word} is available only in the upstream CLI.", "{word} 仅在上游命令行中可用。", "{word} 僅適用於上游命令列。")); return Some(Task::none()); }
             match installed {
                 Some(id) => {
                     let request = if arg.is_empty() { "Follow this skill's instructions.".to_owned() } else { arg.to_owned() };
                     send_command_prompt(app, format!("Use the \"{slug}\" skill (call skill_view with name \"catalog:{id}\" first), then: {request}"), from_composer, false)
                 }
-                None => { app.error(format!("Unknown command {word}. Type / to see what's available.")); Task::none() }
+                None => { app.error(crate::tr_format!("Unknown command {word}. Type / to see what's available.", "未知命令 {word}。输入 / 查看可用命令。", "未知命令 {word}。輸入 / 查看可用命令。")); Task::none() }
             }
         }
     };
@@ -604,12 +608,12 @@ pub(super) fn popup(app: &Mercury) -> Option<Element<'_, Message>> {
     let mut last_group = "";
     for (index, item) in list.into_iter().enumerate() {
         if item.group != last_group {
-            rows = rows.push(container(text(item.group.to_uppercase()).size(10).font(ui::medium()).color(p.ink(0.55))).padding([6, 8]));
+            rows = rows.push(container(text(tr(item.group).to_uppercase()).size(10).font(ui::medium()).color(p.ink(0.55))).padding([6, 8]));
             last_group = item.group;
         }
         let selected = index == active;
         rows = rows.push(button(row![text(item.name.clone()).size(13).font(ui::medium()), Space::new().width(12),
-                text(item.description.clone()).size(12).color(p.muted), Space::new().width(Fill)].align_y(Alignment::Center))
+                text(if item.group == "References" { tr(&item.description).to_owned() } else { item.description }).size(12).color(p.muted), Space::new().width(Fill)].align_y(Alignment::Center))
             .padding([5, 8]).width(Fill).on_press(Message::Slash(Action::Pick(index)))
             .style(move |_, status| button::Style {
                 background: (selected || status == button::Status::Hovered).then(|| p.ink(if selected { 0.08 } else { 0.05 }).into()),

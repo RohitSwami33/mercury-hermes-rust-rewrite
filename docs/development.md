@@ -12,13 +12,21 @@ The [contributor guide](../CONTRIBUTING.md) starts with a local library test. Us
 
 ## What CI runs
 
+The [PR activity workflow](../.github/workflows/pr-activity.yml) signals PR opens, reopens, draft changes, pushes and CI requests. It has no token permissions and checks out no code. [PR triage](../.github/workflows/pr-triage.yml) runs on the default branch and verifies the source repository, branch and commit through the API before updating one comment with the change size and review prompts. Only the [trusted script](../scripts/pr_triage.py) can write the comment or clear the request label.
+
+To refresh a missing summary, run `gh workflow run pr-triage.yml --ref main -f pr=NUMBER`. This works even when a merge conflict or pending fork approval prevents the activity workflow from running. Refreshing triage does not start CI.
+
+After reviewing the current diff, apply the **run-ci** label in GitHub or run `gh pr edit NUMBER --add-label run-ci`. This requests Build, Standards and Security together on the PR merge revision, including for forks. A fork may also need GitHub's **Approve and run workflows** action. Triage removes the label so it can be applied again. A new push always needs another review and request. If the label is still present, remove and reapply it. Resolve merge conflicts before requesting CI.
+
+Only the label added in that event starts the checks. GitHub may show skipped jobs for other labels. They cannot replace required checks or cancel a reviewed run. Verify the checks for the latest commit before merging. The Actions tab's **Run workflow** runs an individual workflow against a branch or tag and omits PR-only checks. Use the label for PR verification.
+
 - [Build](../.github/workflows/build.yml) runs locked workspace tests on Linux, Windows and macOS, with a Linux Clippy job. Clippy runs first and the slower jobs wait for it, so a change that does not compile fails in minutes. It builds packages and runs install or startup smoke checks: on Linux for a pull request, on every platform for main and tags. A pull request's Linux package is a dev-profile build that reuses the crates its tests just compiled; main and tags package release builds. The Windows job records the resolved default desktop dependency footprint.
 
   The [Rust size check](../scripts/check-rust-size.sh) compares the pull request's merge commit with its first parent. It rejects a new Rust file over 2,000 lines or a change that crosses the limit after merging with `main`. Main push checks use the previous branch tip.
 
   A pull request skips macOS only when [the macOS check](../scripts/needs-macos.sh) finds changes limited to known documentation and repository metadata. Rust, build inputs, file moves across that boundary, and an unreadable diff all require the macOS build. The macOS leg runs as `macOS build`, and the `build-macos` job alone reports the required `build (macos-15)` check: it passes when that build passed, or when the change did not need it. `Build passed` includes it. Main and tags always build on macOS. Run `scripts/needs-macos.sh origin/main HEAD` to see what your branch gets.
 
-  A pull request's runs reuse its own compiled dependencies, or main's from [Warm cache](../.github/workflows/warm-cache.yml), and cancel when a newer push arrives. Main and tag builds never restore a cache and are never cancelled; Warm cache only saves one and publishes nothing. Tests run with `--no-fail-fast`, so one run reports every failing test. The `Build passed` job requires every applicable Build job and a successful mutation plan for pull requests. Include new Build jobs in its `needs` list.
+  A pull request's runs reuse its own compiled dependencies, or main's from [Warm cache](../.github/workflows/warm-cache.yml), and cancel when CI is requested again on that PR. Main and tag builds never restore a cache and are never cancelled; Warm cache only saves one and publishes nothing. Tests run with `--no-fail-fast`, so one run reports every failing test. The `Build passed` job requires every applicable Build job and a successful mutation plan for pull requests. Include new Build jobs in its `needs` list.
 
   On a pull request, `Changed code is tested` runs [cargo-mutants](https://mutants.rs/) on the Rust lines the pull request changes. Lint lists the mutants for the same merge diff and requests one job per 16 mutants, up to eight jobs per platform. Windows-only modules named `*.windows.rs` run on Windows. All other Rust files keep their existing Linux coverage. Each mutant goes to one job. An empty list needs no mutation runner. The lint summary records both counts. It builds with the `mutants` profile, which keeps incremental compilation on so each mutant rebuilds only what changed. When a CLIProxyAPI launcher entry point changes, its feature is enabled so the mutation tests run the corresponding binary. The job installs Bun 1.4.5 for the linked WhatsApp tests. It breaks each changed function in small ways, such as returning a default value or flipping a comparison, and fails if the tests still pass with the code broken. When it fails, the job summary lists each surviving change: add a test that fails on it, or remove the code if nothing needs it. Include the bundled Python host when running this check locally so the engine tests can find it in the isolated build directory. Warlock-owning packages enable the optional feature in their test builds. Build and mutation jobs verify and unpack the v0.4.0 MCP test executable so both transports run the approval fixtures. Put the same Bun version on PATH or set the MERCURY_BUN environment variable.
 
@@ -55,6 +63,25 @@ Configure branch protection on `main` to require `Build passed`, both Standards 
 
 The Build workflow passes the repository variable `MERCURY_GOOGLE_DESKTOP_CLIENT_ID` when compiling packages. Set it to the registered Mercury Desktop OAuth client ID for a build that offers Google gateway sign-in. For a local package, set the same environment variable before compiling. See [Teams gateway setup](../crates/gateway/README.md#teams-member-profiles).
 
+## Refresh the gateway inventory
+
+The [Rust inventory test](../crates/gateway/src/gateway_inventory.rs) compares the [method table](../FEATURE_PARITY.md#gateway-contract-inventory) and [counts](../API_PARITY_REPORT.md#advertised-methods) with the compiled registrations used by `rpc.discover`. The default gateway enables Reliquary. The inventory excludes runtime adapter registrations and caller-specific filters. A matching name still needs a client test for its request, response and effects.
+
+The workspace test suite runs this check. To check just the inventory, run the following command from the repository root.
+
+```sh
+cargo test --locked -p mercury-gateway-core --features reliquary --lib gateway_inventory
+```
+
+After changing a registration, refresh both report sections and review the diff.
+
+```sh
+MERCURY_UPDATE_GATEWAY_REPORTS=1 cargo test --locked -p mercury-gateway-core --features reliquary --lib gateway_inventory::reports_are_current
+git diff -- API_PARITY_REPORT.md FEATURE_PARITY.md
+```
+
+The test checks a digest of the [pinned method names](../crates/gateway/src/gateway_inventory/pinned.rs) offline. To verify them against the [original OpenRPC file](https://github.com/NousResearch/hermes-agent/blob/a428f5344f777ccafe389c79d5b09384abef1437/apps/shared/src/gateway-contract.openrpc.json), set `MERCURY_OPENRPC` to the file's absolute path before running the check.
+
 ## Cut a named release
 
 Update the workspace version in `Cargo.toml`, the workspace packages in `Cargo.lock` and `CFBundleShortVersionString` in `packaging/macos/Info.plist`. Verify the lockfile with `cargo metadata --locked --format-version 1`. Keep the Linux upgrade fixture on the previous version.
@@ -65,9 +92,17 @@ After the version PR merges, tag its merge commit `v<version>` and push the tag 
 
 ## Refresh the desktop guide captures
 
+For Chinese captures, start with a separate empty `MERCURY_DATA_DIR` for each script. Put `{"language":"zh-Hans"}` or `{"language":"zh-Hant"}` in its `appearance-preferences.json`, set `MERCURY_SHOTS` to an empty output directory and `HERMES_HOME` to a disposable upstream home. Run `cargo test --locked -p mercury-desktop --lib -- screens::capture_screens --exact --ignored`. Compare the welcome screen, model setup, command picker and compact settings layout in both sets.
+
+Keep the [Chinese catalog](../crates/desktop/assets/zh.json) sorted by exact English key. Each row contains English, Simplified Chinese and Traditional Chinese in that order. Use `tr` for application labels and `tr_format!` for formatted text. Keep data and command IDs separate from their display labels. Run `cargo test --locked -p mercury-desktop --lib i18n::` to check lookup, ordering, both translations and preference recovery.
+
+Run `python3 scripts/check-zh-catalog.py` to check literal lookups and format arguments against both scripts. For PR #470 only, lint runs this check and compares Rust tokens outside translation wrappers before selecting mutations. Changes to conditions, arguments and other behavior remain eligible. Native speech cases run on their target OS. Linux runs the shared cases with CJK fonts and eSpeak installed. This PR can use up to 24 jobs per platform. Other PRs retain the default mutation workflow.
+
 Run the desktop with a disposable profile and a test provider. Follow [the first-chat guide](first-chat.md) and capture the welcome screen, a chat reply, a pending tool approval, and **Settings → Keyboard Shortcuts**. Use a scratch workspace for the approval example. Replace the matching PNGs in [the documentation assets](../assets/docs) after checking that the captures show no credentials or personal data.
 
 ## Publish and verify a package
+
+Check the Windows installer with `/LANG=zhHans` and `/LANG=zhHant` in a clean test environment. Verify shortcut and launch choices and the uninstall dialog. Untranslated installer diagnostics use the English defaults. On macOS, verify the localized microphone and speech permission prompts under both system languages. On Linux, check the launcher description. These follow operating system settings independently of the in-app picker.
 
 The [build instructions](../README.md#build-from-source) list the package scripts and version-tag behavior. Run the focused test and the applicable startup smoke before relying on a binary distribution. The workflow records package and smoke artifacts for each runner. Use a clean temporary profile when reproducing first-launch issues.
 

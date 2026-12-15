@@ -43,7 +43,7 @@ impl Library {
         let Some(item) = preview
             .items
             .iter()
-            .find(|item| item.kind == PreviewKind::Settings)
+            .find(|item| item.origin == "upstream:file:config.yaml")
         else {
             return Ok(vec![]);
         };
@@ -56,10 +56,10 @@ impl Library {
         let config: Value =
             match serde_yaml::from_str(&fs::read_to_string(root.join("config.yaml"))?) {
                 Ok(config) => config,
-                Err(error) => {
-                    return Ok(vec![pending(format!(
-                        "config.yaml is not valid YAML ({error}); fix it and import again"
-                    ))]);
+                Err(_) => {
+                    return Ok(vec![pending(
+                        "config.yaml is not valid YAML. Fix it and import again.".into(),
+                    )]);
                 }
             };
         let defaults = serde_json::to_value(ProfileSettings::default())?;

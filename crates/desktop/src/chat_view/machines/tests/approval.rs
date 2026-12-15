@@ -42,6 +42,11 @@ async fn the_selected_owner_gets_the_change_and_reports_the_effective_mode() {
     app.current = None;
     let _ = app.update_inner(Message::Statusbar(statusbar::Action::SetApproval("manual")));
     assert_eq!(app.approval_label(), "Manual");
+    crate::i18n::activate(Some(crate::i18n::Language::Simplified));
+    assert_eq!(app.approval_label(), "手动");
+    crate::i18n::activate(Some(crate::i18n::Language::Traditional));
+    assert_eq!(app.approval_label(), "手動");
+    crate::i18n::activate(None);
     // A connection can be selected before the new session has attached.
     app.connections.config.mode = connections::Mode::Remote;
     assert_eq!(app.approval_mode(), "unknown");

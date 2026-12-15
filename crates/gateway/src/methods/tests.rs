@@ -1,5 +1,6 @@
 use super::*;
 
+mod external_routine;
 mod profile;
 
 fn peer(local_native: bool) -> Peer {
@@ -1182,9 +1183,20 @@ async fn moving_a_chat_between_projects_follows_the_destination_and_refuses_an_o
     assert!(busy.message.contains("Close this conversation"), "{}", busy.message);
     assert_eq!(shared.library.session(&id).unwrap().project_id.as_deref(), Some(docs_id.as_str()));
 
-    // Moving out of every project returns it to its own folder.
+    // A completed turn can still hold its last writer reference when the
+    // client closes the conversation and immediately moves it.
+    let finishing = shared.session(&id).await.unwrap();
     call("session.close", json!({"session_id":id})).await.unwrap();
-    let loose = call("catalog.session.move", json!({"session_id":id,"project_id":Value::Null})).await.unwrap();
+    let loose = {
+        let moving = call("catalog.session.move", json!({"session_id":id,"project_id":Value::Null}));
+        tokio::pin!(moving);
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(40), &mut moving).await.is_err());
+        let sessions = shared.sessions.try_lock().expect("other chats remain accessible");
+        assert!(sessions.get(&id).is_some_and(|cached| Arc::ptr_eq(cached, &finishing)));
+        drop(sessions);
+        drop(finishing);
+        moving.await.unwrap()
+    };
     assert_eq!(loose["session"]["project_id"], Value::Null);
     let resumed = call("session.resume", json!({"session_id":id})).await.unwrap();
     assert_eq!(resumed["info"]["cwd"], json!(shared.library.session_dir(&id).unwrap().join("workspace").to_string_lossy()));

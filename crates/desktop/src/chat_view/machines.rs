@@ -66,6 +66,11 @@ fn personal_chat(row: &SessionSummary) -> bool {
 }
 
 impl Owner {
+    fn display_label(&self) -> &str {
+        // Saved names are user input, even when identical to a catalog key.
+        if self.saved_id.is_some() { &self.label } else { tr(&self.label) }
+    }
+
     fn local(root: &Path) -> Self {
         Self {
             root: root.into(),
@@ -311,7 +316,7 @@ impl List {
             })
             .filter(|(owner, row)| {
                 query.is_empty()
-                    || [&row.title, &owner.label, &owner.profile]
+                    || [row.title.as_str(), &owner.label, owner.display_label(), &owner.profile]
                         .iter()
                         .any(|s| s.to_lowercase().contains(&query))
             })
@@ -332,9 +337,9 @@ impl Mercury {
     }
     pub(crate) fn machine_toggle(&self) -> Element<'_, Message> {
         let label = if self.show_machine_chats() {
-            "Back to this machine"
+            tr("Back to this machine")
         } else {
-            "All connected machines"
+            tr("All connected machines")
         };
         button(text(label).size(12))
             .style(quiet_button)
@@ -351,14 +356,14 @@ impl Mercury {
         let page = list.page.min(pages - 1);
         let mut body = column![
             row![
-                text("Connected chats").size(14),
+                text(tr("Connected chats")).size(14),
                 Space::new().width(Fill),
-                button(text("Refresh").size(12))
+                button(text(tr("Refresh")).size(12))
                     .style(quiet_button)
                     .on_press(Message::MachineChats(Event::Refresh))
             ]
             .align_y(Alignment::Center),
-            text_input("Search chats or machines", &list.query)
+            text_input(tr("Search chats or machines"), &list.query)
                 .size(12)
                 .on_input(|q| Message::MachineChats(Event::Search(q))),
         ]
@@ -368,26 +373,27 @@ impl Mercury {
             if section.failed || !owner.present(self) {
                 body = body.push(
                     row![
-                        text(format!("{} · {} unavailable", owner.label, owner.profile))
+                        text(crate::tr_format!("{} · {} unavailable", "{} · {} 不可用", "{} · {} 無法使用",
+                            owner.display_label(), owner.profile))
                             .size(11)
                             .width(Fill),
-                        button(text("Retry").size(11))
+                        button(text(tr("Retry")).size(11))
                             .style(quiet_button)
                             .on_press(Message::MachineChats(Event::Retry(owner.clone())))
                     ]
                     .align_y(Alignment::Center),
                 );
             } else if section.loading {
-                body = body.push(text(format!("Loading {}…", owner.label)).size(11));
+                body = body.push(text(crate::tr_format!("Loading {}…", "正在加载 {}…", "正在載入 {}…", owner.display_label())).size(11));
             }
         }
         if rows.is_empty() && !list.sections.iter().any(|s| s.loading) {
-            body = body.push(text("No matching chats").size(12));
+            body = body.push(text(tr("No matching chats")).size(12));
         }
         for &(owner, chat) in rows.iter().skip(page * PAGE).take(PAGE) {
             let label = column![
                 text(chat.title.chars().take(50).collect::<String>()).size(13),
-                text(format!("{} · {}", owner.label, owner.profile)).size(11),
+                text(format!("{} · {}", owner.display_label(), owner.profile)).size(11),
             ]
             .spacing(2);
             let mut line = row![
@@ -410,7 +416,7 @@ impl Mercury {
                     .is_some_and(|row| row.directory == chat.directory && row.id == chat.id)
             {
                 line = line.push(
-                    button(text("Stop").size(11))
+                    button(text(tr("Stop")).size(11))
                         .style(quiet_button)
                         .on_press_maybe((!self.stopping).then(|| {
                             Message::MachineChats(Event::Stop(
@@ -427,11 +433,11 @@ impl Mercury {
             let go = |next| Message::MachineChats(Event::Page(next));
             body = body.push(
                 row![
-                    button(text("Previous").size(11))
+                    button(text(tr("Previous")).size(11))
                         .style(quiet_button)
                         .on_press_maybe(page.checked_sub(1).map(go)),
                     text(format!("{} / {pages}", page + 1)).size(11),
-                    button(text("Next").size(11))
+                    button(text(tr("Next")).size(11))
                         .style(quiet_button)
                         .on_press_maybe((page + 1 < pages).then(|| go(page + 1))),
                 ]

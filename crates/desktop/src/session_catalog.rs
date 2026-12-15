@@ -7,7 +7,7 @@ impl Mercury {
         match self.library.as_ref()?.catalog_snapshot() {
             Ok(catalog) => Some(catalog),
             Err(error) => {
-                self.error(format!("Could not list chats: {error:#}"));
+                self.error(crate::tr_format!("Could not list chats: {error:#}", "无法列出聊天：{error:#}", "無法列出聊天：{error:#}"));
                 None
             }
         }
@@ -108,7 +108,7 @@ impl Mercury {
             hide_empty: true,
         }) {
             Ok(sessions) => self.sessions = sessions,
-            Err(error) => self.error(format!("Could not list chats: {error:#}")),
+            Err(error) => self.error(crate::tr_format!("Could not list chats: {error:#}", "无法列出聊天：{error:#}", "無法列出聊天：{error:#}")),
         }
         self.has_archived_sessions = self.needs_archive_hint() && self.has_archived(catalog);
         for summary in &self.sessions {
@@ -129,13 +129,13 @@ impl Mercury {
             return;
         }
         let Some(library) = &self.library else {
-            self.command_error = Some("Local library is unavailable".into());
+            self.command_error = Some(tr("Local library is unavailable").into());
             return;
         };
         match library.catalog_snapshot() {
             Ok(catalog) => self.command_sessions_from(&catalog),
             Err(error) => {
-                self.command_error = Some(format!("Could not list local sessions: {error:#}"))
+                self.command_error = Some(crate::tr_format!("Could not list local sessions: {error:#}", "无法列出本地会话：{error:#}", "無法列出本機工作階段：{error:#}"))
             }
         }
     }
@@ -150,7 +150,7 @@ impl Mercury {
                 self.command_error = None;
             }
             Err(error) => {
-                self.command_error = Some(format!("Could not list local sessions: {error:#}"))
+                self.command_error = Some(crate::tr_format!("Could not list local sessions: {error:#}", "无法列出本地会话：{error:#}", "無法列出本機工作階段：{error:#}"))
             }
         }
     }

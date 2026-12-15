@@ -732,6 +732,61 @@ fn an_unreadable_profile_folder_is_an_error_not_an_empty_folder() {
 }
 
 #[test]
+fn project_folder_preview_preserves_primary_order_and_deduplicates_per_project() {
+    let fixture = profile();
+    let source = Connection::open(fixture.root.join("projects.db")).unwrap();
+    source
+        .execute_batch(
+            "DELETE FROM project_folders;
+             UPDATE projects SET primary_path = 'z' WHERE id = 'p1';
+             UPDATE projects SET primary_path = NULL WHERE id = 'p2';
+             INSERT INTO project_folders(project_id, path, added_at) VALUES
+                ('p2', 'a', 1), ('p1', 'c', 2), ('missing', 'ignore', 3),
+                ('p1', 'a', 4), ('p1', 'z', 5), ('p1', 'a/./', 6);",
+        )
+        .unwrap();
+    drop(source);
+    let rows = read_projects(&fixture.root).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].id, "p1");
+    assert_eq!(rows[0].folders, ["z", "a", "c"].map(PathBuf::from));
+    assert_eq!(rows[1].id, "p2");
+    assert_eq!(rows[1].folders, [PathBuf::from("a")]);
+}
+
+#[test]
+fn the_folder_limit_includes_unmatched_rows_before_deduplication() {
+    let fixture = profile();
+    let database = fixture.root.join("projects.db");
+    let source = Connection::open(&database).unwrap();
+    source
+        .execute_batch(
+            "DELETE FROM project_folders;
+             WITH RECURSIVE ids(i) AS (
+                SELECT 1 UNION ALL SELECT i+1 FROM ids WHERE i < 20000
+             )
+             INSERT INTO project_folders(project_id, path, added_at)
+                SELECT 'p1', printf('folder-%05d', i), 1 FROM ids;",
+        )
+        .unwrap();
+    drop(source);
+    let rows = read_projects(&fixture.root).unwrap();
+    assert_eq!(rows[0].folders.len(), 20_001);
+    assert_eq!(rows[0].folders[1], PathBuf::from("folder-00001"));
+    assert_eq!(rows[0].folders[20_000], PathBuf::from("folder-20000"));
+    let source = Connection::open(database).unwrap();
+    source
+        .execute(
+            "INSERT INTO project_folders(project_id, path, added_at) VALUES ('unknown', 'extra', 1)",
+            [],
+        )
+        .unwrap();
+    drop(source);
+    let error = read_projects(&fixture.root).err().unwrap();
+    assert!(error.to_string().contains("more than 20000 project folders"));
+}
+
+#[test]
 fn too_many_project_folders_are_refused() {
     let fixture = profile();
     let projects = Connection::open(fixture.root.join("projects.db")).unwrap();

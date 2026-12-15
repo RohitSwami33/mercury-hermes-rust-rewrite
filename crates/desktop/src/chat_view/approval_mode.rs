@@ -132,19 +132,19 @@ impl Mercury {
         statusbar::APPROVAL_MODES
             .iter()
             .find(|m| m.0 == mode)
-            .map_or("Unknown", |m| m.1)
+            .map_or(tr("Unknown"), |m| tr(m.1))
     }
 
     pub(crate) fn approval_unavailable(&self) -> Option<&'static str> {
         if self.chat.approval.pending.is_some() {
-            return Some("Waiting for the selected gateway.");
+            return Some(tr("Waiting for the selected gateway."));
         }
         if self.approval_mode() == "unknown" {
-            return Some("Approval mode unavailable. Reconnect or reopen this chat.");
+            return Some(tr("Approval mode unavailable. Reconnect or reopen this chat."));
         }
         if self.running || self.chat.submitting || self.stopping {
             return Some(
-                "This turn keeps its current policy. Wait until the turn ends to change it.",
+                tr("This turn keeps its current policy. Wait until the turn ends to change it."),
             );
         }
         if self.local_approval_draft() {
@@ -163,7 +163,7 @@ impl Mercury {
                 .is_none_or(|conn| conn.is_stock())
         {
             return Some(
-                "This chat reports its policy but does not allow edits from this connection.",
+                tr("This chat reports its policy but does not allow edits from this connection."),
             );
         }
         None
@@ -175,7 +175,7 @@ impl Mercury {
             return Task::none();
         }
         if known(mode).is_none() {
-            self.error("Unknown approval mode.");
+            self.error(tr("Unknown approval mode."));
             return Task::none();
         }
         if self.local_approval_draft() {
@@ -186,7 +186,7 @@ impl Mercury {
 
     pub(crate) fn refresh_approval(&mut self, notify: bool) -> Task<Message> {
         if notify {
-            self.note(format!("Approval mode: {}", self.approval_mode()));
+            self.note(crate::tr_format!("Approval mode: {}", "审批模式：{}", "核准模式：{}", self.approval_mode()));
         }
         if self.chat.approval.observed.is_none() {
             return Task::none();
@@ -255,7 +255,7 @@ impl Mercury {
                 .is_some_and(|value| value["key"] == "approval_mode" && value["value"] == mode);
             if !confirmed {
                 self.error(
-                    "The gateway did not confirm the approval change. Checking the current mode.",
+                    tr("The gateway did not confirm the approval change. Checking the current mode."),
                 );
             } else if !self.chat.is_remote() {
                 self.profile_settings.saved.approval_mode = mode.to_owned();
@@ -278,7 +278,7 @@ impl Mercury {
             current.editable = false;
         }
         if request.notify {
-            self.note(format!("Approval mode: {}", self.approval_mode()));
+            self.note(crate::tr_format!("Approval mode: {}", "审批模式：{}", "核准模式：{}", self.approval_mode()));
         }
         Task::none()
     }

@@ -7,6 +7,11 @@ fn only_the_text_channel_uses_the_plain_mercury_prompt() {
     let text = session.system_instructions(SessionInput::TextOnly, "");
     assert!(text.starts_with("You are Mercury, a helpful conversation assistant. Reply with plain text."));
     assert!(session.system_instructions(SessionInput::Native, "").starts_with(provider::SYSTEM_PROMPT));
+    for input in [SessionInput::Native, SessionInput::TextOnly] {
+        let instructions = session.system_instructions(input, "");
+        assert!(instructions.contains("same script (Simplified or Traditional)"));
+        assert!(instructions.contains("unless they request another language or script"));
+    }
 }
 
 #[test]
