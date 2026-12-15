@@ -284,13 +284,14 @@ pub(crate) fn operation(method: &str) -> Option<SessionOperation> {
         "session.events.since" | "session.events.stats" | "prompt.receipt" | "session.control.read" | "approval.pending" | "approval.received" | "rollback.session_diff" | "subagent.list" | "subagent.tail" => Read,
         "prompt.submit" => Submit,
         "prompt.background" => Submit,
+        "prompt.btw" => Submit,
         "session.interrupt" | "subagent.interrupt" | "subagent.steer" | "prompt.cancel" | "prompt.replace_queued" | "prompt.steer_queued" | "session.steer" |
         "session.redirect" | "clarify.respond" | "session.control" | "session.cwd.set" | "approval.respond" | "prompt.resolve_unknown" |
-        "prompt.resume_parked" => Control,
+        "prompt.resume_parked" | "prompt.resume_queue" => Control,
         _ => return None,
     })
 }
 
 pub(crate) fn handshake(method: &str) -> bool {
-    matches!(method, "ping" | "gateway.ping" | "gateway.capabilities" | "client.capabilities")
+    matches!(method, "ping" | "gateway.ping" | "gateway.capabilities" | "client.capabilities" | "client.hello")
 }
