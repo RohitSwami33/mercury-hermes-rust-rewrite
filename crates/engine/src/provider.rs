@@ -2478,7 +2478,7 @@ impl Provider {
             Ok(())
         }).await?;
         let ModelResponse::Stream(output) = response else { unreachable!("expected model event stream") };
-        if oversized || output.truncated {
+        if oversized || output.truncated || output.maintenance_error.is_some() {
             text.clear();
         }
         Ok((text, output))
@@ -2725,22 +2725,19 @@ impl Provider {
                 Protocol::Anthropic => anthropic.usage,
                 Protocol::Responses => responses.usage,
             };
-            let mut truncated = openai.finish.as_deref() == Some("length");
+            let truncated = openai.finish.as_deref() == Some("length");
             let calls = match self.protocol {
-                // A paid maintenance response can report usage even when its finish
-                // reason rejects the text. Meter that response without publishing it.
-                Protocol::OpenAi => match (openai.finish(), cache_refresh, usage) {
-                    (Err(_), true, Some(_)) => {
-                        truncated = true;
-                        Ok(Vec::new())
-                    }
-                    (result, _, _) => result,
-                },
+                Protocol::OpenAi => openai.finish(),
                 Protocol::Anthropic => anthropic.finish(),
                 Protocol::Responses => responses.finish(),
-            }?;
+            };
+            // Preserve the bill even when a maintenance response ends in failure.
+            let (calls, maintenance_error) = match (calls, cache_refresh, usage) {
+                (Err(error), true, Some(_)) => (Vec::new(), Some(error)),
+                (result, _, _) => (result?, None),
+            };
             Ok(ProviderOutput {
-                usage, truncated, calls, reasoning_summary, response_items, continuation,
+                usage, truncated, calls, maintenance_error, reasoning_summary, response_items, continuation,
                 rejected_reasoning: false, replay_route: None, cache_body: None,
             })
         }.await;
@@ -2886,6 +2883,7 @@ pub(crate) struct ProviderOutput {
     pub replay_route: Option<String>,
     pub cache_body: Option<Value>,
     pub truncated: bool,
+    pub maintenance_error: Option<anyhow::Error>,
 }
 
 impl ResponsesStream {
