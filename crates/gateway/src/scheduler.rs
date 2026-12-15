@@ -78,7 +78,7 @@ fn loop_deadlines(shared: &Shared) -> Result<Vec<(String, Option<i64>)>> {
     Ok(deadlines)
 }
 
-async fn service_session_loops(shared: &Arc<Shared>, checked_through: i64) -> Result<()> {
+pub(super) async fn service_session_loops(shared: &Arc<Shared>, checked_through: i64) -> Result<()> {
     for (id, deadline) in loop_deadlines(shared)? {
         if deadline.is_some_and(|at| at > checked_through) {
             continue;
@@ -93,6 +93,11 @@ async fn service_session_loops(shared: &Arc<Shared>, checked_through: i64) -> Re
             continue;
         }
         let Ok(session) = shared.session(&id).await else { continue; };
+        if let Some(check) = shared.claim_goal_check(&session, checked_through)? {
+            drop(_catalog);
+            shared.verify_goal_check(&session, check).await?;
+            continue;
+        }
         let (occurrence, queued) = {
             let view = lock(&session.view);
             if !view.authority.allows_background() {

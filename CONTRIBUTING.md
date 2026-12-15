@@ -36,7 +36,9 @@ Describe the behavior that changed, how you verified it, and which platform you 
 
 ## Read your PR's checks
 
-A bot keeps one comment on your pull request up to date while CI runs. For each failed job it quotes the failing tests, compiler or Clippy errors, and untested code, with a link to the log. Start there before opening the logs yourself.
+[PR triage](.github/workflows/pr-triage.yml) summarizes the current commit and suggests areas to review. Opening a PR or pushing changes starts triage only. After reviewing the latest commit, a maintainer applies the `run-ci` label once to run Build, Standards and Security. Every new push needs a fresh review and label. See [how to start PR checks](docs/development.md#what-ci-runs).
+
+The CI review bot updates a separate comment when a check fails or gets cancelled. For each failed job it quotes the failing tests, compiler or Clippy errors, and untested code, with a link to the log. Start there before opening the logs yourself.
 
 The checks most likely to surprise you:
 

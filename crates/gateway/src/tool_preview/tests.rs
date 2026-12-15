@@ -219,3 +219,34 @@ fn unrecognized_bodies_keep_the_text_preview_instead_of_metadata_alone() {
     assert_eq!(rows[3]["content"], "ord");
     assert_eq!(rows[5]["content"], "ord");
 }
+
+#[test]
+fn a_one_row_page_keeps_delivery_and_media_context_without_leaking_neighbor_rows() {
+    let history: crate::History = serde_json::from_value(json!({
+        "version":1,
+        "turns":[
+            {"prompt":"first","model":"m","status":{"state":"complete"},"entries":[
+                {"role":"assistant","text":"","calls":[{"id":"send","name":"terminal",
+                    "arguments":"mercury -p scribe chat -q Message from Robot"}]},
+                {"role":"tool","id":"send","name":"terminal","result":"delivery","approved":true},
+                {"role":"tool","id":"show","name":"plugin","result":"producer","approved":true},
+                {"role":"assistant","text":"MEDIA:chart","calls":[]}
+            ]},
+            {"prompt":"second","model":"m","status":{"state":"complete"},"entries":[
+                {"role":"tool","id":"send","name":"terminal","result":"listing","approved":true},
+                {"role":"tool","id":"show","name":"plugin","result":"plain","approved":true}
+            ]}
+        ]
+    })).unwrap();
+    for (offset, expected) in [(2, "delivery"), (3, "producer"), (6, "lis"), (7, "pla")] {
+        let mut page = crate::transcript_page::project("chat", &history, None, offset..offset + 1);
+        bound_page(&history, offset, &mut page, 3);
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0]["content"], expected);
+        assert_eq!(page[0]["row_id"], offset + 1);
+    }
+    let (left, right) = boundary(&history, 0);
+    assert!(left.is_empty() && right.is_empty());
+    let (left, right) = boundary(&history, 8);
+    assert!(left.is_empty() && right.is_empty());
+}
