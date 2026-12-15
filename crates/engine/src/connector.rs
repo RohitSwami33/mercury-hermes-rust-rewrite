@@ -625,6 +625,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn clearing_an_absent_default_leaves_a_disabled_named_server_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let url = three_tools().await;
+        add_server(root, "offline", &url, BTreeMap::new(), None, false).unwrap();
+        save(root, "", "", true).unwrap();
+        let saved = servers(root).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].name, "offline");
+        assert!(!saved[0].enabled);
+        assert!(connect_entry(root, &saved[0]).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn named_servers_connect_per_turn_with_their_own_filters() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
