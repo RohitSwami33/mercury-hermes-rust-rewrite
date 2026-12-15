@@ -349,6 +349,50 @@ fn creating_with_folders_is_atomic_when_a_folder_cannot_resolve() {
 }
 
 #[test]
+fn removing_the_primary_never_promotes_a_file_or_an_offline_folder() {
+    let temporary = tempfile::tempdir().unwrap();
+    let folder = temporary.path().join("first");
+    let file = temporary.path().join("file");
+    let offline = temporary.path().join("offline");
+    let next = temporary.path().join("available");
+    fs::create_dir(&folder).unwrap();
+    fs::write(&file, b"text").unwrap();
+    let library = Library::open(temporary.path().join("profile")).unwrap();
+    let project = library.create_project_with_folders(
+        &folder, None, false, &[file, offline],
+    ).unwrap();
+    assert!(library.remove_folder(&project.id, &folder).is_err());
+    let unchanged = &library.projects().unwrap()[0];
+    assert_eq!(unchanged.primary_path(), fs::canonicalize(&folder).unwrap());
+    assert_eq!(unchanged.folder_list().len(), 3);
+
+    fs::create_dir(&next).unwrap();
+    library.add_folder(&project.id, &next, None, false).unwrap();
+    let moved = library.remove_folder(&project.id, &folder).unwrap();
+    assert_eq!(moved.primary_path(), fs::canonicalize(&next).unwrap());
+    assert_eq!(moved.folder_list().iter().filter(|row| row.is_primary).count(), 1);
+}
+
+#[test]
+fn creating_with_a_known_extra_folder_keeps_the_new_workspace_attached() {
+    let temporary = tempfile::tempdir().unwrap();
+    let old = temporary.path().join("old");
+    let new = temporary.path().join("new");
+    fs::create_dir(&old).unwrap();
+    fs::create_dir(&new).unwrap();
+    let library = Library::open(temporary.path().join("profile")).unwrap();
+    let original = library.create_project(&old, None, false).unwrap();
+    let joined = library.create_project_with_folders(
+        &new, None, true, &[old.clone(), new.clone(), old.clone()],
+    ).unwrap();
+    assert_eq!(joined.id, original.id);
+    assert_eq!(joined.primary_path(), fs::canonicalize(old).unwrap());
+    assert_eq!(joined.folder_list().len(), 2);
+    assert_eq!(joined.folder_list()[1].path, fs::canonicalize(new).unwrap());
+    assert!(!joined.folder_list()[1].is_primary);
+}
+
+#[test]
 fn creating_a_project_dedupes_by_any_attached_folder_but_add_folder_may_share() {
     let temporary = tempfile::tempdir().unwrap();
     let first = temporary.path().join("first");
