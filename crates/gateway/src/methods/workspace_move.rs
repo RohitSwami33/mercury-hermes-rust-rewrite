@@ -97,7 +97,7 @@ impl Shared {
     ) -> std::result::Result<Option<String>, RpcError> {
         let Some(actor) = &peer.member else { return Ok(None) };
         let project = self.library.projects().map_err(RpcError::internal)?
-            .into_iter().find(|project| project.path == cwd)
+            .into_iter().find(|project| project.folder_list().iter().any(|folder| folder.path == cwd))
             .ok_or_else(crate::teams::denied)?;
         let scope = crate::teams::resource_scope(
             actor.profile(), reliquary_governance::ScopeKind::Project, &project.id,

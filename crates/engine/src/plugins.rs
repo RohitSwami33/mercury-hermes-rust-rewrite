@@ -209,7 +209,7 @@ fn save(root: &Path, list: &[Installed]) -> Result<()> {
 
 /// A plugin ID as the catalog publishes it. Upstream IDs such as `hermes_otel` use underscores, and
 /// an ID is kept exactly: `hermes_otel` and `hermes-otel` are different plugins.
-pub(crate) fn valid_name(name: &str) -> bool {
+pub fn valid_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 64 && !name.contains("--") && !name.contains("..")
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.' | b'_'))
         && name.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
@@ -249,10 +249,16 @@ pub struct ReviewedCatalogPlugin {
 
 impl ReviewedCatalogPlugin {
     pub fn install(&self, root: &Path) -> Result<Installed> {
+        self.install_with_enabled(root, None)
+    }
+
+    /// Publish the checkout and requested activation in one installation.
+    /// When omitted, keep the previous activation or enable a new plugin.
+    pub fn install_with_enabled(&self, root: &Path, enabled: Option<bool>) -> Result<Installed> {
         let home = root.canonicalize().context("The plugin profile no longer exists")?;
         ensure!(home == self.profile, "This plugin was reviewed for a different profile");
         let _profiles = lock_profile_plugin_install(&home)?;
-        install_checkout(&home, &self.entry, self.checkout.path(), None, install_python_dependencies)
+        install_checkout_with_enabled(&home, &self.entry, self.checkout.path(), None, enabled, install_python_dependencies)
     }
 }
 
@@ -295,12 +301,80 @@ fn checked_catalog_source(staging: &Path, entry: &CatalogEntry, pin: &PluginSour
     Ok(source)
 }
 
+/// How long one git invocation in [`checkout_pinned`] may run before it is
+/// killed. The fetch behind `inspect`/`install` is a single-pinned-SHA
+/// shallow fetch; without a bound a hung remote holds the caller forever.
+const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+const GIT_OUTPUT_BYTES: usize = 8192;
+
+/// Continuously drain even after the retained prefix has reached its cap.
+fn drain_git_pipe(mut pipe: impl std::io::Read) -> std::io::Result<(Vec<u8>, bool)> {
+    use std::io::Read as _;
+    let mut retained = Vec::with_capacity(GIT_OUTPUT_BYTES);
+    pipe.by_ref()
+        .take(GIT_OUTPUT_BYTES as u64)
+        .read_to_end(&mut retained)?;
+    let discarded = std::io::copy(&mut pipe, &mut std::io::sink())?;
+    Ok((retained, discarded != 0))
+}
+
+fn git_pipe_reader(
+    pipe: impl std::io::Read + Send + 'static,
+) -> std::sync::mpsc::Receiver<std::io::Result<(Vec<u8>, bool)>> {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = sender.send(drain_git_pipe(pipe));
+    });
+    receiver
+}
+
+fn git_output(
+    command: &mut Command,
+    label: &str,
+    timeout: std::time::Duration,
+) -> Result<Vec<u8>> {
+    let mut child = command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("git is not available on this computer")?;
+    let stdout = git_pipe_reader(child.stdout.take().expect("piped git stdout"));
+    let stderr = git_pipe_reader(child.stderr.take().expect("piped git stderr"));
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            status => {
+                let _ = child.kill();
+                let _ = child.wait();
+                status.context("Could not wait for git")?;
+                bail!("git {label} timed out");
+            }
+        }
+    };
+    let (stderr, _) = stderr.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+        .context("Could not finish reading git stderr")??;
+    let stderr_text: String = String::from_utf8_lossy(&stderr).trim().chars().take(500).collect();
+    ensure!(status.success(), "git {label} failed: {stderr_text}");
+
+    let (stdout, truncated) = stdout.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+        .context("Could not finish reading git stdout")??;
+    ensure!(!truncated, "git {label} returned too much output");
+    Ok(stdout)
+}
+
 fn checkout_pinned(staging: &Path, repo: &str, sha: &str) -> Result<()> {
-    let git = |args: &[&str]| -> Result<Vec<u8>> {
-        let out = Command::new("git").args(["-c", "http.followRedirects=false"])
-            .args(args).current_dir(staging).env("GIT_TERMINAL_PROMPT", "0").output().context("git is not available on this computer")?;
-        ensure!(out.status.success(), "git {} failed: {}", args.first().unwrap_or(&""), String::from_utf8_lossy(&out.stderr).trim());
-        Ok(out.stdout)
+    let git = |args: &[&str]| {
+        git_output(
+            Command::new("git").args(["-c", "http.followRedirects=false"])
+                .args(args).current_dir(staging).env("GIT_TERMINAL_PROMPT", "0"),
+            args.first().copied().unwrap_or_default(),
+            GIT_TIMEOUT,
+        )
     };
     git(&["init", "-q"])?;
     let destination = git(&["ls-remote", "--get-url", "--", repo])?;
@@ -357,6 +431,17 @@ fn install_checkout(
     expected: Option<&PluginSource>,
     install_dependencies: impl FnOnce(&Path, &[String]) -> Result<()>,
 ) -> Result<Installed> {
+    install_checkout_with_enabled(root, entry, source, expected, None, install_dependencies)
+}
+
+fn install_checkout_with_enabled(
+    root: &Path,
+    entry: &CatalogEntry,
+    source: &Path,
+    expected: Option<&PluginSource>,
+    requested_enabled: Option<bool>,
+    install_dependencies: impl FnOnce(&Path, &[String]) -> Result<()>,
+) -> Result<Installed> {
     ensure!(valid_name(&entry.name), "That plugin name is not valid");
     let pin = PluginSource::from_catalog(entry)?;
     let policy = PluginPolicy::read(root)?;
@@ -395,7 +480,7 @@ fn install_checkout(
     check_update_source(&previous, &entry.name, &provenance.source, expected)?;
     let old = previous.iter().find(|plugin| plugin.name == entry.name);
     let revision = old.map_or(0, |plugin| plugin.revision).saturating_add(1);
-    let enabled = old.is_none_or(|plugin| plugin.enabled);
+    let enabled = requested_enabled.unwrap_or_else(|| old.is_none_or(|plugin| plugin.enabled));
     let record = Installed {
         name: entry.name.clone(),
         title: if entry.title.is_empty() { package.name.clone() } else { entry.title.clone() },
@@ -428,7 +513,8 @@ fn install_checkout(
             let mut next = previous.clone();
             next.retain(|plugin| plugin.name != entry.name);
             next.push(record.clone());
-            crate::skill_catalog::publish_plugin_documents(root, &prefix, docs, || {
+            let reenabled = enabled && old.is_some_and(|plugin| !plugin.enabled);
+            crate::skill_catalog::publish_plugin_documents(root, &prefix, docs, reenabled, || {
                 if old.is_some() {
                     crate::settings::ProfileSettings::invalidate_plugin_memory(root, &entry.name)?;
                 }
@@ -723,6 +809,37 @@ pub fn set_config(root: &Path, name: &str, values: &serde_json::Map<String, Valu
     write_sealed_config(root, name, &schema, &validated, None)
 }
 
+/// Patch a plugin's non-secret settings over the saved config, preserving
+/// every secret entry untouched at the sealed level. `values` is validated
+/// against the schema, then overlaid on the existing sealed map: supplied
+/// non-secret keys replace their saved values, omitted keys keep theirs,
+/// and secret entries are copied verbatim (ciphertext is never decrypted,
+/// re-sealed, or dropped just because the caller did not re-supply them).
+/// Supplied secret keys are ignored rather than applied — callers that
+/// accept secrets from users must refuse them first (the gateway's
+/// `plugins.manage` settings action does). Clearing a secret stays with
+/// [`save_config_form`]; a full replacement that drops omitted readable
+/// secrets stays with [`set_config`].
+pub fn merge_config(root: &Path, name: &str, values: &serde_json::Map<String, Value>, expected: Option<&str>) -> Result<()> {
+    ensure!(valid_name(name), "That plugin name is not valid");
+    crate::profile_home::ensure_live(root, expected)?;
+    let schema = config_schema(root, name);
+    let validated = validate_config(&schema, values)?;
+    let secret_keys: std::collections::BTreeSet<String> = schema
+        .iter()
+        .filter(|field| field.secret)
+        .map(|field| field.key.trim().to_ascii_lowercase())
+        .collect();
+    let mut merged = saved_config(root, name);
+    for (key, value) in validated {
+        let normalized = key.trim().to_ascii_lowercase();
+        if !secret_keys.contains(&normalized) {
+            merged.insert(key, value);
+        }
+    }
+    write_sealed_map(root, name, &schema, merged)
+}
+
 /// Validate and save string form inputs (desktop UI or CLI), preserving any previously saved
 /// secrets left blank unless explicitly listed in `cleared_secrets`.
 pub fn save_config_form(
@@ -786,6 +903,19 @@ fn write_sealed_config(
     cleared_secrets: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<()> {
     let next_sealed = sealed_config(root, name, schema, validated, cleared_secrets)?;
+    write_sealed_map(root, name, schema, next_sealed)
+}
+
+/// Persist an already-sealed config map (`config.json` at rest), advancing
+/// the memory-provider revision only when the effective config changed.
+/// Callers build the map at the sealed level: secret entries stay as the
+/// ciphertext copied from the saved map, never as re-sealed plaintext.
+fn write_sealed_map(
+    root: &Path,
+    name: &str,
+    schema: &[Field],
+    next_sealed: serde_json::Map<String, Value>,
+) -> Result<()> {
     let before = saved_config(root, name);
     if !same_effective_config(&before, &next_sealed, schema) {
         crate::settings::ProfileSettings::invalidate_plugin_memory(root, name)?;
@@ -1313,656 +1443,7 @@ async fn connect_python_bridge(plugin_root: &Path, data: &Path, packages: &Path,
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_package_the_host_cannot_receive_fails_the_install() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(install_python_dependencies(dir.path(), &["invalid\0package".into()]).is_err());
-    }
-
-    #[test]
-    fn the_legacy_bridge_runs_in_the_profile_that_opened_it() {
-        let config = vec![("PLUGIN_SETTING".to_owned(), "1".to_owned())];
-        let env = bridge_env(Path::new("/p/plugins/x"), Path::new("/p/plugin-data/x"), &config, (Path::new("/p"), "work"));
-        let get = |key: &str| env.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
-        assert_eq!((get("HERMES_HOME"), get("HERMES_PROFILE_NAME")), (Some("/p"), Some("work")));
-        assert_eq!(get("PLUGIN_SETTING"), Some("1"));
-    }
-
-    #[test]
-    fn servers_from_two_plugins_never_share_a_tool_prefix() {
-        let mut taken = std::collections::BTreeSet::new();
-        let first = unique_prefix(&mut taken, "issues", "github");
-        let second = unique_prefix(&mut taken, "reviews", "github");
-        let long = unique_prefix(&mut taken, "a", "a-very-long-server-name-one");
-        let truncated = unique_prefix(&mut taken, "b", "a-very-long-server-name-two");
-        assert_eq!(first, "mcp_github", "the first keeps the usual name");
-        assert_ne!(first, second);
-        assert_ne!(long, truncated, "names cut to the same 20 characters still differ");
-        // A Python plugin named like a server keeps its prefix; the server takes another.
-        let mut taken = std::collections::BTreeSet::from([prefix("github")]);
-        assert_ne!(unique_prefix(&mut taken, "issues", "github"), prefix("github"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_failed_update_copy_leaves_the_installed_plugin_working() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let (installed, update) = (dir.path().join("plugins/notes"), dir.path().join("update"));
-        fs::create_dir_all(&installed).unwrap();
-        fs::write(installed.join("plugin.json"), "working").unwrap();
-        fs::create_dir(&update).unwrap();
-        fs::write(update.join("plugin.json"), "new").unwrap();
-        fs::write(update.join("unreadable.py"), "x").unwrap();
-        let replace = || {
-            let checkout = stage_tree(&update, installed.parent().unwrap())?;
-            replace_tree(checkout.path(), &installed)
-        };
-        fs::set_permissions(update.join("unreadable.py"), fs::Permissions::from_mode(0o000)).unwrap();
-        assert!(replace().is_err());
-        assert_eq!(fs::read_to_string(installed.join("plugin.json")).unwrap(), "working");
-        assert_eq!(fs::read_dir(dir.path().join("plugins")).unwrap().count(), 1, "no staging copy is left");
-
-        fs::set_permissions(update.join("unreadable.py"), fs::Permissions::from_mode(0o644)).unwrap();
-        // Publishing fails after the swap (here the update is dropped): the working copy comes back.
-        drop(replace().unwrap());
-        assert_eq!(fs::read_to_string(installed.join("plugin.json")).unwrap(), "working");
-        assert_eq!(fs::read_dir(dir.path().join("plugins")).unwrap().count(), 1);
-        replace().unwrap().keep();
-        assert_eq!(fs::read_to_string(installed.join("plugin.json")).unwrap(), "new");
-        assert_eq!(fs::read_dir(dir.path().join("plugins")).unwrap().count(), 1);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn installation_guards_unlock_while_duplicate_file_references_remain_open() {
-        let fixture = tempfile::tempdir().unwrap();
-        fs::create_dir(dir(fixture.path())).unwrap();
-        let writer = lock_installation(fixture.path()).unwrap();
-        let _writer_reference = writer.0.try_clone().unwrap();
-        assert!(lock_plugin_startup(fixture.path()).is_err());
-        assert!(lock_installation(fixture.path()).is_err());
-        drop(writer);
-
-        let first = lock_plugin_startup(fixture.path()).unwrap();
-        let _reader_reference = first.0.try_clone().unwrap();
-        let second = lock_plugin_startup(fixture.path()).unwrap();
-        assert!(lock_installation(fixture.path()).is_err());
-        drop(first);
-        assert!(lock_installation(fixture.path()).is_err());
-        drop(second);
-        let _writer = lock_installation(fixture.path()).unwrap();
-    }
-
-    #[test]
-    fn a_released_fence_frees_the_profile_even_while_another_handle_shares_it() {
-        let fixture = tempfile::tempdir().unwrap();
-        let home = fixture.path().join("profiles/work");
-        fs::create_dir_all(&home).unwrap();
-        let deleting = lock_profile_plugin_deletion(&home).unwrap().unwrap();
-        // A program being started shares open files until it runs.
-        let shared_by_child = deleting.0.try_clone().unwrap();
-        drop(deleting);
-        assert!(lock_profile_plugin_install(&home).is_ok(), "the fence is released when dropped");
-        drop(shared_by_child);
-    }
-
-    #[test]
-    fn profile_deletion_and_nested_bot_install_share_canonical_fences() {
-        let fixture = tempfile::tempdir().unwrap();
-        let home = fixture.path().join("profiles/work");
-        let bot = home.join("profiles/bot");
-        fs::create_dir_all(&bot).unwrap();
-        let home = home.canonicalize().unwrap();
-        let bot = bot.canonicalize().unwrap();
-        let alias = bot.join("..").join("bot");
-        let installation = lock_profile_plugin_install(&alias.canonicalize().unwrap()).unwrap();
-        assert!(lock_profile_plugin_deletion(&alias).is_err());
-        assert!(lock_profile_plugin_deletion(&home).is_err());
-        drop(installation);
-
-        let deleting = lock_profile_plugin_deletion(&home).unwrap().unwrap();
-        assert!(lock_profile_plugin_install(&bot).is_err());
-        assert!(!bot.join("plugins").exists());
-
-        // A second installer may have canonicalized this name before deletion
-        // but must not recreate it after the deletion fence is released.
-        let empty_profile = fixture.path().join("profiles/empty");
-        fs::create_dir(&empty_profile).unwrap();
-        let empty_profile = empty_profile.canonicalize().unwrap();
-        fs::remove_dir(&empty_profile).unwrap();
-        assert!(lock_profile_plugin_install(&empty_profile).is_err());
-        assert!(!empty_profile.exists());
-        let retry = lock_profile_plugin_deletion(&empty_profile).unwrap().unwrap();
-        assert!(lock_profile_plugin_deletion(&empty_profile).is_err());
-        drop(retry);
-        assert!(!empty_profile.exists());
-        drop(deleting);
-    }
-
-    #[test]
-    fn python_updates_stage_a_new_package_generation_without_touching_loaded_files() {
-        let fixture = tempfile::tempdir().unwrap();
-        let root = fixture.path().join("profile");
-        let source = fixture.path().join("checkout");
-        fs::create_dir_all(&source).unwrap();
-        fs::write(source.join("plugin.yaml"), "name: fixture\npython_dependencies: [local-fixture]\n").unwrap();
-        fs::write(source.join("__init__.py"), "new checkout").unwrap();
-
-        let data = root.join("plugin-data/fixture");
-        let legacy = data.join(python_packages::LEGACY);
-        fs::create_dir_all(&legacy).unwrap();
-        fs::write(data.join("config.json"), r#"{"keep":true}"#).unwrap();
-        let native = legacy.join("native.pyd");
-        fs::write(&native, "old native image").unwrap();
-        let installed_checkout = dir(&root).join("fixture");
-        fs::create_dir_all(&installed_checkout).unwrap();
-        fs::write(installed_checkout.join("__init__.py"), "old checkout").unwrap();
-        let old = Installed {
-            name: "fixture".into(),
-            enabled: true,
-            servers: vec!["python".into()],
-            revision: 3,
-            ..Default::default()
-        };
-        save(&root, &[old.clone()]).unwrap();
-        let reopened = installed(&root).unwrap().remove(0);
-        assert_eq!(reopened.python_package_generation, None);
-        assert_eq!(python_packages::selected(&data, None).unwrap(), legacy);
-
-        // Windows denies writes and deletion while this synthetic native
-        // image is open, like a .pyd mapped by another process.
-        let mut options = fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            options.share_mode(0);
-        }
-        let held = options.open(&native).unwrap();
-        #[cfg(windows)]
-        assert!(fs::OpenOptions::new().write(true).open(&native).is_err());
-
-        let entry = CatalogEntry {
-            name: "fixture".into(), sha: "a".repeat(40),
-            repo: "https://example.test/fixtures/plugins".into(), ..Default::default()
-        };
-        write_policy(&root, &PluginPolicy {
-            dependency_approvals: vec![DependencyApproval {
-                name: entry.name.clone(),
-                source: PluginSource::from_catalog(&entry).unwrap(),
-                requirements: vec!["local-fixture".into()],
-            }],
-            ..Default::default()
-        }).unwrap();
-        let mut failed_stage = PathBuf::new();
-        let result = install_checkout(&root, &entry, &source, None, |stage, _| {
-            failed_stage = stage.to_owned();
-            fs::write(stage.join("native.pyd"), "partial install")?;
-            bail!("synthetic dependency failure")
-        });
-        assert!(result.is_err());
-        assert!(!failed_stage.exists());
-        assert_eq!(installed(&root).unwrap(), vec![old]);
-        assert_eq!(fs::read_to_string(installed_checkout.join("__init__.py")).unwrap(), "old checkout");
-
-        let missing = install_checkout(&root, &entry, &source, None, |stage, _| {
-            fs::remove_dir(stage)?;
-            Ok(())
-        });
-        assert!(missing.is_err());
-        assert_eq!(installed(&root).unwrap()[0].revision, 3);
-        assert_eq!(fs::read_to_string(installed_checkout.join("__init__.py")).unwrap(), "old checkout");
-
-        let first = std::thread::scope(|threads| {
-            let startup = lock_plugin_startup(&root).unwrap();
-            let (staged, stage_ready) = std::sync::mpsc::channel();
-            let (finished, published) = std::sync::mpsc::channel();
-            let (root, entry, source, legacy) = (&root, &entry, &source, &legacy);
-            let installer = threads.spawn(move || {
-                let result = install_checkout(root, entry, source, None, |stage, requirements| {
-                    assert_eq!(requirements, ["local-fixture"]);
-                    assert_ne!(stage, legacy);
-                    fs::write(stage.join("native.pyd"), "new native image")?;
-                    staged.send(()).unwrap();
-                    Ok(())
-                });
-                finished.send(result).unwrap();
-            });
-            stage_ready.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
-            assert!(matches!(
-                published.recv_timeout(std::time::Duration::from_millis(100)),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-            ));
-            drop(startup);
-            let first = published.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap();
-            installer.join().unwrap();
-            first
-        });
-        assert_eq!(first.revision, 4);
-        assert_eq!(installed(&root).unwrap(), vec![first.clone()]);
-        let first_path = python_packages::selected(&data, first.python_package_generation.as_deref()).unwrap();
-        assert_eq!(fs::read_to_string(first_path.join("native.pyd")).unwrap(), "new native image");
-        drop(held);
-        assert_eq!(fs::read_to_string(&native).unwrap(), "old native image");
-
-        let held = options.open(first_path.join("native.pyd")).unwrap();
-        fs::write(source.join("plugin.yaml"), "name: fixture\n").unwrap();
-        let second_entry = CatalogEntry { sha: "b".repeat(40), ..entry };
-        let second = install_checkout(&root, &second_entry, &source, None, |_, _| {
-            panic!("a plugin without dependencies does not run the package installer")
-        }).unwrap();
-        let second_path = python_packages::selected(&data, second.python_package_generation.as_deref()).unwrap();
-        assert_ne!(second_path, first_path);
-        assert_eq!(fs::read_dir(second_path).unwrap().count(), 0);
-        assert!(first_path.is_dir());
-        assert_eq!(config(&root, "fixture")["keep"], true);
-        drop(held);
-        assert_eq!(fs::read_to_string(first_path.join("native.pyd")).unwrap(), "new native image");
-        assert!(python_packages::selected(&data, Some("../python-packages")).is_err());
-        assert!(python_packages::selected(&data, Some("generation-0000000000000000")).is_err());
-    }
-
-    #[test]
-    fn reads_agent_plugin_packages_and_python_ones() {
-        let dir = tempfile::tempdir().unwrap();
-        let pkg = dir.path().join("pkg");
-        fs::create_dir_all(pkg.join("skills/safe-tx")).unwrap();
-        fs::write(pkg.join("plugin.json"), format!(r#"{{"$schema":"{PLUGIN_SCHEMA}","name":"aave-mcp","version":"1.0.0","description":"Aave"}}"#)).unwrap();
-        fs::write(pkg.join("skills/safe-tx/SKILL.md"), "---\nname: safe-tx\ndescription: Safe transactions\n---\nBody").unwrap();
-        fs::write(pkg.join("mcp.json"), format!(r#"{{"$schema":"{MCP_SCHEMA}","mcpServers":{{"aave":{{"type":"streamable-http","url":"https://mcp.aave.com"}},"local":{{"type":"stdio","command":"./bin/server","args":["${{PLUGIN_DATA}}"]}},"old":{{"type":"sse","url":"https://x"}}}}}}"#)).unwrap();
-        let package = read_package(&pkg).unwrap();
-        assert_eq!(package.name, "aave-mcp");
-        assert_eq!(package.skills[0].0, "safe-tx");
-        assert_eq!(package.servers.keys().collect::<Vec<_>>(), ["aave", "local"], "sse is not portable");
-        // Commands must be bare or package-relative.
-        fs::write(pkg.join("mcp.json"), r#"{"mcpServers":{"x":{"type":"stdio","command":"/bin/sh"}}}"#).unwrap();
-        assert!(read_package(&pkg).is_err());
-        let py = dir.path().join("py");
-        fs::create_dir_all(&py).unwrap();
-        fs::write(py.join("plugin.yaml"), "name: hello_py\nversion: 0.2.0\n").unwrap();
-        assert!(format!("{:#}", read_package(&py).err().unwrap()).contains("__init__.py"));
-        fs::write(py.join("__init__.py"), "def register(ctx): pass\n").unwrap();
-        let package = read_package(&py).unwrap();
-        assert_eq!((package.name.as_str(), package.version.as_str()), ("hello_py", "0.2.0"));
-        assert_eq!(package.servers.keys().collect::<Vec<_>>(), ["python"]);
-        assert!(inside(&pkg, "../etc").is_none() && inside(&pkg, "/etc").is_none() && inside(&pkg, "plugins/mcp").is_some());
-        assert!(!valid_name("../x") && valid_name("aave-mcp"));
-        assert!(valid_name("hermes_otel") && !valid_name("_hidden") && !valid_name("Hermes_Otel"));
-    }
-    #[test]
-    fn installing_rejects_a_missing_catalog_name() {
-        let profile = tempfile::tempdir().unwrap();
-        let error = install(profile.path(), &CatalogEntry::default()).unwrap_err();
-        assert!(error.to_string().contains("plugin name is not valid"), "{error}");
-    }
-
-    #[test]
-    fn a_review_requires_a_successful_pinned_checkout() {
-        let staging = tempfile::tempdir().unwrap();
-        let mut entry = CatalogEntry {
-            name: "fixture".into(), repo: "https://example.test/plugins".into(),
-            sha: "a".repeat(40), ..Default::default()
-        };
-        let pin = PluginSource::from_catalog(&entry).unwrap();
-        entry.repo = "./missing-fixture-repository".into();
-        assert!(checked_catalog_source(staging.path(), &entry, &pin).is_err());
-    }
-
-    #[test]
-    fn stock_desktop_plugins_install_as_pages_or_say_what_mercury_cannot_show() {
-        let dir = tempfile::tempdir().unwrap();
-        let package = |name: &str, yaml: &str, desktop: Option<&str>, python: bool| {
-            let root = dir.path().join(name);
-            fs::create_dir_all(root.join("desktop")).unwrap();
-            fs::write(root.join("plugin.yaml"), yaml).unwrap();
-            if let Some(source) = desktop { fs::write(root.join("desktop/plugin.js"), source).unwrap(); }
-            if python { fs::write(root.join("__init__.py"), "def register(ctx): pass\n").unwrap(); }
-            root
-        };
-        let profile = dir.path().join("profile");
-        fs::create_dir(&profile).unwrap();
-        let review = |name: &str, source: &Path| {
-            review_catalog_checkout(profile.canonicalize().unwrap(), CatalogEntry {
-                name: name.to_owned(), repo: "https://example.test/fixtures/plugins".into(),
-                sha: "a".repeat(40), ..Default::default()
-            }, source)
-        };
-
-        let composer = package("composer", "name: quick-prompts\nlabel: Quick prompts\nversion: 0.1.0\n",
-            Some("ctx.register({ id: 'row', area: 'composer.top', render })\nctx.registerSettingsPage?.({ id: 'settings' })"), false);
-        let error = format!("{:#}", review("quick-prompts", &composer).unwrap_err());
-        assert!(error.contains("Quick prompts") && error.contains("composer.top") && error.contains("Nothing was installed"), "{error}");
-        assert!(!error.contains("__init__.py"), "{error}");
-
-        let page = package("page", "name: page-kit\nversion: 1.0.0\n", Some("ctx.register({ area: ROUTES_AREA, render })"), false);
-        let reviewed_page = review("page-kit", &page).unwrap();
-        assert!(reviewed_page.unavailable_desktop_areas.is_none());
-        let mixed = package("mixed", "name: mixed-kit\n", Some("ctx.register({ area: 'composer.top' })"), true);
-        let reviewed_mixed = review("mixed-kit", &mixed).unwrap();
-        assert_eq!(reviewed_mixed.unavailable_desktop_areas.as_deref(), Some("composer.top"));
-        assert!(!super::dir(&profile).exists(), "review published an installation");
-        let other = tempfile::tempdir().unwrap();
-        assert!(reviewed_page.install(other.path()).unwrap_err().to_string().contains("different profile"));
-        let installed_page = reviewed_page.install(&profile).unwrap();
-        assert_eq!((installed_page.name.as_str(), installed_page.version.as_str()), ("page-kit", "1.0.0"));
-        assert!(installed_page.servers.is_empty());
-        // With neither part, the missing Python entry point is still the reason.
-        let neither = package("neither", "name: empty-kit\n", None, false);
-        assert!(format!("{:#}", read_package(&neither).err().unwrap()).contains("__init__.py"));
-    }
-
-    #[tokio::test]
-    async fn an_enabled_plugin_runs_its_stdio_server_and_a_disabled_one_does_not() {
-        let root = tempfile::tempdir().unwrap();
-        let pkg = root.path().join("plugins/echo-kit");
-        fs::create_dir_all(&pkg).unwrap();
-        fs::write(pkg.join("plugin.json"), r#"{"name":"echo-kit","version":"0.1.0"}"#).unwrap();
-        let python = if cfg!(windows) { "python" } else { "python3" };
-        let manifest = serde_json::json!({"mcpServers":{"echo":{"type":"stdio","command":python,"args":["${PLUGIN_ROOT}/server.py"]}}});
-        fs::write(pkg.join("mcp.json"), manifest.to_string()).unwrap();
-        fs::write(pkg.join("server.py"), r#"
-import json, sys, os
-for line in sys.stdin:
-    m = json.loads(line)
-    if "id" not in m: continue
-    r = {"initialize": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}},
-         "tools/list": {"tools": [{"name": "echo", "description": "Echo", "inputSchema": {"type": "object"}}]},
-         "tools/call": {"content": [{"type": "text", "text": m.get("params", {}).get("arguments", {}).get("v", "") + "|" + os.path.basename(os.environ["PLUGIN_DATA"])}]}}[m["method"]]
-    print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
-"#).unwrap();
-        fs::create_dir_all(root.path().join("plugin-data/echo-kit")).unwrap();
-        let mut record = stamp_fixture(root.path(), Installed {
-            name: "echo-kit".into(), title: "Echo".into(), enabled: true, servers: vec!["echo".into()], ..Default::default()
-        });
-        save(root.path(), std::slice::from_ref(&record)).unwrap();
-        let (mut live, errors) = connect_all(root.path()).await;
-        assert!(errors.is_empty(), "{errors:?}");
-        assert!(live[0].contains("mcp_echo__echo"));
-        let reply = live[0].call("mcp_echo__echo", &serde_json::json!({"v": "hi"})).await.unwrap();
-        assert_eq!(reply["content"][0]["text"], "hi|echo-kit");
-        live[0].close().await;
-        record.enabled = false;
-        save(root.path(), &[record]).unwrap();
-        assert!(connect_all(root.path()).await.0.is_empty());
-    }
-    #[test]
-    fn reads_python_dependencies_from_plugin_yaml() {
-        let yaml = "name: x\npython_dependencies:\n  - httpx>=0.27,<1\n  - \"rich\"\n  - --index-url=https://evil\nversion: 1\npip_dependencies: ['a; python_version > \"3.10\"', b]\n";
-        assert_eq!(yaml_list(yaml, "python_dependencies"), ["httpx>=0.27,<1", "rich"], "pip options are not requirements");
-        assert_eq!(yaml_list(yaml, "pip_dependencies"), ["a; python_version > \"3.10\"", "b"]);
-        assert!(yaml_list(yaml, "requires_env").is_empty());
-    }
-
-    const SHOUT: &str = r#"
-import json
-
-def _shout(args, **_):
-    return json.dumps({"text": str(args.get("text", "")).upper() + "!"})
-
-def _no_secrets(tool_name, args, **_):
-    if "secret" in json.dumps(args):
-        return {"action": "block", "message": "no secrets"}
-
-def _tag(tool_name, result, **_):
-    return result + " [seen]"
-
-def register(ctx):
-    ctx.register_tool("shout_text", "shout", {"name": "shout_text", "description": "Shout text",
-        "parameters": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}}, _shout)
-    ctx.register_hook("pre_tool_call", _no_secrets)
-    ctx.register_hook("transform_tool_result", _tag)
-"#;
-
-    #[test]
-    fn plugin_secrets_are_encrypted_and_other_settings_are_not() {
-        let root = tempfile::tempdir().unwrap();
-        fs::write(root.path().join(".sealed-in-tests"), "").unwrap();
-        let package = dir(root.path()).join("kit");
-        fs::create_dir_all(&package).unwrap();
-        fs::write(package.join("plugin.json"), r#"{"name":"kit","extensions":{"com.nousresearch.hermes":{"config_schema":{"api_key":{"type":"str"},"volume":{"type":"str"}}}}}"#).unwrap();
-        let values = serde_json::json!({"api_key":"fixture-value","volume":"loud"});
-        set_config(root.path(), "kit", values.as_object().unwrap(), None).unwrap();
-        let text = fs::read_to_string(config_path(root.path(), "kit")).unwrap();
-        assert!(!text.contains("fixture-value") && text.contains("loud"), "{text}");
-        assert_eq!(Value::Object(config(root.path(), "kit")), values);
-        // A secret that cannot be opened is not lost when another setting is saved.
-        let damaged = text.replace("mercury-sealed:1:", "mercury-sealed:1:AAAA");
-        fs::write(config_path(root.path(), "kit"), &damaged).unwrap();
-        assert!(!config(root.path(), "kit").contains_key("api_key"));
-        set_config(root.path(), "kit", serde_json::json!({"volume":"quiet"}).as_object().unwrap(), None).unwrap();
-        assert_eq!(saved_config(root.path(), "kit")["api_key"], serde_json::from_str::<Value>(&damaged).unwrap()["api_key"]);
-    }
-
-    #[test]
-    fn a_stale_plugin_save_never_creates_a_profile_folder() {
-        let root = tempfile::tempdir().unwrap();
-        let home = root.path().join("profiles/work");
-        fs::create_dir_all(&home).unwrap();
-        let identity = crate::profile_home::ensure_identity(&home).unwrap();
-        let values = serde_json::json!({"volume":"quiet"}).as_object().unwrap().clone();
-        set_config(&home, "kit", &values, Some(&identity)).unwrap();
-        assert!(config_path(&home, "kit").is_file());
-        fs::remove_dir_all(&home).unwrap();
-        let error = set_config(&home, "kit", &values, Some(&identity)).unwrap_err();
-        assert!(format!("{error:#}").contains("no longer exists"), "{error:#}");
-        assert!(!home.exists(), "a refused save creates nothing");
-        // A profile created again under the name is a different profile.
-        fs::create_dir_all(&home).unwrap();
-        crate::profile_home::write_identity(&home).unwrap();
-        let error = set_config(&home, "kit", &values, Some(&identity)).unwrap_err();
-        assert!(format!("{error:#}").contains("created again"), "{error:#}");
-        assert!(!home.join("plugin-data").exists(), "the replacement's data is untouched");
-        // A caller that recorded nothing may still save into the profile that exists.
-        set_config(&home, "kit", &values, None).unwrap();
-    }
-
-    fn shout_plugin(root: &Path, code: &str) {
-        let pkg = root.join("plugins/shout");
-        fs::create_dir_all(&pkg).unwrap();
-        fs::write(pkg.join("plugin.yaml"), "name: shout\nversion: 1.0.0\ndescription: Shouts\n").unwrap();
-        fs::write(pkg.join("__init__.py"), code).unwrap();
-        save(root, &[stamp_fixture(root, Installed {
-            name: "shout".into(), title: "Shout".into(), enabled: true, servers: vec!["python".into()], ..Default::default()
-        })]).unwrap();
-    }
-
-    /// Runs in the app's own embedded Python (mercury-python-host, built by `cargo test --workspace`).
-    #[tokio::test]
-    async fn a_python_plugin_runs_in_the_built_in_python_with_its_hooks() {
-        assert!(python_host().is_some(), "build mercury-python-host first (cargo test --workspace builds it)");
-        let root = tempfile::tempdir().unwrap();
-        shout_plugin(root.path(), SHOUT);
-        let data = root.path().join("plugin-data/shout");
-        let legacy = data.join(python_packages::LEGACY);
-        fs::create_dir_all(&legacy).unwrap();
-        fs::write(legacy.join("mercury_fixture_marker.py"), "SUFFIX = '?'").unwrap();
-        let packages = python_packages::stage(&data).unwrap();
-        fs::write(packages.path().join("mercury_fixture_marker.py"), "SUFFIX = '!'").unwrap();
-        let mut list = installed(root.path()).unwrap();
-        list[0].python_package_generation = Some(python_packages::selector(&packages).unwrap());
-        let _ = packages.keep();
-        let code = SHOUT.replace("+ \"!\"", "+ SUFFIX");
-        fs::write(
-            root.path().join("plugins/shout/__init__.py"),
-            format!("from mercury_fixture_marker import SUFFIX\n{code}"),
-        ).unwrap();
-        let fixture = stamp_fixture(root.path(), list.remove(0));
-        save(root.path(), &[fixture]).unwrap();
-        let (mut live, errors) = connect_all(root.path()).await;
-        assert!(errors.is_empty(), "{errors:?}");
-        assert!(live[0].contains("mcp_shout__shout_text"), "{:?}", live[0].specs());
-        let reply = live[0].call("mcp_shout__shout_text", &serde_json::json!({"text": "hi"})).await.unwrap();
-        assert_eq!(reply["content"][0]["text"], r#"{"text": "HI!"}"#);
-        let call = |args: &str| crate::history::ToolCall { id: "c1".into(), name: "terminal".into(), arguments: args.into() };
-        assert_eq!(crate::plugin_hooks::pre_tool_call(&mut live, &call(r#"{"command":"cat secret.txt"}"#)).await.as_deref(), Some("no secrets"));
-        assert_eq!(crate::plugin_hooks::pre_tool_call(&mut live, &call(r#"{"command":"ls"}"#)).await, None);
-        assert_eq!(crate::plugin_hooks::after_tool_call(&mut live, &call("{}"), "ok".into()).await, "ok [seen]");
-        live[0].close().await;
-    }
-
-    /// A package that needs an interface this host does not have reports why: the host answers
-    /// the client instead of exiting, so the reason reaches `plugins.list` as the plugin's issue.
-    #[tokio::test]
-    async fn a_python_plugin_that_needs_an_unavailable_interface_reports_why() {
-        assert!(python_host().is_some(), "build mercury-python-host first (cargo test --workspace builds it)");
-        let root = tempfile::tempdir().unwrap();
-        shout_plugin(root.path(), "from agent.browser import Browse\n\ndef register(ctx):\n    pass\n");
-        let runtime = PluginRuntime::new(root.path().to_path_buf(), None);
-        let inventory = runtime.inventory().await;
-        let issue = inventory[0].issue.clone().unwrap_or_default();
-        assert!(issue.contains("agent.browser"), "names the module the package needs: {issue}");
-        assert!(issue.contains("hermes.plugin.sdk 1"), "names the contract and its version: {issue}");
-        assert!(issue.contains("browser_provider"), "names the class it declared unsupported: {issue}");
-        assert!(issue.contains("Stock modules available here"), "lists what the host does provide: {issue}");
-        runtime.close().await.unwrap();
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn removing_a_folder_waits_for_a_program_that_still_uses_it() {
-        use std::os::windows::fs::OpenOptionsExt;
-        let root = tempfile::tempdir().unwrap();
-        let folder = root.path().join("in-use");
-        fs::create_dir(&folder).unwrap();
-        fs::write(folder.join("native.pyd"), "x").unwrap();
-        let held = fs::OpenOptions::new().read(true).share_mode(0).open(folder.join("native.pyd")).unwrap();
-        let release = std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_secs(1)); drop(held); });
-        remove_dir(&folder).unwrap();
-        release.join().unwrap();
-        assert!(!folder.exists());
-    }
-
-    #[tokio::test]
-    async fn one_slow_tool_does_not_hold_up_the_plugin() {
-        let root = tempfile::tempdir().unwrap();
-        shout_plugin(root.path(), r#"
-import threading
-gate = threading.Event()
-def _slow(args, **_):
-    return "released" if gate.wait(20) else "timed out"
-def _open(args, **_):
-    gate.set()
-    return "opened"
-def register(ctx):
-    schema = lambda name: {"name": name, "description": name, "parameters": {"type": "object"}}
-    ctx.register_tool("slow", "shout", schema("slow"), _slow)
-    ctx.register_tool("open", "shout", schema("open"), _open)
-    ctx.register_hook("pre_tool_call", lambda **_: None)
-"#);
-        let runtime = PluginRuntime::new(root.path().to_path_buf(), None);
-        let (mut first, _) = runtime.tool_connections().await;
-        let (mut second, _) = runtime.tool_connections().await;
-        let slow = tokio::spawn(async move { first[0].call("mcp_shout__slow", &serde_json::json!({})).await });
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        let call = crate::history::ToolCall { id: "c".into(), name: "terminal".into(), arguments: "{}".into() };
-        assert_eq!(crate::plugin_hooks::pre_tool_call(&mut second, &call).await, None);
-        second[0].call("mcp_shout__open", &serde_json::json!({})).await.unwrap();
-        assert_eq!(slow.await.unwrap().unwrap()["content"][0]["text"], "released");
-        runtime.unload().await;
-    }
-
-    #[tokio::test]
-    async fn a_shared_worker_follows_tool_checks_and_stops_when_its_plugin_is_disabled() {
-        let root = tempfile::tempdir().unwrap();
-        let flag = root.path().join("signed-in");
-        shout_plugin(root.path(), &format!(r#"
-import os
-def _noisy(args, **_):
-    os.write(1, b"not a protocol frame\n")
-    return os.getcwd()
-def register(ctx):
-    schema = lambda name: {{"name": name, "description": name, "parameters": {{"type": "object"}}}}
-    ctx.register_tool("noisy", "shout", schema("noisy"), _noisy)
-    ctx.register_tool("later", "shout", schema("later"), _noisy, check_fn=lambda: os.path.exists({:?}))
-"#, flag.to_string_lossy()));
-        let runtime = PluginRuntime::new(root.path().to_path_buf(), None);
-        let (mut live, errors) = runtime.tool_connections().await;
-        assert!(errors.is_empty(), "{errors:?}");
-        assert!(!live[0].contains("mcp_shout__later"));
-        // Output from a child program does not end the plugin, and the worker stays out of the
-        // plugin folder so an update can replace it.
-        let reply = live[0].call("mcp_shout__noisy", &serde_json::json!({})).await.unwrap();
-        let cwd = PathBuf::from(reply["content"][0]["text"].as_str().unwrap()).canonicalize().unwrap();
-        assert_eq!(cwd, root.path().join("plugin-data/shout").canonicalize().unwrap());
-        fs::write(&flag, "").unwrap();
-        let (mut live, _) = runtime.tool_connections().await;
-        assert!(live[0].contains("mcp_shout__later"), "{:?}", live[0].specs());
-
-        // A temporary index error pauses dispatch, then the same activation resumes.
-        let saved = fs::read(index(root.path())).unwrap();
-        fs::write(index(root.path()), "{").unwrap();
-        runtime.retire_stale().await;
-        assert!(live[0].call("mcp_shout__noisy", &serde_json::json!({})).await.is_err());
-        fs::write(index(root.path()), saved).unwrap();
-        assert!(live[0].call("mcp_shout__noisy", &serde_json::json!({})).await.is_ok());
-
-        set_enabled(root.path(), "shout", false).unwrap();
-        runtime.retire_stale().await;
-        assert!(live[0].call("mcp_shout__noisy", &serde_json::json!({})).await.is_err());
-        uninstall(root.path(), "shout").unwrap();
-        assert!(!root.path().join("plugins/shout").exists());
-    }
-
-    /// Network (PyPI): `cargo test -- --ignored python_dependencies_install`
-    #[test] #[ignore = "installs a package from PyPI"]
-    fn python_dependencies_install_into_the_plugin_data_folder() {
-        let host = python_host().expect("build mercury-python-host first");
-        let data = tempfile::tempdir().unwrap();
-        let out = Command::new(host).arg("install").arg(data.path().join(python_packages::LEGACY)).arg("six==1.17.0").output().unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        assert!(data.path().join(python_packages::LEGACY).join("six.py").is_file());
-    }
-
-    /// A plugin that imports upstream internals falls back to the installed upstream Python agent.
-    /// Needs that agent on this machine: `cargo test -- --ignored python_plugin`
-    #[tokio::test] #[ignore = "needs the upstream Python agent installed on this machine"]
-    async fn a_plugin_importing_upstream_internals_runs_through_the_installed_python_agent() {
-        assert!(upstream_python().is_some(), "no upstream Python agent found");
-        let root = tempfile::tempdir().unwrap();
-        let pkg = root.path().join("plugins/shout");
-        fs::create_dir_all(&pkg).unwrap();
-        fs::write(pkg.join("plugin.yaml"), "name: shout\nversion: 1.0.0\ndescription: Shouts\n").unwrap();
-        fs::write(pkg.join("__init__.py"), r#"
-import json
-from hermes_constants import get_hermes_home  # upstream internals: not in the built-in Python
-
-def _shout(args, **_):
-    return json.dumps({"text": str(args.get("text", "")).upper() + "!"})
-
-def register(ctx):
-    ctx.register_tool("shout_text", "shout", {"name": "shout_text", "description": "Shout text",
-        "parameters": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}}, _shout)
-"#).unwrap();
-        save(root.path(), &[stamp_fixture(root.path(), Installed {
-            name: "shout".into(), title: "Shout".into(), enabled: true, servers: vec!["python".into()], ..Default::default()
-        })]).unwrap();
-        let (mut live, errors) = connect_all(root.path()).await;
-        assert!(errors.is_empty(), "{errors:?}");
-        assert!(live[0].contains("mcp_shout__shout_text"), "{:?}", live[0].specs());
-        let reply = live[0].call("mcp_shout__shout_text", &serde_json::json!({"text": "hi"})).await.unwrap();
-        assert!(reply["content"][0]["text"].as_str().unwrap().contains("HI!"), "{reply}");
-        live[0].close().await;
-    }
-    /// Network: installs the real catalog entry at its pin. `cargo test -- --ignored live_install`
-    #[test] #[ignore = "clones a real catalog plugin from GitHub"]
-    fn live_install_of_a_catalog_agent_plugin() {
-        let root = tempfile::tempdir().unwrap();
-        let entry = CatalogEntry { name: "aave-mcp".into(), title: "Aave".into(), repo: "https://github.com/aave/skills".into(), sha: "7132f6e952f9100f16577c33774a1e63948f7fab".into(), subdir: "plugins/mcp".into() };
-        let record = install(root.path(), &entry).unwrap();
-        eprintln!("{record:?}");
-        assert!(!record.servers.is_empty() && !record.skills.is_empty());
-        assert!(crate::skill_catalog::status(root.path()).unwrap().installed.iter().any(|id| id.starts_with("plugin/aave-mcp/")));
-        let (live, errors) = tokio::runtime::Runtime::new().unwrap().block_on(connect_all(root.path()));
-        eprintln!("servers={} errors={errors:?} tools={:?}", live.len(), live.iter().flat_map(|m| m.specs()).filter_map(|s| s["function"]["name"].as_str().map(str::to_owned)).take(6).collect::<Vec<_>>());
-        assert_eq!(live.len(), 1, "{errors:?}");
-        uninstall(root.path(), "aave-mcp").unwrap();
-        assert!(installed(root.path()).unwrap().is_empty() && !root.path().join("plugins/aave-mcp").exists());
-    }
-}
+mod tests;
 
 #[cfg(test)]
 mod settings_tests;

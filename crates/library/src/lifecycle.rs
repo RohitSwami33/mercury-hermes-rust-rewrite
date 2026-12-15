@@ -277,9 +277,30 @@ impl Library {
         Ok(self.set_hidden_lineage(id, hidden)?.into_iter().next().expect("the target is in its own lineage"))
     }
 
+    /// Search only catalog-visible sessions while the catalog lock prevents scope changes.
+    pub fn search_history(&self, filter: &SessionQuery, query: &mercury_engine::history_search::Query) -> Result<HistorySearchPage> {
+        self.with_catalog(false, |catalog| {
+            if filter.project_id.as_ref().is_some_and(|id| ensure_project(catalog, id).is_err()) {
+                return Err(UnknownSearchProject.into());
+            }
+            let mut sessions: Vec<_> = self.matching_sessions(catalog, filter)?.collect();
+            fn recency(session: &SessionRecord) -> &str {
+                session.last_active.as_deref().unwrap_or(&session.created_at).max(&session.created_at)
+            }
+            sessions.sort_by(|a, b| recency(b).cmp(recency(a)).then_with(|| a.id.cmp(&b.id)));
+            let ids = sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>();
+            let metadata: HashMap<_, _> = sessions.into_iter().map(|session| (session.id.as_str(), session)).collect();
+            let page = mercury_engine::history_search::search(self.root(), &ids, query)?;
+            let hits = page.hits.into_iter().filter_map(|matched| {
+                let session = metadata.get(matched.session_id.as_str())?;
+                Some(HistorySearchHit { title: session.title.clone(), project_id: session.project_id.clone(), archived: session.archived, matched })
+            }).collect();
+            Ok(HistorySearchPage { hits, next_offset: page.next_offset })
+        })
+    }
+
     /// Resolve a stored id, or an exact title, to a session id. An exact id
-    /// wins; among title matches a non-archived chat wins, so a hidden chat
-    /// stays resolvable by its owner without resurfacing in default lists.
+    /// wins; among title matches a non-archived chat wins.
     pub fn resolve_session_id(&self, target: &str) -> Result<Option<String>> {
         self.with_catalog(false, |catalog| {
             if catalog.sessions.iter().any(|record| record.id == target) {
@@ -325,7 +346,7 @@ impl Library {
             let existing = catalog
                 .projects
                 .iter()
-                .find(|project| project.path == cwd)
+                .find(|project| project.folder_list().iter().any(|folder| folder.path == cwd))
                 .map(|project| project.id.clone());
             if let Some(expected) = &expected_project_id {
                 ensure!(
@@ -342,6 +363,9 @@ impl Library {
                         name,
                         path: cwd.clone(),
                         archived: false,
+                        folders: vec![ProjectFolder {
+                            path: cwd.clone(), label: None, is_primary: true, added_at: Some(now()),
+                        }],
                     };
                     catalog.projects.push(project.clone());
                     project.id
@@ -350,28 +374,6 @@ impl Library {
             let record = find_session_mut(catalog, id)?;
             record.project_id = Some(project_id);
             Ok(self.summary(record))
-        })
-    }
-
-    /// Search only catalog-visible sessions while the catalog lock prevents scope changes.
-    pub fn search_history(&self, filter: &SessionQuery, query: &mercury_engine::history_search::Query) -> Result<HistorySearchPage> {
-        self.with_catalog(false, |catalog| {
-            if filter.project_id.as_ref().is_some_and(|id| ensure_project(catalog, id).is_err()) {
-                return Err(UnknownSearchProject.into());
-            }
-            let mut sessions: Vec<_> = self.matching_sessions(catalog, filter)?.collect();
-            fn recency(session: &SessionRecord) -> &str {
-                session.last_active.as_deref().unwrap_or(&session.created_at).max(&session.created_at)
-            }
-            sessions.sort_by(|a, b| recency(b).cmp(recency(a)).then_with(|| a.id.cmp(&b.id)));
-            let ids = sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>();
-            let metadata: HashMap<_, _> = sessions.into_iter().map(|session| (session.id.as_str(), session)).collect();
-            let page = mercury_engine::history_search::search(self.root(), &ids, query)?;
-            let hits = page.hits.into_iter().filter_map(|matched| {
-                let session = metadata.get(matched.session_id.as_str())?;
-                Some(HistorySearchHit { title: session.title.clone(), project_id: session.project_id.clone(), archived: session.archived, matched })
-            }).collect();
-            Ok(HistorySearchPage { hits, next_offset: page.next_offset })
         })
     }
 
@@ -709,10 +711,16 @@ mod tests {
         let moved = library.move_session_workspace(&chat.id, &folder).unwrap();
         let project_id = moved.project_id.clone().expect("the move assigns a project");
         assert_eq!(library.workspace_for_session(&chat.id).unwrap(), Some(fs::canonicalize(&folder).unwrap()));
+        assert_eq!(library.resolve_session_id(&chat.id).unwrap(), Some(chat.id.clone()));
+        assert_eq!(library.resolve_session_id("Movable").unwrap(), Some(chat.id.clone()));
+        assert_eq!(library.resolve_session_id("no such chat").unwrap(), None);
         // A second move to the same folder reuses the project instead of duplicating it.
         let other = library.create_session(None, Some("Also movable")).unwrap();
         assert_eq!(library.move_session_workspace(&other.id, &folder).unwrap().project_id.as_deref(), Some(project_id.as_str()));
         assert_eq!(library.projects().unwrap().len(), 1);
+        // The checked move refuses when the destination project changed hands.
+        assert!(library.move_session_workspace_checked(&chat.id, &folder, "project-stale").is_err());
+        assert!(library.move_session_workspace_checked(&chat.id, &folder, &project_id).is_ok());
         let reopened = Library::open(temp.path()).unwrap();
         assert_eq!(reopened.workspace_for_session(&chat.id).unwrap(), Some(fs::canonicalize(&folder).unwrap()));
         assert!(library.move_session_workspace("unknown", &folder).is_err());

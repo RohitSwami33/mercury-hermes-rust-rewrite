@@ -158,6 +158,10 @@ async fn run_child(
         child.enable_child_processes(terminals.clone());
     }
     child.delegation_grant = Some(work.grant);
+    // Share the parent's pause flag rather than copying its current
+    // value: a pause landing after this child starts must still block
+    // the child's own spawns (see `DelegationControls::adopt_paused_from`).
+    child.delegation.adopt_paused_from(&parent.controls);
     progress.status = "running".into(); progress.updated_at = now();
     if let Some(events) = events { let _ = events.send(Event::Subagent(progress.clone())).await; }
     let prompt = child_prompt(&work.goal, &work.context);
@@ -190,7 +194,19 @@ async fn run_child(
         }
     });
     let expires_at = crate::hosted_effects::expires_at_ms();
-    let controls = child_turn_controls(parent.unattended, progress.background, expires_at, wire);
+    let mut controls = child_turn_controls(parent.unattended, progress.background, expires_at, wire);
+    // The parent session may steer this child mid-turn: register the
+    // correction channel on the parent ledger for the turn's span so
+    // `subagent.steer` delivers into the same correction path a parent
+    // session steer uses.
+    let (steer_tx, steer_rx) = async_channel::bounded(16);
+    parent.controls.register_steer_sender(&progress.id, steer_tx);
+    // Keep a second receiver handle: `execute` owns the first for the
+    // turn and drops it as it returns, which would silently discard
+    // steers acknowledged into the channel after the turn's final
+    // correction drain. Ours survives so they can be counted below.
+    let undelivered_rx = steer_rx.clone();
+    controls.corrections = Some(steer_rx);
     let result = {
         let turn = child.execute(config, options, prompt, vec![], tx, cancel.clone(), expires_at.is_none(), controls);
         tokio::pin!(turn);
@@ -203,6 +219,13 @@ async fn run_child(
         }
     };
     let _ = forward.await;
+    parent.controls.unregister_steer_sender(&progress.id);
+    // Steers acknowledged after the turn's final correction drain
+    // never reached the child, and there is no next turn to carry them
+    // into. Count what remains buffered so the settled summary can
+    // say so instead of the ack silently lying; nothing is
+    // re-delivered anywhere.
+    let undelivered = drain_steer_count(&undelivered_rx);
     let turn = child.history().turns.last().cloned();
     progress.tool_count = turn.as_ref().map_or(0, |t| t.entries.iter().filter(|e| matches!(e, Entry::Tool { .. })).count());
     progress.current_tool = None; progress.updated_at = now();
@@ -214,6 +237,43 @@ async fn run_child(
         (_, Some(Status::Failed(why))) => fail(progress, why),
         _ => fail(progress, "The subagent stopped without an answer".into()),
     }
+    if undelivered > 0 {
+        progress.summary = Some(note_undelivered_steers(progress.summary.take(), undelivered));
+    }
+}
+
+/// Count steering messages still buffered in a settled child's steer
+/// channel. Draining only counts; nothing is re-delivered anywhere.
+fn drain_steer_count(receiver: &async_channel::Receiver<crate::TurnCorrection>) -> usize {
+    let mut count = 0;
+    while receiver.try_recv().is_ok() {
+        count += 1;
+    }
+    count
+}
+
+fn note_undelivered_steers(summary: Option<String>, undelivered: usize) -> String {
+    let note = format!("{undelivered} steering message(s) arrived too late to deliver");
+    summary.map_or(note.clone(), |text| format!("{text} [{note}]"))
+}
+
+#[test]
+fn steer_sent_after_final_drain_is_reported_undelivered() {
+    let (tx, rx) = async_channel::bounded(16);
+    // The turn's final correction drain already ran: two steers land
+    // in the channel afterwards (the false-ack window) and no turn
+    // remains to consume them.
+    tx.try_send(crate::TurnCorrection::Steer("first".into())).unwrap();
+    tx.try_send(crate::TurnCorrection::Steer("second".into())).unwrap();
+    let undelivered = drain_steer_count(&rx);
+    assert_eq!(undelivered, 2);
+    assert_eq!(drain_steer_count(&rx), 0, "draining counts once; nothing is re-delivered");
+    let noted = note_undelivered_steers(Some("done".into()), undelivered);
+    assert!(noted.contains("done") && noted.contains("2 steering"), "{noted}");
+    assert_eq!(
+        note_undelivered_steers(None, 1),
+        "1 steering message(s) arrived too late to deliver"
+    );
 }
 
 fn child_turn_controls(
