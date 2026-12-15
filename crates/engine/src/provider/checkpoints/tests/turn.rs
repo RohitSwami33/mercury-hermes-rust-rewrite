@@ -154,6 +154,8 @@ fn retry_or_opt_out_requires_readable_input_and_disables_server_compaction() {
         let plan = TurnCompaction::begin(&session, Native, &controls, &mut owner, 96_000);
         assert_eq!(plan, Replay);
         assert_eq!(plan.for_request(&mut owner, opt_in, retry), expected);
+        assert_eq!(plan.requires_checkpoint(retry), !retry);
+        assert!(!Local.requires_checkpoint(retry));
         let mut input = initial();
         let mut readable = input.clone();
         input["input"]
@@ -192,7 +194,9 @@ async fn a_late_opt_out_refits_plain_text_before_the_first_turn_post() {
         text: String::new(), calls: vec![], continuation: None,
     });
     assert_eq!(plan.for_request(&mut owner, false, false), Local);
-    let reply = owner.stream_with_replay(messages.clone(), &[], route.as_deref(), true, |_| Ok(())).await;
+    let required = plan.requires_checkpoint(false);
+    assert!(required);
+    let reply = owner.stream_with_replay(messages.clone(), &[], route.as_deref(), required, |_| Ok(())).await;
     let reason = RefitRequired::pending(&reply, false, false).unwrap();
     assert_eq!(reason, RefitRequired::Unavailable);
 
@@ -219,7 +223,7 @@ async fn a_late_opt_out_refits_plain_text_before_the_first_turn_post() {
     let (events, _rx) = async_channel::unbounded();
     session.refit_checkpoint(reason, &mut route, 1, &mut local, &mut messages, &[], budget, &events, true)
         .await.unwrap();
-    local.stream_with_replay(messages, &[], route.as_deref(), false, |_| Ok(())).await.unwrap();
+    local.stream_with_replay(messages, &[], route.as_deref(), plan.requires_checkpoint(true), |_| Ok(())).await.unwrap();
     let requests = log.lock().unwrap();
     let turn_requests: Vec<_> = requests.iter().filter(|body| body.to_string().contains("Next question")).collect();
     assert_eq!(turn_requests.len(), 1);

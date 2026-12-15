@@ -1172,7 +1172,7 @@ impl Session {
                     !checkpoint_refitted || request_size <= budget,
                     "The readable turn exceeds the context budget after losing checkpoint replay"
                 );
-                let checkpoint_required = compaction == TurnCompaction::Replay && !retried;
+                let checkpoint_required = compaction.requires_checkpoint(retried);
                 let mut streamed = false;
                 hosted_effects::check()?;
                 self.effective_route = Some(inference::effective_identity(&provider));
