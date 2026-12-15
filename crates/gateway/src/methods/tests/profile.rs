@@ -1241,6 +1241,17 @@ async fn projects_tree_discovery_and_folders_match_the_contract_shape() {
             .all(|group| group["sessions"].as_array().unwrap().is_empty()));
     };
     assert_docs_chat(&call("projects.tree", json!({})).await.unwrap(), false);
+    let site_cwd = fs::canonicalize(&site).unwrap();
+    let assert_discovered_counts = |reply: &Value| {
+        let repos = reply["repos"].as_array().unwrap();
+        let docs_row = repos.iter().find(|row| row["root"] == json!(docs_cwd)).unwrap();
+        assert_eq!(docs_row["sessions"], json!(1));
+        assert!(docs_row["last_active"].as_f64().unwrap() > 0.0);
+        let site_row = repos.iter().find(|row| row["root"] == json!(site_cwd)).unwrap();
+        assert_eq!(site_row["sessions"], json!(0));
+        assert_eq!(site_row["last_active"].as_f64(), Some(0.0));
+    };
+    assert_discovered_counts(&call("projects.discover_repos", json!({})).await.unwrap());
     let switched = call("projects.set_primary", json!({"id":id,"path":docs}))
         .await.unwrap();
     assert_eq!(
@@ -1248,6 +1259,7 @@ async fn projects_tree_discovery_and_folders_match_the_contract_shape() {
         json!(fs::canonicalize(&docs).unwrap())
     );
     assert_docs_chat(&call("projects.tree", json!({})).await.unwrap(), true);
+    assert_discovered_counts(&call("projects.discover_repos", json!({})).await.unwrap());
     assert!(
         call("projects.set_primary", json!({"id":id,"path":elsewhere}))
             .await
@@ -1332,6 +1344,7 @@ async fn projects_tree_discovery_and_folders_match_the_contract_shape() {
     assert_eq!(limited_node["previewSessions"], json!([]));
     assert_eq!(limited_node["sessionCount"], json!(1));
 
+    shared.library.create_session(Some(&id), Some("Unknown workspace")).unwrap();
     let recorded = call(
         "projects.record_repos",
         json!({"repos":[{"root":elsewhere,"label":"Elsewhere"},{"root":""},{"x":1}]}),
@@ -1351,18 +1364,8 @@ async fn projects_tree_discovery_and_folders_match_the_contract_shape() {
         roots.iter().any(|root| root.ends_with("Elsewhere")),
         "{roots:?}"
     );
-    let site_row = discovered["repos"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|repo| {
-            repo["root"]
-                .as_str()
-                .is_some_and(|root| root.ends_with("Site"))
-        })
-        .unwrap();
-    assert_eq!(site_row["sessions"], json!(1));
-    assert!(site_row["last_active"].as_f64().unwrap() > 0.0);
+    assert_discovered_counts(&discovered);
+    assert_discovered_counts(&recorded);
     let scanned = call("projects.discover_repos", json!({"scan":true}))
         .await
         .unwrap();

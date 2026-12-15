@@ -63,6 +63,22 @@ fn folder_label(folder: &mercury_library::ProjectFolder) -> String {
         })
 }
 
+fn saved_workspace(dir: &std::path::Path) -> Option<PathBuf> {
+    let cwd = Settings::read(dir).ok()?.cwd?;
+    if !cwd.is_absolute() {
+        return None;
+    }
+    Some(std::fs::canonicalize(&cwd).unwrap_or(cwd))
+}
+
+fn matching_folder(folders: &[mercury_library::ProjectFolder], cwd: &std::path::Path) -> Option<usize> {
+    // The most specific folder owns a nested workspace, independent of the primary folder.
+    folders.iter().enumerate()
+        .filter(|(_, folder)| cwd.starts_with(&folder.path))
+        .max_by_key(|(_, folder)| folder.path.components().count())
+        .map(|(index, _)| index)
+}
+
 fn project_node(
     project: &Project,
     sessions: &[&SessionSummary],
@@ -83,11 +99,7 @@ fn project_node(
     let mut grouped = vec![Vec::new(); folders.len()];
     for (session, row) in sessions.iter().zip(&rows) {
         let Some(cwd) = cwds.get(&session.id) else { continue; };
-        // A nested project folder owns its own subtree even when its parent is primary.
-        if let Some((index, _)) = folders.iter().enumerate()
-            .filter(|(_, folder)| cwd.starts_with(&folder.path))
-            .max_by_key(|(_, folder)| folder.path.components().count())
-        {
+        if let Some(index) = matching_folder(&folders, cwd) {
             grouped[index].push(row);
         }
     }
@@ -233,12 +245,11 @@ fn discovered_rows(
         let Some(project) = projects.iter().find(|project| &project.id == project_id) else {
             continue;
         };
-        add(
-            project.primary_path(),
-            String::new(),
-            1,
-            epoch(session.recency()),
-        );
+        let Some(cwd) = saved_workspace(&session.directory) else { continue; };
+        let folders = project.folder_list();
+        if let Some(index) = matching_folder(&folders, &cwd) {
+            add(folders[index].path.clone(), String::new(), 1, epoch(session.recency()));
+        }
     }
     let mut rows: Vec<Value> = by_root
         .values()
@@ -319,11 +330,7 @@ impl Shared {
             .collect();
         let cwds = blocking(move || {
             let cwds: BTreeMap<_, _> = cwd_sources.into_iter()
-                .filter_map(|(id, dir)| {
-                    let cwd = Settings::read(&dir).ok()?.cwd?;
-                    if cwd.as_os_str().is_empty() { return None; }
-                    Some((id, std::fs::canonicalize(&cwd).unwrap_or(cwd)))
-                })
+                .filter_map(|(id, dir)| saved_workspace(&dir).map(|cwd| (id, cwd)))
                 .collect();
             Ok(cwds)
         }).await?;
@@ -416,7 +423,9 @@ impl Shared {
         if let Some(actor) = &peer.member {
             sessions.retain(|session| self.member_views_session(actor, session));
         }
-        let rows = discovered_rows(&recorded, &projects, &sessions, visible_projects.as_ref());
+        let rows = blocking(move || {
+            Ok(discovered_rows(&recorded, &projects, &sessions, visible_projects.as_ref()))
+        }).await?;
         Ok(json!({"repos": rows, "discovery_policy": null}))
     }
 
@@ -453,12 +462,10 @@ impl Shared {
             .filter(|value| !value.is_null())
             .cloned();
         let library = self.library.clone();
-        let (recorded, projects, sessions) = blocking(move || {
+        let rows = blocking(move || {
             let recorded = library.record_discovered_repos(repos)?;
-            Ok((recorded, library.projects()?, library.sessions(None)?))
-        })
-        .await?;
-        let rows = discovered_rows(&recorded, &projects, &sessions, None);
+            Ok(discovered_rows(&recorded, &library.projects()?, &library.sessions(None)?, None))
+        }).await?;
         Ok(json!({"repos": rows, "discovery_policy": policy, "accepted": true}))
     }
 
