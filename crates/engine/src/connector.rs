@@ -620,6 +620,10 @@ mod tests {
         let add = || add_server_with_tools(root, "viewer", &url, BTreeMap::new(), None, true, Some(filter.clone())).unwrap();
         let first = add();
         let connection = connect_entry(root, &first).await.unwrap().unwrap();
+        let expected = crate::prompt_snapshot::identity(&[
+            "profile MCP", "viewer", first.entry_id.as_deref().unwrap(), &first.url, "",
+        ]);
+        assert_eq!(connection.owner(), Some(expected.as_str()));
         let settings = crate::settings::ProfileSettings::load(root).unwrap();
         assert!(connection.current(root, &settings));
         assert!(remove_server(root, "viewer").unwrap());
@@ -898,11 +902,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join(".sealed-in-tests"), "").unwrap();
         let root = dir.path();
-        add_server(root, "files", "http://127.0.0.1:9/mcp", BTreeMap::new(), None, true).unwrap();
+        let headers = BTreeMap::from([
+            ("authorization".into(), "Basic fixture".into()),
+            ("x-trace".into(), "keep".into()),
+        ]);
+        add_server(root, "files", "http://127.0.0.1:9/mcp", headers, None, true).unwrap();
         // Matching URL snapshot: the credential is set (and sealed).
         let written = set_server_api_key_if_url_matches(root, "files", "tok-1", "http://127.0.0.1:9/mcp")
             .unwrap()
             .expect("matching URL writes");
+        assert!(!written.headers.contains_key("authorization"));
+        assert_eq!(written.headers["x-trace"], "keep");
         assert!(crate::secret::unseal(written.token.as_deref().unwrap()).unwrap() == "tok-1", "stored fixture credential did not match");
         // Mismatched snapshot: nothing is written, the old token survives.
         assert!(

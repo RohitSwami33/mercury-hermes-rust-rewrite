@@ -284,6 +284,7 @@ async fn oauth_named_flows_expire_and_cancelled_flows_refuse_callbacks() {
     let state = oauth_state(&started.auth_url);
     let cancelled = flows.cancel_at(&started.session_id, "files", 5_001);
     assert!(cancelled.ok && cancelled.status == Some("error"), "{cancelled:?}");
+    assert!(!flows.fail_if_exchanging(&started.session_id, "late failure".into()));
     let snapshot = flows.poll_at(&started.session_id, "files", 5_002);
     assert_eq!(snapshot.status, "error");
     assert!(snapshot.error_message.as_deref().is_some_and(|m| m.contains("cancelled")), "{snapshot:?}");
