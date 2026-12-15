@@ -939,7 +939,7 @@ impl Library {
                 }
             }
             migrate_project_folders(&mut catalog);
-        validate_catalog(&catalog)?;
+            validate_catalog(&catalog)?;
             db::write_document(&mut db, CATALOG, saved.as_ref(), &catalog.to_document()?)
                 .context("Could not save the native conversation catalog")?;
             if saved.is_none() {
