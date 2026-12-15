@@ -1,6 +1,6 @@
 //! SSRF / DNS-steering / deadline / capped-JSON hardening for MCP OAuth.
 //!
-//! Extracted from `feat/b4-platform` (PR #432) as a standalone module:
+//! Connection-time address checks and shared metadata validation for OAuth:
 //! classification helpers (`is_loopback_url`, `embedded_ipv4`,
 //! `ip_is_loopback`, `ip_is_non_public`, `host_is_non_public`), DNS
 //! validation (`resolve_host_addrs`, `validate_dns_targets`,
@@ -17,7 +17,56 @@ pub(crate) fn https(url: &str) -> Result<Url> {
         url.scheme() == "https" || (url.scheme() == "http" && is_loopback_url(&url)),
         "OAuth endpoints must use HTTPS"
     );
+    ensure!(
+        url.username().is_empty() && url.password().is_none(),
+        "OAuth URL must not carry credentials"
+    );
+    ensure!(
+        !host_is_non_public(&url) || is_loopback_url(&url),
+        "OAuth endpoints must use a public or loopback address"
+    );
     Ok(url)
+}
+
+fn localhost_name(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "localhost" || host.ends_with(".localhost")
+}
+
+/// The HTTP connector consumes these exact checked addresses. Proxy-side
+/// resolution is disabled at the client builder.
+pub(super) struct OAuthDns;
+
+impl reqwest::dns::Resolve for OAuthDns {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+            let addresses = if localhost_name(&host) {
+                vec![
+                    SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                ]
+            } else {
+                let addresses: Vec<_> = tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+                public_dns(&host, addresses.iter().map(SocketAddr::ip))?;
+                addresses
+            };
+            Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+fn public_dns(host: &str, mut addresses: impl Iterator<Item = std::net::IpAddr>) -> std::io::Result<()> {
+    if addresses.next().is_some_and(|ip| !ip_is_non_public(ip))
+        && addresses.all(|ip| !ip_is_non_public(ip))
+    {
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        format!("OAuth endpoint host '{host}' does not resolve to a public address"),
+    ))
 }
 
 /// Whether `url` points at a loopback host (name or address form). The
@@ -27,7 +76,7 @@ pub(crate) fn https(url: &str) -> Result<Url> {
 pub(crate) fn is_loopback_url(url: &Url) -> bool {
     let Some(host) = url.host_str() else { return false };
     let host = host.trim_matches(|c| c == '[' || c == ']');
-    if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
+    if localhost_name(host) {
         return true;
     }
     host.parse::<std::net::IpAddr>().is_ok_and(ip_is_loopback)
@@ -60,11 +109,10 @@ pub(crate) fn embedded_ipv4(v6: &std::net::Ipv6Addr) -> Option<std::net::Ipv4Add
 
 pub(crate) fn ip_is_loopback(ip: std::net::IpAddr) -> bool {
     ip.is_loopback()
-        || embedded_ipv4(&match ip {
+        || (match ip {
             std::net::IpAddr::V6(v6) => v6,
             std::net::IpAddr::V4(_) => return false,
-        })
-        .is_some_and(|v4| v4.is_loopback())
+        }).to_ipv4().is_some_and(|v4| v4.is_loopback())
 }
 
 /// Whether `ip` is anything other than a public unicast destination:
@@ -89,10 +137,10 @@ pub(crate) fn ip_is_non_public(ip: std::net::IpAddr) -> bool {
                 return ip_is_non_public(std::net::IpAddr::V4(v4));
             }
             let s = v6.segments();
-            v6.is_loopback() || v6.is_multicast() || v6.is_unspecified()
-                || s[0] & 0xfe00 == 0xfc00 // unique-local fc00::/7
-                || s[0] & 0xffc0 == 0xfe80 // link-local fe80::/10
+            s[0] & 0xe000 != 0x2000 // only global unicast 2000::/3
+                || (s[0] == 0x2001 && s[1] < 0x0200) // IETF special-purpose addresses
                 || (s[0] == 0x2001 && s[1] == 0x0db8) // documentation 2001:db8::/32
+                || (s[0] == 0x3fff && s[1] < 0x1000) // documentation 3fff::/20
         }
     }
 }
@@ -105,9 +153,8 @@ pub(crate) fn ip_is_non_public(ip: std::net::IpAddr) -> bool {
 pub(crate) fn host_is_non_public(url: &Url) -> bool {
     let Some(host) = url.host_str() else { return true };
     let host = host.trim_matches(|c| c == '[' || c == ']');
-    let lowered = host.to_ascii_lowercase();
-    if lowered == "localhost"
-        || lowered.ends_with(".localhost")
+    let lowered = host.trim_end_matches('.').to_ascii_lowercase();
+    if localhost_name(host)
         || lowered.ends_with(".local")
         || lowered.ends_with(".internal")
     {
@@ -127,9 +174,9 @@ pub(crate) async fn resolve_host_addrs(
 
 /// Resolve every non-literal candidate host and refuse the set when any
 /// address is non-public, so a public server's discovered endpoints
-/// cannot be steered by DNS (rebinding, split-horizon) to loopback or
+/// is refused before reaching the browser when it resolves to loopback or
 /// private space. Configured loopback servers keep their loopback
-/// allowance and skip resolution entirely. The resolver is a parameter
+/// allowance only for loopback targets. The resolver is a parameter
 /// so tests can stub resolution without a controllable DNS.
 pub(crate) async fn validate_dns_targets<F, Fut>(
     targets: &[Url],
@@ -142,11 +189,11 @@ where
         Output = std::result::Result<Vec<std::net::IpAddr>, anyhow::Error>,
     >,
 {
-    if is_loopback_url(configured) {
-        return Ok(());
-    }
     let mut checked: Vec<String> = Vec::new();
     for url in targets {
+        if is_loopback_url(configured) && is_loopback_url(url) {
+            continue;
+        }
         let Some(host) = url.host_str() else { continue };
         let host = host.trim_matches(|c| c == '[' || c == ']');
         if host.parse::<std::net::IpAddr>().is_ok() {
@@ -163,10 +210,7 @@ where
         let addrs = resolve(host.to_owned(), port)
             .await
             .with_context(|| format!("OAuth endpoint host '{host}' could not be resolved"))?;
-        ensure!(
-            !addrs.is_empty() && addrs.iter().all(|ip| !ip_is_non_public(*ip)),
-            "OAuth endpoint host '{host}' does not resolve to a public address"
-        );
+        public_dns(host, addrs.into_iter())?;
     }
     Ok(())
 }
@@ -187,14 +231,12 @@ pub(crate) fn endpoint_allowed(endpoint: &Url, issuer: &Url, configured: &Url) -
     if !endpoint.username().is_empty() || endpoint.password().is_some() {
         return false;
     }
-    if endpoint.origin() == issuer.origin() {
-        return endpoint.scheme() == "https"
-            || (endpoint.scheme() == "http" && is_loopback_url(endpoint));
+    if is_loopback_url(endpoint) {
+        return is_loopback_url(configured)
+            && (endpoint.scheme() == "http"
+                || (endpoint.scheme() == "https" && endpoint.origin() == issuer.origin()));
     }
-    if endpoint.scheme() == "https" && !host_is_non_public(endpoint) {
-        return true;
-    }
-    endpoint.scheme() == "http" && is_loopback_url(configured) && is_loopback_url(endpoint)
+    endpoint.scheme() == "https" && !host_is_non_public(endpoint)
 }
 
 /// The discovered issuer itself is held to the configured server's origin:
