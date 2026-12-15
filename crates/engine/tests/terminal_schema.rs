@@ -70,9 +70,10 @@ async fn terminal_tools_and_checkpoint_paths_follow_profile_settings() {
         "checkpoints_enabled=false must omit checkpoint_paths"
     );
     let with_cp = terminal_tool(&requests[2]).expect("terminal_tools=true must include terminal");
-    assert!(
-        with_cp["function"]["parameters"]["properties"].get("checkpoint_paths").is_some(),
-        "checkpoints_enabled=true must include checkpoint_paths"
+    assert_eq!(
+        with_cp["function"]["parameters"]["properties"]["checkpoint_paths"]["minItems"],
+        0,
+        "checkpoints_enabled=true must allow an empty file selection"
     );
 }
 
@@ -107,7 +108,7 @@ async fn reopened_pre_upgrade_snapshot_and_checkpoint_toggle_keep_terminal_usabl
                                             "type": "function",
                                             "function": {
                                                 "name": "terminal",
-                                                "arguments": "{\"command\":\"pwd\"}"
+                                                "arguments": r#"{"command":"pwd","checkpoint_paths":[]}"#
                                             }
                                         }]
                                     },
@@ -155,7 +156,7 @@ async fn reopened_pre_upgrade_snapshot_and_checkpoint_toggle_keep_terminal_usabl
         session.turn(config.clone(), "pin snapshot".into(), events, CancellationToken::new()).await.unwrap();
     }
 
-    // Rewrite the stored snapshot's terminal tool description to the pre-upgrade schema.
+    // Rewrite the stored terminal tool to the pre-upgrade schema.
     let rewrite_to_legacy = || {
         let db = mercury_engine::db::open(profile.path()).unwrap();
         let mut stmt = db.prepare("SELECT conversation, scope, body FROM conversation_prompt_snapshots").unwrap();
@@ -170,7 +171,9 @@ async fn reopened_pre_upgrade_snapshot_and_checkpoint_toggle_keep_terminal_usabl
             let mut value: Value = serde_json::from_str(&body).unwrap();
             for tool in value["tools"].as_array_mut().unwrap() {
                 if tool["function"]["name"] == "terminal" {
-                    tool["function"]["parameters"]["properties"]["checkpoint_paths"]["description"] =
+                    let paths = &mut tool["function"]["parameters"]["properties"]["checkpoint_paths"];
+                    paths["minItems"] = json!(1);
+                    paths["description"] =
                         json!("With workspace checkpoints enabled, select workspace-relative UTF-8 files for a foreground command's rollback.");
                 }
             }
@@ -233,10 +236,10 @@ async fn reopened_pre_upgrade_snapshot_and_checkpoint_toggle_keep_terminal_usabl
             .is_some(),
         "Case B should refresh pinned terminal to include checkpoint_paths after toggle"
     );
-    assert!(
+    assert_eq!(
         terminal_tool(&requests[5]).unwrap()["function"]["parameters"]["properties"]
-            .get("checkpoint_paths")
-            .is_some(),
-        "Case C should refresh pinned terminal to include updated checkpoint_paths"
+            ["checkpoint_paths"]["minItems"],
+        0,
+        "Case C should refresh the pinned terminal schema to allow an empty selection"
     );
 }

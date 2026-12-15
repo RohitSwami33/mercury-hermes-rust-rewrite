@@ -53,8 +53,8 @@ pub(crate) fn specs(checkpoints_enabled: bool) -> [Value; 2] {
     });
     if checkpoints_enabled {
         terminal_properties["checkpoint_paths"] = json!({
-            "type":"array","items":{"type":"string"},"minItems":1,"maxItems":32,
-            "description":"Optional. Omit unless this foreground command will modify specific workspace-relative UTF-8 files for rollback (never pass empty strings or directory paths like '.')."
+            "type":"array","items":{"type":"string"},"minItems":0,"maxItems":32,
+            "description":"Omit or pass [] when no files need rollback. Otherwise list the specific workspace-relative UTF-8 files this foreground command will modify. Directories and empty strings are invalid."
         });
     }
     [
@@ -78,10 +78,14 @@ pub(crate) fn specs(checkpoints_enabled: bool) -> [Value; 2] {
 pub(crate) fn is_recognized_terminal_spec(spec: &Value) -> bool {
     let [disabled, _] = specs(false);
     let [enabled, _] = specs(true);
-    let mut legacy = enabled.clone();
+    let mut previous = enabled.clone();
+    let paths = &mut previous["function"]["parameters"]["properties"]["checkpoint_paths"];
+    paths["minItems"] = json!(1);
+    paths["description"] = json!("Optional. Omit unless this foreground command will modify specific workspace-relative UTF-8 files for rollback (never pass empty strings or directory paths like '.').");
+    let mut legacy = previous.clone();
     legacy["function"]["parameters"]["properties"]["checkpoint_paths"]["description"] =
         json!("With workspace checkpoints enabled, select workspace-relative UTF-8 files for a foreground command's rollback.");
-    *spec == disabled || *spec == enabled || *spec == legacy
+    [disabled, enabled, previous, legacy].contains(spec)
 }
 
 #[derive(Deserialize, serde::Serialize)]
@@ -145,7 +149,8 @@ impl Request {
     pub fn parse(name: &str, args: Value) -> Result<Self> {
         match name {
             "terminal" => {
-                let a: Launch = serde_json::from_value(args)?;
+                let mut a: Launch = serde_json::from_value(args)?;
+                a.checkpoint_paths = a.checkpoint_paths.filter(|paths| !paths.is_empty());
                 ensure!(
                     !a.command.trim().is_empty()
                         && a.command.len() <= 64 * 1024
@@ -1263,6 +1268,49 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn terminal_can_run_without_selecting_checkpoint_files() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let profile = tempfile::tempdir()?;
+        let context = tools::Context::new(workspace.path())?
+            .with_checkpoints(profile.path(), true, 10)?;
+        let mut registry = Registry::new(workspace.path(), profile.path());
+        registry.allow_checkpoints("session");
+
+        let mut invalid = Request::parse(
+            "terminal",
+            json!({"command":"printf ready", "checkpoint_paths":["."]}),
+        )?;
+        let error = registry
+            .prepare_checkpoint(&mut invalid, &context)
+            .err()
+            .context("The workspace root cannot be checkpointed as a file")?;
+        let message = format!("{error:#}");
+        assert!(message.contains("Checkpoint must name a workspace file"), "{message}");
+        assert!(message.contains("pass []"), "{message}");
+
+        let mut read = Request::parse(
+            "terminal",
+            json!({"command":"printf ready", "checkpoint_paths":[]}),
+        )?;
+        let checkpoint = registry.prepare_checkpoint(&mut read, &context)?;
+        assert!(checkpoint.is_none());
+        let result = registry.invoke(read, 0, "read", None).await?;
+        assert_eq!(result["stdout"], "ready", "{result}");
+        assert_eq!(result["exit_code"], 0, "{result}");
+        assert!(result.get("checkpoint_id").is_none(), "{result}");
+
+        let mut write = Request::parse(
+            "terminal",
+            json!({"command":"printf saved > note.txt", "checkpoint_paths":["note.txt"]}),
+        )?;
+        let plan = registry.prepare_checkpoint(&mut write, &context)?
+            .context("An explicit file still needs a checkpoint")?;
+        let result = registry.invoke(write, 0, "write", Some((plan, &context))).await?;
+        assert_eq!(result["checkpoint_ready"], true, "{result}");
+        Ok(())
+    }
+
     #[cfg(windows)]
     #[tokio::test]
     async fn foreground_finishes_when_its_leader_exits_and_output_is_closed() -> Result<()> {
@@ -1522,6 +1570,7 @@ mod tests {
         let field = enabled[0]["function"]["parameters"]["properties"]
             .get("checkpoint_paths")
             .expect("checkpoint_paths must be advertised when workspace checkpoints are enabled");
+        assert_eq!(field["minItems"], 0);
         assert!(
             field["description"]
                 .as_str()
@@ -1530,7 +1579,12 @@ mod tests {
         );
         assert!(is_recognized_terminal_spec(&disabled[0]));
         assert!(is_recognized_terminal_spec(&enabled[0]));
-        let mut legacy = enabled[0].clone();
+        let mut previous = enabled[0].clone();
+        let paths = &mut previous["function"]["parameters"]["properties"]["checkpoint_paths"];
+        paths["minItems"] = json!(1);
+        paths["description"] = json!("Optional. Omit unless this foreground command will modify specific workspace-relative UTF-8 files for rollback (never pass empty strings or directory paths like '.').");
+        assert!(is_recognized_terminal_spec(&previous));
+        let mut legacy = previous;
         legacy["function"]["parameters"]["properties"]["checkpoint_paths"]["description"] =
             json!("With workspace checkpoints enabled, select workspace-relative UTF-8 files for a foreground command's rollback.");
         assert!(is_recognized_terminal_spec(&legacy));
