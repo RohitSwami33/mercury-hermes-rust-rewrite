@@ -1,9 +1,8 @@
 //! Settings › Providers › Accounts: the subscription sign-ins beyond Nous
 //! Portal, ported from hermes_cli/web_server_oauth.py `_OAUTH_PROVIDER_CATALOG`
 //! and the device-code flows in hermes_cli/auth_{codex,xai,minimax}.py.
-//! Device-code providers sign in inside the app; "external" ones (Qwen CLI,
-//! Anthropic, Claude Code) run their own CLI in the terminal, exactly as the
-//! Electron card does, and the app reads the credential they leave behind.
+//! Device-code providers sign in inside the app. The Claude CLI signs in under
+//! the selected profile. Other external CLIs keep their terminal flow.
 //! Tokens are stored in the desktop's own `accounts-oauth.json` (0600) and
 //! refreshed before each turn; a chat whose base URL is an account's inference
 //! URL with no API key is authenticated with that account.
@@ -17,7 +16,7 @@ use tokio::time::{Instant, sleep};
 
 mod sign_in;
 
-pub use sign_in::{Event, Outcome, SignIn, Start, Step, login_dir};
+pub use sign_in::{Event, Outcome, SignIn, Start, Step, cli_connected, cli_disconnect};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Flow { DeviceCode, External }
@@ -29,10 +28,9 @@ pub struct Login {
     pub program: &'static str,
     /// Its sign-in argv tail.
     pub args: &'static [&'static str],
-    /// The env var this CLI reads for the directory it keeps one login in, when it has one.
-    pub dir_env: Option<&'static str>,
-    /// The file the CLI writes its login to, relative to the login directory.
-    pub credential: &'static str,
+    pub dir_env: &'static str,
+    pub status: &'static [&'static str],
+    pub logout: &'static [&'static str],
 }
 
 #[derive(Clone, Debug)]
@@ -73,10 +71,13 @@ pub const CATALOG: &[Provider] = &[
     Provider { id: "anthropic", name: "Anthropic Account", flow: Flow::External, cli_command: "hermes auth add anthropic",
         docs_url: "https://docs.claude.com/en/api/getting-started", base_url: "https://api.anthropic.com/v1", default_model: "claude-sonnet-4-5",
         description: "Sign in from the terminal, or use an API key", login: None },
-    Provider { id: "claude-code", name: "Anthropic OAuth: Required Extra Usage Credits to Use Subscription", flow: Flow::External, cli_command: "claude setup-token",
+    Provider { id: "claude-code", name: "Anthropic OAuth: Required Extra Usage Credits to Use Subscription", flow: Flow::External, cli_command: "claude auth login",
         docs_url: "https://docs.claude.com/en/docs/claude-code", base_url: "https://api.anthropic.com/v1", default_model: "claude-sonnet-4-5",
-        description: "Set up a Claude Code token from the terminal",
-        login: Some(Login { program: "claude", args: &["setup-token"], dir_env: Some("CLAUDE_CONFIG_DIR"), credential: ".credentials.json" }) },
+        description: "Sign in to Claude Code for this profile",
+        login: Some(Login {
+            program: "claude", args: &["auth", "login"], dir_env: "CLAUDE_CONFIG_DIR",
+            status: &["auth", "status"], logout: &["auth", "logout"],
+        }) },
 ];
 pub fn provider(id: &str) -> Option<&'static Provider> { CATALOG.iter().find(|p| p.id == id) }
 /// The account whose inference URL a chat's base URL names.
@@ -104,9 +105,7 @@ fn now() -> i64 { chrono::Utc::now().timestamp() }
 /// The desktop's account store and the upstream CLI home it may borrow a sign-in from.
 struct Store { path: PathBuf, cli_home: Option<PathBuf> }
 impl Store {
-    fn live() -> Result<Self> { Ok(Self::at(&Session::default_dir()?)) }
-    /// The store of the profile rooted at `root`.
-    fn at(root: &std::path::Path) -> Self { Self { path: root.join("accounts-oauth.json"), cli_home: upstream_home() } }
+    fn live() -> Result<Self> { Ok(Self { path: Session::default_dir()?.join("accounts-oauth.json"), cli_home: upstream_home() }) }
     /// An unreadable store is an error, never an empty one: treating it as empty would let a chat
     /// fall back to another sign-in, and the next save would replace every other account.
     fn read(&self) -> Result<BTreeMap<String, Value>> {
@@ -184,18 +183,9 @@ fn qwen_creds_path() -> Option<PathBuf> { directories::BaseDirs::new().map(|d| d
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Status { pub logged_in: bool, pub source: String }
 pub fn status(id: &str) -> Status {
-    Store::live().map(|store| status_of(&store, id)).unwrap_or_default()
-}
-/// The profile root every account of this installation lives under.
-pub fn root() -> Result<PathBuf> { Ok(Store::live()?.path.parent().context("No store directory")?.to_owned()) }
-/// The status of `id` in the profile rooted at `root`.
-pub fn status_at(root: &std::path::Path, id: &str) -> Status { status_of(&Store::at(root), id) }
-fn status_of(store: &Store, id: &str) -> Status {
+    let Ok(store) = Store::live() else { return Status::default() };
     if store.read().ok().and_then(|s| s.get(id)?["access_token"].as_str().map(str::to_owned)).is_some_and(|t| !t.is_empty()) {
         return Status { logged_in: true, source: "Signed in here".into() };
-    }
-    if let Some(source) = cli_login(store.path.parent().unwrap_or(std::path::Path::new("")), id) {
-        return Status { logged_in: true, source: source.into() };
     }
     match id {
         "qwen-oauth" => if qwen_creds_path().is_some_and(|p| p.is_file()) { return Status { logged_in: true, source: "Qwen CLI".into() } },
@@ -205,14 +195,7 @@ fn status_of(store: &Store, id: &str) -> Status {
     if store.cli_state(id).is_some() { return Status { logged_in: true, source: "upstream CLI".into() }; }
     Status::default()
 }
-/// The sign-in a provider's own CLI saved under this profile, if any: an installed executable is
-/// not a sign-in, but the login file it wrote is.
-fn cli_login(root: &std::path::Path, id: &str) -> Option<&'static str> {
-    let login = provider(id)?.login?;
-    sign_in::login_dir(root, id).join(login.credential).is_file().then_some("CLI sign-in")
-}
 pub fn disconnect(id: &str) -> Result<bool> { Store::live()?.edit(|store| Ok(store.remove(id).is_some())) }
-pub fn disconnect_at(root: &std::path::Path, id: &str) -> Result<bool> { Store::at(root).edit(|store| Ok(store.remove(id).is_some())) }
 
 // ---------------------------------------------------------------- device login
 #[derive(Clone)]
@@ -598,19 +581,6 @@ pub(super) mod tests {
         std::fs::create_dir_all(dir.join("cli")).unwrap();
         std::fs::write(dir.join("cli/auth.json"), json!({"providers":{"openai-codex":{
             "access_token":"cli-token","refresh_token":"cli-refresh","expires_at":expires_at}}}).to_string()).unwrap();
-    }
-
-    #[test]
-    fn a_login_the_cli_saved_counts_as_signed_in() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(cli_login(dir.path(), "claude-code").is_none());
-        assert!(cli_login(dir.path(), "openai-codex").is_none(), "a provider without a login has nothing to read");
-        assert!(cli_login(dir.path(), "no-such-provider").is_none());
-        let credential = provider("claude-code").unwrap().login.unwrap().credential;
-        let path = sign_in::login_dir(dir.path(), "claude-code").join(credential);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, "{}").unwrap();
-        assert_eq!(cli_login(dir.path(), "claude-code"), Some("CLI sign-in"));
     }
 
     #[tokio::test]

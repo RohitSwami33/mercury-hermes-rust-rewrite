@@ -3,27 +3,58 @@
 //! A provider that declares a [`Login`](super::Login) can be signed in without a terminal: this
 //! module runs its CLI in the profile's own login directory with an environment that carries no
 //! credential, surfaces the sign-in page it prints, forwards a pasted code to its stdin, and judges
-//! the outcome from the exit status plus the login the CLI left behind. Retrying reuses the same
+//! the outcome from the exit status and a fresh CLI status check. Retrying reuses the same
 //! directory, so a half-finished attempt does not lose what the CLI already wrote.
-use super::{Login, Provider, Status, provider, status_at};
+use super::{Login, Provider, Status, provider};
 use anyhow::{Result, bail};
-use std::path::{Path, PathBuf};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use std::{path::{Path, PathBuf}, process::Stdio, time::Duration};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
 
 /// Where a CLI keeps one login for this profile: the same directory on every attempt and retry.
-pub fn login_dir(root: &Path, id: &str) -> PathBuf { root.join("cli-logins").join(id) }
+fn login_dir(root: &Path, id: &str) -> PathBuf { root.join("cli-logins").join(id) }
 
 /// The environment a sign-in keeps: enough to find and run the CLI, and nothing that carries a
 /// credential. `HOME`/`USERPROFILE` are replaced by the login directory in [`SignIn::start`].
 const INHERITED: &[&str] = &[
-    "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "APPDATA", "LOCALAPPDATA",
+    "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC",
     "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432", "USERNAME", "USERDOMAIN",
     "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE",
 ];
 
-/// The longest line this app keeps from a CLI; a progress bar or a dumped banner can run forever.
-const LINE_LIMIT: usize = 400;
+fn command(login: Login, args: &[&str], dir: &Path) -> Command {
+    let mut command = Command::new(login.program);
+    command.args(args).current_dir(dir).kill_on_drop(true).env_clear();
+    for key in INHERITED {
+        if let Some(value) = std::env::var_os(key) { command.env(key, value); }
+    }
+    command.env("HOME", dir).env("USERPROFILE", dir)
+        .env("APPDATA", dir.join("config")).env("LOCALAPPDATA", dir.join("data"))
+        .env("XDG_CONFIG_HOME", dir.join("config")).env("XDG_DATA_HOME", dir.join("data"))
+        .env("XDG_STATE_HOME", dir.join("state")).env("TERM", "dumb")
+        .env(login.dir_env, dir);
+    #[cfg(windows)]
+    command.creation_flags(0x08000000);
+    command
+}
+
+// Only the provider can confirm its own login, including one saved in the OS keychain.
+// Keep status and logout output (which can identify the account) out of the app entirely.
+async fn succeeds(login: Login, args: &[&str], dir: &Path) -> bool {
+    let mut command = command(login, args, dir);
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    matches!(tokio::time::timeout(Duration::from_secs(15), command.status()).await, Ok(Ok(status)) if status.success())
+}
+
+pub async fn cli_connected(root: &Path, account: &Provider) -> bool {
+    let Some(login) = account.login else { return false };
+    succeeds(login, login.status, &login_dir(root, account.id)).await
+}
+
+pub async fn cli_disconnect(root: &Path, account: &Provider) -> bool {
+    let Some(login) = account.login else { return false };
+    succeeds(login, login.logout, &login_dir(root, account.id)).await
+}
 
 /// Why a sign-in could not start.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,10 +77,15 @@ impl std::fmt::Display for Start {
     }
 }
 
-/// One line of the CLI's output, already bounded and stripped of credentials, plus the sign-in
-/// page when the line carries one.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Event { pub line: String, pub url: Option<String> }
+/// CLI output can include pasted codes and tokens. Only expose the provider's sign-in link.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Event { pub url: String }
+
+impl std::fmt::Debug for Event {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Event").finish_non_exhaustive()
+    }
+}
 
 /// One step of a running sign-in.
 #[derive(Clone, Debug, PartialEq)]
@@ -76,14 +112,11 @@ pub enum Outcome {
 pub struct SignIn {
     provider: &'static str,
     login: Login,
-    root: PathBuf,
     dir: PathBuf,
     child: Child,
     stdin: Option<ChildStdin>,
-    stdout: Lines<BufReader<ChildStdout>>,
-    stdout_open: bool,
-    stderr: async_channel::Receiver<String>,
-    stderr_open: bool,
+    pages: async_channel::Receiver<Event>,
+    exit: Option<std::io::Result<std::process::ExitStatus>>,
     cancelled: bool,
     finished: Option<Outcome>,
 }
@@ -105,90 +138,61 @@ impl SignIn {
     async fn start_spec(root: &Path, id: &'static str, login: Login) -> Result<Self, Start> {
         let dir = login_dir(root, id);
         std::fs::create_dir_all(&dir).map_err(|error| Start::Failed(error.to_string()))?;
-        let mut command = Command::new(login.program);
-        command.args(login.args).current_dir(&dir)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .env_clear();
-        for key in INHERITED {
-            if let Some(value) = std::env::var_os(key) { command.env(key, value); }
-        }
-        command.env("HOME", &dir)
-            .env("USERPROFILE", &dir)
-            .env("XDG_CONFIG_HOME", dir.join("config"))
-            .env("XDG_DATA_HOME", dir.join("data"))
-            .env("XDG_STATE_HOME", dir.join("state"))
-            .env("TERM", "dumb");
-        if let Some(key) = login.dir_env { command.env(key, &dir); }
-        #[cfg(windows)]
-        command.creation_flags(0x08000000);
+        let mut command = command(login, login.args, &dir);
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(Start::Missing),
             Err(error) => return Err(Start::Failed(error.to_string())),
         };
         let stdin = child.stdin.take();
-        let stdout = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
-        let stderr_pipe = child.stderr.take();
-        let (sender, receiver) = async_channel::bounded(64);
-        if let Some(pipe) = stderr_pipe {
-            let mut lines = BufReader::new(pipe).lines();
-            tokio::spawn(async move {
-                while let Ok(Some(line)) = lines.next_line().await {
-                    if sender.send(line).await.is_err() { break; }
-                }
-            });
-        }
+        let (sender, pages) = async_channel::bounded(2);
+        tokio::spawn(read_pages(child.stdout.take().expect("piped stdout"), sender.clone()));
+        tokio::spawn(read_pages(child.stderr.take().expect("piped stderr"), sender));
         Ok(Self {
-            provider: id, login, root: root.to_owned(), dir, child, stdin, stdout, stdout_open: true,
-            stderr: receiver, stderr_open: true, cancelled: false, finished: None,
+            provider: id, login, dir, child, stdin, pages, exit: None, cancelled: false, finished: None,
         })
     }
 
-    /// The provider this attempt signs in.
-    pub fn provider(&self) -> Option<&'static Provider> { provider(self.provider) }
-    /// The directory the CLI runs in, reused by a retry.
-    pub fn dir(&self) -> &Path { &self.dir }
-
-    /// The next line the CLI prints, or how it ended. Lines are redacted and bounded here, so no
-    /// caller has to remember to do it.
+    /// Drain both output pipes, even when the provider exits immediately after printing a link.
     pub async fn next(&mut self) -> Step {
         if let Some(outcome) = self.finished.clone() { return Step::Exited(outcome); }
-        loop {
-            let stdout = &mut self.stdout;
-            let stderr = &mut self.stderr;
-            let child = &mut self.child;
-            let stdout_open = &mut self.stdout_open;
-            let stderr_open = &mut self.stderr_open;
-            // Biased: the lines the CLI wrote before it exited are already in the pipes, so read
-            // them before the exit report ends the attempt and drops them.
+        if self.exit.is_none() {
             tokio::select! {
-                biased;
-                line = stdout.next_line(), if *stdout_open => match line {
-                    Ok(Some(line)) => if let Some(event) = event(&line) { return Step::Event(event) },
-                    // A read error and the end of the stream both leave nothing more to read.
-                    _ => *stdout_open = false,
+                page = self.pages.recv(), if !self.cancelled => match page {
+                    Ok(event) => return Step::Event(event),
+                    Err(_) => self.exit = Some(self.child.wait().await),
                 },
-                line = stderr.recv(), if *stderr_open => match line {
-                    Ok(line) => if let Some(event) = event(&line) { return Step::Event(event) },
-                    Err(_) => *stderr_open = false,
-                },
-                status = child.wait() => {
-                    let outcome = outcome(status, self.cancelled, &self.root, self.provider, self.login);
-                    self.finished = Some(outcome.clone());
-                    return Step::Exited(outcome);
-                }
+                status = self.child.wait() => self.exit = Some(status),
             }
         }
+        if !self.cancelled && let Ok(Ok(event)) = tokio::time::timeout(Duration::from_secs(1), self.pages.recv()).await {
+            return Step::Event(event);
+        }
+        let outcome = if self.cancelled {
+            Outcome::Cancelled
+        } else {
+            match &self.exit {
+                Some(Ok(status)) if status.success() => {
+                    if succeeds(self.login, self.login.status, &self.dir).await {
+                        Outcome::SignedIn(Status { logged_in: true, source: "CLI sign-in".into() })
+                    } else {
+                        Outcome::Unconfirmed
+                    }
+                }
+                Some(Ok(status)) => Outcome::Failed(status.code()),
+                _ => Outcome::Failed(None),
+            }
+        };
+        self.finished = Some(outcome.clone());
+        Step::Exited(outcome)
     }
 
     /// Type a code into the waiting CLI.
     pub async fn submit(&mut self, code: &str) -> Result<()> {
         let Some(stdin) = self.stdin.as_mut() else { bail!("The sign-in is no longer waiting for a code") };
         let code = code.trim();
-        if code.is_empty() { bail!("Enter the code the sign-in page shows") }
+        if code.is_empty() || code.len() > 1024 || code.contains(char::is_control) { bail!("Enter the code the sign-in page shows") }
         stdin.write_all(code.as_bytes()).await?;
         stdin.write_all(b"\n").await?;
         stdin.flush().await?;
@@ -202,50 +206,39 @@ impl SignIn {
     }
 }
 
-fn outcome(status: std::io::Result<std::process::ExitStatus>, cancelled: bool, root: &Path, id: &str, login: Login) -> Outcome {
-    if cancelled { return Outcome::Cancelled; }
-    match status {
-        Err(_) => Outcome::Failed(None),
-        Ok(status) if status.success() => {
-            let status = status_at(root, id);
-            // The login file is evidence too: a CLI may save it in its login directory while the
-            // provider's status checks a home this process does not share.
-            if status.logged_in || login_dir(root, id).join(login.credential).is_file() {
-                Outcome::SignedIn(Status { logged_in: true, source: status.source })
-            } else {
-                Outcome::Unconfirmed
-            }
+// A CLI may print progress forever without a newline. Bound each read before allocation.
+async fn read_pages(pipe: impl AsyncRead + Unpin, pages: async_channel::Sender<Event>) {
+    let mut reader = BufReader::new(pipe);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let Ok(n) = (&mut reader).take(8193).read_until(b'\n', &mut line).await else { break };
+        if n == 0 { break; }
+        if n > 8192 {
+            if !line.ends_with(b"\n") && reader.skip_until(b'\n').await.is_err() { break; }
+            continue;
         }
-        Ok(status) => Outcome::Failed(status.code()),
+        if let Ok(text) = std::str::from_utf8(&line)
+            && let Some(url) = sign_in_url(text)
+            && pages.send(Event { url }).await.is_err()
+        {
+            break;
+        }
     }
 }
 
-/// A line as the app may show it: bounded, with every credential-shaped value replaced.
-fn event(line: &str) -> Option<Event> {
-    let mut text = line.to_owned();
-    crate::privacy::redact(&mut text);
-    let text = bound(text.trim_end());
-    if text.is_empty() { return None; }
-    let url = sign_in_url(&text);
-    Some(Event { line: text, url })
-}
-
-fn bound(line: &str) -> String {
-    match line.char_indices().nth(LINE_LIMIT) {
-        Some((cut, _)) => format!("{}…", &line[..cut]),
-        None => line.to_owned(),
-    }
-}
-
-/// The sign-in page a line names: the first http(s) URL, without the punctuation prose puts after it.
-pub fn sign_in_url(line: &str) -> Option<String> {
-    let start = line.find("https://").or_else(|| line.find("http://"))?;
+fn sign_in_url(line: &str) -> Option<String> {
+    let start = line.find("https://")?;
     let rest = &line[start..];
-    let end = rest.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`')).unwrap_or(rest.len());
-    let url = rest[..end].trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | ')' | ']' | '}'));
-    // A bare scheme is not a page: what follows `://` must start like a host.
-    let host = url.split_once("://").map_or("", |(_, host)| host);
-    host.chars().next().is_some_and(|c| c.is_ascii_alphanumeric() || c == '[').then(|| url.to_owned())
+    let end = rest.find(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '<' | '>' | '`')).unwrap_or(rest.len());
+    let url = reqwest::Url::parse(rest[..end].trim_end_matches(['.', ',', ';', ':', ')', ']', '}'])).ok()?;
+    if !matches!(url.host_str(), Some("claude.ai" | "console.anthropic.com" | "platform.claude.com"))
+        || url.path() != "/oauth/authorize" || url.port().is_some()
+        || !url.username().is_empty() || url.password().is_some()
+    {
+        return None;
+    }
+    Some(url.into())
 }
 
 #[cfg(test)]

@@ -2,8 +2,6 @@ use super::*;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-/// The provider id these fixtures sign in; it is not in the catalog, so `start_spec` takes the
-/// login directly and the outcome is judged from the login directory alone.
 const PROVIDER: &str = "test-cli";
 
 fn exe() -> &'static str {
@@ -16,8 +14,9 @@ fn login() -> Login {
     *LOGIN.get_or_init(|| Login {
         program: exe(),
         args: &["--nocapture", "--exact", "accounts::sign_in::tests::fake_cli"],
-        dir_env: Some("MERCURY_TEST_DIR"),
-        credential: "creds.json",
+        dir_env: "MERCURY_TEST_DIR",
+        status: &["--exact", "accounts::sign_in::tests::fake_status"],
+        logout: &["--exact", "accounts::sign_in::tests::fake_logout"],
     })
 }
 
@@ -27,11 +26,12 @@ fn login() -> Login {
 fn fake_cli() {
     let Ok(mode) = std::fs::read_to_string("mode") else { return };
     match mode.trim() {
-        "url" => println!("Open https://example.com/device?code=ABCD to sign in"),
+        "url" => eprintln!("Open https://claude.ai/oauth/authorize?state=ABCD to sign in"),
         "code" => {
-            println!("Enter the code:");
+            println!("Open https://claude.ai/oauth/authorize");
             let mut line = String::new();
             std::io::stdin().read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), "ABCD-1234");
             println!("received:{}", line.trim());
             save();
         }
@@ -46,10 +46,12 @@ fn fake_cli() {
         "nothing" => println!("done, nothing saved"),
         "secret" => {
             println!("token sk-abcdefghijklmnopqrstuvwxyz012345");
-            println!("manifest=[{}]", std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
-            println!("path={}", std::env::var_os("PATH").is_some());
-            println!("home={}", home().display());
-            println!("dirvar={}", std::env::var("MERCURY_TEST_DIR").unwrap_or_default());
+            assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_none());
+            assert!(std::env::var_os("PATH").is_some());
+            assert_eq!(home(), PathBuf::from(std::env::var_os("MERCURY_TEST_DIR").unwrap()));
+            assert_eq!(home().canonicalize().unwrap(), std::env::current_dir().unwrap().canonicalize().unwrap());
+            eprintln!("{}https://claude.ai/oauth/authorize?state=overlong", "x".repeat(100_000));
+            save();
         }
         "slow" => std::thread::sleep(Duration::from_secs(60)),
         other => panic!("unknown fake CLI mode {other}"),
@@ -57,7 +59,22 @@ fn fake_cli() {
 }
 fn home() -> PathBuf { std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap() }
 
-fn save() { std::fs::write(home().join("creds.json"), b"{}").unwrap() }
+fn save() { std::fs::write(home().join("creds.json"), b"signed in").unwrap() }
+
+#[test]
+fn fake_status() {
+    if std::env::var_os("MERCURY_TEST_DIR").is_none() { return; }
+    if std::fs::read("creds.json").unwrap_or_default() != b"signed in" {
+        std::process::exit(1);
+    }
+}
+
+#[test]
+fn fake_logout() {
+    if std::env::var_os("MERCURY_TEST_DIR").is_some() {
+        std::fs::write("creds.json", b"signed out").unwrap();
+    }
+}
 
 fn mode(root: &Path, mode: &str) {
     let dir = login_dir(root, PROVIDER);
@@ -78,10 +95,10 @@ async fn events(sign_in: &mut SignIn) -> Vec<Event> {
 }
 
 async fn url(sign_in: &mut SignIn) -> Option<String> {
-    while let Step::Event(event) = next(sign_in).await {
-        if event.url.is_some() { return event.url; }
+    match next(sign_in).await {
+        Step::Event(event) => Some(event.url),
+        Step::Exited(_) => None,
     }
-    None
 }
 
 /// The end of an attempt, after every line it prints on the way.
@@ -105,7 +122,7 @@ async fn a_printed_sign_in_page_is_surfaced_without_its_punctuation() {
     let root = tempfile::tempdir().unwrap();
     mode(root.path(), "url");
     let mut sign_in = start(root.path()).await;
-    assert_eq!(url(&mut sign_in).await.as_deref(), Some("https://example.com/device?code=ABCD"));
+    assert_eq!(url(&mut sign_in).await.as_deref(), Some("https://claude.ai/oauth/authorize?state=ABCD"));
     assert_eq!(outcome(&mut sign_in).await, Outcome::Unconfirmed, "a clean exit with no saved login is not a sign-in");
 }
 #[tokio::test]
@@ -113,12 +130,10 @@ async fn a_pasted_code_reaches_the_cli_and_a_saved_login_confirms_the_attempt() 
     let root = tempfile::tempdir().unwrap();
     mode(root.path(), "code");
     let mut sign_in = start(root.path()).await;
-    while let Step::Event(event) = next(&mut sign_in).await {
-        if event.line.contains("Enter the code") { break; }
-    }
+    assert_eq!(url(&mut sign_in).await.as_deref(), Some("https://claude.ai/oauth/authorize"));
     sign_in.submit("ABCD-1234").await.unwrap();
     let seen = events(&mut sign_in).await;
-    assert!(seen.iter().any(|event| event.line == "received:ABCD-1234"), "the CLI read the code: {seen:?}");
+    assert!(seen.is_empty(), "a code echoed by the CLI must never reach the card");
     assert!(login_dir(root.path(), PROVIDER).join("creds.json").is_file());
     assert!(matches!(outcome(&mut sign_in).await, Outcome::SignedIn(status) if status.logged_in));
 }
@@ -129,7 +144,10 @@ async fn an_empty_code_is_refused_before_it_reaches_the_cli() {
     mode(root.path(), "code");
     let mut sign_in = start(root.path()).await;
     assert!(sign_in.submit("   ").await.is_err());
-    sign_in.submit("ABCD").await.unwrap();
+    assert!(sign_in.submit("a\nb").await.is_err());
+    assert!(sign_in.submit(&"x".repeat(1025)).await.is_err());
+    sign_in.submit("ABCD-1234").await.unwrap();
+    assert!(matches!(outcome(&mut sign_in).await, Outcome::SignedIn(_)));
 }
 
 #[tokio::test]
@@ -155,12 +173,12 @@ async fn a_retry_keeps_the_login_directory_and_what_it_holds() {
     mode(root.path(), "url");
     let mut first = start(root.path()).await;
     assert!(url(&mut first).await.is_some());
-    let dir = first.dir().to_owned();
+    let dir = first.dir.clone();
     std::fs::write(dir.join("half-written"), b"kept").unwrap();
     drop(first);
     mode(root.path(), "confirm");
     let mut second = start(root.path()).await;
-    assert_eq!(second.dir(), dir, "a retry signs the same account in the same directory");
+    assert_eq!(second.dir, dir, "a retry signs the same account in the same directory");
     assert_eq!(std::fs::read(dir.join("half-written")).unwrap(), b"kept");
     assert!(matches!(outcome(&mut second).await, Outcome::SignedIn(_)));
 }
@@ -180,36 +198,48 @@ async fn the_cli_gets_no_secret_environment_and_its_output_is_redacted() {
     let root = tempfile::tempdir().unwrap();
     mode(root.path(), "secret");
     let mut sign_in = start(root.path()).await;
-    let dir = sign_in.dir().to_owned();
-    let seen = events(&mut sign_in).await;
-    let text: Vec<&str> = seen.iter().map(|event| event.line.as_str()).collect();
-    assert!(text.iter().any(|line| line.contains("[REDACTED]")), "{text:?}");
-    assert!(text.iter().all(|line| !line.contains("abcdefghijklmnopqrstuvwxyz012345")), "a credential reached the app: {text:?}");
-    assert!(text.contains(&"manifest=[]"), "a parent-only variable reached the CLI: {text:?}");
-    assert!(text.contains(&"path=true"), "the CLI keeps the PATH it needs: {text:?}");
-    let home = format!("home={}", dir.display());
-    let dirvar = format!("dirvar={}", dir.display());
-    assert!(text.contains(&home.as_str()), "{text:?}");
-    assert!(text.contains(&dirvar.as_str()), "the provider's login directory is set: {text:?}");
+    assert!(events(&mut sign_in).await.is_empty());
+    assert!(matches!(outcome(&mut sign_in).await, Outcome::SignedIn(_)));
 }
+
 #[tokio::test]
-async fn a_line_is_bounded_and_blank_lines_are_dropped() {
-    assert_eq!(event("  \t "), None);
-    let long = event(&"x".repeat(LINE_LIMIT + 50)).unwrap();
-    assert_eq!(long.line.chars().count(), LINE_LIMIT + 1);
-    assert!(long.line.ends_with('…'));
-    assert_eq!(event("plain line"), Some(Event { line: "plain line".into(), url: None }));
+async fn status_requires_provider_confirmation_in_the_selected_profile() {
+    let mut account = provider("claude-code").unwrap().clone();
+    let spec = account.login.unwrap();
+    assert_eq!(spec.args, &["auth", "login"]);
+    assert_eq!(spec.status, &["auth", "status"]);
+    assert_eq!(spec.logout, &["auth", "logout"]);
+    assert_eq!(spec.dir_env, "CLAUDE_CONFIG_DIR");
+    account.id = PROVIDER;
+    account.login = Some(login());
+    let root = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    mode(root.path(), "nothing");
+    let dir = login_dir(root.path(), PROVIDER);
+    std::fs::write(dir.join("creds.json"), b"{}").unwrap();
+    assert_eq!(outcome(&mut start(root.path()).await).await, Outcome::Unconfirmed);
+    assert!(!cli_connected(root.path(), &account).await);
+    mode(root.path(), "confirm");
+    assert!(matches!(outcome(&mut start(root.path()).await).await, Outcome::SignedIn(_)));
+    assert!(cli_connected(root.path(), &account).await);
+    assert!(!cli_connected(other.path(), &account).await);
+    assert!(cli_disconnect(root.path(), &account).await);
+    assert!(!cli_connected(root.path(), &account).await);
+    let device = provider("openai-codex").unwrap();
+    assert!(!cli_connected(root.path(), device).await);
+    assert!(!cli_disconnect(root.path(), device).await);
 }
 
 #[test]
-fn a_sign_in_page_is_the_first_url_without_trailing_prose() {
-    for (line, url) in [
-        ("Open https://example.com/device?code=ABCD.", Some("https://example.com/device?code=ABCD")),
-        ("visit http://127.0.0.1:1455/callback?code=1)", Some("http://127.0.0.1:1455/callback?code=1")),
-        ("see <https://example.com/x>", Some("https://example.com/x")),
-        ("no page here", None),
-        ("https://", None),
+fn only_a_provider_authorization_link_can_reach_the_card() {
+    let page = "https://claude.ai/oauth/authorize?state=private";
+    assert_eq!(sign_in_url(&format!("Visit <{page}>.")).as_deref(), Some(page));
+    assert!(!format!("{:?}", Event { url: page.into() }).contains("private"));
+    for link in [
+        "https://example.org/oauth/authorize", "https://claude.ai/other", "http://claude.ai/oauth/authorize",
+        "https://claude.ai:8443/oauth/authorize", "https://user@claude.ai/oauth/authorize",
+        "https://:secret@claude.ai/oauth/authorize", "https://", "no page",
     ] {
-        assert_eq!(sign_in_url(line).as_deref(), url, "{line}");
+        assert!(sign_in_url(link).is_none(), "{link}");
     }
 }
