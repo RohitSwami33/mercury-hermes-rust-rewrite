@@ -942,7 +942,7 @@ mod tests {
             ..Default::default()
         }).await;
         let submission = format!("cron:{}", claim.run.id);
-        for change in ["model", "endpoint", "group"] {
+        for change in ["model", "endpoint", "credential", "group"] {
             {
                 let _admissions = lock(&shared.admissions);
                 let mut settings = lock(&session.settings);
@@ -950,6 +950,7 @@ mod tests {
                 match change {
                     "model" => config.model = "alternate".into(),
                     "endpoint" => settings.model_endpoint = None,
+                    "credential" => config.api_key = "replacement".into(),
                     "group" => settings.generation_options.provider_group = Some("alternate".into()),
                     _ => unreachable!(),
                 }
@@ -964,6 +965,7 @@ mod tests {
                 let mut settings = lock(&session.settings);
                 let mut config = lock(&session.config);
                 config.model.clone_from(&route.config.model);
+                config.api_key.clone_from(&route.config.api_key);
                 settings.model_endpoint = Some(route.admission_endpoint().unwrap());
                 settings.generation_options.provider_group.clone_from(&route.group);
             }

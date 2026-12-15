@@ -1031,8 +1031,10 @@ impl Scheduled {
             .spacing(8)).push(actions);
         }
         if job.import_review_pending() {
-            detail = detail.push(text(format!(
+            detail = detail.push(text(crate::tr_format!(
                 "Review this imported prompt and its {} schedule. Activate locally uses this profile’s current model and keeps the result here. Choose an approved channel through the gateway for external delivery.",
+                "请审阅导入的提示词和按 {} 时区运行的计划。在本机激活后，将使用此配置的当前模型，并把结果保留在这里。如需对外发送，请通过网关选择已批准的频道。",
+                "請審閱匯入的提示詞和按 {} 時區執行的排程。在本機啟用後，將使用此設定檔的目前模型，並將結果保留在這裡。若要傳送到外部，請透過閘道選擇已核准的頻道。",
                 job.timezone())).size(13));
         }
         let mut detail = detail.extend([
