@@ -682,7 +682,11 @@ mod tests {
         });
         crate::tests::save_history(&hidden.directory, &history);
         let child = library.branch_session(&hidden.id, 1, None).unwrap();
-        assert!(library.set_hidden(&hidden.id, true).unwrap().hidden);
+        let expected = library.lineage_sessions(&hidden.id).unwrap();
+        let changed = library.set_hidden_lineage_checked(&hidden.id, true, &expected).unwrap();
+        assert_eq!(changed.len(), 2);
+        assert!(changed.iter().all(|session| session.hidden));
+        assert_eq!(library.rebuild_history_search().unwrap(), 2);
         assert!(library.session(&child.id).unwrap().hidden, "the lineage follows the parent");
         let ids = |query: &SessionQuery| library.list_sessions(query).unwrap().into_iter().map(|s| s.id).collect::<Vec<_>>();
         assert_eq!(ids(&SessionQuery::default()), [visible.id.clone()]);
@@ -699,6 +703,18 @@ mod tests {
         assert!(!reopened.session(&hidden.id).unwrap().hidden, "unhiding one lineage member unhides its ancestors");
         assert_eq!(reopened.sessions(None).unwrap().len(), 3);
         assert!(library.set_hidden("unknown", true).is_err());
+    }
+
+    #[test]
+    fn an_exact_id_wins_over_a_title_and_an_active_chat_wins_over_an_archive() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = Library::open(temp.path()).unwrap();
+        let old = library.create_session(None, Some("Same title")).unwrap();
+        library.set_archived(&old.id, true).unwrap();
+        let active = library.create_session(None, Some("Same title")).unwrap();
+        library.create_session(None, Some(&old.id)).unwrap();
+        assert_eq!(library.resolve_session_id(&old.id).unwrap().as_ref(), Some(&old.id));
+        assert_eq!(library.resolve_session_id("Same title").unwrap(), Some(active.id));
     }
 
     #[test]
