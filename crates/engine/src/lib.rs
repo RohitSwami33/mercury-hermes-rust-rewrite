@@ -256,6 +256,8 @@ pub struct Session { processes: Option<processes::Registry>, child: bool, profil
     python_memory: Option<plugins::PythonMemory>,
     reasoning_summaries: Vec<memory_capture::CapturedReasoningSummary>,
     effective_route: Option<inference::ModelIdentity>,
+    cache_clock: Option<prompt_cache::Clock>,
+    optimization_plugin: Option<prompt_cache::OptimizationPlugin>,
     delegation: subagents::DelegationControls,
     delegation_grant: Option<subagents::ChildGrant>,
     /// Canonical Bot Chat bot name when the gateway opened this session as one.
@@ -402,7 +404,7 @@ impl Session {
         let memory = Self::open_notes(profile_root,config.clone())?;
         let mut tools=tools::Context::new(&workspace)?.with_checkpoints(profile_root,settings.checkpoints_enabled && input != SessionInput::TextOnly,settings.checkpoint_max_snapshots)?;
         tools.configure(&settings);
-        Ok(Self { #[cfg(feature = "warlock")] warlock: None, processes:None, child: false, profile_root:profile_root.into(), scheduled, input, settings, directory: dir.into(), store: Arc::new(store), history, tools, memory, notes_config:config, native_enrolled, native_query: None, native_ego: None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, delegation, delegation_grant:None, bot_chat:None, dm_chain: Default::default() })
+        Ok(Self { #[cfg(feature = "warlock")] warlock: None, processes:None, child: false, profile_root:profile_root.into(), scheduled, input, settings, directory: dir.into(), store: Arc::new(store), history, tools, memory, notes_config:config, native_enrolled, native_query: None, native_ego: None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, cache_clock:None, optimization_plugin:None, delegation, delegation_grant:None, bot_chat:None, dm_chain: Default::default() })
     }
     /// Create an independently configured profile view over this session's
     /// exclusive writer and transcript. The caller serializes all turns.
@@ -415,7 +417,7 @@ impl Session {
             .with_checkpoints(profile_root, settings.checkpoints_enabled, settings.checkpoint_max_snapshots)?;
         tools.configure(&settings);
         let mut session = Self { #[cfg(feature = "warlock")] warlock: None, processes: None, child: false, profile_root: profile_root.into(), scheduled: false, input: SessionInput::Native,
-            settings, directory: self.directory.clone(), store: self.store.clone(), history: self.history.clone(), tools, memory, notes_config, native_enrolled:false, native_query:None, native_ego:None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None,
+            settings, directory: self.directory.clone(), store: self.store.clone(), history: self.history.clone(), tools, memory, notes_config, native_enrolled:false, native_query:None, native_ego:None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, cache_clock:None, optimization_plugin:None,
             delegation: self.delegation.clone(), delegation_grant: None, bot_chat: None, dm_chain: Default::default() };
         // Terminals belong to the gateway's authorized profile while tools and
         // memory continue to use the member's profile.
@@ -439,7 +441,16 @@ impl Session {
     }
 
     /// Install a snapshot already written through this session's exclusive writer.
-    pub fn accept_committed_history(&mut self, history: History) { self.history = history; }
+    pub fn accept_committed_history(&mut self, history: History) {
+        if self.cache_clock.is_some() && self.history != history {
+            self.clear_prompt_cache();
+        }
+        self.history = history;
+    }
+
+    pub fn clear_prompt_cache(&mut self) {
+        self.cache_clock = None;
+    }
     pub fn writer(&self) -> Arc<ConversationWriter> { self.store.clone() }
 
     fn system_instructions(&self, input: SessionInput, persona: &str) -> String {
@@ -501,6 +512,7 @@ impl Session {
 
     async fn execute(&mut self, config:Config, options:models::GenerationOptions, prompt:String, attachments:Vec<Attachment>, events:Sender<Event>, cancel:CancellationToken, save_terminal: bool, mut controls: TurnControls) -> Result<()> {
         self.effective_route = None;
+        self.clear_prompt_cache();
         let python_memory = self.python_memory.take();
         let mut options = options;
         if options.session_id.is_empty() {
@@ -591,13 +603,6 @@ impl Session {
             let routing = self.settings.provider_routing.clone().unwrap_or_default();
             let mut options = options;
             options.openrouter_provider = routing.openrouter_provider_json(&original.model);
-            let machine_paced = self.scheduled || self.child;
-            // Only adaptive chats need history. A missing or damaged ledger starts at five minutes.
-            let earlier = match (self.settings.prompt_cache_ttl.as_str(), machine_paced) {
-                ("auto", false) => usage::summary(&self.directory).unwrap_or_default(),
-                _ => usage::Summary::default(),
-            };
-            options.cache_tier = prompt_cache::Tier::from_summary(&self.settings.prompt_cache_ttl, machine_paced, &earlier, chrono::Utc::now().timestamp_millis());
             let skipped = self.history.summary.as_ref().map_or(0, |s| s.through).min(self.history.turns.len());
             let history_has_images = self.history.turns[skipped..].iter().any(|turn| {
                 turn.attachments.iter().any(|a| a.media_type.starts_with("image/"))
@@ -1176,7 +1181,11 @@ impl Session {
                 let checkpoint_required = compaction.requires_checkpoint(retried);
                 let mut streamed = false;
                 hosted_effects::check()?;
-                self.effective_route = Some(inference::effective_identity(&provider));
+                let identity = inference::effective_identity(&provider);
+                if provider.cache_marks().is_some() {
+                    self.configure_cache_tier(&mut provider, &identity);
+                }
+                self.effective_route = Some(identity);
                 let reply = provider.stream_with_replay(request, advertised, continuation_route.as_deref(), checkpoint_required, |delta| {
                     streamed = true;
                     if let Some(Entry::Assistant { text, .. }) = self.history.turns[index].entries.last_mut() {
@@ -1291,7 +1300,14 @@ impl Session {
                     reply => break reply?,
                 }
             };
-            if let Some(usage) = output.usage { usage::record(&self.directory, self.effective_route.as_ref(), index, (usage, provider.cache_marks()), events)?; }
+            self.clear_prompt_cache();
+            if let Some(usage) = output.usage {
+                usage::record(&self.directory, self.effective_route.as_ref(), index, (usage, provider.cache_marks()), events)?;
+                if self.can_retain_prompt(controls, output.calls.is_empty()) {
+                    self.cache_clock = prompt_cache::Clock::capture(&provider, &self.settings,
+                        chrono::Utc::now().timestamp_millis(), index, usage, output.cache_body.filter(|_| self.optimization_plugin.is_some()));
+                }
+            }
             if output.rejected_reasoning && let Some(route) = continuation_route.as_deref() {
                 for entry in self.history.turns.iter_mut().flat_map(|turn| &mut turn.entries) {
                     if let Entry::Assistant { continuation, .. } = entry

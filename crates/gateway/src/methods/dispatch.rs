@@ -450,36 +450,33 @@ impl Shared {
                     .ok_or_else(|| RpcError::new(4004, "not_found", "There are no conversations"))?;
                 Ok(json!({"session_id":latest.id,"title":latest.title,"started_at":epoch(&latest.created_at),"source":"rust"}))
             }
+            "session.compress" if params["action"] == "keep_alive" => self.keep_cache_alive(params, peer).await,
             "session.compress" => self.compress_session(params, peer).await,
             "session.context.refresh" => self.refresh_session_context(params, peer).await,
             "session.usage" | "session.context_breakdown" => {
                 let session = self.resolve(params).await?;
                 let config = lock(&session.config).clone();
                 let model = &config.model;
-                let history = lock(&session.view).history.clone();
-                let summarized = history.active_summary().map_or(0, |summary| summary.through);
-                let summary = history.active_summary().map_or(0, |summary| tokens(summary.text.len()));
-                let (mut messages, mut results) = (0, 0);
-                for turn in &history.turns[summarized..] {
-                    messages += tokens(turn.prompt.len() + turn.context.len());
-                    for entry in &turn.entries {
-                        match entry {
-                            Entry::User { text } | Entry::Assistant { text, .. } => messages += tokens(text.len()),
-                            Entry::Tool { result, .. } => results += tokens(result.len()),
-                        }
-                    }
-                }
+                // Capture only counts while holding the view. Keep transcript payloads
+                // out of the async ledger read, especially for frequent cache polling.
+                let (summary, messages, results, calls, compressions) = {
+                    let view = lock(&session.view);
+                    cache_maintenance::counts(&view.history, method == "session.usage")
+                };
                 let definitions = tokens(serde_json::to_string(&tools::tool_specs()).unwrap_or_default().len());
                 let used = messages + results + summary + definitions;
                 let window = mercury_engine::endpoint_window(&config);
                 let percent = used * 100 / window.max(1);
                 if method == "session.usage" {
-                    // Each model response is saved as an assistant entry; a summary counts its compressions.
-                    let calls = history.turns.iter().flat_map(|turn| &turn.entries).filter(|entry| matches!(entry, Entry::Assistant { .. })).count();
-                    let compressions = history.active_summary().map_or(0, |summary| summary.compressions.max(1));
                     let dir = session.dir.clone();
                     let summary = blocking(move || mercury_engine::usage::summary(&dir)).await?;
                     let mut usage = usage_fields(model, &summary.total);
+                    usage["keep_alives"] = json!(summary.keep_alives);
+                    usage["prompt_cache"] = match session.engine.try_lock() {
+                        Ok(engine) => engine.prompt_cache_status(config.clone(),
+                            lock(&session.settings).generation_options.clone(), chrono::Utc::now().timestamp_millis()),
+                        Err(_) => json!({"state":"busy","eligible":false}),
+                    };
                     if let Some(tier) = summary.latest_mark {
                         usage["cache_ttl"] = json!(tier);
                     }
@@ -1459,6 +1456,7 @@ impl Shared {
 
     async fn refresh_session_context(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
         let session = self.attached(params, peer).await?;
+        let mut engine = session.engine.try_lock().map_err(|_| RpcError::new(4001, "session_busy", "Wait for the current response"))?;
         let _catalog_order = self.catalog_edits.lock().await;
         let _admissions = lock(&self.admissions);
         let summary = lock(&session.summary);
@@ -1468,6 +1466,7 @@ impl Shared {
         let view = lock(&session.view);
         require_idle_context(&view)?;
         let cleared = session.writer.clear_prompt_snapshots().map_err(RpcError::internal)?;
+        engine.clear_prompt_cache();
         Ok(json!({"status":"refresh_pending","session_id":summary.id,"cleared":cleared}))
     }
 

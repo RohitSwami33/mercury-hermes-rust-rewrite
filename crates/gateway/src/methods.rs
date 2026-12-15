@@ -1350,6 +1350,7 @@ fn unlink_profile_assets(dir: &Path, asset: &str) -> Result<usize> {
     Ok(removed)
 }
 
+mod cache_maintenance;
 mod btw;
 mod delegation;
 mod dispatch;

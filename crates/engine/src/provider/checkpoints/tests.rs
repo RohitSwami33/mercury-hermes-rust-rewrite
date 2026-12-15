@@ -234,6 +234,7 @@ async fn recording_server_replays_only_one_checkpoint_after_reopen_and_keeps_the
             },
             true,
             &scope,
+            false,
         )
         .await
         .unwrap();

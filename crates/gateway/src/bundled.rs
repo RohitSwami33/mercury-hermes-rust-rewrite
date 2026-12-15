@@ -18,12 +18,32 @@ const STOCK_MESSENGERS: &[messaging::StockAdapter] = &[
     mercury_whatsapp_plugin::CLOUD_ADAPTER,
 ];
 
+fn configure_optimization(config: &mut GatewayConfig) {
+    #[cfg(feature = "optimization")]
+    {
+        config.optimization_plugin = Some(mercury_gateway_core::OptimizationPlugin {
+            refresh: mercury_optimization_plugin::refresh,
+        });
+    }
+    #[cfg(not(feature = "optimization"))]
+    let _ = config;
+}
+
 fn configure_stock_plugins(config: &mut GatewayConfig) {
+    configure_optimization(config);
     config.stock_adapters.extend_from_slice(STOCK_MESSENGERS);
     config.teams_plugin = Some(stock_plugins::TeamsPlugin {
         load: mercury_teams_plugin::load,
         initialize: mercury_teams_plugin::initialize,
     });
+}
+
+#[test]
+fn stock_gateway_installs_the_optimization_policy_only_when_bundled() {
+    let mut config = GatewayConfig::new("fixture", Default::default());
+    assert!(config.optimization_plugin.is_none());
+    configure_stock_plugins(&mut config);
+    assert_eq!(config.optimization_plugin.is_some(), cfg!(feature = "optimization"));
 }
 
 impl Gateway {
@@ -46,6 +66,7 @@ impl GatewayHost {
     }
 
     pub async fn start_profile(&self, mut config: GatewayConfig) -> anyhow::Result<owner::OwnerConnection> {
+        configure_optimization(&mut config);
         config.stock_adapters.extend_from_slice(STOCK_MESSENGERS);
         self.0.start_profile(config).await
     }

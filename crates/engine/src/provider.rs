@@ -745,6 +745,7 @@ fn delta_reasoning<'a>(delta: &'a Delta, field: &str) -> Option<&'a str> {
 
 #[derive(Default)]
 struct OpenAiStream {
+    cache_refresh: bool,
     reasoning_content: Option<String>,
     reasoning_field: String,
     calls: BTreeMap<usize, ToolCall>,
@@ -827,6 +828,7 @@ impl OpenAiStream {
             Some("tool_calls") if !self.calls.is_empty() => {
                 valid_calls(self.calls.into_values().collect())
             }
+            Some("length") if self.cache_refresh => Ok(Vec::new()),
             Some("length") => {
                 bail!("Provider reached its output token limit; the response is incomplete")
             }
@@ -858,6 +860,7 @@ enum Block {
 
 #[derive(Default)]
 struct AnthropicStream {
+    cache_refresh: bool,
     blocks: BTreeMap<usize, (Block, bool)>,
     started: bool,
     stopped: bool,
@@ -1046,6 +1049,7 @@ impl AnthropicStream {
                 }
                 valid_calls(calls)
             }
+            Some("max_tokens") if self.cache_refresh => Ok(Vec::new()),
             Some("max_tokens") => {
                 bail!("Anthropic reached its output token limit; the response is incomplete")
             }
@@ -1601,7 +1605,7 @@ struct ActiveKeys {
 #[derive(Clone, Copy)]
 enum RequestFormat {
     Json { limit: usize },
-    Stream { keep_items: bool, timeout: Option<Duration>, checkpoint_required: bool },
+    Stream { keep_items: bool, timeout: Option<Duration>, cache_refresh: bool, checkpoint_required: bool },
 }
 
 enum ModelResponse {
@@ -2039,6 +2043,9 @@ impl Provider {
         if self.protocol == Protocol::OpenAi || keep_items {
             output.replay_route = Some(scope);
         }
+        if self.cache_marks().is_some() && self.renew.is_none() && self.fallback_credentials.is_none() {
+            output.cache_body = Some(body);
+        }
         Ok(output)
     }
 
@@ -2442,6 +2449,22 @@ impl Provider {
         Ok(response)
     }
 
+    /// A cache replay is a single metered, tool-free maintenance action.
+    /// Never automatically retry, emit text, run returned calls or change protocol.
+    pub(crate) async fn refresh_cache(&self, body: &mut Value) -> Result<ProviderOutput> {
+        ensure!(self.cache_marks().is_some() && body["max_tokens"] == 1, "Invalid cache refresh");
+        let format = RequestFormat::Stream {
+            keep_items: false, timeout: Some(Duration::from_secs(20)), cache_refresh: true, checkpoint_required: false,
+        };
+        let (response, _) = self.model_request(&self.endpoint, body, None, format, |_| Ok(())).await?;
+        let ModelResponse::Stream(output) = response else { unreachable!("expected model event stream") };
+        Ok(output)
+    }
+
+    pub(crate) fn set_cache_tier(&mut self, tier: crate::prompt_cache::Tier) {
+        self.options.cache_tier = tier;
+    }
+
     async fn request_stream(
         &self,
         body: &mut Value,
@@ -2452,7 +2475,7 @@ impl Provider {
         emit: impl FnMut(&str) -> Result<()>,
     ) -> Result<(ProviderOutput, String)> {
         let (response, scope) = self.model_request(
-            &self.endpoint, body, replay, RequestFormat::Stream { keep_items, timeout, checkpoint_required }, emit,
+            &self.endpoint, body, replay, RequestFormat::Stream { keep_items, timeout, cache_refresh: false, checkpoint_required }, emit,
         ).await?;
         let ModelResponse::Stream(output) = response else { unreachable!("expected model event stream") };
         Ok((output, scope))
@@ -2515,8 +2538,10 @@ impl Provider {
                 let response = Self::send_request(request, !credential.key.trim().is_empty(), self.config.kind).await?;
                 match format {
                     RequestFormat::Json { limit } => Ok(ModelResponse::Json(Self::read_json(response, limit).await?)),
-                    RequestFormat::Stream { keep_items, .. } => {
-                        let mut output = self.read_stream_with_items(response, &mut emit, keep_items, &scope).await?;
+                    RequestFormat::Stream { keep_items, cache_refresh, .. } => {
+                        let mut output = self.read_stream_with_items(
+                            response, &mut emit, keep_items, &scope, cache_refresh,
+                        ).await?;
                         output.rejected_reasoning = rejected_reasoning;
                         if compact.is_none() {
                             output.response_items.retain(|item| item["type"] != "compaction");
@@ -2538,7 +2563,7 @@ impl Provider {
                 attempt.check_rejection(&failure)?;
             }
             failure.cooldown_route = Some(cooldown_route);
-            if !failure.committed {
+            if !failure.committed && !matches!(format, RequestFormat::Stream { cache_refresh: true, .. }) {
                 match credential.recover_rejected(&failure).await {
                     Ok(true) => continue,
                     Err(error) => failure.message.push_str(&format!(" (Could not renew the sign-in: {error:#})")),
@@ -2601,6 +2626,7 @@ impl Provider {
         emit: &mut impl FnMut(&str) -> Result<()>,
         keep_items: bool,
         scope: &str,
+        cache_refresh: bool,
     ) -> Result<ProviderOutput> {
         let content_type = response
             .headers()
@@ -2628,11 +2654,14 @@ impl Provider {
             Ok(chunk)
         });
         let mut events = bytes.eventsource();
+        // Only a metered one-token refresh expects truncation. Ordinary turns
+        // must still reject incomplete answers, including ones with usage.
         let mut openai = OpenAiStream {
+            cache_refresh,
             reasoning_field: self.options.reasoning_field.clone().unwrap_or_default(),
             ..OpenAiStream::default()
         };
-        let mut anthropic = AnthropicStream::default();
+        let mut anthropic = AnthropicStream { cache_refresh, ..Default::default() };
         let mut responses = ResponsesStream {
             keep_items,
             aliases: self.aliases_reserved_tools(),
@@ -2684,10 +2713,15 @@ impl Provider {
                 Protocol::OpenAi => openai.finish(),
                 Protocol::Anthropic => anthropic.finish(),
                 Protocol::Responses => responses.finish(),
-            }?;
+            };
+            // Preserve the bill even when a maintenance response ends in failure.
+            let (calls, maintenance_error) = match (calls, cache_refresh, usage) {
+                (Err(error), true, Some(_)) => (Vec::new(), Some(error)),
+                (result, _, _) => (result?, None),
+            };
             Ok(ProviderOutput {
-                usage, calls, reasoning_summary, response_items, continuation,
-                rejected_reasoning: false, replay_route: None,
+                usage, calls, maintenance_error, reasoning_summary, response_items, continuation,
+                rejected_reasoning: false, replay_route: None, cache_body: None,
             })
         }.await;
         result.map_err(|error: anyhow::Error| {
@@ -2830,6 +2864,8 @@ pub(crate) struct ProviderOutput {
     response_items: Vec<Value>,
     pub rejected_reasoning: bool,
     pub replay_route: Option<String>,
+    pub cache_body: Option<Value>,
+    pub maintenance_error: Option<anyhow::Error>,
 }
 
 impl ResponsesStream {
