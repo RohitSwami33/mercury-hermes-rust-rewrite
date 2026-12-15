@@ -172,6 +172,8 @@ The mounted listener selects the profile. Each request uses the existing full-pr
 
 ### Named MCP servers
 
+Choose a server name without `__` or a trailing underscore. Mercury reserves `__` to separate the server name from each tool name. Pass `config.tools` when adding a named server to limit its tools independently of other entries at the same URL. The default `mcp` server and entries without an explicit filter continue to use the URL policy. Removing a server invalidates its pending sign-ins, even if you add the same name and URL again.
+
 The private local gateway client can add, remove, and update a named HTTP MCP server with `mcp.servers.add`, `mcp.servers.remove`, and `mcp.servers.set_api_key`. Use `mcp.servers.list` to inspect the configuration and `mcp.servers.test` to verify the saved connection.
 
 Use `mcp.servers.oauth.start` with the client's loopback callback URL, open the returned authorization URL, then relay the code and state with `mcp.servers.oauth.callback`. Use `mcp.servers.oauth.poll` to check the result or `mcp.servers.oauth.cancel` to abandon a pending login. The gateway stores the access token as the server's sealed credential after a successful exchange. Pending logins expire after 15 minutes and must be restarted after a gateway restart. Sign in again to replace an expired access token.
