@@ -4,6 +4,7 @@ use super::*;
 
 impl State {
     pub(crate) fn cancel_input(&mut self) {
+        self.devices.active_input = None;
         self.wake_listening = false;
         self.epoch = self.epoch.wrapping_add(1);
         self.recording = false;
@@ -85,6 +86,6 @@ pub(super) fn check_recognizer(on_device: bool, available: bool) -> Result<(), S
 pub(super) fn check_stream(epoch: u64) -> Task<Message> {
     Task::perform(
         async { tokio::time::sleep(Duration::from_secs(2)).await },
-        move |_| Message::Voice(Action::CheckWakeStream(epoch)),
+        move |_| Message::Voice(Action::CheckInputStream(epoch)),
     )
 }

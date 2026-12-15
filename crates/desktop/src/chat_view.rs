@@ -2,6 +2,7 @@ use crate::i18n::tr;
 use super::*;
 use serde_json::{Value, json};
 
+pub(super) mod approval_mode;
 pub(super) mod listing;
 pub(super) mod machines;
 #[cfg(test)]
@@ -57,6 +58,7 @@ fn has_workspace(path: &str) -> bool {
 #[derive(Default)]
 pub(super) struct View {
     connection: Option<Arc<remote::Connection>>,
+    approval: approval_mode::State,
     listing_revision: u64,
     sid: Option<String>,
     pub detach: Option<CancellationToken>,
@@ -113,6 +115,10 @@ impl Drop for View {
     }
 }
 impl View {
+    fn mark_unready(&mut self) {
+        self.ready = false;
+        self.approval = Default::default();
+    }
     pub fn is_remote(&self) -> bool { matches!(self.connection.as_ref().map(|c| &c.route), Some(remote::Route::Remote { .. })) }
     pub fn route_key(&self) -> Option<String> { self.connection.as_ref()?.route.view_key() }
     pub(super) fn connection(&self) -> Option<Arc<remote::Connection>> { self.connection.clone() }
@@ -149,6 +155,7 @@ impl Mercury {
     pub(super) fn disconnect_gateway(&mut self, route: &remote::Route) -> Result<(), String> {
         if self.chat.connection.as_ref().is_some_and(|connection| &connection.route == route) {
             self.save_draft()?;
+            self.voice.stop_all();
             self.bots.clear_remote();
             self.chat = View::default(); self.run_id = self.run_id.wrapping_add(1);
             self.current = None; self.session = None; self.sessions.clear(); self.tabs = tabs::State::default();
@@ -170,11 +177,12 @@ impl Mercury {
         if scope.as_ref().is_some_and(|id| !self.chat.remote_projects.iter().any(|(known, _)| known == id)) { return Task::none(); }
         if self.running { self.note(tr("Wait for the current turn before changing scope.")); return Task::none(); }
         if let Err(error) = self.save_draft() { self.error(error); return Task::none(); }
+        self.voice.stop_all();
         if let Some(detach) = self.chat.detach.take() { detach.cancel(); }
         self.run_id = self.run_id.wrapping_add(1);
         self.bots.roster = false;
         self.chat.held = Default::default();
-        self.chat.scope = scope; self.chat.roster_audience = None; self.chat.sid = None; self.chat.ready = false; self.chat.draft_loaded = false;
+        self.chat.scope = scope; self.chat.roster_audience = None; self.chat.sid = None; self.chat.mark_unready(); self.chat.draft_loaded = false;
         self.chat.creating = false; self.chat.create_params = None; self.chat.pending = None; self.chat.pending_plugin = None;
         self.chat.pending_queue.clear(); self.chat.submitting=false; self.chat.generation=0; self.chat.terminal_status=None; self.chat.pause=Default::default(); self.chat.quick_prompt=None;
         self.current = None; self.session = None; self.sessions.clear(); self.tabs = tabs::State::default(); self.fresh_draft = false;
@@ -284,7 +292,7 @@ impl Mercury {
             detach.cancel();
         }
         self.chat.connection = None;
-        self.chat.ready = false;
+        self.chat.mark_unready();
     }
     pub fn refresh_gateway_chat(&mut self) -> Task<Message> {
         let (Some(conn), Some(sid)) = (self.chat.connection.clone(), self.chat.sid.clone()) else {
@@ -297,7 +305,7 @@ impl Mercury {
             detach.cancel();
         }
         self.run_id = self.run_id.wrapping_add(1);
-        self.chat.ready = false;
+        self.chat.mark_unready();
         self.chat.held.applying = false;
         let detach = CancellationToken::new();
         self.chat.detach = Some(detach.clone());
@@ -334,6 +342,7 @@ impl Mercury {
         self.run_id = self.run_id.wrapping_add(1);
         self.message_menu = None;
         self.composer_menu = false;
+        self.voice.stop_all();
         self.current = None;
         self.session = None;
         self.sessions.clear(); self.tabs = tabs::State::default();
@@ -413,7 +422,7 @@ impl Mercury {
         let conn = self.pooled_gateway(root, route);
         if self.chat.pending_plugin.as_ref().is_some_and(|pending|!Arc::ptr_eq(&pending.connection,&conn)){self.chat.pending_plugin=None;}
         self.chat.connection = Some(conn.clone());
-        self.chat.ready = false;
+        self.chat.mark_unready();
         self.chat.draft_loaded = false;
         Ok(conn)
     }
@@ -541,7 +550,7 @@ impl Mercury {
         }
         self.run_id = self.run_id.wrapping_add(1);
         if let Some(pending)=self.chat.pending_plugin.as_mut(){pending.epoch=self.run_id;}
-        self.chat.ready = false;
+        self.chat.mark_unready();
         self.chat.draft_loaded = false;
         self.chat.generation = 0;
         self.chat.held = Default::default();
@@ -623,7 +632,7 @@ impl Mercury {
         self.run_id = self.run_id.wrapping_add(1);
         self.chat.held = Default::default();
         self.chat.scope = None; self.chat.roster_audience = summary.roster_audience.clone();
-        self.chat.sid = None; self.chat.ready = false; self.chat.draft_loaded = false;
+        self.chat.sid = None; self.chat.mark_unready(); self.chat.draft_loaded = false;
         self.chat.creating = false; self.chat.create_params = None; self.chat.pending = None; self.chat.pending_plugin = None;
         self.chat.pending_queue.clear(); self.chat.submitting=false; self.chat.generation=0; self.chat.terminal_status=None; self.chat.pause=Default::default(); self.chat.quick_prompt=None;
         self.current = None; self.session = None; self.tabs = tabs::State::default(); self.history = History::default();
@@ -636,7 +645,7 @@ impl Mercury {
         if let Some(detach)=self.chat.detach.take(){detach.cancel();}
         self.run_id=self.run_id.wrapping_add(1); self.bots.roster=false;
         self.chat.held = Default::default();
-        self.chat.roster_audience=None; self.chat.scope=None; self.chat.sid=None; self.chat.ready=false; self.chat.draft_loaded=false;
+        self.chat.roster_audience=None; self.chat.scope=None; self.chat.sid=None; self.chat.mark_unready(); self.chat.draft_loaded=false;
         self.chat.pending=None; self.chat.pending_plugin=None; self.chat.creating=false; self.chat.create_params=None;
         self.chat.pending_queue.clear();self.chat.submitting=false;self.chat.generation=0;self.chat.terminal_status=None; self.chat.pause=Default::default();self.chat.quick_prompt=None;self.fresh_draft=false;
         self.current=None;self.session=None;self.sessions.clear();self.tabs=tabs::State::default();self.history=History::default();
@@ -969,6 +978,7 @@ impl Mercury {
                 }
                 let signed_out = matches!(update, Update::SignedOut);
                 let withdrawn = matches!(update, Update::AccessWithdrawn | Update::SignedOut);
+                self.voice.stop_all();
                 let draft_error = if withdrawn { None } else { self.save_draft().err() };
                 if withdrawn && let Some(route) = self.chat.connection.as_ref().map(|c| c.route.clone()) {
                     if let Some(connection) = self.gateway_pool.remove(&route) { connection.close(); }
@@ -982,7 +992,7 @@ impl Mercury {
                 if let Some(detach) = self.chat.detach.take() { detach.cancel(); }
                 self.run_id = self.run_id.wrapping_add(1);
                 self.chat.held = Default::default();
-                self.chat.sid = None; self.chat.ready = false; self.chat.draft_loaded = false;
+                self.chat.sid = None; self.chat.mark_unready(); self.chat.draft_loaded = false;
                 self.chat.creating = false; self.chat.create_params = None; self.chat.pending = None; self.chat.pending_plugin = None;
                 self.chat.pending_queue.clear(); self.chat.submitting=false; self.chat.generation=0; self.chat.terminal_status=None; self.chat.pause=Default::default(); self.chat.quick_prompt=None;
                 self.chat.scope = None; self.chat.roster_audience = None; self.chat.scopes_available = false; self.chat.audience_available = false; self.chat.remote_projects.clear();
@@ -1202,10 +1212,12 @@ impl Mercury {
                 let mut history = match remote::history(&snapshot) {
                     Ok(h) => h,
                     Err(e) => {
+                        self.chat.approval = Default::default();
                         self.error(e);
                         return Task::none();
                     }
                 };
+                self.chat.approval.snapshot(self.chat.sid.as_deref(), &snapshot);
                 self.chat.ready = true;
                 if keep_typed && let Err(error) = self.save_draft() { self.error(error); }
                 if !was_ready { self.list_gateway_chats(); }
@@ -1390,7 +1402,7 @@ impl Mercury {
                     if let Some(current) = &mut self.current { current.title = "New chat".into(); }
                     self.chat.draft_loaded = false;
                 }
-                self.chat.ready = false;
+                self.chat.mark_unready();
                 self.error(e);
             }
             Update::Renamed(result) => {

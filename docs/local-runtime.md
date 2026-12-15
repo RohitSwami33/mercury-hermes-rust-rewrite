@@ -17,6 +17,7 @@ Run the app using [the platform instructions](../README.md#build-from-source). T
 | Active account and model | Choose an account in **Settings → Providers → Accounts** and the model in the chat picker. For a headless owner, the [gateway startup reference](../crates/gateway/README.md#run) documents `MERCURY_BASE_URL`, `MERCURY_MODEL`, `MERCURY_API_KEY`, and `--token-file`. |
 | Profile root | Gateway `--data-dir` selects a catalog. `MERCURY_DATA_DIR` overrides [the default data directory](../crates/engine/src/history.rs) for a test process. Share neither the gateway token nor account keys in a bug report. |
 | Local chat data | [Storage and concurrency](../crates/library/README.md#storage-and-concurrency) shows `mercury.db`, session attachments and draft files, and how older JSON files migrate. |
+| Local chat storage | Open **Settings → Backup** and choose **Measure**. The size breakdown covers this profile on this device. Use **Refresh** after a large import. The report includes the size of staged web uploads eligible for cleanup on the next web upload. Measuring never deletes files. |
 | Backups | The desktop [backup screen](../crates/desktop/src/backup.rs) previews native backups before restoring them through [the library](../crates/library/src/native_backup.rs). A restored chat keeps each message's original send time, including across a later backup and restore. |
 
 ## Upgrade an existing installation
@@ -109,6 +110,10 @@ $mercury = Join-Path $env:LOCALAPPDATA 'Programs\Mercury\Mercury.exe'
 ```
 
 Use the actual installation path if you installed elsewhere. Without `--data-dir`, the commands target the default local profile. For a named profile or custom data directory, add `--data-dir $profile` before the pipe in both commands. Use the directory shown under **Settings → Gateways → Local** as the value of `$profile`. The drain command gives running work time to settle and prints confirmation when the gateway has released the profile.
+
+### Restore terminal commands on Windows
+
+Mercury uses Git for Windows Bash. If a gateway outlives the desktop and lacks the Program Files environment variables, it also checks absolute Git installation `cmd` and `bin` entries on `PATH`, then the standard Git folders on the system drive. A custom installation on `PATH` needs both `cmd\git.exe` and `bin\bash.exe`. Restart the gateway after changing its environment.
 
 ## Recover a chat without resending
 

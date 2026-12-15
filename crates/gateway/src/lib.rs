@@ -57,6 +57,7 @@ mod session_loop;
 mod catalog;
 mod drain;
 mod host;
+mod shutdown_bound;
 mod readiness;
 mod status_report;
 pub use status_report::capture_report_environment;
@@ -64,6 +65,10 @@ mod socket_events;
 mod turn_control;
 use authority::{Authority, Receipt};
 pub use host::GatewayHost;
+use shutdown_bound::{
+    SHUTDOWN_PHASE_TIMEOUT, ShutdownFuture, await_profile_released, await_shutdown_group,
+    await_shutdown_phase, await_shutdown_task,
+};
 mod telegram_host;
 use mercury_engine::{
     Attachment, ConversationWriter,
@@ -363,24 +368,78 @@ impl RunningGateway {
         self.shared.messaging.restore_route(route).await
     }
     /// Stop the gateway immediately and wait for its profile lock to be released.
+    /// Fails when the profile was not released within the phase bound, so a
+    /// caller never reads success while other clones still hold the lock.
     pub async fn shutdown(mut self) -> Result<()> {
         self.shared.stop_now();
-        if let Some(task) = self.scheduler_task.take() {
-            let _ = task.await;
+        if let Some(mut task) = self.scheduler_task.take() {
+            if let Err(error) = await_shutdown_task(
+                "scheduler",
+                "Scheduler task stopped unexpectedly",
+                &mut task,
+            )
+            .await
+            {
+                eprintln!("gateway shutdown phase scheduler task failed: {error:#}");
+            }
         }
         let listener_result = match self.task.take() {
-            Some(task) => task.await.context("Gateway task stopped unexpectedly").and_then(|result| result),
+            Some(mut task) => {
+                match await_shutdown_task(
+                    "listener",
+                    "Gateway task stopped unexpectedly",
+                    &mut task,
+                )
+                .await
+                {
+                    Ok(Some(result)) => result,
+                    Ok(None) => Ok(()),
+                    Err(error) => Err(error),
+                }
+            }
             None => Ok(()),
         };
+        // On timeout the services task is aborted (see `stop_turns`):
+        // futures drop at their await points, so processes a turn
+        // itself spawned (shell capture, cron scripts) are killed on
+        // drop. Plugin workers and MCP stdio servers are runtime-owned:
+        // they survive a turn abort and die at plugins close or
+        // process exit. Effects a turn already performed outside the
+        // process are not undone.
         let services_result = match self.services_task.take() {
-            Some(task) => task.await.context("Profile services stopped unexpectedly"),
+            Some(mut task) => {
+                match await_shutdown_task(
+                    "services",
+                    "Profile services stopped unexpectedly",
+                    &mut task,
+                )
+                .await
+                {
+                    Ok(_) => Ok(()),
+                    Err(error) => Err(error),
+                }
+            }
             None => Ok(()),
         };
         // Closing HTTP connections can still hold the router state after the listener finishes.
         let profile_released = self.profile_released.clone();
+        let shared_weak = Arc::downgrade(&self.shared);
         drop(self);
-        profile_released.cancelled().await;
-        listener_result.and(services_result)
+        let released = await_profile_released(&profile_released, || {
+            shared_weak
+                .upgrade()
+                .map_or(0, |shared| Arc::strong_count(&shared).saturating_sub(1))
+        })
+        .await;
+        let result = listener_result.and(services_result);
+        match result {
+            Err(error) => Err(error),
+            Ok(()) if released => Ok(()),
+            Ok(()) => Err(anyhow::anyhow!(
+                "gateway profile was not released within {SHUTDOWN_PHASE_TIMEOUT:?}; \
+                 other Shared clones still hold the profile lock"
+            )),
+        }
     }
 }
 
@@ -554,7 +613,7 @@ impl Gateway {
             other_plugin_profiles: Mutex::new(HashMap::new()),
             python_memory: python_memory::PythonSlot::default(),
             profile_name,
-            memory_task: Mutex::new(None),
+            memory_task: StdMutex::new(None),
             library,
             provider,
             token: config.token,
@@ -592,7 +651,7 @@ impl Gateway {
         });
         let restored: Result<()> = async {
             shared.recover_queued().await?;
-            shared.start_python_memory().await;
+            shared.start_python_memory();
             webhooks::recover(&shared).await?;
             shared.telegram.restore(Some(Arc::downgrade(&shared)));
             for adapter in config.adapters {
@@ -604,9 +663,21 @@ impl Gateway {
             // Restoration can already have started workers which own the profile lock.
             shared.stop_now();
             shared.stop_services().await;
+            let shared_weak = Arc::downgrade(&shared);
             drop(shared);
-            profile_released.cancelled().await;
-            return Err(error);
+            let released = await_profile_released(&profile_released, || {
+                shared_weak
+                    .upgrade()
+                    .map_or(0, |shared| Arc::strong_count(&shared).saturating_sub(1))
+            })
+            .await;
+            return if released {
+                Err(error)
+            } else {
+                Err(error.context(
+                    "gateway profile was not released during startup-failure cleanup",
+                ))
+            };
         }
         let scheduler_task = scheduler::start(shared.clone(), scheduler_store);
         shared.skill_curator.note_activity();
@@ -614,7 +685,7 @@ impl Gateway {
         plugin_updates::start(shared.clone());
         if stock_plugins::has_memory_plugin() {
             let owner = shared.clone();
-            *shared.memory_task.lock().await = Some(tokio::spawn(owner.run_memory_capture()));
+            *lock(&shared.memory_task) = Some(tokio::spawn(owner.run_memory_capture()));
             shared.selected_memory().await;
             shared.memory.wake.notify_one();
         }
@@ -623,7 +694,6 @@ impl Gateway {
         let services = shared.clone();
         let services_task = tokio::spawn(async move {
             services.shutdown.cancelled().await;
-            services.stop_turns().await;
             services.stop_services().await;
         });
         Ok((RunningGateway {
@@ -769,7 +839,7 @@ struct Shared {
     plugins: Arc<mercury_engine::plugins::PluginRuntime>,
     other_plugin_profiles: Mutex<HashMap<PathBuf, Arc<mercury_engine::plugins::PluginRuntime>>>,
     python_memory: python_memory::PythonSlot,
-    memory_task: Mutex<Option<JoinHandle<()>>>,
+    memory_task: StdMutex<Option<JoinHandle<()>>>,
     library: Library,
     provider: Arc<StdMutex<provider::ProviderState>>,
     token: String,
@@ -1049,6 +1119,14 @@ fn with_approval_mode(mut info: Value, view: &View, configured: &str) -> Value {
     info
 }
 
+// This hint is specific to the requesting socket. Never put it in a shared
+// replay event. A bot's effective policy may come from a different profile.
+fn approval_hint(info: &mut Value, peer: &Peer, summary: &SessionSummary, settings: &Settings) {
+    info["approval_mode_editable"] = json!(peer.canonical && peer.local_native
+        && peer.member.is_none() && !peer.scoped() && peer.peer_route().is_none()
+        && summary.roster_audience.is_none() && operator_conversation(summary, settings));
+}
+
 struct View {
     /// Identifies this in-memory event buffer, rather than the gateway process.
     /// Reopening an evicted conversation starts a new sequence space.
@@ -1246,17 +1324,35 @@ impl Shared {
 
     async fn stop_services(&self) {
         self.shutdown.cancel();
-        self.webhook_coalescer.lock().await.abort_all();
-        self.telegram.shutdown().await;
-        self.messaging.shutdown().await;
+        self.stop_turns().await;
+        let _ = await_shutdown_phase("webhook_coalescer", async {
+            self.webhook_coalescer.lock().await.abort_all();
+        })
+        .await;
+        let _ = await_shutdown_phase("telegram", self.telegram.shutdown()).await;
+        let _ = await_shutdown_phase("messaging", self.messaging.shutdown()).await;
         self.stop_turns().await;
         self.gateway_tasks.close();
-        self.gateway_tasks.wait().await;
+        let _ = await_shutdown_phase("gateway_tasks", self.gateway_tasks.wait()).await;
         self.admitted_operations.close();
-        self.admitted_operations.wait().await;
+        let _ = await_shutdown_phase("admitted_operations", self.admitted_operations.wait()).await;
     }
 
     async fn stop_turns(&self) {
+        use futures_util::stream::{FuturesUnordered, StreamExt};
+        use tokio_util::task::AbortOnDropHandle;
+
+        // Own every worker before waiting for sessions. Memory workers also
+        // hold Shared, so detaching either one would keep the profile locked.
+        // Share one deadline and leave two seconds for service cleanup.
+        let worker_budget = SHUTDOWN_PHASE_TIMEOUT - Duration::from_secs(2);
+        let deadline = tokio::time::Instant::now() + worker_budget;
+        let mut tasks: FuturesUnordered<_> = std::mem::take(&mut *lock(&self.turns))
+            .into_iter()
+            .chain(lock(&self.memory_task).take())
+            .chain(lock(&self.python_memory.task).take())
+            .map(AbortOnDropHandle::new)
+            .collect();
         let mut delegations = Vec::new();
         for session in self.sessions.lock().await.values() {
             if let Some(cancel) = &lock(&session.view).cancel {
@@ -1268,24 +1364,61 @@ impl Shared {
             session.delegations.interrupt_all();
             delegations.push(session.delegations.clone());
         }
-        let tasks = std::mem::take(&mut *lock(&self.turns));
-        for task in tasks {
-            let _ = task.await;
+        // Consume each completion once. Dropping the remaining handles on
+        // timeout or supervisor cancellation aborts every unfinished worker.
+        loop {
+            match tokio::time::timeout_at(deadline, tasks.next()).await {
+                Ok(Some(Ok(()))) => {}
+                Ok(Some(Err(error))) => eprintln!("gateway shutdown turn or memory worker failed: {error}"),
+                Ok(None) => break,
+                Err(_) => {
+                    eprintln!("gateway shutdown timed out; aborting unfinished turn and memory workers");
+                    break;
+                }
+            }
         }
-        for controls in delegations {
-            controls.wait_idle().await;
-        }
-        if let Some(task) = self.memory_task.lock().await.take() {
-            let _ = task.await;
-        }
-        self.stop_python_memory().await;
-        let _ = self.plugins.close().await;
+        drop(tasks);
+        let delegation_items: Vec<(String, ShutdownFuture)> = delegations
+            .into_iter()
+            .enumerate()
+            .map(|(index, controls)| {
+                (
+                    format!("delegations[{index}]"),
+                    Box::pin(async move {
+                        controls.wait_idle().await;
+                    }) as ShutdownFuture,
+                )
+            })
+            .collect();
+        let _ = await_shutdown_group(
+            "delegations",
+            SHUTDOWN_PHASE_TIMEOUT,
+            delegation_items,
+        )
+        .await;
+        self.close_python_memory_sessions().await;
+        let _ = await_shutdown_phase("plugins", self.plugins.close()).await;
         // A concurrent bot deletion can still find each profile's workers
         // here until their exits have been confirmed.
         let profiles: Vec<_> = self.other_plugin_profiles.lock().await.values().cloned().collect();
-        for runtime in profiles {
-            let _ = runtime.close().await;
-        }
+        let profile_items: Vec<(String, ShutdownFuture)> = profiles
+            .into_iter()
+            .enumerate()
+            .map(|(index, runtime)| {
+                (
+                    format!("other_plugin_profiles[{index}]"),
+                    Box::pin(async move {
+                        let _ = runtime.close().await;
+                    }) as ShutdownFuture,
+                )
+            })
+            .collect();
+        let _ = await_shutdown_group(
+            "other_plugin_profiles",
+            SHUTDOWN_PHASE_TIMEOUT,
+            profile_items,
+        )
+        .await;
     }
 
     /// Stop plugins of bots that were deleted, so their folders can be removed, and disabled ones.
@@ -1635,12 +1768,19 @@ impl Shared {
     }
 
     fn info(&self, session: &LiveSession) -> Value {
+        self.info_for(session, None)
+    }
+
+    fn info_for(&self, session: &LiveSession, peer: Option<&Peer>) -> Value {
         let configured_approval_mode = session.configured_approval_mode();
         let summary = lock(&session.summary);
         let settings = lock(&session.settings);
         let config = lock(&session.config);
         let view = lock(&session.view);
-        let info = self.session_info(&summary, &settings, &config, &view);
+        let mut info = self.session_info(&summary, &settings, &config, &view);
+        if let Some(peer) = peer {
+            approval_hint(&mut info, peer, &summary, &settings);
+        }
         with_approval_mode(info, &view, &configured_approval_mode)
     }
 
@@ -1698,7 +1838,8 @@ impl Shared {
         config: &Config,
         view: &View,
     ) -> Value {
-        let info = self.session_info(summary, settings, config, view);
+        let mut info = self.session_info(summary, settings, config, view);
+        approval_hint(&mut info, peer, summary, settings);
         let info = with_approval_mode(info, view, configured_approval_mode);
         let id = summary.id.clone();
         let messages = transcript(&id, &view.history, Some(&view.authority));
@@ -1903,7 +2044,7 @@ impl Shared {
             }
             "session.info" => {
                 let session = self.resolve(params).await?;
-                Ok(self.info(&session))
+                Ok(self.info_for(&session, Some(peer)))
             }
             "session.status" => {
                 let session = self.resolve(params).await?;
