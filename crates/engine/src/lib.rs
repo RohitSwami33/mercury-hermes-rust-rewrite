@@ -35,6 +35,7 @@ mod plugin_inference;
 mod plugin_worker;
 mod plugin_hooks;
 pub mod connector;
+pub mod mcp_store;
 pub mod skill_catalog;
 pub mod managed_skills;
 mod managed_skill_tool;
