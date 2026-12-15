@@ -105,6 +105,8 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "catalog.archive_inactive" => on(BulkSessions, &["archive_session"]),
         "session.prune" => on(BulkSessions, &["delete_session"]),
         "session.archive" => on(Session, &["archive_session"]),
+        "terminal.resize" if params["cols"].is_null() => on(Session, &["view_session"]),
+        "terminal.resize" => on(Session, &["control_session"]),
         "catalog.session.delete" | "session.delete" => on(Session, &["delete_session"]),
         "session.compress" => on(Session, &["compress_session"]),
         "session.rewind.preview" => on(UnscopedProfile, &[]),
@@ -230,6 +232,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
             None | Some(Value::Null) => on(Routine, &["view_routines"]),
             Some(action) => match action.as_str() {
                 Some("list") => on(Routine, &["view_routines"]),
+                Some("activate_import") => on(Routine, &["resume_routine", "view_routines"]),
                 Some("add" | "create") => on(Routine, &["create_routine", "view_routines"]),
                 Some("pause") => on(Routine, &["pause_routine", "view_routines"]),
                 Some("resume") => on(Routine, &["resume_routine", "view_routines"]),

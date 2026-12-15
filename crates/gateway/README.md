@@ -123,7 +123,7 @@ For legacy JSON-RPC clients, open `/api/ws?ticket=<fresh ticket>` without `nativ
 
 Stock Hermes Desktop reads the connected Mercury profile's provider readiness through authenticated legacy calls to `setup.status` and `setup.runtime_check` before opening its first chat. The `onboarding.state` probe is available to unscoped profile clients and reports that the stock onboarding run is inactive. Configure a model provider in Mercury before attaching Desktop.
 
-The first frame has method `event`, type `gateway.ready`, a replay epoch, heartbeat support and a `session_authority` flag for the connection. `runtime.describe` reports the profile, instance, authority epoch, supported creation parameters and runtime capabilities, including `rust-engine-subset-v1`. `rpc.discover` lists registered methods. Calls enforce their own transport, session attachment and private owner requirements. `gateway.ping` responds throughout a running turn, including approval waits.
+The first frame has method `event`, type `gateway.ready`, a replay epoch, heartbeat support and a `session_authority` flag for the connection. When `provider.set` changes this profile's provider record (its kind, endpoint, credential or route), every socket on the profile receives `model_catalog.changed` with an empty payload, and a client that shows a model list re-reads it; the payload names nothing a client must trust. Writing the record the gateway already holds, or only moving the selected model, is not announced. `gateway.ready` keeps advertising `change_events: false` because Mercury does not broadcast the pet, cron and session change set that flag promises, so a client keeps its own polling backstop. `runtime.describe` reports the profile, instance, authority epoch, supported creation parameters and runtime capabilities, including `rust-engine-subset-v1`. `rpc.discover` lists registered methods. Calls enforce their own transport, session attachment and private owner requirements. `gateway.ping` responds throughout a running turn, including approval waits.
 
 Private local discovery advertises `session-authority-v1` for the running owner. Identify, profile resolution, ticket minting and `runtime.describe` share the same profile, instance and persistent authority epoch. The epoch advances on owner restart. The private control socket mints interactive WebSocket tickets scoped to its profile.
 
@@ -306,6 +306,7 @@ Issue a hosted lease ticket with `OwnerConnection::mint_hosted_room`. Use `peer.
 | `spawn_tree.list`, `spawn_tree.load`, `spawn_tree.save` | Persist and read subagent spawn-tree snapshots. `spawn_tree.save` takes a nonempty `subagents` array plus optional `session_id`, `started_at`, `finished_at`, and `label`, and writes one uniquely named snapshot file. `spawn_tree.list` takes optional `session_id`, `cross_session`, and `limit`. `spawn_tree.load` takes a snapshot `path`. Members only ever list or load snapshots of sessions they may view; saves require the private local client. |
 | `cron.submit`, `cron.status`, `cron.cancel`, `cron.recover` | Native cron admission doors. `cron.submit` with `job_id` and a `request_id` (1 to 200 bytes) admits one firing idempotently and waits for the scheduler to bind it (retry with the same `request_id` after a bind timeout); an optional `extra_prompt` (string or `null`) is appended to that firing's frozen prompt only, never to the job definition, and a retry under the same identity returns the original admission with the first extra prompt. Without `request_id`, draft fields (`prompt`, `schedule`, `name`) create a job validated like a `cron.manage` create. `cron.status` observes one admission by `session_id` plus `admission_id`, or a job and its recent runs by `job_id`. `cron.cancel` cancels a queued admission or latches cancellation on a started one (by `run_id` or `admission_id`, or a job's live runs), returning the cancelled run's id and status, or the job's cancelled run IDs. `cron.recover` with `job_id` and `request_id` re-observes one firing by request identity (`status:"missing"` when never admitted) and must repeat the admitted `extra_prompt`: presenting a different or missing extra prompt is refused as `admission_conflict`. With no identity it settles stuck running runs whose chat is missing or deleted, skipping work owned by active tasks and uncertain admissions. `cron.status` and the identity form of `cron.recover` read on any canonical connection; submits, cancels, and the recover scan need the private local client. |
 | `bot_relay.roster.sync`, `bot_relay.outbox.drain`, `bot_relay.deliver`, `bot_relay.reply`, `bot_relay.cancel`, `bot_relay.settle`, `bot_delivery.list` | The bot mailbox coordinates writes across profiles. Delivery, cancellation and settlement require the relay lock. Only a matching queued receipt permits an inbox claim, so a leftover file cannot revive a cancelled delivery. No target authority is dialled, so a delivery never claims the target agent ran. `roster.sync` stores the supplied `agents` roster and returns `{count}`. `outbox.drain` returns queued sender outbox envelopes. `deliver` queues an inbox envelope plus a sender receipt and answers `queued`; retrying the same delivery ID returns the existing receipt instead of requeueing. `reply` files a reply envelope for the sender. `cancel` withdraws a still-queued delivery (a claimed one only notes `cancel_pending`), and `settle` finalizes a still-queued receipt as never sent. `bot_delivery.list` lists sender receipts, with failed ones staying listed for 24 hours. Canonical native peers may call these; Teams members may not (UnscopedProfile). |
+| `terminal.resize` | Record-only: records the client's column width (`cols`, clamped to 1–2000) on the named session's settings and answers the recorded width (80 when none was named). No host PTY is resized and no server renderer reads the record at this revision. Unchanged widths answer compare-first without rewriting stored settings or opening a stored session. A scoped member needs session view permission to read the width and session control permission to change it. |
 
 The bundled executable registers Discord, Telegram, Slack, WhatsApp linked device, and WhatsApp Business Cloud API adapters. The registry contributes `messaging.profile.<platform>.list`, `.create` and `.update` to `rpc.discover`. Connections are configured and enabled per profile. The default gateway build also links the optional Reliquary memory plugin. [Adapter registry](src/bundled.rs) · [Bundle features](Cargo.toml)
 
@@ -449,6 +450,31 @@ A private local scheduler adapter can request one wakeup through `cron.manage`. 
 The native timer stays active. An accepted fire and every valid duplicate share one scheduled `run_id`, even across an owner restart. The ticket retains the winning ID through expiry if run history is pruned. Check `status` for `accepted` or `duplicate` and use `cron.status` for the outcome. Manual Run now has a separate claim, consumes no scheduled repeat and leaves the slot available after the manual run finishes. No public webhook is installed.
 
 Run history and native `cron.trigger` results expose `delivery` separately from the computation's `status`. A channel delivery can be `pending`, `queued`, `held`, or `missing_route`; a profile Inbox delivery moves from `pending` to `delivered`. The record includes the route and the outbox intent ID (or Inbox item ID) when one exists. Use a channel intent ID in `messaging.status` to inspect later transport outcomes.
+
+### Activate an imported routine
+
+Use a private profile client. Inspect the paused entry from `cron.manage`
+with `action` set to `list`. Check its `import_review_pending` flag,
+`definition_revision`, prompt and time zone. Select a direct API-key
+endpoint and model with `provider.set`. Confirm an active channel in this
+profile, or choose local delivery or the Inbox.
+
+Send `cron.manage` with `action` set to `activate_import`, the current
+`profile_id`, `job_id`, `definition_revision`, canonical `base_url`, `model`
+and an explicit `deliver` value of `local`, `inbox` or `channel:<route>`.
+The owner checks the configured endpoint's model list without running
+inference. If a saved profile default would send scheduled work to another
+provider or model, the routine stays paused and its occurrence remains available.
+The selected endpoint, model, revision and route must still match
+when the owner saves the schedule. The returned `job` includes the destination
+and `next_run_at`. A stale review or repeated request leaves the job unchanged.
+No API key belongs in this action.
+
+On restart, an older scheduled chat without an endpoint binding can resume
+before its first submission if its saved model and workspace match and the
+prepared provider still matches the job. Every new admission rechecks the prepared provider endpoint, model and
+provider group before it creates a receipt. An existing admission receipt
+takes precedence, so recovery never submits that occurrence twice.
 
 ### Profile Inbox consumer contract
 

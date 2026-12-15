@@ -315,7 +315,10 @@ impl Mercury {
                 else { (p.muted, "—".into()) };
             let hovered = ui_state.hover.as_deref() == Some(id.as_str());
             let peeking = ui_state.peek.as_deref() == Some(id.as_str());
-            let trailing: Element<'_, Message> = if hovered {
+            let trailing: Element<'_, Message> = if job.import_review_pending() {
+                button(text(tr("Review")).size(11)).padding(3).style(quiet_button)
+                    .on_press(Message::Cron(CronUi::Manage(id.clone()))).into()
+            } else if hovered {
                 row![tooltip(button(icon("zap", 11, p.muted)).padding(3).style(quiet_button).on_press_maybe(running.is_none().then(|| Message::Cron(CronUi::Trigger(id.clone())))), text(tr("Trigger now")).size(11), tooltip::Position::Top),
                     tooltip(button(icon("watch", 11, p.muted)).padding(3).style(quiet_button).on_press(Message::Cron(CronUi::Manage(id.clone()))), text(tr("Manage")).size(11), tooltip::Position::Top)].spacing(1).into()
             } else { text(meta).size(10).color(p.muted).into() };
@@ -328,12 +331,15 @@ impl Mercury {
             col = col.push(mouse_area(container(line).style(move |_| panel(if hovered { p.ink(0.05) } else { Color::TRANSPARENT }, 5.0, None)))
                 .on_enter(Message::Cron(CronUi::Hover(Some(id.clone())))).on_exit(Message::Cron(CronUi::Hover(None))).on_right_press(Message::Cron(CronUi::Menu(id.clone()))));
             if ui_state.menu.as_deref() == Some(id.as_str()) {
-                col = col.push(container(column![
-                    menu_action("zap", tr("Trigger now"), Message::Cron(CronUi::Trigger(id.clone())), p),
-                    menu_action(if paused { "play" } else { "debug-pause" }, if paused { tr("Resume") } else { tr("Pause") }, Message::Cron(CronUi::Pause(id.clone(), !paused)), p),
-                    menu_action("watch", tr("Manage"), Message::Cron(CronUi::Manage(id.clone())), p),
-                    menu_action("trash", tr("Delete"), Message::Cron(CronUi::Delete(id.clone())), p),
-                ].spacing(1)).padding(5).width(Fill).style(move |_| panel(p.background, 5.0, Some(p.border))));
+                let mut menu = column![].spacing(1);
+                if !job.import_review_pending() {
+                    menu = menu
+                        .push(menu_action("zap", tr("Trigger now"), Message::Cron(CronUi::Trigger(id.clone())), p))
+                        .push(menu_action(if paused { "play" } else { "debug-pause" }, if paused { tr("Resume") } else { tr("Pause") }, Message::Cron(CronUi::Pause(id.clone(), !paused)), p));
+                }
+                menu = menu.push(menu_action("watch", tr("Manage"), Message::Cron(CronUi::Manage(id.clone())), p))
+                    .push(menu_action("trash", tr("Delete"), Message::Cron(CronUi::Delete(id.clone())), p));
+                col = col.push(container(menu).padding(5).width(Fill).style(move |_| panel(p.background, 5.0, Some(p.border))));
             }
             if peeking {
                 let runs = self.scheduled.recent_runs(&id, 5);

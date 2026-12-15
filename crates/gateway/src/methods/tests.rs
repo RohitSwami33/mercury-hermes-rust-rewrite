@@ -2,6 +2,7 @@ use super::*;
 
 mod external_routine;
 mod profile;
+mod terminal;
 
 fn peer(local_native: bool) -> Peer {
     Peer { id: new_id(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native, provider_admin: local_native, verified_identity: None, member: None, principal: None, allow_unattached: false }
@@ -453,7 +454,7 @@ async fn native_cron_recover_settles_stuck_runs_and_skips_uncertain_admissions()
     let session = gateway.shared.session(&chat.id).await.unwrap();
     store.begin(&uncertain, now).unwrap();
     let submission = format!("cron:{}", uncertain.run.id);
-    gateway.shared.submit_background(session.clone(), "scheduled".into(), submission.clone(), false, false).await.unwrap();
+    gateway.shared.submit_background(session.clone(), "scheduled".into(), submission.clone(), false, None).await.unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         while gateway.shared.submission_receipt(&session, &submission).is_none_or(|receipt| receipt["status"] != "terminal") {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -722,6 +723,13 @@ async fn every_advertised_method_answers_in_its_published_shape() {
     call("bot_relay.deliver", json!({"id":settle_id,"profile":"work","message":"shape settle","from_profile":"work"})).await.unwrap();
     assert_eq!(call("bot_relay.settle", json!({"id":settle_id})).await.unwrap()["reason"], "runtime_coordination_required");
 
+    // terminal.resize needs its session_id; it records the client width.
+    let terminal_sid = call("session.create", json!({"title":"Terminal shape"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        call("terminal.resize", json!({"session_id":terminal_sid,"cols":120})).await.unwrap(),
+        json!({"cols":120})
+    );
+
     let unanswered = [
         "llm.oneshot", "command.resolve", "skill.curator.consolidate",
         "free_tier.challenge_result", "display.start", "display.lease.acquire",
@@ -734,7 +742,7 @@ async fn every_advertised_method_answers_in_its_published_shape() {
         "skill.curator.configure", "skill.curator.pin", "skill.curator.restore",
         "skill.protect", "skill.review.get", "skill.review.approve", "skill.review.reject",
         "spawn_tree.load", "spawn_tree.save",
-        "inbox.read", "skill.rollback",
+        "inbox.read", "skill.rollback", "terminal.resize",
     ];
     for method in METHODS.iter().filter(|name| !name.starts_with("session.") && !name.starts_with("rollback.") && !unanswered.contains(name)
         && !exercised_with_arguments.contains(name))
