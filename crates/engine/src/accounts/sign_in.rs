@@ -210,12 +210,13 @@ impl SignIn {
 async fn read_pages(pipe: impl AsyncRead + Unpin, pages: async_channel::Sender<Event>) {
     let mut reader = BufReader::new(pipe);
     let mut line = Vec::new();
+    let mut skipping = false;
     loop {
         line.clear();
         let Ok(n) = (&mut reader).take(8193).read_until(b'\n', &mut line).await else { break };
         if n == 0 { break; }
-        if n > 8192 {
-            if !line.ends_with(b"\n") && reader.skip_until(b'\n').await.is_err() { break; }
+        if skipping || n == 8193 {
+            skipping = !line.ends_with(b"\n");
             continue;
         }
         if let Ok(text) = std::str::from_utf8(&line)
