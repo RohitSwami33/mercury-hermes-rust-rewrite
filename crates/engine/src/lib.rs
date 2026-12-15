@@ -1467,6 +1467,10 @@ impl Session {
                 } else if call.name == "delegate_task" && self.delegates() {
                     let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
                     let _effect = hosted_effects::enter()?;
+                    // What this turn already occupies decides how much of a batch the parent can
+                    // still take back without compressing on the next request.
+                    let used = context::conversation_size(&self.history, advertised)
+                        .saturating_add(system.len().div_ceil(4));
                     let parent = subagents::Parent {
                         config: provider.turn_config(),
                         options: provider.options().clone(),
@@ -1481,6 +1485,7 @@ impl Session {
                         settings: self.settings.clone(),
                         grant: self.delegation_grant.clone(),
                         unattended: controls.unattended || self.scheduled,
+                        headroom_tokens: context::headroom(&provider, used),
                     };
                     let value = subagents::delegate(args, parent, events.clone(), cancel.clone()).await;
                     (true, value.to_string())

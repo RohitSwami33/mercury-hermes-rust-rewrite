@@ -116,14 +116,32 @@ async fn window(config: &Config) -> usize {
 
 /// The request size at which the conversation is compressed.
 pub(crate) async fn budget(provider: &Provider, size: usize) -> usize {
-    let key = route_window_key(provider);
-    let learned = WINDOWS.lock().expect("context windows").get(&key).copied();
-    let window = match learned.or_else(|| provider.model_context_length()) {
+    let window = match window_tokens(provider) {
         Some(window) => window,
         None if size < LOOKUP_FLOOR => return usize::MAX,
         None => window(provider.config()).await,
     };
     (window as f64 * FILL) as usize
+}
+
+/// The window this route's catalog or an earlier lookup already reported, without a request.
+fn window_tokens(provider: &Provider) -> Option<usize> {
+    let key = route_window_key(provider);
+    WINDOWS
+        .lock()
+        .expect("context windows")
+        .get(&key)
+        .copied()
+        .or_else(|| provider.model_context_length())
+        .or_else(|| catalog_window(provider.config()))
+}
+
+/// How many prompt tokens the route can still take before [`budget`] compresses it.
+///
+/// `None` when no window is known yet: a caller then keeps its own static ceiling rather than
+/// treating an unknown route as a full one. The fill fraction already reserves the reply.
+pub(crate) fn headroom(provider: &Provider, used: usize) -> Option<usize> {
+    window_tokens(provider).map(|window| ((window as f64 * FILL) as usize).saturating_sub(used))
 }
 
 /// The provider refused a request it considered too long: believe it over the catalog.
@@ -593,6 +611,24 @@ mod tests {
         assert_eq!(window(&config).await, 4096);
         assert_eq!(endpoint_window(&config), 4096);
         assert_eq!(endpoint_window(&other), 65_536);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn headroom_is_what_the_window_leaves_after_this_turn() {
+        use axum::routing::get;
+        let app = Router::new().route("/v1/models", get(|| async {
+            Json(json!({"data":[{"id":"headroom","context_length":40000}]}))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = Config { base_url:format!("http://{}/v1",listener.local_addr().unwrap()), model:"headroom".into(), api_key:String::new(), kind:Default::default(), commandcode_env_zdr: None, cliproxyapi:None };
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let provider = Provider::new(config).unwrap();
+        assert_eq!(headroom(&provider, 1_000), None, "an unmeasured window has no headroom to promise");
+        assert_eq!(budget(&provider, LOOKUP_FLOOR).await, 30_000);
+        assert_eq!(headroom(&provider, 1_000), Some(29_000), "a quarter of the window is kept back for the reply");
+        assert_eq!(headroom(&provider, 30_000), Some(0));
+        assert_eq!(headroom(&provider, 90_000), Some(0), "a parent past its budget never reports room");
         server.abort();
     }
 
