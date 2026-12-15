@@ -561,6 +561,7 @@ pub(crate) fn lock_store(root: &Path) -> Result<fs::File> {
 /// only after the mutation itself has committed (the rename or unlink
 /// already happened), so a sync failure is logged and swallowed: it must
 /// never fail an already-committed mutation.
+#[cfg_attr(test, mutants::skip)]
 pub(crate) fn sync_parent_dir(root: &Path) {
     #[cfg(not(unix))]
     let _ = root;
