@@ -109,7 +109,8 @@ async fn subagent_tail_pages_the_persisted_child_transcript() {
     let dir = tempfile::tempdir().unwrap();
     let library = Library::open(dir.path()).unwrap();
     let parent = library.create_session(None, Some("Parent")).unwrap();
-    let child = library.create_session(None, Some("Child")).unwrap();
+    let child = "fixture-child";
+    let child_dir = dir.path().join("subagents").join(child);
     let mut history = History::default();
     history.turns.push(mercury_engine::Turn {
         prompt: "child prompt".into(),
@@ -120,12 +121,12 @@ async fn subagent_tail_pages_the_persisted_child_transcript() {
         status: mercury_engine::Status::Complete,
         message_times: Vec::new(),
     });
-    mercury_engine::create_conversation(&child.directory, &history).unwrap();
-    let rows = std::collections::BTreeMap::from([(child.id.clone(), Progress {
-        id: child.id.clone(),
+    mercury_engine::create_conversation(&child_dir, &history).unwrap();
+    let rows = std::collections::BTreeMap::from([(child.to_owned(), Progress {
+        id: child.to_owned(),
         delegation_id: "batch".into(),
         status: "completed".into(),
-        session_dir: child.directory,
+        session_dir: child_dir,
         ..Default::default()
     })]);
     std::fs::write(parent.directory.join("delegations.json"), serde_json::to_vec(&rows).unwrap()).unwrap();
@@ -135,13 +136,13 @@ async fn subagent_tail_pages_the_persisted_child_transcript() {
     let local = peer(true);
     gateway.shared.dispatch("session.resume", &json!({"session_id":parent.id}), &local).await.unwrap();
     let recent = gateway.shared.dispatch("subagent.tail",
-        &json!({"session_id":parent.id,"subagent_id":child.id,"limit":1}), &local,
+        &json!({"session_id":parent.id,"subagent_id":child,"limit":1}), &local,
     ).await.unwrap();
     assert_eq!(recent["lines"][0]["text"], "child answer");
     assert_eq!(recent["count"], 1);
     assert_eq!(recent["has_more"], true);
     let earlier = gateway.shared.dispatch("subagent.tail",
-        &json!({"session_id":parent.id,"subagent_id":child.id,"limit":1,"before_cursor":recent["next_cursor"]}), &local,
+        &json!({"session_id":parent.id,"subagent_id":child,"limit":1,"before_cursor":recent["next_cursor"]}), &local,
     ).await.unwrap();
     assert_eq!(earlier["lines"][0]["text"], "child prompt");
     assert_eq!(earlier["has_more"], false);
