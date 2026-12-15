@@ -146,6 +146,10 @@ const PRIVATE: &[&str] = &[
     "free_tier.provision", "free_tier.ack_notice", "free_tier.challenge_result",
     "display.install", "display.lease.acquire", "display.lease.release", "display.start", "display.stop", "display.thumbnail",
     "skill.protect", "skill.review.approve", "skill.review.get", "skill.review.list", "skill.review.reject", "skill.rollback",
+    // Model key verbs change the active provider credential, like
+    // `provider.set`: private local client only (the provider-admin
+    // gate in `dispatch` still applies on top of this).
+    "model.save_key", "model.disconnect",
     "worker.adopt", "worker.persist", "worker.register",
 ];
 
@@ -1356,6 +1360,7 @@ mod delegation;
 mod dispatch;
 mod external_routine;
 mod images;
+mod model;
 mod native_cron;
 mod plugins_catalog;
 mod plugins_manage;

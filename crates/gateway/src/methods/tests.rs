@@ -5,6 +5,7 @@ mod client_hello;
 mod external_routine;
 mod groups;
 mod images;
+mod model;
 mod plugins_catalog;
 mod plugins_manage;
 mod profile;

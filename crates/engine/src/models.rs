@@ -1633,6 +1633,7 @@ mod opencode_go_usage_tests {
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, "model-a");
         assert_eq!(models[0].name, "Model A");
+        server.abort();
 
         let empty = Router::new().route("/v1/models", get(|| async { Json(json!({"data": []})) }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

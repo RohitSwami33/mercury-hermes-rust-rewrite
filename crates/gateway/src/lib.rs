@@ -190,6 +190,8 @@ pub const METHODS: &[&str] = &[
     "provider.get",
     "provider.set",
     "provider.usage",
+    "model.save_key",
+    "model.disconnect",
     "process.list",
     "process.kill",
     "process.stop",
@@ -552,18 +554,13 @@ impl Gateway {
             ensure!(names.insert(adapter.name.clone()), "Duplicate messaging connection name");
         }
         let library = Library::open(&config.library_root)?;
-        let saved_provider = if config.allow_remote {
-            provider::load(library.root())?
-        } else {
-            None
-        };
-        let provider_source = if saved_provider.is_some() {
-            provider::Source::Profile
-        } else {
-            provider::Source::Environment
-        };
-        let (provider_config, provider_route) =
-            saved_provider.unwrap_or_else(|| (config.provider.clone(), Default::default()));
+        // The saved active record wins in every mode (see
+        // provider::boot_provider): local boots must not resurrect an
+        // environment key over a saved or explicitly cleared one. The
+        // hosted-mount refusal above (`mount` requires a local profile)
+        // is unchanged.
+        let (provider_config, provider_route, provider_source) =
+            provider::boot_provider(library.root(), config.provider.clone())?;
         let messaging = messaging::Host::open(library.root(), config.messaging_audio, config.stock_adapters)?;
         let scheduler_store = mercury_engine::cron::Store::open_gateway(library.root())?;
         // A wildcard bind serves remote peers, but the local control plane and
@@ -1081,12 +1078,27 @@ impl Settings {
     }
 }
 
+/// A credential rotation recorded while a session's turn was running.
+/// The session config keeps the running turn's credential until the turn
+/// ends; `Shared::apply_pending_rotation` (worker loop, turn end) and the
+/// admission path then apply it so the next admission uses the new key.
+/// Receipts admitted before the rotation keep their admitted scope.
+#[derive(Clone)]
+struct PendingKeyRotation {
+    /// Saved endpoint id rotated, or `None` for the gateway-wide provider.
+    endpoint_id: Option<String>,
+    api_key: String,
+    /// Credential config the rotation was saved with (base, kind, key).
+    config: Config,
+}
+
 struct LiveSession {
     summary: StdMutex<SessionSummary>,
     dir: PathBuf,
     profile_root: PathBuf,
     settings: StdMutex<Settings>,
     config: StdMutex<Config>,
+    pending_rotation: StdMutex<Option<PendingKeyRotation>>,
     engine: Arc<Mutex<Session>>,
     processes: mercury_engine::ProcessControls,
     delegations: mercury_engine::subagents::DelegationControls,
@@ -1671,6 +1683,7 @@ impl Shared {
             profile_root: profile,
             settings: StdMutex::new(settings.clone()),
             config: StdMutex::new(config),
+            pending_rotation: StdMutex::new(None),
             writer,
             engine: Arc::new(Mutex::new(engine)),
             processes,
@@ -2209,6 +2222,24 @@ impl Shared {
                     ));
                 }
                 provider::set(self, params).await
+            }
+            // Same gate as `provider.set`: a provider credential change
+            // needs the provider-admin scope, never merely a canonical
+            // session. Members never reach this arm (their classification
+            // is ProviderAdministration, which member dispatch refuses).
+            "model.save_key" | "model.disconnect" => {
+                if !peer.provider_admin {
+                    return Err(RpcError::new(
+                        4403,
+                        "permission_denied",
+                        "Provider changes require the deployment token",
+                    ));
+                }
+                if method == "model.save_key" {
+                    self.model_save_key(params).await
+                } else {
+                    self.model_disconnect(params).await
+                }
             }
             "process.list" | "process.kill" | "process.stop" => {
                 let session = self.attached(params, peer).await?;
@@ -5321,12 +5352,21 @@ impl Shared {
     fn provider_route(&self) -> NativeRoute {
         lock(&self.provider).route.clone()
     }
-    fn replace_provider(&self, config: Config, route: NativeRoute) -> (Config, NativeRoute, bool) {
+    /// Swap the active provider. Callers pass the provenance they actually
+    /// established: `Profile` only when the new credential was just written
+    /// to the saved record, so `provider.get` never claims profile storage
+    /// for a key that lives only in memory.
+    fn replace_provider(
+        &self,
+        config: Config,
+        route: NativeRoute,
+        source: provider::Source,
+    ) -> (Config, NativeRoute, bool) {
         let mut state = lock(&self.provider);
         // The model catalog belongs to the provider record, not to the selected model: writing
         // the same endpoint, credential and route again (or only moving the selection) leaves
         // the list every picker already holds valid.
-        let catalog_changed = state.source != provider::Source::Profile
+        let catalog_changed = state.source != source
             || state.config.kind != config.kind
             || state.config.base_url != config.base_url
             || state.config.api_key != config.api_key
@@ -5334,7 +5374,7 @@ impl Shared {
             || state.route != route;
         let old = std::mem::replace(&mut state.config, config);
         let old_route = std::mem::replace(&mut state.route, route);
-        state.source = provider::Source::Profile;
+        state.source = source;
         (old, old_route, catalog_changed)
     }
 
@@ -5343,6 +5383,39 @@ impl Shared {
     /// empty like the stock gateway's: the notification names nothing a client must trust.
     pub(crate) fn announce_catalog_change(&self) {
         let _ = self.catalog_changed.send(());
+    }
+
+    /// Apply a key rotation deferred while this session was running
+    /// (recorded by the model key verbs): once no turn is running, the
+    /// session config takes the rotated credential. The session's
+    /// endpoint scope was already re-minted and persisted when the
+    /// rotation was recorded, so the next admission mints its receipt
+    /// against the new key; receipts admitted earlier keep the scope
+    /// they were admitted under. Lock order matches the rotation writer:
+    /// settings, config, view, pending rotation.
+    fn apply_pending_rotation(&self, session: &LiveSession) {
+        let mut settings = lock(&session.settings);
+        let mut config = lock(&session.config);
+        let view = lock(&session.view);
+        if view.running {
+            return;
+        }
+        let Some(rotation) = lock(&session.pending_rotation).take() else {
+            return;
+        };
+        config.api_key.clone_from(&rotation.api_key);
+        config.base_url.clone_from(&rotation.config.base_url);
+        config.kind = rotation.config.kind;
+        if let Some(endpoint) = &mut settings.model_endpoint
+            && let Ok(fresh) =
+                provider_catalog::ModelEndpoint::new(endpoint.id.clone(), &config)
+            && fresh != *endpoint
+        {
+            *endpoint = fresh;
+            if let Err(error) = settings.save(&session.dir) {
+                eprintln!("Could not save the rotated session provider: {error:#}");
+            }
+        }
     }
 }
 

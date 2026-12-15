@@ -192,7 +192,9 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "config.get" => on(Profile, &["read_configuration"]),
         "config.set" => on(Profile, &["set_configuration"]),
         "config.show" => on(Profile, &["read_configuration"]),
-        "provider.get" | "provider.set" => on(ProviderAdministration, &[]),
+        "provider.get" | "provider.set" | "model.save_key" | "model.disconnect" => {
+            on(ProviderAdministration, &[])
+        }
         "provider.usage" => on(Profile, &["view_model_options"]),
         "session.route"
         | "session.handoff"
