@@ -1347,8 +1347,11 @@ fn cron_job_row(job: &cron::Job) -> Value {
     json!({"job_id":job.id,"name":job.name,"prompt_preview":job.prompt.chars().take(120).collect::<String>(),"model":job.model,"provider":job.provider,
         "schedule":job.draft().schedule,"repeat":job.repeat.times,"deliver":job.deliver,"next_run_at":job.next_run_at,"last_run_at":job.last_run_at,
         "last_status":job.last_status,"last_error":job.last_error,"enabled":job.enabled,"state":job.state,"paused_at":job.paused_at,"workdir":job.workdir,
-        "script":job.draft().script})
+        "timezone":job.timezone(), "definition_revision":job.definition_revision,
+        "import_review_pending":job.import_review_pending(), "script":job.draft().script})
 }
+
+mod import_review;
 
 fn cron_run_status(run: &cron::Run) -> Value {
     serde_json::to_value(&run.status).unwrap_or(Value::Null)
