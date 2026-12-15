@@ -5070,12 +5070,21 @@ impl Shared {
     fn provider_route(&self) -> NativeRoute {
         lock(&self.provider).route.clone()
     }
-    fn replace_provider(&self, config: Config, route: NativeRoute) -> (Config, NativeRoute) {
+    fn replace_provider(&self, config: Config, route: NativeRoute) -> (Config, NativeRoute, bool) {
         let mut state = lock(&self.provider);
+        // The model catalog belongs to the provider record, not to the selected model: writing
+        // the same endpoint, credential and route again (or only moving the selection) leaves
+        // the list every picker already holds valid.
+        let catalog_changed = state.source != provider::Source::Profile
+            || state.config.kind != config.kind
+            || state.config.base_url != config.base_url
+            || state.config.api_key != config.api_key
+            || state.config.cliproxyapi != config.cliproxyapi
+            || state.route != route;
         let old = std::mem::replace(&mut state.config, config);
         let old_route = std::mem::replace(&mut state.route, route);
         state.source = provider::Source::Profile;
-        (old, old_route)
+        (old, old_route, catalog_changed)
     }
 
     /// Announce that this profile's model catalog owner changed, so every connected client

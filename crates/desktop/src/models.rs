@@ -790,6 +790,7 @@ impl Mercury {
                         if self.config.kind.uses_catalog_route() {
                             let mut route_changed = false;
                             if let Some(model) = self.models.catalog.iter().find(|model| model.id == self.config.model) {
+                                let before = self.models.options.native_route();
                                 let protocol = model.recommended_api.clone();
                                 self.models.options.api_protocol.clone_from(&protocol);
                                 self.models.options.api_base_url = protocol.as_deref()
@@ -811,7 +812,9 @@ impl Mercury {
                                         self.models.error = Some(error.to_string());
                                     }
                                 }
-                                route_changed = true;
+                                // Only a route the gateway does not already hold is worth pushing:
+                                // an unchanged recommendation leaves the gateway record alone.
+                                route_changed = self.models.options.native_route() != before;
                             }
                             let usage = self.refresh_opencode_usage();
                             // A refreshed catalog can change `recommended_api`; push the new
@@ -2981,6 +2984,73 @@ mod tests {
 
             app.config = plain_config();
             assert_eq!(owner, app.catalog_owner(), "the same owner reads the same key twice");
+        });
+    }
+
+    /// A remote picker refreshes the list the gateway holds; when the recommendation it returns
+    /// is the route the gateway already has, nothing is pushed and the picker settles. A
+    /// recommendation that moves the route is still pushed.
+    #[test]
+    fn an_unchanged_remote_catalog_refresh_settles_and_a_changed_route_still_propagates() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = crate::Mercury::new();
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            let origin = "http://127.0.0.1:1";
+            crate::connections::save_test_token(&root, origin, "fixture-token").unwrap();
+            app.connections.config.mode = crate::connections::Mode::Remote;
+            app.connections.config.url = origin.into();
+            app.refresh_gateway_route();
+            // Command Code uses a catalog route like OpenCode Go without the usage call that
+            // would reach the internet from a unit test.
+            app.config = go_config("kimi-k3");
+            app.config.kind = ProviderKind::CommandCode;
+            app.config.base_url = mercury_engine::COMMANDCODE.into();
+
+            // A saved endpoint shares its route with the gateway, so the picker pushes only when
+            // its recommendation actually moves.
+            let directory = tempfile::tempdir().unwrap();
+            let vault = EndpointStore::open(directory.path()).unwrap();
+            let saved = vault.save(None, "Command Code", &app.config).unwrap();
+            app.models.vault = Some(vault);
+            app.models.selected_endpoint = Some(saved.id.clone());
+
+            let source = app.config.base_url.clone();
+            let recommended = vec![route_model("kimi-k3", "responses", &[])];
+            // The picker's own task is what carries `provider.set`: nothing to push means no
+            // task at all, which is how the picker settles after an unchanged refresh.
+            let request = app.catalog_request();
+            let task = app.models_update(Action::Loaded(
+                request,
+                Ok((source.clone(), recommended.clone())),
+            ));
+            assert!(
+                iced_runtime::task::into_stream(task).is_some(),
+                "the first load pushes the route the gateway does not hold yet"
+            );
+            assert_eq!(app.models.options.api_protocol.as_deref(), Some("responses"));
+            let first_route = app.models.options.native_route();
+
+            // The same recommendation again: nothing changes, so no push task is queued.
+            let request = app.catalog_request();
+            let task = app.models_update(Action::Loaded(
+                request,
+                Ok((source.clone(), recommended)),
+            ));
+            assert_eq!(app.models.options.native_route(), first_route);
+            assert!(
+                iced_runtime::task::into_stream(task).is_none(),
+                "an unchanged recommendation settles instead of pushing again"
+            );
+
+            // A recommendation for another protocol moves the route and propagates.
+            let moved = vec![route_model("kimi-k3", "messages", &[])];
+            let request = app.catalog_request();
+            let task = app.models_update(Action::Loaded(request, Ok((source, moved))));
+            assert!(
+                iced_runtime::task::into_stream(task).is_some(),
+                "a changed recommendation is still pushed"
+            );
+            assert_eq!(app.models.options.api_protocol.as_deref(), Some("messages"));
         });
     }
 

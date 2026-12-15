@@ -814,3 +814,107 @@ async fn replacing_the_provider_announces_a_stale_model_catalog() {
     client.close();
     gateway.shutdown().await.unwrap();
 }
+
+
+/// The notice is about the catalog's owner, not about every write: applying the record the
+/// gateway already holds, or only moving the selected model, leaves open pickers alone; a new
+/// route still tells them the list they show is stale.
+#[tokio::test]
+async fn reapplying_the_same_provider_does_not_announce_the_catalog_again() {
+    use super::client::{ClientMessage, ClientOptions, GatewayClient};
+    use tokio::sync::broadcast::Receiver;
+
+    async fn notice(events: &mut Receiver<ClientMessage>, wait: Duration) -> Option<Value> {
+        timeout(wait, async {
+            loop {
+                match events.recv().await {
+                    Ok(ClientMessage::Event(event)) if event["type"] == "model_catalog.changed" => {
+                        return Some(event)
+                    }
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    let profile = tempfile::tempdir().unwrap();
+    let gateway = Gateway::start(GatewayConfig::new(profile.path(), Config::from_env()))
+        .await
+        .unwrap();
+    let client = GatewayClient::new(ClientOptions::default());
+    let mut events = client.subscribe();
+    let ticket = gateway.shared.issue_ticket().unwrap();
+    client.connect_local_grant(&gateway.http_url(), &ticket).await.unwrap();
+
+    let record = json!({
+        "base_url": "https://opencode.ai/inference/go",
+        "model": "kimi-k3",
+        "api_key": "fixture-key",
+        "kind": "opencode_go",
+        "protocol": "responses",
+        "api_base_url": "https://opencode.ai/inference/go/openai/v1",
+        "reasoning_efforts": ["low", "high"]
+    });
+    client.request("provider.set", record.clone()).await.unwrap();
+    assert!(
+        notice(&mut events, Duration::from_secs(5)).await.is_some(),
+        "the first write replaces the provider record"
+    );
+
+    // The identical endpoint, model and credential again: nothing changed, no notice.
+    client.request("provider.set", record).await.unwrap();
+    assert!(
+        notice(&mut events, Duration::from_millis(750)).await.is_none(),
+        "an identical write leaves the catalog alone"
+    );
+
+    // Only the selection moved: the list still belongs to the same owner.
+    client
+        .request(
+            "provider.set",
+            json!({
+                "base_url": "https://opencode.ai/inference/go",
+                "model": "glm-5",
+                "api_key": "fixture-key",
+                "kind": "opencode_go",
+                "protocol": "responses",
+                "api_base_url": "https://opencode.ai/inference/go/openai/v1",
+                "reasoning_efforts": ["low", "high"]
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        notice(&mut events, Duration::from_millis(750)).await.is_none(),
+        "moving the selected model is not a catalog change"
+    );
+
+    // A changed route is a changed catalog input and still propagates.
+    client
+        .request(
+            "provider.set",
+            json!({
+                "base_url": "https://opencode.ai/inference/go",
+                "model": "glm-5",
+                "api_key": "fixture-key",
+                "kind": "opencode_go",
+                "protocol": "messages",
+                "api_base_url": "https://opencode.ai/inference/go/anthropic/v1",
+                "reasoning_efforts": ["low"]
+            }),
+        )
+        .await
+        .unwrap();
+    let event = notice(&mut events, Duration::from_secs(5))
+        .await
+        .expect("a changed route announces the catalog");
+    assert_eq!(event["payload"], json!({}), "the payload names nothing a client must trust");
+    assert!(event["session_id"].is_null(), "the notice belongs to the gateway, not one session");
+
+    client.close();
+    gateway.shutdown().await.unwrap();
+}
