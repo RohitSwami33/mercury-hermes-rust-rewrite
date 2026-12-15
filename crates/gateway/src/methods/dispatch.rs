@@ -1624,6 +1624,7 @@ impl Shared {
             script: optional_string(params, "script")?.unwrap_or_default().to_owned(),
             no_agent: flag("no_agent")?.unwrap_or(false),
             monitor: optional_string(params, "monitor")?.unwrap_or_default().to_owned(),
+            required_skills: Vec::new(),
         };
         let store = self.scheduler.clone();
         let job = blocking(move || store.create(draft, chrono::Utc::now())).await?;

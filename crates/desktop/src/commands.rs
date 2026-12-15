@@ -26,6 +26,8 @@ pub enum Command {
     Settings,
     Capabilities,
     Artifacts,
+    Routines,
+    Starmap,
     OpenFolder,
     SessionsImport,
     Models,
@@ -110,6 +112,37 @@ struct Item {
     icon: &'static str,
     keep_open: bool,
 }
+impl Item {
+    fn display_label(&self, portal: bool) -> &'static str {
+        match (self.command, portal) {
+            (Command::Artifacts, true) => tr("Library"),
+            _ => tr(self.label),
+        }
+    }
+
+    // The rail and sidebar can name the same destination differently. Search
+    // both names in either shell, but keep one selectable row and key binding.
+    fn rank(&self, needle: &str) -> u8 {
+        if needle.is_empty() {
+            return 100;
+        }
+        let alias = match self.command {
+            Command::Artifacts => Some("Library"),
+            Command::Routines => Some("Cron jobs"),
+            _ => None,
+        };
+        let mut best = 0;
+        for name in std::iter::once(self.label).chain(alias) {
+            best = best.max(score(name, self.keywords, needle));
+            let translated = tr(name);
+            if translated != name {
+                best = best.max(score(translated, self.keywords, needle));
+            }
+        }
+        best
+    }
+}
+
 macro_rules! item {
     ($command:ident,$group:ident,$label:literal,$keys:expr,$combo:expr,$icon:literal) => {
         Item {
@@ -150,6 +183,24 @@ const ITEMS: &[Item] = &[
         "symbol-misc"
     ),
     item!(Artifacts, GoTo, "Artifacts", &[], None, "files"),
+    item!(
+        Routines,
+        GoTo,
+        "Routines",
+        &["scheduled", "jobs", "cron"],
+        None,
+        "watch"
+    ),
+    item!(
+        Starmap,
+        GoTo,
+        "Star map",
+        &[
+            "starmap", "memory", "memories", "skills", "graph", "learning", "constellation",
+        ],
+        None,
+        "sparkle"
+    ),
     item!(
         OpenFolder,
         Projects,
@@ -442,20 +493,7 @@ impl Commands {
                 .iter()
                 .filter(allowed)
                 .filter(|item| item.group == group)
-                .map(|item| {
-                    (
-                        item,
-                        if needle.is_empty() {
-                            100
-                        } else {
-                            let original = score(item.label, item.keywords, &needle);
-                            let label = tr(item.label);
-                            if label == item.label { original } else {
-                                original.max(score(label, item.keywords, &needle))
-                            }
-                        },
-                    )
-                })
+                .map(|item| (item, item.rank(&needle)))
                 .filter(|(_, grade)| *grade > 0)
                 .collect();
             // sort_by is stable: curated order breaks equal scores.
@@ -471,7 +509,7 @@ impl Commands {
     }
     /// Full-size transparent click-away layer, with the official compact HUD.
     /// Parent stacks this above its regular shell and intercepts its key events.
-    pub fn view(&self, dark: bool) -> Element<'_, Message> {
+    pub fn view(&self, dark: bool, portal: bool) -> Element<'_, Message> {
         if !self.open {
             return Space::new().into();
         }
@@ -480,7 +518,7 @@ impl Commands {
             stack![
                 mouse_area(container(Space::new()).width(Fill).height(Fill))
                     .on_press(Message::Close),
-                container(self.card(dark))
+                container(self.card(dark, portal))
                     .width(Fill)
                     .height(Fill)
                     .align_x(Alignment::Center)
@@ -497,7 +535,7 @@ impl Commands {
         })
         .into()
     }
-    fn card(&self, dark: bool) -> Element<'_, Message> {
+    fn card(&self, dark: bool, portal: bool) -> Element<'_, Message> {
         let p = ui::palette(dark);
         let search = text_input(tr("Search sessions, views, and actions"), &self.query)
             .id(INPUT_ID)
@@ -551,7 +589,7 @@ impl Commands {
             let command = item.command;
             let mut contents = row![
                 ui::icon(item.icon, 14, if selected { p.foreground } else { p.muted }),
-                text(tr(item.label)).size(12)
+                text(item.display_label(portal)).size(12)
             ]
             .spacing(8)
             .align_y(Alignment::Center);
@@ -728,6 +766,56 @@ mod tests {
     }
 
     #[test]
+    fn go_to_finds_the_rail_and_sidebar_names_in_each_language() {
+        use crate::i18n::{Language, activate};
+        let mut palette = Commands::default();
+        let _ = palette.open();
+        for (language, library, artifacts, routines, cron, map) in [
+            (Language::English, "Library", "Artifacts", "Routines", "Cron jobs", "Star map"),
+            (Language::Simplified, "资料库", "生成内容", "例行任务", "定时任务", "星图"),
+            (Language::Traditional, "資料庫", "產出內容", "例行工作", "排程工作", "星圖"),
+        ] {
+            activate(Some(language));
+            for (query, command, classic, portal) in [
+                (library, Command::Artifacts, artifacts, library),
+                (artifacts, Command::Artifacts, artifacts, library),
+                (routines, Command::Routines, routines, routines),
+                (cron, Command::Routines, routines, routines),
+                (map, Command::Starmap, map, map),
+            ] {
+                let _ = palette.update(Message::Query(query.into()));
+                let results = palette.visible();
+                assert_eq!(results.len(), 1, "{query}");
+                let item = results[0];
+                assert_eq!((item.group, item.command), (Group::GoTo, command));
+                assert_eq!(item.display_label(false), classic);
+                assert_eq!(item.display_label(true), portal);
+            }
+        }
+    }
+
+    #[test]
+    fn go_to_opens_the_selected_page_without_sending_the_draft() {
+        use crate::{Mercury, Message as AppMessage, Screen};
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            app.composer = iced::widget::text_editor::Content::with_text("Keep this draft");
+            for (query, screen) in [
+                ("scheduled jobs", Screen::Cron),
+                ("constellation", Screen::Starmap),
+                ("library", Screen::Artifacts),
+            ] {
+                let _ = app.update(AppMessage::OpenCommands);
+                let _ = app.update(AppMessage::Commands(Message::Query(query.into())));
+                let _ = app.update(AppMessage::Commands(Message::Activate));
+                assert_eq!(app.screen, screen, "{query}");
+                assert!(!app.commands.is_open());
+                assert_eq!(app.composer.text(), "Keep this draft");
+            }
+        });
+    }
+
+    #[test]
     fn palette_keeps_candidate_keys_in_the_ime_and_resumes_navigation_after_commit() {
         crate::interaction_tests::isolated_ui_test(|| {
             use iced::advanced::{clipboard, input_method::Event as Ime, mouse, renderer::Headless, widget::operation::focusable};
@@ -739,7 +827,7 @@ mod tests {
             let mut renderer = iced::futures::executor::block_on(
                 iced::Renderer::new(crate::appearance::UI_FONT, 14.into(), Some("tiny-skia"))
             ).unwrap();
-            let mut ui = UserInterface::build(app.commands.view(false), iced::Size::new(900., 620.), Cache::new(), &mut renderer);
+            let mut ui = UserInterface::build(app.commands.view(false, false), iced::Size::new(900., 620.), Cache::new(), &mut renderer);
             ui.operate(&renderer, &mut focusable::focus(iced::advanced::widget::Id::new(INPUT_ID)));
             let key = |name| iced::Event::Keyboard(keyboard::Event::KeyPressed {
                 key: Key::Named(name), modified_key: Key::Named(name),

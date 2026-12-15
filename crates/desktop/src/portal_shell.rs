@@ -1104,8 +1104,7 @@ impl Mercury {
             if dot { content = content.push(container(Space::new().width(4).height(4)).style(move |_| panel(shell_art::accent().ink(dark), 2.0, None))); }
             button(content.push(icon("chevron-down", 10, quiet))).padding([2, 4]).style(quiet_button).on_press_maybe(message).into()
         };
-        let mode = self.profile_settings.saved.approval_mode.as_str();
-        let approval = statusbar::APPROVAL_MODES.iter().find(|(v, _, _)| *v == mode).map_or(tr("Smart"), |(_, label, _)| tr(label));
+        let approval = self.approval_label();
         let shown = self.composer_config();
         let mut top = row![
             button(row![icon("zap", 13, muted), text(approval.to_owned()).size(13).color(muted), icon("chevron-down", 10, quiet)].spacing(5).align_y(Alignment::Center))
@@ -1141,23 +1140,32 @@ impl Mercury {
 
 #[cfg(test)]
 #[test]
-fn portal_composer_shows_the_saved_approval_mode_in_the_current_language() {
+fn portal_composer_shows_the_owners_approval_mode_in_the_current_language() {
     use crate::i18n::{Language, activate};
     use crate::interaction_tests::{click_label, isolated_ui_test};
 
     isolated_ui_test(|| {
         let (mut app, _) = Mercury::new();
+        app.current = None;
+        app.chat = crate::chat_view::View::default();
+        app.connections.config.mode = crate::connections::Mode::Local;
         for (language, mode, label) in [
             (Language::Simplified, "manual", "手动"),
             (Language::Traditional, "off", "關閉"),
             (Language::Simplified, "smart", "智能"),
-            (Language::Traditional, "unknown", "智慧"),
+            (Language::Traditional, "unknown", "未知"),
         ] {
             activate(Some(language));
             app.profile_settings.saved.approval_mode = mode.into();
             let composer = app.portal_composer(Space::new().into(), false, false);
             assert!(matches!(click_label(composer, label).as_slice(), [Message::Statusbar(statusbar::Action::Approval)]));
         }
+        // A disconnected gateway must not borrow the local draft's policy.
+        app.profile_settings.saved.approval_mode = "manual".into();
+        app.connections.config.mode = crate::connections::Mode::Remote;
+        let composer = app.portal_composer(Space::new().into(), false, false);
+        assert!(matches!(click_label(composer, "未知").as_slice(), [Message::Statusbar(statusbar::Action::Approval)]));
+        activate(None);
     });
 }
 

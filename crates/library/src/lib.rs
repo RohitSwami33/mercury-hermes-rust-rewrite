@@ -13,6 +13,7 @@ pub mod memory_plugin;
 mod import;
 mod lifecycle;
 mod native_backup;
+mod storage;
 
 pub use import::{
     Disposition, UpstreamArchive, UpstreamHistory, UpstreamMessage, UpstreamSession, ImportPreview,
@@ -23,6 +24,7 @@ pub use catalog_snapshot::CatalogSnapshot;
 pub use bots::{Bot, BotDeletion, Group, RegisteredBot, RosterAudience, BOT_CHAT_TITLE};
 pub use lifecycle::{ArchiveFilter, HistorySearchHit, HistorySearchPage, MemoryDeletionSource, SessionQuery, UnknownSearchProject};
 pub use native_backup::{NativeBackupPlan, NativeBackupSummary, NativeRestoreReport, inspect_native_backup};
+pub use storage::{ProfileStorage, StorageTally, expired_web_upload};
 
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{SecondsFormat, Utc};

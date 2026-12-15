@@ -121,6 +121,10 @@ impl Job {
             script: script::field(self, "script").unwrap_or_default().into(),
             no_agent: script::no_agent(self),
             monitor: script::field(self, "monitor_script").or(script::field(self, "monitor_url")).unwrap_or_default().into(),
+            required_skills: match self.extra.get("required_skills") {
+                Some(value) => serde_json::from_value(value.clone()).unwrap_or_default(),
+                None => crate::skill_catalog::legacy_routine_skills(&self.prompt),
+            },
         }
     }
 }
@@ -144,6 +148,8 @@ pub struct Draft {
     pub no_agent: bool,
     /// A script or web address watched for changes.
     pub monitor: String,
+    /// Catalog dependencies from the template, independent of prompt edits.
+    pub required_skills: Vec<String>,
 }
 impl Default for Draft {
     fn default() -> Self {
@@ -163,6 +169,7 @@ impl Default for Draft {
             script: String::new(),
             no_agent: false,
             monitor: String::new(),
+            required_skills: Vec::new(),
         }
     }
 }
