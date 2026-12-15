@@ -31,6 +31,8 @@ const MAX_STREAM_BYTES: usize = 16 * 1_048_576;
 const TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(100);
 const MAX_RETRY_WAIT: Duration = Duration::from_millis(300);
 
+mod checkpoints;
+pub(crate) use checkpoints::RefitRequired;
 mod inference;
 pub(crate) use responses_reasoning::clear_replay;
 mod responses_reasoning;
@@ -1599,7 +1601,7 @@ struct ActiveKeys {
 #[derive(Clone, Copy)]
 enum RequestFormat {
     Json { limit: usize },
-    Stream { keep_items: bool, timeout: Option<Duration> },
+    Stream { keep_items: bool, timeout: Option<Duration>, checkpoint_required: bool },
 }
 
 enum ModelResponse {
@@ -1610,6 +1612,7 @@ enum ModelResponse {
 pub(crate) struct Provider {
     client: Client,
     config: Config,
+    compaction: checkpoints::Policy,
     protocol: Protocol,
     endpoint: Url,
     options: crate::models::GenerationOptions,
@@ -1729,6 +1732,7 @@ impl Provider {
         Ok(Self {
             client,
             config,
+            compaction: Default::default(),
             protocol,
             endpoint,
             options,
@@ -1971,7 +1975,7 @@ impl Provider {
         tools: &[Value],
         emit: impl FnMut(&str) -> Result<()>,
     ) -> Result<ProviderOutput> {
-        self.stream_with_replay(messages, tools, None, emit).await
+        self.stream_with_replay(messages, tools, None, false, emit).await
     }
 
     pub(crate) async fn stream_with_replay(
@@ -1979,6 +1983,7 @@ impl Provider {
         mut messages: Vec<Value>,
         tools: &[Value],
         replay: Option<&str>,
+        checkpoint_required: bool,
         mut emit: impl FnMut(&str) -> Result<()>,
     ) -> Result<ProviderOutput> {
         if self.fallback_credentials.is_some() {
@@ -1993,7 +1998,7 @@ impl Provider {
             body["include"] = json!(["reasoning.encrypted_content"]);
         }
         let (mut output, scope) = match self
-            .request_stream(&mut body, replay, keep_items, None, &mut emit)
+            .request_stream(&mut body, replay, keep_items, None, checkpoint_required, &mut emit)
             .await
         {
             Ok(pair) => pair,
@@ -2014,7 +2019,7 @@ impl Provider {
                     retry_body["include"] = json!(["reasoning.encrypted_content"]);
                 }
                 let (output, scope) = retry
-                    .request_stream(&mut retry_body, replay, keep_items, None, &mut emit)
+                    .request_stream(&mut retry_body, replay, keep_items, None, checkpoint_required, &mut emit)
                     .await?;
                 let mut output = output;
                 if keep_items {
@@ -2443,10 +2448,11 @@ impl Provider {
         replay: Option<&str>,
         keep_items: bool,
         timeout: Option<Duration>,
+        checkpoint_required: bool,
         emit: impl FnMut(&str) -> Result<()>,
     ) -> Result<(ProviderOutput, String)> {
         let (response, scope) = self.model_request(
-            &self.endpoint, body, replay, RequestFormat::Stream { keep_items, timeout }, emit,
+            &self.endpoint, body, replay, RequestFormat::Stream { keep_items, timeout, checkpoint_required }, emit,
         ).await?;
         let ModelResponse::Stream(output) = response else { unreachable!("expected model event stream") };
         Ok((output, scope))
@@ -2465,6 +2471,12 @@ impl Provider {
                 && body["model"].as_str() == Some(self.config.model.trim()),
             "The model request differs from its bound provider route"
         );
+        let mut compact = checkpoints::Attempt::prepare(self, body, replay);
+        if matches!(format, RequestFormat::Stream { checkpoint_required: true, .. })
+            && !compact.as_ref().is_some_and(|attempt| attempt.replayed)
+        {
+            return Err(RefitRequired::Unavailable.into());
+        }
         let mut credential = match &self.renew {
             Some(renew) => renew().await.map_err(|error| ProviderFailure::new(
                 FailureKind::Authentication, self.error_message(&format!("{error:#}")),
@@ -2495,10 +2507,9 @@ impl Provider {
             }
             let scope = hex(&route);
             // Routine renewal can change the credential after the caller assembled its transcript.
-            if replay != Some(scope.as_str()) {
-                self.discard_wire_continuation(body);
-            }
-            let mut request = self.post(endpoint, body, accept, &credential.key);
+            self.revalidate_replay(body, &mut compact, replay, &scope, &credential)?;
+            let wire = compact.as_ref().map_or(&*body, |attempt| &attempt.wire);
+            let mut request = self.post(endpoint, wire, accept, &credential.key);
             if let Some(timeout) = timeout { request = request.timeout(timeout); }
             let attempt: Result<ModelResponse> = async {
                 let response = Self::send_request(request, !credential.key.trim().is_empty(), self.config.kind).await?;
@@ -2507,6 +2518,9 @@ impl Provider {
                     RequestFormat::Stream { keep_items, .. } => {
                         let mut output = self.read_stream_with_items(response, &mut emit, keep_items, &scope).await?;
                         output.rejected_reasoning = rejected_reasoning;
+                        if compact.is_none() {
+                            output.response_items.retain(|item| item["type"] != "compaction");
+                        }
                         Ok(ModelResponse::Stream(output))
                     }
                 }
@@ -2519,6 +2533,10 @@ impl Provider {
                 Ok(failure) => failure,
                 Err(error) => ProviderFailure::new(FailureKind::Permanent, format!("{error:#}")),
             };
+            if let Some(attempt) = &compact {
+                // Only the turn has the budget and readable history needed for a retry.
+                attempt.check_rejection(&failure)?;
+            }
             failure.cooldown_route = Some(cooldown_route);
             if !failure.committed {
                 match credential.recover_rejected(&failure).await {
@@ -2538,6 +2556,9 @@ impl Provider {
                     && failure.status == Some(reqwest::StatusCode::BAD_REQUEST)
                     && responses_reasoning::discard_rejected_items(&anyhow!("{}", failure.message), body)
                 {
+                    if let Some(attempt) = compact.take() {
+                        attempt.discard_reasoning()?;
+                    }
                     self.discard_wire_continuation(body);
                     rejected_reasoning = true;
                     continue;
@@ -2557,7 +2578,7 @@ impl Provider {
         if self.protocol == Protocol::Responses {
             if let Some(fields) = body.as_object_mut() { fields.remove("previous_response_id"); }
             if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
-                input.retain(|item| item["type"] != "reasoning");
+                input.retain(|item| item["type"] != "reasoning" && item["type"] != "compaction");
                 for item in input {
                     if let Some(fields) = item.as_object_mut() { fields.remove("id"); }
                 }

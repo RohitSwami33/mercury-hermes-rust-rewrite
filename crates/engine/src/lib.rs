@@ -67,6 +67,8 @@ mod prompt_snapshot;
 mod project_instructions;
 pub mod inference;
 mod context;
+mod turn_compaction;
+use turn_compaction::TurnCompaction;
 mod turn_controls;
 pub mod models;
 pub mod credentials;
@@ -1034,8 +1036,11 @@ impl Session {
             let size = context::conversation_size(&self.history, advertised).saturating_add(system.len().div_ceil(4));
             let budget = context::budget(&provider, size).await;
             hosted_effects::check()?;
-            if size > budget && context::compress(&mut self.history, index, &provider, budget, self.settings.redact_secrets, &self.directory).await? {
-                self.publish(events, controls.defer_history())?;
+            let compaction = TurnCompaction::begin(self, input, controls, &mut provider, budget);
+            if compaction.needs_summary(size, budget) {
+                if context::compress(&mut self.history, index, &provider, budget, self.settings.redact_secrets, &self.directory).await? {
+                    self.publish(events, controls.defer_history())?;
+                }
             }
             let mut messages = provider::conversation_messages(&self.history, &self.directory, continuation_route.as_deref())?;
             messages[0]["content"] = Value::String(system.clone());
@@ -1055,15 +1060,19 @@ impl Session {
             let mut saved = Instant::now();
             if self.settings.redact_secrets {privacy::redact_messages(&mut messages);}
             let mut native_tools = native.as_ref().map(|query| query.tools()).unwrap_or_default();
-            let size = context::estimate(&messages, advertised);
-            context::shorten_tool_results(&mut messages, advertised, context::budget(&provider, size).await);
+            if let TurnCompaction::Local = compaction {
+                let size = context::estimate(&messages, advertised);
+                context::shorten_tool_results(&mut messages, advertised, context::budget(&provider, size).await);
+            }
             let mut retried = false;
+            let mut checkpoint_refitted = false;
             let output = loop {
                 let credentials = provider.failed_credentials();
                 ensure!(advertised.iter().all(|spec| prompt_snapshot::safe_tool_definition(spec, &credentials)),
                     "The active provider credential conflicts with a saved tool definition");
                 let mut request = messages.clone();
                 let current = settings::ProfileSettings::load(&self.profile_root)?;
+                let request_plan = compaction.for_request(&mut provider, current.subscription_compaction, retried);
                 if let Some(host) = &snapshot.host_system {
                     let approved = if let Some(ego) = &ego {
                         native_ego::approved_identity(ego, &self.profile_root, provider.config()).await
@@ -1153,15 +1162,22 @@ impl Session {
                     native_memory::attach_context(query, &mut request, advertised, &provider, &current).await
                 } else {
                     if current.redact_secrets {privacy::redact_messages(&mut request);}
-                    let size = context::estimate(&request, advertised);
-                    context::shorten_tool_results(&mut request, advertised, context::budget(&provider, size).await);
+                    if let TurnCompaction::Local = request_plan {
+                        let size = context::estimate(&request, advertised);
+                        context::shorten_tool_results(&mut request, advertised, context::budget(&provider, size).await);
+                    }
                     None
                 };
                 let request_size = context::estimate(&request, advertised);
+                ensure!(
+                    !checkpoint_refitted || request_size <= budget,
+                    "The readable turn exceeds the context budget after losing checkpoint replay"
+                );
+                let checkpoint_required = compaction.requires_checkpoint(retried);
                 let mut streamed = false;
                 hosted_effects::check()?;
                 self.effective_route = Some(inference::effective_identity(&provider));
-                let reply = provider.stream_with_replay(request, advertised, continuation_route.as_deref(), |delta| {
+                let reply = provider.stream_with_replay(request, advertised, continuation_route.as_deref(), checkpoint_required, |delta| {
                     streamed = true;
                     if let Some(Entry::Assistant { text, .. }) = self.history.turns[index].entries.last_mut() {
                         text.push_str(delta);
@@ -1195,6 +1211,16 @@ impl Session {
                     }
                     continue 'round;
                 };
+                if let Some(reason) = provider::RefitRequired::pending(&reply, streamed, retried) {
+                    hosted_effects::check()?;
+                    if let (Some(query), Some(handoff)) = (context_query, handoff.as_ref()) {
+                        native_memory::settle_context(query, handoff, false).await;
+                    }
+                    retried = true;
+                    checkpoint_refitted = true;
+                    self.refit_checkpoint(reason, &mut continuation_route, index, &mut provider, &mut messages, advertised, budget, events, controls.restricted).await?;
+                    continue;
+                }
                 if let (Some(query), Some(handoff)) = (context_query, handoff.as_ref()) {
                     match &reply {
                         Ok(_) => {
