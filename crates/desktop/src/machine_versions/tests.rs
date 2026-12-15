@@ -119,6 +119,10 @@ fn reading_about_asks_nothing_that_is_not_already_connected() {
         let shown = readings(&app);
         assert_eq!(shown[1].version, "Version unknown");
         assert_eq!(shown[1].note, "Not connected.");
+        let tree = iced_core::widget::Tree::new(view(&app).as_widget());
+        let version_lines = |row: usize| tree.children[row].children[1].children.len();
+        assert_eq!(version_lines(0), 1, "no empty status line under the app version");
+        assert_eq!(version_lines(1), 2, "the offline explanation appears under the gateway version");
         assert!(shown.iter().all(|reading| reading.note != "Up to date"),
             "nothing was checked, so nothing is called current");
     });
@@ -326,7 +330,9 @@ async fn only_an_open_socket_is_asked_for_its_version() {
     assert!(socket.is_open());
     assert_eq!(question(socket.clone()).await, Ok(ANSWERED.to_owned()));
 
-    let pending = update(&mut app, Action::Refresh);
+    let _ = app.update_message(Message::SettingsView(crate::settings::View::Appearance));
+    assert!(!app.machine_versions.probes.contains_key(&id));
+    let pending = app.update_message(Message::SettingsView(crate::settings::View::About));
     assert_eq!(
         readings(&app)[1].version, "Checking…",
         "about reads as checking while the question is in flight, not as not connected"
