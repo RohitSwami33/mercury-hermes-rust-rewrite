@@ -176,6 +176,8 @@ fn reservations_count_towards_the_pending_limit_until_they_expire() {
     for n in 0..MAX_PENDING_FLOWS {
         reserve(&format!("server-{n}"), 0).unwrap();
     }
+    // Diagnostics identify the store without exposing pending authorization data.
+    assert_eq!(format!("{flows:?}"), "Flows { .. }");
     assert!(matches!(reserve("server-0", 0), Err(FlowError::InProgress(_))));
     assert!(matches!(reserve("extra", FLOW_TTL_SECONDS - 1), Err(FlowError::TooMany)));
     reserve("extra", FLOW_TTL_SECONDS).unwrap();
