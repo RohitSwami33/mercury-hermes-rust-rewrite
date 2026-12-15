@@ -183,6 +183,41 @@ fn an_old_catalog_without_folders_migrates_its_single_path_to_the_primary_folder
 }
 
 #[test]
+fn invalid_folders_and_repo_roots_cannot_replace_a_catalog() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let primary = dir.path();
+    let other = primary.join("other");
+    let folder_error = "Project folder paths";
+    let repo_error = "Discovered repo roots";
+    for (extra, repos, expected) in [
+        (json!({"path": primary}), json!([]), folder_error),
+        (json!({"path": "relative"}), json!([]), folder_error),
+        (json!({"path": other, "is_primary": true}), json!([]), "at most one primary"),
+        (json!({"path": other}), json!([{"root": "relative"}]), repo_error),
+        (json!({"path": other}), json!([{"root": primary}, {"root": primary}]), repo_error),
+    ] {
+        let profile = tempfile::tempdir().unwrap();
+        let file = profile.path().join("library.json");
+        let source = json!({
+            "version": 1, "sessions": [],
+            "projects": [{
+                "id": "project-old", "name": "Site", "path": primary,
+                "folders": [{"path": primary, "is_primary": true}, extra]
+            }],
+            "discovered_repos": repos
+        }).to_string();
+        fs::write(&file, &source).unwrap();
+        let error = Library::open(profile.path())
+            .and_then(|library| library.rename_project("project-old", "Renamed"))
+            .unwrap_err();
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
+        assert_eq!(fs::read_to_string(file).unwrap(), source);
+    }
+}
+
+#[test]
 fn folder_mutators_keep_one_primary_and_the_stored_path_in_sync() {
     let temporary = tempfile::tempdir().unwrap();
     let first = temporary.path().join("first");
