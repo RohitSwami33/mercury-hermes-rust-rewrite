@@ -636,6 +636,11 @@ mod tests {
         assert_eq!(saved[0].name, "offline");
         assert!(!saved[0].enabled);
         assert!(connect_entry(root, &saved[0]).await.unwrap().is_none());
+
+        // An explicit clear wins even if a stale key accompanied the new default.
+        let default = save(root, &url, "stale-fixture-key", true).unwrap();
+        assert!(!default.has_token);
+        assert_eq!(servers(root).unwrap().len(), 2);
     }
 
     #[tokio::test]
@@ -647,8 +652,12 @@ mod tests {
         add_server(root, "alpha", &alpha_url, BTreeMap::new(), None, true).unwrap();
         add_server(root, "beta", &beta_url, BTreeMap::new(), None, true).unwrap();
         let beta_canonical = validated(&beta_url).unwrap().to_string();
-        let settings = serde_json::json!({"mcp_server_settings":{(beta_canonical):{"tools":{"include":["read_file"]}}}});
-        crate::settings::ProfileSettings::update(root, settings.as_object().unwrap()).unwrap();
+        let filter = crate::settings::McpToolFilter {
+            include: Some(vec!["read_file".into()]),
+            ..Default::default()
+        };
+        let updated = crate::settings::ProfileSettings::set_mcp_server_tools(root, &beta_canonical, filter.clone()).unwrap();
+        assert_eq!(updated.mcp_server_settings[&beta_canonical].tools, filter);
 
         let (mut connected, failed) = connect_all(root).await.unwrap();
         assert!(!failed);
