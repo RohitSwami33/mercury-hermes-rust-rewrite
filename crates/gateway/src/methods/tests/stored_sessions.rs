@@ -12,7 +12,7 @@ async fn stored_session_verbs_hide_and_save() {
     // set_hidden: live tier, stored tier, list filtering, and validation.
     let live_sid = call("session.create", json!({"title":"Hidden live"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
     call("session.resume", json!({"session_id":live_sid})).await.unwrap();
-    let stored_sid = call("session.create", json!({"title":"Hidden stored"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+    let stored_sid = gateway.shared.library.create_session(None, Some("Hidden stored")).unwrap().id;
     let kept_sid = call("session.create", json!({"title":"Kept visible"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
     let probe = call("session.set_hidden", json!({"session_id":live_sid})).await.unwrap_err();
     assert!(probe.message.contains("hidden required"), "{probe:?}");
