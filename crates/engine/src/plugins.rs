@@ -235,7 +235,7 @@ fn install_checked(root: &Path, entry: &CatalogEntry, expected: Option<&PluginSo
     fs::create_dir_all(dir(root))?;
     let staging = tempfile::tempdir_in(dir(root))?;
     let source = checked_catalog_source(staging.path(), entry, &pin)?;
-    install_checkout(root, entry, &source, expected, None, install_python_dependencies)
+    install_checkout(root, entry, &source, expected, install_python_dependencies)
 }
 
 /// The pinned package inspected during catalog review. Dropping it discards the temporary files.
@@ -258,7 +258,7 @@ impl ReviewedCatalogPlugin {
         let home = root.canonicalize().context("The plugin profile no longer exists")?;
         ensure!(home == self.profile, "This plugin was reviewed for a different profile");
         let _profiles = lock_profile_plugin_install(&home)?;
-        install_checkout(&home, &self.entry, self.checkout.path(), None, enabled, install_python_dependencies)
+        install_checkout_with_enabled(&home, &self.entry, self.checkout.path(), None, enabled, install_python_dependencies)
     }
 }
 
@@ -425,6 +425,16 @@ fn install_python_dependencies(target: &Path, requirements: &[String]) -> Result
 }
 
 fn install_checkout(
+    root: &Path,
+    entry: &CatalogEntry,
+    source: &Path,
+    expected: Option<&PluginSource>,
+    install_dependencies: impl FnOnce(&Path, &[String]) -> Result<()>,
+) -> Result<Installed> {
+    install_checkout_with_enabled(root, entry, source, expected, None, install_dependencies)
+}
+
+fn install_checkout_with_enabled(
     root: &Path,
     entry: &CatalogEntry,
     source: &Path,

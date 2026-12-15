@@ -183,7 +183,7 @@ fn python_updates_stage_a_new_package_generation_without_touching_loaded_files()
         ..Default::default()
     }).unwrap();
     let mut failed_stage = PathBuf::new();
-    let result = install_checkout(&root, &entry, &source, None, None, |stage, _| {
+    let result = install_checkout(&root, &entry, &source, None, |stage, _| {
         failed_stage = stage.to_owned();
         fs::write(stage.join("native.pyd"), "partial install")?;
         bail!("synthetic dependency failure")
@@ -193,7 +193,7 @@ fn python_updates_stage_a_new_package_generation_without_touching_loaded_files()
     assert_eq!(installed(&root).unwrap(), vec![old]);
     assert_eq!(fs::read_to_string(installed_checkout.join("__init__.py")).unwrap(), "old checkout");
 
-    let missing = install_checkout(&root, &entry, &source, None, None, |stage, _| {
+    let missing = install_checkout(&root, &entry, &source, None, |stage, _| {
         fs::remove_dir(stage)?;
         Ok(())
     });
@@ -207,7 +207,7 @@ fn python_updates_stage_a_new_package_generation_without_touching_loaded_files()
         let (finished, published) = std::sync::mpsc::channel();
         let (root, entry, source, legacy) = (&root, &entry, &source, &legacy);
         let installer = threads.spawn(move || {
-            let result = install_checkout(root, entry, source, None, None, |stage, requirements| {
+            let result = install_checkout(root, entry, source, None, |stage, requirements| {
                 assert_eq!(requirements, ["local-fixture"]);
                 assert_ne!(stage, legacy);
                 fs::write(stage.join("native.pyd"), "new native image")?;
@@ -236,7 +236,7 @@ fn python_updates_stage_a_new_package_generation_without_touching_loaded_files()
     let held = options.open(first_path.join("native.pyd")).unwrap();
     fs::write(source.join("plugin.yaml"), "name: fixture\n").unwrap();
     let second_entry = CatalogEntry { sha: "b".repeat(40), ..entry };
-    let second = install_checkout(&root, &second_entry, &source, None, None, |_, _| {
+    let second = install_checkout(&root, &second_entry, &source, None, |_, _| {
         panic!("a plugin without dependencies does not run the package installer")
     }).unwrap();
     let second_path = python_packages::selected(&data, second.python_package_generation.as_deref()).unwrap();
@@ -697,7 +697,7 @@ async fn plugin_checkout_publishes_activation_or_restores_the_previous_live_serv
         name: "kit".into(), repo: "https://example.test/fixtures/kit".into(), sha: "a".repeat(40),
         ..Default::default()
     };
-    let old = install_checkout(&root, &first, &source, None, Some(true), |_, _| Ok(())).unwrap();
+    let old = install_checkout_with_enabled(&root, &first, &source, None, Some(true), |_, _| Ok(())).unwrap();
     assert!(old.enabled);
 
     let fault = root.join("agent-settings.lock");
@@ -706,7 +706,7 @@ async fn plugin_checkout_publishes_activation_or_restores_the_previous_live_serv
     }
     fs::create_dir(&fault).unwrap();
     let replacement = CatalogEntry { sha: "b".repeat(40), ..first };
-    let refused = install_checkout(&root, &replacement, &source, None, Some(false), |_, _| Ok(()));
+    let refused = install_checkout_with_enabled(&root, &replacement, &source, None, Some(false), |_, _| Ok(()));
     assert!(refused.is_err());
     fs::remove_dir(&fault).unwrap();
 
@@ -717,9 +717,9 @@ async fn plugin_checkout_publishes_activation_or_restores_the_previous_live_serv
     assert!(restored[0].enabled);
     let (live, errors) = connect_all(&root).await;
     assert!(errors.is_empty(), "{errors:?}");
-    assert!(live.iter().any(|server| server.tool_summaries().iter().any(|tool| tool["name"] == "still_live")));
+    assert!(live.iter().any(|server| server.specs().iter().any(|tool| tool["function"]["name"].as_str().is_some_and(|name| name.ends_with("__still_live")))));
 
-    let next = install_checkout(&root, &replacement, &source, None, Some(false), |_, _| Ok(())).unwrap();
+    let next = install_checkout_with_enabled(&root, &replacement, &source, None, Some(false), |_, _| Ok(())).unwrap();
     assert_eq!(next.sha, replacement.sha);
     assert!(!next.enabled);
     assert!(!installed(&root).unwrap()[0].enabled);
