@@ -20,6 +20,8 @@ mod stock;
 mod quote_conformance;
 #[path = "media_conformance.rs"]
 mod media_conformance;
+#[path = "reply_file_conformance.rs"]
+mod reply_file_conformance;
 #[path = "protection_conformance.rs"]
 mod protection_conformance;
 #[path = "effects_conformance.rs"]

@@ -182,7 +182,7 @@ _SDK_CONTRACT = {
 }
 # Roots of the upstream package a plugin may import. Naming one in a compatibility result
 # tells an author the package targeted the upstream agent rather than this contract.
-_UPSTREAM_ROOTS = {"agent", "hermes_cli", "hermes_constants", "hermes_state"}
+_UPSTREAM_ROOTS = {"agent", "hermes_cli", "hermes_constants", "hermes_state", "plugins"}
 class DuplicateContribution(ValueError):
     def __init__(self, kind):
         self.kind = kind

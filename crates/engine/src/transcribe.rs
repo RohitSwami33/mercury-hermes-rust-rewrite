@@ -2,7 +2,7 @@
 //! Only pinned model files ever go over the network; inference takes PCM in memory.
 use anyhow::{Context, Result, ensure};
 use mercury_native_speech::Recognizer;
-pub use mercury_native_speech::wake_command;
+pub use mercury_native_speech::{speech_separator, wake_command};
 use ring::digest::{Context as Hasher, SHA256};
 use std::{
     fmt,

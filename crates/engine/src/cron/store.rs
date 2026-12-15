@@ -15,6 +15,9 @@ use std::{
     },
 };
 
+mod external;
+pub use external::{ExternalFire, ExternalReceipt, ExternalTicket};
+
 const MAX_JOBS: usize = 1000;
 const MAX_RUNS: usize = 5000;
 const MAX_INBOX: usize = 500;
@@ -388,7 +391,9 @@ impl Store {
                 .find(|job| job.id == id)
                 .context("Scheduled job not found")?;
             *job = build(draft, now, Some(job))?;
-            Ok(job.clone())
+            let updated = job.clone();
+            external::revoke(document, id)?;
+            Ok(updated)
         })
     }
     pub fn pause(&self, id: &str, now: DateTime<Utc>) -> Result<()> {
@@ -398,7 +403,7 @@ impl Store {
             job.state = "paused".into();
             job.paused_at = Some(stamp(now));
             job.next_run_at = None;
-            Ok(())
+            external::revoke(document, id)
         })
     }
     pub fn resume(&self, id: &str, now: DateTime<Utc>) -> Result<()> {
@@ -429,6 +434,7 @@ impl Store {
                 "Scheduled job not found"
             );
             document.jobs.retain(|job| job.id != id);
+            external::revoke(document, id)?;
             for run in &mut document.runs {
                 if run.job_id == id && run.status.live() {
                     run.cancel_requested = true;
@@ -518,11 +524,7 @@ impl Store {
                     continue;
                 }
                 let lateness = (now - at).num_seconds();
-                let grace = if job.grace_minutes == Some(0) {
-                    30
-                } else {
-                    grace_seconds(job, at)?
-                };
+                let grace = occurrence_grace(job, at)?;
                 if lateness > grace && (job.grace_minutes == Some(0) || job.catch_up != Some(true))
                 {
                     let job = &mut document.jobs[index];
@@ -955,6 +957,8 @@ fn build(mut draft: Draft, now: DateTime<Utc>, previous: Option<&Job>) -> Result
             "Keep the import paused and free of scripts until it is reviewed");
     }
     let mut extra = previous.map_or_else(BTreeMap::new, |job| job.extra.clone());
+    // An explicit empty list distinguishes a new scratch job from an old briefing.
+    extra.insert("required_skills".into(), serde_json::json!(draft.required_skills));
     let web = monitor.starts_with("http://") || monitor.starts_with("https://");
     for (name, value) in [
         ("script", script.as_str()),
@@ -1076,7 +1080,10 @@ fn same_timing(a: &Schedule, b: &Schedule) -> bool {
         _ => false,
     }
 }
-fn grace_seconds(job: &Job, at: DateTime<Utc>) -> Result<i64> {
+fn occurrence_grace(job: &Job, at: DateTime<Utc>) -> Result<i64> {
+    if job.grace_minutes == Some(0) {
+        return Ok(30);
+    }
     if let Some(minutes) = job.grace_minutes {
         return Ok(i64::from(minutes) * 60);
     }
@@ -1155,6 +1162,7 @@ fn claim(
         job: job.clone(),
         run: run.clone(),
     };
+    external::record_winner(document, &run)?;
     document.runs.push(run);
     Ok(claim)
 }
@@ -1243,6 +1251,22 @@ fn prune(document: &mut Document) {
 #[cfg(test)]
 mod gateway_recovery_tests {
     use super::*;
+
+    #[test]
+    fn routine_skill_metadata_distinguishes_new_drafts_from_legacy_jobs() {
+        let now = Utc::now();
+        let [current, previous] = crate::skill_catalog::workspace_ids();
+        let draft = Draft { prompt: format!("Write about catalog:{previous}"), ..Default::default() };
+        let mut job = build(draft, now, None).unwrap();
+        assert!(job.draft().required_skills.is_empty());
+        job.extra.remove("required_skills");
+        let mut migrated = job.draft();
+        assert_eq!(migrated.required_skills, [current]);
+        migrated.prompt = "Summarize my day".into();
+        let edited = build(migrated, now, Some(&job)).unwrap();
+        assert_eq!(edited.draft().required_skills, [current]);
+        assert_eq!(edited.prompt, "Summarize my day");
+    }
 
     fn channel() -> String {
         format!("channel:route-{}", "a".repeat(64))

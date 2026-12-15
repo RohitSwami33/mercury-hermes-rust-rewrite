@@ -3,6 +3,7 @@
 //! A pet is a `pet.json` plus a sprite sheet of 192×208 cells — the 9-row Codex
 //! atlas or the older 8-row one — stored at `<library>/pets/<slug>/`. The
 //! active pet animates in the desktop-pet window by agent state.
+use crate::i18n::tr;
 use super::{Mercury, Message, ui};
 use crate::appearance::text;
 use iced::{Alignment, Color, Element, Fill, Task, widget::{Space, button, column, container, image, row, scrollable, text_input}};
@@ -37,7 +38,7 @@ pub(super) enum Action {
 #[derive(Default)]
 pub(super) struct State {
     manifest: Vec<Entry>, loading: bool, search: String, busy: Option<String>, error: Option<String>, notice: Option<String>,
-    installed: Vec<String>, thumbs: std::collections::BTreeMap<String, image::Handle>,
+    installed: Vec<String>, thumbs: std::collections::BTreeMap<String, (image::Handle, String)>,
     /// The active pet's decoded sheet: (slug, rgba, row names).
     sheet: Option<(String, ::image::RgbaImage, Vec<&'static str>)>,
     generated: bool,
@@ -63,6 +64,21 @@ fn sheet_path(root: &Path, slug: &str) -> Option<PathBuf> {
 fn installed(root: &Path) -> Vec<String> {
     let mut out: Vec<String> = std::fs::read_dir(dir(root)).map(|d| d.flatten().filter(|e| e.path().is_dir()).filter_map(|e| e.file_name().into_string().ok()).filter(|n| safe(n) && sheet_path(root, n).is_some()).collect()).unwrap_or_default();
     out.sort(); out
+}
+// The on-disk slug is ASCII-only. Generated pets with Chinese names all get a
+// pet-* slug, so use their display name on the card, never as a path.
+fn pet_name(root: &Path, slug: &str) -> String {
+    use std::io::Read;
+    let path = dir(root).join(slug).join("pet.json");
+    if path.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() <= 256 * 1024)
+        && let Ok(file) = std::fs::File::open(path)
+        && let Ok(meta) = serde_json::from_reader::<_, serde_json::Value>(file.take(256 * 1024))
+        && let Some(name) = meta["displayName"].as_str().map(str::trim)
+        && !name.is_empty() && !name.contains(char::is_control)
+    {
+        return ui::short(name, 16);
+    }
+    slug.split('-').next().unwrap_or(slug).to_owned()
 }
 fn decode(path: &Path) -> Option<(::image::RgbaImage, Vec<&'static str>)> {
     let img = ::image::open(path).ok()?.to_rgba8();
@@ -118,11 +134,11 @@ impl State {
 }
 
 async fn download(url: &str, max: usize) -> Result<Vec<u8>, String> {
-    let parsed = reqwest::Url::parse(url).map_err(|_| "bad URL".to_owned())?;
-    if parsed.scheme() != "https" { return Err("pets download over HTTPS only".into()); }
+    let parsed = reqwest::Url::parse(url).map_err(|_| tr("bad URL").to_owned())?;
+    if parsed.scheme() != "https" { return Err(tr("pets download over HTTPS only").into()); }
     let mut response = reqwest::get(parsed).await.map_err(|e| e.to_string())?.error_for_status().map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? { bytes.extend_from_slice(&chunk); if bytes.len() > max { return Err("download too large".into()); } }
+    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? { bytes.extend_from_slice(&chunk); if bytes.len() > max { return Err(tr("download too large").into()); } }
     Ok(bytes)
 }
 
@@ -133,7 +149,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         Action::Open => {
             state.installed = installed(&root);
             for slug in state.installed.clone() {
-                if !state.thumbs.contains_key(&slug) && let Some((img, _)) = sheet_path(&root, &slug).and_then(|p| decode(&p)) { state.thumbs.insert(slug, crop(&img, 0, 0, 0.4)); }
+                if !state.thumbs.contains_key(&slug) && let Some((img, _)) = sheet_path(&root, &slug).and_then(|p| decode(&p)) { let name = pet_name(&root, &slug); state.thumbs.insert(slug, (crop(&img, 0, 0, 0.4), name)); }
             }
             if state.manifest.is_empty() && !state.loading {
                 state.loading = true; state.error = None;
@@ -144,18 +160,18 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
                 }, |r| Message::Pet(Action::Loaded(r)));
             }
         }
-        Action::Loaded(result) => { state.loading = false; match result { Ok(list) => state.manifest = list, Err(e) => state.error = Some(format!("Could not load the pet gallery: {e}")) } }
+        Action::Loaded(result) => { state.loading = false; match result { Ok(list) => state.manifest = list, Err(e) => state.error = Some(crate::tr_format!("Could not load the pet gallery: {e}", "无法加载宠物图库：{e}", "無法載入寵物圖庫：{e}")) } }
         Action::Search(v) => state.search = v,
         Action::Adopt(slug) => {
             let Some(entry) = state.manifest.iter().find(|e| e.slug == slug).cloned() else { return Task::none() };
-            if !safe(&slug) { state.error = Some("That pet has an invalid name".into()); return Task::none(); }
+            if !safe(&slug) { state.error = Some(tr("That pet has an invalid name").into()); return Task::none(); }
             state.busy = Some(slug.clone()); state.error = None;
             let target = dir(&root).join(&slug);
             return Task::perform(async move {
                 let sheet = download(&entry.spritesheet_url, 40 * 1024 * 1024).await?;
                 let ext = if entry.spritesheet_url.ends_with(".png") { "png" } else { "webp" };
-                let decoded = ::image::load_from_memory(&sheet).map_err(|_| "The sprite sheet could not be read".to_owned())?;
-                if decoded.width() < FRAME_W || decoded.height() < FRAME_H { return Err("The sprite sheet is too small".into()); }
+                let decoded = ::image::load_from_memory(&sheet).map_err(|_| tr("The sprite sheet could not be read").to_owned())?;
+                if decoded.width() < FRAME_W || decoded.height() < FRAME_H { return Err(tr("The sprite sheet is too small").into()); }
                 std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
                 std::fs::write(target.join(format!("sprite.{ext}")), &sheet).map_err(|e| e.to_string())?;
                 if !entry.pet_json_url.is_empty() && let Ok(meta) = download(&entry.pet_json_url, 256 * 1024).await { let _ = std::fs::write(target.join("pet.json"), meta); }
@@ -164,7 +180,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         }
         Action::Adopted(slug, result) => {
             state.busy = None;
-            match result { Ok(()) => { state.notice = Some("Adopted. It's now your desktop pet.".into()); return update(app, Action::Use(Some(slug))); } Err(e) => state.error = Some(e) }
+            match result { Ok(()) => { state.notice = Some(tr("Adopted. It's now your desktop pet.").into()); return update(app, Action::Use(Some(slug))); } Err(e) => state.error = Some(e) }
         }
         Action::Use(slug) => {
             let _ = std::fs::create_dir_all(dir(&root));
@@ -182,11 +198,11 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         Action::GenReset => { state.hatchery = Gen { style: state.hatchery.style.clone(), ..Gen::default() }; }
         Action::GenDraft if state.hatchery.busy.is_some() => return Task::none(),
         Action::GenDraft => {
-            if state.hatchery.concept.trim().is_empty() { state.error = Some("Describe your pet first.".into()); return Task::none(); }
-            state.hatchery.run += 1; state.hatchery.busy = Some("Drawing four looks… (about a minute)".into()); state.hatchery.drafts.clear(); state.hatchery.pick = None; state.error = None; state.notice = None;
+            if state.hatchery.concept.trim().is_empty() { state.error = Some(tr("Describe your pet first.").into()); return Task::none(); }
+            state.hatchery.run += 1; state.hatchery.busy = Some(tr("Drawing four looks… (about a minute)").into()); state.hatchery.drafts.clear(); state.hatchery.pick = None; state.error = None; state.notice = None;
             let (run, concept, style) = (state.hatchery.run, state.hatchery.concept.clone(), if state.hatchery.style.is_empty() { "auto".to_owned() } else { state.hatchery.style.clone() });
             return Task::perform(async move {
-                let config = mercury_engine::petgen::portal_config().await.map_err(|_| "Sign in to Nous Portal (Settings › Accounts) to generate pets.".to_owned())?;
+                let config = mercury_engine::petgen::portal_config().await.map_err(|_| tr("Sign in to Nous Portal (Settings › Accounts) to generate pets.").to_owned())?;
                 mercury_engine::petgen::drafts(&config, mercury_engine::petgen::DEFAULT_MODEL, &concept, &style, 4).await.map_err(|e| format!("{e:#}"))
             }, move |r| Message::Pet(Action::Drafted(run, r)));
         }
@@ -196,7 +212,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
                 Ok(pngs) => {
                     state.hatchery.drafts = pngs.into_iter().filter_map(|png| { let img = ::image::load_from_memory(&png).ok()?.to_rgba8(); let (w, h) = img.dimensions(); Some((png, image::Handle::from_rgba(w, h, img.into_raw()))) }).collect();
                     state.hatchery.pick = (!state.hatchery.drafts.is_empty()).then_some(0);
-                    if state.hatchery.name.is_empty() { state.hatchery.name = state.hatchery.concept.split_whitespace().rev().find(|w| w.len() > 2).unwrap_or("Pet").chars().take(20).collect(); }
+                    if state.hatchery.name.is_empty() { state.hatchery.name = state.hatchery.concept.split_whitespace().rev().find(|w| w.len() > 2).unwrap_or(tr("Pet")).chars().take(20).collect(); }
                 }
                 Err(e) => state.error = Some(e),
             }
@@ -204,9 +220,9 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         Action::GenPick(i) => state.hatchery.pick = Some(i),
         Action::Hatch => {
             let Some(base) = state.hatchery.pick.and_then(|i| state.hatchery.drafts.get(i)).map(|d| d.0.clone()) else { return Task::none() };
-            state.hatchery.run += 1; state.hatchery.busy = Some("Hatching… drawing the animations (a few minutes)".into()); state.error = None;
+            state.hatchery.run += 1; state.hatchery.busy = Some(tr("Hatching… drawing the animations (a few minutes)").into()); state.error = None;
             let (run, concept, style) = (state.hatchery.run, state.hatchery.concept.clone(), if state.hatchery.style.is_empty() { "auto".to_owned() } else { state.hatchery.style.clone() });
-            let display = if state.hatchery.name.trim().is_empty() { "Pet".to_owned() } else { state.hatchery.name.trim().to_owned() };
+            let display = if state.hatchery.name.trim().is_empty() { tr("Pet").to_owned() } else { state.hatchery.name.trim().to_owned() };
             let slug = slugify(&display);
             let target = dir(&root).join(&slug);
             return Task::run(iced::stream::channel(32, move |mut out: iced::futures::channel::mpsc::Sender<Message>| async move {
@@ -215,7 +231,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
                 let mut forward = out.clone();
                 let relay = tokio::spawn(async move { while let Ok((d, t)) = rx.recv().await { let _ = forward.send(Message::Pet(Action::HatchProgress(run, d, t))).await; } });
                 let result = async {
-                    let config = mercury_engine::petgen::portal_config().await.map_err(|_| "Sign in to Nous Portal (Settings › Accounts) to generate pets.".to_owned())?;
+                    let config = mercury_engine::petgen::portal_config().await.map_err(|_| tr("Sign in to Nous Portal (Settings › Accounts) to generate pets.").to_owned())?;
                     let sheet = mercury_engine::petgen::hatch(&config, mercury_engine::petgen::DEFAULT_MODEL, &base, &concept, &style, move |d, t| { let _ = tx.try_send((d, t)); }).await.map_err(|e| format!("{e:#}"))?;
                     std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
                     sheet.save(target.join("sprite.png")).map_err(|e| e.to_string())?;
@@ -227,11 +243,11 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
                 let _ = out.send(Message::Pet(Action::Hatched(run, result))).await;
             }), |m| m);
         }
-        Action::HatchProgress(run, d, t) if run == state.hatchery.run => state.hatchery.busy = Some(format!("Hatching… animation {d} of {t}")),
+        Action::HatchProgress(run, d, t) if run == state.hatchery.run => state.hatchery.busy = Some(crate::tr_format!("Hatching… animation {d} of {t}", "正在孵化…正在绘制第 {d} 个动画，共 {t} 个", "正在孵化…正在繪製第 {d} 個動畫，共 {t} 個")),
         Action::Hatched(run, result) if run == state.hatchery.run => {
             state.hatchery.busy = None;
             match result {
-                Ok(slug) => { state.hatchery = Gen { style: state.hatchery.style.clone(), ..Gen::default() }; state.notice = Some("Your pet hatched! It's now your desktop pet.".into()); return update(app, Action::Use(Some(slug))); }
+                Ok(slug) => { state.hatchery = Gen { style: state.hatchery.style.clone(), ..Gen::default() }; state.notice = Some(tr("Your pet hatched! It's now your desktop pet.").into()); return update(app, Action::Use(Some(slug))); }
                 Err(e) => state.error = Some(e),
             }
         }
@@ -250,21 +266,24 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     let state = &app.pets; let p = ui::palette(app.dark);
     let current = state.sheet.as_ref().map(|s| s.0.clone());
     let mut col = column![
-        row![text("Adopt a pet from petdex — it lives on your desktop and reacts while Mercury works.").size(12).color(p.muted).width(Fill),
-            button(text(if current.is_some() { "Use the egg" } else { "Using the egg" }).size(11)).style(ui::quiet_button).on_press_maybe(current.is_some().then(|| Message::Pet(Action::Use(None))))].align_y(Alignment::Center),
+        row![text(tr("Adopt a pet from petdex — it lives on your desktop and reacts while Mercury works.")).size(12).color(p.muted).width(Fill),
+            button(text(if current.is_some() { tr("Use the egg") } else { tr("Using the egg") }).size(11)).style(ui::quiet_button).on_press_maybe(current.is_some().then(|| Message::Pet(Action::Use(None))))].align_y(Alignment::Center),
     ].spacing(12);
     if let Some(e) = &state.error { col = col.push(text(e.clone()).size(12).color(Color::from_rgb8(0xd1, 0x43, 0x43))); }
     else if let Some(n) = &state.notice { col = col.push(text(n.clone()).size(12).color(p.muted)); }
     if !state.installed.is_empty() {
-        col = col.push(text("YOUR PETS").size(10).font(ui::medium()).color(p.muted));
+        col = col.push(text(tr("YOUR PETS")).size(10).font(ui::medium()).color(p.muted));
         let mut line = row![].spacing(10);
         for slug in &state.installed {
             let chosen = current.as_deref() == Some(slug.as_str());
             let mut card = column![].spacing(4).align_x(Alignment::Center).width(110);
-            if let Some(thumb) = state.thumbs.get(slug) { card = card.push(image(thumb.clone()).width(76).height(83)); }
-            card = card.push(text(slug.split('-').next().unwrap_or(slug).to_owned()).size(11));
-            card = card.push(row![button(text(if chosen { "In use" } else { "Use" }).size(10)).padding([2, 6]).on_press_maybe((!chosen).then(|| Message::Pet(Action::Use(Some(slug.clone()))))),
-                button(text("Remove").size(10)).padding([2, 6]).style(ui::quiet_button).on_press(Message::Pet(Action::Remove(slug.clone())))].spacing(4));
+            let label = if let Some((thumb, name)) = state.thumbs.get(slug) {
+                card = card.push(image(thumb.clone()).width(76).height(83));
+                name
+            } else { slug };
+            card = card.push(text(label).size(11));
+            card = card.push(row![button(text(if chosen { tr("In use") } else { tr("Use") }).size(10)).padding([2, 6]).on_press_maybe((!chosen).then(|| Message::Pet(Action::Use(Some(slug.clone()))))),
+                button(text(tr("Remove")).size(10)).padding([2, 6]).style(ui::quiet_button).on_press(Message::Pet(Action::Remove(slug.clone())))].spacing(4));
             line = line.push(container(card).padding(8).style(move |_| ui::panel(p.card, 8.0, Some(if chosen { p.accent } else { p.border }))));
         }
         col = col.push(scrollable(line).direction(iced::widget::scrollable::Direction::Horizontal(Default::default())));
@@ -272,10 +291,10 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     // Generate
     let hatch = &state.hatchery;
     let busy = hatch.busy.is_some();
-    let mut make = column![text("GENERATE A PET").size(10).font(ui::medium()).color(p.muted),
-        row![text_input("Describe your pet — e.g. a sleepy fox astronaut with a red scarf", &hatch.concept).on_input(|v| Message::Pet(Action::GenConcept(v))).on_submit_maybe((!busy).then_some(Message::Pet(Action::GenDraft))).size(13).padding([7, 10]).width(Fill),
+    let mut make = column![text(tr("GENERATE A PET")).size(10).font(ui::medium()).color(p.muted),
+        row![text_input(tr("Describe your pet — e.g. a sleepy fox astronaut with a red scarf"), &hatch.concept).on_input(|v| Message::Pet(Action::GenConcept(v))).on_submit_maybe((!busy).then_some(Message::Pet(Action::GenDraft))).size(13).padding([7, 10]).width(Fill),
             iced::widget::pick_list(mercury_engine::petgen::STYLES.map(str::to_owned).to_vec(), Some(if hatch.style.is_empty() { "auto".to_owned() } else { hatch.style.clone() }), |v| Message::Pet(Action::GenStyle(v))).text_size(12).padding([6, 8]),
-            button(text("Draw looks").size(12)).padding([7, 12]).on_press_maybe((!busy).then_some(Message::Pet(Action::GenDraft)))].spacing(8).align_y(Alignment::Center),
+            button(text(tr("Draw looks")).size(12)).padding([7, 12]).on_press_maybe((!busy).then_some(Message::Pet(Action::GenDraft)))].spacing(8).align_y(Alignment::Center),
     ].spacing(8);
     if let Some(b) = &hatch.busy { make = make.push(text(b.clone()).size(12).color(p.accent)); }
     if !hatch.drafts.is_empty() {
@@ -285,25 +304,25 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
             looks = looks.push(button(image(handle.clone()).width(110).height(110)).padding(6).on_press_maybe((!busy).then_some(Message::Pet(Action::GenPick(i))))
                 .style(move |_, _| button::Style { background: Some(p.card.into()), border: iced::Border { radius: 8.0.into(), width: if chosen { 2.0 } else { 1.0 }, color: if chosen { p.accent } else { p.border } }, ..Default::default() }));
         }
-        make = make.push(looks).push(row![text("Name").size(12), text_input("Name", &hatch.name).on_input(|v| Message::Pet(Action::GenName(v))).size(12).padding([5, 8]).width(200), Space::new().width(Fill),
-            button(text("Start over").size(11)).style(ui::quiet_button).on_press_maybe((!busy).then_some(Message::Pet(Action::GenReset))),
-            button(text("Hatch this one").size(12)).padding([6, 12]).on_press_maybe((!busy && hatch.pick.is_some()).then_some(Message::Pet(Action::Hatch)))].spacing(8).align_y(Alignment::Center))
-            .push(text("Hatching draws nine animations with your Nous Portal account; it takes a few minutes.").size(11).color(p.muted));
+        make = make.push(looks).push(row![text(tr("Name")).size(12), text_input(tr("Name"), &hatch.name).on_input(|v| Message::Pet(Action::GenName(v))).size(12).padding([5, 8]).width(200), Space::new().width(Fill),
+            button(text(tr("Start over")).size(11)).style(ui::quiet_button).on_press_maybe((!busy).then_some(Message::Pet(Action::GenReset))),
+            button(text(tr("Hatch this one")).size(12)).padding([6, 12]).on_press_maybe((!busy && hatch.pick.is_some()).then_some(Message::Pet(Action::Hatch)))].spacing(8).align_y(Alignment::Center))
+            .push(text(tr("Hatching draws nine animations with your Nous Portal account; it takes a few minutes.")).size(11).color(p.muted));
     }
     col = col.push(container(make).padding(14).width(Fill).style(move |_| ui::panel(p.card, 10.0, Some(p.border))));
-    col = col.push(row![text("GALLERY").size(10).font(ui::medium()).color(p.muted), Space::new().width(Fill),
-        text_input("Search pets…", &state.search).on_input(|v| Message::Pet(Action::Search(v))).size(12).padding([5, 8]).width(240)].align_y(Alignment::Center));
-    if state.loading { col = col.push(text("Loading the gallery…").size(12).color(p.muted)); }
+    col = col.push(row![text(tr("GALLERY")).size(10).font(ui::medium()).color(p.muted), Space::new().width(Fill),
+        text_input(tr("Search pets…"), &state.search).on_input(|v| Message::Pet(Action::Search(v))).size(12).padding([5, 8]).width(240)].align_y(Alignment::Center));
+    if state.loading { col = col.push(text(tr("Loading the gallery…")).size(12).color(p.muted)); }
     let q = state.search.to_lowercase();
     let matches: Vec<&Entry> = state.manifest.iter().filter(|e| q.is_empty() || e.display_name.to_lowercase().contains(&q) || e.kind.to_lowercase().contains(&q)).take(60).collect();
-    if !state.manifest.is_empty() { col = col.push(text(format!("{} pets · showing {}", state.manifest.len(), matches.len())).size(11).color(p.muted)); }
+    if !state.manifest.is_empty() { col = col.push(text(crate::tr_format!("{} pets · showing {}", "共 {} 只宠物 · 显示 {} 只", "共 {} 隻寵物 · 顯示 {} 隻", state.manifest.len(), matches.len())).size(11).color(p.muted)); }
     for chunk in matches.chunks(3) {
         let mut line = row![].spacing(10);
         for e in chunk {
             let have = state.installed.contains(&e.slug);
             let busy = state.busy.as_deref() == Some(e.slug.as_str());
-            line = line.push(container(row![column![text(e.display_name.clone()).size(13), text(format!("{}{}", e.kind, if e.submitted_by.is_empty() { String::new() } else { format!(" · by {}", e.submitted_by) })).size(10).color(p.muted)].spacing(2).width(Fill),
-                button(text(if have { "Adopted" } else if busy { "Adopting…" } else { "Adopt" }).size(11)).padding([4, 10]).on_press_maybe((!have && state.busy.is_none()).then(|| Message::Pet(Action::Adopt(e.slug.clone()))))].align_y(Alignment::Center))
+            line = line.push(container(row![column![text(e.display_name.clone()).size(13), text(format!("{}{}", e.kind, if e.submitted_by.is_empty() { String::new() } else { crate::tr_format!(" · by {}", " · 作者：{}", " · 作者：{}", e.submitted_by) })).size(10).color(p.muted)].spacing(2).width(Fill),
+                button(text(if have { tr("Adopted") } else if busy { tr("Adopting…") } else { tr("Adopt") }).size(11)).padding([4, 10]).on_press_maybe((!have && state.busy.is_none()).then(|| Message::Pet(Action::Adopt(e.slug.clone()))))].align_y(Alignment::Center))
                 .padding(10).width(Fill).style(move |_| ui::panel(p.card, 8.0, Some(p.border))));
         }
         for _ in chunk.len()..3 { line = line.push(Space::new().width(Fill)); }
@@ -315,6 +334,32 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn chinese_pet_names_are_kept_separate_from_ascii_directory_ids() {
+        let root = tempfile::tempdir().unwrap();
+        let slug = slugify("小狐狸");
+        assert!(safe(&slug));
+        let folder = dir(root.path()).join(&slug);
+        std::fs::create_dir_all(&folder).unwrap();
+        assert_eq!(pet_name(root.path(), &slug), "pet");
+        for (name, expected) in [
+            ("小狐狸", "小狐狸"), (" 小龍 ", "小龍"), ("  ", "pet"), ("小\n龍", "pet"),
+            ("一二三四五六七八九", "一二三四五六七…"),
+        ] {
+            let data = serde_json::json!({"displayName": name});
+            std::fs::write(folder.join("pet.json"), data.to_string()).unwrap();
+            assert_eq!(pet_name(root.path(), &slug), expected);
+        }
+        let path = folder.join("pet.json");
+        let json = r#"{"displayName":"小龍"}"#;
+        let mut data = " ".repeat(256 * 1024 - json.len()) + json;
+        std::fs::write(&path, &data).unwrap();
+        assert_eq!(pet_name(root.path(), &slug), "小龍");
+        data.push(' ');
+        std::fs::write(&path, &data).unwrap();
+        assert_eq!(pet_name(root.path(), &slug), "pet");
+    }
+
     fn rgba(handle: &image::Handle) -> &[u8] {
         match handle {
             image::Handle::Rgba { pixels, .. } => pixels.as_ref(),
@@ -458,8 +503,13 @@ mod gallery_tests {
     fn opening_the_gallery_schedules_its_load_and_enter_keeps_the_current_generation() {
         crate::interaction_tests::isolated_ui_test(|| {
             let (mut app, _boot) = Mercury::new();
+            let folder = dir(app.library.as_ref().unwrap().root()).join("pet-123456");
+            std::fs::create_dir_all(&folder).unwrap();
+            ::image::RgbaImage::new(FRAME_W, FRAME_H).save(folder.join("sprite.png")).unwrap();
+            std::fs::write(folder.join("pet.json"), r#"{"displayName":"小龍"}"#).unwrap();
             let fetch = app.update(Message::Navigate(crate::Screen::Pets));
             assert!(app.pets.loading && fetch.units() > 0);
+            assert_eq!(app.pets.thumbs["pet-123456"].1, "小龍");
             app.pets.hatchery.concept = "a fox".into();
             app.pets.hatchery.busy = Some("Hatching".into());
             let run = app.pets.hatchery.run;

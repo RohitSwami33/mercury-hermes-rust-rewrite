@@ -47,6 +47,10 @@ row, so a reply writes its own rows rather than the whole chat, and a chat's tra
 state are saved in one transaction. The database uses WAL, full syncing, and overwrites what is
 deleted. It is readable only by the user's account.
 
+In **Settings → Backup**, choose **Measure** under **Local chat storage**. The desktop runs [`Library::storage_usage`](src/storage.rs) on a background thread. File counts and logical sizes include the database and journals, chat attachments, usage ledgers, other session files (including governed-memory receipts), locally stored gateway views, profile uploads and session-scoped uploads. Database totals also cover routines. Hard links count once per name. Workspaces, other profiles and files on remote machines are outside the scan.
+
+The report is read-only. It counts regular `web-` files strictly older than seven days as a subset of staged uploads, using the gateway's cleanup rule. The gateway checks those files on the next web upload. The scanner marks a total as partial if it skips links or inaccessible entries, or if a tree exceeds 24 directory levels or the shared 100,000-entry budget.
+
 Webhook subscriptions live per profile in `webhooks.json` (`Library::webhooks`, `create_webhook`, `rotate_webhook_secret`, `set_webhook_enabled`, `delete_webhook`). Each route pins a `SignatureScheme` (`generic` timestamped V2 / Standard Webhooks by default, or `github`, `gitlab`, `linear`), optional declarative `filters`, and optional entity `coalesce` settings. Obsolete body-only generic V1 signatures are rejected.
 
 Every named profile records a random id in `mercury-profile-identity.json`, minted the first time anything opens a profile that predates the record. Loading `SOUL.md` for editing and saving it or a plugin's settings run under the profile mutation lock, the same lock creation, rename, deletion and import take. A save refuses a home that no longer exists or records another id and asks the user to reopen the profile. Creation and import record a fresh id. Opening a retired home is refused.
@@ -93,6 +97,20 @@ filter, and case-insensitive title/native-ID/imported-Hermes-ID search. Pinned
 sessions appear first in durable pin order, followed by recent conversations.
 `session(id)` remains available for direct lookup of an archived conversation.
 Version-one catalogs written before these fields existed upgrade additively.
+
+`Library::catalog_snapshot()` reads and validates the catalog once for related
+views. A snapshot owns its metadata and releases the catalog lock before
+filtering or sorting. Use `has_sessions` for an existence check, `list_sessions`
+for ordered results and `session` for a specific ID. A new refresh takes a new
+snapshot so another window's changes become visible. Writes and recovery still
+go through the live library.
+
+Run `cargo test --locked -p mercury-library --lib catalog_snapshot::tests`
+for selection, filter and missing-folder checks. To compare six separate
+reads with one snapshot over 1,000 local conversation folders, run
+`cargo test --locked -p mercury-library --lib compare_startup_catalog_reads -- --ignored --nocapture`.
+The measurement covers catalog I/O, validation and projection. It excludes
+gateway startup and window rendering.
 
 An original one-conversation Rust `conversation.json` at the library root is
 copied into the catalog once. Its source file is retained unchanged.

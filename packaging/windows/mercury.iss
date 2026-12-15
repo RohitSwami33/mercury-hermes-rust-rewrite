@@ -24,6 +24,18 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
+; Use the Windows UI language when available. /LANG=zhHans or /LANG=zhHant overrides it.
+ShowLanguageDialog=auto
+
+[Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
+Name: "zhHans"; MessagesFile: "compiler:Default.isl,zh-Hans.isl"
+Name: "zhHant"; MessagesFile: "compiler:Default.isl,zh-Hant.isl"
+
+[CustomMessages]
+english.MercuryDesktopShortcut=Create a desktop shortcut
+english.MercuryStart=Start Mercury
+
 [InstallDelete]
 ; Retire the previous launchers and shortcuts when upgrading in place.
 Type: files; Name: "{app}\Hermes.exe"
@@ -36,12 +48,12 @@ Type: filesandordirs; Name: "{app}\python"
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
 [Tasks]
-Name: desktopicon; Description: "Create a desktop shortcut"; Flags: unchecked
+Name: desktopicon; Description: "{cm:MercuryDesktopShortcut}"; Flags: unchecked
 [Icons]
 Name: "{autoprograms}\Mercury"; Filename: "{app}\Mercury.exe"; IconFilename: "{app}\Mercury.ico"
 Name: "{autodesktop}\Mercury"; Filename: "{app}\Mercury.exe"; IconFilename: "{app}\Mercury.ico"; Tasks: desktopicon
 [Run]
-Filename: "{app}\Mercury.exe"; Description: "Start Mercury"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\Mercury.exe"; Description: "{cm:MercuryStart}"; Flags: nowait postinstall skipifsilent
 
 [Registry]
 Root: HKCU; Subkey: "Software\Classes\mercury"; ValueType: string; ValueName: ""; ValueData: "URL:Mercury sign-in"; Flags: uninsdeletekey

@@ -100,7 +100,7 @@ async fn capture_screens() {
     assert!(app.reasoning.anchor.is_some(), "the picker opens on its trigger");
     let _ = app.update(Message::Reasoning(reasoning::Action::Pick("high")));
     assert_eq!(app.models.options.reasoning_effort.as_deref(), Some("high"));
-    assert_eq!(app.models.reasoning_label(app.config.kind), "High");
+    assert_eq!(app.models.reasoning_label(app.config.kind), i18n::language().select("High", "高", "高"));
     shoot(&app, &mut renderer, "06-reasoning-open").await;
     let _ = app.update(Message::Reasoning(reasoning::Action::Close));
     drop(app);

@@ -1,6 +1,7 @@
 //! Native Scheduled jobs overlay, projected from stock 0284ce17 app/cron.
 //! The in-app ticker serves this native profile while Mercury is open. External
 //! delivery, blueprints, scripts and monitor jobs remain outside this port.
+use crate::i18n::tr;
 use crate::appearance::text;
 use crate::ui;
 use chrono::Utc;
@@ -81,7 +82,7 @@ impl TriggerResult {
         {
             return Ok(Self::Completed { run_id: id.to_owned() });
         }
-        Err(reply["error"].as_str().unwrap_or("Scheduled run could not start").to_owned())
+        Err(reply["error"].as_str().unwrap_or(tr("Scheduled run could not start")).to_owned())
     }
 }
 #[derive(Clone, Debug)]
@@ -132,13 +133,13 @@ impl Frequency {
 impl fmt::Display for Frequency {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Daily => "Daily",
-            Self::Weekdays => "Weekdays",
-            Self::Weekly => "Weekly",
-            Self::Monthly => "Monthly",
-            Self::Hourly => "Hourly",
-            Self::Every15 => "Every 15 minutes",
-            Self::Custom => "Custom",
+            Self::Daily => tr("Daily"),
+            Self::Weekdays => tr("Weekdays"),
+            Self::Weekly => tr("Weekly"),
+            Self::Monthly => tr("Monthly"),
+            Self::Hourly => tr("Hourly"),
+            Self::Every15 => tr("Every 15 minutes"),
+            Self::Custom => tr("Custom"),
         })
     }
 }
@@ -151,10 +152,18 @@ pub enum CatchUp {
 impl fmt::Display for CatchUp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Default => "Default",
-            Self::Run => "Run once",
-            Self::Skip => "Skip",
+            Self::Default => tr("Default"),
+            Self::Run => tr("Run once"),
+            Self::Skip => tr("Skip"),
         })
+    }
+}
+// Render localized choices while passing the original schedule and enum values.
+#[derive(Clone, PartialEq)]
+struct Choice(String);
+impl fmt::Display for Choice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(tr(&self.0))
     }
 }
 struct Editor {
@@ -268,7 +277,7 @@ impl Scheduled {
     }
     fn pending_trigger(&self, job: &str, clear: Option<&str>) -> Result<String, String> {
         use fs2::FileExt;
-        let root = self.profile.as_ref().ok_or("No active profile")?.join("cron");
+        let root = self.profile.as_ref().ok_or(tr("No active profile"))?.join("cron");
         std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
         let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(root.join(".manual-requests.lock")).map_err(|e| e.to_string())?;
         lock.lock_exclusive().map_err(|e| e.to_string())?;
@@ -393,7 +402,8 @@ impl Scheduled {
                     Ok((name, schedule, prompt)) => {
                         let _ = self.update(Action::Scratch, config.clone());
                         if let Some(editor) = &mut self.editor {
-                            editor.draft.name = name; editor.draft.schedule = schedule.clone(); editor.draft.prompt = prompt.clone();
+                            editor.draft.name = tr(&name).to_owned(); editor.draft.schedule = schedule.clone(); editor.draft.prompt = prompt.clone();
+                            editor.draft.required_skills.clone_from(&t.required_skills);
                             editor.prompt = text_editor::Content::with_text(&prompt);
                             editor.frequency = Frequency::for_expression(&schedule);
                         }
@@ -512,12 +522,14 @@ impl Scheduled {
                     draft.provider = None;
                 }
                 let id = editor.id.clone();
+                let profile = self.profile.clone();
                 let scope = self.scope;
                 self.busy = true;
                 self.error = None;
                 return Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
+                            super::routines::check_setup(profile.as_deref(), &draft.required_skills)?;
                             if let Some(id) = id {
                                 store.update(&id, draft, Utc::now())
                             } else {
@@ -618,37 +630,44 @@ impl Scheduled {
     fn templates_view(&self) -> Element<'_, Action> {
         use super::routines::TEMPLATES;
         if let Some((i, values)) = &self.template && let Some(t) = TEMPLATES.get(*i) {
-            let mut form = column![text(t.title.clone()).size(15).font(semibold()), text(t.description.clone()).size(12).style(muted)].spacing(10);
+            let mut form = column![text(tr(&t.title)).size(15).font(semibold()), text(tr(&t.description)).size(12).style(muted)].spacing(10);
+            for skill in &t.required_skills {
+                form = form.push(text(crate::tr_format!(
+                    "Install and enable {skill} in Skills for this profile. Installing a skill grants no account access.",
+                    "请在此配置的技能中安装并启用 {skill}。安装技能不会授予账号访问权限。",
+                    "請在此設定檔的技能中安裝並啟用 {skill}。安裝技能不會授予帳號存取權限。"
+                )).size(12));
+            }
             for slot in t.slots.iter().filter(|s| s.name != "deliver") {
                 let value = values.get(&slot.name).cloned().unwrap_or_default();
                 let name = slot.name.clone();
                 let control: Element<'_, Action> = if slot.kind == "enum" && !slot.options.is_empty() {
-                    pick_list(slot.options.clone(), Some(value), move |v| Action::TemplateSlot(name.clone(), v)).text_size(12).padding([5, 8]).into()
+                    pick_list(slot.options.iter().cloned().map(Choice).collect::<Vec<_>>(), Some(Choice(value)), move |v| Action::TemplateSlot(name.clone(), v.0)).text_size(12).padding([5, 8]).into()
                 } else if slot.kind == "weekdays" {
-                    pick_list(["everyday", "weekdays", "weekends", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"].map(str::to_owned).to_vec(), Some(value), move |v| Action::TemplateSlot(name.clone(), v)).text_size(12).padding([5, 8]).into()
+                    pick_list(["everyday", "weekdays", "weekends", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"].map(|day| Choice(day.into())).to_vec(), Some(Choice(value)), move |v| Action::TemplateSlot(name.clone(), v.0)).text_size(12).padding([5, 8]).into()
                 } else {
-                    text_input(&slot.default, &value).on_input(move |v| Action::TemplateSlot(name.clone(), v)).size(12).padding([6, 8]).width(if slot.kind == "time" { 90.0 } else { 360.0 }).into()
+                    text_input(tr(&slot.default), &value).on_input(move |v| Action::TemplateSlot(name.clone(), v)).size(12).padding([6, 8]).width(if slot.kind == "time" { 90.0 } else { 360.0 }).into()
                 };
-                let mut label = column![text(slot.label.clone()).size(12)].spacing(2).width(220);
-                if !slot.help.is_empty() { label = label.push(text(slot.help.clone()).size(10).style(muted)); }
+                let mut label = column![text(tr(&slot.label)).size(12)].spacing(2).width(220);
+                if !slot.help.is_empty() { label = label.push(text(tr(&slot.help)).size(10).style(muted)); }
                 form = form.push(row![label, control].spacing(14).align_y(Alignment::Center));
             }
-            form = form.push(row![button(text("Back").size(12)).on_press(Action::New).style(quiet), Space::new().width(Fill),
-                button(text("Continue").size(12)).on_press(Action::TemplateUse).padding([6, 14])].spacing(8));
+            form = form.push(row![button(text(tr("Back")).size(12)).on_press(Action::New).style(quiet), Space::new().width(Fill),
+                button(text(tr("Continue")).size(12)).on_press(Action::TemplateUse).padding([6, 14])].spacing(8));
             return scrollable(container(form).padding(16).max_width(680)).height(Fill).into();
         }
-        let mut col = column![row![text("Start from a template").size(15).font(semibold()), Space::new().width(Fill),
-            button(text("Start from scratch").size(12).style(strong)).on_press(Action::Scratch).style(quiet), button(text("Cancel").size(12).style(strong)).on_press(Action::TemplatesClose).style(quiet)].spacing(8).align_y(Alignment::Center)].spacing(10);
-        col = col.push(text_input("Search templates", &self.template_query).on_input(Action::TemplateSearch).size(12).padding([7, 10]));
+        let mut col = column![row![text(tr("Start from a template")).size(15).font(semibold()), Space::new().width(Fill),
+            button(text(tr("Start from scratch")).size(12).style(strong)).on_press(Action::Scratch).style(quiet), button(text(tr("Cancel")).size(12).style(strong)).on_press(Action::TemplatesClose).style(quiet)].spacing(8).align_y(Alignment::Center)].spacing(10);
+        col = col.push(text_input(tr("Search templates"), &self.template_query).on_input(Action::TemplateSearch).size(12).padding([7, 10]));
         let groups = super::routines::groups(&TEMPLATES, &self.template_query);
-        if groups.is_empty() { col = col.push(text("No template matches.").size(12).style(muted)); }
+        if groups.is_empty() { col = col.push(text(tr("No template matches.")).size(12).style(muted)); }
         for (category, items) in groups {
             col = col.push(text(super::routines::category_label(&category).to_uppercase()).size(10).font(semibold()).style(muted));
             for chunk in items.chunks(2) {
                 let mut line = row![].spacing(10);
                 for &i in chunk {
                     let t = &TEMPLATES[i];
-                    line = line.push(button(column![text(t.title.clone()).size(13).font(semibold()).style(strong), text(t.description.clone()).size(11).style(muted)].spacing(4))
+                line = line.push(button(column![text(tr(&t.title)).size(13).font(semibold()).style(strong), text(tr(&t.description)).size(11).style(muted)].spacing(4))
                         .width(Fill).padding(12).on_press(Action::TemplatePick(i)).style(move |theme, status| list_row(theme, status, false)));
                 }
                 if chunk.len() == 1 { line = line.push(Space::new().width(Fill)); }
@@ -662,7 +681,7 @@ impl Scheduled {
     pub fn view(&self) -> Element<'_, Action> {
         let header = row![
             column![
-                text("Routines").size(14).font(semibold()),
+                text(tr("Routines")).size(14).font(semibold()),
                 text(format!(
                     "{} {}",
                     self.jobs.len(),
@@ -700,7 +719,7 @@ impl Scheduled {
         let body: Element<'_, Action> = if let Some(body) = self.overlay_body() {
             body
         } else {
-            let search = text_input("Search routines...", &self.search)
+            let search = text_input(tr("Search routines..."), &self.search)
                 .on_input(Action::Search)
                 .size(12)
                 .padding([6, 4]);
@@ -727,7 +746,7 @@ impl Scheduled {
                                 .style(move |theme: &Theme| text_widget::Style {
                                     color: Some(state_color(theme, &state))
                                 }),
-                            column![text(title).size(12), row![text(meta).size(10).style(muted), Space::new().width(Fill), text(chip).size(9).style(move |theme: &Theme| text_widget::Style {
+                            column![text(title).size(12), row![text(meta).size(10).style(muted), Space::new().width(Fill), text(tr(chip)).size(9).style(move |theme: &Theme| text_widget::Style {
                                     color: Some(match chip { "Failed" | "Overdue" => theme.palette().danger, "Paused" => theme.palette().warning, "Running" | "On" => theme.palette().primary, _ => Color { a: 0.5, ..theme.palette().text } }) })]]
                                 .spacing(3)
                         ]
@@ -741,7 +760,7 @@ impl Scheduled {
                 );
             }
             list = list.push(
-                button(text("+  New routine").size(12))
+                button(text(tr("+  New routine")).size(12))
                     .on_press_maybe((self.store.is_some() && !self.busy).then_some(Action::New))
                     .width(Fill)
                     .padding([8, 6])
@@ -755,13 +774,13 @@ impl Scheduled {
                 self.detail(job, false)
             } else {
                 let title = if self.loading {
-                    "Loading cron jobs..."
+                    tr("Loading cron jobs...")
                 } else if visible == 0 && !query.is_empty() {
-                    "No matches"
+                    tr("No matches")
                 } else {
-                    "No scheduled jobs yet"
+                    tr("No scheduled jobs yet")
                 };
-                container(column![text(title).size(14),text(if query.is_empty(){"Schedule a prompt to run on a cron expression. Mercury will run it and deliver results to the destination you pick."}else{"Try a broader search query."}).size(12).style(muted)].spacing(7).max_width(400)).center_x(Fill).center_y(Fill).padding(24).height(Fill).into()
+                container(column![text(title).size(14),text(if query.is_empty(){tr("Schedule a prompt to run on a cron expression. Mercury will run it and deliver results to the destination you pick.")}else{tr("Try a broader search query.")}).size(12).style(muted)].spacing(7).max_width(400)).center_x(Fill).center_y(Fill).padding(24).height(Fill).into()
             };
             row![scrollable(list).width(208).height(Fill), detail]
                 .spacing(20)
@@ -769,7 +788,7 @@ impl Scheduled {
                 .into()
         };
         panel = panel.push(body).push(
-            text("Runs while the profile gateway is active · Unattended approval requests are denied")
+            text(tr("Runs while the profile gateway is active · Unattended approval requests are denied"))
                 .size(10)
                 .style(muted),
         );
@@ -807,7 +826,7 @@ impl Scheduled {
         use super::portal_shell::{caption, mono, roles};
         let mut list = column![].spacing(2);
         if self.jobs.len() >= PORTAL_SEARCH_FROM {
-            list = list.push(container(text_input("Search routines", &self.search).on_input(Action::Search).size(13).padding([8, 10])
+            list = list.push(container(text_input(tr("Search routines"), &self.search).on_input(Action::Search).size(13).padding([8, 10])
                 .style(move |theme, status| { let mut style = text_input::default(theme, status); style.background = roles::ink(dark, 0.04).into();
                     style.border = Border { radius: 3.0.into(), color: roles::ink(dark, 0.08), width: 1.0 }; style })).padding(iced::Padding { bottom: 10.0, ..iced::Padding::ZERO }));
         }
@@ -819,7 +838,7 @@ impl Scheduled {
         }
         let shown = self.grouped();
         if shown.is_empty() && !self.search.is_empty() {
-            list = list.push(container(text("No routines match this search").size(13).color(roles::ink(dark, 0.5))).padding([8, 10]));
+            list = list.push(container(text(tr("No routines match this search")).size(13).color(roles::ink(dark, 0.5))).padding([8, 10]));
         }
         let mut last = None;
         for (job, group, chip) in &shown {
@@ -834,7 +853,7 @@ impl Scheduled {
             let dot = container(Space::new().width(7).height(7)).style(move |_| ui::panel(chip_ink, 4.0, None));
             let ink = if selected { roles::ink(dark, 1.0) } else { roles::ink(dark, 0.78) };
             list = list.push(button(container(row![dot, text(short(job.title(), 30)).size(13).font(if selected { ui::medium() } else { iced::Font::DEFAULT }).color(ink).width(Fill),
-                    text(*chip).size(11).font(mono()).color(chip_ink)].spacing(10).align_y(Alignment::Center)).center_y(Fill))
+                    text(tr(chip)).size(11).font(mono()).color(chip_ink)].spacing(10).align_y(Alignment::Center)).center_y(Fill))
                 .height(40).padding([0, 10]).width(Fill)
                 .on_press(Action::Select(job.id.clone()))
                 .style(move |_, status| button::Style {
@@ -864,8 +883,8 @@ impl Scheduled {
             Some(job) if self.editor.is_none() && !self.templates => self.portal_detail_header(job, dark),
             _ => {
                 let count = self.jobs.len();
-                let description = format!("{count} {} · Runs while the profile gateway is active; unattended approvals are denied", if count == 1 { "routine" } else { "routines" });
-                super::portal_shell::page_header("Routines", Some(description),
+                let description = crate::tr_format!("{count} {} · Runs while the profile gateway is active; unattended approvals are denied", "{count} {} · 个人资料的网关运行时生效，无人处理的审批请求将被拒绝", "{count} {} · 設定檔的閘道執行時生效，無人處理的核准請求將被拒絕", if count == 1 { tr("routine") } else { tr("routines") });
+                super::portal_shell::page_header(tr("Routines"), Some(description),
                     Some(portal_icon_button("\u{eb37}", (!self.loading).then_some(Action::Refresh), dark)), dark)
             }
         };
@@ -878,9 +897,9 @@ impl Scheduled {
             (None, Some(job)) => scrollable(self.detail(job, true)).height(Fill).into(),
             (None, None) => {
                 let (title, description, start) = match (self.loading, self.jobs.is_empty()) {
-                    (true, _) => ("Loading routines...", "", false),
-                    (false, true) => ("No routines yet", "Let an agent do something on its own at the times you choose, and send you the results.", true),
-                    (false, false) => ("Pick a routine", "Its schedule, prompt and runs open here.", false),
+                    (true, _) => (tr("Loading routines..."), "", false),
+                    (false, true) => (tr("No routines yet"), tr("Let an agent do something on its own at the times you choose, and send you the results."), true),
+                    (false, false) => (tr("Pick a routine"), tr("Its schedule, prompt and runs open here."), false),
                 };
                 let mut empty = column![text(title).size(18).font(ui::medium()).color(roles::ink(dark, 0.92))].spacing(8).align_x(Alignment::Center).max_width(380);
                 if !description.is_empty() {
@@ -888,7 +907,7 @@ impl Scheduled {
                 }
                 if start {
                     empty = empty.push(Space::new().height(10))
-                        .push(button(row![text("\u{ea60}").font(iced::Font::with_name("codicon")).size(14), text("New routine").size(13).font(ui::medium())].spacing(8).align_y(Alignment::Center))
+                        .push(button(row![text("\u{ea60}").font(iced::Font::with_name("codicon")).size(14), text(tr("New routine")).size(13).font(ui::medium())].spacing(8).align_y(Alignment::Center))
                             .padding([9, 14]).on_press_maybe(self.can_create().then_some(Action::New))
                             .style(move |_, status| button::Style { background: Some(roles::ink(dark, if matches!(status, button::Status::Hovered) { 0.10 } else { 0.07 }).into()),
                                 text_color: roles::ink(dark, 1.0), border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() }));
@@ -905,15 +924,15 @@ impl Scheduled {
         use super::portal_shell::{caption, mono, roles};
         let (_, chip) = super::routines::classify(job, self.running_for(&job.id).is_some(), Utc::now());
         let tone = tone(chip, dark);
-        let chip = container(text(caption(chip)).size(10).font(mono()).color(tone)).padding([3, 8])
+        let chip = container(text(caption(tr(chip))).size(10).font(mono()).color(tone)).padding([3, 8])
             .style(move |_| ui::panel(roles::over(dark, tone, 0.14), 3.0, None));
         let title = row![text(short(job.title(), 48)).size(40).font(crate::appearance::DISPLAY_FONT).line_height(1.1), chip].spacing(14).align_y(Alignment::Center);
         let live = self.runs_for(&job.id).iter().find(|run| run.status.live());
         let run: Element<'_, Action> = match live {
-            Some(run) => portal_text_button("\u{ead7}", "Stop", Some(Action::Stop(run.id.clone())), false, dark),
-            None if job.import_review_pending() => portal_text_button("\u{eb2c}", "Activate locally",
+            Some(run) => portal_text_button("\u{ead7}", tr("Stop"), Some(Action::Stop(run.id.clone())), false, dark),
+            None if job.import_review_pending() => portal_text_button("\u{eb2c}", tr("Activate locally"),
                 (!self.busy).then(|| Action::ActivateLocal(job.id.clone(), job.definition_revision)), true, dark),
-            None => portal_text_button("\u{eb2c}", if job.enabled { "Run now" } else { "Run routine" }, (!self.busy).then(|| Action::Trigger(job.id.clone())), true, dark),
+            None => portal_text_button("\u{eb2c}", if job.enabled { tr("Run now") } else { tr("Run routine") }, (!self.busy).then(|| Action::Trigger(job.id.clone())), true, dark),
         };
         let toggle = if job.enabled { Action::Pause(job.id.clone()) } else { Action::Resume(job.id.clone()) };
         let mut actions = row![run].spacing(8).align_y(Alignment::Center);
@@ -923,7 +942,7 @@ impl Scheduled {
         let actions = actions
             .push(portal_icon_button("\u{ea73}", (!self.busy).then(|| Action::Edit(job.id.clone())), dark))
             .push(portal_icon_button("\u{ea81}", (!self.busy).then(|| Action::Delete(job.id.clone())), dark));
-        let crumb = row![text("Routines").size(13).color(roles::ink(dark, 0.5)), text("\u{eab6}").font(iced::Font::with_name("codicon")).size(12).color(roles::ink(dark, 0.4)),
+        let crumb = row![text(tr("Routines")).size(13).color(roles::ink(dark, 0.5)), text("\u{eab6}").font(iced::Font::with_name("codicon")).size(12).color(roles::ink(dark, 0.4)),
             text(super::profiles::current_name()).size(13).color(roles::ink(dark, 0.75))].spacing(6).align_y(Alignment::Center);
         column![crumb, container(row![container(title).width(Fill), actions].spacing(16).align_y(Alignment::Center))
             .padding(iced::Padding { top: 12.0, bottom: 28.0, ..iced::Padding::ZERO })].into()
@@ -937,10 +956,10 @@ impl Scheduled {
         let id = self.delete.as_ref()?;
         let name = self.jobs.iter().find(|job| job.id == *id).map_or(id.as_str(), |job| job.title());
         Some(container(column![
-            text("Delete routine?").size(15).font(semibold()),
-            text(format!("This will remove {name} permanently. It will stop firing immediately.")).size(12),
-            row![button(text("Cancel").size(12)).on_press(Action::DeleteCancel).style(quiet),
-                button(text("Delete").size(12)).on_press(Action::DeleteConfirm).style(button::danger)].spacing(8),
+            text(tr("Delete routine?")).size(15).font(semibold()),
+            text(crate::tr_format!("This will remove {name} permanently. It will stop firing immediately.", "{name} 将被永久移除并立即停止触发。", "{name} 將被永久移除並立即停止觸發。")).size(12),
+            row![button(text(tr("Cancel")).size(12)).on_press(Action::DeleteCancel).style(quiet),
+                button(text(tr("Delete")).size(12)).on_press(Action::DeleteConfirm).style(button::danger)].spacing(8),
         ].spacing(14)).padding(20).center_x(Fill).center_y(Fill).height(Fill).into())
     }
 
@@ -950,7 +969,7 @@ impl Scheduled {
         let runs = self.runs_for(&job.id);
         let live = runs.iter().find(|run| run.status.live());
         let mut actions = row![
-            button(text(if job.import_review_pending() { "Activate locally" } else if job.enabled { "Pause" } else { "Resume" }).size(12))
+            button(text(if job.import_review_pending() { tr("Activate locally") } else if job.enabled { tr("Pause") } else { tr("Resume") }).size(12))
                 .on_press_maybe((!self.busy).then(|| if job.import_review_pending() {
                     Action::ActivateLocal(job.id.clone(), job.definition_revision)
                 } else if job.enabled {
@@ -959,17 +978,17 @@ impl Scheduled {
                     Action::Resume(job.id.clone())
                 }))
                 .style(quiet),
-            button(text("Edit cron").size(12))
+            button(text(tr("Edit cron")).size(12))
                 .on_press_maybe((!self.busy).then(|| Action::Edit(job.id.clone())))
                 .style(quiet),
-            button(text("Delete").size(12))
+            button(text(tr("Delete")).size(12))
                 .on_press_maybe((!self.busy).then(|| Action::Delete(job.id.clone())))
                 .style(quiet)
         ]
         .spacing(6);
         actions = if let Some(run) = live {
             actions.push(
-                button(text("Stop").size(12))
+                button(text(tr("Stop")).size(12))
                     .on_press(Action::Stop(run.id.clone()))
                     .style(button::danger),
             )
@@ -979,9 +998,9 @@ impl Scheduled {
             actions.push(
                 button(
                     text(if job.state == "completed" {
-                        "Run again"
+                        tr("Run again")
                     } else {
-                        "Trigger now"
+                        tr("Trigger now")
                     })
                     .size(12),
                 )
@@ -995,9 +1014,9 @@ impl Scheduled {
             .and_then(|at| cron::instant(at).ok())
             .is_some_and(|at| Utc::now().signed_duration_since(at).num_minutes() > 15)
         {
-            "Overdue since"
+            tr("Overdue since")
         } else {
-            "Next"
+            tr("Next")
         };
         let mut detail = column![].spacing(12);
         if !portal {
@@ -1017,32 +1036,32 @@ impl Scheduled {
                 job.timezone())).size(13));
         }
         let mut detail = detail.extend([
-            meta("Frequency", job.schedule.display()),
-            meta("Last", job.last_run_at.as_deref().unwrap_or("—")),
+            meta(tr("Frequency"), job.schedule.display()),
+            meta(tr("Last"), job.last_run_at.as_deref().unwrap_or("—")),
             meta(next_label, job.next_run_at.as_deref().unwrap_or("—")),
-            meta("Deliver to", delivery_label(&job.deliver)),
-            meta("Timezone", job.timezone()),
+            meta(tr("Deliver to"), delivery_label(&job.deliver)),
+            meta(tr("Timezone"), job.timezone()),
             meta(
-                "Model",
-                job.model.as_deref().unwrap_or("Default (global model)")
+                tr("Model"),
+                job.model.as_deref().unwrap_or(tr("Default (global model)"))
             ),
-            text("PROMPT").size(10).style(muted).into(),
+            text(tr("PROMPT")).size(10).style(muted).into(),
             text(&job.prompt).size(13).into(),
-            text("RUN HISTORY").size(10).style(muted).into(),
+            text(tr("RUN HISTORY")).size(10).style(muted).into(),
         ]);
         if let Some(error) = &job.last_error {
-            detail = detail.push(text(format!("Last run failed: {error}")).size(12).style(
+            detail = detail.push(text(crate::tr_format!("Last run failed: {error}", "上次运行失败。{error}", "上次執行失敗。{error}")).size(12).style(
                 |theme: &Theme| text_widget::Style {
                     color: Some(theme.palette().danger),
                 },
             ));
         }
         if runs.is_empty() {
-            detail = detail.push(text("No runs yet").size(12).style(muted));
+            detail = detail.push(text(tr("No runs yet")).size(12).style(muted));
         }
         for run in runs {
             if let Some(id) = &run.gateway_session {
-                detail = detail.push(button(text("Open run chat").size(11)).on_press(Action::OpenRunChat(id.clone())).style(quiet));
+                detail = detail.push(button(text(tr("Open run chat")).size(11)).on_press(Action::OpenRunChat(id.clone())).style(quiet));
             }
             detail = detail.push(
                 button(
@@ -1074,9 +1093,9 @@ impl Scheduled {
     }
     fn editor_view<'a>(&'a self, editor: &'a Editor) -> Element<'a, Action> {
         let label = if editor.id.is_some() {
-            "Edit cron job"
+            tr("Edit cron job")
         } else {
-            "New cron job"
+            tr("New cron job")
         };
         let catch_up = match editor.draft.catch_up {
             None => CatchUp::Default,
@@ -1090,35 +1109,35 @@ impl Scheduled {
         {
             destinations.push(job.deliver.as_str());
         }
-        let mut fields=column![text(label).size(15).font(semibold()),text(if editor.id.is_some(){"Update the schedule, prompt, or delivery target. Changes apply on next run."}else{"Schedule a prompt to run automatically. Use cron syntax or a natural phrase like every 15 minutes."}).size(12).style(muted),
-            text("Name").size(12),text_input("Morning briefing",&editor.draft.name).on_input(Action::Name).size(12).padding(8),
-            text("Prompt").size(12),text_editor(&editor.prompt).on_action(Action::Prompt).height(120).padding(8),
-            text("Frequency").size(12),pick_list(Frequency::ALL,Some(editor.frequency),Action::Frequency).text_size(12).padding(8),
+        let mut fields=column![text(label).size(15).font(semibold()),text(if editor.id.is_some(){tr("Update the schedule, prompt, or delivery target. Changes apply on next run.")}else{tr("Schedule a prompt to run automatically. Use cron syntax or a natural phrase like every 15 minutes.")}).size(12).style(muted),
+            text(tr("Name")).size(12),text_input(tr("Morning briefing"),&editor.draft.name).on_input(Action::Name).size(12).padding(8),
+            text(tr("Prompt")).size(12),text_editor(&editor.prompt).on_action(Action::Prompt).height(120).padding(8),
+            text(tr("Frequency")).size(12),pick_list(Frequency::ALL,Some(editor.frequency),Action::Frequency).text_size(12).padding(8),
         ].spacing(9).max_width(600);
         if editor.frequency == Frequency::Custom {
             fields = fields
-                .push(text("Custom schedule").size(12))
+                .push(text(tr("Custom schedule")).size(12))
                 .push(
-                    text_input("0 9 * * * or weekdays at 9am", &editor.draft.schedule)
+                    text_input(tr("0 9 * * * or weekdays at 9am"), &editor.draft.schedule)
                         .on_input(Action::Schedule)
                         .size(12)
                         .padding(8),
                 )
                 .push(
-                    text("Cron expression, or phrases like every hour or weekdays at 9am.")
+                    text(tr("Cron expression, or phrases like every hour or weekdays at 9am."))
                         .size(11)
                         .style(muted),
                 );
         }
         fields = fields
-            .push(text("Timezone").size(12))
+            .push(text(tr("Timezone")).size(12))
             .push(
-                text_input("UTC or Australia/Sydney", &editor.draft.timezone)
+                text_input(tr("UTC or Australia/Sydney"), &editor.draft.timezone)
                     .on_input(Action::Timezone)
                     .size(12)
                     .padding(8),
             )
-            .push(text("Deliver to").size(12))
+            .push(text(tr("Deliver to")).size(12))
             .push(
                 pick_list(destinations, Some(delivery_label(&editor.draft.deliver)), move |target| {
                     Action::Delivery(if target == local { "local" } else { target }.to_owned())
@@ -1126,21 +1145,21 @@ impl Scheduled {
                 .text_size(12)
                 .padding(8),
             )
-            .push(text("Model").size(12))
+            .push(text(tr("Model")).size(12))
             .push(
-                text_input("Default (global model)", &editor.model)
+                text_input(tr("Default (global model)"), &editor.model)
                     .on_input(Action::Model)
                     .size(12)
                     .padding(8),
             )
-            .push(text("Script (optional)").size(12))
+            .push(text(tr("Script (optional)")).size(12))
             .push(text_input("collect.py", &editor.draft.script).on_input(Action::Script).size(12).padding(8))
-            .push(text("A .py or .sh file in this profile’s scripts folder. Its output is added to the prompt.").size(11).style(muted))
-            .push(checkbox(editor.draft.no_agent).label("Run only the script, without the agent")
+            .push(text(tr("A .py or .sh file in this profile’s scripts folder. Its output is added to the prompt.")).size(11).style(muted))
+            .push(checkbox(editor.draft.no_agent).label(tr("Run only the script, without the agent"))
                 .on_toggle_maybe((!editor.draft.script.trim().is_empty()).then_some(Action::NoAgent)).size(14).text_size(12))
-            .push(text("Run only when this changes (optional)").size(12))
-            .push(text_input("https://example.com/status or check.sh", &editor.draft.monitor).on_input(Action::Monitor).size(12).padding(8))
-            .push(text("If a run is missed").size(12))
+            .push(text(tr("Run only when this changes (optional)")).size(12))
+            .push(text_input(tr("https://example.com/status or check.sh"), &editor.draft.monitor).on_input(Action::Monitor).size(12).padding(8))
+            .push(text(tr("If a run is missed")).size(12))
             .push(
                 pick_list(
                     [CatchUp::Default, CatchUp::Run, CatchUp::Skip],
@@ -1153,16 +1172,16 @@ impl Scheduled {
             .push(
                 row![
                     Space::new().width(Fill),
-                    button(text("Cancel").size(12))
+                    button(text(tr("Cancel")).size(12))
                         .on_press_maybe((!self.busy).then_some(Action::EditorClose))
                         .style(quiet),
                     button(
                         text(if self.busy {
                             "Saving..."
                         } else if editor.id.is_some() {
-                            "Save changes"
+                            tr("Save changes")
                         } else {
-                            "Create cron"
+                            tr("Create cron")
                         })
                         .size(12)
                     )
@@ -1265,7 +1284,7 @@ fn meta<'a>(label: &'a str, value: &'a str) -> Element<'a, Action> {
 }
 
 fn delivery_label(deliver: &str) -> &str {
-    match deliver { "" | "local" => "This desktop", route => route }
+    match deliver { "" | "local" => tr("This desktop"), route => route }
 }
 
 #[cfg(test)]
@@ -1280,6 +1299,29 @@ mod trigger_tests {
 
     fn config() -> Config {
         Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() }
+    }
+
+    #[test]
+    fn chinese_template_choices_keep_schedule_ids_when_opening_the_editor() {
+        use crate::i18n::{Language, activate};
+        let i = crate::routines::TEMPLATES.iter().position(|t| t.key == "custom-reminder").unwrap();
+        activate(Some(Language::Traditional));
+        let mut scheduled = Scheduled::new();
+        let _ = scheduled.update(Action::TemplatePick(i), config());
+        let labels = crate::interaction_tests::element_texts(scheduled.templates_view().map(crate::Message::Scheduled));
+        assert!(labels.iter().any(|s| s == "本機時間，24 小時制，例如 08:00"));
+        let days = Choice("weekdays".into());
+        assert_eq!(days.to_string(), "工作日");
+        for (key, value) in [("recurrence", days.0), ("time", "09:00".into()), ("what", "Review 週報".into())] {
+            let _ = scheduled.update(Action::TemplateSlot(key.into(), value), config());
+        }
+        let _ = scheduled.update(Action::TemplateUse, config());
+        let editor = scheduled.editor.as_ref().unwrap();
+        assert_eq!(editor.draft.name, "自訂提醒");
+        assert_eq!(editor.draft.schedule, "0 9 * * 1-5");
+        assert_eq!(editor.frequency, Frequency::Weekdays);
+        assert!(editor.draft.prompt.contains("Review 週報"));
+        activate(None);
     }
 
     async fn apply(scheduled: &mut Scheduled, action: Action) {
@@ -1349,6 +1391,70 @@ mod trigger_tests {
         assert_eq!(scheduled.recent_runs(&first.id, 5), vec![(first_run.run.id, cron::stamp(now))]);
         assert_eq!(scheduled.runs_for(&first.id).len(), 1);
         assert_eq!(scheduled.runs_for(&second.id).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn morning_briefing_checks_the_current_profiles_optional_skill_at_save_time() {
+        use mercury_engine::skill_catalog::{self, WORKSPACE_ID};
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let other = tempfile::tempdir().unwrap();
+        let store = Store::open_gateway(root).unwrap();
+        let mut scheduled = Scheduled::new();
+        scheduled.store = Some(Store::open_view(root).unwrap());
+        scheduled.profile = Some(root.to_owned());
+        let i = crate::routines::TEMPLATES.iter().position(|t| t.key == "morning-brief").unwrap();
+        let _ = scheduled.update(Action::New, config());
+        let _ = scheduled.update(Action::TemplatePick(i), config());
+        let _ = scheduled.update(Action::TemplateUse, config());
+        let prompt = scheduled.editor.as_ref().unwrap().prompt.text();
+        assert!(prompt.contains(WORKSPACE_ID));
+        assert!(!prompt.contains("references/daily-brief.md"));
+        skill_catalog::install(other.path(), WORKSPACE_ID).await.unwrap();
+        let [current, previous] = skill_catalog::workspace_ids();
+        assert_ne!(current, previous);
+        assert_eq!(scheduled.editor.as_ref().unwrap().draft.required_skills, [current]);
+        for expected in ["Install ", "disabled"] {
+            for id in [current, previous] {
+                scheduled.editor.as_mut().unwrap().draft.required_skills = vec![id.to_owned()];
+                let draft = "Review today's calendar";
+                scheduled.editor.as_mut().unwrap().prompt = text_editor::Content::with_text(&draft);
+                apply(&mut scheduled, Action::Save).await;
+                assert!(scheduled.error.as_deref().unwrap().contains(expected));
+                assert!(store.jobs().unwrap().is_empty());
+                assert_eq!(scheduled.editor.as_ref().unwrap().prompt.text(), draft);
+            }
+            if expected == "Install " {
+                // An older profile keeps the document under its original catalog key.
+                let saved = serde_json::json!({"installed":{(previous):"Legacy briefing instructions"}});
+                std::fs::write(root.join("desktop-skills.json"), saved.to_string()).unwrap();
+                skill_catalog::enable(root, WORKSPACE_ID, false).unwrap();
+            }
+        }
+        skill_catalog::enable(root, WORKSPACE_ID, true).unwrap();
+        apply(&mut scheduled, Action::Save).await;
+        assert!(scheduled.error.is_none(), "{:?}", scheduled.error);
+        assert!(scheduled.editor.is_none());
+        let jobs = store.jobs().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].prompt, "Review today's calendar");
+        let required = jobs[0].draft().required_skills;
+        assert_eq!(required, [previous]);
+        assert!(crate::routines::check_setup(Some(root), &required).is_ok());
+        skill_catalog::remove(root, WORKSPACE_ID).unwrap();
+        assert!(crate::routines::check_setup(Some(root), &required).is_err());
+        assert!(crate::routines::check_setup(None, &required).is_err());
+        assert!(crate::routines::check_setup(None, &[]).is_ok());
+        assert!(crate::routines::check_setup(Some(root), &["other/skill".into()]).is_err());
+
+        let _ = scheduled.update(Action::Scratch, config());
+        let unrelated = format!("Write about Google Workspace and catalog:{current}");
+        scheduled.editor.as_mut().unwrap().prompt = text_editor::Content::with_text(&unrelated);
+        apply(&mut scheduled, Action::Save).await;
+        assert!(scheduled.error.is_none(), "{:?}", scheduled.error);
+        let jobs = store.jobs().unwrap();
+        let scratch = jobs.iter().find(|j| j.prompt == unrelated).unwrap();
+        assert!(scratch.draft().required_skills.is_empty());
     }
 
     #[tokio::test]

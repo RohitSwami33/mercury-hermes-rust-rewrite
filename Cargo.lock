@@ -2353,9 +2353,9 @@ checksum = "e1d926b4d407d372f141f93bb444696142c29d32962ccbd3531117cf3aa0bfa9"
 
 [[package]]
 name = "ecdsa"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
+checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 dependencies = [
  "der",
  "digest 0.11.3",
@@ -5519,6 +5519,7 @@ dependencies = [
  "tokio-tungstenite 0.30.0",
  "tokio-util",
  "unicode-segmentation",
+ "unicode-width",
  "url",
  "uuid",
  "vt100",
@@ -5596,6 +5597,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "sys-locale",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -5685,6 +5687,7 @@ version = "0.3.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "cap-primitives",
  "cap-std",
  "chrono",
  "flate2",

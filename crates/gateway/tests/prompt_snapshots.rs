@@ -1,3 +1,5 @@
+#[path = "prompt_snapshots/archive.rs"]
+mod archive;
 mod support;
 
 use axum::{Json, Router, extract::State, http::header, routing::post};
