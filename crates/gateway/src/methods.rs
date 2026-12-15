@@ -48,7 +48,17 @@ pub(super) const METHODS: &[&str] = &[
     "insights.get",
     "llm.oneshot",
     "machine.facts",
+    "mcp.catalog",
+    "mcp.servers.add",
     "mcp.servers.list",
+    "mcp.servers.oauth.callback",
+    "mcp.servers.oauth.cancel",
+    "mcp.servers.oauth.poll",
+    "mcp.servers.oauth.start",
+    "mcp.servers.remove",
+    "mcp.servers.set_api_key",
+    "mcp.servers.status",
+    "mcp.servers.test",
     "model.options",
     "onboarding.state",
     "plugins.catalog.lookup",
@@ -138,6 +148,14 @@ pub(super) const METHODS: &[&str] = &[
 
 /// Methods reserved for the private profile client.
 const PRIVATE: &[&str] = &[
+    "mcp.servers.add",
+    "mcp.servers.oauth.callback",
+    "mcp.servers.oauth.cancel",
+    "mcp.servers.oauth.poll",
+    "mcp.servers.oauth.start",
+    "mcp.servers.remove",
+    "mcp.servers.set_api_key",
+    "mcp.servers.test",
     "session.search.rebuild",
     "profiles.configure", "profiles.create", "profiles.set_asset", "projects.add_folder", "projects.archive", "projects.create", "projects.delete", "projects.record_repos", "projects.remove_folder", "projects.set_active", "projects.set_primary", "projects.update", "rollback.restore", "spawn_tree.save",
     "session.archive", "session.branch_stored", "session.context.refresh", "session.delete", "session.prune", "session.save", "session.set_hidden", "session.workspace.move", "terminal.resize", "llm.oneshot", "complete.path", "rollback.diff", "config.set", "tools.configure",
@@ -1358,6 +1376,7 @@ mod cache_maintenance;
 mod btw;
 mod delegation;
 mod dispatch;
+mod mcp;
 mod external_routine;
 mod images;
 mod model;

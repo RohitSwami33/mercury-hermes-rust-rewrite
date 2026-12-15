@@ -282,7 +282,12 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
                 _ => return Err(UnknownAction),
             },
         },
-        "mcp.servers.list" => on(Profile, &["discover_mcp_servers"]),
+        "mcp.catalog" | "mcp.servers.list" | "mcp.servers.status" | "mcp.servers.test" => {
+            on(Profile, &["discover_mcp_servers"])
+        }
+        "mcp.servers.add" | "mcp.servers.remove" | "mcp.servers.set_api_key"
+        | "mcp.servers.oauth.start" | "mcp.servers.oauth.poll" | "mcp.servers.oauth.callback"
+        | "mcp.servers.oauth.cancel" => on(UnscopedProfile, &[]),
         "memory.providers" => on(Profile, &["discover_memory_providers"]),
         "reload.env" => on(Profile, &["reload_env"]),
         "reload.mcp" => on(Profile, &["reload_mcp"]),
