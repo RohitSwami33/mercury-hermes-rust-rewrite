@@ -23,6 +23,7 @@ fn configure_optimization(config: &mut GatewayConfig) {
     {
         config.optimization_plugin = Some(mercury_gateway_core::OptimizationPlugin {
             refresh: mercury_optimization_plugin::refresh,
+            prepare_summary: mercury_optimization_plugin::prepare_summary,
         });
     }
     #[cfg(not(feature = "optimization"))]

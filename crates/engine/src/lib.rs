@@ -49,8 +49,9 @@ pub mod native_memory;
 pub mod native_ego;
 mod python_memory;
 pub use python_memory::RecallStatus;
+pub use context::prepared::{SummaryPreparation, discard_prepared_summary};
 pub use context::{
-    compress_history, compress_history_in, compress_history_with_group, compress_history_with_options,
+    compress_history, compress_history_in, compress_history_with_group, compress_history_with_options, compress_history_with_plugin,
     endpoint_window, oneshot, oneshot_on_route, oneshot_with_group, oneshot_with_options,
     window_for as context_window,
 };
@@ -258,6 +259,7 @@ pub struct Session { processes: Option<processes::Registry>, child: bool, profil
     effective_route: Option<inference::ModelIdentity>,
     cache_clock: Option<prompt_cache::Clock>,
     optimization_plugin: Option<prompt_cache::OptimizationPlugin>,
+    summary_plan: Option<Box<context::prepared::Plan>>,
     delegation: subagents::DelegationControls,
     delegation_grant: Option<subagents::ChildGrant>,
     /// Canonical Bot Chat bot name when the gateway opened this session as one.
@@ -404,7 +406,7 @@ impl Session {
         let memory = Self::open_notes(profile_root,config.clone())?;
         let mut tools=tools::Context::new(&workspace)?.with_checkpoints(profile_root,settings.checkpoints_enabled && input != SessionInput::TextOnly,settings.checkpoint_max_snapshots)?;
         tools.configure(&settings);
-        Ok(Self { #[cfg(feature = "warlock")] warlock: None, processes:None, child: false, profile_root:profile_root.into(), scheduled, input, settings, directory: dir.into(), store: Arc::new(store), history, tools, memory, notes_config:config, native_enrolled, native_query: None, native_ego: None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, cache_clock:None, optimization_plugin:None, delegation, delegation_grant:None, bot_chat:None, dm_chain: Default::default() })
+        Ok(Self { #[cfg(feature = "warlock")] warlock: None, processes:None, child: false, profile_root:profile_root.into(), scheduled, input, settings, directory: dir.into(), store: Arc::new(store), history, tools, memory, notes_config:config, native_enrolled, native_query: None, native_ego: None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, cache_clock:None, optimization_plugin:None, summary_plan:None, delegation, delegation_grant:None, bot_chat:None, dm_chain: Default::default() })
     }
     /// Create an independently configured profile view over this session's
     /// exclusive writer and transcript. The caller serializes all turns.
@@ -417,7 +419,7 @@ impl Session {
             .with_checkpoints(profile_root, settings.checkpoints_enabled, settings.checkpoint_max_snapshots)?;
         tools.configure(&settings);
         let mut session = Self { #[cfg(feature = "warlock")] warlock: None, processes: None, child: false, profile_root: profile_root.into(), scheduled: false, input: SessionInput::Native,
-            settings, directory: self.directory.clone(), store: self.store.clone(), history: self.history.clone(), tools, memory, notes_config, native_enrolled:false, native_query:None, native_ego:None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, cache_clock:None, optimization_plugin:None,
+            settings, directory: self.directory.clone(), store: self.store.clone(), history: self.history.clone(), tools, memory, notes_config, native_enrolled:false, native_query:None, native_ego:None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, cache_clock:None, optimization_plugin:None, summary_plan:None,
             delegation: self.delegation.clone(), delegation_grant: None, bot_chat: None, dm_chain: Default::default() };
         // Terminals belong to the gateway's authorized profile while tools and
         // memory continue to use the member's profile.
@@ -512,6 +514,7 @@ impl Session {
 
     async fn execute(&mut self, config:Config, options:models::GenerationOptions, prompt:String, attachments:Vec<Attachment>, events:Sender<Event>, cancel:CancellationToken, save_terminal: bool, mut controls: TurnControls) -> Result<()> {
         self.effective_route = None;
+        self.summary_plan = None;
         self.clear_prompt_cache();
         let python_memory = self.python_memory.take();
         let mut options = options;
@@ -736,7 +739,7 @@ impl Session {
         defer_commit: bool,
     ) -> Result<()> {
         let redact = self.settings.redact_secrets;
-        if context::compress(&mut self.history, index, provider, budget, redact, &self.directory).await? {
+        if context::compress(&mut self.history, index, provider, budget, redact, &self.directory, self.optimization_plugin).await? {
             let entries = self.history.turns[index].entries.len();
             let mut earlier = provider::conversation_messages(&self.history, &self.directory, replay)?;
             let prefix = earlier.len().checked_sub(entries + 1).context("Missing history prefix")?;
@@ -1043,7 +1046,7 @@ impl Session {
             hosted_effects::check()?;
             let compaction = TurnCompaction::begin(self, input, controls, &mut provider, budget);
             if compaction.needs_summary(size, budget) {
-                if context::compress(&mut self.history, index, &provider, budget, self.settings.redact_secrets, &self.directory).await? {
+                if context::compress(&mut self.history, index, &provider, budget, self.settings.redact_secrets, &self.directory, self.optimization_plugin).await? {
                     self.publish(events, controls.defer_history())?;
                 }
             }
@@ -1301,11 +1304,15 @@ impl Session {
                 }
             };
             self.clear_prompt_cache();
+            self.summary_plan = None;
             if let Some(usage) = output.usage {
                 usage::record(&self.directory, self.effective_route.as_ref(), index, (usage, provider.cache_marks()), events)?;
                 if self.can_retain_prompt(controls, output.calls.is_empty()) {
                     self.cache_clock = prompt_cache::Clock::capture(&provider, &self.settings,
                         chrono::Utc::now().timestamp_millis(), index, usage, output.cache_body.filter(|_| self.optimization_plugin.is_some()));
+                    if context::prepared::Plan::eligible_turn(controls.unattended, cancel.is_cancelled(), self.bot_chat.is_some()) {
+                        self.summary_plan = context::prepared::Plan::capture(self.optimization_plugin,&provider,&self.settings,usage,budget,index).map(Box::new);
+                    }
                 }
             }
             if output.rejected_reasoning && let Some(route) = continuation_route.as_deref() {
@@ -1692,58 +1699,8 @@ fn refresh_pinned_terminal(
     snapshot
 }
 
-#[test]
-fn refresh_pinned_terminal_migrates_only_recognized_processes_definitions() {
-    let [disabled, _] = processes::specs(false);
-    let [enabled, _] = processes::specs(true);
-    let mut legacy = enabled.clone();
-    legacy["function"]["parameters"]["properties"]["checkpoint_paths"]["description"] =
-        json!("With workspace checkpoints enabled, select workspace-relative UTF-8 files for a foreground command's rollback.");
-
-    let make = |owner: Option<&str>, spec: Value| {
-        let mut owners = std::collections::BTreeMap::new();
-        if let Some(owner) = owner {
-            owners.insert("terminal".into(), owner.into());
-        }
-        history::PromptSnapshot {
-            system: String::new(),
-            host_system: None,
-            plugin_prompt: String::new(),
-            plugin_references: Vec::new(),
-            tools: vec![spec],
-            owners,
-        }
-    };
-
-    // Legacy -> disabled refreshes cleanly.
-    let refreshed = refresh_pinned_terminal(make(Some("processes"), legacy.clone()), &make(Some("processes"), disabled.clone()));
-    assert_eq!(refreshed.tools[0], disabled);
-
-    // Different owner in snapshot or live is left untouched.
-    let foreign_pinned = refresh_pinned_terminal(make(Some("plugin"), legacy.clone()), &make(Some("processes"), disabled.clone()));
-    assert_eq!(foreign_pinned.tools[0], legacy);
-    let foreign_live = refresh_pinned_terminal(make(Some("processes"), legacy.clone()), &make(Some("plugin"), disabled.clone()));
-    assert_eq!(foreign_live.tools[0], legacy);
-
-    // Unrecognized schema is left untouched.
-    let mut tampered = enabled.clone();
-    tampered["function"]["description"] = json!("tampered");
-    let kept = refresh_pinned_terminal(make(Some("processes"), tampered.clone()), &make(Some("processes"), disabled.clone()));
-    assert_eq!(kept.tools[0], tampered);
-}
-
-#[test]
-fn a_tool_with_a_pinned_schema_requires_its_live_owner_and_supported_definition() {
-    let pinned = json!({"definition":"pinned"});
-    let updated = json!({"definition":"refreshed"});
-    assert!(pinned_tool_is_current(Some("stock"), Some(&pinned), Some("stock"), Some(&pinned)));
-    assert!(!pinned_tool_is_current(Some("stock"), Some(&pinned), Some("stock"), Some(&updated)));
-    assert!(!pinned_tool_is_current(Some("stock"), Some(&pinned), Some("other"), Some(&pinned)));
-    assert!(!pinned_tool_is_current(Some("stock"), None, Some("stock"), Some(&pinned)));
-    assert!(pinned_tool_is_current(Some("notes"), Some(&pinned), Some("notes"), Some(&updated)));
-    assert!(pinned_tool_is_current(Some("delegate"), Some(&pinned), Some("delegate"), Some(&updated)));
-    assert!(!pinned_tool_is_current(Some("delegate"), Some(&pinned), Some("delegate"), None));
-}
+#[cfg(test)]
+mod pinned_tool_tests;
 
 fn redact_system(system: &mut String, redact: bool, provider: &Config) {
     if redact {

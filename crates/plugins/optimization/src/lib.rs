@@ -21,9 +21,21 @@ pub fn refresh(
     (cost, savings, state)
 }
 
+/// Prepare a summary only after the conversation fills four fifths of its window.
+pub fn prepare_summary(used: u64, budget: u64) -> bool {
+    used >= budget.saturating_mul(4) / 5
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preparation_begins_at_the_window_threshold() {
+        assert!(!prepare_summary(2399, 3000));
+        assert!(prepare_summary(2400, 3000));
+        assert!(prepare_summary(2401, 3000));
+    }
 
     #[test]
     fn pricing_includes_the_uncached_input_and_one_output_token() {

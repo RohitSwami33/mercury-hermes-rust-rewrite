@@ -29,10 +29,14 @@ pub struct Rates {
     pub write_1h: Option<f64>,
     #[serde(default)]
     pub allow_keep_alive: bool,
+    /// Opt-in estimate ceiling for one prepared summary, in millionths of
+    /// a US dollar. Zero disables background summary requests.
+    #[serde(default)]
+    pub prepare_summary_budget_micros: u64,
 }
 
 impl Rates {
-    fn matches(&self, config: &Config) -> bool {
+    pub(crate) fn matches(&self, config: &Config) -> bool {
         config.kind == ProviderKind::Auto
             && config.model.trim() == self.model
             && scope_for(&config.base_url, config.kind).is_ok_and(|scope| scope == self.base_url)
@@ -50,6 +54,7 @@ pub(crate) fn validate(rates: &[Rates]) -> Result<()> {
     ensure!(rates.len() <= 32, "Set at most 32 cache prices");
     let mut seen = HashSet::new();
     for rate in rates {
+        ensure!(rate.prepare_summary_budget_micros <= 10_000_000, "Invalid prepared summary budget");
         ensure!(
             rate.base_url == scope_for(&rate.base_url, ProviderKind::Auto)?
                 && !rate.model.trim().is_empty()
@@ -220,6 +225,7 @@ impl Session {
     /// Installing or removing the policy never rearms an existing prompt.
     pub fn set_optimization_plugin(&mut self, plugin: Option<super::OptimizationPlugin>) {
         self.optimization_plugin = plugin;
+        self.summary_plan = None;
         if let Some(clock) = &mut self.cache_clock {
             clock.replay = None;
         }
@@ -359,6 +365,7 @@ impl Session {
             route: route.provider,
             cache_ttl: Some(clock.tier),
             keep_alive: true,
+            prepared_summary_micros: None,
             usage,
         };
         usage::append(&self.directory, &record)?;

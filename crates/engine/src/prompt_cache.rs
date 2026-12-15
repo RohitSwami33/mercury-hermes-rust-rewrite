@@ -19,6 +19,7 @@ pub use lifecycle::Rates;
 #[derive(Clone, Copy)]
 pub struct OptimizationPlugin {
     pub refresh: fn([u64; 2], [f64; 4], i64, i64) -> (f64, f64, &'static str),
+    pub prepare_summary: fn(u64, u64) -> bool,
 }
 pub(crate) use lifecycle::{Clock, validate};
 

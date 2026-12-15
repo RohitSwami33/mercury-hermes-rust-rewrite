@@ -387,6 +387,7 @@ fn hosted_profiles_inherit_only_the_configured_optimization_plugin() {
     let mut plugins = GatewayConfig::new("first", Config::default());
     plugins.optimization_plugin = Some(crate::OptimizationPlugin {
         refresh: |_, _, _, _| (0.0, 0.0, "fixture"),
+        prepare_summary: |_, _| false,
     });
     for home in ["first", "second"] {
         let mut profile = GatewayConfig::new(home, Config::default());

@@ -22,6 +22,8 @@ pub struct Summary {
     pub(crate) used_hour: bool,
     route: Option<u64>,
     pub keep_alives: u64,
+    pub prepared_summaries: u64,
+    pub prepared_summary_micros: u64,
 }
 
 impl Summary {
@@ -44,6 +46,12 @@ impl Summary {
 
     pub(crate) fn include(&mut self, record: &Record) {
         self.total.add(&record.usage);
+        // Maintenance traffic must not reset a human's idle timer.
+        if let Some(cost) = record.prepared_summary_micros {
+            self.prepared_summaries = self.prepared_summaries.saturating_add(1);
+            self.prepared_summary_micros = self.prepared_summary_micros.saturating_add(cost);
+            return;
+        }
         let route = Some(Self::route(&record.model, &record.route));
         if self.route != route {
             self.route = route;

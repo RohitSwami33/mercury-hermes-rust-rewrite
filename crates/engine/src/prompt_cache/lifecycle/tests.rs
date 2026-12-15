@@ -3,6 +3,7 @@ use super::*;
 fn policy() -> crate::prompt_cache::OptimizationPlugin {
     crate::prompt_cache::OptimizationPlugin {
         refresh: mercury_optimization_plugin::refresh,
+        prepare_summary: mercury_optimization_plugin::prepare_summary,
     }
 }
 use crate::{CancellationToken, settings::ProfileSettings};
@@ -384,6 +385,7 @@ fn auto_timing_does_not_migrate_between_models_or_provider_scopes() {
         route: "one".into(),
         cache_ttl: Some(Tier::OneHour),
         keep_alive: false,
+        prepared_summary_micros: None,
         usage: Usage {
             cache_write: 44,
             ..Default::default()
@@ -427,6 +429,7 @@ fn disabled_and_oversized_replays_are_never_retained_and_short_only_routes_downg
         write_5m: 1.25,
         write_1h: None,
         allow_keep_alive: false,
+        prepare_summary_budget_micros: 0,
     };
     let provider = Provider::new(config.clone()).unwrap();
     let capture = |rates: &[Rates], body: Value| {

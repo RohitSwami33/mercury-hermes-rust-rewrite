@@ -472,6 +472,8 @@ impl Shared {
                     let summary = blocking(move || mercury_engine::usage::summary(&dir)).await?;
                     let mut usage = usage_fields(model, &summary.total);
                     usage["keep_alives"] = json!(summary.keep_alives);
+                    usage["prepared_summaries"] = json!(summary.prepared_summaries);
+                    usage["prepared_summary_micros"] = json!(summary.prepared_summary_micros);
                     usage["prompt_cache"] = match session.engine.try_lock() {
                         Ok(engine) => engine.prompt_cache_status(config.clone(),
                             lock(&session.settings).generation_options.clone(), chrono::Utc::now().timestamp_millis()),
@@ -1496,8 +1498,8 @@ impl Shared {
         options.provider_group.clone_from(&selected.0);
         options.fill_native_route(&selected.1);
         options.session_id = engine.opencode_session_id();
-        let changed = mercury_engine::compress_history_with_options(
-            &mut history, config.clone(), self.library.root(), &session.dir, options,
+        let changed = mercury_engine::compress_history_with_plugin(
+            &mut history, config.clone(), self.library.root(), &session.dir, options, self.optimization_plugin,
         ).await.map_err(RpcError::internal)?;
         if changed {
             let _catalog_order = self.catalog_edits.lock().await;

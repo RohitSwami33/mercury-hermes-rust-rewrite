@@ -61,6 +61,7 @@ mod shutdown_bound;
 mod readiness;
 mod storage_notice;
 mod status_report;
+mod summary_preparation;
 pub use status_report::capture_report_environment;
 mod socket_events;
 mod turn_control;
@@ -3576,9 +3577,15 @@ impl Shared {
                 {
                     return Err(RpcError::fenced("session_busy", "Settle queued turns before changing providers", &view));
                 }
+                let changed = saved.model_endpoint != settings.model_endpoint
+                    || saved.generation_options.native_route() != settings.generation_options.native_route()
+                    || saved.generation_options.provider_group != settings.generation_options.provider_group
+                    || config.model != model
+                    || selected.as_ref().is_some_and(|route| route.config != *config);
                 saved.metadata_revision += 1;
                 saved.save(&session.dir).map_err(RpcError::internal)?;
                 *settings = saved;
+                if changed { let _ = mercury_engine::discard_prepared_summary(&session.dir); }
                 if let Some(route) = selected { *config = route.config; }
                 config.model = model.into();
             } else {
@@ -4022,6 +4029,7 @@ impl Shared {
             engine.accept_committed_history(history.clone());
         }
         drop(members);
+        let preparation = engine.take_summary_preparation();
         let mut committing_engine = (hosted || admission.loop_occurrence.is_some()).then_some(engine);
         let unconfirmed_effect = result.as_ref().is_err_and(|error| error.is::<mercury_engine::HostedEffectUnconfirmed>());
         let (status, error) = match result {
@@ -4234,6 +4242,11 @@ impl Shared {
             self.emit_group_round_settlement_locked(&session, &id, &mut view, open_round);
         }
         drop(committing_engine);
+        if status == "complete" && !restricted && !hosted && !cancel.is_cancelled()
+            && let Some(work) = preparation
+        {
+            self.schedule_summary(&session, &admission, work, cancel.clone());
+        }
         if restricted { session.engine.lock().await.accept_committed_history(history); }
         if admission.loop_occurrence.is_some() { self.scheduler_notify.notify_one(); }
         if has_capture { self.memory.wake.notify_one(); }
