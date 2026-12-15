@@ -42,6 +42,7 @@ pub(super) const METHODS: &[&str] = &[
     "inbox.read",
     "insights.get",
     "llm.oneshot",
+    "machine.facts",
     "mcp.servers.list",
     "model.options",
     "onboarding.state",
@@ -52,6 +53,7 @@ pub(super) const METHODS: &[&str] = &[
     "profiles.get_asset",
     "profiles.list",
     "profiles.set_asset",
+    "project.facts",
     "projects.archive",
     "projects.create",
     "projects.delete",
@@ -1327,7 +1329,14 @@ mod dispatch;
 mod external_routine;
 mod native_cron;
 mod session_undo;
+mod small_verbs;
 mod terminal;
+
+#[cfg(test)]
+use small_verbs::{
+    apple_languages_first, locale_conf_value, machine_facts_cached, meminfo_ram_gb, proc_field,
+    project_facts_for, project_root_for, run_probe_with_timeout, MACHINE_FACTS_TTL,
+};
 
 /// One `cron.manage` list row, shared with the native cron methods.
 fn cron_job_row(job: &cron::Job) -> Value {

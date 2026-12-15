@@ -970,6 +970,8 @@ impl Shared {
                 Ok(json!({"accepted": free_tier::record_challenge_outcome(url, attempt, outcome)}))
             }
             "onboarding.state" => Ok(json!({"run":false,"eligible":false})),
+            "machine.facts" => self.rpc_machine_facts(params).await,
+            "project.facts" => self.rpc_project_facts(params).await,
             "setup.status" => {
                 let ready = self.provider().validate().is_ok();
                 let credentials = blocking(move || Ok(mercury_engine::secret::policy(library.root()))).await?;

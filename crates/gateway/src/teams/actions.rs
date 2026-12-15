@@ -146,6 +146,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "groups.create" => on(Profile, &["create_group"]),
         "groups.update" => on(Group, &["edit_group"]),
         "groups.delete" => on(Group, &["delete_group"]),
+        "groups.capabilities" => on(Admission, &[]),
         "catalog.bot.delete" => on(Bot, &["delete_bot"]),
         "approval.pending" | "approval.received" => on(Session, &["view_approvals"]),
         "approval.respond" => on(Session, &["respond_to_approval"]),
@@ -220,8 +221,11 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "insights.get" | "usage.bars" => on(Profile, &["view_gateway_diagnostics"]),
         "setup.status" => on(Profile, &["view_setup"]),
         "verification.status" => on(Profile, &["view_setup"]),
+        // Read-only workspace sniffing for a caller-named cwd, like
+        // verification.status's bare-cwd read: profile discover scope.
+        "project.facts" => on(Profile, &["view_setup"]),
         "setup.runtime_check" => on(Profile, &["check_runtime"]),
-        "system.battery" => on(Profile, &["view_system_status"]),
+        "system.battery" | "machine.facts" => on(Profile, &["view_system_status"]),
         // command.dispatch shares command.resolve's classification, but it
         // executes: the handler keeps every underlying gate (private access,
         // session attachment, local-chat scope), and dispatch stays off
@@ -415,6 +419,31 @@ mod tests {
         let steer_queued = classify("prompt.steer_queued", &json!({"session_id":"s", "admission_id":"a"})).unwrap();
         assert_eq!(steer_queued.target, Target::Session);
         assert_eq!(steer_queued.actions, &["steer_turn"]);
+        let capabilities = classify("groups.capabilities", &json!({})).unwrap();
+        assert_eq!(capabilities.target, Target::Admission);
+        assert!(capabilities.actions.is_empty());
+        for method in [
+            "groups.send",
+            "groups.state",
+            "groups.context",
+            "groups.log",
+            "groups.stop",
+            "groups.continue",
+            "groups.retry",
+            "groups.rename",
+            "groups.disband",
+            "groups.approve",
+            "groups.promote",
+            "groups.demote",
+            "groups.discard",
+        ] {
+            assert_eq!(
+                classify(method, &json!({"room_id":"g"})),
+                Err(ClassificationError::UnknownMethod),
+                "{method}"
+            );
+        }
+
         let btw = classify("prompt.btw", &json!({"session_id":"s", "text":"aside"})).unwrap();
         assert_eq!(btw.target, Target::Session);
         assert_eq!(btw.actions, &["view_session", "use_session"]);
@@ -425,5 +454,12 @@ mod tests {
             classify("unknown.operation", &json!({})),
             Err(ClassificationError::UnknownMethod)
         );
+        let machine = classify("machine.facts", &json!({})).unwrap();
+        assert_eq!(machine.target, Target::Profile);
+        assert_eq!(machine.actions, &["view_system_status"]);
+        let project = classify("project.facts", &json!({"cwd": "/tmp/x"})).unwrap();
+        assert_eq!(project.target, Target::Profile);
+        assert_eq!(project.actions, &["view_setup"]);
+
     }
 }
