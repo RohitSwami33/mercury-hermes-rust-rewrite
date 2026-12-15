@@ -698,7 +698,9 @@ mod tests {
             api_key: "env-fixture-key".into(),
             ..Default::default()
         };
+        let other = store.save(None, "Other", &config).unwrap();
         let cleared = store.save_cleared("active", "Remote provider", &config).unwrap();
+        assert_eq!(cleared.id, "active");
         assert!(!cleared.has_key);
         let loaded = store.config("active").unwrap();
         assert!(loaded.api_key.is_empty());
@@ -710,6 +712,11 @@ mod tests {
         assert!(!store.clear_credential("active").unwrap());
         store.save(Some("active"), "Remote provider", &config).unwrap();
         assert_eq!(store.config("active").unwrap().api_key, "env-fixture-key");
+
+        // Replacing an existing key must leave the other endpoint untouched.
+        store.save_cleared("active", "Remote provider", &config).unwrap();
+        assert!(store.config("active").unwrap().api_key.is_empty());
+        assert!(store.config(&other.id).unwrap().api_key == config.api_key);
     }
 
     #[test]
