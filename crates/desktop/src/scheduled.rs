@@ -402,6 +402,7 @@ impl Scheduled {
                         let _ = self.update(Action::Scratch, config.clone());
                         if let Some(editor) = &mut self.editor {
                             editor.draft.name = tr(&name).to_owned(); editor.draft.schedule = schedule.clone(); editor.draft.prompt = prompt.clone();
+                            editor.draft.required_skills.clone_from(&t.required_skills);
                             editor.prompt = text_editor::Content::with_text(&prompt);
                             editor.frequency = Frequency::for_expression(&schedule);
                         }
@@ -520,12 +521,14 @@ impl Scheduled {
                     draft.provider = None;
                 }
                 let id = editor.id.clone();
+                let profile = self.profile.clone();
                 let scope = self.scope;
                 self.busy = true;
                 self.error = None;
                 return Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
+                            super::routines::check_setup(profile.as_deref(), &draft.required_skills)?;
                             if let Some(id) = id {
                                 store.update(&id, draft, Utc::now())
                             } else {
@@ -621,6 +624,13 @@ impl Scheduled {
         use super::routines::TEMPLATES;
         if let Some((i, values)) = &self.template && let Some(t) = TEMPLATES.get(*i) {
             let mut form = column![text(tr(&t.title)).size(15).font(semibold()), text(tr(&t.description)).size(12).style(muted)].spacing(10);
+            for skill in &t.required_skills {
+                form = form.push(text(crate::tr_format!(
+                    "Install and enable {skill} in Skills for this profile. Installing a skill grants no account access.",
+                    "请在此配置的技能中安装并启用 {skill}。安装技能不会授予账号访问权限。",
+                    "請在此設定檔的技能中安裝並啟用 {skill}。安裝技能不會授予帳號存取權限。"
+                )).size(12));
+            }
             for slot in t.slots.iter().filter(|s| s.name != "deliver") {
                 let value = values.get(&slot.name).cloned().unwrap_or_default();
                 let name = slot.name.clone();
@@ -1336,6 +1346,70 @@ mod trigger_tests {
         assert_eq!(scheduled.recent_runs(&first.id, 5), vec![(first_run.run.id, cron::stamp(now))]);
         assert_eq!(scheduled.runs_for(&first.id).len(), 1);
         assert_eq!(scheduled.runs_for(&second.id).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn morning_briefing_checks_the_current_profiles_optional_skill_at_save_time() {
+        use mercury_engine::skill_catalog::{self, WORKSPACE_ID};
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let other = tempfile::tempdir().unwrap();
+        let store = Store::open_gateway(root).unwrap();
+        let mut scheduled = Scheduled::new();
+        scheduled.store = Some(Store::open_view(root).unwrap());
+        scheduled.profile = Some(root.to_owned());
+        let i = crate::routines::TEMPLATES.iter().position(|t| t.key == "morning-brief").unwrap();
+        let _ = scheduled.update(Action::New, config());
+        let _ = scheduled.update(Action::TemplatePick(i), config());
+        let _ = scheduled.update(Action::TemplateUse, config());
+        let prompt = scheduled.editor.as_ref().unwrap().prompt.text();
+        assert!(prompt.contains(WORKSPACE_ID));
+        assert!(!prompt.contains("references/daily-brief.md"));
+        skill_catalog::install(other.path(), WORKSPACE_ID).await.unwrap();
+        let [current, previous] = skill_catalog::workspace_ids();
+        assert_ne!(current, previous);
+        assert_eq!(scheduled.editor.as_ref().unwrap().draft.required_skills, [current]);
+        for expected in ["Install ", "disabled"] {
+            for id in [current, previous] {
+                scheduled.editor.as_mut().unwrap().draft.required_skills = vec![id.to_owned()];
+                let draft = "Review today's calendar";
+                scheduled.editor.as_mut().unwrap().prompt = text_editor::Content::with_text(&draft);
+                apply(&mut scheduled, Action::Save).await;
+                assert!(scheduled.error.as_deref().unwrap().contains(expected));
+                assert!(store.jobs().unwrap().is_empty());
+                assert_eq!(scheduled.editor.as_ref().unwrap().prompt.text(), draft);
+            }
+            if expected == "Install " {
+                // An older profile keeps the document under its original catalog key.
+                let saved = serde_json::json!({"installed":{(previous):"Legacy briefing instructions"}});
+                std::fs::write(root.join("desktop-skills.json"), saved.to_string()).unwrap();
+                skill_catalog::enable(root, WORKSPACE_ID, false).unwrap();
+            }
+        }
+        skill_catalog::enable(root, WORKSPACE_ID, true).unwrap();
+        apply(&mut scheduled, Action::Save).await;
+        assert!(scheduled.error.is_none(), "{:?}", scheduled.error);
+        assert!(scheduled.editor.is_none());
+        let jobs = store.jobs().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].prompt, "Review today's calendar");
+        let required = jobs[0].draft().required_skills;
+        assert_eq!(required, [previous]);
+        assert!(crate::routines::check_setup(Some(root), &required).is_ok());
+        skill_catalog::remove(root, WORKSPACE_ID).unwrap();
+        assert!(crate::routines::check_setup(Some(root), &required).is_err());
+        assert!(crate::routines::check_setup(None, &required).is_err());
+        assert!(crate::routines::check_setup(None, &[]).is_ok());
+        assert!(crate::routines::check_setup(Some(root), &["other/skill".into()]).is_err());
+
+        let _ = scheduled.update(Action::Scratch, config());
+        let unrelated = format!("Write about Google Workspace and catalog:{current}");
+        scheduled.editor.as_mut().unwrap().prompt = text_editor::Content::with_text(&unrelated);
+        apply(&mut scheduled, Action::Save).await;
+        assert!(scheduled.error.is_none(), "{:?}", scheduled.error);
+        let jobs = store.jobs().unwrap();
+        let scratch = jobs.iter().find(|j| j.prompt == unrelated).unwrap();
+        assert!(scratch.draft().required_skills.is_empty());
     }
 
     #[tokio::test]
