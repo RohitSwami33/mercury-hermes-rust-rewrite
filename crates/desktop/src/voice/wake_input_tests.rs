@@ -166,9 +166,9 @@ fn the_watchdog_only_stops_the_current_listener_and_conversation_stop_is_final()
         let mut app = listening();
         crate::i18n::activate(Some(crate::i18n::Language::Traditional));
         app.voice.recording = true;
-        let _ = app.voice_update(Action::CheckWakeStream(41));
+        let _ = app.voice_update(Action::CheckInputStream(41));
         assert!(app.voice.wake_listening && app.voice.wake_failure.is_none());
-        let _ = app.voice_update(Action::CheckWakeStream(42));
+        let _ = app.voice_update(Action::CheckInputStream(42));
         assert!(!app.voice.wake_listening && app.voice.wake_failure.is_some());
         assert_eq!(app.voice.wake_failure.as_deref(), Some("喚醒監聽已停止。麥克風已中斷連線。"));
         crate::i18n::activate(Some(crate::i18n::Language::Simplified));
@@ -179,8 +179,8 @@ fn the_watchdog_only_stops_the_current_listener_and_conversation_stop_is_final()
         crate::i18n::activate(None);
 
         let mut idle = listening();
-        idle.voice.wake_listening = false;
-        let _ = idle.voice_update(Action::CheckWakeStream(42));
+        idle.voice.recording = false;
+        let _ = idle.voice_update(Action::CheckInputStream(42));
         assert!(idle.voice.wake_failure.is_none());
 
         let mut app = listening();
@@ -220,7 +220,7 @@ async fn watch_ticks_preserve_the_epoch_and_recognition_requires_on_device_suppo
     assert!(matches!(
         tick.next().await,
         Some(iced_runtime::Action::Output(Message::Voice(
-            Action::CheckWakeStream(42)
+            Action::CheckInputStream(42)
         )))
     ));
 }

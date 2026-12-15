@@ -404,6 +404,22 @@ impl Connection {
         profiles.retain(|profile| valid_stock_profile(&profile.name));
         Ok(profiles)
     }
+    fn can_send_approval(open: bool, stock: bool, cancelled: bool) -> bool {
+        open && !stock && !cancelled
+    }
+
+    /// Use only the socket that supplied the policy. Do not connect on
+    /// demand or replay a settings write through another dialect.
+    pub async fn approval_request(&self, sid: &str, change: Option<&str>, cancel: &CancellationToken) -> Option<Value> {
+        if !Self::can_send_approval(self.is_open(), self.is_stock(), cancel.is_cancelled()) {
+            return None;
+        }
+        let (method, params) = match change {
+            Some(mode) => ("config.set", json!({"key":"approval_mode","value":mode})),
+            None => ("session.info", json!({"session_id":sid})),
+        };
+        self.client.request_with_cancel(method, params, Duration::from_secs(10), Some(cancel)).await.ok()
+    }
     pub async fn request(&self, method: &str, mut params: Value) -> Result<Value, String> {
         self.connect().await?;
         let stock = self.is_stock();
@@ -1180,3 +1196,11 @@ pub(super) fn terminal_status(payload: &Value) -> Option<Status> {
 #[cfg(test)]
 #[path = "remote/tests.rs"]
 mod tests;
+
+#[test]
+fn approval_writes_need_an_open_native_socket_and_a_live_request() {
+    assert!(Connection::can_send_approval(true, false, false));
+    assert!(!Connection::can_send_approval(false, false, false));
+    assert!(!Connection::can_send_approval(true, true, false));
+    assert!(!Connection::can_send_approval(true, false, true));
+}

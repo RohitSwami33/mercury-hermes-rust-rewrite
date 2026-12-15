@@ -1,5 +1,5 @@
 //! Routines (app/routines): the redesigned Scheduled jobs page. The curated
-//! templates are cron/blueprint_catalog.py's CATALOG (exported verbatim to
+//! templates are based on the upstream routine catalog (stored in
 //! assets/routine-templates.json); a template's blanks fill its cron schedule
 //! and prompt. Jobs group "problems first": Needs attention, Running,
 //! Scheduled, Paused, Finished.
@@ -10,9 +10,42 @@ use std::{collections::BTreeMap, sync::LazyLock};
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct Slot { pub name: String, #[serde(rename = "type")] pub kind: String, pub label: String, pub default: String, pub options: Vec<String>, pub help: String }
 #[derive(Debug, Clone, Deserialize)]
-pub(super) struct Template { #[cfg_attr(not(test), allow(dead_code))] pub key: String, pub title: String, pub description: String, pub category: String, pub schedule: String, pub prompt: String, pub slots: Vec<Slot>, pub skills: Vec<String> }
+pub(super) struct Template {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub key: String,
+    pub title: String,
+    pub description: String,
+    pub category: String,
+    pub schedule: String,
+    pub prompt: String,
+    pub slots: Vec<Slot>,
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub required_skills: Vec<String>,
+}
 
-pub(super) static TEMPLATES: LazyLock<Vec<Template>> = LazyLock::new(|| serde_json::from_slice(include_bytes!("../assets/routine-templates.json")).unwrap_or_default());
+pub(super) static TEMPLATES: LazyLock<Vec<Template>> = LazyLock::new(|| {
+    serde_json::from_slice(include_bytes!("../assets/routine-templates.json")).unwrap_or_default()
+});
+
+pub(super) fn check_setup(profile: Option<&std::path::Path>, required: &[String]) -> Result<(), String> {
+    use mercury_engine::skill_catalog::{canonical_id, status};
+    if required.is_empty() {
+        return Ok(());
+    }
+    let root = profile.ok_or(tr("Select a profile to check required skills."))?;
+    let skills = status(root).map_err(|_| tr("Could not check the skills in this profile."))?;
+    for skill in required {
+        let id = canonical_id(skill);
+        if !skills.installed.contains(id) {
+            return Err(crate::tr_format!("Install {id} in Skills before scheduling this routine.", "请先在技能中安装 {id}，再安排此例行任务。", "請先在技能中安裝 {id}，再排定此例行工作。"));
+        }
+        if skills.disabled.contains(id) {
+            return Err(crate::tr_format!("{id} is disabled. Review and enable it in Skills before scheduling this routine.", "{id} 已停用。请先在技能中查看并启用它，再安排此例行任务。", "{id} 已停用。請先在技能中檢視並啟用它，再排定此例行工作。"));
+        }
+    }
+    Ok(())
+}
 
 /// The catalog's own categories first, in this order; any other follows by name.
 const CATEGORY_ORDER: [&str; 4] = ["daily", "weekly", "email", "general"];
@@ -149,6 +182,16 @@ mod tests {
     }
 
     #[test]
+    fn morning_brief_requests_workspace_only_through_the_catalog() {
+        let brief = TEMPLATES.iter().find(|t| t.key == "morning-brief").unwrap();
+        let (_, _, prompt) = fill(brief, &defaults(brief)).unwrap();
+        let reference = format!("catalog:{}", mercury_engine::skill_catalog::WORKSPACE_ID);
+        assert!(prompt.contains(&reference));
+        assert_eq!(prompt.matches("google-workspace").count(), 1);
+        assert!(!brief.skills.iter().any(|skill| skill == "google-workspace"));
+    }
+
+    #[test]
     fn chinese_template_search_keeps_schedule_tokens_and_typed_text_intact() {
         use crate::i18n::{Language, activate};
         let template = TEMPLATES.iter().find(|t| t.key == "weekly-review").unwrap();
@@ -160,6 +203,9 @@ mod tests {
             activate(Some(language));
             assert_eq!(groups(&TEMPLATES, query), groups(&TEMPLATES, "morning briefing"));
             assert!(!groups(&TEMPLATES, query).is_empty());
+            let brief = TEMPLATES.iter().find(|t| t.key == "morning-brief").unwrap();
+            assert_ne!(tr(&brief.description), brief.description);
+            assert!(tr(&brief.description).contains("Google Workspace"));
             assert_eq!(fill(template, &defaults(template)).unwrap().1, "0 18 * * 0");
             let mut values = defaults(reminder);
             assert_eq!(values["what"], text);
