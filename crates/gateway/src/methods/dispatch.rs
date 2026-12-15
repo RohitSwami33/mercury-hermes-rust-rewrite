@@ -1724,6 +1724,9 @@ impl Shared {
         {
             return Err(RpcError::invalid("Choose a route on this profile's messaging gateway"));
         }
+        if action == "activate_import" {
+            return self.activate_import(params, deliver).await;
+        }
         // A limit that was given but cannot be one is refused, never read as "no limit".
         let repeat = match &params["repeat"] {
             Value::Null => None,
