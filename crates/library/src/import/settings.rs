@@ -5,6 +5,8 @@ use super::stage::Staged;
 use super::*;
 use mercury_engine::settings::ProfileSettings;
 
+pub(super) const INVALID_CONFIG: &str = "config.yaml is not valid YAML. Fix it and import again.";
+
 /// Where each supported setting lives in `config.yaml`, and its Mercury name. The first path
 /// found wins, so `agent.max_turns` is read before the older top-level `max_turns`.
 const SETTINGS: [(&[&str], &str); 18] = [
@@ -56,11 +58,7 @@ impl Library {
         let config: Value =
             match serde_yaml::from_str(&fs::read_to_string(root.join("config.yaml"))?) {
                 Ok(config) => config,
-                Err(_) => {
-                    return Ok(vec![pending(
-                        "config.yaml is not valid YAML. Fix it and import again.".into(),
-                    )]);
-                }
+                Err(_) => return Ok(vec![pending(INVALID_CONFIG.into())]),
             };
         let defaults = serde_json::to_value(ProfileSettings::default())?;
         let (mut applied, mut kept, mut refused) = (vec![], vec![], vec![]);
@@ -86,7 +84,7 @@ impl Library {
             let change = serde_json::Map::from_iter([(key.to_owned(), value.clone())]);
             match ProfileSettings::update(self.root(), &change) {
                 Ok(_) => applied.push(key.to_owned()),
-                Err(error) => refused.push(format!("{key} ({error:#})")),
+                Err(_) => refused.push(format!("{key} (invalid or unavailable setting)")),
             }
         }
         let mut parts = vec![];
@@ -137,27 +135,68 @@ fn text(value: Option<&Value>) -> Option<&str> {
         .filter(|text| !text.is_empty())
 }
 
-/// What the profile chose for its model, for the operator to choose again in Mercury.
-fn model_note(config: &Value) -> Option<String> {
-    let model = config.get("model")?;
+/// A display identifier is never a URL, command, credential or request header.
+pub(super) fn route_label(value: &str) -> Option<&str> {
+    let value = value.trim();
+    let lower = value.to_ascii_lowercase();
+    (!value.is_empty()
+        && value.len() <= 128
+        && !value.contains("//")
+        && ![
+            "sk-",
+            "ghp_",
+            "github_pat_",
+            "xox",
+            "bearer",
+            "api_key",
+            "token=",
+            "secret=",
+        ]
+        .iter()
+        .any(|prefix| lower.contains(prefix))
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-/:".contains(&b)))
+    .then_some(value)
+}
 
-    let name = text(Some(model))
+fn display_model(model: &Value) -> Option<String> {
+    let id = text(Some(model))
         .or_else(|| text(model.get("default")).or_else(|| text(model.get("model"))))?;
+    let name = route_label(id).unwrap_or("a custom model");
     let provider = text(model.get("provider"))
+        .and_then(route_label)
         .map(|provider| format!(" through {provider}"))
         .unwrap_or_default();
-    let fallbacks = config
-        .get("fallback_providers")
-        .and_then(Value::as_array)
-        .map_or(0, Vec::len);
-    let fallbacks = match fallbacks {
+    Some(format!("{name}{provider}"))
+}
+
+/// Use only allowlisted route fields. Provider objects can also contain keys,
+/// headers and authenticated URLs, none of which belong in a review.
+pub(super) fn model_note(config: &Value) -> Option<String> {
+    let model = config.get("model").and_then(display_model);
+    let alternatives = config.get("fallback_providers").and_then(Value::as_array);
+    let count = alternatives.map_or(0, Vec::len);
+    if model.is_none() && count == 0 {
+        return None;
+    }
+    let name = model.as_deref().unwrap_or("the default model");
+    let fallbacks = match count {
         0 => String::new(),
         1 => " and 1 fallback provider".into(),
         n => format!(" and {n} fallback providers"),
     };
-    Some(format!(
-        "upstream used {name}{provider}{fallbacks}. Sign-ins do not move, so choose the provider and model in Mercury and sign in there"
-    ))
+    let mut note = format!(
+        "upstream used {name}{fallbacks}. Sign-ins do not move, so choose the provider and model in Mercury and sign in there"
+    );
+    for (index, entry) in alternatives.into_iter().flatten().take(16).enumerate() {
+        if entry.is_object()
+            && let Some(label) = display_model(entry)
+        {
+            note.push_str(&format!(". Fallback {} uses {label}", index + 1));
+        }
+    }
+    Some(note)
 }
 
 #[cfg(test)]
