@@ -13,7 +13,7 @@ impl Shared {
         }
         let session = self.attached(params, peer).await?;
         let sid = lock(&session.summary).id.clone();
-        let (keep_turns, removed_before, revision, generation) = {
+        let (keep_turns, removed, revision, generation) = {
             let view = lock(&session.view);
             if view.running {
                 return Err(RpcError::fenced(
@@ -22,9 +22,13 @@ impl Shared {
                     &view,
                 ));
             }
-            let keep = view.history.turns.iter().rposition(|turn| !turn.prompt.trim().is_empty()).unwrap_or(0);
-            let before = transcript(&sid, &view.history, Some(&view.authority)).len();
-            (keep, before, view.revision, view.generation)
+            let turns = &view.history.turns;
+            let keep = turns.iter()
+                .rposition(|turn| !turn.prompt.trim().is_empty() || !turn.attachments.is_empty())
+                .ok_or_else(|| RpcError::invalid("No user turn to undo"))?;
+            // Count the fenced snapshot. A new prompt may arrive after the rewind commits.
+            let removed: usize = turns[keep..].iter().map(|turn| 1 + turn.entries.len()).sum();
+            (keep, removed, view.revision, view.generation)
         };
         let request_id = format!("undo:{}", Uuid::new_v4().simple());
         let inner = json!({
@@ -35,10 +39,6 @@ impl Shared {
             "expected_generation": generation,
         });
         self.rewind_committed(&session, &inner, peer).await?;
-        let removed_after = {
-            let view = lock(&session.view);
-            transcript(&sid, &view.history, Some(&view.authority)).len()
-        };
-        Ok(json!({"removed": removed_before.saturating_sub(removed_after), "undo_hint": Value::Null}))
+        Ok(json!({"removed": removed, "undo_hint": Value::Null}))
     }
 }

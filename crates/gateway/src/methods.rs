@@ -1316,6 +1316,7 @@ fn unlink_profile_assets(dir: &Path, asset: &str) -> Result<usize> {
 }
 
 mod dispatch;
+mod external_routine;
 mod session_undo;
 
 /// One `cron.manage` list row, shared with the native cron methods.

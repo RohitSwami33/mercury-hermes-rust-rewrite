@@ -8,7 +8,7 @@ async fn session_undo_drops_the_last_turn_of_an_attached_session() {
     let library = Library::open(&root).unwrap();
     let parent = library.create_session(None, Some("Stored parent")).unwrap();
     let mut history = mercury_engine::History::default();
-    for prompt in ["first question", "second question"] {
+    for prompt in ["first question", ""] {
         history.turns.push(mercury_engine::Turn {
             message_times: vec![],
             context: String::new(),
@@ -19,6 +19,9 @@ async fn session_undo_drops_the_last_turn_of_an_attached_session() {
             status: mercury_engine::Status::Complete,
         });
     }
+    history.turns[1].attachments.push(mercury_engine::Attachment::capture_bytes(
+        &parent.directory, "notes.txt".into(), b"attachment only",
+    ).unwrap());
     mercury_engine::restore_conversation(&parent.directory, serde_json::to_value(&history).unwrap()).unwrap();
     drop(library);
 
@@ -39,12 +42,16 @@ async fn session_undo_drops_the_last_turn_of_an_attached_session() {
     // Attached undo drops the last turn and reports the transcript rows removed.
     call("session.resume", json!({"session_id":parent.id})).await.unwrap();
     let undone = call("session.undo", json!({"session_id":parent.id})).await.unwrap();
-    assert!(undone["removed"].as_u64().unwrap() >= 1, "{undone}");
+    assert_eq!(undone["removed"], 2, "{undone}");
     assert_eq!(undone["undo_hint"], Value::Null);
     let parent_dir = shared.library.session_dir(&parent.id).unwrap();
-    assert_eq!(mercury_engine::conversation_turns(&parent_dir).unwrap(), 1);
-
     gateway.shutdown().await.unwrap();
+
+    let (reopened, _) = mercury_engine::read_conversation(&parent_dir).unwrap();
+    assert_eq!(reopened.turns.len(), 1);
+    assert_eq!(reopened.turns[0].prompt, "first question");
+    assert!(matches!(reopened.turns[0].entries.as_slice(),
+        [mercury_engine::Entry::Assistant { text, .. }] if text == "answer"));
 }
 
 #[tokio::test]

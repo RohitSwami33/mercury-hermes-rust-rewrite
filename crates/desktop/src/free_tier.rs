@@ -2,6 +2,7 @@
 //! rail carries the standing Sign in (portal-free-tier-sign-in.tsx), the availability notice shows
 //! once, and a browser check the account service asks for opens in the user's browser.
 //! The engine (`mercury_engine::free_tier`) owns the identity; this is only its chrome.
+use crate::i18n::tr;
 use super::{Mercury, Message, Screen, settings};
 use mercury_engine::{Config, free_tier::{FreeTier, Install, Status}, portal};
 use iced::{Subscription, Task};
@@ -115,7 +116,7 @@ pub fn update(app: &mut Mercury, action: Action) -> Task<Message> {
                 let key = (url.to_owned(), attempt as u32);
                 if app.free_tier.opened.as_ref() != Some(&key) {
                     app.free_tier.opened = Some(key);
-                    app.note(challenge["message"].as_str().unwrap_or("Finish the quick check in your browser."));
+                    app.note(challenge["message"].as_str().unwrap_or(tr("Finish the quick check in your browser.")));
                     return app.update(Message::Link(url.to_owned()));
                 }
             }
@@ -128,7 +129,7 @@ pub fn update(app: &mut Mercury, action: Action) -> Task<Message> {
 /// Keep the answer, and show the availability notice once per identity.
 fn settle(app: &mut Mercury, status: Status) -> Task<Message> {
     if status.notice_pending && FreeTier::local().and_then(|tier| tier.ack_notice()).unwrap_or(false) {
-        app.note(NOTICE);
+        app.note(tr(NOTICE));
     }
     app.free_tier.status = Some(Status { notice_pending: false, ..status });
     Task::none()
