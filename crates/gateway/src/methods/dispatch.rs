@@ -1031,7 +1031,8 @@ impl Shared {
             }
             "connectors.catalog" => self.connectors_catalog(params, peer).await,
             "connectors.list" => self.connectors_list(params, peer).await,
-            "connectors.tools" => self.connectors_tools(params, peer).await,
+            // Keep the large connector probe off every profile RPC's stack.
+            "connectors.tools" => Box::pin(self.connectors_tools(params, peer)).await,
             "connectors.policy.get" => self.connectors_policy_get(params, peer).await,
             "connectors.policy.set" => self.connectors_policy_set(params, peer).await,
             "model.options" => self.model_catalog_options(params, peer).await,
