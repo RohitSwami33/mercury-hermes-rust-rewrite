@@ -218,6 +218,25 @@ async fn validate_dns_targets_loopback_configured_allows_loopback() {
 }
 
 #[tokio::test]
+async fn discovery_resolves_each_domain_once_and_skips_ip_literals() {
+    let configured = Url::parse("https://mcp.example.com/mcp").unwrap();
+    let targets = [
+        Url::parse("https://[2606:2800:220:1:248:1893:25c8:1946]/token").unwrap(),
+        Url::parse("https://93.184.216.34/token").unwrap(),
+        Url::parse("https://auth.example.com:8443/authorize").unwrap(),
+        Url::parse("https://AUTH.example.com:8443/token").unwrap(),
+    ];
+    let calls = std::cell::Cell::new(0);
+    validate_dns_targets(&targets, &configured, |host, port| {
+        assert_eq!(host, "auth.example.com");
+        assert_eq!(port, 8443);
+        calls.set(calls.get() + 1);
+        async { Ok(vec![v4(93, 184, 216, 34)]) }
+    }).await.unwrap();
+    assert_eq!(calls.get(), 1);
+}
+
+#[tokio::test]
 async fn validate_dns_targets_public_configured_refuses_non_public() {
     let configured = Url::parse("https://mcp.example.com/mcp").unwrap();
     let targets = vec![Url::parse("https://sneaky.example.com/token").unwrap()];
@@ -333,6 +352,12 @@ fn endpoint_allowed_loopback_configured_allows_loopback() {
         let endpoint = Url::parse(good).unwrap();
         assert!(endpoint_allowed(&endpoint, &local_issuer, &local), "{good} must be allowed for loopback server");
     }
+    let secure = Url::parse("https://localhost:1234/mcp").unwrap();
+    let token = secure.join("/token").unwrap();
+    assert!(endpoint_allowed(&token, &secure, &secure));
+    for other in ["https://localhost:1235/token", "ftp://localhost:1234/token"] {
+        assert!(!endpoint_allowed(&Url::parse(other).unwrap(), &secure, &secure));
+    }
     // Plain HTTP to a public host is still refused even for loopback servers
     // (only loopback HTTP is excepted).
     let endpoint = Url::parse("http://example.com/token").unwrap();
@@ -340,6 +365,49 @@ fn endpoint_allowed_loopback_configured_allows_loopback() {
     // HTTPS public endpoint is fine for a loopback-configured server too.
     let endpoint = Url::parse("https://auth.example.com/token").unwrap();
     assert!(endpoint_allowed(&endpoint, &local_issuer, &local));
+}
+
+#[test]
+fn authorization_binds_the_pkce_challenge_and_only_advertised_scopes() {
+    let issuer = Url::parse("https://auth.example.com").unwrap();
+    let configured = Url::parse("https://mcp.example.com/mcp").unwrap();
+    for (scopes, expected) in [(json!(["read","write"]), Some("read write")), (json!([]), None)] {
+        let meta = json!({
+            "authorization_endpoint":"https://auth.example.com/authorize",
+            "scopes_supported":scopes
+        });
+        let url = authorization_url(&meta, &issuer, &configured, "client", "http://127.0.0.1:9000/",
+            &"A".repeat(43), "state", configured.as_str()).unwrap();
+        let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(query["code_challenge_method"], "S256");
+        assert_eq!(query["code_challenge"], "DwBzhbb51LfusnSGBa_hqYSgo7-j8BTQnip4TOnlzRo");
+        assert_eq!(query.get("scope").map(String::as_str), expected);
+        assert_eq!(query["resource"], configured.as_str());
+    }
+}
+
+#[tokio::test]
+async fn registration_distinguishes_omitted_secrets_and_rejects_redirect_responses() {
+    use axum::{Json, Router, http::StatusCode, routing::post};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let app = Router::new()
+        .route("/issued", post(|| async { Json(json!({"client_id":"app","client_secret":"issued"})) }))
+        .route("/empty", post(|| async { Json(json!({"client_id":"app","client_secret":""})) }))
+        .route("/redirect", post(|| async { (StatusCode::FOUND, Json(json!({"client_id":"ignored"}))) }));
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let http = client().unwrap();
+    for path in ["issued", "empty", "redirect"] {
+        let meta = json!({"registration_endpoint":base.join(path).unwrap().as_str()});
+        let result = register_client(&http, &meta, &base, &base, "http://127.0.0.1:9000/",
+            std::time::Instant::now() + DISCOVERY_BUDGET).await;
+        if path == "redirect" {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(result.unwrap(), ("app".to_owned(), (path == "issued").then(|| "issued".to_owned())));
+        }
+    }
+    task.abort();
 }
 
 #[test]
