@@ -218,6 +218,25 @@ async fn validate_dns_targets_loopback_configured_allows_loopback() {
 }
 
 #[tokio::test]
+async fn discovery_resolves_each_domain_once_and_skips_ip_literals() {
+    let configured = Url::parse("https://mcp.example.com/mcp").unwrap();
+    let targets = [
+        Url::parse("https://[2606:2800:220:1:248:1893:25c8:1946]/token").unwrap(),
+        Url::parse("https://93.184.216.34/token").unwrap(),
+        Url::parse("https://auth.example.com:8443/authorize").unwrap(),
+        Url::parse("https://AUTH.example.com:8443/token").unwrap(),
+    ];
+    let calls = std::cell::Cell::new(0);
+    validate_dns_targets(&targets, &configured, |host, port| {
+        assert_eq!(host, "auth.example.com");
+        assert_eq!(port, 8443);
+        calls.set(calls.get() + 1);
+        async { Ok(vec![v4(93, 184, 216, 34)]) }
+    }).await.unwrap();
+    assert_eq!(calls.get(), 1);
+}
+
+#[tokio::test]
 async fn validate_dns_targets_public_configured_refuses_non_public() {
     let configured = Url::parse("https://mcp.example.com/mcp").unwrap();
     let targets = vec![Url::parse("https://sneaky.example.com/token").unwrap()];
