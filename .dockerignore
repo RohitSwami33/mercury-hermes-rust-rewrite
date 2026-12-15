@@ -1,0 +1,11 @@
+.git
+target
+**/target
+.DS_Store
+*.log
+# Never bake local secrets into the image context. TLS material and tokens
+# are mounted at runtime (see docker-compose.yml), never copied in.
+.env
+*.pem
+**/gateway.token
+config.yaml
