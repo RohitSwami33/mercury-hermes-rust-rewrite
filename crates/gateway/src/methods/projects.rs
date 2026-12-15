@@ -12,12 +12,7 @@ use mercury_library::{DiscoveredRepo, Project, SessionSummary};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-fn tree_row(session: &SessionSummary, root: &PathBuf, parent_id: Option<String>) -> Value {
-    let root_value: Value = if root.as_os_str().is_empty() {
-        Value::Null
-    } else {
-        json!(root)
-    };
+fn tree_row(session: &SessionSummary, cwd: Option<&PathBuf>, parent_id: Option<String>) -> Value {
     json!({
         "id": session.id,
         "title": session.title,
@@ -32,9 +27,9 @@ fn tree_row(session: &SessionSummary, root: &PathBuf, parent_id: Option<String>)
         "input_tokens": 0,
         "output_tokens": 0,
         "is_active": false,
-        "cwd": root_value,
+        "cwd": cwd,
         "git_branch": null,
-        "git_repo_root": root_value,
+        "git_repo_root": null,
         "parent_session_id": parent_id,
         "pinned": session.pinned,
         "unread": null,
@@ -72,29 +67,39 @@ fn project_node(
     project: &Project,
     sessions: &[&SessionSummary],
     preview_limit: usize,
+    cwds: &BTreeMap<String, PathBuf>,
     parent_id_for: &dyn Fn(&SessionSummary) -> Option<String>,
 ) -> Value {
     let primary = project.primary_path();
     let rows: Vec<Value> = sessions
         .iter()
-        .map(|session| tree_row(session, &primary, parent_id_for(session)))
+        .map(|session| tree_row(session, cwds.get(&session.id), parent_id_for(session)))
         .collect();
     let last_active = sessions
         .iter()
         .map(|session| epoch(session.recency()))
         .fold(0.0f64, f64::max);
-    let lanes: Vec<Value> = project
-        .folder_list()
-        .iter()
-        .map(|folder| {
+    let folders = project.folder_list();
+    let mut grouped = vec![Vec::new(); folders.len()];
+    for (session, row) in sessions.iter().zip(&rows) {
+        let Some(cwd) = cwds.get(&session.id) else { continue; };
+        // A nested project folder owns its own subtree even when its parent is primary.
+        if let Some((index, _)) = folders.iter().enumerate()
+            .filter(|(_, folder)| cwd.starts_with(&folder.path))
+            .max_by_key(|(_, folder)| folder.path.components().count())
+        {
+            grouped[index].push(row);
+        }
+    }
+    let groups: Vec<Value> = folders.iter().zip(grouped)
+        .map(|(folder, rows)| {
             json!({
                 "id": format!("{}:{}", project.id, folder.path.display()),
                 "label": folder_label(folder),
                 "path": folder.path,
                 "isMain": folder.is_primary,
-                "isKanban": false,
                 "isGit": false,
-                "sessions": [],
+                "sessions": rows,
             })
         })
         .collect();
@@ -114,7 +119,7 @@ fn project_node(
             "id": project.id,
             "label": project.name,
             "path": primary,
-            "groups": lanes,
+            "groups": groups,
             "sessionCount": sessions.len(),
         }],
         "previewSessions": rows.iter().take(preview_limit).cloned().collect::<Vec<_>>(),
@@ -125,12 +130,12 @@ fn project_node(
 fn home_node(
     sessions: &[&SessionSummary],
     preview_limit: usize,
+    cwds: &BTreeMap<String, PathBuf>,
     parent_id_for: &dyn Fn(&SessionSummary) -> Option<String>,
 ) -> Value {
-    let root = PathBuf::from("");
     let rows: Vec<Value> = sessions
         .iter()
-        .map(|session| tree_row(session, &root, parent_id_for(session)))
+        .map(|session| tree_row(session, cwds.get(&session.id), parent_id_for(session)))
         .collect();
     let last_active = sessions
         .iter()
@@ -157,7 +162,6 @@ fn home_node(
                 "label": "Home",
                 "path": null,
                 "isMain": false,
-                "isKanban": false,
                 "isGit": false,
                 "sessions": [],
             }],
@@ -310,6 +314,19 @@ impl Shared {
                 Some(_) => {}
             }
         }
+        let cwd_sources: Vec<_> = by_project.values().flatten().chain(homeless.iter())
+            .map(|session| (session.id.clone(), session.directory.clone()))
+            .collect();
+        let cwds = blocking(move || {
+            let cwds: BTreeMap<_, _> = cwd_sources.into_iter()
+                .filter_map(|(id, dir)| {
+                    let cwd = Settings::read(&dir).ok()?.cwd?;
+                    if cwd.as_os_str().is_empty() { return None; }
+                    Some((id, std::fs::canonicalize(&cwd).unwrap_or(cwd)))
+                })
+                .collect();
+            Ok(cwds)
+        }).await?;
         // A row names its parent only when the peer may view that parent:
         // member peers get `null` for a parent outside their session scope
         // (or unknown), so a branch cannot leak a hidden parent's id.
@@ -333,7 +350,7 @@ impl Shared {
             .map(|project| {
                 let owned: Vec<&SessionSummary> =
                     by_project.get(&project.id).cloned().unwrap_or_default();
-                project_node(project, &owned, preview_limit, &parent_id_for)
+                project_node(project, &owned, preview_limit, &cwds, &parent_id_for)
             })
             .collect();
         nodes.sort_by(|a, b| {
@@ -362,7 +379,7 @@ impl Shared {
             nodes.retain(|node| visible.contains(node["id"].as_str().unwrap_or_default()));
         }
         if !homeless.is_empty() {
-            nodes.push(home_node(&homeless, preview_limit, &parent_id_for));
+            nodes.push(home_node(&homeless, preview_limit, &cwds, &parent_id_for));
         }
         let live_ids: std::collections::HashSet<&str> =
             sessions.iter().map(|session| session.id.as_str()).collect();

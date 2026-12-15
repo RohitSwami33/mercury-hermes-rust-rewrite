@@ -1218,6 +1218,8 @@ async fn projects_tree_discovery_and_folders_match_the_contract_shape() {
         .library
         .create_session(Some(&id), Some("Project chat"))
         .unwrap();
+    let docs_cwd = fs::canonicalize(&docs).unwrap();
+    Settings { cwd: Some(docs_cwd.clone()), ..Default::default() }.save(&chat.directory).unwrap();
     shared.library.touch_session(&chat.id).unwrap();
     let loose = shared
         .library
@@ -1225,12 +1227,27 @@ async fn projects_tree_discovery_and_folders_match_the_contract_shape() {
         .unwrap();
     shared.library.touch_session(&loose.id).unwrap();
 
+    let assert_docs_chat = |tree: &Value, primary: bool| {
+        let node = tree["projects"].as_array().unwrap().iter()
+            .find(|node| node["id"] == json!(id)).unwrap();
+        assert_eq!(node["previewSessions"][0]["cwd"], json!(docs_cwd));
+        assert!(node["previewSessions"][0]["git_repo_root"].is_null());
+        let groups = node["repos"][0]["groups"].as_array().unwrap();
+        let docs_group = groups.iter().find(|group| group["path"] == json!(docs_cwd)).unwrap();
+        assert_eq!(docs_group["sessions"][0]["id"], chat.id);
+        assert_eq!(docs_group["isMain"], primary);
+        assert!(groups.iter().all(|group| group.get("isKanban").is_none()));
+        assert!(groups.iter().filter(|group| group["path"] != json!(docs_cwd))
+            .all(|group| group["sessions"].as_array().unwrap().is_empty()));
+    };
+    assert_docs_chat(&call("projects.tree", json!({})).await.unwrap(), false);
     let switched = call("projects.set_primary", json!({"id":id,"path":docs}))
         .await.unwrap();
     assert_eq!(
         switched["project"]["primary_path"],
         json!(fs::canonicalize(&docs).unwrap())
     );
+    assert_docs_chat(&call("projects.tree", json!({})).await.unwrap(), true);
     assert!(
         call("projects.set_primary", json!({"id":id,"path":elsewhere}))
             .await
@@ -1301,6 +1318,8 @@ async fn projects_tree_discovery_and_folders_match_the_contract_shape() {
         .expect("home node");
     assert_eq!(home["label"], json!("Home"));
     assert_eq!(home["sessionIds"], json!([loose.id]));
+    assert!(home["previewSessions"][0]["cwd"].is_null());
+    assert!(home["previewSessions"][0]["git_repo_root"].is_null());
     let limited = call("projects.tree", json!({"preview_limit":0}))
         .await
         .unwrap();
