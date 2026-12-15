@@ -63,13 +63,13 @@ fn image_submission_uses_only_the_selected_route_verdict() {
 
                 app.config = selected.clone();
                 if let Some(previous) = previous { app.config.base_url = previous.into(); }
-                let source = mercury_engine::credentials::scope_for(&app.config.base_url, app.config.kind).unwrap();
                 let endpoint = effective.unwrap_or(&app.config.base_url).to_owned();
                 let model = mercury_engine::models::Model {
                     id: app.config.model.clone(), supports_vision: vision, ..Default::default()
                 };
                 app.models = models::State::default();
-                let _ = app.update(Message::Models(models::Action::Loaded(0, source, Ok((endpoint, vec![model])))));
+                let request = app.catalog_request();
+                let _ = app.update(Message::Models(models::Action::Loaded(request, Ok((endpoint, vec![model])))));
                 app.config = selected.clone();
                 app.banner = None;
                 let task = app.update(Message::Send);

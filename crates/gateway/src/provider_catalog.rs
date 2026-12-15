@@ -73,13 +73,17 @@ pub(super) struct Entry {
     pub config: Config,
 }
 
+pub(super) fn is_listed_endpoint(id: &str, kind: ProviderKind) -> bool {
+    !matches!(id, "current" | "cpa-current")
+        && (kind == ProviderKind::CliProxyApi || kind.uses_catalog_route())
+}
+
 pub(super) fn entries(home: &Path) -> Result<Vec<Entry>> {
     let vault = EndpointStore::open(&home.join("providers"))?;
     Ok(vault
         .list()?
         .into_iter()
-        .filter(|profile| profile.kind == ProviderKind::CliProxyApi || profile.kind.uses_catalog_route())
-        .filter(|profile| !matches!(profile.id.as_str(), "current" | "cpa-current"))
+        .filter(|profile| is_listed_endpoint(&profile.id, profile.kind))
         .filter_map(|profile| {
             let config = vault.config(&profile.id).ok()?;
             Some(Entry {
@@ -95,6 +99,15 @@ pub(super) struct Selection {
     pub endpoint: Option<ModelEndpoint>,
     pub group: Option<String>,
     pub config: Config,
+}
+
+impl Selection {
+    pub(super) fn admission_endpoint(&self) -> Result<ModelEndpoint> {
+        match &self.endpoint {
+            Some(endpoint) => Ok(endpoint.clone()),
+            None => ModelEndpoint::new(None, &self.config),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
