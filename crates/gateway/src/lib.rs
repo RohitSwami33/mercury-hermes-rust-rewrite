@@ -2875,6 +2875,11 @@ impl Shared {
     /// transcript so far. The result is the child's snapshot plus the
     /// upstream `title` and `parent` (the source session id) fields.
     async fn branch(self: &Arc<Self>, params: &Value, peer: &Peer, omit_messages: bool) -> RpcResult {
+        let _keyed = if params["idempotency_key"].is_string() {
+            Some(self.creates.lock().await)
+        } else {
+            None
+        };
         self.branch_with_status(params, peer, omit_messages).await.map(|(reply, _)| reply)
     }
 

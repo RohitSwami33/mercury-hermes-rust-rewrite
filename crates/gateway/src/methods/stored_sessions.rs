@@ -127,6 +127,13 @@ impl Shared {
         } else {
             None
         };
+        // A concurrent keyed retry must not adopt a child while its
+        // creating request can still remove that child after a failed move.
+        let _keyed = if params["idempotency_key"].is_string() {
+            Some(self.creates.lock().await)
+        } else {
+            None
+        };
         let mut inner = params.clone();
         inner["session_id"] = json!(parent);
         let (mut result, created) = self.branch_with_status(&inner, peer, true).await?;
