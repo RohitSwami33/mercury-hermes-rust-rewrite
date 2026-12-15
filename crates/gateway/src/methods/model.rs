@@ -342,7 +342,7 @@ impl Shared {
                 vault
                     .save(Some(crate::provider::ACTIVE), &name, &config)
                     .map_err(|_| store_failure())?;
-                self.replace_provider(
+                let (_, _, catalog_changed) = self.replace_provider(
                     config.clone(),
                     current.route,
                     crate::provider::Source::Profile,
@@ -356,6 +356,9 @@ impl Shared {
                         config: config.clone(),
                     },
                 );
+                if catalog_changed {
+                    self.announce_catalog_change();
+                }
                 let mut response = json!({"provider": provider_row(&slug, &name, &config, true)});
                 insert_storage(&mut response, storage);
                 Ok(response)
@@ -381,6 +384,9 @@ impl Shared {
                         config: config.clone(),
                     },
                 );
+                if previous.api_key != config.api_key {
+                    self.announce_catalog_change();
+                }
                 let mut response =
                     json!({"provider": provider_row(&slug, &profile.name, &config, false)});
                 insert_storage(&mut response, storage);
@@ -452,7 +458,7 @@ impl Shared {
                 if held {
                     let mut config = current.config.clone();
                     config.api_key.clear();
-                    self.replace_provider(
+                    let (_, _, catalog_changed) = self.replace_provider(
                         config.clone(),
                         current.route,
                         crate::provider::Source::Profile,
@@ -466,6 +472,9 @@ impl Shared {
                             config,
                         },
                     );
+                    if catalog_changed || stored_held {
+                        self.announce_catalog_change();
+                    }
                 }
                 (held, name)
             }
@@ -499,6 +508,7 @@ impl Shared {
                             config: cleared_config,
                         },
                     );
+                    self.announce_catalog_change();
                 }
                 (cleared, profile.name.clone())
             }

@@ -13,7 +13,7 @@ pub(crate) const ACTIVE_NAME: &str = "Remote provider";
 const MAX_URL: usize = 2048;
 const MAX_MODEL: usize = 512;
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum Source {
     Profile,
@@ -280,7 +280,7 @@ async fn apply(shared: &Shared, body: Configure) -> std::result::Result<(), Erro
     vault
         .set_route(ACTIVE, (!route.is_empty()).then_some(&route))
         .map_err(invalid)?;
-    let (old, _) = shared.replace_provider(config.clone(), route.clone(), Source::Profile);
+    let (old, _, catalog_changed) = shared.replace_provider(config.clone(), route.clone(), Source::Profile);
     for session in sessions.values() {
         // Match the lock order used by info(): settings, config, view.
         let mut settings = lock(&session.settings);
@@ -319,6 +319,9 @@ async fn apply(shared: &Shared, body: Configure) -> std::result::Result<(), Erro
         if let Err(error) = settings.save(&session.dir) {
             eprintln!("Could not save the updated session provider: {error:#}");
         }
+    }
+    if catalog_changed {
+        shared.announce_catalog_change();
     }
     Ok(())
 }
