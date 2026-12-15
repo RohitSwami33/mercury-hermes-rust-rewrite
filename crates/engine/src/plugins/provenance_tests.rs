@@ -341,6 +341,8 @@ fn updating_a_disabled_plugin_preserves_its_preferences_and_failed_publication_r
     };
     update("a", "first document").unwrap();
     crate::skill_catalog::enable(&root, SKILL, false).unwrap();
+    assert!(update("d", "still optional").unwrap().enabled);
+    assert!(crate::skill_catalog::status(&root).unwrap().disabled.contains(SKILL));
     set_enabled(&root, "tiny", false).unwrap();
     let kept = update("b", "updated document").unwrap();
     assert!(!kept.enabled);
@@ -351,7 +353,7 @@ fn updating_a_disabled_plugin_preserves_its_preferences_and_failed_publication_r
 
     let lock = root.join("desktop-skills.lock");
     fs::remove_file(&lock).unwrap();
-    fs::create_dir(lock).unwrap();
+    fs::create_dir(&lock).unwrap();
     assert!(update("c", "rejected document").is_err());
     assert_eq!(installed(&root).unwrap(), vec![kept.clone()]);
     assert_eq!(
@@ -363,6 +365,16 @@ fn updating_a_disabled_plugin_preserves_its_preferences_and_failed_publication_r
         fs::read_to_string(root.join("plugins/tiny/skills/example/SKILL.md")).unwrap(),
         "updated document"
     );
+
+    // An explicit re-enable has the same effect as the plugin switch.
+    fs::remove_dir(lock).unwrap();
+    let reactivated = install_checkout_with_enabled(
+        &root, &entry(&"e".repeat(40), ""), &source, None, Some(true), |_, _| unreachable!(),
+    ).unwrap();
+    assert!(reactivated.enabled);
+    let catalog = crate::skill_catalog::status(&root).unwrap();
+    assert!(catalog.installed.contains(SKILL));
+    assert!(!catalog.disabled.contains(SKILL));
 }
 
 #[tokio::test]
