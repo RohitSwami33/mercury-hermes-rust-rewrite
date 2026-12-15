@@ -362,6 +362,9 @@ impl Session {
             usage,
         };
         usage::append(&self.directory, &record)?;
+        if let Some(error) = output.maintenance_error {
+            return Err(error);
+        }
         if usage.cache_read > 0 && usage.cache_write == 0 {
             // A single user turn buys at most one refresh. A later real
             // response can arm a new one.

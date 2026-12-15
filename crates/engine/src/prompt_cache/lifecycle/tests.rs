@@ -191,6 +191,7 @@ async fn refresh_misses_and_transient_failures_disarm_replay_without_retrying() 
                 0 => fixture.to_owned(),
                 1 => fixture.replace(r#""input_tokens":12"#,
                     r#""input_tokens":12,"cache_read_input_tokens":200,"cache_creation_input_tokens":500"#),
+                2 => fixture.replace("end_turn", "model_context_window_exceeded"),
                 _ => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
             };
             ([("content-type","text/event-stream")], body).into_response()
@@ -211,7 +212,7 @@ async fn refresh_misses_and_transient_failures_disarm_replay_without_retrying() 
         ..Default::default()
     };
     let provider = Provider::new(config.clone()).unwrap();
-    for attempt in 0..3 {
+    for attempt in 0..4 {
         session.cache_clock = Clock::capture(
             &provider,
             &session.settings,
@@ -227,6 +228,13 @@ async fn refresh_misses_and_transient_failures_disarm_replay_without_retrying() 
             .keep_alive_at(config.clone(), GenerationOptions::default(), || 270_000)
             .await;
         if attempt == 2 {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("context window limit"), "{error:#}");
+            let rows = usage::read(&chat).unwrap();
+            assert_eq!(rows.len(), 3);
+            assert!(rows[2].keep_alive);
+            assert_eq!(rows[2].usage.output, 4);
+        } else if attempt == 3 {
             assert!(result.is_err());
         } else {
             let response = result.unwrap();
@@ -236,7 +244,7 @@ async fn refresh_misses_and_transient_failures_disarm_replay_without_retrying() 
         assert_eq!(calls.load(Ordering::SeqCst), attempt + 1);
         assert!(session.cache_clock.is_none());
     }
-    assert_eq!(usage::summary(&chat).unwrap().keep_alives, 2);
+    assert_eq!(usage::summary(&chat).unwrap().keep_alives, 3);
     server.abort();
 }
 

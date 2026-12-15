@@ -2692,9 +2692,14 @@ impl Provider {
                 Protocol::OpenAi => openai.finish(),
                 Protocol::Anthropic => anthropic.finish(),
                 Protocol::Responses => responses.finish(),
-            }?;
+            };
+            // Preserve the bill even when a maintenance response ends in failure.
+            let (calls, maintenance_error) = match (calls, cache_refresh, usage) {
+                (Err(error), true, Some(_)) => (Vec::new(), Some(error)),
+                (result, _, _) => (result?, None),
+            };
             Ok(ProviderOutput {
-                usage, calls, reasoning_summary, response_items, continuation,
+                usage, calls, maintenance_error, reasoning_summary, response_items, continuation,
                 rejected_reasoning: false, replay_route: None, cache_body: None,
             })
         }.await;
@@ -2839,6 +2844,7 @@ pub(crate) struct ProviderOutput {
     pub rejected_reasoning: bool,
     pub replay_route: Option<String>,
     pub cache_body: Option<Value>,
+    pub maintenance_error: Option<anyhow::Error>,
 }
 
 impl ResponsesStream {
