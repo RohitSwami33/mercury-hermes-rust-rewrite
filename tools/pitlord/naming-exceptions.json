@@ -126,6 +126,7 @@
   {"path": "crates/engine/src/mcp.rs", "literal": "/experimental/hermes/hooks", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
   {"path": "crates/engine/src/mcp.rs", "literal": "hermes/hook", "count": 5, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
   {"path": "crates/engine/src/mcp/utilities.rs", "literal": "hermes/hook", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/engine/src/mcp_store.rs", "literal": "hermes-sealed:1:", "count": 1, "reason": "Stored profile, owner or keychain identifier", "remove_when": "No supported installation needs the previous format"},
   {"path": "crates/engine/src/memory.rs", "literal": "hermes-agent", "count": 1, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
   {"path": "crates/engine/src/memory/scan_cases.json", "literal": ".hermes", "count": 4, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
   {"path": "crates/engine/src/memory/tests.rs", "literal": "\"hermes\"", "count": 1, "reason": "Protect legacy secrets and stock agent operations", "remove_when": "Legacy configuration and stock paths are unsupported"},

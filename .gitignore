@@ -5,3 +5,6 @@ dist/
 /docs/.ddocs/
 .DS_Store
 .standards/
+
+# Development Compose secrets
+/.env

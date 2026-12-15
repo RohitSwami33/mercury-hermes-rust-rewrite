@@ -24,6 +24,14 @@ Use the JSON-RPC methods `provider.get` and `provider.set` to read or replace th
 
 The CLI creates a random, private `gateway.token` in the selected data directory. On Unix it requires mode `0600` for an existing token file. `--token-file PATH` selects another file; `MERCURY_GATEWAY_SERVER_TOKEN` supplies a token without writing it. An explicit token file takes precedence over the server environment setting. Tokens must contain 32–512 printable ASCII characters without spaces. The secret is never printed by the server.
 
+### Docker deployment
+
+Run `docker compose up --build -d` from the repository root. The gateway listens on loopback inside the container and stores profile data in the `gateway-data` volume. Use `docker compose exec gateway mercury-gateway gateway status` for readiness and `docker compose exec gateway mercury-gateway gateway drain` before an orderly stop.
+
+The gateway generates its server token by default. To supply a server token, set `MERCURY_GATEWAY_SERVER_TOKEN` in the local, ignored `.env` file. Leave the variable unset for file-based token generation.
+
+Publishing the default loopback listener can grant host processes local owner access on Docker platforms that collapse peer addresses to loopback. Leave ports unpublished for this configuration. For remote access, use a non-loopback bind with `--allow-remote`, mounted `--tls-cert` and `--tls-key` files, and the authentication settings in [Published gateway](#published-gateway). On Unix, use mode `0600` or `0440` for the key and give the gateway user permission to read it. Configure an HTTPS health check for that deployment.
+
 ### Shared profile listener
 
 ```sh
@@ -115,7 +123,7 @@ For legacy JSON-RPC clients, open `/api/ws?ticket=<fresh ticket>` without `nativ
 
 Stock Hermes Desktop reads the connected Mercury profile's provider readiness through authenticated legacy calls to `setup.status` and `setup.runtime_check` before opening its first chat. The `onboarding.state` probe is available to unscoped profile clients and reports that the stock onboarding run is inactive. Configure a model provider in Mercury before attaching Desktop.
 
-The first frame has method `event`, type `gateway.ready`, a replay epoch, heartbeat support and a `session_authority` flag for the connection. `runtime.describe` reports the profile, instance, authority epoch, supported creation parameters and runtime capabilities, including `rust-engine-subset-v1`. `rpc.discover` lists registered methods. Calls enforce their own transport, session attachment and private owner requirements. `gateway.ping` responds throughout a running turn, including approval waits.
+The first frame has method `event`, type `gateway.ready`, a replay epoch, heartbeat support and a `session_authority` flag for the connection. When `provider.set` changes this profile's provider record (its kind, endpoint, credential or route), every socket on the profile receives `model_catalog.changed` with an empty payload, and a client that shows a model list re-reads it; the payload names nothing a client must trust. Writing the record the gateway already holds, or only moving the selected model, is not announced. `gateway.ready` keeps advertising `change_events: false` because Mercury does not broadcast the pet, cron and session change set that flag promises, so a client keeps its own polling backstop. `runtime.describe` reports the profile, instance, authority epoch, supported creation parameters and runtime capabilities, including `rust-engine-subset-v1`. `rpc.discover` lists registered methods. Calls enforce their own transport, session attachment and private owner requirements. `gateway.ping` responds throughout a running turn, including approval waits.
 
 Private local discovery advertises `session-authority-v1` for the running owner. Identify, profile resolution, ticket minting and `runtime.describe` share the same profile, instance and persistent authority epoch. The epoch advances on owner restart. The private control socket mints interactive WebSocket tickets scoped to its profile.
 
