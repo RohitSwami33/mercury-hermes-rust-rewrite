@@ -584,6 +584,18 @@ mod tests {
     }
 
     #[test]
+    fn an_exact_id_wins_over_a_title_and_an_active_chat_wins_over_an_archive() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = Library::open(temp.path()).unwrap();
+        let old = library.create_session(None, Some("Same title")).unwrap();
+        library.set_archived(&old.id, true).unwrap();
+        let active = library.create_session(None, Some("Same title")).unwrap();
+        library.create_session(None, Some(&old.id)).unwrap();
+        assert_eq!(library.resolve_session_id(&old.id).unwrap().as_ref(), Some(&old.id));
+        assert_eq!(library.resolve_session_id("Same title").unwrap(), Some(active.id));
+    }
+
+    #[test]
     fn moving_a_stored_chat_homes_it_at_the_new_workspace() {
         let temp = tempfile::tempdir().unwrap();
         let library = Library::open(temp.path()).unwrap();
