@@ -1,4 +1,4 @@
-use super::{Action, Config, Mercury, Message, Model, ProviderKind, Session, State, portal, scope_for};
+use super::{Action, CatalogRequest, Config, Mercury, Message, Model, ProviderKind, Session, State, portal, scope_for};
 use mercury_engine::{
     cliproxyapi::{BillingGateway, CliproxyApiOptions, ImportedProfile, ImportedSelection},
     models::ModelMetadata,
@@ -105,15 +105,17 @@ fn a_catalog_from_the_previous_endpoint_never_decides_image_support() {
         assert!(app.models.catalog.is_empty());
         assert!(app.models.catalog_scope.is_none() && app.models.catalog_endpoint.is_none());
         for generation in [first_generation, app.models.generation] {
+            let request = CatalogRequest { generation, scope: first.clone(), owner: app.catalog_owner() };
             let _ = app.update(Message::Models(Action::Loaded(
-                generation, first.clone(), Ok((first.clone(), vec![model.clone()])),
+                request, Ok((first.clone(), vec![model.clone()])),
             )));
             assert!(app.models.catalog.is_empty(), "generation {generation} leaked the first endpoint's catalog");
         }
         let second = scope_for(&app.config.base_url, app.config.kind).unwrap();
         model.supports_vision = Some(false);
+        let request = CatalogRequest { generation: app.models.generation, scope: second.clone(), owner: app.catalog_owner() };
         let _ = app.update(Message::Models(Action::Loaded(
-            app.models.generation, second.clone(), Ok((second, vec![model])),
+            request, Ok((second, vec![model])),
         )));
         assert_eq!(verdict(&app.models, &app.config), Some(false));
     });
@@ -127,8 +129,9 @@ fn a_failed_refresh_leaves_picker_rows_without_an_attachment_verdict() {
         app.models = text_only_catalog(&app.config);
         assert_eq!(verdict(&app.models, &app.config), Some(false));
         let source = scope_for(&app.config.base_url, app.config.kind).unwrap();
+        let request = CatalogRequest { generation: app.models.generation, scope: source, owner: app.catalog_owner() };
         let _ = app.update(Message::Models(Action::Loaded(
-            app.models.generation, source, Err("Catalog temporarily unavailable".into()),
+            request, Err("Catalog temporarily unavailable".into()),
         )));
         assert_eq!(app.models.catalog[0].id, app.config.model);
         assert_eq!(verdict(&app.models, &app.config), None);

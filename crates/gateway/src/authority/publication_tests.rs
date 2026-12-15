@@ -185,7 +185,7 @@ async fn a_resumed_import_sends_the_remapped_workspace_and_original_attachment()
         ..Default::default()
     })).await.unwrap();
     let session = gateway.shared.session(sid).await.unwrap_or_else(|e| panic!("{}", e.message));
-    gateway.shared.submit_background(session.clone(), "Continue the project.".into(), "resume-import".into(), false, false)
+    gateway.shared.submit_background(session.clone(), "Continue the project.".into(), "resume-import".into(), false, None)
         .await.unwrap_or_else(|e| panic!("{}", e.message));
     tokio::time::timeout(Duration::from_secs(20), async {
         while lock(&session.view).running { tokio::time::sleep(Duration::from_millis(10)).await; }
