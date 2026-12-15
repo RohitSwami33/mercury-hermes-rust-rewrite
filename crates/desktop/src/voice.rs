@@ -353,6 +353,18 @@ impl State {
             Some(tr("No installed system speech voice is available."))
         }
     }
+
+    /// A voice conversation needs a speech output: without one the reply is never spoken and
+    /// the automatic listen-after-playback step cannot run. Explain that instead of starting it.
+    pub(super) fn begin_conversation(&mut self) -> bool {
+        if let Some(reason) = self.speech_unavailable() {
+            self.conversation = false;
+            self.error = Some(reason.into());
+            return false;
+        }
+        self.conversation = true;
+        true
+    }
 }
 
 impl Mercury {
@@ -494,7 +506,10 @@ impl Mercury {
                             return self.voice_update(action);
                         }
                         self.voice.transcript = command.to_owned();
-                        self.voice.conversation = true;
+                        if !self.voice.begin_conversation() {
+                            // A wake request must never replace a selection in a typed draft.
+                            self.protect_voice_draft();
+                        }
                         return self.finish_voice_turn();
                     }
                     return self.voice_update(Action::WakeArm);
@@ -610,8 +625,11 @@ impl Mercury {
             }
             Action::Conversation(on) => {
                 if self.voice.wake_listening { self.voice.wake_listening = false; let _ = self.voice_update(Action::CancelRecord); }
-                self.voice.conversation = on;
-                if on { return self.voice_update(Action::Record); }
+                if on {
+                    if !self.voice.begin_conversation() { return Task::none(); }
+                    return self.voice_update(Action::Record);
+                }
+                self.voice.conversation = false;
                 let _ = self.voice_update(Action::CancelRecord);
                 let stop = self.voice_update(Action::StopSpeaking);
                 return Task::batch([stop, Task::perform(async { tokio::time::sleep(Duration::from_millis(800)).await; }, |_| Message::Voice(Action::WakeArm))]);
@@ -1545,6 +1563,7 @@ mod conversation_tests {
     fn native_wake_command_does_not_send_or_replace_an_existing_draft() {
         crate::interaction_tests::isolated_ui_test(|| {
             let (mut app, _boot) = Mercury::new();
+            app.voice.voices = vec![Voice { id: "v".into(), name: "Fixture".into(), locale: String::new() }];
             app.voice.preferences.wake_phrase = "Hey Jerry".into();
             app.voice.wake_listening = true;
             app.composer = iced::widget::text_editor::Content::with_text("Keep my draft.");
@@ -1598,6 +1617,37 @@ mod conversation_tests {
                 epoch, Signal::Transcript("Hey Jerry, open my notes.".into(), true),
             ));
             assert!(app.voice.conversation);
+        });
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn wake_without_a_speech_output_explains_and_keeps_dictation() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            app.voice.voices.clear();
+            app.voice.dictation_check = || None;
+            app.voice.preferences.wake_phrase = "Hey Jerry".into();
+            let reason = app.voice.speech_unavailable().expect("no installed voice is a reason");
+            app.composer = iced::widget::text_editor::Content::with_text("Keep my draft.");
+            app.composer.perform(iced::widget::text_editor::Action::SelectAll);
+
+            app.voice.wake_listening = true;
+            let epoch = app.voice.epoch;
+            let _ = app.voice_update(Action::Signal(
+                epoch, Signal::Transcript("Hey Jerry, open my notes.".into(), true),
+            ));
+            assert!(!app.voice.conversation, "a wake request cannot start a conversation that cannot speak");
+            assert_eq!(app.composer.text(), "Keep my draft. open my notes.");
+            assert!(!app.running);
+            assert_eq!(app.voice.error.as_deref(), Some(reason));
+
+            app.composer = iced::widget::text_editor::Content::new();
+            app.voice.wake_listening = true;
+            let epoch = app.voice.epoch;
+            let _ = app.voice_update(Action::Signal(epoch, Signal::Transcript("Hey Jerry".into(), true)));
+            assert!(!app.voice.conversation && !app.voice.recording);
+            assert_eq!(app.voice.error.as_deref(), Some(reason));
         });
     }
 

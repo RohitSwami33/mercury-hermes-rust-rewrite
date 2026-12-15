@@ -90,6 +90,18 @@ impl State {
         self.conversation && !running && !self.has_active_input() && !self.finishing
     }
 
+    /// A conversation whose speech output disappeared cannot speak the reply or listen again.
+    /// End it with the reason instead of leaving it on with no next step.
+    pub(crate) fn end_unspoken_conversation(&mut self) {
+        if !self.conversation {
+            return;
+        }
+        if let Some(reason) = self.speech_unavailable() {
+            self.conversation = false;
+            self.error = Some(reason.into());
+        }
+    }
+
     pub(super) fn interrupt_speech(&mut self) {
         self.pending_speech = None;
         self.stop_output();
@@ -142,6 +154,7 @@ impl Mercury {
             return Task::none();
         }
         if let Some(reason) = self.voice.speech_unavailable() {
+            self.voice.conversation = false;
             self.voice.error = Some(reason.into());
             return Task::none();
         }
