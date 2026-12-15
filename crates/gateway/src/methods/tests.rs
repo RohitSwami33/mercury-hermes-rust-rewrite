@@ -103,6 +103,52 @@ async fn session_control_reads_idle_and_drives_the_live_loop_state() {
 }
 
 #[tokio::test]
+async fn subagent_tail_pages_the_persisted_child_transcript() {
+    use mercury_engine::subagents::Progress;
+
+    let dir = tempfile::tempdir().unwrap();
+    let library = Library::open(dir.path()).unwrap();
+    let parent = library.create_session(None, Some("Parent")).unwrap();
+    let child = library.create_session(None, Some("Child")).unwrap();
+    let mut history = History::default();
+    history.turns.push(mercury_engine::Turn {
+        prompt: "child prompt".into(),
+        attachments: Vec::new(),
+        context: String::new(),
+        model: "fixture".into(),
+        entries: vec![Entry::Assistant { text: "child answer".into(), calls: Vec::new(), continuation: None }],
+        status: mercury_engine::Status::Complete,
+        message_times: Vec::new(),
+    });
+    mercury_engine::create_conversation(&child.directory, &history).unwrap();
+    let rows = std::collections::BTreeMap::from([(child.id.clone(), Progress {
+        id: child.id.clone(),
+        delegation_id: "batch".into(),
+        status: "completed".into(),
+        session_dir: child.directory,
+        ..Default::default()
+    })]);
+    std::fs::write(parent.directory.join("delegations.json"), serde_json::to_vec(&rows).unwrap()).unwrap();
+
+    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), ..Default::default() };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    let local = peer(true);
+    gateway.shared.dispatch("session.resume", &json!({"session_id":parent.id}), &local).await.unwrap();
+    let recent = gateway.shared.dispatch("subagent.tail",
+        &json!({"session_id":parent.id,"subagent_id":child.id,"limit":1}), &local,
+    ).await.unwrap();
+    assert_eq!(recent["lines"][0]["text"], "child answer");
+    assert_eq!(recent["count"], 1);
+    assert_eq!(recent["has_more"], true);
+    let earlier = gateway.shared.dispatch("subagent.tail",
+        &json!({"session_id":parent.id,"subagent_id":child.id,"limit":1,"before_cursor":recent["next_cursor"]}), &local,
+    ).await.unwrap();
+    assert_eq!(earlier["lines"][0]["text"], "child prompt");
+    assert_eq!(earlier["has_more"], false);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn stale_native_grant_cannot_control_children() {
     use crate::permissions::{Principal, SessionGrant, SessionOperation};
 

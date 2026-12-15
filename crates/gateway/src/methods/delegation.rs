@@ -232,19 +232,19 @@ impl Shared {
             .into_iter()
             .find(|row| row.id == subagent_id)
             .ok_or_else(|| RpcError::new(4004, "not_found", "No such subagent in this session"))?;
-        let messages = if row.session_dir.as_os_str().is_empty() {
-            Vec::new()
+        let record = if row.session_dir.as_os_str().is_empty() {
+            StoredConversation { history: History::default(), authority: None }
         } else {
-            let record = read_record(&row.session_dir).map_err(RpcError::internal)?;
-            transcript(&row.id, &record.history, record.authority.as_ref())
+            read_record(&row.session_dir).map_err(RpcError::internal)?
         };
         let scope = crate::transcript_page::Scope {
             profile: &self.profile_name,
             session: &row.id,
             view: crate::transcript_page::View::Display,
         };
-        let window = crate::transcript_page::window(
-            &messages,
+        let (window, lines) = crate::transcript_page::read(
+            &record.history,
+            record.authority.as_ref(),
             scope,
             crate::transcript_page::Request {
                 latest: true,
@@ -254,7 +254,6 @@ impl Shared {
             },
         )
         .map_err(RpcError::invalid)?;
-        let lines: Vec<Value> = messages[window.start..window.end].to_vec();
         Ok(json!({
             "subagent_id": row.id,
             "session_id": session_id,
