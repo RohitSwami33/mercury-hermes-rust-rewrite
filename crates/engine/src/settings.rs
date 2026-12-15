@@ -754,6 +754,25 @@ mod memory_provider_tests {
     }
 
     #[test]
+    fn connector_transaction_persists_only_an_accepted_edit_to_current_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let prior = ProfileSettings::update_dotted(root.path(), "clock_tools", json!(false)).unwrap();
+        let saved = ProfileSettings::transact(root.path(), |current| {
+            assert_eq!(current, &prior);
+            Ok(ProfileSettings { mcp_tools: false, ..current.clone() })
+        }).unwrap();
+        assert!(!saved.mcp_tools && !saved.clock_tools);
+        assert_eq!(ProfileSettings::load(root.path()).unwrap(), saved);
+
+        let rejected = ProfileSettings::transact(root.path(), |current| {
+            ensure!(current == &prior, "stale connector revision");
+            Ok(prior.clone())
+        });
+        assert_eq!(rejected.unwrap_err().to_string(), "stale connector revision");
+        assert_eq!(ProfileSettings::load(root.path()).unwrap(), saved);
+    }
+
+    #[test]
     fn config_can_clear_an_mcp_exclusion_list_without_ignoring_unknown_keys() {
         let root = tempfile::tempdir().unwrap();
         let url = "https://example.org/mcp";
