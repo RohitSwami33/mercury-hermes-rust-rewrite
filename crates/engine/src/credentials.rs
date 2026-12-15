@@ -721,6 +721,9 @@ mod tests {
         store.save_cleared("active", "Remote provider", &config).unwrap();
         assert!(store.config("active").unwrap().api_key.is_empty());
         assert!(store.config(&other.id).unwrap().api_key == config.api_key);
+        assert!(store.clear_credential(&other.id).unwrap());
+        assert!(store.config(&other.id).unwrap().api_key.is_empty());
+        assert!(!store.clear_credential(&other.id).unwrap());
     }
 
     #[test]
