@@ -238,9 +238,7 @@ async fn run_child(
         (_, Some(Status::Failed(why))) => fail(progress, why),
         _ => fail(progress, "The subagent stopped without an answer".into()),
     }
-    if undelivered > 0 {
-        progress.summary = Some(note_undelivered_steers(progress.summary.take(), undelivered));
-    }
+    progress.summary = note_undelivered_steers(progress.summary.take(), undelivered);
 }
 
 /// Count steering messages still buffered in a settled child's steer
@@ -253,9 +251,15 @@ fn drain_steer_count(receiver: &async_channel::Receiver<crate::TurnCorrection>) 
     count
 }
 
-fn note_undelivered_steers(summary: Option<String>, undelivered: usize) -> String {
+fn note_undelivered_steers(summary: Option<String>, undelivered: usize) -> Option<String> {
+    if undelivered == 0 {
+        return summary;
+    }
     let note = format!("{undelivered} steering message(s) arrived too late to deliver");
-    summary.map_or(note.clone(), |text| format!("{text} [{note}]"))
+    Some(match summary {
+        Some(text) => format!("{text} [{note}]"),
+        None => note,
+    })
 }
 
 #[test]
@@ -269,11 +273,13 @@ fn steer_sent_after_final_drain_is_reported_undelivered() {
     let undelivered = drain_steer_count(&rx);
     assert_eq!(undelivered, 2);
     assert_eq!(drain_steer_count(&rx), 0, "draining counts once; nothing is re-delivered");
-    let noted = note_undelivered_steers(Some("done".into()), undelivered);
+    assert_eq!(note_undelivered_steers(None, 0), None);
+    assert_eq!(note_undelivered_steers(Some("done".into()), 0).as_deref(), Some("done"));
+    let noted = note_undelivered_steers(Some("done".into()), undelivered).unwrap();
     assert!(noted.contains("done") && noted.contains("2 steering"), "{noted}");
     assert_eq!(
-        note_undelivered_steers(None, 1),
-        "1 steering message(s) arrived too late to deliver"
+        note_undelivered_steers(None, 1).as_deref(),
+        Some("1 steering message(s) arrived too late to deliver")
     );
 }
 
