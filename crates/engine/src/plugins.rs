@@ -335,12 +335,13 @@ fn git_output(
         .context("git is not available on this computer")?;
     let stdout = git_pipe_reader(child.stdout.take().expect("piped git stdout"));
     let stderr = git_pipe_reader(child.stderr.take().expect("piped git stderr"));
-    let deadline = std::time::Instant::now() + timeout;
+    let started = std::time::Instant::now();
+    let remaining = || timeout.saturating_sub(started.elapsed());
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(25));
+            Ok(None) if !remaining().is_zero() => {
+                std::thread::sleep(remaining().min(std::time::Duration::from_millis(25)));
             }
             status => {
                 let _ = child.kill();
@@ -350,12 +351,12 @@ fn git_output(
             }
         }
     };
-    let (stderr, _) = stderr.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+    let (stderr, _) = stderr.recv_timeout(remaining())
         .context("Could not finish reading git stderr")??;
     let stderr_text: String = String::from_utf8_lossy(&stderr).trim().chars().take(500).collect();
     ensure!(status.success(), "git {label} failed: {stderr_text}");
 
-    let (stdout, truncated) = stdout.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+    let (stdout, truncated) = stdout.recv_timeout(remaining())
         .context("Could not finish reading git stdout")??;
     ensure!(!truncated, "git {label} returned too much output");
     Ok(stdout)

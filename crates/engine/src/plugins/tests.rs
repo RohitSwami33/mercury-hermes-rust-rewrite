@@ -648,12 +648,29 @@ fn live_install_of_a_catalog_agent_plugin() {
 }
 
 #[test]
+fn pending_updates_distinguish_a_missing_index_from_an_unreadable_one() {
+    let home = tempfile::tempdir().unwrap();
+    assert!(updates::apply_pending_updates(home.path(), &[]).unwrap().is_empty());
+    fs::create_dir(dir(home.path())).unwrap();
+    fs::write(index(home.path()), b"{").unwrap();
+    assert!(updates::apply_pending_updates(home.path(), &[]).is_err());
+}
+
+#[test]
 fn git_runner_drains_a_full_diagnostic_pipe_before_process_exit() {
     use std::io::Write as _;
     use std::time::Duration;
 
     const CHILD: &str = "MERCURY_TEST_PLUGIN_GIT_NOISY_CHILD";
-    if std::env::var_os(CHILD).is_some() {
+    if let Ok(mode) = std::env::var(CHILD) {
+        if mode == "slow" {
+            std::thread::sleep(Duration::from_secs(2));
+            return;
+        }
+        if mode == "oversize" {
+            std::io::stdout().write_all(&[b'x'; GIT_OUTPUT_BYTES + 1]).unwrap();
+            return;
+        }
         std::io::stderr().write_all(&[b'x'; 256 * 1024]).unwrap();
         println!("finished draining");
         return;
@@ -665,6 +682,12 @@ fn git_runner_drains_a_full_diagnostic_pipe_before_process_exit() {
     ]).env(CHILD, "1");
     let output = git_output(&mut fixture, "fixture", Duration::from_secs(8)).unwrap();
     assert!(String::from_utf8_lossy(&output).contains("finished draining"));
+    fixture.env(CHILD, "slow");
+    let timeout = git_output(&mut fixture, "fixture", Duration::from_millis(50)).unwrap_err();
+    assert!(timeout.to_string().contains("timed out"), "{timeout:#}");
+    fixture.env(CHILD, "oversize");
+    let overflow = git_output(&mut fixture, "fixture", Duration::from_secs(8)).unwrap_err();
+    assert!(overflow.to_string().contains("too much output"), "{overflow:#}");
     let (retained, truncated) = drain_git_pipe(&[b'x'; GIT_OUTPUT_BYTES + 1][..]).unwrap();
     assert_eq!(retained.len(), GIT_OUTPUT_BYTES);
     assert!(truncated);
