@@ -23,6 +23,15 @@ fn read(root:&Path)->Result<Option<Endpoint>>{
         Ok(metadata)=>{ensure!(metadata.is_file()&&metadata.len()<=32768,"Invalid MCP configuration file");Ok(Some(serde_json::from_reader(fs::File::open(path)?)?))}
     }
 }
+fn remove_legacy_endpoint(root: &Path) -> std::io::Result<()> {
+    match fs::remove_file(root.join("mcp-endpoint.json")) {
+        Ok(()) => crate::mcp_store::sync_parent_dir(root),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    Ok(())
+}
+
 fn effective(root:&Path)->Result<(Endpoint,bool)>{
     match read(root)?{
         Some(ep)=>Ok((ep,false)),
@@ -129,11 +138,7 @@ pub fn save(root:&Path,url:&str,new_key:&str,clear_key:bool)->Result<Summary>{
         // Clearing the legacy endpoint deletes its file under both locks
         // instead of writing an empty endpoint that would shadow the
         // environment forever.
-        match fs::remove_file(root.join("mcp-endpoint.json")){
-            Ok(())=>crate::mcp_store::sync_parent_dir(root),
-            Err(error) if error.kind()==std::io::ErrorKind::NotFound=>{},
-            Err(error)=>return Err(error.into()),
-        }
+        remove_legacy_endpoint(root)?;
         drop(lock);drop(store_lock);
         return summary(root);
     }
@@ -842,6 +847,32 @@ mod tests {
     }
 
     #[test]
+    fn an_absent_legacy_file_is_already_cleared_but_other_removal_errors_surface() {
+        let dir = tempfile::tempdir().unwrap();
+        remove_legacy_endpoint(dir.path()).unwrap();
+        fs::create_dir(dir.path().join("mcp-endpoint.json")).unwrap();
+        assert!(remove_legacy_endpoint(dir.path()).is_err());
+    }
+
+    #[test]
+    fn a_matching_snapshot_replaces_only_the_authorization_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join(".sealed-in-tests"), "").unwrap();
+        let headers = BTreeMap::from([
+            ("authorization".into(), "Basic fixture".into()),
+            ("x-trace".into(), "keep".into()),
+        ]);
+        let entry = add_server(root, "files", "http://127.0.0.1:9/mcp", headers, None, true).unwrap();
+        let expected = crate::mcp_store::CredentialSnapshot::of(&entry);
+        let updated = set_server_api_key_if_snapshot_matches(root, "files", "fixture", &expected).unwrap().unwrap();
+        assert!(updated.has_token());
+        assert!(!updated.headers.contains_key("authorization"));
+        assert_eq!(updated.headers["x-trace"], "keep");
+        assert!(set_server_api_key_if_snapshot_matches(root, "files", "stale", &expected).unwrap().is_none());
+    }
+
+    #[test]
     fn set_api_key_drops_a_stored_authorization_header() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join(".sealed-in-tests"), "").unwrap();
@@ -1117,12 +1148,22 @@ mod tests {
 
     #[tokio::test]
     async fn mixed_template_secret_headers_unseal_then_expand_at_connect() {
+        const CHILD: &str = "MERCURY_TEST_HEADER_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "connector::tests::mixed_template_secret_headers_unseal_then_expand_at_connect"])
+                .env(CHILD, "1")
+                .env("MERCURY_TEST_MIXED_SUFFIX", "wire")
+                .env("MERCURY-INVALID", "never expand")
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        assert_eq!(expand_header("${MERCURY-INVALID} ${MERCURY_TEST_MIXED_SUFFIX}"), "${MERCURY-INVALID} wire");
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join(".sealed-in-tests"), "").unwrap();
         let root = dir.path();
         let url = mixed_header_checked_tools().await;
-        // Only this test uses the variable.
-        unsafe { std::env::set_var("MERCURY_TEST_MIXED_SUFFIX", "wire") };
         let headers = BTreeMap::from([("x-auth-token".to_owned(), "Bearer ${MERCURY_TEST_MIXED_SUFFIX}".to_owned())]);
         add_server(root, "mixedwire", &url, headers, None, true).unwrap();
         let text = fs::read_to_string(root.join("mcp-servers.json")).unwrap();
