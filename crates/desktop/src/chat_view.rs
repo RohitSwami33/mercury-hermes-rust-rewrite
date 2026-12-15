@@ -149,6 +149,7 @@ impl Mercury {
     pub(super) fn disconnect_gateway(&mut self, route: &remote::Route) -> Result<(), String> {
         if self.chat.connection.as_ref().is_some_and(|connection| &connection.route == route) {
             self.save_draft()?;
+            self.voice.stop_all();
             self.bots.clear_remote();
             self.chat = View::default(); self.run_id = self.run_id.wrapping_add(1);
             self.current = None; self.session = None; self.sessions.clear(); self.tabs = tabs::State::default();
@@ -170,6 +171,7 @@ impl Mercury {
         if scope.as_ref().is_some_and(|id| !self.chat.remote_projects.iter().any(|(known, _)| known == id)) { return Task::none(); }
         if self.running { self.note(tr("Wait for the current turn before changing scope.")); return Task::none(); }
         if let Err(error) = self.save_draft() { self.error(error); return Task::none(); }
+        self.voice.stop_all();
         if let Some(detach) = self.chat.detach.take() { detach.cancel(); }
         self.run_id = self.run_id.wrapping_add(1);
         self.bots.roster = false;
@@ -334,6 +336,7 @@ impl Mercury {
         self.run_id = self.run_id.wrapping_add(1);
         self.message_menu = None;
         self.composer_menu = false;
+        self.voice.stop_all();
         self.current = None;
         self.session = None;
         self.sessions.clear(); self.tabs = tabs::State::default();
@@ -969,6 +972,7 @@ impl Mercury {
                 }
                 let signed_out = matches!(update, Update::SignedOut);
                 let withdrawn = matches!(update, Update::AccessWithdrawn | Update::SignedOut);
+                self.voice.stop_all();
                 let draft_error = if withdrawn { None } else { self.save_draft().err() };
                 if withdrawn && let Some(route) = self.chat.connection.as_ref().map(|c| c.route.clone()) {
                     if let Some(connection) = self.gateway_pool.remove(&route) { connection.close(); }

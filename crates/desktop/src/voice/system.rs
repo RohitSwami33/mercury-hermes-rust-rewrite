@@ -233,6 +233,25 @@ impl Drop for Output {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn stopping_the_system_sink_reaps_its_process_and_clears_busy_state() {
+    use super::playback::Sink;
+    let output = Output::new();
+    assert!(!Sink::busy(&output).unwrap());
+    // A pipe keeps the child alive without using the system speaker.
+    let child = Command::new("cat")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    output.child.replace(Some(child));
+    assert!(Sink::busy(&output).unwrap());
+    Sink::stop(&output);
+    assert!(output.child.borrow().is_none());
+    assert!(!Sink::busy(&output).unwrap());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

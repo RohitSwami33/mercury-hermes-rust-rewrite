@@ -878,11 +878,12 @@ impl Mercury {
     }
     /// Read a finished reply aloud during auto-read or a voice conversation.
     fn read_finished_reply(&mut self) -> Task<Message> {
-        if self.reads_replies_now()
+        let wait_for_dictation = self.voice.defer_automatic_reply();
+        if (self.reads_replies_now() || wait_for_dictation)
             && let Some((turn_index, turn))=self.history.turns.iter().enumerate().next_back()
             && turn.status==mercury_engine::Status::Complete
             && let Some((entry_index,Entry::Assistant{text,..}))=turn.entries.iter().enumerate().rev().find(|(_,entry)|matches!(entry,Entry::Assistant{text,..} if !text.trim().is_empty())) {
-            return self.voice_update(voice::Action::Speak(format!("{turn_index}:{entry_index}"),text.clone()));
+            return self.read_reply(format!("{turn_index}:{entry_index}"), text.clone());
         }
         Task::none()
     }
