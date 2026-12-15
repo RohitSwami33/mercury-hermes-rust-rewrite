@@ -142,19 +142,9 @@ impl DelegationControls {
     /// unpause wakeup makes it recheck and keep waiting for the slot.
     pub(crate) fn adopt_paused_from(&self, other: &DelegationControls) {
         let shared = other.0.state.lock().unwrap().paused.clone();
-        let previous = {
-            let mut state = self.0.state.lock().unwrap();
-            let previous = state.paused.clone();
-            state.paused = shared.clone();
-            previous
-        };
-        // Wake waiters parked on the previous handle so they loop,
-        // see the adoption, and re-register on the adopted handle;
-        // also notify the adopted handle for waiters that enabled on
-        // it after the swap. At child open (before execute) no
-        // waiters exist on this ledger yet, so this is a no-op there.
-        previous.1.notify_waiters();
-        shared.1.notify_waiters();
+        self.0.state.lock().unwrap().paused = shared;
+        // Only this ledger needs to resubscribe to the new pause handle.
+        self.0.changed.notify_waiters();
     }
 
     pub fn cancel(&self, id: Option<&str>) -> Result<usize> {
@@ -300,21 +290,14 @@ impl DelegationControls {
             let changed = self.0.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            // Enable the shared pause wakeup before checking the flag:
-            // the store precedes the notify, so a pause landing
-            // concurrently is either seen by the check below or wakes
-            // this future -- never missed.
-            let pause_handle = self.0.state.lock().unwrap().paused.clone();
-            let pause_changed = pause_handle.1.notified();
-            tokio::pin!(pause_changed);
-            pause_changed.as_mut().enable();
+            let pause_handle;
+            let pause_changed;
             {
                 let mut state = self.0.state.lock().unwrap();
-                if !Arc::ptr_eq(&state.paused, &pause_handle) {
-                    // The handle was adopted while enabling; restart so
-                    // the wakeup is registered on the current one.
-                    continue;
-                }
+                // Subscribe under the same lock as adoption. notify_waiters
+                // reaches this future from creation, even before its first poll.
+                pause_handle = state.paused.clone();
+                pause_changed = pause_handle.1.notified();
                 let blocked = || cancel.is_cancelled() || pause_handle.0.load(Ordering::SeqCst);
                 if blocked() {
                     return Ok(false);
@@ -713,8 +696,20 @@ async fn a_slot_waiting_child_settles_when_an_ancestor_pauses() {
     assert_eq!(child.list(Some("waiting"))[0].status, "queued");
     assert_eq!(child.list(Some("running"))[0].status, "running");
 
-    // Unpausing and freeing the slot admits the waiter again.
+    // Adopting an already paused parent must also wake the parked child.
     parent.set_paused(false);
+    let replacement_dir = tempfile::tempdir().unwrap();
+    let replacement = DelegationControls::open(replacement_dir.path()).unwrap();
+    replacement.set_paused(true);
+    {
+        let mut slot_wait = pin!(child.start(&mut waiting, 1, &tokens[1]));
+        assert!(futures_util::poll!(&mut slot_wait).is_pending());
+        child.adopt_paused_from(&replacement);
+        assert!(!tokio::time::timeout(deadline, &mut slot_wait).await.unwrap().unwrap());
+    }
+
+    // Unpausing and freeing the slot admits the waiter again.
+    replacement.set_paused(false);
     let mut done = running.clone();
     done.status = "completed".into();
     child.finish(done).unwrap();
