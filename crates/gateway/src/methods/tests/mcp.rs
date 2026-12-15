@@ -78,6 +78,45 @@ async fn test_probes_the_connector_with_a_real_handshake() {
 }
 
 #[tokio::test]
+async fn disabled_named_server_is_not_contacted_when_its_sibling_can_probe() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let ready_url = fixture_mcp_server().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let paused_url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let trap = Router::new().route("/mcp", axum::routing::any(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        async { axum::http::StatusCode::NOT_IMPLEMENTED }
+    }));
+    tokio::spawn(async move { axum::serve(listener, trap).await.unwrap() });
+
+    for (name, url, enabled) in [("ready", ready_url, true), ("paused", paused_url, false)] {
+        mercury_engine::connector::add_server(
+            dir.path(), name, &url, Default::default(), None, enabled,
+        ).unwrap();
+    }
+    let gateway = start_gateway(dir.path()).await;
+    let local = peer(true);
+    let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &local).await;
+    let status = call("mcp.servers.status", json!({})).await.unwrap();
+    let rows = status["servers"].as_array().unwrap();
+    assert!(rows.iter().any(|row| row["name"] == "ready" && row["status"] == "configured"));
+    assert!(rows.iter().any(|row| row["name"] == "paused" && row["status"] == "disabled"));
+
+    let denied = call("mcp.servers.test", json!({"name": "paused", "refresh": true})).await.unwrap();
+    assert_eq!(denied["ok"], false);
+    assert_eq!(denied["error"], "MCP server 'paused' is disabled");
+    assert_eq!(denied["tools"], json!([]));
+    let ready = call("mcp.servers.test", json!({"name": "ready"})).await.unwrap();
+    assert_eq!(ready["ok"], true, "{ready}");
+    assert_eq!(ready["tools"].as_array().unwrap().len(), 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn test_reports_transport_failure_and_unknown_servers() {
     let dir = tempfile::tempdir().unwrap();
     let gateway = start_gateway(dir.path()).await;
