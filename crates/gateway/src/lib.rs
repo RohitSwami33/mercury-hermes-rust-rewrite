@@ -59,6 +59,7 @@ mod drain;
 mod host;
 mod shutdown_bound;
 mod readiness;
+mod storage_notice;
 mod status_report;
 pub use status_report::capture_report_environment;
 mod socket_events;
@@ -4144,6 +4145,7 @@ impl Shared {
                     }
                 }
             };
+            let unsaved = commit.is_err();
             if let Err(error) = commit {
                 if let Some(engine) = committing_engine.as_mut() {
                     engine.accept_committed_history(prior);
@@ -4153,15 +4155,26 @@ impl Shared {
                     return false;
                 }
                 // A failed commit leaves the on-disk claim uncertain. Fence this
-                // session until the owner reopens and reconciles it.
-                view.running = false;
-                view.cancel = None;
-                drop(view);
-                self.emit(&session, "error", json!({"message":format!("Could not commit turn: {error:#}")}));
-                return false;
+                // session until the owner reopens and reconciles it: the reopen
+                // marks the started receipt unknown instead of retrying the turn.
+                let cause = storage_notice::cause(&error);
+                eprintln!("Could not commit turn {} ({})", admission.id, cause.code());
+                view.authority.receipts[claim].status = "unknown".into();
+                view.current_admission = None;
+                view.correction_receipts.clear();
+                payload = json!({
+                    "text": payload["text"].take(),
+                    "status": "error",
+                    "error": storage_notice::unsaved_warning(cause),
+                    "partial": true,
+                    "saved": false,
+                    "code": cause.code(),
+                    "turn_id": admission.id,
+                });
+            } else {
+                view.history = history.clone();
+                view.authority = authority;
             }
-            view.history = history.clone();
-            view.authority = authority;
             let questions: Vec<_> = std::mem::take(&mut view.clarifications).into_keys().collect();
             self.messaging.close_requests(&id, &questions);
             view.corrections = None;
@@ -4177,7 +4190,7 @@ impl Shared {
             let cancelled: Vec<_> = approvals.into_keys().collect();
             if !cancelled.is_empty() {
                 self.emit_locked(&session, &id, &mut view, "approval.cancelled",
-                    json!({"session_id":id,"stored_session_id":id,"reason":status,"cancelled_count":cancelled.len(),"request_ids":cancelled}));
+                    json!({"session_id":id,"stored_session_id":id,"reason":payload["status"],"cancelled_count":cancelled.len(),"request_ids":cancelled}));
             }
             self.skill_curator.note_activity();
             view.running = false;
@@ -4187,6 +4200,11 @@ impl Shared {
             // to completion must see the committed receipt and consistent snapshot.
             self.emit_locked(&session, &id, &mut view, "message.complete", payload);
             view.current_admission = None;
+            if unsaved {
+                drop(view);
+                self.emit(&session, "session.info", self.info(&session));
+                return false;
+            }
             self.emit_group_round_settlement_locked(&session, &id, &mut view, open_round);
         }
         drop(committing_engine);
@@ -4196,7 +4214,16 @@ impl Shared {
         if has_python_capture { self.schedule_python_delivery(&id); }
         match self.library.touch_session(&id) {
             Ok(summary)=>*lock(&session.summary)=summary,
-            Err(error)=>self.emit(&session,"error",json!({"message":format!("Conversation saved, but catalog update failed: {error:#}")})),
+            Err(error)=>{
+                // A later admission may already be active. This warning belongs to the session.
+                eprintln!("Catalog update failed for {id} ({})", storage_notice::cause(&error).code());
+                self.emit_scoped_locked(&session, &id, &mut lock(&session.view), "message.warning", json!({
+                    "message": storage_notice::catalog_warning(),
+                    "code": "catalog_update_failed",
+                    "saved": true,
+                    "session_id": id.as_str(),
+                }), EventScope::Session);
+            }
         }
         self.emit(&session, "session.info", self.info(&session));
         true
