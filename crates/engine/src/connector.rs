@@ -23,11 +23,10 @@ fn read(root:&Path)->Result<Option<Endpoint>>{
         Ok(metadata)=>{ensure!(metadata.is_file()&&metadata.len()<=32768,"Invalid MCP configuration file");Ok(Some(serde_json::from_reader(fs::File::open(path)?)?))}
     }
 }
-fn remove_legacy_endpoint(root: &Path) -> std::io::Result<()> {
-    match fs::remove_file(root.join("mcp-endpoint.json")) {
-        Ok(()) => crate::mcp_store::sync_parent_dir(root),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
+fn remove_legacy_endpoint(root: &Path) -> Result<()> {
+    let removed = fs::remove_file(root.join("mcp-endpoint.json"));
+    if crate::mcp_store::optional_file_result(removed)?.is_some() {
+        crate::mcp_store::sync_parent_dir(root);
     }
     Ok(())
 }
@@ -243,7 +242,7 @@ pub fn remove_server(root:&Path,name:&str)->Result<bool>{
     // the file untouched. The boolean is decided from the entries seen
     // inside the store lock, so a racing removal reports false instead
     // of a fabricated success.
-    let mut base=match servers(root){
+    let base=match servers(root){
         Ok(servers)=>servers,
         Err(_) if crate::mcp_store::exists(root)=>{
             ensure!(name==crate::mcp_store::DEFAULT_NAME,"cannot repair a corrupt MCP server store by removing '{name}'; remove 'mcp' to clear the store");
@@ -261,17 +260,17 @@ pub fn remove_server(root:&Path,name:&str)->Result<bool>{
     // store never reaches here — it writes the empty tombstone file.
     if base.is_empty()&&crate::mcp_store::exists(root){
         if crate::mcp_store::clear_empty_store(root,name)?{return Ok(true)}
-        // A racing writer repopulated the store; decide from a fresh read.
-        base=servers(root)?;
-        if base.is_empty(){return Ok(false)}
     }
-    if !base.iter().any(|server|server.name==name){return Ok(false)}
-    let mut removed=false;
-    crate::mcp_store::mutate(root,||servers(root),|servers|{
-        let before=servers.len();
-        servers.retain(|server|server.name!=name);
-        removed=servers.len()<before;
-        Ok(())
+    // Recheck under the lock. A racing removal must not rewrite its tombstone.
+    let lock = crate::mcp_store::lock_store(root)?;
+    let mut removed = false;
+    crate::mcp_store::mutate_locked_conditional(root, &lock, || servers(root), |entries| {
+        let Some(index) = entries.iter().position(|server| server.name == name) else {
+            return Ok(false);
+        };
+        entries.remove(index);
+        removed = true;
+        Ok(true)
     })?;
     Ok(removed)
 }
@@ -705,6 +704,9 @@ mod tests {
             let env_summary = summary(root).unwrap();
             assert_eq!(env_summary.url, "http://127.0.0.1:4321/mcp");
             assert!(env_summary.environment);
+            assert!(save(root, &env_summary.url, "", false).unwrap().environment);
+            assert!(!root.join("mcp-endpoint.json").exists());
+            assert!(!save(root, &env_summary.url, "", true).unwrap().environment);
             assert_eq!(servers(root).unwrap()[0].url, "http://127.0.0.1:4321/mcp");
             // A legacy file shadows the environment, as before.
             fs::write(root.join("mcp-endpoint.json"), r#"{"url":"https://file.example/mcp"}"#).unwrap();
@@ -852,6 +854,8 @@ mod tests {
         remove_legacy_endpoint(dir.path()).unwrap();
         fs::create_dir(dir.path().join("mcp-endpoint.json")).unwrap();
         assert!(remove_legacy_endpoint(dir.path()).is_err());
+        // An invalid legacy path is not a corrupt named store that can be cleared.
+        assert!(remove_server(dir.path(), "mcp").is_err());
     }
 
     #[test]

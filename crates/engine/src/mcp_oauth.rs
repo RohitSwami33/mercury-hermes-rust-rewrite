@@ -494,7 +494,7 @@ impl Flows {
             return Err(FlowError::TooMany);
         }
         let session_id = random(24);
-        let seq = self.next_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let seq = self.next_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         flows.insert(
             session_id.clone(),
             PendingFlow {
