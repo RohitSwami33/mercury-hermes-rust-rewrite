@@ -287,6 +287,8 @@ async fn loopback_configuration_does_not_exempt_non_loopback_discovery() {
 
 #[tokio::test]
 async fn validate_dns_real_localhost_refused_for_public_configured() {
+    let local_addrs = resolve_host_addrs("127.0.0.1".into(), 443).await.unwrap();
+    assert_eq!(local_addrs, [v4(127, 0, 0, 1)]);
     // Directly call the real resolver path with a public configured server:
     // `localhost` resolves to loopback and must be refused. This kills
     // mutants that short-circuit validate_dns_real or skip the check.
