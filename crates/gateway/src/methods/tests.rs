@@ -1,5 +1,6 @@
 use super::*;
 
+mod external_routine;
 mod groups;
 mod profile;
 
@@ -555,6 +556,9 @@ async fn the_chat_list_says_which_chats_are_pinned() {
     call("session.create", json!({"title":"Loose"})).await;
     call("catalog.session.set", json!({"session_id":pinned,"pinned":true})).await;
     let rows = call("session.list", json!({"scope":"stored"})).await;
+    assert_eq!(rows["profile_name"], gateway.shared.profile_name);
+    let live = call("session.active_list", json!({})).await;
+    assert_eq!(live["profile_name"], rows["profile_name"]);
     let pin = |title: &str| rows["sessions"].as_array().unwrap().iter().find(|row| row["title"] == title).unwrap()["pinned"].clone();
     assert_eq!((pin("Pinned"), pin("Loose")), (json!(true), json!(false)));
     gateway.shutdown().await.unwrap();
@@ -724,7 +728,7 @@ async fn every_advertised_method_answers_in_its_published_shape() {
         "free_tier.challenge_result", "display.start", "display.lease.acquire",
     ];
     let exercised_with_arguments = [
-        "cron.cancel", "cron.recover", "cron.status", "cron.submit", "paste.collapse",
+        "cron.cancel", "cron.recover", "cron.status", "cron.submit",
         "bot_relay.cancel", "bot_relay.deliver", "bot_relay.reply", "bot_relay.settle",
         "config.get", "config.set", "tools.configure",
         "profiles.configure", "profiles.create", "profiles.get_asset", "profiles.set_asset", "projects.archive", "projects.create", "projects.delete", "projects.project_sessions", "projects.update", "projects.get",
@@ -1371,67 +1375,39 @@ async fn small_verbs_project_facts_detects_workspace_and_refuses_malformed() {
     gateway.shutdown().await.unwrap();
 }
 
+#[cfg(windows)]
 #[tokio::test]
-async fn small_verbs_paste_collapse_spills_file_and_refuses_empty() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
-    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
-    let local = peer(true);
-    let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &local).await;
-
-    let spilled = call("paste.collapse", json!({"text": "a\nb\nc"})).await.unwrap();
-    assert_eq!(spilled["lines"], 3);
-    let path = spilled["path"].as_str().unwrap();
-    // Path components, not separators: Windows joins with backslashes.
-    let spilled_path = std::path::Path::new(path);
-    assert_eq!(spilled_path.parent().and_then(|parent| parent.file_name()).map(|name| name.to_string_lossy().into_owned()), Some("pastes".to_owned()), "{path}");
-    assert!(spilled_path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("paste_")), "{path}");
-    assert_eq!(fs::read_to_string(path).unwrap(), "a\nb\nc");
-    assert!(spilled["placeholder"].as_str().unwrap().contains("[Pasted text #"), "{}", spilled["placeholder"]);
-    assert!(spilled["placeholder"].as_str().unwrap().contains("3 lines"), "{}", spilled["placeholder"]);
-    let again = call("paste.collapse", json!({"text": "x"})).await.unwrap();
-    assert_eq!(again["lines"], 1);
-    assert_ne!(again["path"], spilled["path"]);
-
-    for params in [json!({}), json!({"text": ""}), json!({"text": null}), json!({"text": 42}), json!({"text": "x", "bogus": 1})] {
-        let refused = call("paste.collapse", params).await.unwrap_err();
-        assert_eq!(refused.code, -32602, "{refused:?}");
-    }
-    let oversize = call("paste.collapse", json!({"text": "x".repeat(MAX_PASTE_BYTES + 1)})).await.unwrap_err();
-    assert_eq!(oversize.code, -32602, "{oversize:?}");
-    assert!(oversize.message.contains("paste too large"), "{}", oversize.message);
-    gateway.shutdown().await.unwrap();
-}
-
-#[test]
-fn small_verbs_paste_write_never_overwrites_an_existing_name() {
-    let dir = tempfile::tempdir().unwrap();
-    // Simulate a restarted process whose counter and first tag land on
-    // the name an earlier paste already took that day: the write must
-    // retry under the next name, never truncate the earlier paste.
-    let taken = paste_candidate(dir.path(), "20260101", 1, 4242, 0xabcu64);
-    fs::write(&taken, "sentinel").unwrap();
-    let mut tags = [0xabcu64, 0xdefu64].into_iter();
-    let written = write_paste_file(dir.path(), "fresh paste", 1, 4242, "20260101", || tags.next().unwrap()).unwrap();
-    assert_ne!(written, taken);
-    assert_eq!(fs::read_to_string(&taken).unwrap(), "sentinel");
-    assert_eq!(fs::read_to_string(&written).unwrap(), "fresh paste");
+async fn small_verbs_probe_only_returns_successful_output() {
+    let timeout = std::time::Duration::from_secs(3);
+    assert_eq!(run_probe_with_timeout("cmd.exe", &["/d", "/c", "echo hello"], timeout).await.as_deref(), Some("hello"));
+    assert_eq!(run_probe_with_timeout("cmd.exe", &["/d", "/c", "exit 1"], timeout).await, None);
 }
 
 #[cfg(unix)]
-#[test]
-fn small_verbs_probe_timeout_kills_a_sleeping_command() {
+#[tokio::test]
+async fn small_verbs_probe_timeout_kills_a_sleeping_command() {
     let started = std::time::Instant::now();
-    assert_eq!(run_probe_with_timeout("sleep", &["5"], std::time::Duration::from_millis(100)), None);
+    assert_eq!(run_probe_with_timeout("sleep", &["5"], std::time::Duration::from_millis(100)).await, None);
     assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
     assert_eq!(
-        run_probe_with_timeout("echo", &["hello"], std::time::Duration::from_secs(2)).as_deref(),
+        run_probe_with_timeout("echo", &["hello"], std::time::Duration::from_secs(2)).await.as_deref(),
         Some("hello")
     );
     assert_eq!(
-        run_probe_with_timeout("/definitely/not/a/probe", &[], std::time::Duration::from_secs(1)),
+        run_probe_with_timeout("/definitely/not/a/probe", &[], std::time::Duration::from_secs(1)).await,
         None
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn small_verbs_probe_deadline_covers_a_helper_holding_stdout() {
+    let start = std::time::Instant::now();
+    let result = run_probe_with_timeout(
+        "/bin/sh", &["-c", "printf partial; sleep 5 & exit 0"], std::time::Duration::from_millis(200),
+    ).await;
+    assert_eq!(result, None);
+    assert!(start.elapsed() < std::time::Duration::from_secs(2));
 }
 
 #[test]
@@ -1479,38 +1455,4 @@ fn small_verbs_project_root_caps_the_git_walk() {
     fs::create_dir_all(&deep).unwrap();
     assert_eq!(project_root_for(&deep), None);
     assert_eq!(project_facts_for(&deep), None);
-}
-
-#[tokio::test]
-async fn free_tier_claim_nudge_answers_its_shape() {
-    // The free-tier store lives in the installation directory, so this runs
-    // in a child with a temporary one, like the advertised-shape test.
-    const CHILD: &str = "MERCURY_TEST_CLAIM_NUDGE_HOME";
-    if std::env::var_os(CHILD).is_none() {
-        let home = tempfile::tempdir().unwrap();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "methods::tests::free_tier_claim_nudge_answers_its_shape"])
-            .env(CHILD, "1")
-            .env("MERCURY_DATA_DIR", home.path())
-            .status().unwrap();
-        assert!(status.success());
-        return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
-    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
-    let local = peer(true);
-    let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &local).await;
-
-    // No finished task and no trial: nothing is due, in either kind.
-    assert_eq!(call("free_tier.claim_nudge", json!({})).await.unwrap(), json!({"claimed":false}));
-    assert_eq!(call("free_tier.claim_nudge", json!({"kind":""})).await.unwrap(), json!({"claimed":false}));
-    assert_eq!(call("free_tier.claim_nudge", json!({"kind":"trial"})).await.unwrap(), json!({"claimed":false}));
-    assert_eq!(call("free_tier.claim_nudge", json!({"kind":"connector"})).await.unwrap(), json!({"claimed":false}));
-    assert!(call("free_tier.claim_nudge", json!({"kind":"billing"})).await.is_err());
-
-    // Writes need the private local client, like the other free-tier writes.
-    let other = peer(false);
-    assert!(gateway.shared.dispatch("free_tier.claim_nudge", &json!({}), &other).await.is_err());
-    gateway.shutdown().await.unwrap();
 }

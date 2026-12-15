@@ -12,7 +12,7 @@ use std::{
     collections::HashMap,
     fs,
     net::SocketAddr,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -50,6 +50,9 @@ struct Route {
 }
 
 struct Entry {
+    /// Canonical profile home, kept so shutdown abandonment can name
+    /// the profile instead of only its position in a list.
+    home: PathBuf,
     mount: String,
     token: String,
     stop: CancellationToken,
@@ -64,13 +67,19 @@ struct Registry {
 }
 
 impl Registry {
-    fn close(&mut self) -> Vec<CancellationToken> {
+    /// Cancel every profile and return each profile's home path with
+    /// its done signal, sorted by home so indices are stable. The
+    /// caller names unfinished profiles by home (plus index) instead
+    /// of discarding the identity here.
+    fn close(&mut self) -> Vec<(PathBuf, CancellationToken)> {
         self.closed = true;
-        self.profiles
-            .values()
+        let mut profiles: Vec<&Entry> = self.profiles.values().collect();
+        profiles.sort_by(|left, right| left.home.cmp(&right.home));
+        profiles
+            .into_iter()
             .map(|profile| {
                 profile.stop.cancel();
-                profile.done.clone()
+                (profile.home.clone(), profile.done.clone())
             })
             .collect()
     }
@@ -196,6 +205,7 @@ impl GatewayHost {
             registry.profiles.insert(
                 key.clone(),
                 Entry {
+                    home: config.library_root.clone(),
                     mount: mount.clone(),
                     token: config.token.clone(),
                     stop: stop.clone(),
@@ -255,13 +265,57 @@ impl GatewayHost {
     pub async fn shutdown(mut self) -> Result<()> {
         let draining = lock(&self.registry).close();
         self.stop.cancel();
-        for done in draining {
-            done.cancelled().await;
-        }
-        if let Some(task) = self.task.take() {
-            task.await
-                .context("Gateway host listener task stopped unexpectedly")??;
-        }
+        // Every profile's stop was cancelled together, so their shutdowns
+        // run concurrently; wait on all done signals under one bound
+        // instead of one bound per profile. The bound must exceed a
+        // single profile's worst case: its shutdown phases run
+        // sequentially (listener, services with nested bounded phases,
+        // profile release), each bounded at 5s, so a slow-but-healthy
+        // profile can legitimately need ~20s. 25s covers that; a profile
+        // still unfinished after it is stuck, and abandoning it is an
+        // error, never a silent success.
+        const PROFILE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(25);
+        let items: Vec<(String, super::shutdown_bound::ShutdownFuture)> = draining
+            .into_iter()
+            .enumerate()
+            .map(|(index, (home, done))| {
+                (
+                    format!("{}[{index}]", home.display()),
+                    Box::pin(async move {
+                        done.cancelled().await;
+                    }) as super::shutdown_bound::ShutdownFuture,
+                )
+            })
+            .collect();
+        let unfinished = super::shutdown_bound::await_shutdown_group(
+            "hosted_profile",
+            PROFILE_SHUTDOWN_TIMEOUT,
+            items,
+        )
+        .await;
+        let listener_result = match self.task.take() {
+            Some(mut task) => {
+                match super::shutdown_bound::await_shutdown_task(
+                    "host_listener",
+                    "Gateway host listener task stopped unexpectedly",
+                    &mut task,
+                )
+                .await
+                {
+                    Ok(Some(result)) => result,
+                    Ok(None) => Ok(()),
+                    Err(error) => Err(error),
+                }
+            }
+            None => Ok(()),
+        };
+        listener_result?;
+        ensure!(
+            unfinished.is_empty(),
+            "{} hosted profile(s) did not finish shutting down within {PROFILE_SHUTDOWN_TIMEOUT:?}: {}",
+            unfinished.len(),
+            unfinished.join(", ")
+        );
         Ok(())
     }
 }

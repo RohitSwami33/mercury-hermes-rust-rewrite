@@ -26,103 +26,39 @@ impl Shared {
         Ok(json!({"facts": facts}))
     }
 
-
-    /// Upstream `paste.collapse`: spill a large paste to a file under the
-    /// profile's `pastes/` directory and hand back the inline placeholder
-    /// plus the spilled path. The client keeps the placeholder in the
-    /// composer; the file is the durable copy a later turn can read.
-    pub(super) async fn collapse_paste(&self, params: &Value) -> RpcResult {
-        let object = params
-            .as_object()
-            .ok_or_else(|| RpcError::invalid("params must be an object"))?;
-        if object.keys().any(|key| key != "text") {
-            return Err(RpcError::invalid("paste.collapse accepts only text"));
-        }
-        let text = optional_string(params, "text")?.unwrap_or("").to_owned();
-        if text.is_empty() {
-            return Err(RpcError::invalid("empty paste"));
-        }
-        if text.len() > MAX_PASTE_BYTES {
-            return Err(RpcError::invalid(format!(
-                "paste too large ({} bytes; cap is {} MiB)",
-                text.len(),
-                MAX_PASTE_BYTES / (1024 * 1024)
-            )));
-        }
-        let lines = text.matches('\n').count() + 1;
-        let number = PASTE_COUNTER.fetch_add(1, Ordering::SeqCst) + 1;
-        let root = self.library.root().to_path_buf();
-        blocking(move || {
-            let dir = root.join("pastes");
-            fs::create_dir_all(&dir)?;
-            sweep_old_pastes(&dir);
-            let date = chrono::Local::now().format("%Y%m%d").to_string();
-            let base_tag = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |elapsed| elapsed.as_nanos() as u64);
-            let mut attempt = 0u64;
-            let path = write_paste_file(&dir, &text, number, std::process::id(), &date, move || {
-                attempt += 1;
-                base_tag.wrapping_add(attempt.wrapping_mul(0x9e37_79b9_7f4a_7c15))
-            })?;
-            let path = path.display().to_string();
-            Ok(json!({
-                "placeholder": format!("[Pasted text #{number}: {lines} lines \u{2192} {path}]"),
-                "path": path,
-                "lines": lines,
-            }))
-        })
-        .await
-    }
 }
 
-/// How long one host probe may run before it is killed. Probes answer in
-/// milliseconds; a wedged probe must not tie up the blocking thread (and,
-/// with the facts cache, every later caller behind it) indefinitely.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// Run a local probe and return its trimmed stdout. Measured facts only:
-/// a failed probe yields `None` and the key stays absent, never a guess.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(super) fn probe_output(program: &str, args: &[&str]) -> Option<String> {
-    run_probe_with_timeout(program, args, PROBE_TIMEOUT)
+// Called from the blocking host-facts task. The deadline includes collecting
+// stdout, since a helper can inherit the pipe and outlive the original probe.
+#[cfg(target_os = "macos")]
+fn probe_output(program: &str, args: &[&str]) -> Option<String> {
+    tokio::runtime::Handle::current().block_on(run_probe_with_timeout(
+        program, args, std::time::Duration::from_secs(2),
+    ))
 }
 
-/// Run one probe under a hard timeout: spawn, poll `try_wait`, kill on
-/// expiry. Only a successful exit yields its trimmed stdout; a failed,
-/// missing, or timed-out probe is `None` (the fact stays unmeasured).
-/// Probe output is small by construction (version strings, counters),
-/// so the pipe is drained after exit rather than concurrently.
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
-pub(super) fn run_probe_with_timeout(program: &str, args: &[&str], timeout: std::time::Duration) -> Option<String> {
-    use std::io::Read as _;
-    let mut child = std::process::Command::new(program)
+#[cfg(any(target_os = "macos", test))]
+pub(super) async fn run_probe_with_timeout(
+    program: &str, args: &[&str], timeout: std::time::Duration,
+) -> Option<String> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+    const LIMIT: u64 = 64 * 1024;
+    let mut child = tokio::process::Command::new(program)
         .args(args)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
-    let deadline = std::time::Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait().ok()? {
-            Some(status) => break status,
-            None => {
-                if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn().ok()?;
+    tokio::time::timeout(timeout, async {
+        let mut out = Vec::new();
+        child.stdout.take()?.take(LIMIT + 1).read_to_end(&mut out).await.ok()?;
+        if out.len() as u64 > LIMIT || !child.wait().await.ok()?.success() {
+            return None;
         }
-    };
-    if !status.success() {
-        return None;
-    }
-    let mut out = Vec::new();
-    child.stdout.take()?.read_to_end(&mut out).ok()?;
-    Some(String::from_utf8_lossy(&out).trim().to_owned())
+        Some(String::from_utf8_lossy(&out).trim().to_owned())
+    }).await.ok()?
 }
 
 /// How long one measured `machine.facts` answer is reused. Host facts
@@ -315,10 +251,15 @@ const PROJECT_VERIFY_TARGETS: &[&str] = &["test", "tests", "lint", "typecheck", 
 const MAX_FACT_FILE_BYTES: u64 = 256 * 1024;
 
 pub(super) fn read_small(path: &Path) -> String {
-    if !path.is_file() || fs::metadata(path).map_or(true, |meta| meta.len() > MAX_FACT_FILE_BYTES) {
+    use std::io::Read;
+    if !path.is_file() {
         return String::new();
     }
-    fs::read(path).map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).unwrap_or_default()
+    let mut bytes = Vec::new();
+    match fs::File::open(path).and_then(|f| f.take(MAX_FACT_FILE_BYTES + 1).read_to_end(&mut bytes)) {
+        Ok(n) if n as u64 <= MAX_FACT_FILE_BYTES => String::from_utf8_lossy(&bytes).into_owned(),
+        _ => String::new(),
+    }
 }
 
 pub(super) fn resolve_dir(path: &Path) -> PathBuf {
@@ -416,65 +357,4 @@ pub(super) fn project_facts_document(root: &Path) -> Value {
 /// `project.facts` for a cwd: `None` outside a workspace.
 pub(super) fn project_facts_for(cwd: &Path) -> Option<Value> {
     project_root_for(cwd).map(|root| project_facts_document(&root))
-}
-
-/// Monotonic paste numbering within this process, as upstream's counter.
-static PASTE_COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-/// Largest paste `paste.collapse` spills, in bytes. Paste text rides a
-/// gateway websocket frame (6 MiB message cap in `lib.rs`), so a 4 MiB
-/// cap leaves headroom for the JSON envelope while staying far above
-/// the 256 KiB prompt limit the spill exists to bypass.
-pub(super) const MAX_PASTE_BYTES: usize = 4 * 1024 * 1024;
-
-/// Spilled pastes older than this are swept at the next write.
-const PASTE_RETENTION: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
-
-pub(super) fn paste_candidate(dir: &Path, date: &str, number: usize, pid: u32, tag: u64) -> PathBuf {
-    dir.join(format!("paste_{date}_{number}_{pid}_{tag:08x}.txt"))
-}
-
-/// Write one paste with `create_new`, retrying a bounded number of
-/// times on a name collision instead of truncating whatever is there.
-/// The date, process counter number, pid, and per-attempt tag make a
-/// collision across a restart (counter back at zero) a retry, never an
-/// overwrite of the earlier paste.
-pub(super) fn write_paste_file(
-    dir: &Path,
-    text: &str,
-    number: usize,
-    pid: u32,
-    date: &str,
-    mut next_tag: impl FnMut() -> u64,
-) -> std::io::Result<PathBuf> {
-    use std::io::Write as _;
-    for _ in 0..8 {
-        let path = paste_candidate(dir, date, number, pid, next_tag());
-        match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut file) => {
-                file.write_all(text.as_bytes())?;
-                return Ok(path);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "could not allocate a paste file name",
-    ))
-}
-
-/// Remove spilled pastes older than the retention bound, best effort:
-/// a sweep failure must never refuse the paste being written.
-pub(super) fn sweep_old_pastes(dir: &Path) {
-    let now = std::time::SystemTime::now();
-    let Ok(entries) = fs::read_dir(dir) else { return; };
-    for entry in entries.flatten() {
-        let Ok(meta) = entry.metadata() else { continue; };
-        let Ok(modified) = meta.modified() else { continue; };
-        if now.duration_since(modified).is_ok_and(|age| age >= PASTE_RETENTION) {
-            let _ = fs::remove_file(entry.path());
-        }
-    }
 }

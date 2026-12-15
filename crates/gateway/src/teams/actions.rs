@@ -176,7 +176,6 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         | "session.search"
         | "session.search.rebuild"
         | "onboarding.state"
-        | "free_tier.claim_nudge"
         | "inbox.list"
         | "inbox.read"
         | "free_tier.status"
@@ -207,10 +206,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         | "bot_relay.outbox.drain"
         | "bot_relay.reply"
         | "bot_relay.roster.sync"
-        | "bot_relay.settle"
-        // paste.collapse writes a spill file under the profile home; no
-        // member resource boundary exists for profile-home writes.
-        | "paste.collapse" => on(UnscopedProfile, &[]),
+        | "bot_relay.settle" => on(UnscopedProfile, &[]),
         "insights.get" | "usage.bars" => on(Profile, &["view_gateway_diagnostics"]),
         "setup.status" => on(Profile, &["view_setup"]),
         "verification.status" => on(Profile, &["view_setup"]),
@@ -242,7 +238,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
                 Some("pause") => on(Routine, &["pause_routine", "view_routines"]),
                 Some("resume") => on(Routine, &["resume_routine", "view_routines"]),
                 Some("remove" | "delete") => on(Routine, &["delete_routine", "view_routines"]),
-                Some("run") => on(Routine, &["run_routine", "view_routines"]),
+                Some("run" | "arm" | "fire") => on(Routine, &["run_routine", "view_routines"]),
                 _ => return Err(UnknownAction),
             },
         },
@@ -432,17 +428,12 @@ mod tests {
             classify("unknown.operation", &json!({})),
             Err(ClassificationError::UnknownMethod)
         );
-        // Small client-compat verbs: read-only facts sit at profile
-        // discover scope like their siblings; the paste spill has no
-        // member boundary.
         let machine = classify("machine.facts", &json!({})).unwrap();
         assert_eq!(machine.target, Target::Profile);
         assert_eq!(machine.actions, &["view_system_status"]);
         let project = classify("project.facts", &json!({"cwd": "/tmp/x"})).unwrap();
         assert_eq!(project.target, Target::Profile);
         assert_eq!(project.actions, &["view_setup"]);
-        let paste = classify("paste.collapse", &json!({"text": "x"})).unwrap();
-        assert_eq!(paste.target, Target::UnscopedProfile);
-        assert!(paste.actions.is_empty());
+
     }
 }

@@ -19,16 +19,6 @@ pub(super) const METHODS: &[&str] = &[
     "groups.capabilities",
 ];
 
-const ROOM_METHODS: &[&str] = &[
-    "groups.create",
-    "groups.list",
-    "groups.get",
-    "groups.open",
-    "groups.update",
-    "groups.delete",
-    "groups.capabilities",
-];
-
 fn missing() -> RpcError {
     RpcError::new(4004, "not_found", "The roster entry no longer exists")
 }
@@ -204,6 +194,18 @@ impl Shared {
             return Ok(json!({"bot": bot_row(registered, bot_scope(&registered.id))}));
         }
 
+        if method == "groups.capabilities" {
+            let methods: Vec<_> = METHODS.iter().filter(|m| m.starts_with("groups.")).collect();
+            return Ok(json!({
+                "protocol_version":0,"driver":false,"persistent_process":false,
+                "authority_gateway_id":self.profile_id,
+                "room_link":{"enabled":false,"profile":Value::Null,"catalog":Value::Null,
+                    "endpoint":Value::Null,"reason":"Local groups only; peer room links are not implemented"},
+                "features":[],"methods":methods,
+                "max_log_limit":0,"seatable_profiles":Value::Null,
+            }));
+        }
+
         let bots = self.library.registered_bots().map_err(RpcError::internal)?;
         if method == "groups.list" {
             let groups = self.library.groups().map_err(RpcError::internal)?;
@@ -228,17 +230,6 @@ impl Shared {
                     .map_err(RpcError::internal)
             })?;
             return Ok(json!({"group":group_row(&group, &bots, group_scope(&group.id))}));
-        }
-
-        if method == "groups.capabilities" {
-            return Ok(json!({
-                "protocol_version":0,"driver":false,"persistent_process":false,
-                "authority_gateway_id":self.profile_id,
-                "room_link":{"enabled":false,"profile":Value::Null,"catalog":Value::Null,
-                    "endpoint":Value::Null,"reason":"Local groups only; peer room links are not implemented"},
-                "features":[],"methods":ROOM_METHODS,
-                "max_log_limit":0,"seatable_profiles":Value::Null,
-            }));
         }
 
         let id = required_string(params, "group_id")?;

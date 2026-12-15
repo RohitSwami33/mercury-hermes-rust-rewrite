@@ -2,6 +2,7 @@
 //! approval-mode-menu.tsx and system-resources-statusbar.tsx. Visibility
 //! defaults match STATUSBAR_HIDDEN_BY_DEFAULT; changing visibility never
 //! changes execution or approval policy.
+use crate::i18n::tr;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::Path, time::Instant};
 
@@ -72,9 +73,9 @@ impl Cache {
     }
     pub fn tooltip(self) -> &'static str {
         match self {
-            Self::Unreported => "Prompt cache hit rate (not reported by this provider)",
-            Self::Missed => "Nothing was read from the prompt cache",
-            Self::Hit(_) => "Share of the prompt read from the prompt cache",
+            Self::Unreported => tr("Prompt cache hit rate (not reported by this provider)"),
+            Self::Missed => tr("Nothing was read from the prompt cache"),
+            Self::Hit(_) => tr("Share of the prompt read from the prompt cache"),
         }
     }
 }
@@ -139,7 +140,7 @@ fn label_for(version: Option<&str>, revision: Option<&str>) -> Option<(String, S
     if let Some(version) = version.map(str::trim).filter(|version| !version.is_empty()) {
         return Some((format!("v{}", version.trim_start_matches('v')), format!("Mercury {version}")));
     }
-    valid_revision(revision).map(|revision| (format!("git.{}", &revision[..7]), format!("commit {revision}")))
+    valid_revision(revision).map(|revision| (format!("git.{}", &revision[..7]), crate::tr_format!("commit {revision}", "提交 {revision}", "提交 {revision}")))
 }
 
 pub(super) fn source_revision() -> Option<&'static str> {

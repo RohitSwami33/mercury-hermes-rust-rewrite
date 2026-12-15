@@ -33,7 +33,6 @@ pub(super) const METHODS: &[&str] = &[
     "display.thumbnail",
     "free_tier.ack_notice",
     "free_tier.challenge_result",
-    "free_tier.claim_nudge",
     "free_tier.provision",
     "free_tier.status",
     "i18n.languages",
@@ -45,7 +44,6 @@ pub(super) const METHODS: &[&str] = &[
     "mcp.servers.list",
     "model.options",
     "onboarding.state",
-    "paste.collapse",
     "plugins.list",
     "profiles.configure",
     "profiles.create",
@@ -115,7 +113,7 @@ const PRIVATE: &[&str] = &[
     "session.archive", "session.context.refresh", "session.delete", "session.prune", "llm.oneshot", "complete.path", "rollback.diff", "config.set", "tools.configure",
     "skill.curator.configure", "skill.curator.consolidate", "skill.curator.pause", "skill.curator.pin", "skill.curator.restore",
     "skill.curator.resume", "skill.curator.status", "skill.learning.graph",
-    "free_tier.provision", "free_tier.ack_notice", "free_tier.challenge_result", "free_tier.claim_nudge",
+    "free_tier.provision", "free_tier.ack_notice", "free_tier.challenge_result",
     "display.install", "display.lease.acquire", "display.lease.release", "display.start", "display.stop", "display.thumbnail",
     "skill.protect", "skill.review.approve", "skill.review.get", "skill.review.list", "skill.review.reject", "skill.rollback",
 ];
@@ -1318,13 +1316,13 @@ fn unlink_profile_assets(dir: &Path, asset: &str) -> Result<usize> {
 }
 
 mod dispatch;
+mod external_routine;
 mod small_verbs;
 
 #[cfg(test)]
 use small_verbs::{
     apple_languages_first, locale_conf_value, machine_facts_cached, meminfo_ram_gb, proc_field,
-    paste_candidate, project_facts_for, project_root_for, run_probe_with_timeout, write_paste_file,
-    MACHINE_FACTS_TTL, MAX_PASTE_BYTES,
+    project_facts_for, project_root_for, run_probe_with_timeout, MACHINE_FACTS_TTL,
 };
 
 /// One `cron.manage` list row, shared with the native cron methods.

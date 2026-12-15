@@ -10,6 +10,7 @@ fn desktop(profile: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_mercury"));
     command
         .arg("gateway")
+        .env("MERCURY_LANGUAGE", "en")
         .env("HERMES_HOME", profile)
         .env("MERCURY_DATA_DIR", profile)
         .env("MERCURY_BASE_URL", "http://127.0.0.1:1/v1")
