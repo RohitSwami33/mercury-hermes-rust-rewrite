@@ -305,6 +305,7 @@ pub(crate) const MAX_OAUTH_JSON_BYTES: usize = 128 * 1024;
 /// streamed chunks are counted, so chunked or misdeclared oversized
 /// bodies never materialize in memory either.
 pub(crate) async fn json_capped(mut response: reqwest::Response) -> Result<Value> {
+    ensure!(response.status().is_success(), "OAuth request failed with HTTP {}", response.status());
     ensure!(
         response
             .content_length()

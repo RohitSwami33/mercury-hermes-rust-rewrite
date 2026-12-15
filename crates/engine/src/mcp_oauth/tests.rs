@@ -1300,3 +1300,11 @@ mod reqwest { pub fn blocking_get(url: &str) -> std::io::Result<()> {
     write!(s, "GET {}?{} HTTP/1.1\r\nHost: x\r\n\r\n", u.path(), u.query().unwrap_or(""))?;
     let mut out = String::new(); let _ = s.read_to_string(&mut out); Ok(())
 } }
+
+#[test]
+fn token_lifetime_must_fit_the_clock() {
+    assert!(expires_at(&json!({"expires_in":i64::MAX})).is_err());
+    let start = now();
+    let deadline = expires_at(&json!({})).unwrap();
+    assert!((start + 3600..=now() + 3600).contains(&deadline));
+}
