@@ -2,6 +2,8 @@ use super::*;
 
 mod external_routine;
 mod profile;
+mod request_answer;
+mod resume_queue;
 mod terminal;
 mod worker_race;
 
@@ -724,6 +726,12 @@ async fn every_advertised_method_answers_in_its_published_shape() {
     call("bot_relay.deliver", json!({"id":settle_id,"profile":"work","message":"shape settle","from_profile":"work"})).await.unwrap();
     assert_eq!(call("bot_relay.settle", json!({"id":settle_id})).await.unwrap()["reason"], "runtime_coordination_required");
 
+    // request.answer with an unknown id answers expired as a result.
+    assert_eq!(
+        call("request.answer", json!({"id":"req-missing-shape","result":{"answer":"x"}})).await.unwrap(),
+        json!({"status":"expired"})
+    );
+
     #[cfg(unix)]
     {
         let mut child = std::process::Command::new("sleep")
@@ -805,6 +813,7 @@ async fn every_advertised_method_answers_in_its_published_shape() {
         "skill.protect", "skill.review.get", "skill.review.approve", "skill.review.reject",
         "spawn_tree.load", "spawn_tree.save",
         "inbox.read", "skill.rollback", "terminal.resize",
+        "request.answer",
     ];
     for method in METHODS.iter().filter(|name| !name.starts_with("session.") && !name.starts_with("rollback.") && !unanswered.contains(name)
         && !exercised_with_arguments.contains(name))
