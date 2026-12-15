@@ -15,7 +15,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::SystemTime,
 };
 use tempfile::NamedTempFile;
 use uuid::Uuid;
@@ -220,16 +220,13 @@ fn publish(root: &Path, name: &str, bytes: &[u8]) -> Result<Value> {
     let home = fs::canonicalize(root)?;
     let identity = install_id(&home)?;
     let dir = uploads(&home, true)?;
-    let retention = Duration::from_secs(7 * 24 * 60 * 60);
+    let now = SystemTime::now();
     for item in fs::read_dir(&dir)?.flatten() {
-        if item.file_name().to_string_lossy().starts_with("web-")
-            && item.file_type().is_ok_and(|t| t.is_file())
-            && item
-                .metadata()
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.elapsed().ok())
-                .is_some_and(|age| age > retention)
+        if item.file_type().is_ok_and(|t| t.is_file())
+            && mercury_library::expired_web_upload(&item.file_name(), now, || {
+                item.metadata()?.modified()
+            })
+            .unwrap_or(false)
         {
             let _ = fs::remove_file(item.path());
         }
@@ -337,6 +334,30 @@ pub(super) fn resolve_staged(root: &Path, descriptor: &Value) -> Result<PathBuf>
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn measured_expired_uploads_match_the_next_publish() {
+        let root = tempfile::tempdir().unwrap();
+        let library = mercury_library::Library::open(root.path()).unwrap();
+        let dir = uploads(library.root(), true).unwrap();
+        for name in ["web-stale", "teams-stale", "other"] {
+            let file = fs::File::create(dir.join(name)).unwrap();
+            file.set_len(101).unwrap();
+            file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        }
+        fs::write(dir.join("web-fresh"), b"fresh").unwrap();
+        let before = library.storage_usage().unwrap();
+        assert_eq!(before.uploads.files, 4);
+        assert_eq!(before.expired_uploads.files, 1);
+        assert_eq!(before.expired_uploads.bytes, 101);
+        assert!(dir.join("web-stale").exists());
+        publish(library.root(), "next.txt", b"next").unwrap();
+        let after = library.storage_usage().unwrap();
+        assert!(!dir.join("web-stale").exists());
+        assert_eq!(after.expired_uploads.files, 0);
+        assert_eq!(after.uploads.files, 4);
+        assert_eq!(after.uploads.bytes, before.uploads.bytes - 101 + 4);
+    }
+
     #[test]
     fn staged_receipt_survives_reopen_and_rejects_foreign_sources() {
         let root = tempfile::tempdir().unwrap();

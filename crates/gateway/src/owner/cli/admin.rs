@@ -1,3 +1,4 @@
+use super::Language;
 use super::operator::Target;
 use crate::{
     client::GatewayClient,
@@ -7,47 +8,106 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value, json};
 use std::io::{self, Write};
 
-const HELP: &str = r#"Inspect or manage a running Mercury profile
-
-Usage: mercury-gateway [gateway] admin [CONNECTION OPTIONS] COMMAND
-
-Connection options:
-  [--data-dir PATH] [--profile NAME]            Discover the running local owner (default)
-  --url URL [--token-file PATH] [--tls-ca PATH]  Connect to a configured gateway
-  MERCURY_GATEWAY_URL selects a configured gateway unless --url, --profile,
-  or --data-dir is given.
-
-Commands:
-  commands [--params JSON]               List commands from the owner's registry
-  resolve NAME [--params JSON]           Look up a registered command or alias
-  complete [PREFIX] [--params JSON]      Complete a command name
-  command TEXT [--params JSON]           Run a registered command (quote TEXT if it has spaces)
-  settings show                          Show profile configuration
-  settings memory get                    List memory providers and the selected provider
-  settings memory set --params JSON      Select a memory provider (provider)
-  settings provider get                  Show active model provider settings
-  settings provider set --params JSON    Replace active model provider settings
-  profiles list                          List profiles visible to the owner connection
-  profiles describe [--params JSON]      Describe the current profile or a named profile (name)
-  profiles create --params JSON          Create a profile (name, optional soul)
-  sessions list [--params JSON]          List stored sessions (e.g. archive, query, limit)
-  sessions get --params JSON             Inspect one session (session_id)
-  sessions set --params JSON             Change catalog flags (session_id, pinned and/or archived)
-  sessions archive --params JSON         Archive a session (session_id)
-  sessions restore --params JSON         Restore an archived session (session_id)
-  routines list [--params JSON]          List scheduled routines
-  routines create --params JSON          Create a routine (prompt, schedule, optional name)
-  routines pause|resume|remove|run --params JSON
-                                         Operate on a routine by ID or name (name)
-  inbox list [--params JSON]             List scheduled Inbox deliveries (optional limit, offset)
-  inbox read --params JSON               Mark an Inbox item read or unread (id or session_id, optional read)
-
---params takes one JSON object after the command. The gateway validates the
-parameters and permissions. Successful calls print the owner's JSON result."#;
+pub(super) fn help(language: Language) -> String {
+    [
+        language.select("Inspect or manage a running Mercury profile", "查看或管理运行中的 Mercury 配置", "檢視或管理執行中的 Mercury 設定檔"),
+        "\n\n",
+        language.select("Usage: ", "用法：", "用法："),
+        "mercury-gateway [gateway] admin [CONNECTION OPTIONS] COMMAND\n\n",
+        language.select("Connection options:", "连接选项：", "連線選項："),
+        "\n  [--data-dir PATH] [--profile NAME]            ",
+        language.select("Discover the running local owner (default)", "查找本地运行中的网关（默认）", "尋找本機執行中的閘道（預設）"),
+        "\n  --url URL [--token-file PATH] [--tls-ca PATH]  ",
+        language.select("Connect to a configured gateway", "连接到指定的网关", "連線至指定的閘道"),
+        "\n  ",
+        language.select(
+            "MERCURY_GATEWAY_URL selects a configured gateway unless --url, --profile,\n  or --data-dir is given.",
+            "未指定 --url、--profile 或 --data-dir 时，使用 MERCURY_GATEWAY_URL 选择网关。",
+            "未指定 --url、--profile 或 --data-dir 時，使用 MERCURY_GATEWAY_URL 選擇閘道。",
+        ),
+        "\n\n",
+        language.select("Commands:", "命令：", "命令："),
+        "\n  commands [--params JSON]               ",
+        language.select("List commands from the owner's registry", "列出网关注册的命令", "列出閘道註冊的命令"),
+        "\n  resolve NAME [--params JSON]           ",
+        language.select("Look up a registered command or alias", "查询已注册的命令或别名", "查詢已註冊的命令或別名"),
+        "\n  complete [PREFIX] [--params JSON]      ",
+        language.select("Complete a command name", "补全命令名称", "補全命令名稱"),
+        "\n  command TEXT [--params JSON]           ",
+        language.select(
+            "Run a registered command (quote TEXT if it has spaces)",
+            "执行已注册的命令（TEXT 包含空格时请加引号）",
+            "執行已註冊的命令（TEXT 包含空格時請加引號）",
+        ),
+        "\n  settings show                          ",
+        language.select("Show profile configuration", "显示当前配置", "顯示目前的設定檔"),
+        "\n  settings memory get                    ",
+        language.select("List memory providers and the selected provider", "列出记忆提供商及当前选择", "列出記憶供應商及目前選項"),
+        "\n  settings memory set --params JSON      ",
+        language.select("Select a memory provider (provider)", "选择记忆提供商（provider）", "選擇記憶供應商（provider）"),
+        "\n  settings provider get                  ",
+        language.select("Show active model provider settings", "显示当前模型提供商设置", "顯示目前模型供應商的設定"),
+        "\n  settings provider set --params JSON    ",
+        language.select("Replace active model provider settings", "替换当前模型提供商设置", "取代目前模型供應商的設定"),
+        "\n  profiles list                          ",
+        language.select("List profiles visible to the owner connection", "列出当前连接可见的配置", "列出目前連線可見的設定檔"),
+        "\n  profiles describe [--params JSON]      ",
+        language.select("Describe the current profile or a named profile (name)", "查看当前配置或指定配置（name）", "檢視目前或指定的設定檔（name）"),
+        "\n  profiles create --params JSON          ",
+        language.select("Create a profile (name, optional soul)", "新建配置（name，可选 soul）", "建立設定檔（name，可選 soul）"),
+        "\n  sessions list [--params JSON]          ",
+        language.select(
+            "List stored sessions (e.g. archive, query, limit)",
+            "列出已保存的会话（如 archive、query、limit）",
+            "列出已儲存的工作階段（如 archive、query、limit）",
+        ),
+        "\n  sessions get --params JSON             ",
+        language.select("Inspect one session (session_id)", "查看会话（session_id）", "檢視工作階段（session_id）"),
+        "\n  sessions set --params JSON             ",
+        language.select(
+            "Change catalog flags (session_id, pinned and/or archived)",
+            "修改会话标记（session_id、pinned 和/或 archived）",
+            "修改工作階段標記（session_id、pinned 和/或 archived）",
+        ),
+        "\n  sessions archive --params JSON         ",
+        language.select("Archive a session (session_id)", "归档会话（session_id）", "封存工作階段（session_id）"),
+        "\n  sessions restore --params JSON         ",
+        language.select("Restore an archived session (session_id)", "恢复已归档的会话（session_id）", "還原已封存的工作階段（session_id）"),
+        "\n  routines list [--params JSON]          ",
+        language.select("List scheduled routines", "列出定时任务", "列出排程工作"),
+        "\n  routines create --params JSON          ",
+        language.select(
+            "Create a routine (prompt, schedule, optional name)",
+            "创建定时任务（prompt、schedule，可选 name）",
+            "建立排程工作（prompt、schedule，可選 name）",
+        ),
+        "\n  routines pause|resume|remove|run --params JSON",
+        "\n                                         ",
+        language.select("Operate on a routine by ID or name (name)", "按 ID 或名称操作定时任务（name）", "依 ID 或名稱操作排程工作（name）"),
+        "\n  inbox list [--params JSON]             ",
+        language.select(
+            "List scheduled Inbox deliveries (optional limit, offset)",
+            "列出定时任务投递到收件箱的内容（可选 limit、offset）",
+            "列出排程工作傳送至收件匣的內容（可選 limit、offset）",
+        ),
+        "\n  inbox read --params JSON               ",
+        language.select(
+            "Mark an Inbox item read or unread (id or session_id, optional read)",
+            "标记为已读或未读（id 或 session_id，可选 read）",
+            "標記為已讀或未讀（id 或 session_id，可選 read）",
+        ),
+        "\n\n",
+        language.select(
+            "--params takes one JSON object after the command. The gateway validates the\nparameters and permissions. Successful calls print the owner's JSON result.",
+            "在命令后通过 --params 传入一个 JSON 对象。网关验证参数和权限，调用成功后输出 JSON 结果。",
+            "在命令後透過 --params 傳入一個 JSON 物件。閘道驗證參數與權限，呼叫成功後輸出 JSON 結果。",
+        ),
+    ].concat()
+}
 
 pub(super) async fn run(target: Target, args: Vec<String>) -> Result<()> {
     if args.is_empty() || (args.len() == 1 && matches!(args[0].as_str(), "-h" | "--help")) {
-        println!("{HELP}");
+        println!("{}", help(Language::detect()));
         return Ok(());
     }
     let (method, params) = request(&args)?;

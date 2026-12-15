@@ -3,11 +3,11 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{
-    fs,
-    io::{Read, Seek, SeekFrom, Write},
-    path::Path,
-};
+use std::path::Path;
+
+mod ledger;
+use ledger::append;
+pub use ledger::{Summary, read, summary};
 
 const LEDGER: &str = "usage.jsonl";
 
@@ -137,57 +137,6 @@ pub(crate) fn record(
     }
     let _ = events.try_send(crate::Event::Usage(record));
     Ok(())
-}
-
-pub(crate) fn append(directory: &Path, record: &Record) -> Result<()> {
-    let mut line = serde_json::to_vec(record)?;
-    line.push(b'\n');
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(directory.join(LEDGER))?;
-    fs2::FileExt::lock_exclusive(&file)?;
-    // Normal appends inspect just the final byte. Repair a torn write before adding
-    // a new line, or the new record would become part of the damaged one.
-    if file.metadata()?.len() != 0 {
-        file.seek(SeekFrom::End(-1))?;
-        let mut last = [0];
-        file.read_exact(&mut last)?;
-        if last != [b'\n'] {
-            file.rewind()?;
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)?;
-            file.set_len(complete_lines(&bytes).len() as u64)?;
-            file.seek(SeekFrom::End(0))?;
-        }
-    }
-    file.write_all(&line)?;
-    Ok(())
-}
-
-fn complete_lines(bytes: &[u8]) -> &[u8] {
-    bytes
-        .iter()
-        .rposition(|b| *b == b'\n')
-        .map_or(&[], |end| &bytes[..=end])
-}
-
-/// Read only complete records. A crash may split even a UTF-8 character on the last line.
-pub fn read(directory: &Path) -> Result<Vec<Record>> {
-    let mut file = match fs::File::open(directory.join(LEDGER)) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
-        file => file.context("Could not read token usage")?,
-    };
-    fs2::FileExt::lock_shared(&file).context("Could not read token usage")?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .context("Could not read token usage")?;
-    complete_lines(&bytes)
-        .split_inclusive(|b| *b == b'\n')
-        .map(|line| serde_json::from_slice(line).context("Token usage record is damaged"))
-        .collect()
 }
 
 pub fn total(records: &[Record]) -> Usage {
