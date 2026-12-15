@@ -372,22 +372,28 @@ fn store_path(root: &Path) -> std::path::PathBuf {
     root.join(STORE_FILE)
 }
 
+fn optional_file_result<T>(result: std::io::Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) => match error.kind() {
+            std::io::ErrorKind::NotFound => Ok(None),
+            _ => Err(error.into()),
+        },
+    }
+}
+
 /// Refuse to replace a symlink (or other non-regular file) at the store path,
 /// as the endpoint store does: a planted link must never redirect a write.
 fn reject_link(path: &Path) -> Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => ensure!(
+    if let Some(metadata) = optional_file_result(fs::symlink_metadata(path))? {
+        ensure!(
             metadata.is_file() && !metadata.file_type().is_symlink(),
             "MCP servers storage path must be a regular file"
-        ),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+        );
     }
     Ok(())
 }
 
-/// Whether a named-server store file exists. Its presence is what makes it
-/// authoritative over the legacy endpoint file and the environment.
 pub fn exists(root: &Path) -> bool {
     store_path(root).exists()
 }
@@ -412,13 +418,9 @@ fn check_missing_store_root(root: &Path) -> Result<()> {
 /// Callers wanting the effective view (with migration) use the connector.
 fn open_store_file(root: &Path) -> Result<Option<fs::File>> {
     let path = store_path(root);
-    let metadata = match fs::symlink_metadata(&path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            check_missing_store_root(root)?;
-            return Ok(None);
-        }
-        Err(error) => return Err(error.into()),
-        Ok(metadata) => metadata,
+    let Some(metadata) = optional_file_result(fs::symlink_metadata(&path))? else {
+        check_missing_store_root(root)?;
+        return Ok(None);
     };
     ensure!(
         metadata.is_file() && metadata.len() <= MAX_STORE_BYTES,
@@ -547,6 +549,8 @@ pub(crate) fn lock_store(root: &Path) -> Result<fs::File> {
 /// never fail an already-committed mutation.
 #[cfg_attr(test, mutants::skip)]
 pub(crate) fn sync_parent_dir(root: &Path) {
+    #[cfg(not(unix))]
+    let _ = root;
     #[cfg(unix)]
     if let Err(error) = fs::File::open(root).and_then(|dir| dir.sync_all()) {
         eprintln!(
@@ -566,10 +570,14 @@ pub(crate) fn sync_parent_dir(root: &Path) {
 /// pinned token then wins), and an explicit key that happens to equal the
 /// environment value is flipped too. The next mutation persists the
 /// normalized shape, after which rotation is tracked permanently.
-pub(crate) fn normalize_pinned_env_token(servers: &mut Vec<Server>) {
+pub(crate) fn normalize_pinned_env_token(servers: &mut [Server]) {
     let Ok(Some(env_token)) = crate::environment::var("MERCURY_MCP_TOKEN") else {
         return;
     };
+    reconcile_env_token(servers, &env_token);
+}
+
+fn reconcile_env_token(servers: &mut [Server], env_token: &str) {
     if env_token.is_empty() {
         return;
     }
@@ -672,15 +680,10 @@ pub(crate) fn mutate_locked_conditional(
     // name matches that tombstone. A mutation that leaves an already-
     // empty store empty preserves the tombstone recorded earlier.
     let cleared_by: Vec<String> = if servers.is_empty() {
-        let removed: Vec<String> = before_names
-            .iter()
-            .filter(|name| !servers.iter().any(|server| &server.name == *name))
-            .cloned()
-            .collect();
-        if removed.is_empty() {
+        if before_names.is_empty() {
             tombstone_names(root)?
         } else {
-            removed
+            before_names
         }
     } else {
         Vec::new()
@@ -740,14 +743,15 @@ pub fn clear_empty_store(root: &Path, name: &str) -> Result<bool> {
     // The read above refused a symlink or non-regular path, so this
     // unlinks the empty regular file itself; an empty-but-unreadable
     // path propagates the read error above instead of being deleted blind.
-    match fs::remove_file(store_path(root)) {
-        Ok(()) => {
-            sync_parent_dir(root);
-            Ok(true)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
+    unlink_store(root)
+}
+
+fn unlink_store(root: &Path) -> Result<bool> {
+    let removed = optional_file_result(fs::remove_file(store_path(root)))?.is_some();
+    if removed {
+        sync_parent_dir(root);
     }
+    Ok(removed)
 }
 
 /// Clear a store file that cannot be read (corrupt JSON, invalid entries)
@@ -763,14 +767,13 @@ pub fn remove_corrupt(root: &Path) -> Result<bool> {
     // anything opens the path: a directory or FIFO planted at the store
     // path must be refused outright, never opened (opening a FIFO would
     // block here, holding the lock).
-    match fs::symlink_metadata(&path) {
-        Ok(metadata) => ensure!(
-            metadata.is_file() && !metadata.file_type().is_symlink(),
-            "MCP servers storage path must be a regular file"
-        ),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error.into()),
-    }
+    let Some(metadata) = optional_file_result(fs::symlink_metadata(&path))? else {
+        return Ok(false);
+    };
+    ensure!(
+        metadata.is_file() && !metadata.file_type().is_symlink(),
+        "MCP servers storage path must be a regular file"
+    );
     // Only a regular file we can open but not parse/validate counts as
     // corrupt; an I/O failure must not delete a healthy store.
     let read_error = match read(root) {
@@ -795,16 +798,7 @@ pub fn remove_corrupt(root: &Path) -> Result<bool> {
     }
     // The probe above refused symlinks and non-regular files, so this
     // unlinks the corrupt regular file itself.
-    match fs::remove_file(&path) {
-        Ok(()) => {
-            // The unlink has committed; a directory-sync failure is
-            // logged by the helper and must not fail the repair.
-            sync_parent_dir(root);
-            Ok(true)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
-    }
+    unlink_store(root)
 }
 
 #[cfg(test)]
@@ -1381,4 +1375,67 @@ mod tests {
         // symlink_metadata reports NotFound: nothing to repair, no error.
         assert!(!remove_corrupt(dir.path()).unwrap());
     }
+    #[test]
+    fn omitted_activation_defaults_enabled_and_token_presence_is_exact() {
+        let mut server: Server = serde_json::from_value(serde_json::json!({
+            "name": "files", "url": "https://files.example/mcp"
+        })).unwrap();
+        assert!(server.enabled);
+        assert!(!server.has_token());
+        server.token = Some(String::new());
+        assert!(!server.has_token());
+        server.token = Some("fixture".into());
+        assert!(server.has_token());
+    }
+
+    #[test]
+    fn only_one_nonempty_variable_can_skip_sealing() {
+        assert!(is_whole_template("${API_KEY}"));
+        assert!(!is_whole_template("${}"));
+        assert!(!is_whole_template("${API-KEY}"));
+        assert!(!is_whole_template("Bearer ${API_KEY}"));
+    }
+
+    #[test]
+    fn credential_snapshots_match_the_original_but_not_a_changed_credential() {
+        let mut server = entry("files", "https://files.example/mcp");
+        server.token = Some("fixture".into());
+        let snapshot = CredentialSnapshot::of(&server);
+        assert!(snapshot.matches(&server));
+        server.token = Some("replacement".into());
+        assert!(!snapshot.matches(&server));
+    }
+
+    #[test]
+    fn only_the_default_server_matching_the_environment_token_can_pin_it() {
+        let mut named = entry("files", "https://files.example/mcp");
+        named.token = Some("fixture".into());
+        let mut default = entry(DEFAULT_NAME, "https://default.example/mcp");
+        default.token = Some("different".into());
+        let mut servers = [named, default];
+        reconcile_env_token(&mut servers, "fixture");
+        assert!(!servers[0].env_token && !servers[1].env_token);
+        assert_eq!(servers[1].token.as_deref(), Some("different"));
+        servers[1].token = Some("fixture".into());
+        reconcile_env_token(&mut servers, "fixture");
+        assert!(!servers[0].env_token);
+        assert_eq!(servers[0].token.as_deref(), Some("fixture"));
+        assert!(servers[1].env_token);
+        assert!(servers[1].token.is_none());
+    }
+
+    #[test]
+    fn unlinking_reports_absence_but_refuses_other_file_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(!unlink_store(root).unwrap());
+        fs::write(store_path(root), "{}").unwrap();
+        assert!(unlink_store(root).unwrap());
+        fs::create_dir(store_path(root)).unwrap();
+        assert!(unlink_store(root).is_err());
+        let failure = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(optional_file_result::<()>(Err(failure)).is_err());
+        assert!(reject_link(&root.join("invalid\0path")).is_err());
+    }
+
 }
