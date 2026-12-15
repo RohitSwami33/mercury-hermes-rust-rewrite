@@ -817,6 +817,8 @@ mod tests {
                 "{value}: {error}"
             );
         }
+    }
+
     #[test]
     fn chinese_help_preserves_command_syntax_and_protocol_names() {
         for (language, gateway, client, chat, session) in [
