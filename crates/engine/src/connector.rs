@@ -96,12 +96,16 @@ pub fn save(root:&Path,url:&str,new_key:&str,clear_key:bool)->Result<Summary>{
                         if !clear_key&&!new_key.is_empty(){
                             entry.headers.retain(|name,_|!name.eq_ignore_ascii_case("authorization"));
                         }
+                        if !same {
+                            entry.entry_id=Some(crate::mcp_oauth::random(16));
+                            entry.tools=None;
+                        }
                         entry.url=url.clone();
                     }
                 },
                 None if !url.is_empty()=>{
                     let token=if clear_key||new_key.is_empty(){None}else{Some(new_key.to_owned())};
-                    servers.push(crate::mcp_store::Server{name:crate::mcp_store::DEFAULT_NAME.to_owned(),url:url.clone(),headers:BTreeMap::new(),token,env_token:false,enabled:true});
+                    servers.push(crate::mcp_store::Server{name:crate::mcp_store::DEFAULT_NAME.to_owned(),entry_id:Some(crate::mcp_oauth::random(16)),tools:None,url:url.clone(),headers:BTreeMap::new(),token,env_token:false,enabled:true});
                 },
                 None=>{},
             }
@@ -178,6 +182,8 @@ pub fn servers(root:&Path)->Result<Vec<crate::mcp_store::Server>>{
     if endpoint.url.trim().is_empty(){return Ok(Vec::new())}
     let mut servers=vec![crate::mcp_store::Server{
         name:crate::mcp_store::DEFAULT_NAME.to_owned(),
+        entry_id:None,
+        tools:None,
         url:validated(&endpoint.url)?.to_string(),
         headers:BTreeMap::new(),
         // An environment-sourced token stays environment-sourced across
@@ -196,7 +202,16 @@ pub fn server(root:&Path,name:&str)->Result<Option<crate::mcp_store::Server>>{
 
 /// Add a named HTTP server. `token` is a plain credential (the caller has
 /// already stripped any `Bearer ` scheme); it is sealed into the store.
-pub fn add_server(root:&Path,name:&str,url:&str,mut headers:BTreeMap<String,String>,token:Option<&str>,enabled:bool)->Result<crate::mcp_store::Server>{
+pub fn add_server(root:&Path,name:&str,url:&str,headers:BTreeMap<String,String>,token:Option<&str>,enabled:bool)->Result<crate::mcp_store::Server>{
+    add_server_with_tools(root,name,url,headers,token,enabled,None)
+}
+
+/// Persist a named tool policy in the same locked write as its server.
+pub fn add_server_with_tools(root:&Path,name:&str,url:&str,mut headers:BTreeMap<String,String>,token:Option<&str>,enabled:bool,tools:Option<crate::settings::McpToolFilter>)->Result<crate::mcp_store::Server>{
+    if tools.is_some() {
+        // Fail before publishing anything if the profile settings are unreadable.
+        crate::settings::ProfileSettings::load(root)?;
+    }
     let name=crate::mcp_store::validate_name(name)?;
     let url=validated(url)?.to_string();
     crate::mcp_store::normalize_header_names(&mut headers)?;
@@ -210,7 +225,7 @@ pub fn add_server(root:&Path,name:&str,url:&str,mut headers:BTreeMap<String,Stri
     }
     let base=servers(root)?;
     ensure!(!base.iter().any(|server|server.name==name),"server '{name}' already exists");
-    let entry=crate::mcp_store::Server{name:name.clone(),url,headers,token,env_token:false,enabled};
+    let entry=crate::mcp_store::Server{name:name.clone(),entry_id:Some(crate::mcp_oauth::random(16)),tools,url,headers,token,env_token:false,enabled};
     let written=crate::mcp_store::mutate(root,||servers(root),move|servers|{let added=entry.name.clone();ensure!(!servers.iter().any(|server|server.name==added),"server '{added}' already exists");servers.push(entry);Ok(())})?;
     Ok(written.into_iter().find(|server|server.name==name).context("Added MCP server was not persisted")?)
 }
@@ -303,15 +318,10 @@ pub fn set_server_api_key_if_url_matches(root:&Path,name:&str,value:&str,expecte
     Ok(if matched{written.into_iter().find(|server|server.name==name)}else{None})
 }
 
-/// Snapshot `name`'s stored credential shape exactly as a conditional
-/// write inside the store lock will see it: the raw store entries when
-/// a store file exists, else the effective (migrated) view the store
-/// lock's fallback base produces. Environment tokens are deliberately
-/// not materialized here — the snapshot must compare equal to the raw
-/// stored entry, whose environment-sourced token is never pinned.
-pub fn credential_snapshot(root:&Path,name:&str)->Result<Option<crate::mcp_store::CredentialSnapshot>>{
+/// Use one at-rest view for OAuth admission and the subsequent locked comparison.
+pub(crate) fn stored_server(root:&Path,name:&str)->Result<Option<crate::mcp_store::Server>>{
     let entries=if crate::mcp_store::exists(root){crate::mcp_store::read(root)?}else{servers(root)?};
-    Ok(entries.into_iter().find(|server|server.name==name).map(|server|crate::mcp_store::CredentialSnapshot::of(&server)))
+    Ok(entries.into_iter().find(|server|server.name==name))
 }
 
 /// Set `name`'s sealed credential only if the entry currently stored
@@ -378,6 +388,10 @@ fn expand_header(value:&str)->String{
     out
 }
 
+fn entry_filter(entry:&crate::mcp_store::Server,settings:&crate::settings::ProfileSettings)->crate::settings::McpToolFilter{
+    entry.tools.as_ref().or_else(||settings.mcp_server_settings.get(&entry.url).map(|s|&s.tools)).cloned().unwrap_or_default()
+}
+
 async fn connect_entry(root:&Path,entry:&crate::mcp_store::Server)->Result<Option<Mcp>>{
     if entry.url.trim().is_empty()||!entry.enabled{return Ok(None)}
     // An environment-sourced token is re-read from the environment at
@@ -401,6 +415,7 @@ async fn connect_entry(root:&Path,entry:&crate::mcp_store::Server)->Result<Optio
     // the snapshot owner identity.
     let mut owner_parts:Vec<&str>=vec!["profile MCP"];
     if entry.name!=crate::mcp_store::DEFAULT_NAME{owner_parts.push(&entry.name);}
+    if let Some(id)=entry.entry_id.as_deref(){owner_parts.push(id);}
     owner_parts.push(url.as_str());
     owner_parts.push(token.as_deref().unwrap_or_default());
     for (name,value) in &headers{
@@ -409,18 +424,13 @@ async fn connect_entry(root:&Path,entry:&crate::mcp_store::Server)->Result<Optio
     }
     let owner=crate::prompt_snapshot::identity(&owner_parts);
     let name=entry.name.clone();
-    let filter=crate::settings::ProfileSettings::load(root)?
-        .mcp_server_settings
-        .remove(url.as_str())
-        .unwrap_or_default()
-        .tools;
+    let filter=entry_filter(entry,&crate::settings::ProfileSettings::load(root)?);
     let mut server=Mcp::connect_http(url.as_str(),token,headers,&entry.name).await?;
     server.filter_tools(filter.clone());
     let snapshot=entry.clone();
-    let bound_url=url.clone();
     Ok(Some(server.bound(root,owner,move|profile,settings|{
         settings.connect_profile_mcp()
-            && settings.mcp_server_settings.get(bound_url.as_str()).map(|s|&s.tools).unwrap_or(&Default::default())==&filter
+            && entry_filter(&snapshot,settings)==filter
             && servers(profile).is_ok_and(|current|current.iter().find(|server|server.name==name)==Some(&snapshot))
     })))
 }
@@ -595,6 +605,23 @@ mod tests {
         assert!(!remove_server(root, "mcp").unwrap());
         assert!(set_server_api_key(root, "mcp", "x").is_err());
         assert!(add_server(root, "files", "http://127.0.0.1:9/mcp", BTreeMap::new(), None, true).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_bound_connection_is_retired_when_its_named_entry_is_recreated() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let url = three_tools().await;
+        let filter = crate::settings::McpToolFilter { include: Some(vec!["read_file".into()]), exclude: vec![] };
+        let add = || add_server_with_tools(root, "viewer", &url, BTreeMap::new(), None, true, Some(filter.clone())).unwrap();
+        let first = add();
+        let connection = connect_entry(root, &first).await.unwrap().unwrap();
+        let settings = crate::settings::ProfileSettings::load(root).unwrap();
+        assert!(connection.current(root, &settings));
+        assert!(remove_server(root, "viewer").unwrap());
+        let replacement = add();
+        assert_ne!(first.entry_id, replacement.entry_id);
+        assert!(!connection.current(root, &settings));
     }
 
     #[tokio::test]

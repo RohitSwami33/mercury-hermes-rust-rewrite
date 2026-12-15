@@ -176,11 +176,13 @@ pub(super) async fn add(root: PathBuf, params: &Value) -> RpcResult {
         Value::Bool(enabled) => *enabled,
         _ => return Err(invalid_config("config.enabled must be a boolean")),
     };
+    // Only the legacy default server has URL-scoped settings.
+    let (named_tools, tools) = if name == mcp_store::DEFAULT_NAME { (None, tools) } else { (tools, None) };
     let entry = blocking({
         let root = root.clone();
         let name = name.clone();
         let canonical = canonical.clone();
-        move || mercury_engine::connector::add_server(&root, &name, &canonical, headers, bearer.as_deref(), enabled)
+        move || mercury_engine::connector::add_server_with_tools(&root, &name, &canonical, headers, bearer.as_deref(), enabled, named_tools)
     })
     .await
     .map_err(|error| {
