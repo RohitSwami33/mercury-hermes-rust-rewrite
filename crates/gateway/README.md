@@ -463,8 +463,9 @@ No API key belongs in this action.
 
 On restart, an older scheduled chat without an endpoint binding can resume
 before its first submission if its saved model and workspace match and the
-prepared provider still matches the job. An existing admission receipt takes
-precedence, so recovery never submits that occurrence twice.
+prepared provider still matches the job. Every new admission rechecks the prepared provider endpoint, model and
+provider group before it creates a receipt. An existing admission receipt
+takes precedence, so recovery never submits that occurrence twice.
 
 ### Profile Inbox consumer contract
 

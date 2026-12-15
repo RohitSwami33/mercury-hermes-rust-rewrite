@@ -401,7 +401,7 @@ async fn admit_turn<'a>(
         Ok(session) => session,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    match shared.submit_background(session.clone(), prompt, submission_id, true, false).await {
+    match shared.submit_background(session.clone(), prompt, submission_id, true, None).await {
         Ok(receipt) => {
             let sub_id = hook.subscription_id().to_owned();
             if let Some(group) = flush
@@ -844,7 +844,7 @@ mod tests {
         ).unwrap();
         let session = gateway.shared.session(&chat.id).await.unwrap_or_else(|error| panic!("{}", error.message));
         gateway.shared.submit_background(
-            session, "Accepted report".into(), "webhook:seal-burst:accepted-1".into(), true, false,
+            session, "Accepted report".into(), "webhook:seal-burst:accepted-1".into(), true, None,
         ).await.unwrap_or_else(|error| panic!("{}", error.message));
 
         let body = Bytes::from_static(br#"{"group":"reports","action":"updated"}"#);
