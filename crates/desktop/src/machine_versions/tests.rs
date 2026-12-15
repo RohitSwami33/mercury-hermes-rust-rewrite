@@ -164,6 +164,11 @@ fn a_question_keeps_the_answer_its_row_already_carries() {
     assert_eq!(later, first + 1, "a repeated question is a newer probe");
     assert_eq!(state.version(&row), Some(&Version::Known("0.1.9".into())),
         "a row keeps its answer on screen while the question is repeated");
+
+    let moved = Gateway { url: "https://moved.example".into(), ..row };
+    state.begin("row", &leads_to(&moved));
+    assert_eq!(state.version(&moved), Some(&Version::Asking),
+        "probing a different machine must clear the previous machine's version");
 }
 
 #[test]
