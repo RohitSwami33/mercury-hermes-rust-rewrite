@@ -164,6 +164,23 @@ fn oauth_named_server(root: &Path, url: &str) {
     crate::connector::add_server(root, "files", url, std::collections::BTreeMap::new(), None, true).unwrap();
 }
 
+#[test]
+fn reservations_count_towards_the_pending_limit_until_they_expire() {
+    let data = tempfile::tempdir().unwrap();
+    let url = "https://mcp.example/mcp";
+    oauth_named_server(data.path(), url);
+    let entry = crate::connector::server(data.path(), "files").unwrap().unwrap();
+    let snapshot = crate::mcp_store::CredentialSnapshot::of(&entry);
+    let flows = Flows::default();
+    let reserve = |name: &str, now| flows.reserve(name, url.into(), snapshot.clone(), false, now);
+    for n in 0..MAX_PENDING_FLOWS {
+        reserve(&format!("server-{n}"), 0).unwrap();
+    }
+    assert!(matches!(reserve("server-0", 0), Err(FlowError::InProgress(_))));
+    assert!(matches!(reserve("extra", FLOW_TTL_SECONDS - 1), Err(FlowError::TooMany)));
+    reserve("extra", FLOW_TTL_SECONDS).unwrap();
+}
+
 #[tokio::test]
 async fn oauth_named_flow_persists_the_access_token_sealed_in_the_store() {
     let data = tempfile::tempdir().unwrap();
