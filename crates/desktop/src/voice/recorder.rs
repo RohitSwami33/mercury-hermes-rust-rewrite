@@ -67,23 +67,26 @@ impl Recording {
             discard: discard.clone(),
         };
         std::thread::spawn(move || {
-            let result = record(&stop, mode, microphone).and_then(|samples| {
-                let Some((samples, locale)) = transcription_input(samples, locale, mode, &discard)
-                else {
-                    return Ok(String::new());
-                };
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|e| e.to_string())?;
-                runtime
-                    .block_on(speech.transcribe(data, samples, locale, discard.clone()))
-                    .map_err(|e| format!("{e:#}"))
-            });
+            let result = record(&stop, mode, microphone)
+                .map_err(Signal::InputFailure)
+                .and_then(|samples| {
+                    let Some((samples, locale)) =
+                        transcription_input(samples, locale, mode, &discard)
+                    else {
+                        return Ok(String::new());
+                    };
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| Signal::Failure(e.to_string()))?;
+                    runtime
+                        .block_on(speech.transcribe(data, samples, locale, discard.clone()))
+                        .map_err(|e| Signal::Failure(format!("{e:#}")))
+                });
             if !discard.is_cancelled() {
                 let signal = match result {
                     Ok(text) => Signal::Transcript(text, true),
-                    Err(error) => Signal::Failure(error),
+                    Err(signal) => signal,
                 };
                 let _ = sender.send_blocking((epoch, signal));
             }
@@ -149,6 +152,13 @@ fn record(stop: &AtomicBool, mode: Mode, microphone: Microphone) -> Result<Vec<i
     let rate = stream.rate;
     drop(stream);
     let state = std::mem::take(&mut *captured.lock().unwrap());
+    // Preserve completed manual dictation when the device shuts down during
+    // finish. A wake stream would immediately reopen the failed device.
+    if mode == Mode::Wake
+        && let Some(error) = state.failure
+    {
+        return Err(error);
+    }
     Ok(captured_pcm(&state, rate, mode, started.elapsed()))
 }
 
@@ -364,7 +374,24 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(epoch, 42);
-        assert!(matches!(signal, Signal::Failure(error) if error == "fixture device unavailable"));
+        assert!(
+            matches!(signal, Signal::InputFailure(error) if error == "fixture device unavailable")
+        );
+    }
+
+    #[test]
+    fn a_disconnected_stream_reports_input_failure_even_during_finish() {
+        let removed = Microphone(|_, state| {
+            state.lock().unwrap().failure = Some("Microphone disconnected".into());
+            Ok(InputStream {
+                rate: RATE,
+                _stream: None,
+            })
+        });
+        for stopping in [false, true] {
+            let error = record(&AtomicBool::new(stopping), Mode::Wake, removed).unwrap_err();
+            assert_eq!(error, "Microphone disconnected");
+        }
     }
 
     #[test]

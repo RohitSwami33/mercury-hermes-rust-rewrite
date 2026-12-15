@@ -3,6 +3,7 @@
 //! assets/routine-templates.json); a template's blanks fill its cron schedule
 //! and prompt. Jobs group "problems first": Needs attention, Running,
 //! Scheduled, Paused, Finished.
+use crate::i18n::tr;
 use serde::Deserialize;
 use std::{collections::BTreeMap, sync::LazyLock};
 
@@ -32,28 +33,28 @@ pub(super) fn check_setup(profile: Option<&std::path::Path>, required: &[String]
     if required.is_empty() {
         return Ok(());
     }
-    let root = profile.ok_or("Select a profile to check required skills.")?;
-    let skills = status(root).map_err(|_| "Could not check the skills in this profile.")?;
+    let root = profile.ok_or(tr("Select a profile to check required skills."))?;
+    let skills = status(root).map_err(|_| tr("Could not check the skills in this profile."))?;
     for skill in required {
         let id = canonical_id(skill);
         if !skills.installed.contains(id) {
-            return Err(format!("Install {id} in Skills before scheduling this routine."));
+            return Err(crate::tr_format!("Install {id} in Skills before scheduling this routine.", "请先在技能中安装 {id}，再安排此例行任务。", "請先在技能中安裝 {id}，再排定此例行工作。"));
         }
         if skills.disabled.contains(id) {
-            return Err(format!("{id} is disabled. Review and enable it in Skills before scheduling this routine."));
+            return Err(crate::tr_format!("{id} is disabled. Review and enable it in Skills before scheduling this routine.", "{id} 已停用。请先在技能中查看并启用它，再安排此例行任务。", "{id} 已停用。請先在技能中檢視並啟用它，再排定此例行工作。"));
         }
     }
     Ok(())
 }
 
-/// The values a template starts with.
 /// The catalog's own categories first, in this order; any other follows by name.
 const CATEGORY_ORDER: [&str; 4] = ["daily", "weekly", "email", "general"];
 
 /// A category's heading: the catalog's own by name, any other capitalised as it is named.
 pub(super) fn category_label(category: &str) -> String {
     let mut chars = category.chars();
-    chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
+    let label: String = chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default();
+    tr(&label).to_owned()
 }
 
 /// Template indexes by category (routine-templates.tsx templateGroups), each matching every word of
@@ -62,7 +63,8 @@ pub(super) fn groups(templates: &[Template], query: &str) -> Vec<(String, Vec<us
     let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
     let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
     for (index, template) in templates.iter().enumerate() {
-        let haystack = format!("{} {} {}", template.title, template.description, template.category).to_lowercase();
+        let haystack = format!("{} {} {} {} {} {}", template.title, template.description, template.category,
+            tr(&template.title), tr(&template.description), category_label(&template.category)).to_lowercase();
         if !words.iter().all(|word| haystack.contains(word.as_str())) { continue; }
         match groups.iter_mut().find(|(category, _)| *category == template.category) {
             Some((_, items)) => items.push(index),
@@ -74,7 +76,13 @@ pub(super) fn groups(templates: &[Template], query: &str) -> Vec<(String, Vec<us
     groups
 }
 
-pub(super) fn defaults(t: &Template) -> BTreeMap<String, String> { t.slots.iter().map(|s| (s.name.clone(), s.default.clone())).collect() }
+fn slot_default(slot: &Slot) -> &str {
+    if slot.kind == "text" { tr(&slot.default) } else { &slot.default }
+}
+
+pub(super) fn defaults(t: &Template) -> BTreeMap<String, String> {
+    t.slots.iter().map(|s| (s.name.clone(), slot_default(s).to_owned())).collect()
+}
 
 fn day_number(day: &str) -> Option<&'static str> {
     Some(match day.trim().to_lowercase().get(..3)? { "sun" => "0", "mon" => "1", "tue" => "2", "wed" => "3", "thu" => "4", "fri" => "5", "sat" => "6", _ => return None })
@@ -106,19 +114,20 @@ pub(super) fn fill(t: &Template, values: &BTreeMap<String, String>) -> Result<(S
     let mut prompt = t.prompt.clone();
     let mut answers = Vec::new();
     for slot in &t.slots {
-        let value = values.get(&slot.name).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()).unwrap_or_else(|| slot.default.clone());
+        let value = values.get(&slot.name).map(|v| v.trim()).filter(|v| !v.is_empty())
+            .unwrap_or_else(|| slot_default(slot)).to_owned();
         match slot.kind.as_str() {
             "time" => {
-                let (h, m) = value.split_once(':').ok_or(format!("{}: use HH:MM", slot.label))?;
-                let (h, m): (u32, u32) = (h.trim().parse().map_err(|_| format!("{}: use HH:MM", slot.label))?, m.trim().parse().map_err(|_| format!("{}: use HH:MM", slot.label))?);
-                if h > 23 || m > 59 { return Err(format!("{}: use a 24-hour time", slot.label)); }
+                let (h, m) = value.split_once(':').ok_or(crate::tr_format!("{}: use HH:MM", "{}：请使用 HH:MM 格式", "{}：請使用 HH:MM 格式", tr(&slot.label)))?;
+                let (h, m): (u32, u32) = (h.trim().parse().map_err(|_| crate::tr_format!("{}: use HH:MM", "{}：请使用 HH:MM 格式", "{}：請使用 HH:MM 格式", tr(&slot.label)))?, m.trim().parse().map_err(|_| crate::tr_format!("{}: use HH:MM", "{}：请使用 HH:MM 格式", "{}：請使用 HH:MM 格式", tr(&slot.label)))?);
+                if h > 23 || m > 59 { return Err(crate::tr_format!("{}: use a 24-hour time", "{}：请使用 24 小时制", "{}：請使用 24 小時制", tr(&slot.label))); }
                 schedule = schedule.replace("{hour}", &h.to_string()).replace("{minute}", &m.to_string());
             }
-            "weekdays" => { let d = dow(&value).ok_or(format!("{}: pick days like weekdays or mon,wed", slot.label))?; schedule = schedule.replace("{dow}", &d); }
+            "weekdays" => { let d = dow(&value).ok_or(crate::tr_format!("{}: pick days like weekdays or mon,wed", "{}：请选择日期，如 weekdays 或 mon,wed", "{}：請選擇日期，如 weekdays 或 mon,wed", tr(&slot.label)))?; schedule = schedule.replace("{dow}", &d); }
             _ => {
                 if slot.name == "day" && let Some(d) = day_number(&value) { schedule = schedule.replace("{dow}", d); }
                 if slot.kind == "enum" && schedule.contains(&format!("{{{}}}", slot.name)) && !value.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(format!("{}: choose a number", slot.label));
+                    return Err(crate::tr_format!("{}: choose a number", "{}：请选择数字", "{}：請選擇數字", tr(&slot.label)));
                 }
                 schedule = schedule.replace(&format!("{{{}}}", slot.name), &value);
             }
@@ -127,7 +136,7 @@ pub(super) fn fill(t: &Template, values: &BTreeMap<String, String>) -> Result<(S
     }
     // One pass over the template, so text a person typed is never read as another slot's blank.
     prompt = fill_blanks(&prompt, &answers);
-    if schedule.contains('{') { return Err("This template has a blank that isn't filled".into()); }
+    if schedule.contains('{') { return Err(tr("This template has a blank that isn't filled").into()); }
     if !t.skills.is_empty() { prompt.push_str(&format!("\n\nUse these skills if available: {}.", t.skills.join(", "))); }
     Ok((t.title.clone(), schedule, prompt))
 }
@@ -136,7 +145,7 @@ pub(super) fn fill(t: &Template, values: &BTreeMap<String, String>) -> Result<(S
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Group { Attention, Running, Scheduled, Paused, Finished }
 impl Group {
-    pub fn label(self) -> &'static str { match self { Self::Attention => "NEEDS ATTENTION", Self::Running => "RUNNING", Self::Scheduled => "SCHEDULED", Self::Paused => "PAUSED", Self::Finished => "FINISHED" } }
+    pub fn label(self) -> &'static str { match self { Self::Attention => tr("NEEDS ATTENTION"), Self::Running => tr("RUNNING"), Self::Scheduled => tr("SCHEDULED"), Self::Paused => tr("PAUSED"), Self::Finished => tr("FINISHED") } }
 }
 /// (group, status chip) for a job.
 pub(super) fn classify(job: &mercury_engine::cron::Job, running: bool, now: chrono::DateTime<chrono::Utc>) -> (Group, &'static str) {
@@ -180,6 +189,49 @@ mod tests {
         assert!(prompt.contains(&reference));
         assert_eq!(prompt.matches("google-workspace").count(), 1);
         assert!(!brief.skills.iter().any(|skill| skill == "google-workspace"));
+    }
+
+    #[test]
+    fn chinese_template_search_keeps_schedule_tokens_and_typed_text_intact() {
+        use crate::i18n::{Language, activate};
+        let template = TEMPLATES.iter().find(|t| t.key == "weekly-review").unwrap();
+        let reminder = TEMPLATES.iter().find(|t| t.key == "custom-reminder").unwrap();
+        for (language, query, text) in [
+            (Language::Simplified, "早间简报", "休息一下，伸展身体"),
+            (Language::Traditional, "早間簡報", "休息一下，伸展身體"),
+        ] {
+            activate(Some(language));
+            assert_eq!(groups(&TEMPLATES, query), groups(&TEMPLATES, "morning briefing"));
+            assert!(!groups(&TEMPLATES, query).is_empty());
+            let brief = TEMPLATES.iter().find(|t| t.key == "morning-brief").unwrap();
+            assert_ne!(tr(&brief.description), brief.description);
+            assert!(tr(&brief.description).contains("Google Workspace"));
+            assert_eq!(fill(template, &defaults(template)).unwrap().1, "0 18 * * 0");
+            let mut values = defaults(reminder);
+            assert_eq!(values["what"], text);
+            assert_eq!(values["recurrence"], "everyday");
+            assert!(fill(reminder, &values).unwrap().2.contains(text));
+            values.insert("what".into(), "　".into());
+            assert!(fill(reminder, &values).unwrap().2.contains(text));
+            values.insert("what".into(), "Save {time} 週五见".into());
+            assert!(fill(reminder, &values).unwrap().2.contains("Save {time} 週五见"));
+        }
+        activate(None);
+    }
+
+    #[test]
+    fn localized_time_validation_accepts_the_last_minute_and_rejects_each_overflow() {
+        use crate::i18n::{Language, activate};
+        let template = TEMPLATES.iter().find(|t| t.key == "news-digest").unwrap();
+        let mut values = defaults(template);
+        values.insert("time".into(), "23:59".into());
+        activate(Some(Language::Traditional));
+        assert_eq!(fill(template, &values).unwrap().1, "59 23 * * 1-5");
+        for time in ["24:00", "00:60"] {
+            values.insert("time".into(), time.into());
+            assert_eq!(fill(template, &values).unwrap_err(), "幾點？：請使用 24 小時制");
+        }
+        activate(None);
     }
 
     #[test]

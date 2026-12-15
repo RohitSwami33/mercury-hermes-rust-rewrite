@@ -1,5 +1,6 @@
 //! Native settings for the current profile. Apply validates a merged settings
 //! record and commits only the controls edited on this page.
+use crate::i18n::tr;
 use crate::appearance::text;
 use super::{Mercury, Message, settings::View, ui};
 use mercury_engine::settings::{MemoryProvider, PERSONALITIES, ProfileSettings};
@@ -91,6 +92,16 @@ pub(super) struct State {
     delete:Option<String>,
     awake:Option<Child>,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Choice(&'static str, &'static str);
+impl Choice {
+    fn selected(options: &[Self], id: &str) -> Option<Self> {
+        options.iter().find(|choice| choice.0 == id).copied()
+    }
+}
+impl std::fmt::Display for Choice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(tr(self.1)) }
+}
 #[derive(Clone, PartialEq, Eq)]
 struct MemoryChoice { id:String, label:String }
 impl std::fmt::Display for MemoryChoice { fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result { f.write_str(&self.label) } }
@@ -137,7 +148,7 @@ impl State {
         {
             match mercury_reliquary_plugin::switchboard_config(root) {
                 Ok(config) => state.switchboard = Some(config),
-                Err(error) => state.feedback=Some(Err(format!("Could not load Reliquary Switchboard settings: {error:#}"))),
+                Err(error) => state.feedback=Some(Err(crate::tr_format!("Could not load Reliquary Switchboard settings: {error:#}", "无法加载 Reliquary Switchboard 设置：{error:#}", "無法載入 Reliquary Switchboard 設定：{error:#}"))),
             }
             state.sync_switchboard_embedding();
         }
@@ -175,11 +186,11 @@ impl State {
             let Some(entry)=self.edits.get(f.key) else{continue;};
             let entry=entry.trim();
             changes.insert(f.key.to_string(),match f.kind {
-                Kind::Count=>serde_json::json!(entry.parse::<u64>().map_err(|_|format!("Enter a whole number for {}.",f.label))?),
-                Kind::Check=>serde_json::json!(entry.parse::<bool>().map_err(|_|"Invalid setting")?),
+                Kind::Count=>serde_json::json!(entry.parse::<u64>().map_err(|_|crate::tr_format!("Enter a whole number for {}.", "请为“{}”输入整数。", "請為「{}」輸入整數。",tr(f.label)))?),
+                Kind::Check=>serde_json::json!(entry.parse::<bool>().map_err(|_|tr("Invalid setting"))?),
                 Kind::Directory if entry.is_empty()=>serde_json::Value::Null,
-                Kind::Directory=>{let path=super::expand_path(entry).canonicalize().map_err(|_|"Choose an existing project folder")?;
-                    if !path.is_dir(){return Err("Choose a project folder".into())}serde_json::json!(path)}
+                Kind::Directory=>{let path=super::expand_path(entry).canonicalize().map_err(|_|tr("Choose an existing project folder"))?;
+                    if !path.is_dir(){return Err(tr("Choose a project folder").into())}serde_json::json!(path)}
                 _=>serde_json::json!(entry),
             });
         }
@@ -228,7 +239,7 @@ fn set_memory_provider(app:&mut Mercury,id:String)->Task<Message>{
         return Task::perform(super::local_gateway::catalog_request(request_root,config,"memory.provider.set",serde_json::json!({"provider":id})),
             move |result| Message::ProfileSetting(Action::MemoryProviderSet(root.clone(), result)));
     }
-    let Ok(conn)=app.chat_connection() else {app.profile_settings.feedback=Some(Err("The profile gateway is unavailable.".into()));return Task::none()};
+    let Ok(conn)=app.chat_connection() else {app.profile_settings.feedback=Some(Err(tr("The profile gateway is unavailable.").into()));return Task::none()};
     Task::perform(
         async move { conn.request("memory.provider.set", serde_json::json!({"provider":id})).await },
         move |result| Message::ProfileSetting(Action::MemoryProviderSet(root.clone(), result)),
@@ -263,7 +274,7 @@ fn update_other(app:&mut Mercury,action:Action)->Task<Message>{
                         state.saved.memory_provider = provider;
                     }
                     state.memory_inventory = Some(value);
-                    state.feedback = Some(Ok("Memory provider saved.".into()));
+                    state.feedback = Some(Ok(tr("Memory provider saved.").into()));
                 }
                 Err(error) => state.feedback = Some(Err(error)),
             }
@@ -319,7 +330,7 @@ fn update_other(app:&mut Mercury,action:Action)->Task<Message>{
                 {
                     let dimensions = state.switchboard_dimensions.trim().parse::<u32>()
                         .ok().filter(|value| *value > 0)
-                        .ok_or_else(|| anyhow::anyhow!("Enter the embedding model’s positive output dimension."))?;
+                        .ok_or_else(|| anyhow::anyhow!(tr("Enter the embedding model’s positive output dimension.")))?;
                     let normalization = match state.switchboard_normalization.as_str() {
                         "L2" => EmbeddingNormalization::L2,
                         _ => EmbeddingNormalization::None,
@@ -346,7 +357,7 @@ fn update_other(app:&mut Mercury,action:Action)->Task<Message>{
                     if !state.switchboard_embedding_dirty || embedding_applied {
                         state.sync_switchboard_embedding();
                     }
-                    Ok("Reliquary Switchboard settings saved.".into())
+                    Ok(tr("Reliquary Switchboard settings saved.").into())
                 }
                 Err(error) => Err(format!("{error:#}")),
             });
@@ -363,7 +374,7 @@ fn update_other(app:&mut Mercury,action:Action)->Task<Message>{
             match ProfileSettings::update(lib.root(), &changes) {
                 Ok(saved) => {
                     state.saved = saved;
-                    state.feedback = Some(Ok("Private PHY Perception settings saved.".into()));
+                    state.feedback = Some(Ok(tr("Private PHY Perception settings saved.").into()));
                     return app.sync_workspace_memory(lib.root().to_owned());
                 }
                 Err(error) => state.feedback = Some(Err(format!("{error:#}"))),
@@ -378,7 +389,7 @@ fn update_other(app:&mut Mercury,action:Action)->Task<Message>{
             match ProfileSettings::update(lib.root(), &changes) {
                 Ok(saved) => {
                     state.saved = saved;
-                    state.feedback = Some(Ok("Reliquary Ego settings saved.".into()));
+                    state.feedback = Some(Ok(tr("Reliquary Ego settings saved.").into()));
                     return app.sync_workspace_memory(lib.root().to_owned());
                 }
                 Err(error) => state.feedback = Some(Err(format!("{error:#}"))),
@@ -388,7 +399,7 @@ fn update_other(app:&mut Mercury,action:Action)->Task<Message>{
         Action::Set(key,value,page)=>{state.edits.insert(key,value);return update(app,Action::Apply(page));}
         Action::Edit(key,value)=>{state.edits.insert(key,value);state.feedback=None;}
         Action::Apply(page)=>{
-            let result=state.apply(page,lib.root());let applied=result.is_ok();state.feedback=Some(result.map(|_|"Settings saved".into()));
+            let result=state.apply(page,lib.root());let applied=result.is_ok();state.feedback=Some(result.map(|_|tr("Settings saved").into()));
             if applied && page==View::Sessions{return update(app,Action::Maintain)}
         }
         Action::Browse=>return Task::perform(async {tokio::task::spawn_blocking(|| super::choose_folder(super::picker::choose)).await.map_err(|e|e.to_string()).and_then(|r|r)},|r|Message::ProfileSetting(Action::DirectoryChosen(r))),
@@ -428,12 +439,12 @@ fn update_other(app:&mut Mercury,action:Action)->Task<Message>{
                     ).await
                 },move|result|Message::ProfileSetting(Action::RestoreDone(message_id,result)));
             }
-            state.feedback=Some(lib.set_archived(&id,false).map(|_|"Session restored".into()).map_err(|e|e.to_string()));
+            state.feedback=Some(lib.set_archived(&id,false).map(|_|tr("Session restored").into()).map_err(|e|e.to_string()));
             state.archived(&lib);app.refresh_sessions();
         }
         Action::RestoreDone(id,result)=>{
             let succeeded=result.is_ok();
-            state.feedback=Some(result.map(|_|"Session restored".into()));
+            state.feedback=Some(result.map(|_|tr("Session restored").into()));
             if succeeded && let Ok(summary)=lib.session(&id)
                 && app.current.as_ref().is_some_and(|current|current.id==id) { app.current=Some(summary); }
             state.archived(&lib);app.refresh_sessions();
@@ -467,7 +478,7 @@ fn update_other(app:&mut Mercury,action:Action)->Task<Message>{
 }
 
 fn deleted_message(cleanup_pending:bool)->&'static str {
-    if cleanup_pending {"Chat deleted. Reliquary cleanup pending."} else {"Session deleted"}
+    if cleanup_pending {tr("Chat deleted. Reliquary cleanup pending.")} else {tr("Session deleted")}
 }
 
 #[cfg(feature = "reliquary")]
@@ -480,17 +491,17 @@ impl std::fmt::Display for SwitchboardEndpointChoice {
 #[cfg(feature = "reliquary")]
 fn slot_name(slot: ModelSlot) -> &'static str {
     match slot {
-        ModelSlot::General => "General",
+        ModelSlot::General => tr("General"),
         ModelSlot::Insomnia => "Insomnia",
-        ModelSlot::InsomniaMetadata => "Insomnia metadata",
-        ModelSlot::EntityExtraction => "Entity extraction",
-        ModelSlot::GeneralDecision => "General decision",
-        ModelSlot::EntityResolutionDecision => "Entity resolution decision",
-        ModelSlot::MemoryRetrievalDecision => "Memory retrieval decision",
-        ModelSlot::MemoryContext => "Memory Context",
-        ModelSlot::EntityResolution => "Entity resolution",
+        ModelSlot::InsomniaMetadata => tr("Insomnia metadata"),
+        ModelSlot::EntityExtraction => tr("Entity extraction"),
+        ModelSlot::GeneralDecision => tr("General decision"),
+        ModelSlot::EntityResolutionDecision => tr("Entity resolution decision"),
+        ModelSlot::MemoryRetrievalDecision => tr("Memory retrieval decision"),
+        ModelSlot::MemoryContext => tr("Memory Context"),
+        ModelSlot::EntityResolution => tr("Entity resolution"),
         ModelSlot::Dream => "Dream",
-        ModelSlot::Embedding => "Embeddings",
+        ModelSlot::Embedding => tr("Embeddings"),
     }
 }
 #[cfg(feature = "reliquary")]
@@ -500,10 +511,10 @@ fn switchboard_route_row(app: &Mercury, slot: ModelSlot) -> Element<'_, Message>
     let current = switchboard_route(settings(app), slot);
     let endpoint = current.map(|route| route.endpoint.as_str()).unwrap_or("");
     let no_route_label = match slot {
-        ModelSlot::Embedding => "No embedding route",
-        ModelSlot::GeneralDecision => "No decision route",
-        ModelSlot::General | ModelSlot::EntityExtraction | ModelSlot::EntityResolution => "No route configured",
-        _ => "Use fallback",
+        ModelSlot::Embedding => tr("No embedding route"),
+        ModelSlot::GeneralDecision => tr("No decision route"),
+        ModelSlot::General | ModelSlot::EntityExtraction | ModelSlot::EntityResolution => tr("No route configured"),
+        _ => tr("Use fallback"),
     };
     let mut options = vec![SwitchboardEndpointChoice {
         value: String::new(),
@@ -513,18 +524,18 @@ fn switchboard_route_row(app: &Mercury, slot: ModelSlot) -> Element<'_, Message>
         options.extend([
             SwitchboardEndpointChoice {
                 value: InferenceTarget::Chat.key(),
-                label: "Current chat".into(),
+                label: tr("Current chat").into(),
             },
             SwitchboardEndpointChoice {
                 value: InferenceTarget::Account("nous".into()).key(),
-                label: "Nous Portal account".into(),
+                label: tr("Nous Portal account").into(),
             },
         ]);
         options.extend(accounts::CATALOG.iter().filter_map(|account| {
             let value = InferenceTarget::Account(account.id.into()).key();
             InferenceTarget::parse(&value).ok().map(|_| SwitchboardEndpointChoice {
                 value,
-                label: account.name.into(),
+                label: tr(account.name).into(),
             })
         }));
     }
@@ -535,7 +546,7 @@ fn switchboard_route_row(app: &Mercury, slot: ModelSlot) -> Element<'_, Message>
     if !endpoint.is_empty() && !options.iter().any(|choice| choice.value == endpoint) {
         options.push(SwitchboardEndpointChoice {
             value: endpoint.into(),
-            label: "Unavailable route".into(),
+            label: tr("Unavailable route").into(),
         });
     }
     let selected = options.iter().find(|choice| choice.value == endpoint).cloned();
@@ -544,30 +555,29 @@ fn switchboard_route_row(app: &Mercury, slot: ModelSlot) -> Element<'_, Message>
     }).text_size(11).width(165);
     let mut controls = row![picker].spacing(5).align_y(Alignment::Center);
     if let Some(route) = current {
-        let model = text_input("Model override (optional)", route.model.as_deref().unwrap_or(""))
+        let model = text_input(tr("Model override (optional)"), route.model.as_deref().unwrap_or(""))
             .size(11)
             .padding([5, 7])
             .width(165)
             .on_input(move |value| Message::ProfileSetting(Action::SwitchboardModel(slot, value)));
         controls = controls.push(model);
         if slot != ModelSlot::Embedding && !slot.is_decision() {
-            let choices = ["Default", "none", "minimal", "low", "medium", "high", "xhigh", "max"]
-                .into_iter().map(str::to_owned).collect::<Vec<_>>();
-            let selected = route.reasoning_effort.clone().unwrap_or_else(|| "Default".into());
-            let reasoning = pick_list(choices, Some(selected), move |value| {
-                Message::ProfileSetting(Action::SwitchboardReasoning(slot, value))
+            let choices = ["Default", "none", "minimal", "low", "medium", "high", "xhigh", "max"].map(|id| Choice(id, id));
+            let selected = Choice::selected(&choices, route.reasoning_effort.as_deref().unwrap_or("Default"));
+            let reasoning = pick_list(choices, selected, move |value| {
+                Message::ProfileSetting(Action::SwitchboardReasoning(slot, value.0.into()))
             }).text_size(11).width(90);
             controls = controls.push(reasoning);
         }
     }
     let description = match slot {
-        ModelSlot::General => "Default completion route for Reliquary. Initially uses the Mercury chat model.",
-        ModelSlot::GeneralDecision => "Shared decision route. Perception requires this route for verification and review.",
-        ModelSlot::EntityResolution => "Required for completed-turn processing. Initially uses the Mercury chat model.",
-        ModelSlot::EntityExtraction => "Optional route for entity extraction.",
-        ModelSlot::Embedding if app.models.endpoints.is_empty() => "Add a saved OpenAI-compatible endpoint under Models.",
-        ModelSlot::Embedding => "Choose the endpoint used for indexing and recall.",
-        _ => "Optional override. Reliquary applies its fallback when this slot is unset.",
+        ModelSlot::General => tr("Default completion route for Reliquary. Initially uses the Mercury chat model."),
+        ModelSlot::GeneralDecision => tr("Shared decision route. Perception requires this route for verification and review."),
+        ModelSlot::EntityResolution => tr("Required for completed-turn processing. Initially uses the Mercury chat model."),
+        ModelSlot::EntityExtraction => tr("Optional route for entity extraction."),
+        ModelSlot::Embedding if app.models.endpoints.is_empty() => tr("Add a saved OpenAI-compatible endpoint under Models."),
+        ModelSlot::Embedding => tr("Choose the endpoint used for indexing and recall."),
+        _ => tr("Optional override. Reliquary applies its fallback when this slot is unset."),
     };
     if current.is_some() {
         super::settings::card_row_stacked(slot_name(slot), description, controls.into(), app.dark)
@@ -582,7 +592,7 @@ fn switchboard_rows(app: &Mercury) -> Vec<Element<'_, Message>> {
         .map(|slot| switchboard_route_row(app, slot))
         .collect::<Vec<_>>();
     let state = settings(app);
-    let dimensions = text_input("Dimensions", &state.switchboard_dimensions)
+    let dimensions = text_input(tr("Dimensions"), &state.switchboard_dimensions)
         .size(11)
         .padding([5, 7])
         .width(90)
@@ -592,21 +602,23 @@ fn switchboard_rows(app: &Mercury) -> Vec<Element<'_, Message>> {
     } else {
         state.switchboard_normalization.clone()
     };
-    let norm = pick_list(vec!["None".to_owned(), "L2".into()], Some(normalization), |value| {
-        Message::ProfileSetting(Action::SwitchboardNormalization(value))
+    let options = [Choice("None", "None"), Choice("L2", "L2")];
+    let selected = Choice::selected(&options, &normalization);
+    let norm = pick_list(options, selected, |value| {
+        Message::ProfileSetting(Action::SwitchboardNormalization(value.0.into()))
     }).text_size(11).width(90);
-    let save = button(text("Save Switchboard").size(12))
+    let save = button(text(tr("Save Switchboard")).size(12))
         .on_press(Message::ProfileSetting(Action::SaveSwitchboard));
     let controls = row![dimensions, norm, save].spacing(6).align_y(Alignment::Center);
     rows.push(super::settings::card_row(
-        "Embedding settings",
-        "Set the model’s output dimensions and normalization.",
+        tr("Embedding settings"),
+        tr("Set the model’s output dimensions and normalization."),
         controls.into(),
         app.dark,
     ));
     rows.push(super::settings::card_row(
-        "Private PHY Perception",
-        "Create and review Observations in this profile's active private PHY. Requires General decision in Switchboard.",
+        tr("Private PHY Perception"),
+        tr("Create and review Observations in this profile's active private PHY. Requires General decision in Switchboard."),
         super::settings::switch(
             state.saved.memory_phy_perception_enabled,
             |enabled| Message::ProfileSetting(Action::SetPhyPerceptionEnabled(enabled)),
@@ -619,35 +631,35 @@ fn switchboard_rows(app: &Mercury) -> Vec<Element<'_, Message>> {
 
 pub(super) fn view(app:&Mercury,page:View)->Element<'_,Message>{
     let p=ui::palette(app.dark);let state=settings(app);
-    let title=match page {View::Chat=>"Behavior",View::Workspace=>"Projects & files",View::Memory=>"Persistent memory",View::Safety=>"Approvals",View::Advanced=>"Runtime & tool output",View::Sessions=>"Sessions",_=>""};
+    let title=match page {View::Chat=>tr("Behavior"),View::Workspace=>tr("Projects & files"),View::Memory=>tr("Persistent memory"),View::Safety=>tr("Approvals"),View::Advanced=>tr("Runtime & tool output"),View::Sessions=>tr("Sessions"),_=>""};
     let dark=app.dark;
     let mut body=column![super::settings::section_title(title,dark)].spacing(8);
     let mut rows=Vec::new();
     if page == View::Safety {
-        let modes = super::statusbar::APPROVAL_MODES;
-        let selected = modes.iter().find(|(value, _, _)| *value == state.saved.approval_mode);
-        let selector = pick_list(modes.map(|(value, _, _)| value), selected.map(|entry| entry.0),
-            |mode| Message::Statusbar(super::statusbar::Action::SetApproval(mode)))
+        let modes = super::statusbar::APPROVAL_MODES.map(|(id, label, _)| Choice(id, label));
+        let selected = Choice::selected(&modes, &state.saved.approval_mode);
+        let selector = pick_list(modes, selected,
+            |mode| Message::Statusbar(super::statusbar::Action::SetApproval(mode.0)))
             .width(165).text_size(13).padding([7, 10]);
-        rows.push(super::settings::card_row("Approval mode", "Choose when this profile asks before running a tool.", selector.into(), dark));
+        rows.push(super::settings::card_row(tr("Approval mode"), tr("Choose when this profile asks before running a tool."), selector.into(), dark));
     }
     if page == View::Memory {
         use MemoryProvider::{Auto, External, Notes, Off, Reliquary};
         let saved = &state.saved;
         let stock = mercury_gateway::stock_plugins::has_memory_plugin();
         let description = match &saved.memory_provider {
-            Auto if stock => "Use Reliquary if this profile is already enrolled. Otherwise use its Markdown notes.",
-            Auto => "Use this profile’s Markdown notes.",
-            Reliquary if stock => "Enroll this profile with the Reliquary stock plugin. New chats can capture turns and query their assigned memory.",
-            Reliquary => "This build does not include the Reliquary stock plugin.",
-            Notes => "Store agent and user notes in this profile’s Markdown files.",
+            Auto if stock => tr("Use Reliquary if this profile is already enrolled. Otherwise use its Markdown notes."),
+            Auto => tr("Use this profile’s Markdown notes."),
+            Reliquary if stock => tr("Enroll this profile with the Reliquary stock plugin. New chats can capture turns and query their assigned memory."),
+            Reliquary => tr("This build does not include the Reliquary stock plugin."),
+            Notes => tr("Store agent and user notes in this profile’s Markdown files."),
             External if !saved.external_memory_connector =>
-                r#"In Capabilities > Connectors, configure your MCP server and select "Use as external memory provider"."#,
+                tr("In Capabilities > Connectors, configure your MCP server and select \"Use as external memory provider\"."),
             External if !saved.mcp_tools || !saved.memory_tool =>
-                "Enable both MCP tools and Memory tools in Advanced to use the external provider.",
-            External => "Use tools from the MCP server designated for memory in Capabilities > Connectors.",
-            Off => "Turn off persistent memory for this profile.",
-            MemoryProvider::Plugin(_) => "Use the selected installed Python memory provider.",
+                tr("Enable both MCP tools and Memory tools in Advanced to use the external provider."),
+            External => tr("Use tools from the MCP server designated for memory in Capabilities > Connectors."),
+            Off => tr("Turn off persistent memory for this profile."),
+            MemoryProvider::Plugin(_) => tr("Use the selected installed Python memory provider."),
         };
         let saved_id=saved.memory_provider.as_id().to_string();
         let selected_id = state.memory_inventory.as_ref().and_then(|v|v["selected"].as_str()).unwrap_or(&saved_id);
@@ -655,26 +667,29 @@ pub(super) fn view(app:&Mercury,page:View)->Element<'_,Message>{
             providers.iter().filter_map(|provider| {
                 let id=provider["id"].as_str()?;
                 let label=provider["label"].as_str().unwrap_or(id);
-                Some(MemoryChoice{id:id.to_owned(),label:if provider["status"]=="unavailable" {format!("{label} (unavailable)")} else {label.to_owned()}})
+                Some(MemoryChoice{id:id.to_owned(),label:if provider["status"]=="unavailable" {crate::tr_format!("{label} (unavailable)", "{label}（不可用）", "{label}（無法使用）")} else {label.to_owned()}})
             }).collect()
         } else {
             let mut builtins=vec![Auto,Notes,External,Off];if stock||saved.memory_provider==Reliquary{builtins.insert(1,Reliquary)}
-            builtins.into_iter().map(|p|MemoryChoice{id:p.as_id().to_string(),label:p.as_id().to_string()}).collect()
+            builtins.into_iter().map(|p| {
+                let id = p.as_id().into_owned();
+                MemoryChoice { label: tr(&id).to_owned(), id }
+            }).collect()
         };
         if !options.iter().any(|option|option.id==selected_id) {options.push(MemoryChoice{id:selected_id.to_owned(),label:selected_id.to_owned()});}
         let selected=options.iter().find(|option|option.id==selected_id).cloned();
         let selector = pick_list(options, selected,
             |choice| Message::ProfileSetting(Action::SetMemoryProviderId(choice.id)))
             .width(165).text_size(13).padding([7, 10]);
-        rows.push(super::settings::card_row("Memory provider", description, selector.into(), dark));
+        rows.push(super::settings::card_row(tr("Memory provider"), description, selector.into(), dark));
         if let Some(reason)=state.memory_inventory.as_ref().and_then(|v|v["providers"].as_array()).into_iter().flatten().find(|provider|provider["id"]==selected_id).and_then(|provider|provider["reason"].as_str()) {
-            rows.push(super::settings::card_row("Provider status", reason, Space::new().into(), dark));
+            rows.push(super::settings::card_row(tr("Provider status"), reason, Space::new().into(), dark));
         }
         if stock && matches!(saved.memory_provider, Reliquary | Auto) {
             #[cfg(feature = "reliquary")] {
                 rows.push(super::settings::card_row(
                     "Reliquary Ego",
-                    "Use approved Identity, Pins and verified summaries. Enable writes to this profile's active private PHY.",
+                    tr("Use approved Identity, Pins and verified summaries. Enable writes to this profile's active private PHY."),
                     super::settings::switch(saved.memory_ego_enabled,
                         |enabled| Message::ProfileSetting(Action::SetEgoEnabled(enabled)), dark).into(),
                     dark,
@@ -695,36 +710,36 @@ pub(super) fn view(app:&Mercury,page:View)->Element<'_,Message>{
                 pick_list(options,Some(value),move|s|Message::ProfileSetting(Action::Set(key,s,page))).width(180).text_size(13).padding([7,10]).into()
             }
             _=>{
-                let input=text_input(if key=="timezone"{"System default"}else{""},&value).size(13).padding([7,10]).width(if f.kind==Kind::Count{110}else{220})
+                let input=text_input(if key=="timezone"{tr("System default")}else{""},&value).size(13).padding([7,10]).width(if f.kind==Kind::Count{110}else{220})
                 .style(super::settings::field_style(dark))
                 .on_input(move|s|Message::ProfileSetting(Action::Edit(key,s))).on_submit(Message::ProfileSetting(Action::Apply(page)));
-                if f.kind==Kind::Directory {row![input,button(text("Browse…").size(13)).padding([7,10]).on_press(Message::ProfileSetting(Action::Browse))].spacing(6).into()}else{input.into()}
+                if f.kind==Kind::Directory {row![input,button(text(tr("Browse…")).size(13)).padding([7,10]).on_press(Message::ProfileSetting(Action::Browse))].spacing(6).into()}else{input.into()}
             }
         };
-        rows.push(super::settings::card_row(f.label,f.description,control,dark));
+        rows.push(super::settings::card_row(tr(f.label),tr(f.description),control,dark));
     }
     body=body.push(super::settings::card(rows,dark));
     // Text fields save on Enter; Apply is offered only while one has unsaved edits.
     let dirty=FIELDS.iter().any(|f|f.page==page && matches!(f.kind,Kind::Count|Kind::Text|Kind::Directory) && state.edits.contains_key(f.key));
-    if dirty {body=body.push(row![text("Unsaved changes").size(12).color(p.muted),Space::new().width(Fill),button(text("Save").size(13)).padding([6,14]).on_press(Message::ProfileSetting(Action::Apply(page)))].align_y(Alignment::Center));}
+    if dirty {body=body.push(row![text(tr("Unsaved changes")).size(12).color(p.muted),Space::new().width(Fill),button(text(tr("Save")).size(13)).padding([6,14]).on_press(Message::ProfileSetting(Action::Apply(page)))].align_y(Alignment::Center));}
     if let Some(result)=&state.feedback{body=body.push(match result {Ok(s)=>text(s).color(p.muted),Err(s)=>text(s).color(iced::Color::from_rgb8(194,61,64))}.size(12));}
     if page==View::Workspace {body=body.push(Space::new().height(12)).push(super::project_discovery::view(app));}
     if page==View::Safety {body=body.push(super::checkpoint_ui::view(app));}
     if page==View::Sessions{
-        body=body.push(text("Archived sessions").size(16));
-        if state.archive.is_empty(){body=body.push(text("No archived sessions").size(13).color(p.muted));}
+        body=body.push(text(tr("Archived sessions")).size(16));
+        if state.archive.is_empty(){body=body.push(text(tr("No archived sessions")).size(13).color(p.muted));}
         for chat in &state.archive{
             let (restore,remove)=(chat.id.clone(),chat.id.clone());
             body=body.push(row![text(&chat.title).size(13).width(Fill),
-                button(text("Restore").size(12)).on_press(Message::ProfileSetting(Action::Restore(restore))),
-                button(text("Delete…").size(12)).on_press(Message::ProfileSetting(Action::Delete(remove)))].spacing(6));
+                button(text(tr("Restore")).size(12)).on_press(Message::ProfileSetting(Action::Restore(restore))),
+                button(text(tr("Delete…")).size(12)).on_press(Message::ProfileSetting(Action::Delete(remove)))].spacing(6));
             if state.delete.as_ref()==Some(&chat.id) {
-                body=body.push(row![text("Permanently delete this archived conversation?").size(12),
-                button(text("Cancel").size(12)).on_press(Message::ProfileSetting(Action::CancelDelete)),
-                button(text("Delete permanently").size(12)).on_press(Message::ProfileSetting(Action::ConfirmDelete))].spacing(6));
+                body=body.push(row![text(tr("Permanently delete this archived conversation?")).size(12),
+                button(text(tr("Cancel")).size(12)).on_press(Message::ProfileSetting(Action::CancelDelete)),
+                button(text(tr("Delete permanently")).size(12)).on_press(Message::ProfileSetting(Action::ConfirmDelete))].spacing(6));
             }
         }
-        body=body.push(button(text("Import sessions…").size(13)).on_press(Message::Navigate(super::Screen::Import)));
+        body=body.push(button(text(tr("Import sessions…")).size(13)).on_press(Message::Navigate(super::Screen::Import)));
     }
     super::settings::settings_content(container(body).width(Fill).into())
 }
@@ -742,10 +757,28 @@ fn selected_workspace_stages_the_default_directory() {
 mod switchboard_tests {
     use super::effective_route;
 
+    #[test]
+    fn profile_choices_select_by_id_and_display_the_active_language() {
+        use super::Choice;
+        use crate::i18n::{Language, activate};
+
+        let modes = crate::statusbar::APPROVAL_MODES.map(|(id, label, _)| Choice(id, label));
+        let selected = Choice::selected(&modes, "smart").unwrap();
+        for (lang, label) in [(Language::Simplified, "智能"), (Language::Traditional, "智慧")] {
+            activate(Some(lang));
+            assert_eq!(selected.to_string(), label);
+            assert_eq!(selected.0, "smart");
+            assert!(Choice::selected(&modes, label).is_none());
+        }
+        activate(None);
+        assert_eq!(selected.to_string(), "Smart");
+    }
+
     #[cfg(feature = "reliquary")]
     #[test]
     fn switchboard_rows_explain_their_distinct_routing_requirements() {
-        use super::{Mercury, ModelSlot, switchboard_route_row};
+        use super::{Mercury, ModelSlot, switchboard_route_row, switchboard_rows};
+        use crate::i18n::{Language, activate};
         use crate::interaction_tests::{element_texts, isolated_ui_test};
 
         isolated_ui_test(|| {
@@ -758,6 +791,19 @@ mod switchboard_tests {
                 let labels = element_texts(switchboard_route_row(&app, slot));
                 assert!(labels.iter().any(|label| label.contains(explanation)), "{labels:?}");
             }
+            for (language, expected) in [
+                (Language::Simplified, ["通用决策", "嵌入设置", "保存 Switchboard", "私有 PHY 感知"]),
+                (Language::Traditional, ["一般決策", "嵌入設定", "儲存 Switchboard", "私人 PHY 感知"]),
+            ] {
+                activate(Some(language));
+                let rows = switchboard_rows(&app);
+                assert_eq!(rows.len(), ModelSlot::ALL.len() + 2);
+                let labels = element_texts(crate::settings::card(rows, app.dark));
+                for title in expected {
+                    assert!(labels.iter().any(|label| label == title), "missing {title}: {labels:?}");
+                }
+            }
+            activate(None);
         });
     }
 

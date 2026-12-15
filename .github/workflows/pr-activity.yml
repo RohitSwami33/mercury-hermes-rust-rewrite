@@ -1,0 +1,16 @@
+name: PR activity
+# Fork workflow runs can have an empty pull_requests array. The reader on main
+# verifies this number against the run's source repository, branch and commit.
+run-name: PR ${{ github.event.number }}
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, labeled]
+permissions: {}
+
+jobs:
+  notify:
+    if: github.event.action != 'labeled' || github.event.label.name == 'run-ci'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: echo "PR triage reads the current revision from the GitHub API." >> "$GITHUB_STEP_SUMMARY"

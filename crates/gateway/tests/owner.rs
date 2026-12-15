@@ -155,6 +155,11 @@ async fn operator_configured_gateway_shares_token_order_and_requires_tls_trust()
     let key = home.join("key.pem");
     std::fs::write(&ca, cert.pem()).unwrap();
     std::fs::write(&key, signing_key.serialize_pem()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let _gateway = Process(gateway_command(home)
         .arg("--tls-cert").arg(&ca)
         .arg("--tls-key").arg(&key)
@@ -1283,6 +1288,11 @@ async fn a_wildcard_bind_failure_names_the_owner_through_gateway_startup() {
     let key_path = directory.path().join("tls-key.pem");
     std::fs::write(&cert_path, cert.pem()).unwrap();
     std::fs::write(&key_path, signing_key.serialize_pem()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
 
     let mut owner = command(&first, 0)
         .args(["--host", "0.0.0.0", "--allow-remote", "--tls-cert"])

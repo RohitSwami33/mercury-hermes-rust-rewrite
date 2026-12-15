@@ -169,5 +169,52 @@ pub(crate) fn bound(rows: &mut [Value], page: std::ops::Range<usize>, limit: usi
     }
 }
 
+/// Entries on the two sides of a physical page boundary within a turn.
+/// A prompt is a hard boundary for both delivery calls and attachments.
+fn boundary(history: &super::History, mut offset: usize) -> (&[super::Entry], &[super::Entry]) {
+    for turn in &history.turns {
+        if offset == 0 {
+            break;
+        }
+        if offset <= turn.entries.len() {
+            return turn.entries.split_at(offset - 1);
+        }
+        offset -= 1 + turn.entries.len();
+    }
+    (&[], &[])
+}
+
+/// Supply only the call metadata and media flag from outside the page.
+/// Never copy an adjacent tool result or include the hints in the response.
+pub(super) fn bound_page(history: &super::History, start: usize, rows: &mut Vec<Value>, limit: usize) {
+    use super::Entry;
+    if !rows.iter().any(|row| row["role"] == "tool") {
+        return;
+    }
+    let count = rows.len();
+    let (before, _) = boundary(history, start);
+    let (_, after) = boundary(history, start + count);
+    let media = after.iter().take_while(|entry| !matches!(entry, Entry::User { .. }))
+        .any(|entry| matches!(entry, Entry::Assistant { text, .. } if text.contains("MEDIA:")));
+    let issuer = before.iter().rev().find(|entry| !matches!(entry, Entry::Tool { .. }));
+    let first = if let Some(Entry::Assistant { calls, .. }) = issuer {
+        let calls: Vec<_> = calls.iter().map(|call| {
+            json!({"id":call.id,"function":{"arguments":call.arguments}})
+        }).collect();
+        rows.insert(0, json!({"role":"assistant","tool_calls":calls}));
+        1
+    } else {
+        0
+    };
+    if media {
+        rows.push(json!({"role":"assistant","content":"MEDIA:"}));
+    }
+    bound(rows, first..first + count, limit);
+    rows.truncate(first + count);
+    if first != 0 {
+        rows.remove(0);
+    }
+}
+
 #[cfg(test)]
 mod tests;

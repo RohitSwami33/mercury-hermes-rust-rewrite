@@ -1,4 +1,5 @@
 //! Files the user chose in the composer. Drafts belong to a single native chat.
+use crate::i18n::tr;
 use mercury_engine::Attachment;
 use iced::widget::{button, column, row, text};
 use iced::{Alignment, Element};
@@ -48,7 +49,7 @@ impl DraftFiles {
             Err(e) => return Err(e.to_string()),
         };
         if bytes.len() > 128 * 1024 {
-            return Err("Invalid attachment draft".into());
+            return Err(tr("Invalid attachment draft").into());
         }
         let files: Vec<Attachment> = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         Attachment::validate_set(&files).map_err(|e| e.to_string())?;
@@ -84,7 +85,7 @@ impl DraftFiles {
             );
         }
         if self.pending > 0 {
-            list = list.push(text("Adding attachment…").size(11));
+            list = list.push(text(tr("Adding attachment…")).size(11));
         }
         list.into()
     }
@@ -101,17 +102,17 @@ pub(super) fn clipboard_image() -> Result<Option<PathBuf>, String> {
     let Ok(mut clipboard) = arboard::Clipboard::new() else { return Ok(None) };
     let Ok(image) = clipboard.get_image() else { return Ok(None) };
     let buffer = image::RgbaImage::from_raw(image.width as u32, image.height as u32, image.bytes.into_owned())
-        .ok_or("The clipboard image is malformed")?;
+        .ok_or(tr("The clipboard image is malformed"))?;
     let mut file = tempfile::Builder::new().prefix("mercury-paste-").suffix(".png").tempfile()
-        .map_err(|error| format!("Could not create the pasted image: {error}"))?;
+        .map_err(|error| crate::tr_format!("Could not create the pasted image: {error}", "无法创建粘贴的图片：{error}", "無法建立貼上的圖片：{error}"))?;
     buffer.write_to(file.as_file_mut(), image::ImageFormat::Png)
-        .map_err(|error| format!("Could not save the pasted image: {error}"))?;
-    let (_, path) = file.keep().map_err(|error| format!("Could not keep the pasted image: {error}"))?;
+        .map_err(|error| crate::tr_format!("Could not save the pasted image: {error}", "无法保存粘贴的图片：{error}", "無法儲存貼上的圖片：{error}"))?;
+    let (_, path) = file.keep().map_err(|error| crate::tr_format!("Could not keep the pasted image: {error}", "无法保留粘贴的图片：{error}", "無法保留貼上的圖片：{error}"))?;
     Ok(Some(path))
 }
 
 pub(super) fn choose() -> Result<Option<PathBuf>, String> {
-    crate::picker::choose("Attach a file",false)
+    crate::picker::choose(tr("Attach a file"),false)
 }
 
 impl super::Mercury {
@@ -130,7 +131,7 @@ impl super::Mercury {
         {
             // A paste's copy is ours to remove: nothing will capture it now.
             if let Action::Pasted(path) = &action { let _ = std::fs::remove_file(path); }
-            self.note("Wait for this chat to finish archiving before adding an attachment.");
+            self.note(tr("Wait for this chat to finish archiving before adding an attachment."));
             return Task::none();
         }
         match action {
@@ -165,7 +166,7 @@ impl super::Mercury {
                     return Task::none();
                 }
                 if self.draft_files.files.len() + self.draft_files.pending >= 8 {
-                    self.error("Attach up to eight files per message");
+                    self.error(tr("Attach up to eight files per message"));
                     return Task::none();
                 }
                 self.draft_files.pending += 1;
@@ -188,7 +189,7 @@ impl super::Mercury {
                 }
                 if self.draft_files.files.len() + self.draft_files.pending >= 8 {
                     let _ = std::fs::remove_file(path);
-                    self.error("Attach up to eight files per message");
+                    self.error(tr("Attach up to eight files per message"));
                     return Task::none();
                 }
                 self.draft_files.pending += 1;
