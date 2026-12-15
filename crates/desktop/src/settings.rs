@@ -771,6 +771,7 @@ fn about(app:&Mercury)->Element<'_,Message>{
         hero,
         column![
             heading(tr("Updates"),"refresh"),updates,
+            heading(tr("Machines"),"cpu"),card(super::machine_versions::view(app)),
             row![heading(tr("Version details"),"info"),Space::new().width(Fill),
                 button(row![icon("copy",13.0,p.muted),text(tr("Copy")).size(12)].spacing(5).align_y(Alignment::Center)).padding([4,8]).style(ui::quiet_button).on_press(Message::Copy(copy))].align_y(Alignment::Center),
             card(details.into()),

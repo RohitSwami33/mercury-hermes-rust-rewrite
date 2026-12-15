@@ -305,6 +305,7 @@ fn folder_paths_normalize_dotdot_and_only_primary_folders_must_exist() {
         .add_folder(&project.id, &aliased, None, false)
         .unwrap();
     let expected = canonical_base.join("missing");
+    assert_eq!(library.resolve_folder_path(&aliased).unwrap(), expected);
     assert!(
         added.folder_list().iter().any(|folder| folder.path == expected),
         "stored folders: {:?}",
