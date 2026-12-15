@@ -420,6 +420,15 @@ impl ProfileSettings {
         })
     }
 
+    /// Apply a checked edit under the profile settings lock: `modify` sees
+    /// the settings re-read inside the lock, so a caller-side revision
+    /// check inside it cannot race a concurrent writer between the check
+    /// and the save. The save (validate, sync, atomic persist) is the
+    /// existing `update_locked` path; a no-change result writes nothing.
+    pub fn transact(root: &Path, modify: impl FnOnce(&Self) -> Result<Self>) -> Result<Self> {
+        Self::update_locked(root, modify)
+    }
+
     fn advance_memory_provider_revision(&mut self) -> Result<()> {
         self.memory_provider_revision = self.memory_provider_revision.checked_add(1)
             .context("Memory provider revision is exhausted")?;
@@ -752,6 +761,25 @@ mod memory_provider_tests {
         assert!(!settings_retained(&requested, &json!([{"model":"first"}])));
         assert!(!settings_retained(&requested, &json!([{"model":"second"}, {"model":"first"}])));
         assert!(!settings_retained(&json!([{"model":"first"}]), &saved));
+    }
+
+    #[test]
+    fn connector_transaction_persists_only_an_accepted_edit_to_current_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let prior = ProfileSettings::update_dotted(root.path(), "clock_tools", json!(false)).unwrap();
+        let saved = ProfileSettings::transact(root.path(), |current| {
+            assert_eq!(current, &prior);
+            Ok(ProfileSettings { mcp_tools: false, ..current.clone() })
+        }).unwrap();
+        assert!(!saved.mcp_tools && !saved.clock_tools);
+        assert_eq!(ProfileSettings::load(root.path()).unwrap(), saved);
+
+        let rejected = ProfileSettings::transact(root.path(), |current| {
+            ensure!(current == &prior, "stale connector revision");
+            Ok(prior.clone())
+        });
+        assert_eq!(rejected.unwrap_err().to_string(), "stale connector revision");
+        assert_eq!(ProfileSettings::load(root.path()).unwrap(), saved);
     }
 
     #[test]

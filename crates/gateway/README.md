@@ -188,6 +188,8 @@ Use `mcp.servers.status` for the saved connector state without network activity.
 
 Use `mcp.servers.oauth.start` with the client's loopback callback URL, open the returned authorization URL, then relay the code and state with `mcp.servers.oauth.callback`. Use `mcp.servers.oauth.poll` to check the result or `mcp.servers.oauth.cancel` to abandon a pending login. The gateway stores the access token as the server's sealed credential after a successful exchange. Pending logins expire after 15 minutes and must be restarted after a gateway restart. Sign in again to replace an expired access token.
 
+The `connectors.catalog` and `connectors.list` rows describe supported tool discovery and policy controls. The private profile client can probe configured HTTP connectors, including admitted plugin servers. Disabled or unsupported connectors report discovery as unavailable. Messaging connectors have no tool list. The profile MCP policy updates the shared MCP switch or the default endpoint filter. Plugin activation remains part of plugin management.
+
 ### Mercury OAuth clients
 
 The selected gateway advertises `mercury_oauth` in `GET /api/status`. Desktop opens a loopback callback and sends `POST /auth/mercury/start` with `redirect_uri`, a random `state`, and the base64url S256 `code_challenge`. Open its `authorization_url` in the system browser and confirm the returned state. Send the returned provider code, matching `state`, `request` from the start response, and `code_verifier` to `POST /auth/mercury/token`. Add `enroll_owner: true` only for local enrollment and authenticate both requests with the existing private local owner credential. Private authenticated status also returns `oauth_owner_enrolled`.

@@ -20,6 +20,11 @@ pub(super) const METHODS: &[&str] = &[
     "config.get",
     "config.set",
     "config.show",
+    "connectors.catalog",
+    "connectors.list",
+    "connectors.policy.get",
+    "connectors.policy.set",
+    "connectors.tools",
     "cron.cancel",
     "cron.manage",
     "cron.recover",
@@ -164,6 +169,7 @@ const PRIVATE: &[&str] = &[
     "free_tier.provision", "free_tier.ack_notice", "free_tier.challenge_result",
     "display.install", "display.lease.acquire", "display.lease.release", "display.start", "display.stop", "display.thumbnail",
     "skill.protect", "skill.review.approve", "skill.review.get", "skill.review.list", "skill.review.reject", "skill.rollback",
+    "connectors.policy.set",
     // Model key verbs change the active provider credential, like
     // `provider.set`: private local client only (the provider-admin
     // gate in `dispatch` still applies on top of this).
@@ -1374,6 +1380,7 @@ fn unlink_profile_assets(dir: &Path, asset: &str) -> Result<usize> {
 
 mod cache_maintenance;
 mod btw;
+mod connectors;
 mod delegation;
 mod dispatch;
 mod mcp;

@@ -347,7 +347,12 @@ impl Mcp {
     }
     /// Server-side tool rows for a probe: raw name, description, schema size.
     pub fn tool_summaries(&self) -> Vec<Value> {
-        self.tools.iter().map(|(exposed, tool)| json!({
+        let safe_specs = self.model_specs();
+        let safe_names: std::collections::BTreeSet<_> = safe_specs.iter()
+            .filter_map(|spec| spec["function"]["name"].as_str())
+            .collect();
+        self.tools.iter().filter(|(exposed, _)| safe_names.contains(exposed.as_str()))
+            .map(|(exposed, tool)| json!({
             "name": tool["name"].as_str().unwrap_or(exposed),
             "description": tool["description"].as_str().unwrap_or("External MCP tool"),
             "schema_chars": serde_json::to_string(&tool["inputSchema"]).ok().map(|schema| schema.len()),
