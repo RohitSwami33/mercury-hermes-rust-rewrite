@@ -944,6 +944,106 @@ async fn delegation_runs_children_and_returns_their_answers() {
     assert_eq!(std::fs::read_dir(dir.path().join("subagents")).unwrap().count(), 2, "each child keeps its own session");
 }
 
+/// A batch comes back inside the share of the parent's context it may use: the short answer is
+/// untouched, the long one keeps a real share with its complete text under the child's session,
+/// and a failed child still reports its id, status and error.
+#[tokio::test]
+async fn a_delegated_batch_is_bounded_to_the_parents_remaining_context() {
+    #[derive(Clone, Default)]
+    struct Fixture { seen: Requests, long: Arc<Mutex<String>> }
+
+    async fn model(State(fixture): State<Fixture>, Json(body): Json<Value>) -> Response {
+        let messages = body["messages"].as_array().unwrap().clone();
+        let prompt = messages.iter().find(|message| message["role"] == "user")
+            .and_then(|message| message["content"].as_str()).unwrap_or_default().to_owned();
+        let child = prompt.starts_with("You are a subagent");
+        fixture.seen.lock().unwrap().push(json!({"child": child, "model": body["model"]}));
+        if !child {
+            if messages.last().unwrap()["role"] == "tool" {
+                return model_reply(json!({"content": "The batch is back."}), "stop");
+            }
+            let arguments = json!({"tasks": [
+                {"goal":"Give the long answer"},
+                {"goal":"Give the short answer"},
+                {"goal":"Fail on purpose"}
+            ]}).to_string();
+            return model_reply(json!({"tool_calls":[{
+                "index":0,"id":"batch","type":"function",
+                "function":{"name":"delegate_task","arguments":arguments}
+            }]}), "tool_calls");
+        }
+        let goal = prompt.split("Goal: ").nth(1).unwrap_or_default().lines().next().unwrap_or_default();
+        if goal.contains("Fail on purpose") {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        if goal.contains("Give the long answer") {
+            return model_reply(json!({"content": fixture.long.lock().unwrap().clone()}), "stop");
+        }
+        model_reply(json!({"content":"Short answer kept whole."}), "stop")
+    }
+
+    // Twice the parent's window in the prompt: the route is nearly full when the batch returns.
+    let long = "見出し: 結果は保存されました。\n".repeat(700);
+    let fixture = Fixture { long: Arc::new(Mutex::new(long.clone())), ..Default::default() };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let app = Router::new()
+        .route("/v1/models", axum::routing::get(|| async { Json(json!({"data":[
+            {"id":"parent-model","context_length":32000}
+        ]})) }))
+        .route("/v1/chat/completions", post(model)).with_state(fixture.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None,
+        base_url, api_key: String::new(), model: "parent-model".into() };
+    let dir = tempdir().unwrap();
+    let mut session = Session::open(dir.path()).unwrap();
+    let prompt = format!("Split this work.\n{}", "A filler line the parent already carries.\n".repeat(2_500));
+    let (tx, _rx) = async_channel::unbounded();
+    tokio::time::timeout(std::time::Duration::from_secs(20),
+        session.turn(config, prompt, tx, CancellationToken::new()))
+        .await.expect("the parent turn finishes").unwrap();
+    assert_eq!(session.history().turns.last().unwrap().status, Status::Complete);
+
+    let turn = session.history().turns.last().unwrap();
+    let result = turn.entries.iter().find_map(|entry| match entry {
+        Entry::Tool { name, result, .. } if name == "delegate_task" => Some(result),
+        _ => None,
+    }).expect("the parent holds the delegation result");
+    assert_eq!(serde_json::from_str::<Value>(result).unwrap().to_string(), *result,
+        "a bounded batch reaches the parent exactly as the delegation wrote it");
+    let payload: Value = serde_json::from_str(result).unwrap();
+    let results = payload["results"].as_array().unwrap();
+    assert_eq!(results.len(), 3);
+    let delegation = payload["delegation_id"].as_str().unwrap();
+    for (index, result) in results.iter().enumerate() {
+        assert_eq!(result["id"], format!("{delegation}-{index}"), "ordering and ids are stable");
+        assert_eq!(result["task_index"], index);
+    }
+    assert_eq!(results[0]["goal"], "Give the long answer");
+    assert_eq!(results[1]["summary"], "Short answer kept whole.", "a short result is returned intact");
+    assert_eq!(results[1]["status"], "completed");
+    let fitted = results[0]["summary"].as_str().unwrap();
+    assert!(fitted.len() <= 2_000, "{} bytes exceeds the floor a full parent can take", fitted.len());
+    assert!(fitted.len() > 1_200, "the long result still keeps a usable share: {}", fitted.len());
+    assert!(fitted.contains("結果"), "the head is cut on a character boundary, not mid-glyph");
+    assert!(fitted.contains("Summary truncated — full text: "));
+    assert_eq!(results[2]["status"], "failed");
+    assert!(results[2]["summary"].as_str().unwrap().contains("500"), "the terminal error stays visible");
+    let saved = dir.path().join("subagents").join(results[0]["id"].as_str().unwrap()).join("summary.md");
+    assert_eq!(std::fs::read_to_string(&saved).unwrap(), long,
+        "the complete answer is kept under the child's session");
+    let named = fitted.split("full text: ").nth(1).and_then(|rest| rest.split(']').next())
+        .expect("the footer names the complete text");
+    let named = named.strip_suffix(" (under the profile directory)").unwrap_or(named);
+    let named = if std::path::Path::new(named).is_absolute() {
+        std::path::PathBuf::from(named)
+    } else {
+        dir.path().join(named)
+    };
+    assert_eq!(named, saved, "the footer names where it is");
+    assert!(result.len() < 50_000);
+}
+
 #[tokio::test]
 async fn background_delegation_uses_its_role_route_recovers_results_and_cancels_only_one_child() {
     #[derive(Clone, Default)]
