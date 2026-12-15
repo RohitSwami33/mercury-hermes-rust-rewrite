@@ -1073,9 +1073,11 @@ fn member_session_effect(method: &str, params: &Value) -> bool {
         | "plugins.memory.archive_search"
         | "prompt.submit"
         | "prompt.background"
+        | "prompt.btw"
         | "prompt.cancel"
         | "prompt.resolve_unknown"
         | "prompt.resume_parked"
+        | "prompt.resume_queue"
         | "session.interrupt"
         | "approval.pending"
         | "approval.received"
@@ -1084,6 +1086,7 @@ fn member_session_effect(method: &str, params: &Value) -> bool {
         | "session.archive"
         | "catalog.session.set"
         | "catalog.session.move"
+        | "session.undo"
         | "catalog.session.delete"
         | "session.delete" => true,
         "session.title" => true,
@@ -1107,7 +1110,7 @@ mod tests {
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 193);
+        assert_eq!(methods.len(), 203);
         assert!(!member_profile_read("profiles.configure"));
         assert!(member_profile_read("spawn_tree.list"));
         assert!(member_profile_read("spawn_tree.load"));
@@ -1117,6 +1120,9 @@ mod tests {
         assert!(!member_profile_read("profiles.create"));
         assert_eq!(actions::classify("reload.env", &json!({})).unwrap(), actions::Operation { target: Target::Profile, actions: &["reload_env"] });
         assert_eq!(actions::classify("session.context.refresh", &json!({})).unwrap().target, Target::UnscopedProfile);
+        // `request.answer` settles prompts by bare id across sessions, so it
+        // has no session scope to authorize: members stay refused.
+        assert_eq!(actions::classify("request.answer", &json!({})).unwrap().target, Target::UnscopedProfile);
         for method in methods {
             let params = match method {
                 "session.mutate" => json!({"operation":"rename"}),
