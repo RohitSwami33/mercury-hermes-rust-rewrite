@@ -35,6 +35,12 @@ impl TurnCompaction {
         self == Self::Local && size > budget
     }
 
+    /// A first request planned for replay must refit if the checkpoint
+    /// disappears. The retry already carries the readable transcript.
+    pub(super) fn requires_checkpoint(self, retried: bool) -> bool {
+        self == Self::Replay && !retried
+    }
+
     /// A retry may use a different route. An opt-out may arrive between
     /// preparing the round and sending it. Both need the readable transcript.
     pub(super) fn for_request(self, provider: &mut Provider, enabled: bool, retried: bool) -> Self {
