@@ -315,7 +315,8 @@ impl DelegationControls {
                     // the wakeup is registered on the current one.
                     continue;
                 }
-                if cancel.is_cancelled() || state.paused.0.load(Ordering::SeqCst) {
+                let blocked = || cancel.is_cancelled() || pause_handle.0.load(Ordering::SeqCst);
+                if blocked() {
                     return Ok(false);
                 }
                 let running = state
@@ -338,7 +339,9 @@ impl DelegationControls {
                     // cancellation may likewise land while the file
                     // was written. No await sits between this
                     // recheck and the insert below.
-                    if cancel.is_cancelled() || state.paused.0.load(Ordering::SeqCst) {
+                    if blocked() {
+                        // The child never started. Keep disk in sync with the queued row.
+                        persist(&self.0.path, &state.records)?;
                         return Ok(false);
                     }
                     *progress = started;
@@ -478,6 +481,8 @@ async fn steering_reaches_only_a_running_child_in_this_ledger() {
     .unwrap()
     .unwrap());
     let (tx, rx) = async_channel::bounded(4);
+    assert!(!controls.accepting_steer("running"));
+    assert!(!controls.steer("running", "not ready".into()));
     controls.register_steer_sender("running", tx.clone());
     controls.register_steer_sender("queued", tx);
     assert!(controls.accepting_steer("running"));
@@ -490,6 +495,9 @@ async fn steering_reaches_only_a_running_child_in_this_ledger() {
     // Queued, unknown, and non-task ids deliver nothing anywhere.
     assert!(!controls.steer("queued", "too early".into()));
     assert!(!controls.steer("missing", "nobody".into()));
+    controls.unregister_steer_sender("running");
+    assert!(!controls.accepting_steer("running"));
+    assert!(!controls.steer("running", "closed".into()));
     assert!(rx.try_recv().is_err());
     running.status = "completed".into();
     controls.finish(running).unwrap();
@@ -597,6 +605,10 @@ async fn paused_spawning_is_refused_while_a_running_child_is_unaffected() {
     // Unpausing admits the queued child again.
     assert!(!controls.set_paused(false));
     assert!(!controls.is_paused());
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    assert!(!controls.start(&mut queued, 2, &cancelled).await.unwrap());
+    assert_eq!(queued.status, "queued");
     assert!(tokio::time::timeout(
         std::time::Duration::from_secs(3),
         controls.start(&mut queued, 2, &tokens[1])
