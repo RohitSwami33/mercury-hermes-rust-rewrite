@@ -1435,7 +1435,9 @@ mod tests {
         assert!(unlink_store(root).is_err());
         let failure = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
         assert!(optional_file_result::<()>(Err(failure)).is_err());
-        assert!(reject_link(&root.join("invalid\0path")).is_err());
+        let invalid = root.join("invalid\0path");
+        assert!(reject_link(&invalid).is_err());
+        assert!(check_missing_store_root(&invalid).is_err());
     }
 
     #[test]
