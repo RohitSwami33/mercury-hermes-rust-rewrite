@@ -1,10 +1,16 @@
-# WeCom stock plugin implementation spec
+# WeCom protocol reference
 
-Bundle WeCom as one Rust stock plugin with two adapter registrations. `wecom` serves WeCom AI Bots over WebSocket. `wecom_callback` serves self-built enterprise apps through encrypted HTTP callbacks. Start after DingTalk and the shared contract pass their gates. Qualify both modes separately before Weixin starts. Each has its own setup, identity, lease, policies, delivery limits and acceptance. [Shared gateway contract](ADAPTER_CONTRACT.md#shared-requirements-for-stock-plugins) · [DingTalk spec](DINGTALK_ADAPTER_SPEC.md) · [Hermes WeCom manifest](https://github.com/NousResearch/hermes-agent/blob/v0.23.4/plugins/platforms/wecom/plugin.yaml) · [Next adapter, Weixin](WEIXIN_ADAPTER_SPEC.md)
+**Unsupported Labs integration.** [#321](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/321) supersedes this bundled adapter proposal. Keep WeCom inactive and retain only nonsecret settings for review. See [migration rules](ADAPTER_CONTRACT.md#package-migration-and-labs).
+
+## Superseded transport design
+
+The design and acceptance tests below are historical. They do not describe a registered Mercury transport or block the [adapter sequence](../../BACKEND_PARITY_PLAN.md#messaging-implementation-order).
+
+The original proposal would bundle WeCom as one Rust stock plugin with two adapter registrations. `wecom` serves WeCom AI Bots over WebSocket. `wecom_callback` serves self-built enterprise apps through encrypted HTTP callbacks. Each has its own setup, identity, lease, policies, delivery limits and acceptance. [Shared gateway contract](ADAPTER_CONTRACT.md#shared-requirements-for-stock-plugins) · [Hermes WeCom manifest](https://github.com/NousResearch/hermes-agent/blob/v0.23.4/plugins/platforms/wecom/plugin.yaml)
 
 ## Registration and ownership
 
-Put the factories and wire clients in `mercury_gateway::messaging::wecom`, using separate modules for AI Bot and Callback. Keep transport-specific encryption, protocol requests and rendering inside them. Reuse the profile owner's credential storage, leases, durable intake, session policy, command authority, attachments and outbox. Settings and health identify the mode and verified bot or application unambiguously. Verify same-account rotation before preserving a live route. Exposure on one mode grants no permission in the other. [Mercury adapter types](src/messaging/types.rs)
+The proposal placed the factories and wire clients in a gateway module, using separate modules for AI Bot and Callback. Keep transport-specific encryption, protocol requests and rendering inside them. Reuse the profile owner's credential storage, leases, durable intake, session policy, command authority, attachments and outbox. Settings and health identify the mode and verified bot or application unambiguously. Verify same-account rotation before preserving a live route. Exposure on one mode grants no permission in the other. [Mercury adapter types](src/messaging/types.rs)
 
 ## AI Bot WebSocket
 
@@ -24,11 +30,11 @@ Put the factories and wire clients in `mercury_gateway::messaging::wecom`, using
 
 **App delivery.** Obtain and refresh an access token under the selected corporate app binding, then use WeCom `message/send` for final replies and approved proactive output. Split at the qualified text limit of 2,048 UTF-8 bytes without breaking characters. Check application errors and invalid recipients alongside HTTP status. Retain the original sender route as the destination and use the native outbox across restarts. Record exact returned effect evidence where available. A lost send with no exact proof remains uncertain. The reference Callback adapter accepts and sends text. Do not advertise bot-mode groups, streams, typing or media based on the generic WeCom presentation hint. [Hermes Callback limitations](https://github.com/NousResearch/hermes-agent/blob/v0.23.4/website/docs/user-guide/messaging/wecom-callback.md#limitations) · [Hermes Callback send path](https://github.com/NousResearch/hermes-agent/blob/v0.23.4/plugins/platforms/wecom/callback_adapter.py#L190)
 
-## Implementation and acceptance
+## Historical acceptance tests
 
 | Step | Prerequisite | Evidence |
 | --- | --- | --- |
-| AI Bot transport | DingTalk live acceptance and expanded shared gate | Verified leased WebSocket connection, intake, DM and group policy, native stream and media outbox. |
+| AI Bot transport | Shared contract (historical) | Verified leased WebSocket connection, intake, DM and group policy, native stream and media outbox. |
 | AI Bot live acceptance | AI Bot transport suite | Real private and group chats, quoted media, long turn, stream recovery and scheduled delivery. |
 | Callback transport | AI Bot live acceptance | Signed and encrypted challenge and event fixtures, durable retries, corporate/app isolation and text delivery. |
 | Callback live acceptance | Callback transport and shared conformance | Current self-built app setups prove authorized sidebar DMs, delivered replies, proactive output and isolated restart. |

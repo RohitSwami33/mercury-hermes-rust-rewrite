@@ -1397,11 +1397,11 @@ impl Shared {
         let session = self.attached(params, peer).await?;
         let _foreground = self.skill_foreground();
         let mut engine = session.engine.try_lock().map_err(|_| RpcError::new(4001, "session_busy", "Wait for the current response"))?;
-        let (revision, generation) = {
+        let (revision, generation, route) = {
             let view = lock(&session.view);
             view.authority.route.require_unhosted_maintenance()?;
             require_idle_context(&view)?;
-            (view.revision, view.generation)
+            (view.revision, view.generation, view.authority.route.clone())
         };
         let config = lock(&session.config).clone();
         let before = engine.history().turns.len();
@@ -1409,23 +1409,32 @@ impl Shared {
         // Compaction runs on the chat's own provider route and `x-opencode-session`, not a
         // generic Chat Completions fallback with a new identity. Only the route travels:
         // temperature and output limits stay the summarizer's own.
-        let mut options = mercury_engine::models::GenerationOptions::default();
-        {
+        let current_route = || {
             let settings = lock(&session.settings);
-            options.provider_group.clone_from(&settings.generation_options.provider_group);
-            options.fill_native_route(&settings.generation_options.native_route());
-        }
+            let options = &settings.generation_options;
+            (options.provider_group.clone(), options.native_route())
+        };
+        let selected = current_route();
+        let mut options = mercury_engine::models::GenerationOptions::default();
+        options.provider_group.clone_from(&selected.0);
+        options.fill_native_route(&selected.1);
         options.session_id = engine.opencode_session_id();
-        let changed = mercury_engine::compress_history_with_options(
-            &mut history, config, self.library.root(), &session.dir, options,
+        let changed = mercury_engine::compress_history_with_plugin(
+            &mut history, config.clone(), self.library.root(), &session.dir, options, self.optimization_plugin,
         ).await.map_err(RpcError::internal)?;
         if changed {
             let _catalog_order = self.catalog_edits.lock().await;
             let _admissions = lock(&self.admissions);
             let refresh_prompt = peer.local_native && !lock(&session.summary).archived;
+            let same_config = *lock(&session.config) == config && current_route() == selected;
             let mut view = lock(&session.view);
-            require_idle_context(&view)?;
-            if view.revision != revision || view.generation != generation || view.history.turns != history.turns {
+            view.authority.route.require_unhosted_maintenance()?;
+            // The engine lock prevents an admitted worker from writing a new turn.
+            // Preserve the latest receipts when the only new work is waiting on us.
+            let waiting = archived_tools::waiting_for_engine(&view, generation, before);
+            if !same_config || view.authority.route != route || &view.history != engine.history()
+                || ((view.revision != revision || view.generation != generation) && !waiting)
+            {
                 return Err(RpcError::fenced("session_busy", "The conversation changed while it was being summarized", &view));
             }
             if refresh_prompt {
@@ -1526,6 +1535,7 @@ impl Shared {
             script: optional_string(params, "script")?.unwrap_or_default().to_owned(),
             no_agent: flag("no_agent")?.unwrap_or(false),
             monitor: optional_string(params, "monitor")?.unwrap_or_default().to_owned(),
+            required_skills: Vec::new(),
         };
         let store = self.scheduler.clone();
         let job = blocking(move || store.create(draft, chrono::Utc::now())).await?;
@@ -1703,6 +1713,9 @@ impl Shared {
     async fn manage_cron(self: &Arc<Self>, params: &Value) -> RpcResult {
         let store = self.scheduler.clone();
         let action = optional_string(params, "action")?.unwrap_or("list").to_owned();
+        if matches!(action.as_str(), "arm" | "fire") {
+            return self.external_routine(params, action == "arm").await;
+        }
         let name = optional_string(params, "name")?.map(str::to_owned);
         let disabled = params["include_disabled"].as_bool().unwrap_or(true);
         let deliver = optional_string(params, "deliver")?.unwrap_or("local");

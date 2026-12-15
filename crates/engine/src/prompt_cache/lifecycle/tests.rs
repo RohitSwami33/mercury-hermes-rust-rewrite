@@ -130,6 +130,18 @@ async fn a_metered_refresh_needs_a_warm_matching_route_and_positive_savings() {
     let saved = 4000.0 * (3.75 - 0.3) / 1e6 - cost;
     assert!((estimate["estimated_keep_alive_usd"].as_f64().unwrap() - cost).abs() < 1e-12);
     assert!((estimate["estimated_savings_usd"].as_f64().unwrap() - saved).abs() < 1e-12);
+    // Revoke the paid operation while an initially eligible refresh is being prepared.
+    let checked = std::cell::Cell::new(false);
+    let revoked = session.keep_alive_at(config.clone(), options.clone(), || {
+        if checked.replace(true) {
+            configure(dir.path(), &base, 0.3, false);
+        }
+        near
+    }).await.unwrap();
+    assert_eq!(revoked["sent"], false);
+    assert_eq!(revoked["state"], "disabled");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    configure(dir.path(), &base, 0.3, true);
     let sent = call(&mut session, &config, near).await;
     assert_eq!(sent["sent"], true);
     assert_eq!(sent["usage"]["cache_read"], 4000);

@@ -203,7 +203,15 @@ fn saved_native_options(config: &Config, profile: Option<&Path>) -> crate::model
 /// different `x-opencode-session` just because it runs outside a turn.
 pub async fn compress_history_with_options(
     history: &mut History, config: Config, profile: &Path, session: &Path,
-    mut options: crate::models::GenerationOptions,
+    options: crate::models::GenerationOptions,
+) -> Result<bool> {
+    compress_history_with_plugin(history, config, profile, session, options, None).await
+}
+
+/// Allow the owning gateway to supply its optional summary policy for manual compression.
+pub async fn compress_history_with_plugin(
+    history: &mut History, config: Config, profile: &Path, session: &Path,
+    mut options: crate::models::GenerationOptions, plugin: Option<crate::prompt_cache::OptimizationPlugin>,
 ) -> Result<bool> {
     let settings = crate::settings::ProfileSettings::load(profile)?;
     let Some(latest) = history.turns.len().checked_sub(1) else { return Ok(false) };
@@ -217,7 +225,7 @@ pub async fn compress_history_with_options(
     let route = utility_route(config, options);
     let provider = open_utility_route(route).await?;
     let budget = turn_tokens(&history.turns[latest]).max(1_000);
-    compress(history, latest, &provider, budget, settings.redact_secrets, session).await
+    compress(history, latest, &provider, budget, settings.redact_secrets, session, plugin).await
 }
 
 /// The provider, group and session a utility call inherits from the chat.
@@ -389,8 +397,11 @@ fn fold_through(history: &History, running: usize, keep: usize) -> usize {
 }
 
 /// Summarize older turns so the next request is smaller. Returns whether anything changed.
-pub(crate) async fn compress(history: &mut History, running: usize, provider: &Provider, budget: usize, redact: bool, session: &Path) -> Result<bool> {
-    if prepared::reuse(history,running,provider,budget,redact,session) {
+pub(crate) async fn compress(
+    history: &mut History, running: usize, provider: &Provider, budget: usize, redact: bool,
+    session: &Path, plugin: Option<crate::prompt_cache::OptimizationPlugin>,
+) -> Result<bool> {
+    if plugin.is_some() && prepared::reuse(history, running, provider, budget, redact, session) {
         return Ok(true);
     }
     let previous = history.active_summary().cloned();
@@ -613,7 +624,7 @@ mod tests {
             history.turns.push(turn(&format!("question {n} {}", "x".repeat(4_000)), "answer"));
         }
         history.turns.push(Turn { status: Status::Running, entries: vec![], ..turn("now", "") });
-        assert!(compress(&mut history, 6, &provider, 8_000, false, Path::new(".")).await.unwrap());
+        assert!(compress(&mut history, 6, &provider, 8_000, false, Path::new("."), None).await.unwrap());
         assert_eq!(history.turns.len(), 7);
         let summary = history.active_summary().unwrap().clone();
         assert!(summary.through >= 3 && summary.through < 6, "{}", summary.through);
@@ -623,7 +634,7 @@ mod tests {
         assert!(text.contains("They chose port 8443.") && !text.contains("question 0") && text.contains("now"));
         // Nothing more to fold, so the cached prefix stays the same.
         let calls = seen.lock().unwrap().len();
-        assert!(!compress(&mut history, 6, &provider, 8_000, false, Path::new(".")).await.unwrap());
+        assert!(!compress(&mut history, 6, &provider, 8_000, false, Path::new("."), None).await.unwrap());
         assert_eq!(seen.lock().unwrap().len(), calls);
         // A chat rewound to before the summary's end uses its real turns again.
         history.rewind(1);
@@ -645,7 +656,7 @@ mod tests {
         long.entries.push(Entry::Assistant { continuation: None, text: "FINAL: ship on port 9000".into(), calls: vec![] });
         history.turns.push(long);
         history.turns.push(Turn { status: Status::Running, entries: vec![], ..turn("now", "") });
-        assert!(compress(&mut history, 1, &provider, 2_000, false, Path::new(".")).await.unwrap());
+        assert!(compress(&mut history, 1, &provider, 2_000, false, Path::new("."), None).await.unwrap());
         let asked: String = seen.lock().unwrap().iter().map(|body| body["messages"][1]["content"].as_str().unwrap().to_owned()).collect();
         assert!(asked.contains("use the final revision"));
         assert!(asked.contains("FINAL: ship on port 9000"), "the end of the turn was summarized");
@@ -658,7 +669,7 @@ mod tests {
         let mut history = History::default();
         history.turns.push(turn(&format!("remember the red door {}", "x".repeat(9_000)), "noted"));
         history.turns.push(Turn { status: Status::Running, entries: vec![], ..turn("now", "") });
-        assert!(compress(&mut history, 1, &provider, 2_000, false, Path::new(".")).await.unwrap());
+        assert!(compress(&mut history, 1, &provider, 2_000, false, Path::new("."), None).await.unwrap());
         assert!(history.active_summary().unwrap().text.contains("remember the red door"));
     }
 

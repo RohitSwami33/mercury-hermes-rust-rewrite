@@ -2,6 +2,7 @@
 //! app/chat/sidebar/simplified-global-nav.tsx): a global rail on the canvas, one rounded workspace
 //! card on the artwork holding the agent sidebar and the stage, a developer rail on the other side,
 //! and the status bar on the canvas under the card. Geometry is the Electron app's at 1rem = 16px.
+use crate::i18n::tr;
 use super::*;
 /// The row for the agent this sidebar is on carries the marker, and no other row does.
 fn is_selected_agent(profile: &str, agent: &str) -> bool { profile == agent }
@@ -573,7 +574,7 @@ fn sign_in_square<'a>() -> Element<'a, Message> {
             background: Some(if matches!(status, button::Status::Hovered | button::Status::Pressed) { crate::appearance::srgb_mix(brand, Color::WHITE, 0.12) } else { brand }.into()),
             text_color: Color::WHITE, border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default()
         });
-    tooltip(face, text("Sign in").size(11), tooltip::Position::Right).gap(RAIL_LABEL_GAP).into()
+    tooltip(face, text(tr("Sign in")).size(11), tooltip::Position::Right).gap(RAIL_LABEL_GAP).into()
 }
 
 impl Mercury {
@@ -656,13 +657,13 @@ impl Mercury {
         let chats = matches!(self.screen, Screen::Chat | Screen::Files | Screen::Git | Screen::Terminal);
         let mut top = column![].spacing(RAIL_GAP).align_x(Alignment::Center);
         for (glyph, label, screen, selected) in [
-            ("comment-discussion", "Chats", Screen::Chat, chats),
-            ("robot", "Agents", Screen::Profiles, matches!(self.screen, Screen::Profiles | Screen::Agents)),
-            ("organization", "Connections", Screen::Messaging, matches!(self.screen, Screen::Messaging | Screen::Webhooks)),
-            ("symbol-misc", "Capabilities", Screen::Tools, self.screen == Screen::Tools),
-            ("files", "Library", Screen::Artifacts, self.screen == Screen::Artifacts),
-            ("clock", "Routines", Screen::Cron, self.screen == Screen::Cron),
-            ("ruby", "Star map", Screen::Starmap, self.screen == Screen::Starmap),
+            ("comment-discussion", tr("Chats"), Screen::Chat, chats),
+            ("robot", tr("Agents"), Screen::Profiles, matches!(self.screen, Screen::Profiles | Screen::Agents)),
+            ("organization", tr("Connections"), Screen::Messaging, matches!(self.screen, Screen::Messaging | Screen::Webhooks)),
+            ("symbol-misc", tr("Capabilities"), Screen::Tools, self.screen == Screen::Tools),
+            ("files", tr("Library"), Screen::Artifacts, self.screen == Screen::Artifacts),
+            ("clock", tr("Routines"), Screen::Cron, self.screen == Screen::Cron),
+            ("ruby", tr("Star map"), Screen::Starmap, self.screen == Screen::Starmap),
         ] {
             let message = if screen == Screen::Chat && chats { Message::ToggleSidebar } else { Message::Navigate(screen) };
             top = top.push(chrome_button(glyph, label, Some(message), selected, dark, RAIL_BUTTON));
@@ -670,17 +671,17 @@ impl Mercury {
         // A plugin page adds its own destination after the core ones.
         for page in self.capabilities.plugin_pages() {
             let selected = self.screen == Screen::PluginPage && self.plugin_page.as_ref().is_some_and(|(id, _)| id == &page.id);
-            top = top.push(chrome_button("extensions", "Plugin page", Some(Message::OpenPluginPage(page.clone())), selected, dark, RAIL_BUTTON));
+            top = top.push(chrome_button("extensions", tr("Plugin page"), Some(Message::OpenPluginPage(page.clone())), selected, dark, RAIL_BUTTON));
         }
         // The bell opens the notifications tray (tray.rs); its dot is unseen news.
-        let bell = super::tray::bell(self, chrome_button("bell", "Notifications", Some(Message::Tray(super::tray::Action::Toggle)), self.tray.open, dark, RAIL_BUTTON));
+        let bell = super::tray::bell(self, chrome_button("bell", tr("Notifications"), Some(Message::Tray(super::tray::Action::Toggle)), self.tray.open, dark, RAIL_BUTTON));
         let mut foot = column![].spacing(RAIL_GAP).align_x(Alignment::Center);
         // The free tier's standing Sign in: the rail's brand-filled account square.
         if self.free_tier.sign_in_open() { foot = foot.push(sign_in_square()); }
         let foot = foot.push(column![
             bell,
-            chrome_button("graph-line", "Usage", Some(Message::SettingsView(settings::View::Billing)), false, dark, RAIL_BUTTON),
-            chrome_button("settings-gear", "Settings", Some(Message::Navigate(Screen::Provider)), matches!(self.screen, Screen::Provider | Screen::Import), dark, RAIL_BUTTON),
+            chrome_button("graph-line", tr("Usage"), Some(Message::SettingsView(settings::View::Billing)), false, dark, RAIL_BUTTON),
+            chrome_button("settings-gear", tr("Settings"), Some(Message::Navigate(Screen::Provider)), matches!(self.screen, Screen::Provider | Screen::Import), dark, RAIL_BUTTON),
         ].spacing(RAIL_GAP).align_x(Alignment::Center));
         let column = column![
             window_frame::drag_area(container(Space::new().width(Fill).height(RAIL_TOP))),
@@ -698,11 +699,11 @@ impl Mercury {
         };
         let rail = column![
             Space::new().height(DEV_RAIL_TOP),
-            pane("folder", "Files", Screen::Files, RightPane::Files),
-            pane("terminal", "Terminal", Screen::Terminal, RightPane::Terminal),
-            pane("arrow-both", "Review changes", Screen::Git, RightPane::Review),
-            rail_button("globe", "Library", Some(Message::Navigate(Screen::Artifacts)), false, dark, 30.0, tooltip::Position::Left),
-            rail_button("library", "Agents", Some(Message::Navigate(Screen::Agents)), self.screen == Screen::Agents, dark, 30.0, tooltip::Position::Left),
+            pane("folder", tr("Files"), Screen::Files, RightPane::Files),
+            pane("terminal", tr("Terminal"), Screen::Terminal, RightPane::Terminal),
+            pane("arrow-both", tr("Review changes"), Screen::Git, RightPane::Review),
+            rail_button("globe", tr("Library"), Some(Message::Navigate(Screen::Artifacts)), false, dark, 30.0, tooltip::Position::Left),
+            rail_button("library", tr("Agents"), Some(Message::Navigate(Screen::Agents)), self.screen == Screen::Agents, dark, 30.0, tooltip::Position::Left),
         ].spacing(10).align_x(Alignment::Center);
         window_frame::drag_area(container(rail).width(DEV_RAIL).height(Fill).center_x(DEV_RAIL))
     }
@@ -726,7 +727,7 @@ impl Mercury {
             iced::widget::image(ui::static_image(include_bytes!("../../../assets/icon.png").as_slice()))
                 .width(32).height(32),
             text("Mercury").size(30).font(appearance::DISPLAY_FONT).line_height(1.2).width(Fill),
-            head_button("search", "Search chats", Message::ToggleChatSearch),
+            head_button("search", tr("Search chats"), Message::ToggleChatSearch),
         ].spacing(10).align_y(Alignment::Center);
 
         let stock = self.connections.config.mode == connections::Mode::Cloud
@@ -736,7 +737,7 @@ impl Mercury {
         // --portal-sidebar-action-key: a step above the action's own fill, so the caps read as keys.
         let keycap = |label: &'static str| container(text(label).size(11).color(muted)).width(20).height(20).center_x(20).center_y(20)
             .style(move |_| panel(roles::ink(dark, 0.10), 3.0, None));
-        let mut new_chat = button(container(row![icon("comment", 16, p.foreground), text("New session").size(14).font(medium()), Space::new().width(Fill), keycap("⌘"), keycap("N")]
+        let mut new_chat = button(container(row![icon("comment", 16, p.foreground), text(tr("New session")).size(14).font(medium()), Space::new().width(Fill), keycap("⌘"), keycap("N")]
             .spacing(10).align_y(Alignment::Center)).center_y(Fill)).height(44).padding([0, 12]).width(Fill).style(move |_, status| button::Style {
                 background: Some(roles::ink(dark, if matches!(status, button::Status::Hovered) { 0.07 } else { 0.05 }).into()), text_color: p.foreground,
                 border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() });
@@ -746,25 +747,25 @@ impl Mercury {
         let agents = self.profiles.agents();
         let count = if stock { self.connections.stock_profiles.len() } else { agents.len().max(1) };
         let agents_head = row![
-            button(row![text("Agents").size(14).color(muted), icon("chevron-down", 11, muted)].spacing(6).align_y(Alignment::Center)).padding(0).style(button::text)
+            button(row![text(tr("Agents")).size(14).color(muted), icon("chevron-down", 11, muted)].spacing(6).align_y(Alignment::Center)).padding(0).style(button::text)
                 .on_press_maybe(manage_agents.clone()),
             Space::new().width(Fill),
             tooltip(button(icon("ellipsis", 15, muted)).padding(3).style(quiet_button).on_press_maybe(manage_agents.clone()),
-                text(if stock { format!("Switch agent ({count})") } else { format!("Manage agents ({count})") }).size(11), tooltip::Position::Bottom),
+                text(if stock { crate::tr_format!("Switch agent ({count})", "切换智能体 ({count})", "切換代理程式 ({count})") } else { crate::tr_format!("Manage agents ({count})", "管理智能体 ({count})", "管理代理程式 ({count})") }).size(11), tooltip::Position::Bottom),
         ].spacing(8).align_y(Alignment::Center).padding([0, 8]);
 
         let connected = if stock { self.chat.connected() } else { self.library.is_some() && self.chat.ready };
         let machine_head = row![
             container(Space::new().width(5).height(5)).style(move |_| panel(if connected { roles::online(dark) } else { quiet }, 3.0, None)),
-            text(if self.connections.config.mode == connections::Mode::Local { "This device" } else { "Remote machine" }).size(14).font(medium()),
+            text(if self.connections.config.mode == connections::Mode::Local { tr("This device") } else { tr("Remote machine") }).size(14).font(medium()),
             Space::new().width(Fill),
-            text(caption(if connected { "Connected" } else { "Offline" })).size(11).font(mono()).color(if connected { roles::online(dark) } else { quiet }),
+            text(caption(if connected { tr("Connected") } else { tr("Offline") })).size(11).font(mono()).color(if connected { roles::online(dark) } else { quiet }),
             button(icon("add", 14, muted)).padding(3).style(quiet_button).on_press(Message::SettingsView(settings::View::Gateways)),
         ].spacing(10).align_y(Alignment::Center).padding([0, 10]).height(44);
         // Search filters every list below it, so it sits above Pinned.
         let mut lists = column![].spacing(0);
         if self.chat_search {
-            lists = lists.push(container(row![icon("search", 13, muted), text_input("Search chats…", &self.search).id("mercury-session-search").on_input(Message::Search).size(13).padding([6, 0])
+            lists = lists.push(container(row![icon("search", 13, muted), text_input(tr("Search chats…"), &self.search).id("mercury-session-search").on_input(Message::Search).size(13).padding([6, 0])
                 .style(move |theme, status| { let mut s = iced::widget::text_input::default(theme, status); s.background = Color::TRANSPARENT.into(); s.border = Border::default(); s })]
                 .spacing(8).align_y(Alignment::Center)).padding([2, 12]));
         }
@@ -791,7 +792,7 @@ impl Mercury {
         let searching = !self.search.trim().is_empty();
         if visible.iter().any(|s| s.pinned) {
             let open = searching || !self.pinned_collapsed;
-            lists = lists.push(container(button(row![text("Pinned").size(14).color(muted), icon(if open { "chevron-down" } else { "chevron-right" }, 11, muted)]
+            lists = lists.push(container(button(row![text(tr("Pinned")).size(14).color(muted), icon(if open { "chevron-down" } else { "chevron-right" }, 11, muted)]
                 .spacing(6).align_y(Alignment::Center)).padding(0).style(button::text).on_press(Message::TogglePinnedSection)).padding([4, 8]));
             if open {
                 let mut pinned = column![].spacing(0);
@@ -807,7 +808,7 @@ impl Mercury {
             for profile in &self.connections.stock_profiles {
                 let selected = is_selected_agent(&profile.name, &agent);
                 let name = profile.name.clone();
-                let detail = profile.model.clone().unwrap_or_else(|| "default model".into());
+                let detail = profile.model.clone().unwrap_or_else(|| tr("default model").into());
                 menu = menu.push(button(row![
                     container(if selected { icon("circle-filled", 7, muted) } else { text("").size(7) }).width(14).center_x(14),
                     column![text(profile.name.clone()).size(12), text(detail).size(10).color(quiet)].spacing(1)
@@ -821,7 +822,7 @@ impl Mercury {
 
         let mut chats = column![self.portal_chat_list(visible.iter().copied().filter(|s| !s.pinned).collect(), now, &self.search)].spacing(0);
         if visible.is_empty() {
-            chats = chats.push(container(text(if self.search.is_empty() { "No chats yet" } else { "No chats match this search" }).size(13).color(quiet)).padding([10, 14]));
+            chats = chats.push(container(text(if self.search.is_empty() { tr("No chats yet") } else { tr("No chats match this search") }).size(13).color(quiet)).padding([10, 14]));
         }
         if self.search.trim().is_empty() && !self.scheduled.jobs().is_empty() { chats = chats.push(self.cron_section()); }
 
@@ -832,7 +833,11 @@ impl Mercury {
             _ => true,
         };
         if show_selected {
-            machine = machine.push(self.agent_card(&agent, &format!("{current_chats} chat{}", if current_chats == 1 { "" } else { "s" }), true, Some(Message::ToggleAgentChats(agent.clone()))));
+            machine = machine.push(self.agent_card(&agent, &match crate::i18n::language() {
+                crate::i18n::Language::English => format!("{current_chats} chat{}", if current_chats == 1 { "" } else { "s" }),
+                crate::i18n::Language::Simplified => format!("{current_chats} 个聊天"),
+                crate::i18n::Language::Traditional => format!("{current_chats} 則聊天"),
+            }, true, Some(Message::ToggleAgentChats(agent.clone()))));
             // The open agent's chats nest under its card; its card folds them away. A fold belongs to
             // the agent it was made on, so switching agents shows the new agent's chats.
             if searching || !self.agent_folded(&agent) { machine = machine.push(container(chats).padding([0, 2])); }
@@ -850,7 +855,7 @@ impl Mercury {
             }
         } else {
             for other in agents.iter().filter(|a| a.name != agent) {
-                let detail = if other.is_bot { "Bot".to_owned() } else if other.model.is_empty() { format!("{} chats", other.sessions) } else { other.model.clone() };
+                let detail = if other.is_bot { tr("Bot").to_owned() } else if other.model.is_empty() { crate::tr_format!("{} chats", "{} 个聊天", "{} 則聊天", other.sessions) } else { other.model.clone() };
                 machine = machine.push(self.agent_card(&other.name, &detail, false, Some(Message::Profile(profiles::Action::Open(other.name.clone())))));
             }
         }
@@ -860,7 +865,12 @@ impl Mercury {
             container(head).padding(Padding { top: 30.0, right: 18.0, bottom: 26.0, left: 28.0 }),
             container(actions).padding([0, 18]),
             Space::new().height(18),
-            scrollable(column![lists, machine].spacing(0).padding([0, 14])).height(Fill),
+            scrollable({
+                let mut content = column![].spacing(0).padding([0, 14]);
+                if self.has_other_machines() { content = content.push(self.machine_toggle()); }
+                if self.show_machine_chats() { content.push(self.machine_chats()) }
+                else { content.push(lists).push(machine) }
+            }).height(Fill),
         ];
         container(body).width(SIDEBAR).height(Fill).style(move |_| container::Style {
             background: Some(roles::sidebar(dark).into()), border: Border { radius: corners(true, false), ..Default::default() }, ..Default::default()
@@ -987,7 +997,7 @@ impl Mercury {
         let dot: Element<'_, Message> = if summary.pinned && !self.chat.is_remote() {
             tooltip(mouse_area(icon("pinned", 11, if dragging { shell_art::accent().ink(dark) } else { roles::ink(dark, 0.6) }))
                 .on_press(Message::PinDrag(PinDrag::Start(summary.id.clone()))).interaction(iced::mouse::Interaction::Grab),
-                text("Drag to reorder").size(11), tooltip::Position::Bottom).into()
+                text(tr("Drag to reorder")).size(11), tooltip::Position::Bottom).into()
         } else if summary.pinned {
             icon("pinned", 11, roles::ink(dark, 0.6)).into()
         } else {
@@ -1019,12 +1029,12 @@ impl Mercury {
         let mut rows = rows.push(row_area);
         if self.session_menu.as_ref() == Some(&summary.id) {
             let mut menu = column![
-                ui::menu_action("pinned", if summary.pinned { "Unpin" } else { "Pin" }, Message::TogglePin(summary.id.clone()), p),
-                ui::menu_action("edit", "Rename", Message::RenameFor(summary.id.clone()), p),
-                ui::menu_action("multiple-windows", "Open in new window", Message::OpenInWindow(summary.id.clone()), p),
+                ui::menu_action("pinned", if summary.pinned { tr("Unpin") } else { tr("Pin") }, Message::TogglePin(summary.id.clone()), p),
+                ui::menu_action("edit", tr("Rename"), Message::RenameFor(summary.id.clone()), p),
+                ui::menu_action("multiple-windows", tr("Open in new window"), Message::OpenInWindow(summary.id.clone()), p),
             ].spacing(1);
             if self.connections.config.mode == connections::Mode::Local {
-                menu = menu.push(ui::menu_action("archive", if summary.archived { "Unarchive" } else { "Archive" }, Message::ArchiveSession(summary.id.clone(), !summary.archived), p));
+                menu = menu.push(ui::menu_action("archive", if summary.archived { tr("Unarchive") } else { tr("Archive") }, Message::ArchiveSession(summary.id.clone(), !summary.archived), p));
             }
             rows = rows.push(container(menu).padding(5).width(Fill).style(move |_| panel(roles::composer(dark), 8.0, Some(roles::ink(dark, 0.08)))));
         }
@@ -1039,7 +1049,7 @@ impl Mercury {
         let mut strip = row![].spacing(6).align_y(Alignment::Center);
         for tab in &self.tabs.entries {
             let active = self.tabs.active.as_ref() == Some(&tab.id);
-            let label = if tab.draft { "New chat".to_owned() } else { ui::short(&tab.title, 22) };
+            let label = if tab.draft { tr("New chat").to_owned() } else { ui::short(&tab.title, 22) };
             let ring = container(Space::new().width(6).height(6)).style(move |_| container::Style {
                 border: Border { color: if active { p.foreground } else { muted }, width: 1.0, radius: 3.0.into() }, ..Default::default() });
             let mut pill = row![ring, text(label).size(13).font(medium()).color(if active { p.foreground } else { muted })].spacing(6).align_y(Alignment::Center);
@@ -1054,16 +1064,16 @@ impl Mercury {
                 .on_enter(Message::Tab(tabs::Action::Hover(Some(tab.id.clone())))).on_exit(Message::Tab(tabs::Action::Hover(None))));
         }
         strip = strip.push(button(icon("add", 13, muted)).padding(4).style(quiet_button).on_press(Message::NewChat));
-        let place = format!("{} // {}", if self.connections.config.mode == connections::Mode::Local { "This device" } else { "Remote" }, profiles::current_name());
+        let place = format!("{} // {}", if self.connections.config.mode == connections::Mode::Local { tr("This device") } else { tr("Remote") }, profiles::current_name());
         let control = |glyph: &'static str, label: &'static str, message: Message| -> Element<'_, Message> {
             tooltip(button(icon(glyph, 14, muted)).padding(5).style(quiet_button).on_press(message), text(label).size(11), tooltip::Position::Bottom).into()
         };
-        let view = button(row![text("View").size(13).color(muted), icon("chevron-down", 11, muted)].spacing(5).align_y(Alignment::Center))
+        let view = button(row![text(tr("View")).size(13).color(muted), icon("chevron-down", 11, muted)].spacing(5).align_y(Alignment::Center))
             .padding([4, 8]).style(quiet_button).on_press(Message::ToggleLayout);
         let right = row![
             text(caption(&place)).size(11).font(mono()).color(muted),
-            control("window", "Open in new window", self.current.as_ref().map_or(Message::NewChat, |c| Message::OpenInWindow(c.id.clone()))),
-            control("settings", "Chat settings", Message::SettingsView(settings::View::Chat)),
+            control("window", tr("Open in new window"), self.current.as_ref().map_or(Message::NewChat, |c| Message::OpenInWindow(c.id.clone()))),
+            control("settings", tr("Chat settings"), Message::SettingsView(settings::View::Chat)),
             view,
         ].spacing(10).align_y(Alignment::Center);
         let tabs = scrollable(strip)
@@ -1094,8 +1104,7 @@ impl Mercury {
             if dot { content = content.push(container(Space::new().width(4).height(4)).style(move |_| panel(shell_art::accent().ink(dark), 2.0, None))); }
             button(content.push(icon("chevron-down", 10, quiet))).padding([2, 4]).style(quiet_button).on_press_maybe(message).into()
         };
-        let mode = self.profile_settings.saved.approval_mode.as_str();
-        let approval = statusbar::APPROVAL_MODES.iter().find(|(v, _, _)| *v == mode).map_or("Smart", |(_, label, _)| *label);
+        let approval = self.approval_label();
         let shown = self.composer_config();
         let mut top = row![
             button(row![icon("zap", 13, muted), text(approval.to_owned()).size(13).color(muted), icon("chevron-down", 10, quiet)].spacing(5).align_y(Alignment::Center))
@@ -1111,7 +1120,7 @@ impl Mercury {
         let microphone = button(icon(if dictating { "primitive-square" } else { "mic" }, 15, if dictating { shell_art::accent().ink(dark) } else { muted })).padding(4).style(quiet_button)
             .on_press_maybe(if dictating { Some(Message::Voice(voice::Action::StopRecord)) } else { self.voice.dictation_unavailable().is_none().then_some(Message::Voice(voice::Action::Record)) });
         let send_ink = if has_payload || show_stop { p.foreground } else { quiet };
-        let send_label = if show_stop { "Stop" } else if self.running { "Queue" } else { "Send" };
+        let send_label = if show_stop { tr("Stop") } else if self.running { tr("Queue") } else { tr("Send") };
         let send = button(row![text(send_label).size(13).color(send_ink), icon(if show_stop { "primitive-square" } else { "newline" }, 13, send_ink)].spacing(6).align_y(Alignment::Center))
             .padding([3, 6]).style(quiet_button)
             .on_press_maybe(if show_stop { Some(Message::Stop) } else if has_payload { Some(if self.running { Message::QueueCurrent } else { Message::Send }) } else { None });
@@ -1127,6 +1136,37 @@ impl Mercury {
             ..Default::default() });
         column![card, edge].into()
     }
+}
+
+#[cfg(test)]
+#[test]
+fn portal_composer_shows_the_owners_approval_mode_in_the_current_language() {
+    use crate::i18n::{Language, activate};
+    use crate::interaction_tests::{click_label, isolated_ui_test};
+
+    isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        app.current = None;
+        app.chat = crate::chat_view::View::default();
+        app.connections.config.mode = crate::connections::Mode::Local;
+        for (language, mode, label) in [
+            (Language::Simplified, "manual", "手动"),
+            (Language::Traditional, "off", "關閉"),
+            (Language::Simplified, "smart", "智能"),
+            (Language::Traditional, "unknown", "未知"),
+        ] {
+            activate(Some(language));
+            app.profile_settings.saved.approval_mode = mode.into();
+            let composer = app.portal_composer(Space::new().into(), false, false);
+            assert!(matches!(click_label(composer, label).as_slice(), [Message::Statusbar(statusbar::Action::Approval)]));
+        }
+        // A disconnected gateway must not borrow the local draft's policy.
+        app.profile_settings.saved.approval_mode = "manual".into();
+        app.connections.config.mode = crate::connections::Mode::Remote;
+        let composer = app.portal_composer(Space::new().into(), false, false);
+        assert!(matches!(click_label(composer, "未知").as_slice(), [Message::Statusbar(statusbar::Action::Approval)]));
+        activate(None);
+    });
 }
 
 /// The page column (--portal-column-page): a page's content centres in the stage at this width.
@@ -1190,7 +1230,7 @@ fn portal_avatar_keeps_its_distinct_gradient_and_round_outline() {
 
 /// A chat's age as the sidebar shows it: "Now" for the last minute, then minutes, hours and days.
 pub(super) fn chat_age(seconds: i64) -> String {
-    match seconds { s if s < 60 => "Now".to_owned(), s if s < 3600 => format!("{}m", s / 60), s if s < 86_400 => format!("{}h", s / 3600), s => format!("{}d", s / 86_400) }
+    match seconds { s if s < 60 => tr("Now").to_owned(), s if s < 3600 => format!("{}m", s / 60), s if s < 86_400 => format!("{}h", s / 3600), s => format!("{}d", s / 86_400) }
 }
 
 pub(super) const PAGE_COLUMN: f32 = 980.0;

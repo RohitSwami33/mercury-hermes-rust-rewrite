@@ -1,8 +1,10 @@
-# Hermes Rust · One Gateway and Herdr
+# Mercury · One Gateway and Herdr
 
-The implementation plan and Windows test results are recorded here as of 23 November 2026. The target is one installed Hermes executable. The profile gateway owns chats, tool admission and access to terminals. Iced is a client of that gateway. Herdr Core runs local interactive terminals, and its holder keeps the PTYs alive while clients disconnect or the core restarts.
+The original plan and Windows evidence below date from 23 November 2026. They retain the executable names, commit IDs and checksums from those builds. The [Windows demonstration](#verification-on-windows-23-november-2026) and [release verification](#windows-x64-release-verification) covered recovery of a chat, shell and foreground child after both desktop clients closed.
 
-The first integrated demonstration is a Windows desktop that can completely exit and reopen with both the same chat and the same running shell. The implementation can begin on several fronts before that demonstration. Existing-user cutover follows the durability and compatibility work.
+At Mercury v0.3.1 (`e2fef0cd09`), [desktop startup](crates/desktop/src/lib.rs) dispatches [gateway and terminal roles](crates/gateway/src/owner/cli.rs) before opening Iced. The [desktop terminal](crates/desktop/src/terminal.rs) can reattach to an existing terminal ID through the [gateway](crates/gateway/src/terminal.rs). [Herdr Core](crates/engine/src/herdr.rs) owns the interactive terminal. The packaged Python plugin host remains a separate executable.
+
+The [gateway restart test](crates/gateway/tests/host_terminal.rs) requires Windows, pinned Herdr Core and Python. It is opt-in. The earlier results do not certify the current binaries or other platforms. Track remaining client and service work in the [backend plan](BACKEND_PARITY_PLAN.md#native-gateway-and-service-parity).
 
 ## Baselines and ownership
 
@@ -26,7 +28,7 @@ Agree on the identity fields and lifecycle operations above first. Then run the 
 | Agent tools and compatibility | Compare stock foreground execution, PTY jobs, pipe-backed background jobs, `process_manage`, `shell.exec` and process controls. Build stock client comparisons for sign-in, profiles, paged history, attachments, tickets, streaming and resume, including the Android-style handshake. | Connect agent launches to durable tool admission and the process registry. Scripted client comparisons run on PC. The official Android build supplies the later device result. |
 | Packaging preparation | Exercise the pinned Core build, Ghostty VT dependency, Windows runtime helpers and executable role selection early. | Final packaging uses the integrated executable and reconciles the running terminal holder on restart. |
 
-Start at `crates/desktop/src/main.rs`, `local_gateway.rs`, `remote.rs`, `terminal.rs` and `accounts.rs` in the desktop crate. The current panel owns its PTY and kills the child on drop. Account sign-in can send a command immediately after opening a terminal, so the new panel must wait for readiness before delivering it. Gateway routing and the existing two-client tests live in `crates/gateway/src/lib.rs` and `crates/gateway/tests/websocket.rs`. Native history and migration work starts in `crates/engine/src/history.rs` and `crates/desktop/src/queue.rs`.
+At the original `9f30f70` baseline, the desktop panel owned its PTY and killed the child on drop. Account sign-in could send a command as soon as a terminal opened. The integration therefore needed to preserve the child independently and wait for terminal readiness before delivering the command. See the [current client](crates/desktop/src/terminal.rs), [terminal protocol](crates/desktop/src/terminal/wire.rs) and [two-client gateway tests](crates/gateway/tests/websocket.rs).
 
 ## First integrated demonstration
 
@@ -98,6 +100,6 @@ The ZIP is `target/release-package-3d770ee17f50-offline/Hermes-windows-AMD64.zip
 
 ## Source baselines
 
-- [Rust rewrite at the cloned revision](https://github.com/itsflownium/hermes-rust-rewrite/tree/9f30f70f6b0c5b17b51960a365c0302f94992ba4)
+- [Rust rewrite at the cloned revision](https://github.com/itsflownium/mercury-hermes-rust-rewrite/tree/9f30f70f6b0c5b17b51960a365c0302f94992ba4)
 - [Stock Hermes gateway contract](https://github.com/NousResearch/hermes-agent/blob/caafe5389ae585ef77387a962aee05b1bcf17029/apps/shared/src/gateway-contract.openrpc.json) · [Stock host-terminal persistence test](https://github.com/NousResearch/hermes-agent/blob/caafe5389ae585ef77387a962aee05b1bcf17029/tests/hermes_cli/test_web_host_terminal_persistence.py)
 - [Herdr Core at the selected revision](https://github.com/herdrdev/herdr-core/tree/6e2984629fcd600b0165f69b2e5b0bda5985ec1c) · [Terminal protocol](https://github.com/herdrdev/herdr-core/blob/6e2984629fcd600b0165f69b2e5b0bda5985ec1c/schema/README.md)

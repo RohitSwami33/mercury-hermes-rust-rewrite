@@ -21,6 +21,7 @@
 //! The open day has one slot in the journal and every window merges its own new counts into it, so two
 //! windows of one profile report the day as one package. A window that restored the slot adds only what
 //! it measured on top of it, and the slot is frozen once when the day rolls over.
+use crate::i18n::tr;
 use super::{Mercury, Message};
 use chrono::{DateTime, Duration as Chrono, NaiveDate, SecondsFormat, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
@@ -200,7 +201,7 @@ fn read(path: &Path) -> Journal {
 /// that returns `None` leaves the journal untouched, so a write can be refused without recreating the
 /// file it was meant to change.
 fn locked<T>(path: &Path, edit: impl FnOnce(&mut Journal) -> Option<T>) -> Result<Option<(Journal, T)>, String> {
-    let folder = path.parent().ok_or("No settings folder was found.")?;
+    let folder = path.parent().ok_or(tr("No settings folder was found."))?;
     std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
     let _lock = super::credential_files::lock(path)?;
     let mut journal = read(path);
@@ -554,7 +555,7 @@ impl State {
 
     /// The backend took the day: latch it so it is never sent again.
     pub(super) fn accept(&mut self, day: &str, attempt: &str, now: DateTime<Utc>) -> Result<(), String> {
-        let scope = self.scope.clone().ok_or("No settings folder was found.")?;
+        let scope = self.scope.clone().ok_or(tr("No settings folder was found."))?;
         let at = now.timestamp();
         match change_shared(&scope, |journal| journal.accept(day, attempt, at)) {
             Ok(Some((journal, ()))) => { self.journal = journal; Ok(()) }
@@ -565,7 +566,7 @@ impl State {
 
     /// The report failed: release the claim so the same frozen day retries later.
     pub(super) fn release(&mut self, day: &str, attempt: &str) -> Result<(), String> {
-        let scope = self.scope.clone().ok_or("No settings folder was found.")?;
+        let scope = self.scope.clone().ok_or(tr("No settings folder was found."))?;
         match change_shared(&scope, |journal| journal.release(day, attempt)) {
             Ok(Some((journal, ()))) => { self.journal = journal; Ok(()) }
             Ok(None) => { self.revoke(); Ok(()) }
@@ -612,10 +613,10 @@ pub(super) fn subscription(app: &Mercury) -> iced::Subscription<Message> {
 /// that lost consent, or lost the claim to another window, cannot deliver for the old scope.
 pub(super) async fn post(scope: &Path, day: &Day, attempt: &str, url: &str, now: DateTime<Utc>) -> Result<(), String> {
     if !super::usage_stats::shared(scope) {
-        return Err("Usage sharing settings changed before sending.".into());
+        return Err(tr("Usage sharing settings changed before sending.").into());
     }
     if read(&journal_path(scope)).claims.get(&day.day).map(|claim| claim.attempt.as_str()) != Some(attempt) {
-        return Err("Another window took over this day before sending.".into());
+        return Err(tr("Another window took over this day before sending.").into());
     }
     let Some(body) = package(&super::usage_stats::install_id(scope)?, day, now) else { return Ok(()) };
     super::usage_stats::send(url, &body).await

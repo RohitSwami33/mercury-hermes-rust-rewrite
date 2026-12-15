@@ -291,6 +291,10 @@ impl Session {
         if provider.cache_marks().is_none() {
             return json!({"state":"unsupported","eligible":false});
         }
+        self.cache_status_from_profile(&provider, now_ms)
+    }
+
+    fn cache_status_from_profile(&self, provider: &Provider, now_ms: i64) -> Value {
         let Ok(settings) = ProfileSettings::load(&self.profile_root) else {
             return json!({"state":"unavailable","eligible":false});
         };
@@ -299,7 +303,7 @@ impl Session {
             .iter()
             .find(|r| r.matches(provider.config()));
         let mut status = match &self.cache_clock {
-            Some(clock) if clock.matches(&provider, &settings) => {
+            Some(clock) if clock.matches(provider, &settings) => {
                 clock.estimate(self.optimization_plugin, now_ms, rate)
             }
             _ => json!({"state":"cold","eligible":false}),
@@ -336,12 +340,13 @@ impl Session {
             return Ok(decision);
         }
         let provider = self.cache_provider(config.clone(), options.clone())?;
+        // Recheck consent, price, expiry and routing together before consuming the replay.
+        let mut current = self.cache_status_from_profile(&provider, now());
+        if current["eligible"] != true {
+            current["sent"] = json!(false);
+            return Ok(current);
+        }
         let mut clock = self.cache_clock.take().context("No warm cache")?;
-        let settings = ProfileSettings::load(&self.profile_root)?;
-        ensure!(
-            clock.matches(&provider, &settings),
-            "Provider or privacy settings changed"
-        );
         let payload = clock.replay.take().context("No replayable prompt")?;
         let mut body: Value = serde_json::from_slice(&payload)?;
         body["max_tokens"] = json!(1);

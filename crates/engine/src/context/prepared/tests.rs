@@ -207,11 +207,13 @@ async fn concurrent_preparation_survives_reopen_and_saves_both_foreground_reques
     drop(store);
     let mut manual = f.history();
     assert!(
-        compress_history_in(
+        compress_history_with_plugin(
             &mut manual,
             f.provider.config().clone(),
             f.root.path(),
-            &f.session
+            &f.session,
+            Default::default(),
+            Some(policy()),
         )
         .await
         .unwrap()
@@ -235,7 +237,8 @@ async fn concurrent_preparation_survives_reopen_and_saves_both_foreground_reques
             &f.provider,
             3000,
             f.settings().redact_secrets,
-            &f.session
+            &f.session,
+            Some(policy()),
         )
         .await
         .unwrap()
@@ -293,7 +296,7 @@ async fn changing_the_source_owner_tool_identity_or_route_prevents_reuse() {
     });
     assert!(!reuse(&mut auto, 3, &f.provider, 3000, redact, &f.session));
     assert!(
-        compress(&mut history, 2, &f.provider, 3000, redact, &f.session)
+        compress(&mut history, 2, &f.provider, 3000, redact, &f.session, Some(policy()))
             .await
             .unwrap()
     );
@@ -405,7 +408,8 @@ async fn empty_unmetered_oversized_growing_and_stale_replies_cannot_replace_inli
                 &f.provider,
                 3000,
                 f.settings().redact_secrets,
-                &f.session
+                &f.session,
+                Some(policy()),
             )
             .await
             .unwrap()
@@ -721,15 +725,37 @@ async fn authentic_candidates_must_also_shrink_the_covered_text() {
 }
 
 #[tokio::test]
-async fn a_length_stop_is_billed_once_without_storing_a_partial_summary() {
-    let f = Fixture::with_finish("Incomplete", true, 1024, false, "length").await;
-    assert!(!f.run().await);
-    assert_eq!(f.count(), 1);
-    let rows = usage::read(&f.session).unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].usage.output, 1024);
-    assert!(rows[0].prepared_summary_micros.is_some_and(|n| n > 0));
-    assert!(storage::read(&f.session).unwrap().is_none());
+async fn rejected_completions_are_billed_once_without_storing_a_partial_summary() {
+    for reason in ["length", "content_filter", "error"] {
+        let f = Fixture::with_finish("Incomplete", true, 1024, false, reason).await;
+        assert!(!f.run().await);
+        assert!(!f.run().await);
+        assert_eq!(f.count(), 1);
+        let rows = usage::read(&f.session).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].usage.input, rows[0].usage.output), (1200, 1024));
+        assert_eq!(rows[0].prepared_summary_micros, Some(3248));
+        assert!(storage::read(&f.session).unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn disabling_the_plugin_prevents_reuse_after_reopening() {
+    let f = Fixture::new("Previously prepared", true).await;
+    assert!(f.run().await);
+    let mut manual = f.history();
+    assert!(compress_history_in(
+        &mut manual, f.provider.config().clone(), f.root.path(), &f.session,
+    ).await.unwrap());
+    assert_eq!(manual.active_summary().unwrap().text, "Inline fallback");
+    let mut auto = f.history();
+    auto.turns.push(Turn { status: Status::Running, ..turn("More") });
+    assert!(compress(
+        &mut auto, 3, &f.provider, 3000, f.settings().redact_secrets, &f.session, None,
+    ).await.unwrap());
+    assert_eq!(auto.active_summary().unwrap().text, "Inline fallback");
+    assert_eq!(f.count(), 3);
+    assert_eq!(usage::read(&f.session).unwrap().len(), 1);
 }
 
 #[tokio::test]

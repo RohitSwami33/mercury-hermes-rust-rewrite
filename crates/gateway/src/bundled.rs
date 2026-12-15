@@ -39,6 +39,14 @@ fn configure_stock_plugins(config: &mut GatewayConfig) {
     });
 }
 
+#[test]
+fn stock_gateway_installs_the_optimization_policy_only_when_bundled() {
+    let mut config = GatewayConfig::new("fixture", Default::default());
+    assert!(config.optimization_plugin.is_none());
+    configure_stock_plugins(&mut config);
+    assert_eq!(config.optimization_plugin.is_some(), cfg!(feature = "optimization"));
+}
+
 impl Gateway {
     pub async fn start(mut config: GatewayConfig) -> anyhow::Result<RunningGateway> {
         configure_stock_plugins(&mut config);

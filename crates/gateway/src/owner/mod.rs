@@ -283,14 +283,21 @@ impl OwnerConnection {
         ensure!(self.native, "Manage the stock gateway with its own service controls");
         crate::drain::validate_grace(grace)?;
         match self.begin_drain(grace).await {
-            Ok(remaining) => self.wait_for_release(Instant::now() + remaining + Duration::from_secs(8), None).await,
+            // serve() bounds post-drain teardown at 10s and then exits,
+            // releasing the flock at process exit; wait past that bound.
+            Ok(remaining) => self.wait_for_release(Instant::now() + remaining + Duration::from_secs(12), None).await,
             // An earlier request can finish the drain while a retry connects.
             Err(error) => self.wait_stopped(Some(error)).await,
         }
     }
 
     async fn wait_stopped(&self, refused: Option<anyhow::Error>) -> Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(if refused.is_some() { 2 } else { 8 });
+        // serve() bounds teardown at 10s and then exits anyway, releasing
+        // the profile flock at process exit; wait past that bound (plus
+        // exit margin) to observe the release. An already-gone owner still
+        // completes on the first poll in wait_for_release, and a genuine
+        // timeout still errors with the refused cause preserved.
+        let deadline = Instant::now() + Duration::from_secs(15);
         self.wait_for_release(deadline, refused).await
     }
 
@@ -844,6 +851,26 @@ mod tests {
         assert!(timeout(Duration::from_millis(200), &mut stopped).await.is_err());
         drop(held);
         timeout(Duration::from_secs(2), stopped).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_refused_stop_waits_past_the_old_two_second_budget_for_release() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let held = try_profile_lock(root).unwrap().unwrap();
+        let owner = OwnerConnection {
+            origin: String::new(), mount: String::new(), profile: profile_id(root).unwrap(), control_home: root.into(),
+            instance: "draining".into(), authority_epoch: 1, native: true,
+        };
+        let mut stopped = Box::pin(owner.wait_stopped(Some(anyhow::anyhow!("refused"))));
+        // serve() may take up to its 10s teardown bound before exiting and
+        // releasing the flock at process exit; a refused stop must still
+        // wait for that release instead of giving up at 2s.
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(2_200)).await;
+            drop(held);
+        });
+        timeout(Duration::from_secs(10), &mut stopped).await.unwrap().unwrap();
     }
 
     #[tokio::test]

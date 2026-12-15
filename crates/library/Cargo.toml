@@ -19,6 +19,7 @@ tempfile = "3"
 base64 = "0.22"
 ring = "0.17"
 cap-std = "4"
+cap-primitives = "4"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
