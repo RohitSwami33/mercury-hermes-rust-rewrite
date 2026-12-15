@@ -522,13 +522,11 @@ pub fn read(root: &Path) -> Result<Vec<Server>> {
 /// lock only while holding this one.
 pub(crate) fn lock_store(root: &Path) -> Result<fs::File> {
     let path = root.join(LOCK_FILE);
-    match fs::symlink_metadata(&path) {
-        Ok(metadata) => ensure!(
+    if let Some(metadata) = optional_file_result(fs::symlink_metadata(&path))? {
+        ensure!(
             metadata.is_file() && !metadata.file_type().is_symlink(),
             "MCP servers lock path must be a regular file"
-        ),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+        );
     }
     let mut options = fs::OpenOptions::new();
     options.create(true).truncate(false).read(true).write(true);
@@ -1464,6 +1462,19 @@ mod tests {
         let output = command.output().unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success() && stdout.contains("fixture reached token normalization"), "{stdout}");
+    }
+
+    #[test]
+    fn lock_creation_refuses_invalid_or_non_regular_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(lock_store(&root.join("invalid\0path")).is_err());
+        let path = root.join(LOCK_FILE);
+        fs::create_dir(&path).unwrap();
+        assert!(lock_store(root).is_err());
+        fs::remove_dir(&path).unwrap();
+        let lock = lock_store(root).unwrap();
+        assert!(lock.metadata().unwrap().is_file());
     }
 
 }
