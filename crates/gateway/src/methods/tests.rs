@@ -1,5 +1,7 @@
 use super::*;
 
+mod btw;
+mod client_hello;
 mod external_routine;
 mod profile;
 mod request_answer;
@@ -802,7 +804,7 @@ async fn every_advertised_method_answers_in_its_published_shape() {
     );
 
     let unanswered = [
-        "llm.oneshot", "command.resolve", "skill.curator.consolidate",
+        "llm.oneshot", "prompt.btw", "command.resolve", "skill.curator.consolidate",
         "free_tier.challenge_result", "display.start", "display.lease.acquire",
     ];
     let exercised_with_arguments = [

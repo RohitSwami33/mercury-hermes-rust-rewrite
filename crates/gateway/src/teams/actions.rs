@@ -47,7 +47,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
 
     let operation = match method {
         "ping" | "gateway.ping" | "i18n.languages" | "i18n.catalog" => on(Public, &[]),
-        "rpc.discover" | "runtime.describe" | "gateway.capabilities" | "client.capabilities" => {
+        "rpc.discover" | "runtime.describe" | "gateway.capabilities" | "client.capabilities" | "client.hello" => {
             on(Admission, &[])
         }
         "session.create" => on(SessionCreate, &["create_session", "view_session"]),
@@ -75,6 +75,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "session.close" | "session.detach" => on(Session, &["view_session"]),
         "prompt.submit" => on(Session, &["use_session"]),
         "prompt.background" => on(Session, &["use_session"]),
+        "prompt.btw" => on(Session, &["view_session", "use_session"]),
         "prompt.cancel" => on(Session, &["cancel_turn"]),
         "session.interrupt" => on(Session, &["interrupt_turn"]),
         "prompt.replace_queued" => on(Session, &["edit_queued_input"]),
@@ -410,6 +411,9 @@ mod tests {
         let steer_queued = classify("prompt.steer_queued", &json!({"session_id":"s", "admission_id":"a"})).unwrap();
         assert_eq!(steer_queued.target, Target::Session);
         assert_eq!(steer_queued.actions, &["steer_turn"]);
+        let btw = classify("prompt.btw", &json!({"session_id":"s", "text":"aside"})).unwrap();
+        assert_eq!(btw.target, Target::Session);
+        assert_eq!(btw.actions, &["view_session", "use_session"]);
         let session_diff = classify("rollback.session_diff", &json!({"session_id":"s"})).unwrap();
         assert_eq!(session_diff.target, Target::Session);
         assert_eq!(session_diff.actions, &["view_session"]);

@@ -1073,6 +1073,7 @@ fn member_session_effect(method: &str, params: &Value) -> bool {
         | "plugins.memory.archive_search"
         | "prompt.submit"
         | "prompt.background"
+        | "prompt.btw"
         | "prompt.cancel"
         | "prompt.resolve_unknown"
         | "prompt.resume_parked"
@@ -1109,7 +1110,7 @@ mod tests {
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 200);
+        assert_eq!(methods.len(), 202);
         assert!(!member_profile_read("profiles.configure"));
         assert!(member_profile_read("spawn_tree.list"));
         assert!(member_profile_read("spawn_tree.load"));
