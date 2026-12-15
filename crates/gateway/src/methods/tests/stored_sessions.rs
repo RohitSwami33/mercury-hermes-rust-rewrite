@@ -15,7 +15,7 @@ async fn stored_session_verbs_hide_and_save() {
     let stored_sid = gateway.shared.library.create_session(None, Some("Hidden stored")).unwrap().id;
     let kept_sid = call("session.create", json!({"title":"Kept visible"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
     let probe = call("session.set_hidden", json!({"session_id":live_sid})).await.unwrap_err();
-    assert!(probe.message.contains("hidden required"), "{probe:?}");
+    assert!(probe.message.contains("hidden required"));
     assert_eq!(call("session.set_hidden", json!({"session_id":"missing-session","hidden":true})).await.unwrap_err().code, 4004);
     let hidden = call("session.set_hidden", json!({"session_id":live_sid,"hidden":true})).await.unwrap();
     assert_eq!(hidden, json!({"hidden":true,"session_key":live_sid}));
@@ -23,7 +23,7 @@ async fn stored_session_verbs_hide_and_save() {
     let visible = listed(&call("session.list", json!({"scope":"stored"})).await.unwrap());
     assert_eq!(visible, [kept_sid.clone()]);
     let everyone = listed(&call("session.list", json!({"scope":"stored","include_hidden":true})).await.unwrap());
-    assert!(everyone.contains(&live_sid) && everyone.contains(&stored_sid) && everyone.contains(&kept_sid), "{everyone:?}");
+    assert!(everyone.contains(&live_sid) && everyone.contains(&stored_sid) && everyone.contains(&kept_sid));
     // The live session's own info advertises the flag, and unhiding restores the list.
     assert_eq!(call("session.info", json!({"session_id":live_sid})).await.unwrap()["stored_session_id"], live_sid);
     assert!(gateway.shared.library.session(&live_sid).unwrap().hidden);
@@ -33,19 +33,19 @@ async fn stored_session_verbs_hide_and_save() {
 
     // Both addresses at once, naming different chats: refused, nothing flips.
     let smuggled_hide = call("session.set_hidden", json!({"session_id":live_sid,"session_key":kept_sid,"hidden":true})).await.unwrap_err();
-    assert!(smuggled_hide.message.contains("disagree"), "{smuggled_hide:?}");
+    assert!(smuggled_hide.message.contains("disagree"));
     assert!(!gateway.shared.library.session(&kept_sid).unwrap().hidden);
 
     // session.save: the export document lands under sessions/saved.
     let missing = call("session.save", json!({"session_id":"missing-session"})).await.unwrap_err();
-    assert_eq!(missing.code, 4004, "{missing:?}");
+    assert_eq!(missing.code, 4004);
     let saved = call("session.save", json!({"session_id":kept_sid})).await.unwrap();
     let file = saved["file"].as_str().unwrap().to_owned();
-    assert!(file.ends_with(".json"), "{file}");
-    assert!(std::path::Path::new(&file).starts_with(gateway.shared.library.root().join("sessions").join("saved")), "{file}");
+    assert!(file.ends_with(".json"));
+    assert!(std::path::Path::new(&file).starts_with(gateway.shared.library.root().join("sessions").join("saved")));
     let document: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     assert_eq!(document["id"], kept_sid);
-    assert!(document["messages"].is_array(), "{document}");
+    assert!(document["messages"].is_array());
     assert_eq!(document["title"], "Kept visible");
     // A second save in the same second keeps a distinct file.
     let again = call("session.save", json!({"session_id":kept_sid})).await.unwrap();
@@ -121,7 +121,7 @@ async fn stored_branch_follows_the_stored_parent() {
     assert_eq!(branched["parent"], parent.id);
     assert_eq!(branched["messages"], json!([]));
     assert_eq!(branched["messages_omitted"], true);
-    assert!(branched["message_count"].as_u64().unwrap() >= 2, "{branched}");
+    assert!(branched["message_count"].as_u64().unwrap() >= 2);
 
     // An explicit cwd re-homes the child after the copy.
     let folder = dir.path().join("branch-home");
@@ -138,7 +138,7 @@ async fn stored_branch_follows_the_stored_parent() {
     std::fs::rename(&settings, &backup).unwrap();
     std::fs::create_dir(&settings).unwrap();
     let failed = call("session.branch_stored", request).await;
-    assert!(failed.is_err(), "{failed:?}");
+    assert!(failed.is_err());
     assert!(shared.library.session(&moved_child).is_ok(), "the original child survives");
     std::fs::remove_dir(&settings).unwrap();
     std::fs::rename(backup, settings).unwrap();
@@ -147,7 +147,7 @@ async fn stored_branch_follows_the_stored_parent() {
     let catalogued = |library: &Library| library.list_sessions(&mercury_library::SessionQuery { archive: mercury_library::ArchiveFilter::All, include_hidden: true, ..Default::default() }).unwrap().len();
     let before = catalogued(&shared.library);
     let refused = call("session.branch_stored", json!({"parent_session_id":parent.id,"cwd":dir.path().join("missing-folder")})).await.unwrap_err();
-    assert!(refused.message.contains("does not exist"), "{refused:?}");
+    assert!(refused.message.contains("does not exist"));
     assert_eq!(catalogued(&shared.library), before, "a refused cwd move copies nothing");
 
     call("session.resume", json!({"session_id":parent.id})).await.unwrap();
@@ -171,7 +171,7 @@ async fn stored_branch_follows_the_stored_parent() {
         ("session.save", json!({"session_id":parent.id})),
     ] {
         let refused = shared.dispatch(method, &params, &remote).await.unwrap_err();
-        assert_eq!(refused.code, 4403, "{method}: {refused:?}");
+        assert_eq!(refused.code, 4403, "{method}");
     }
     assert_eq!(shared.library.branches(&parent.id).unwrap().len(), branches_before, "a refused remote branch copies nothing");
     // Nothing landed: the chat is still visible and unmoved in the catalog.
@@ -250,7 +250,7 @@ async fn branch_stored_cleans_up_the_child_when_the_cwd_move_fails() {
         .library
         .list_sessions(&mercury_library::SessionQuery { archive: mercury_library::ArchiveFilter::All, include_hidden: true, ..Default::default() })
         .unwrap();
-    assert_eq!(catalogued.len(), 1, "only the parent remains: {catalogued:?}");
+    assert_eq!(catalogued.len(), 1, "only the parent remains");
     // The branch opened the parent live on this peer; close it so the
     // gateway shutdown does not wait on the large-history session.
     let local = peer(true);
