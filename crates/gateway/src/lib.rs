@@ -4381,6 +4381,34 @@ struct TurnStream {
     results: std::collections::HashSet<String>,
 }
 
+/// The one cwd normalization shared by member authorization and the
+/// handlers it gates: trim, `~` expansion, absolute-path and
+/// existing-directory checks, then canonicalize, so the destination the
+/// authorizer resolves is the folder the handler moves to.
+fn normalize_cwd(raw: &str) -> std::result::Result<PathBuf, RpcError> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err(RpcError::invalid("cwd required"));
+    }
+    let expanded = if raw == "~" {
+        std::env::var_os("HOME").map(PathBuf::from)
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(rest))
+    } else {
+        Some(PathBuf::from(raw))
+    };
+    let candidate = expanded.ok_or_else(|| RpcError::invalid("cwd home directory is not available"))?;
+    if !candidate.is_absolute() {
+        return Err(RpcError::invalid("cwd must be an absolute path"));
+    }
+    let target = fs::canonicalize(&candidate)
+        .map_err(|_| RpcError::invalid(format!("working directory does not exist: {raw}")))?;
+    if !target.is_dir() {
+        return Err(RpcError::invalid("cwd must be an existing directory"));
+    }
+    Ok(target)
+}
+
 fn required_string<'a>(params: &'a Value, name: &str) -> std::result::Result<&'a str, RpcError> {
     params[name]
         .as_str()
