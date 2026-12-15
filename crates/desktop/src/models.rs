@@ -1,7 +1,7 @@
 //! Native model/account flows from stock0284ce17 model-picker and model settings.
 use crate::i18n::tr;
 use crate::appearance::text;
-use super::{Config, Mercury, Message, Preferences, Screen, Session, connections, settings, ui};
+use super::{Config, Mercury, Message, Preferences, Screen, Session, connections, remote, settings, ui};
 use mercury_engine::{
     CLIPROXYAPI, OPENCODE_GO, ProviderKind,
     credentials::{EndpointProfile, EndpointStore, scope_for},
@@ -187,8 +187,8 @@ pub(super) struct State {
     catalog_retry_at: Option<Instant>,
     /// A catalog notification arrived while a refresh was in flight; one more follows its reply.
     catalog_pending: bool,
-    /// An explicit provider action may apply a new recommended route to its gateway.
-    catalog_apply_route: bool,
+    /// Gateway selected when an explicit discovery started.
+    catalog_apply_route: Option<remote::Route>,
     vault: Option<EndpointStore>,
     dir: Option<PathBuf>,
     saved: SavedOptions,
@@ -222,7 +222,7 @@ impl Default for State {
             catalog_at: None,
             catalog_retry_at: None,
             catalog_pending: false,
-            catalog_apply_route: false,
+            catalog_apply_route: None,
             vault: None,
             dir: None,
             saved: SavedOptions::default(),
@@ -426,7 +426,7 @@ impl State {
         self.catalog_at = None;
         self.catalog_retry_at = None;
         self.catalog_pending = false;
-        self.catalog_apply_route = false;
+        self.catalog_apply_route = None;
         self.error = None;
     }
     pub fn load_options(&mut self, config: &Config) {
@@ -573,7 +573,7 @@ impl Mercury {
         };
         self.models.generation = self.models.generation.wrapping_add(1);
         self.models.loading = true;
-        self.models.catalog_apply_route = refresh;
+        self.models.catalog_apply_route = if refresh { self.catalog_gateway() } else { None };
         self.models.error = None;
         let request = CatalogRequest {
             generation: self.models.generation,
@@ -589,6 +589,10 @@ impl Mercury {
             },
             move |result| Message::Models(Action::Loaded(request.clone(), result)),
         )
+    }
+    fn catalog_gateway(&self) -> Option<remote::Route> {
+        let root = self.library.as_ref()?.root();
+        remote::Route::selected(root, &self.connections).ok()
     }
     /// The profile, provider, endpoint and credential a catalog is listed for. A reply to another
     /// owner's request must not replace this picker's list.
@@ -783,11 +787,12 @@ impl Mercury {
                 }
                 self.models.loading = false;
                 let coalesced = std::mem::take(&mut self.models.catalog_pending);
-                let explicit = std::mem::take(&mut self.models.catalog_apply_route);
+                let gateway = self.models.catalog_apply_route.take();
                 let remote = matches!(self.connections.config.mode, connections::Mode::Remote | connections::Mode::Ssh);
                 // A passive refresh reads the desktop's provider. It cannot establish ownership
                 // of the remote route, especially after a different client changed the gateway.
-                let apply_route = !remote || (explicit && !coalesced);
+                let apply_route = !remote || (!coalesced && gateway.is_some()
+                    && gateway == self.catalog_gateway());
                 let mut next = Task::none();
                 match result {
                     Ok((endpoint, catalog)) => {
@@ -3067,6 +3072,19 @@ mod tests {
             assert!(iced_runtime::task::into_stream(task).is_none());
             assert_eq!(app.models.options.native_route(), first_route);
             assert_eq!(app.models.catalog[0].recommended_api.as_deref(), Some("messages"));
+
+            // Finishing an explicit refresh after switching machines cannot write to the new
+            // machine either, even when both pickers use the same local endpoint.
+            let _ = app.discover_models();
+            let request = app.catalog_request();
+            let second = "http://127.0.0.1:2";
+            crate::connections::save_test_token(&root, second, "fixture-token").unwrap();
+            app.connections.config.url = second.into();
+            let moved = vec![route_model("kimi-k3", "messages", &[])];
+            let task = app.models_update(Action::Loaded(request, Ok((source.clone(), moved))));
+            assert!(iced_runtime::task::into_stream(task).is_none());
+            assert_eq!(app.models.options.native_route(), first_route);
+            app.connections.config.url = origin.into();
 
             // Explicit discovery still applies and propagates a changed recommendation.
             let moved = vec![route_model("kimi-k3", "messages", &[])];
