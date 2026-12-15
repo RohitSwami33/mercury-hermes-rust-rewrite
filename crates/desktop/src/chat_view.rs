@@ -121,6 +121,9 @@ impl View {
     }
     pub fn is_remote(&self) -> bool { matches!(self.connection.as_ref().map(|c| &c.route), Some(remote::Route::Remote { .. })) }
     pub fn route_key(&self) -> Option<String> { self.connection.as_ref()?.route.view_key() }
+    /// The key an unsolicited, route-scoped gateway event carries. Without a connection there is
+    /// no gateway to hear from; the local profile's key names its own list.
+    pub fn route_event_key(&self) -> String { self.connection.as_ref().map(|connection| connection.route.event_key()).unwrap_or_else(|| "local".into()) }
     pub(super) fn connection(&self) -> Option<Arc<remote::Connection>> { self.connection.clone() }
     pub(super) fn connected(&self) -> bool { self.connection.as_ref().is_some_and(|connection|connection.is_open()) }
     pub fn remote_not_ready(&self) -> bool {
@@ -400,6 +403,7 @@ impl Mercury {
         if let Some(connection) = self.gateway_pool.get(&route) { return connection.clone(); }
         let connection = remote::Connection::new(root, route.clone(), self.config.clone());
         self.chat.tasks.push(connection.clone().watch_policy());
+        self.chat.tasks.push(connection.clone().watch_catalog());
         self.gateway_pool.insert(route, connection.clone());
         connection
     }
