@@ -167,7 +167,8 @@ fn an_old_catalog_without_folders_migrates_its_single_path_to_the_primary_folder
     let library = Library::open(&root).unwrap();
     let projects = library.projects().unwrap();
     assert_eq!(projects.len(), 1);
-    let folders = projects[0].folder_list();
+    // The accessor synthesizes a fallback even when migration never ran.
+    let folders = &projects[0].folders;
     assert_eq!(folders.len(), 1);
     assert_eq!(
         fs::canonicalize(&folders[0].path).unwrap(),
@@ -178,8 +179,7 @@ fn an_old_catalog_without_folders_migrates_its_single_path_to_the_primary_folder
     // The migration persists on the next write and stays a single primary.
     library.rename_project("project-old", "Renamed").unwrap();
     let reopened = Library::open(&root).unwrap().projects().unwrap()[0].clone();
-    assert_eq!(reopened.folder_list().len(), 1);
-    assert!(reopened.folder_list()[0].is_primary);
+    assert_eq!(&reopened.folders, folders);
 }
 
 #[test]
