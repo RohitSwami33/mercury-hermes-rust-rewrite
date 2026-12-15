@@ -4,6 +4,7 @@
 //! this library's metadata index. Agent consumption, browser filling, OTP code
 //! generation and third-party password managers are not connected to this vault.
 
+use crate::i18n::tr;
 use crate::appearance::text;
 use crate::{Mercury, Message as AppMessage, ui};
 use chrono::Utc;
@@ -54,9 +55,9 @@ pub enum Kind {
 impl fmt::Display for Kind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Login => "Login",
-            Self::Payment => "Payment card",
-            Self::Address => "Address",
+            Self::Login => tr("Login"),
+            Self::Payment => tr("Payment card"),
+            Self::Address => tr("Address"),
         })
     }
 }
@@ -79,9 +80,9 @@ impl IdentifierType {
 impl fmt::Display for IdentifierType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Email => "Email",
-            Self::Phone => "Phone",
-            Self::Username => "Username",
+            Self::Email => tr("Email"),
+            Self::Phone => tr("Phone"),
+            Self::Username => tr("Username"),
         })
     }
 }
@@ -163,7 +164,7 @@ impl Index {
     }
     fn validate(&self) -> Result<(), String> {
         if self.version != 1 || !valid_id(&self.namespace) || self.items.len() > 2_000 {
-            return Err("This vault index has an unsupported format.".into());
+            return Err(tr("This vault index has an unsupported format.").into());
         }
         let mut seen = std::collections::BTreeSet::new();
         for item in &self.items {
@@ -174,7 +175,7 @@ impl Index {
                 || item.origin.len() > 4_096
                 || item.identifier.as_ref().is_some_and(|s| s.len() > 8_192)
             {
-                return Err("This vault index contains invalid item metadata.".into());
+                return Err(tr("This vault index contains invalid item metadata.").into());
             }
         }
         Ok(())
@@ -213,10 +214,10 @@ impl Form {
     }
     fn validate(&self) -> Result<(), String> {
         if self.value(Field::Label).trim().is_empty() {
-            return Err("A label is required.".into());
+            return Err(tr("A label is required.").into());
         }
         if self.value(Field::Label).len() > 1_024 {
-            return Err("Use a label under 1,024 bytes.".into());
+            return Err(tr("Use a label under 1,024 bytes.").into());
         }
         let origin = self.value(Field::Origin).trim();
         let valid = url::Url::parse(origin).is_ok_and(|url| {
@@ -227,7 +228,7 @@ impl Form {
         });
         if !valid || origin.len() > 4_096 {
             return Err(
-                "Enter a valid URL like https://example.com. Do not include a password in the URL."
+                tr("Enter a valid URL like https://example.com. Do not include a password in the URL.")
                     .into(),
             );
         }
@@ -235,7 +236,7 @@ impl Form {
             && (self.value(Field::Identifier).trim().is_empty()
                 || self.value(Field::Password).is_empty())
         {
-            return Err("Identifier and password are required.".into());
+            return Err(tr("Identifier and password are required.").into());
         }
         Ok(())
     }
@@ -420,7 +421,7 @@ pub fn update(app: &mut Mercury, message: Message) -> Task<AppMessage> {
         };
     }
     let Some(root) = root else {
-        state.error = Some("Open a local library to use Credential Vault.".into());
+        state.error = Some(tr("Open a local library to use Credential Vault.").into());
         return Task::none();
     };
     let task = match message {
@@ -493,7 +494,7 @@ pub fn update(app: &mut Mercury, message: Message) -> Task<AppMessage> {
                     }
                 }).await {
                     Ok(result) => result,
-                    Err(_) => Err(("Credential Vault stopped before the save could be confirmed. Refresh before retrying.".into(), Form::default())),
+                    Err(_) => Err((tr("Credential Vault stopped before the save could be confirmed. Refresh before retrying.").into(), Form::default())),
                 }
                 },
                 move |result| Message::Saved(request, result),
@@ -553,7 +554,7 @@ pub fn update(app: &mut Mercury, message: Message) -> Task<AppMessage> {
                 Ok(index) => {
                     state.index = Some(index);
                     state.dismiss();
-                    state.feedback = Some("Saved.");
+                    state.feedback = Some(tr("Saved."));
                 }
                 Err((error, form)) => {
                     state.error = Some(error);
@@ -569,7 +570,7 @@ pub fn update(app: &mut Mercury, message: Message) -> Task<AppMessage> {
             match result {
                 Ok(index) => {
                     state.index = Some(index);
-                    state.feedback = Some("Removed saved item.");
+                    state.feedback = Some(tr("Removed saved item."));
                 }
                 Err(error) => state.error = Some(error),
             }
@@ -585,7 +586,7 @@ async fn blocking<T: Send + 'static>(
 ) -> Result<T, String> {
     tokio::task::spawn_blocking(operation)
         .await
-        .unwrap_or_else(|_| Err("Credential Vault operation could not finish. Try again.".into()))
+        .unwrap_or_else(|_| Err(tr("Credential Vault operation could not finish. Try again.").into()))
 }
 fn new_id() -> String {
     Uuid::new_v4().simple().to_string()
@@ -595,7 +596,7 @@ fn valid_id(value: &str) -> bool {
 }
 fn account(namespace: &str, id: &str) -> Result<String, String> {
     if !valid_id(namespace) || !valid_id(id) {
-        return Err("Invalid vault item identity.".into());
+        return Err(tr("Invalid vault item identity.").into());
     }
     Ok(format!("{namespace}:{id}"))
 }
@@ -605,7 +606,7 @@ fn read_index(root: &Path) -> Result<Option<Index>, String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => {
             return Err(
-                "Could not read the local vault index. Check this library's file permissions."
+                tr("Could not read the local vault index. Check this library's file permissions.")
                     .into(),
             );
         }
@@ -614,12 +615,12 @@ fn read_index(root: &Path) -> Result<Option<Index>, String> {
     (&mut file)
         .take(MAX_INDEX_BYTES + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| "Could not read the local vault index.")?;
+        .map_err(|_| tr("Could not read the local vault index."))?;
     if bytes.len() as u64 > MAX_INDEX_BYTES {
-        return Err("The local vault index is too large to open.".into());
+        return Err(tr("The local vault index is too large to open.").into());
     }
     let index: Index = serde_json::from_slice(&bytes)
-        .map_err(|_| "The local vault index is unreadable. It has not been replaced.")?;
+        .map_err(|_| tr("The local vault index is unreadable. It has not been replaced."))?;
     index.validate()?;
     Ok(Some(index))
 }
@@ -633,9 +634,9 @@ fn lock_index(root: &Path) -> Result<File, String> {
     }
     let file = options
         .open(root.join(LOCK_FILE))
-        .map_err(|_| "Could not open the local vault lock.")?;
+        .map_err(|_| tr("Could not open the local vault lock."))?;
     file.lock_exclusive()
-        .map_err(|_| "Could not lock the local vault index.")?;
+        .map_err(|_| tr("Could not lock the local vault index."))?;
     Ok(file)
 }
 fn load_index(root: &Path) -> Result<Index, String> {
@@ -645,21 +646,21 @@ fn load_index(root: &Path) -> Result<Index, String> {
 fn write_index(root: &Path, index: &Index) -> Result<(), String> {
     index.validate()?;
     let bytes =
-        serde_json::to_vec_pretty(index).map_err(|_| "Could not encode the local vault index.")?;
+        serde_json::to_vec_pretty(index).map_err(|_| tr("Could not encode the local vault index."))?;
     if bytes.len() as u64 > MAX_INDEX_BYTES {
-        return Err("The local vault index has reached its size limit.".into());
+        return Err(tr("The local vault index has reached its size limit.").into());
     }
     let mut temp =
-        NamedTempFile::new_in(root).map_err(|_| "Could not create the local vault index.")?;
+        NamedTempFile::new_in(root).map_err(|_| tr("Could not create the local vault index."))?;
     temp.write_all(&bytes)
         .and_then(|_| temp.as_file().sync_all())
-        .map_err(|_| "Could not write the local vault index.")?;
+        .map_err(|_| tr("Could not write the local vault index."))?;
     temp.persist(root.join(INDEX_FILE))
-        .map_err(|_| "Could not commit the local vault index.")?;
+        .map_err(|_| tr("Could not commit the local vault index."))?;
     #[cfg(unix)]
     File::open(root)
         .and_then(|dir| dir.sync_all())
-        .map_err(|_| "The vault index was written, but its disk sync could not be confirmed.")?;
+        .map_err(|_| tr("The vault index was written, but its disk sync could not be confirmed."))?;
     Ok(())
 }
 fn current_index(root: &Path, namespace: &str) -> Result<Index, String> {
@@ -669,7 +670,7 @@ fn current_index(root: &Path, namespace: &str) -> Result<Index, String> {
         items: Vec::new(),
     });
     if index.namespace != namespace {
-        return Err("The vault owner changed. Refresh before trying again.".into());
+        return Err(tr("The vault owner changed. Refresh before trying again.").into());
     }
     Ok(index)
 }
@@ -678,7 +679,7 @@ fn unchanged(index: &Index, expected: &Item) -> Result<usize, String> {
         .items
         .iter()
         .position(|item| item.id == expected.id && item.updated_at == expected.updated_at)
-        .ok_or_else(|| "This item changed in another window. Refresh and open it again.".into())
+        .ok_or_else(|| tr("This item changed in another window. Refresh and open it again.").into())
 }
 // A denied or locked credential must not trigger fallback. Only an explicit
 // missing result permits reading the same indexed account in the old service.
@@ -690,7 +691,7 @@ fn read_credential(
         return Ok((bytes, false));
     }
     let bytes = read(LEGACY_SERVICE, name)?
-        .ok_or("The saved credential is missing. Remove its listing and add it again.")?;
+        .ok_or(tr("The saved credential is missing. Remove its listing and add it again."))?;
     Ok((bytes, true))
 }
 
@@ -714,12 +715,12 @@ fn open_item(
 
 fn decode_item(item: &Item, bytes: &[u8]) -> Result<Form, String> {
     let mut secret: Secret = serde_json::from_slice(bytes)
-        .map_err(|_| "This saved item has an unreadable credential payload.")?;
+        .map_err(|_| tr("This saved item has an unreadable credential payload."))?;
     if secret.version != 1 || secret.kind != item.kind {
-        return Err("This saved item has an unsupported credential format.".into());
+        return Err(tr("This saved item has an unsupported credential format.").into());
     }
     if secret.fields.values().any(|value| value.chars().nth(8_192).is_some()) {
-        return Err("This credential contains a field too large to edit safely.".into());
+        return Err(tr("This credential contains a field too large to edit safely.").into());
     }
     let mut form = Form::default();
     form.kind = item.kind;
@@ -771,7 +772,7 @@ fn save_item(
     let mut after = before.clone();
     let position = editing.map(|item| unchanged(&before, item)).transpose()?;
     if editing.is_some_and(|item| item.kind != form.kind) {
-        return Err("Create a new item to use a different kind.".into());
+        return Err(tr("Create a new item to use a different kind.").into());
     }
     let now = Utc::now().to_rfc3339();
     let item = Item {
@@ -791,13 +792,13 @@ fn save_item(
     let name = account(namespace, &item.id)?;
     // An entry created outside the index lock would mask an edit to the old service.
     if form.legacy && read(KEYCHAIN_SERVICE, &name)?.is_some() {
-        return Err("The active credential changed. Reopen it before saving.".into());
+        return Err(tr("The active credential changed. Reopen it before saving.").into());
     }
     let secret = Zeroizing::new(
-        serde_json::to_vec(&form.secret()).map_err(|_| "Could not encode this credential.")?,
+        serde_json::to_vec(&form.secret()).map_err(|_| tr("Could not encode this credential."))?,
     );
     if secret.len() > MAX_SECRET_BYTES {
-        return Err("This credential is too large to save.".into());
+        return Err(tr("This credential is too large to save.").into());
     }
     if let Some(position) = position {
         after.items[position] = item;
@@ -810,8 +811,8 @@ fn save_item(
     let service = if form.legacy { LEGACY_SERVICE } else { KEYCHAIN_SERVICE };
     if let Err(error) = write(service, &name, &secret, editing.is_some()) {
         if write_index(root, &before).is_err() {
-            return Err(format!(
-                "{error} The local index could not be restored; refresh before retrying."
+            return Err(crate::tr_format!(
+                "{error} The local index could not be restored; refresh before retrying.", "{error} 无法恢复本地索引，请刷新后重试。", "{error} 無法還原本機索引，請重新整理後重試。"
             ));
         }
         return Err(error);
@@ -830,28 +831,29 @@ fn remove_item(
     remove(LEGACY_SERVICE, &name)?;
     remove(KEYCHAIN_SERVICE, &name)?;
     index.items.remove(position);
-    write_index(root, &index).map_err(|_| "The credential was deleted, but its local listing could not be removed. Refresh and delete the listing again.")?;
+    write_index(root, &index).map_err(|_| tr("The credential was deleted, but its local listing could not be removed. Refresh and delete the listing again."))?;
     Ok(index)
 }
 
 pub fn view(app: &Mercury) -> Element<'_, AppMessage> {
+    let store_name = tr(STORE_NAME);
     let state = &app.vault;
     let p = ui::palette(app.dark);
     let busy = state.pending.is_some();
     let count = state.index.as_ref().map_or(0, |index| index.items.len());
-    let mut add = button(text("Add").size(12))
+    let mut add = button(text(tr("Add")).size(12))
         .padding([5, 12])
         .style(button::secondary);
     if state.ready() && !state.has_dialog() {
         add = add.on_press(AppMessage::Vault(Message::Add));
     }
-    let mut refresh = button(text("Refresh").size(11)).style(button::text);
+    let mut refresh = button(text(tr("Refresh")).size(11)).style(button::text);
     if !busy {
         refresh = refresh.on_press(AppMessage::Vault(Message::Refresh));
     }
     let mut body = column![
-        row![column![text("Passwords & Logins").size(18), text(format!("{count} saved")).size(11).color(p.muted)].spacing(4), Space::new().width(Fill), refresh, add].spacing(8).align_y(Alignment::Center),
-        text(format!("Store a login, payment card or address in {STORE_NAME}. Secrets stay on this device and outside your conversations.")).size(12).color(p.muted),
+        row![column![text(tr("Passwords & Logins")).size(18), text(crate::tr_format!("{count} saved", "已保存 {count} 项", "已儲存 {count} 項")).size(11).color(p.muted)].spacing(4), Space::new().width(Fill), refresh, add].spacing(8).align_y(Alignment::Center),
+        text(crate::tr_format!("Store a login, payment card or address in {store_name}. Secrets stay on this device and outside your conversations.", "将登录信息、支付卡或地址保存在{store_name}中。敏感信息仅保留在此设备上，不会出现在对话中。", "將登入資訊、支付卡或地址儲存在{store_name}中。敏感資訊僅保留在此裝置上，不會出現在對話中。")).size(12).color(p.muted),
     ].spacing(14);
     if !cfg!(any(
         target_os = "macos",
@@ -859,13 +861,13 @@ pub fn view(app: &Mercury) -> Element<'_, AppMessage> {
         target_os = "linux"
     )) {
         body = body.push(
-            text("Credential Vault is available on macOS, Windows and Linux.")
+            text(tr("Credential Vault is available on macOS, Windows and Linux."))
                 .size(12)
                 .color(p.muted),
         );
     }
     if cfg!(target_os = "linux") {
-        body = body.push(text("Linux needs an unlocked Secret Service keyring, such as GNOME Keyring or KWallet, with a default collection.").size(11).color(p.muted));
+        body = body.push(text(tr("Linux needs an unlocked Secret Service keyring, such as GNOME Keyring or KWallet, with a default collection.")).size(11).color(p.muted));
     }
     if let Some(error) = &state.error {
         body = body.push(
@@ -883,18 +885,18 @@ pub fn view(app: &Mercury) -> Element<'_, AppMessage> {
         body = body.push(
             container(
                 column![
-                    text("Delete this item?").size(15),
-                    text(format!(
-                        "“{}” will be removed. This cannot be undone.",
+                    text(tr("Delete this item?")).size(15),
+                    text(crate::tr_format!(
+                        "“{}” will be removed. This cannot be undone.", "将移除“{}”。此操作无法撤销。", "將移除「{}」。此操作無法撤銷。",
                         item.label
                     ))
                     .size(12),
                     row![
                         Space::new().width(Fill),
-                        button(text("Cancel").size(12))
+                        button(text(tr("Cancel")).size(12))
                             .on_press(AppMessage::Vault(Message::CancelDelete))
                             .style(button::text),
-                        button(text("Delete").size(12))
+                        button(text(tr("Delete")).size(12))
                             .on_press(AppMessage::Vault(Message::ConfirmDelete))
                             .style(button::danger)
                     ]
@@ -916,12 +918,12 @@ pub fn view(app: &Mercury) -> Element<'_, AppMessage> {
         );
     }
     if state.pending == Some(Pending::Load) {
-        body = body.push(text("Loading saved items…").size(12).color(p.muted));
+        body = body.push(text(tr("Loading saved items…")).size(12).color(p.muted));
     } else if state.pending == Some(Pending::Delete) {
-        body = body.push(text("Removing saved item…").size(12).color(p.muted));
+        body = body.push(text(tr("Removing saved item…")).size(12).color(p.muted));
     } else if state.index.is_none() && !busy {
         body = body.push(
-            button(text("Load saved items").size(12))
+            button(text(tr("Load saved items")).size(12))
                 .on_press(AppMessage::Vault(Message::Refresh))
                 .style(button::secondary),
         );
@@ -929,8 +931,8 @@ pub fn view(app: &Mercury) -> Element<'_, AppMessage> {
         body = body.push(
             container(
                 column![
-                    text("Nothing saved yet").size(14),
-                    text("Use Add to save a login, card or address.")
+                    text(tr("Nothing saved yet")).size(14),
+                    text(tr("Use Add to save a login, card or address."))
                         .size(12)
                         .color(p.muted)
                 ]
@@ -950,10 +952,10 @@ pub fn view(app: &Mercury) -> Element<'_, AppMessage> {
                 .spacing(8)
                 .align_y(Alignment::Center);
             if item.has_otp {
-                title = title.push(text("Authenticator key saved").size(10).color(p.muted));
+                title = title.push(text(tr("Authenticator key saved")).size(10).color(p.muted));
             }
-            let mut edit = button(text("Edit").size(11)).style(button::text);
-            let mut delete = button(text("Remove").size(11)).style(button::text);
+            let mut edit = button(text(tr("Edit")).size(11)).style(button::text);
+            let mut delete = button(text(tr("Remove")).size(11)).style(button::text);
             if state.ready() && !state.has_dialog() {
                 edit = edit.on_press(AppMessage::Vault(Message::Edit(item.id.clone())));
                 delete = delete.on_press(AppMessage::Vault(Message::Delete(item.id.clone())));
@@ -964,7 +966,7 @@ pub fn view(app: &Mercury) -> Element<'_, AppMessage> {
                         column![
                             title,
                             text(detail).size(11).color(p.muted),
-                            text(format!("Added {date}")).size(10).color(p.muted)
+                            text(crate::tr_format!("Added {date}", "添加于 {date}", "新增於 {date}")).size(10).color(p.muted)
                         ]
                         .spacing(4)
                         .width(Fill),
@@ -980,20 +982,21 @@ pub fn view(app: &Mercury) -> Element<'_, AppMessage> {
         }
     }
     // The same column, gutters and scrolling as every other settings page.
-    super::settings::settings_content(body.push(text("Native development vault · Browser autofill, agent access and password manager connections are not connected yet.").size(11).color(p.muted)).width(Fill).into())
+    super::settings::settings_content(body.push(text(tr("Native development vault · Browser autofill, agent access and password manager connections are not connected yet.")).size(11).color(p.muted)).width(Fill).into())
 }
 fn editor(app: &Mercury) -> Element<'_, AppMessage> {
+    let store_name = tr(STORE_NAME);
     let state = &app.vault;
     let p = ui::palette(app.dark);
     let title = if state.editing.is_some() {
-        "Edit saved item"
+        tr("Edit saved item")
     } else {
-        "Add a login, card or address"
+        tr("Add a login, card or address")
     };
     let mut body = column![
         text(title).size(15),
-        text(format!(
-            "Stored encrypted in this app’s {STORE_NAME} entries."
+        text(crate::tr_format!(
+            "Stored encrypted in this app’s {store_name} entries.", "加密存储在本应用的{store_name}条目中。", "加密儲存在本應用程式的{store_name}項目中。"
         ))
         .size(11)
         .color(p.muted)
@@ -1011,18 +1014,18 @@ fn editor(app: &Mercury) -> Element<'_, AppMessage> {
         } else {
             text(form.kind.to_string()).size(12).into()
         };
-        body = body.push(column![text("Kind").size(11).color(p.muted), kind].spacing(5));
+        body = body.push(column![text(tr("Kind")).size(11).color(p.muted), kind].spacing(5));
         body = body.push(input(
             form,
             Field::Label,
-            "Label",
-            "e.g. GitHub work account",
+            tr("Label"),
+            tr("e.g. GitHub work account"),
             false,
         ));
         body = body.push(input(
             form,
             Field::Origin,
-            "Site origin",
+            tr("Site origin"),
             if form.kind == Kind::Login {
                 "https://github.com"
             } else {
@@ -1035,7 +1038,7 @@ fn editor(app: &Mercury) -> Element<'_, AppMessage> {
                 body = body.push(
                     row![
                         column![
-                            text("Identifier type").size(11).color(p.muted),
+                            text(tr("Identifier type")).size(11).color(p.muted),
                             pick_list(
                                 [
                                     IdentifierType::Email,
@@ -1048,59 +1051,59 @@ fn editor(app: &Mercury) -> Element<'_, AppMessage> {
                             .text_size(12)
                         ]
                         .spacing(5),
-                        input(form, Field::Identifier, "Identifier", "", false),
+                        input(form, Field::Identifier, tr("Identifier"), "", false),
                     ]
                     .spacing(12)
                     .align_y(Alignment::End),
                 );
-                body = body.push(input(form, Field::Password, "Password", "", true));
+                body = body.push(input(form, Field::Password, tr("Password"), "", true));
                 body = body.push(input(
                     form,
                     Field::Otp,
-                    "Authenticator key (optional)",
-                    "Base32 secret or otpauth:// link",
+                    tr("Authenticator key (optional)"),
+                    tr("Base32 secret or otpauth:// link"),
                     true,
                 ));
-                body = body.push(text("The setup key supplied when you enable 2FA. This native build stores the key; code generation is not connected yet.").size(10).color(p.muted));
+                body = body.push(text(tr("The setup key supplied when you enable 2FA. This native build stores the key; code generation is not connected yet.")).size(10).color(p.muted));
             }
             Kind::Payment => {
-                body = body.push(input(form, Field::CardNumber, "Card number", "", true));
-                body = body.push(input(form, Field::CardName, "Name on card", "", false));
+                body = body.push(input(form, Field::CardNumber, tr("Card number"), "", true));
+                body = body.push(input(form, Field::CardName, tr("Name on card"), "", false));
                 body = body.push(
                     row![
-                        input(form, Field::ExpMonth, "Exp. month", "MM", false),
-                        input(form, Field::ExpYear, "Exp. year", "YYYY", false)
+                        input(form, Field::ExpMonth, tr("Exp. month"), "MM", false),
+                        input(form, Field::ExpYear, tr("Exp. year"), "YYYY", false)
                     ]
                     .spacing(12),
                 );
                 body = body.push(
                     row![
                         input(form, Field::Cvc, "CVC", "", true),
-                        input(form, Field::Postal, "Postal code", "", false)
+                        input(form, Field::Postal, tr("Postal code"), "", false)
                     ]
                     .spacing(12),
                 );
             }
             Kind::Address => {
-                body = body.push(input(form, Field::Line1, "Address line 1", "", false));
+                body = body.push(input(form, Field::Line1, tr("Address line 1"), "", false));
                 body = body.push(input(
                     form,
                     Field::Line2,
-                    "Address line 2 (optional)",
+                    tr("Address line 2 (optional)"),
                     "",
                     false,
                 ));
                 body = body.push(
                     row![
-                        input(form, Field::City, "City", "", false),
-                        input(form, Field::State, "State / region (optional)", "", false)
+                        input(form, Field::City, tr("City"), "", false),
+                        input(form, Field::State, tr("State / region (optional)"), "", false)
                     ]
                     .spacing(12),
                 );
                 body = body.push(
                     row![
-                        input(form, Field::Postal, "Postal code", "", false),
-                        input(form, Field::Country, "Country", "", false)
+                        input(form, Field::Postal, tr("Postal code"), "", false),
+                        input(form, Field::Country, tr("Country"), "", false)
                     ]
                     .spacing(12),
                 );
@@ -1109,9 +1112,9 @@ fn editor(app: &Mercury) -> Element<'_, AppMessage> {
     } else {
         body = body.push(
             text(if state.pending == Some(Pending::Open) {
-                "Opening selected credential…"
+                tr("Opening selected credential…")
             } else {
-                "Saving…"
+                tr("Saving…")
             })
             .size(12)
             .color(p.muted),
@@ -1121,9 +1124,9 @@ fn editor(app: &Mercury) -> Element<'_, AppMessage> {
         Space::new().width(Fill),
         button(
             text(if state.pending == Some(Pending::Save) {
-                "Close"
+                tr("Close")
             } else {
-                "Cancel"
+                tr("Cancel")
             })
             .size(12)
         )
@@ -1133,7 +1136,7 @@ fn editor(app: &Mercury) -> Element<'_, AppMessage> {
     .spacing(8);
     if state.form.is_some() && state.pending.is_none() {
         actions = actions.push(
-            button(text("Save").size(12))
+            button(text(tr("Save")).size(12))
                 .on_press(AppMessage::Vault(Message::Save))
                 .style(button::primary),
         );
@@ -1174,6 +1177,7 @@ fn input<'a>(
 
 #[cfg(target_os = "macos")]
 mod keychain {
+    use crate::i18n::tr;
     use super::MAX_SECRET_BYTES;
     use core_foundation::{
         base::{CFType, CFTypeRef, TCFType},
@@ -1243,11 +1247,11 @@ mod keychain {
             return Ok(());
         }
         Err(match code {
-            -128 | -25293 => "macOS Keychain access was cancelled or denied. You can try again.".into(),
-            -25308 => "macOS Keychain is locked or unavailable. Unlock it, then try again.".into(),
-            NOT_FOUND => "The named credential is missing from macOS Keychain. Remove its listing and add it again.".into(),
-            -25299 => "This named credential already exists. Refresh before trying again.".into(),
-            _ => format!("macOS Keychain could not complete this operation (status {code})."),
+            -128 | -25293 => tr("macOS Keychain access was cancelled or denied. You can try again.").into(),
+            -25308 => tr("macOS Keychain is locked or unavailable. Unlock it, then try again.").into(),
+            NOT_FOUND => tr("The named credential is missing from macOS Keychain. Remove its listing and add it again.").into(),
+            -25299 => tr("This named credential already exists. Refresh before trying again.").into(),
+            _ => crate::tr_format!("macOS Keychain could not complete this operation (status {code}).", "macOS 钥匙串无法完成此操作（状态码 {code}）。", "macOS 鑰匙圈無法完成此操作（狀態碼 {code}）。"),
         })
     }
     pub fn read(namespace: &str, account: &str) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
@@ -1268,9 +1272,9 @@ mod keychain {
         status(code)?;
         let data = result
             .and_then(|value| value.downcast_into::<CFData>())
-            .ok_or("macOS Keychain returned an unsupported item format.")?;
+            .ok_or(tr("macOS Keychain returned an unsupported item format."))?;
         if data.len() < 0 || data.len() as usize > MAX_SECRET_BYTES {
-            return Err("This Keychain credential is too large to open.".into());
+            return Err(tr("This Keychain credential is too large to open.").into());
         }
         Ok(Some(Zeroizing::new(data.bytes().to_vec())))
     }
@@ -1302,20 +1306,22 @@ mod keychain {
 }
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 mod keychain {
+    use crate::i18n::tr;
     use zeroize::Zeroizing;
     pub fn read(_: &str, _: &str) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
-        Err("No native credential store is supported on this operating system.".into())
+        Err(tr("No native credential store is supported on this operating system.").into())
     }
     pub fn write(_: &str, _: &str, _: &[u8], _: bool) -> Result<(), String> {
-        Err("No native credential store is supported on this operating system.".into())
+        Err(tr("No native credential store is supported on this operating system.").into())
     }
     pub fn remove(_: &str, _: &str) -> Result<(), String> {
-        Err("No native credential store is supported on this operating system.".into())
+        Err(tr("No native credential store is supported on this operating system.").into())
     }
 }
 
 #[cfg(target_os = "windows")]
 mod keychain {
+    use crate::i18n::tr;
     use super::MAX_SECRET_BYTES;
     use std::{ptr, slice};
     use windows_sys::Win32::{
@@ -1346,9 +1352,9 @@ mod keychain {
 
     fn error(code: u32) -> String {
         match code {
-            ERROR_ACCESS_DENIED | ERROR_CANCELLED => "Windows Credential Manager access was denied or cancelled. You can try again.".into(),
-            ERROR_NO_SUCH_LOGON_SESSION => "Windows Credential Manager is unavailable for this logon session. Sign in normally, then try again.".into(),
-            _ => format!("Windows Credential Manager could not complete this operation (error {code})."),
+            ERROR_ACCESS_DENIED | ERROR_CANCELLED => tr("Windows Credential Manager access was denied or cancelled. You can try again.").into(),
+            ERROR_NO_SUCH_LOGON_SESSION => tr("Windows Credential Manager is unavailable for this logon session. Sign in normally, then try again.").into(),
+            _ => crate::tr_format!("Windows Credential Manager could not complete this operation (error {code}).", "Windows 凭据管理器无法完成此操作（错误码 {code}）。", "Windows 認證管理員無法完成此操作（錯誤碼 {code}）。"),
         }
     }
     struct Credential(*mut CREDENTIALW);
@@ -1383,7 +1389,7 @@ mod keychain {
             return Err(error(code));
         }
         if credential.is_null() {
-            return Err("Windows Credential Manager returned an empty credential.".into());
+            return Err(tr("Windows Credential Manager returned an empty credential.").into());
         }
         Ok(Some(Credential(credential)))
     }
@@ -1392,13 +1398,13 @@ mod keychain {
         let Some(credential) = lookup(&target)? else { return Ok(None) };
         let value = unsafe { &*credential.0 };
         if value.CredentialBlobSize as usize > MAX_SECRET_BYTES {
-            return Err("This saved credential exceeds the Windows size limit.".into());
+            return Err(tr("This saved credential exceeds the Windows size limit.").into());
         }
         if value.CredentialBlobSize == 0 {
             return Ok(Some(Zeroizing::new(Vec::new())));
         }
         if value.CredentialBlob.is_null() {
-            return Err("Windows Credential Manager returned an unreadable credential.".into());
+            return Err(tr("Windows Credential Manager returned an unreadable credential.").into());
         }
         // The allocation remains owned by `credential` until after the copy.
         Ok(Some(Zeroizing::new(
@@ -1411,17 +1417,17 @@ mod keychain {
     pub fn write(namespace: &str, account: &str, secret: &[u8], edit: bool) -> Result<(), String> {
         if secret.len() > CRED_MAX_CREDENTIAL_BLOB_SIZE as usize {
             return Err(
-                "This credential exceeds Windows Credential Manager's 2,560-byte limit.".into(),
+                tr("This credential exceeds Windows Credential Manager's 2,560-byte limit.").into(),
             );
         }
         let mut target = target(namespace, account);
         let exists = lookup(&target)?.is_some();
         if edit && !exists {
-            return Err("The named credential is missing from Windows Credential Manager. Remove its listing and add it again.".into());
+            return Err(tr("The named credential is missing from Windows Credential Manager. Remove its listing and add it again.").into());
         }
         if !edit && exists {
             return Err(
-                "This named credential already exists. Refresh before trying again.".into(),
+                tr("This named credential already exists. Refresh before trying again.").into(),
             );
         }
         let mut username: Vec<u16> = "Mercury native vault"
@@ -1460,6 +1466,7 @@ mod keychain {
 
 #[cfg(target_os = "linux")]
 mod keychain {
+    use crate::i18n::tr;
     use super::MAX_SECRET_BYTES;
     use secret_service::{
         EncryptionType,
@@ -1480,7 +1487,7 @@ mod keychain {
     fn connect<'a>() -> Result<SecretService<'a>, String> {
         // Refuse a plaintext D-Bus secret session. No session-bus connection is
         // opened at startup or for listing the metadata in the native UI.
-        SecretService::connect(EncryptionType::Dh).map_err(|_| "Could not connect securely to Linux Secret Service. Start a keyring such as GNOME Keyring or KWallet, then try again.".into())
+        SecretService::connect(EncryptionType::Dh).map_err(|_| tr("Could not connect securely to Linux Secret Service. Start a keyring such as GNOME Keyring or KWallet, then try again.").into())
     }
     fn named<'a>(
         service: &'a SecretService<'a>,
@@ -1489,23 +1496,23 @@ mod keychain {
     ) -> Result<Option<Item<'a>>, String> {
         let found = service
             .search_items(attributes(namespace, account))
-            .map_err(|_| "Linux Secret Service could not find this named credential.")?;
+            .map_err(|_| tr("Linux Secret Service could not find this named credential."))?;
         let mut matches = found.unlocked.into_iter().chain(found.locked);
         let item = matches.next();
         if matches.next().is_some() {
-            return Err("The keyring has multiple copies of this app's named credential. Resolve the duplicate in your keyring before retrying.".into());
+            return Err(tr("The keyring has multiple copies of this app's named credential. Resolve the duplicate in your keyring before retrying.").into());
         }
         Ok(item)
     }
     fn unlock(item: &Item<'_>) -> Result<(), String> {
         if item
             .is_locked()
-            .map_err(|_| "Could not read the selected keyring item's lock state.")?
+            .map_err(|_| tr("Could not read the selected keyring item's lock state."))?
         {
-            item.unlock().map_err(|_| "The selected keyring item could not be unlocked. Approve your keyring's prompt, then try again.")?;
+            item.unlock().map_err(|_| tr("The selected keyring item could not be unlocked. Approve your keyring's prompt, then try again."))?;
         }
         item.ensure_unlocked()
-            .map_err(|_| "The selected keyring item is still locked.".into())
+            .map_err(|_| tr("The selected keyring item is still locked.").into())
     }
     pub fn read(namespace: &str, account: &str) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
         let service = connect()?;
@@ -1513,10 +1520,10 @@ mod keychain {
         unlock(&item)?;
         let secret = Zeroizing::new(
             item.get_secret()
-                .map_err(|_| "Linux Secret Service could not read this credential.")?,
+                .map_err(|_| tr("Linux Secret Service could not read this credential."))?,
         );
         if secret.len() > MAX_SECRET_BYTES {
-            return Err("This saved keyring credential is too large to open.".into());
+            return Err(tr("This saved keyring credential is too large to open.").into());
         }
         Ok(Some(secret))
     }
@@ -1524,27 +1531,27 @@ mod keychain {
         let service = connect()?;
         let existing = named(&service, namespace, account)?;
         if edit {
-            let item = existing.ok_or("The named credential is missing from Linux Secret Service. Remove its listing and add it again.")?;
+            let item = existing.ok_or(tr("The named credential is missing from Linux Secret Service. Remove its listing and add it again."))?;
             unlock(&item)?;
             return item
                 .set_secret(secret, "application/json")
-                .map_err(|_| "Linux Secret Service could not update this credential.".into());
+                .map_err(|_| tr("Linux Secret Service could not update this credential.").into());
         }
         if existing.is_some() {
             return Err(
-                "This named credential already exists. Refresh before trying again.".into(),
+                tr("This named credential already exists. Refresh before trying again.").into(),
             );
         }
-        let collection = service.get_default_collection().map_err(|_| "Linux Secret Service has no default collection. Create a default keyring in your password manager, then try again.")?;
+        let collection = service.get_default_collection().map_err(|_| tr("Linux Secret Service has no default collection. Create a default keyring in your password manager, then try again."))?;
         if collection
             .is_locked()
-            .map_err(|_| "Could not read the default keyring's lock state.")?
+            .map_err(|_| tr("Could not read the default keyring's lock state."))?
         {
-            collection.unlock().map_err(|_| "The default keyring could not be unlocked. Approve your keyring's prompt, then try again.")?;
+            collection.unlock().map_err(|_| tr("The default keyring could not be unlocked. Approve your keyring's prompt, then try again."))?;
         }
         collection
             .ensure_unlocked()
-            .map_err(|_| "The default keyring is still locked.")?;
+            .map_err(|_| tr("The default keyring is still locked."))?;
         collection
             .create_item(
                 "Mercury native vault credential",
@@ -1553,7 +1560,7 @@ mod keychain {
                 false,
                 "application/json",
             )
-            .map_err(|_| "Linux Secret Service could not save this credential.")?;
+            .map_err(|_| tr("Linux Secret Service could not save this credential."))?;
         Ok(())
     }
     pub fn remove(namespace: &str, account: &str) -> Result<(), String> {

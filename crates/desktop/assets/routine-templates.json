@@ -2,10 +2,10 @@
  {
   "key": "morning-brief",
   "title": "Morning briefing",
-  "description": "A short daily briefing: today's calendar, weather, and anything urgent waiting on you.",
+  "description": "A daily summary of your calendar, weather and urgent items. Requires the optional Google Workspace skill.",
   "category": "daily",
   "schedule": "{minute} {hour} * * *",
-  "prompt": "Produce a concise morning briefing for the user: today's calendar events, the local weather, and any urgent items. When Gmail/Google Calendar are connected, follow the google-workspace skill's references/daily-brief.md procedure (exact day window, conflict detection, meeting prep, mail-to-meeting links). Keep it short and scannable. If no data sources are connected, give a brief good-morning with the date and offer to connect calendar/email.",
+  "prompt": "Prepare a short morning briefing using catalog:official/productivity/google-workspace and only the data sources already connected for this user. Check today's calendar in local time, flag conflicts and meeting preparation, and link relevant mail. Include local weather if available. If a source is unavailable, say which information is missing. Do not change mail or calendar entries.",
   "slots": [
    {
     "name": "time",
@@ -30,8 +30,9 @@
     "help": "origin = the chat you set this up from (or your configured home channel when created from the dashboard); local = save only, no message; or any connected platform name"
    }
   ],
-  "skills": [
-   "google-workspace"
+  "skills": [],
+  "required_skills": [
+   "official/productivity/google-workspace"
   ]
  },
  {

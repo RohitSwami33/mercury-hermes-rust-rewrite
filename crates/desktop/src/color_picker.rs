@@ -2,6 +2,7 @@
 //! A saturation/value square, a hue slider and a hex field; the chosen colour is applied to
 //! `shell_art` on Apply and restored to the default preset on Reset. Colours are applied
 //! literally, including combinations that read poorly.
+use crate::i18n::tr;
 use super::{Mercury, shell_art, ui};
 use iced::{
     Alignment, Border, Color, Element, Fill, Length, Point, Rectangle, Theme, mouse,
@@ -123,7 +124,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> iced::Task<super::Mes
                 Which::Background => shell_art::Choice { background: Some(shell_art::Ground::Navy), ..Default::default() },
             };
             if let Some(library) = &app.library && let Err(e) = shell_art::choose(library.root(), choice) {
-                app.error(format!("Could not save the color: {e}"));
+                app.error(crate::tr_format!("Could not save the color: {e}", "无法保存颜色：{e}", "無法儲存顏色：{e}"));
             }
         }
         Action::Apply => {
@@ -137,7 +138,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> iced::Task<super::Mes
                 Which::Background => shell_art::Choice { background: Some(shell_art::Ground::Custom(color)), ..Default::default() },
             };
             if let Some(library) = &app.library && let Err(e) = shell_art::choose(library.root(), choice) {
-                app.error(format!("Could not save the color: {e}"));
+                app.error(crate::tr_format!("Could not save the color: {e}", "无法保存颜色：{e}", "無法儲存顏色：{e}"));
             }
         }
         Action::Close => app.color_picker.open = None,
@@ -149,7 +150,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> iced::Task<super::Mes
 pub(super) fn view(app: &Mercury, which: Which) -> Element<'_, super::Message> {
     let p = ui::palette(app.dark);
     let state = &app.color_picker;
-    let title = match which { Which::Accent => "Custom accent", Which::Background => "Custom background" };
+    let title = match which { Which::Accent => tr("Custom accent"), Which::Background => tr("Custom background") };
     let preview = state.hsv.to_color();
     let swatch = container(Space::new().width(40).height(40))
         .style(move |_| preview_style(preview, p.ink(0.2)));
@@ -158,14 +159,14 @@ pub(super) fn view(app: &Mercury, which: Which) -> Element<'_, super::Message> {
     let hue = slider(0.0..=360.0, state.hsv.h, move |h| act(Action::Hue(h))).step(1.0_f32).width(220);
     let hex_field = text_input("#rrggbb", &state.hex).on_input(move |v| act(Action::Hex(v))).padding([6, 8]).size(12);
     let mut warns = column![].spacing(4);
-    if state.hex_error { warns = warns.push(text("Not a colour. Use #rgb or #rrggbb.").size(11).color(Color::from_rgb8(0xc4, 0x0d, 0x0d))); }
-    let apply = button(text("Apply").size(12)).padding([6, 12]).on_press(act(Action::Apply))
+    if state.hex_error { warns = warns.push(text(tr("Not a colour. Use #rgb or #rrggbb.")).size(11).color(Color::from_rgb8(0xc4, 0x0d, 0x0d))); }
+    let apply = button(text(tr("Apply")).size(12)).padding([6, 12]).on_press(act(Action::Apply))
         .style(move |theme, status| { let mut s = button::text(theme, status); s.background = Some(shell_art::accent().fill().into()); s.text_color = shell_art::accent().on(); s.border.radius = 4.0.into(); s });
-    let reset = button(text("Reset").size(12)).padding([6, 12]).on_press(act(Action::Reset)).style(ui::quiet_button);
-    let close = button(text("Close").size(12)).padding([6, 12]).on_press(act(Action::Close)).style(ui::quiet_button);
+    let reset = button(text(tr("Reset")).size(12)).padding([6, 12]).on_press(act(Action::Reset)).style(ui::quiet_button);
+    let close = button(text(tr("Close")).size(12)).padding([6, 12]).on_press(act(Action::Close)).style(ui::quiet_button);
     let body = container(column![
         row![text(title).size(13).font(ui::medium()).color(p.foreground), Space::new().width(Fill), swatch].spacing(12).align_y(Alignment::Center),
-        row![square, column![text("Hue").size(11).color(p.muted), hue, hex_field, warns].spacing(8).width(Fill)].spacing(14),
+        row![square, column![text(tr("Hue")).size(11).color(p.muted), hue, hex_field, warns].spacing(8).width(Fill)].spacing(14),
         row![Space::new().width(Fill), reset, close, apply].spacing(6),
     ].spacing(12)).padding(12).width(Fill);
     // Reuse the settings card role so the panel sits on the ground like the row above it.

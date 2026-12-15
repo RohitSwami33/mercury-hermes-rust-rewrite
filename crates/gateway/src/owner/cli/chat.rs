@@ -1,3 +1,4 @@
+use super::Language;
 use super::operator::Target;
 use crate::client::{ClientMessage, ConnectionState, DEFAULT_REQUEST_TIMEOUT, GatewayClient};
 use anyhow::{Context, Result, bail, ensure};
@@ -6,16 +7,25 @@ use serde_json::{Value, json};
 use std::io::{self, Write};
 use tokio::sync::broadcast::{Receiver, error::RecvError};
 
-const USAGE: &str = "Usage: mercury-gateway chat [TARGET] [--title TITLE] [--model MODEL] MESSAGE
+pub(super) fn help(language: Language) -> String {
+    [
+        language.select("Usage: ", "用法：", "用法："),
+        "mercury-gateway chat [TARGET] [--title TITLE] [--model MODEL] MESSAGE
        mercury-gateway chat [TARGET] --session ID [--expected-route-generation N] MESSAGE
        mercury-gateway chat [TARGET] --session ID --resume [--after N [--epoch E]]
-       mercury-gateway chat [TARGET] --session ID --respond PROMPT_ID --generation N --choice once|deny [--after N [--epoch E]]
-
-Target: --data-dir PATH [--profile NAME] or --url URL [--token-file PATH] [--tls-ca PATH].
-Without a target selector, MERCURY_GATEWAY_URL can select a remote owner; --data-dir or --profile selects a local owner.
-Use the route generation from session.handoff or the owner-only session.route, not the approval --generation.
-Output is JSON Lines. Keep the latest seq and replay_epoch for --resume or --respond.
-Disconnecting does not cancel a turn. Resume never submits a message or decides an approval.";
+       mercury-gateway chat [TARGET] --session ID --respond PROMPT_ID --generation N --choice once|deny [--after N [--epoch E]]\n\n",
+        language.select("Target: ", "目标：", "目標："),
+        "--data-dir PATH [--profile NAME]",
+        language.select(" or ", " 或 ", " 或 "),
+        "--url URL [--token-file PATH] [--tls-ca PATH]",
+        language.select(".\n", "。\n", "。\n"),
+        language.select(
+            "Without a target selector, MERCURY_GATEWAY_URL can select a remote owner; --data-dir or --profile selects a local owner.\nUse the route generation from session.handoff or the owner-only session.route, not the approval --generation.\nOutput is JSON Lines. Keep the latest seq and replay_epoch for --resume or --respond.\nDisconnecting does not cancel a turn. Resume never submits a message or decides an approval.",
+            "未指定目标时，可通过 MERCURY_GATEWAY_URL 选择远程网关。--data-dir 或 --profile 选择本地网关。\n路由版本号取自 session.handoff 或仅所有者可用的 session.route。请勿将审批用的 --generation 用作路由版本号。\n输出为 JSON Lines。请保留最新的 seq 和 replay_epoch，供 --resume 或 --respond 使用。\n断开连接不会取消当前轮次。恢复连接不会提交消息，也不会作出审批决定。",
+            "未指定目標時，可透過 MERCURY_GATEWAY_URL 選擇遠端閘道。--data-dir 或 --profile 選擇本機閘道。\n路由版本號取自 session.handoff 或僅擁有者可用的 session.route。請勿將核准用的 --generation 當成路由版本號。\n輸出為 JSON Lines。請保留最新的 seq 和 replay_epoch，供 --resume 或 --respond 使用。\n中斷連線不會取消目前回合。恢復連線不會送出訊息，也不會作出核准決定。",
+        ),
+    ].concat()
+}
 
 struct Chat {
     session: Option<String>,
@@ -111,7 +121,7 @@ impl Chat {
 
 pub(super) async fn run(target: Target, args: Vec<String>) -> Result<()> {
     let Some(chat) = Chat::parse(args)? else {
-        println!("{USAGE}");
+        println!("{}", help(Language::detect()));
         return Ok(());
     };
     let (client, events) = connect(&target).await?;
