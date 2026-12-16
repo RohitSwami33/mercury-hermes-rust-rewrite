@@ -1963,6 +1963,10 @@ impl Shared {
             })
     }
 
+    fn discovers_static_method(&self, method: &str) -> bool {
+        self.auth.teams.installed() || !teams::METHODS.contains(&method)
+    }
+
     async fn dispatch(self: &Arc<Self>, method: &str, params: &Value, peer: &Peer) -> RpcResult {
         let denied = || RpcError::new(4403, "permission_denied", "Permission denied");
         let bound_profile = peer.principal.as_ref()
@@ -2030,6 +2034,7 @@ impl Shared {
             "rpc.discover" => {
                 let protocols = if peer.scoped() { vec![PROTOCOL] } else { vec!["legacy", PROTOCOL] };
                 let methods: Vec<_> = static_methods()
+                    .filter(|method| self.discovers_static_method(method))
                     .filter(|method| peer.member.is_none_or(|actor| self.member_discovers(&actor, method)))
                     .map(str::to_owned)
                     .chain(self.messaging.stock_methods().into_iter().filter(|_| peer.member.is_none()))

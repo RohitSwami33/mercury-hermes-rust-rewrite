@@ -549,6 +549,89 @@ async fn bundled_owner_has_teams_before_oauth_enrollment() {
 }
 
 #[tokio::test]
+async fn bundled_gateway_host_registers_teams_and_core_host_omits_it_from_discovery() {
+    let teams_methods = [
+        "teams.status",
+        "teams.initialize",
+        "teams.policy",
+        "teams.pending",
+        "teams.apply",
+        "teams.audit",
+    ];
+
+    // 1. Bundled GatewayHost registers Teams consistently with Gateway::start and CLI owner::serve.
+    let fresh = tempfile::tempdir().unwrap();
+    let host = mercury_gateway::GatewayHost::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let mut cfg = mercury_gateway::GatewayConfig::new("bundled-host-token", Default::default());
+    cfg.library_root = fresh.path().to_path_buf();
+    let owner = host.start_profile(cfg).await.unwrap();
+    let client = GatewayClient::new(ClientOptions::default());
+    owner.connect(&client).await.unwrap();
+
+    let discovered = client.request("rpc.discover", json!({})).await.unwrap();
+    let methods: Vec<&str> = discovered["methods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for method in teams_methods {
+        assert!(methods.contains(&method), "bundled GatewayHost must advertise {method}");
+    }
+    let status = client.request("teams.status", json!({})).await.unwrap();
+    assert_eq!(status["initialized"], false);
+    let error = client
+        .request("teams.initialize", json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "Set up the Mercury OAuth owner first");
+    assert!(!fresh.path().join("governance.sqlite3").exists());
+    client.close();
+    host.shutdown().await.unwrap();
+
+    // 2. Core-only GatewayHost (without Teams) omits Teams methods from discovery and refuses governed profiles.
+    let core_fresh = tempfile::tempdir().unwrap();
+    let core_host = mercury_gateway_core::GatewayHost::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let mut core_cfg = mercury_gateway_core::GatewayConfig::new("core-host-token", Default::default());
+    core_cfg.library_root = core_fresh.path().to_path_buf();
+    let core_owner = core_host.start_profile(core_cfg).await.unwrap();
+    let core_client = GatewayClient::new(ClientOptions::default());
+    core_owner.connect(&core_client).await.unwrap();
+
+    let core_discovered = core_client.request("rpc.discover", json!({})).await.unwrap();
+    let core_methods: Vec<&str> = core_discovered["methods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(core_methods.contains(&"ping"));
+    for method in teams_methods {
+        assert!(!core_methods.contains(&method), "core-only host must not advertise {method}");
+    }
+    core_client.close();
+
+    let governed = tempfile::tempdir().unwrap();
+    std::fs::write(governed.path().join("governance.sqlite3"), b"existing-policy").unwrap();
+    let mut governed_cfg = mercury_gateway_core::GatewayConfig::new("governed-token", Default::default());
+    governed_cfg.library_root = governed.path().to_path_buf();
+    let refused = core_host
+        .start_profile(governed_cfg)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("Open this profile using a build that includes Teams"),
+        "unexpected error: {refused}",
+    );
+    core_host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn private_catalog_controls_coordinate_viewers_and_preserve_user_workspace() {
     let dir = tempfile::tempdir().unwrap();
     let _gateway = launch(dir.path());
