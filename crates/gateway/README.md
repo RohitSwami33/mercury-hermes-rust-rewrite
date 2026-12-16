@@ -516,6 +516,21 @@ The backend roadmap covers wider shared-host profile routing, history workflows,
 
 Check [native operations](#supported-operations) and the [parity inventory](../../FEATURE_PARITY.md#gateway-contract-inventory) before relying on a stock method or mutation.
 
+## Messaging approval cards
+
+When a tool call needs approval in a chat, the card shows the call as `name(arguments)` inside a code fence. A fence that would collide with backticks in the command gets longer. Each adapter declares how much prompt text it can send in one message. The gateway fits the card to that limit, so the platform never cuts it.
+
+| Platform | Prompt text limit |
+| --- | --- |
+| Slack | 2,800 UTF-16 units, counting `&` as 5 and `<` or `>` as 4 |
+| Discord | 1,981 UTF-16 units, after the `Approval requested` line |
+| Telegram | 4,000 UTF-16 units |
+| WhatsApp | 940 characters |
+
+If the whole command does not fit, the gateway first sends it in its own fenced message, split by the adapter like any reply. The card then shows a shortened preview ending in "Preview shortened: the full command (N characters) is in the message above." The card is sent after that message settles. Approval counts only when the platform confirmed every part of that message. If any part was refused, discarded or only partly delivered, the card offers **Deny** alone.
+
+A command can contain three backticks, which would end the fence early. If such a command is too long for the card, nothing is sent ahead of it. In that case, and when the full-command message fails, the card reads "Preview shortened (N characters) and the full command could not be shown here, so only Deny is offered. Review it in the CLI or Desktop app." The gateway refuses any approval for that card, including session or persistent approval. It does not rely only on the buttons shown. Who may answer, the redaction of the provider key, and the session and persistent choices granted by room policy are unchanged.
+
 ## Messaging reply files
 
 A tool-enabled channel can request up to eight workspace files per reply with one `MEDIA:` line per file. Each file must be nonempty and at most 4 MiB. The connection must support attachments. The gateway accepts common UTF-8 reports and tables, PDFs, images, audio and video with supported signatures. It refuses hidden or protected names, links, suspected credentials, unknown formats and files that change during staging.

@@ -30,19 +30,18 @@ CREATE TABLE IF NOT EXISTS messaging_slack_feedback (
 );
 ";
 
-pub(super) fn buttons(
-    ingress: &Ingress,
-    attempt: &SendAttempt,
-    action: &str,
-    prompt: &Prompt,
-) -> Result<(String, Option<Value>), GatewayError> {
-    let (text, options) = match prompt {
+fn options(prompt: &Prompt) -> (&str, Vec<(&str, Response)>) {
+    match prompt {
         Prompt::Approval {
             text,
             allow_session,
             allow_persistent,
+            deny_only,
         } => {
-            let mut options = vec![("Approve once", Response::Approve)];
+            let mut options = Vec::new();
+            if !*deny_only {
+                options.push(("Approve once", Response::Approve));
+            }
             if *allow_session {
                 options.push(("Approve for this session", Response::ApproveForSession));
             }
@@ -60,7 +59,16 @@ pub(super) fn buttons(
                 .map(|label| (label.as_str(), Response::Clarify(label.clone())))
                 .collect(),
         ),
-    };
+    }
+}
+
+pub(super) fn buttons(
+    ingress: &Ingress,
+    attempt: &SendAttempt,
+    action: &str,
+    prompt: &Prompt,
+) -> Result<(String, Option<Value>), GatewayError> {
+    let (text, options) = options(prompt);
     let text = super::chunks(text)
         .into_iter()
         .next()
@@ -429,5 +437,43 @@ pub(super) async fn retire(
         }
         Ok(_) => DeliveryResult::Uncertain,
         Err(error) => failure(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn responses(prompt: &Prompt) -> Vec<Response> {
+        options(prompt).1.into_iter().map(|(_, response)| response).collect()
+    }
+
+    #[test]
+    fn a_deny_only_card_offers_deny_alone() {
+        let approval = |deny_only| Prompt::Approval {
+            text: "card".into(),
+            allow_session: true,
+            allow_persistent: true,
+            deny_only,
+        };
+        assert_eq!(
+            responses(&approval(false)),
+            [Response::Approve, Response::ApproveForSession, Response::ApprovePersistently, Response::Deny]
+        );
+        let denied = Prompt::Approval {
+            text: "card".into(),
+            allow_session: false,
+            allow_persistent: false,
+            deny_only: true,
+        };
+        assert_eq!(responses(&denied), [Response::Deny]);
+        assert_eq!(options(&denied).0, "card");
+    }
+
+    #[test]
+    fn the_declared_prompt_limit_is_one_escaped_chunk() {
+        let text = "&".repeat(super::super::PROMPT_TEXT.limit / 5);
+        assert_eq!(super::super::chunks(&text), [text.clone()]);
+        assert_eq!(super::super::chunks(&format!("{text}&")).len(), 2);
     }
 }

@@ -88,6 +88,10 @@ impl Driver {
                 threads: true,
                 attachments: true,
                 interactive_prompts: true,
+                prompt_text: PromptText {
+                    limit: 4_000,
+                    escaped: false,
+                },
                 ..Capabilities::TEXT
             },
         };

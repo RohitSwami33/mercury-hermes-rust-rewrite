@@ -176,6 +176,7 @@ impl AdapterFactory for Factory {
                     prepare_resources: true,
                     ..EffectCapabilities::default()
                 },
+                prompt_text: crate::outbound::PROMPT_TEXT,
                 ..Capabilities::TEXT
             },
         }
