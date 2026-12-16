@@ -116,7 +116,7 @@ async fn verification_status_reports_recorded_evidence_and_stale_edits() {
 
     // A recorded edit after that run makes the evidence stale.
     let edits = json!({"checkpoints_enabled":true});
-    ProfileSettings::update(&profile, edits.as_object().unwrap()).unwrap();
+    ProfileSettings::update(&shared.library, edits.as_object().unwrap()).unwrap();
     let edited = folder.join("src.rs");
     let later = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let index = json!({"records":[{

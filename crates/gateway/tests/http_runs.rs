@@ -144,7 +144,7 @@ fn new_session(home: &std::path::Path) -> String {
 
 fn manual_approvals(home: &std::path::Path) {
     let changes = json!({"approval_mode":"manual"});
-    ProfileSettings::update(home, changes.as_object().unwrap()).unwrap();
+    ProfileSettings::update(&Library::open(home).unwrap(), changes.as_object().unwrap()).unwrap();
 }
 
 async fn launch(home: &std::path::Path, provider: &Provider) -> RunningGateway {
