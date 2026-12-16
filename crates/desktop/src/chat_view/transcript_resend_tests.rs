@@ -572,6 +572,28 @@ fn a_retry_of_the_same_resend_reuses_its_submission_id() {
 }
 
 #[test]
+fn a_different_resend_never_reuses_an_earlier_submission_id() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let summary = resend_chat(&mut app);
+        app.history.turns.push(saved_turn("ask again", vec![]));
+        for (params, origin) in [
+            // Same origin, different text: a new question, not a retry of the old one.
+            (json!({"session_id":summary.id.clone(),"text":"something else"}), Origin::Transcript),
+            // Identical parameters, different origin: the composer's send is its own submission.
+            (json!({"session_id":summary.id.clone(),"text":"ask again"}), Origin::Composer),
+        ] {
+            // Each case starts from an idle chat with the earlier submission still recorded.
+            app.chat.submitting = false;
+            app.chat.pending = Some(PendingSubmission { id: "earlier".into(), params, origin });
+            let _task = app.update(Message::Resend(app.run_id, 0));
+            assert_ne!(app.chat.pending.as_ref().unwrap().id, "earlier",
+                "a {origin:?} submission that differs from the pending one gets a fresh id");
+        }
+    });
+}
+
+#[test]
 fn resends_the_original_turn_with_its_attachments_and_preserves_the_composer() {
     crate::interaction_tests::isolated_ui_test(|| {
         tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
