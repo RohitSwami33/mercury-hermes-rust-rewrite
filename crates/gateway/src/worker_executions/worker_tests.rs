@@ -670,3 +670,636 @@ fn registry_persist_effect_refusal_commits_no_receipt() {
         .unwrap();
     assert_eq!(stored, json!({"value": "empty"}));
 }
+
+#[test]
+fn registry_persist_fences_an_unpublished_receipt_and_replays_the_same_payload() {
+    let (dir, registry) = temp_registry();
+    let secret = digest("s".repeat(32).as_str());
+    registry
+        .register(
+            1,
+            1,
+            || Ok((0, false)),
+            "exec-1",
+            "session-1",
+            Some(0),
+            "compute",
+            &secret,
+            0,
+            0.0,
+        )
+        .unwrap();
+    registry
+        .adopt(1, 1, || Ok(0), "exec-1", "session-1", Some(0), &secret)
+        .unwrap();
+
+    // The effect lands, then the registry cannot be replaced, so its
+    // publication fails: exactly the durable state the report describes.
+    let applied = std::cell::Cell::new(0usize);
+    let body = json!({"title": "First", "source": "user"});
+    let workers = dir.path().join("workers");
+    type Blocker = std::rc::Rc<std::cell::RefCell<Option<Box<dyn std::any::Any>>>>;
+    let blocker: Blocker = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let held = blocker.clone();
+    let mut landed = |_ctx: &EffectContext, _op: &str, _body: &Value| {
+        applied.set(applied.get() + 1);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let handle = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(3)
+                .open(workers.join("executions.json"))
+                .unwrap();
+            *held.borrow_mut() = Some(Box::new(handle));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = &held;
+            std::fs::set_permissions(&workers, std::fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        Ok(json!({"value": true}))
+    };
+    let failed = registry
+        .persist(
+            Some(1),
+            1,
+            0,
+            "exec-1",
+            "session-1",
+            Some(0),
+            Some(1),
+            "session.title",
+            &body,
+            &mut landed,
+        )
+        .unwrap_err();
+    assert_eq!(failed.code, -32603);
+    assert_eq!(applied.get(), 1);
+    let stored: Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.path().join("workers").join("executions.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stored["receipts"].as_array().unwrap().len(), 1, "{stored}");
+    assert_eq!(stored["receipts"][0]["pending"], true, "{stored}");
+
+    // Release the registry for the retries.
+    #[cfg(windows)]
+    drop(blocker.borrow_mut().take());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&workers, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    // A conflicting payload cannot reuse the fenced sequence ...
+    let different = json!({"title": "Different", "source": "user"});
+    let mut other = |_ctx: &EffectContext, _op: &str, _body: &Value| Ok(json!({"value": true}));
+    assert_eq!(
+        reason(
+            &registry
+                .persist(
+                    Some(1),
+                    1,
+                    0,
+                    "exec-1",
+                    "session-1",
+                    Some(0),
+                    Some(1),
+                    "session.title",
+                    &different,
+                    &mut other
+                )
+                .unwrap_err()
+        ),
+        "admission_conflict"
+    );
+
+    // ... across an owner restart, because the fence is on disk ...
+    let restarted = Registry::new(dir.path().to_path_buf());
+    assert_eq!(
+        reason(
+            &restarted
+                .persist(
+                    Some(1),
+                    1,
+                    0,
+                    "exec-1",
+                    "session-1",
+                    Some(0),
+                    Some(1),
+                    "session.title",
+                    &different,
+                    &mut other
+                )
+                .unwrap_err()
+        ),
+        "admission_conflict"
+    );
+
+    // ... while the exact payload settles it once and replays afterwards.
+    // A replay whose effect fails keeps the fence: the earlier write may have
+    // landed, so only the same payload may try again.
+    let mut failing = |_ctx: &EffectContext, _op: &str, _body: &Value| {
+        Err(RpcError::internal("fixture replay failed"))
+    };
+    assert_eq!(
+        restarted
+            .persist(
+                Some(1),
+                1,
+                0,
+                "exec-1",
+                "session-1",
+                Some(0),
+                Some(1),
+                "session.title",
+                &body,
+                &mut failing
+            )
+            .unwrap_err()
+            .code,
+        -32603
+    );
+    assert_eq!(
+        reason(
+            &restarted
+                .persist(
+                    Some(1),
+                    1,
+                    0,
+                    "exec-1",
+                    "session-1",
+                    Some(0),
+                    Some(1),
+                    "session.title",
+                    &different,
+                    &mut other
+                )
+                .unwrap_err()
+        ),
+        "admission_conflict"
+    );
+    // A contract refusal on replay keeps the fence too: the earlier attempt
+    // may already have committed.
+    let mut refusing = |_ctx: &EffectContext, _op: &str, _body: &Value| {
+        Err(invalid("fixture replay refused"))
+    };
+    assert_eq!(
+        reason(
+            &restarted
+                .persist(
+                    Some(1),
+                    1,
+                    0,
+                    "exec-1",
+                    "session-1",
+                    Some(0),
+                    Some(1),
+                    "session.title",
+                    &body,
+                    &mut refusing
+                )
+                .unwrap_err()
+        ),
+        "invalid_params"
+    );
+    assert_eq!(
+        reason(
+            &restarted
+                .persist(
+                    Some(1),
+                    1,
+                    0,
+                    "exec-1",
+                    "session-1",
+                    Some(0),
+                    Some(1),
+                    "session.title",
+                    &different,
+                    &mut other
+                )
+                .unwrap_err()
+        ),
+        "admission_conflict"
+    );
+    let calls = std::cell::Cell::new(0usize);
+    let mut exact = |_ctx: &EffectContext, _op: &str, _body: &Value| {
+        calls.set(calls.get() + 1);
+        Ok(json!({"value": true}))
+    };
+    assert_eq!(
+        restarted
+            .persist(
+                Some(1),
+                1,
+                0,
+                "exec-1",
+                "session-1",
+                Some(0),
+                Some(1),
+                "session.title",
+                &body,
+                &mut exact
+            )
+            .unwrap(),
+        json!({"value": true})
+    );
+    assert_eq!(calls.get(), 1);
+    assert_eq!(
+        restarted
+            .persist(
+                Some(1),
+                1,
+                0,
+                "exec-1",
+                "session-1",
+                Some(0),
+                Some(1),
+                "session.title",
+                &body,
+                &mut exact
+            )
+            .unwrap(),
+        json!({"value": true})
+    );
+    assert_eq!(calls.get(), 1, "a settled receipt replays without the effect");
+}
+
+#[test]
+fn registry_persist_contract_refusal_releases_the_sequence() {
+    let (_dir, registry) = temp_registry();
+    let secret = digest("s".repeat(32).as_str());
+    registry
+        .register(
+            1,
+            1,
+            || Ok((0, false)),
+            "exec-1",
+            "session-1",
+            Some(0),
+            "compute",
+            &secret,
+            0,
+            0.0,
+        )
+        .unwrap();
+    registry
+        .adopt(1, 1, || Ok(0), "exec-1", "session-1", Some(0), &secret)
+        .unwrap();
+
+    let mut refused =
+        |_ctx: &EffectContext, _op: &str, _body: &Value| Err(invalid("refused by effect"));
+    assert_eq!(
+        reason(
+            &registry
+                .persist(
+                    Some(1),
+                    1,
+                    0,
+                    "exec-1",
+                    "session-1",
+                    Some(0),
+                    Some(1),
+                    "session.lifecycle",
+                    &json!({}),
+                    &mut refused
+                )
+                .unwrap_err()
+        ),
+        "invalid_params"
+    );
+    // A proven contract refusal committed nothing, so another payload may use
+    // the sequence; an internal error keeps it fenced instead.
+    let mut accepted = |_ctx: &EffectContext, _op: &str, _body: &Value| Ok(json!({"value": "empty"}));
+    assert_eq!(
+        registry
+            .persist(
+                Some(1),
+                1,
+                0,
+                "exec-1",
+                "session-1",
+                Some(0),
+                Some(1),
+                "session.lifecycle",
+                &json!({"other": true}),
+                &mut accepted
+            )
+            .unwrap(),
+        json!({"value": "empty"})
+    );
+}
+
+#[test]
+fn a_registry_written_before_pending_receipts_still_replays() {
+    let (dir, registry) = temp_registry();
+    let secret = digest("s".repeat(32).as_str());
+    registry
+        .register(
+            1,
+            1,
+            || Ok((0, false)),
+            "exec-1",
+            "session-1",
+            Some(0),
+            "compute",
+            &secret,
+            0,
+            0.0,
+        )
+        .unwrap();
+    registry
+        .adopt(1, 1, || Ok(0), "exec-1", "session-1", Some(0), &secret)
+        .unwrap();
+    let mut effect = |_ctx: &EffectContext, _op: &str, _body: &Value| Ok(json!({"value": "empty"}));
+    let first = registry
+        .persist(
+            Some(1),
+            1,
+            0,
+            "exec-1",
+            "session-1",
+            Some(0),
+            Some(1),
+            "session.lifecycle",
+            &json!({}),
+            &mut effect,
+        )
+        .unwrap();
+
+    // A registry written before receipts carried `pending` must replay as
+    // settled, never re-run its effect.
+    let path = dir.path().join("workers").join("executions.json");
+    let mut stored: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    for receipt in stored["receipts"].as_array_mut().unwrap() {
+        receipt.as_object_mut().unwrap().remove("pending");
+    }
+    assert!(!stored.to_string().contains("pending"));
+    std::fs::write(&path, serde_json::to_string_pretty(&stored).unwrap()).unwrap();
+    let restarted = Registry::new(dir.path().to_path_buf());
+    let calls = std::cell::Cell::new(0usize);
+    let mut replay = |_ctx: &EffectContext, _op: &str, _body: &Value| {
+        calls.set(calls.get() + 1);
+        Ok(json!({"value": "empty"}))
+    };
+    assert_eq!(
+        restarted
+            .persist(
+                Some(1),
+                1,
+                0,
+                "exec-1",
+                "session-1",
+                Some(0),
+                Some(1),
+                "session.lifecycle",
+                &json!({}),
+                &mut replay
+            )
+            .unwrap(),
+        first
+    );
+    assert_eq!(calls.get(), 0, "a legacy receipt is already settled");
+}
+
+#[test]
+fn registry_persist_runs_no_effect_when_the_registry_cannot_be_saved() {
+    let (dir, registry) = temp_registry();
+    let secret = digest("s".repeat(32).as_str());
+    registry
+        .register(
+            1,
+            1,
+            || Ok((0, false)),
+            "exec-1",
+            "session-1",
+            Some(0),
+            "compute",
+            &secret,
+            0,
+            0.0,
+        )
+        .unwrap();
+    registry
+        .adopt(1, 1, || Ok(0), "exec-1", "session-1", Some(0), &secret)
+        .unwrap();
+
+    // Make the registry unreplaceable: a held handle without delete sharing on
+    // Windows, a read-only directory elsewhere. The intent save is the first
+    // write, so the effect must never run.
+    let workers = dir.path().join("workers");
+    #[cfg(windows)]
+    let blocked = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(workers.join("executions.json"))
+            .unwrap()
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&workers, std::fs::Permissions::from_mode(0o500)).unwrap();
+    }
+
+    let applied = std::cell::Cell::new(0usize);
+    let mut effect = |_ctx: &EffectContext, _op: &str, _body: &Value| {
+        applied.set(applied.get() + 1);
+        Ok(json!({"value": true}))
+    };
+    let body = json!({"title": "First", "source": "user"});
+    let refused = registry
+        .persist(
+            Some(1),
+            1,
+            0,
+            "exec-1",
+            "session-1",
+            Some(0),
+            Some(1),
+            "session.title",
+            &body,
+            &mut effect,
+        )
+        .unwrap_err();
+    assert_eq!(refused.code, -32603);
+    assert_eq!(applied.get(), 0, "no effect runs before its intent is durable");
+
+    #[cfg(windows)]
+    drop(blocked);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&workers, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    assert_eq!(
+        registry
+            .persist(
+                Some(1),
+                1,
+                0,
+                "exec-1",
+                "session-1",
+                Some(0),
+                Some(1),
+                "session.title",
+                &body,
+                &mut effect
+            )
+            .unwrap(),
+        json!({"value": true})
+    );
+    assert_eq!(applied.get(), 1);
+}
+
+#[test]
+fn registry_persist_title_fences_and_replays_against_the_real_catalog() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = mercury_library::Library::open(dir.path()).unwrap();
+    let session = library.create_session(None, Some("Before")).unwrap();
+    let registry = Registry::new(dir.path().to_path_buf());
+    let secret = digest("s".repeat(32).as_str());
+    registry
+        .register(
+            1,
+            1,
+            || Ok((0, false)),
+            "exec-1",
+            &session.id,
+            Some(0),
+            "compute",
+            &secret,
+            0,
+            0.0,
+        )
+        .unwrap();
+    registry
+        .adopt(1, 1, || Ok(0), "exec-1", &session.id, Some(0), &secret)
+        .unwrap();
+
+    // The catalog write lands, then the publication is lost.
+    let first = std::cell::Cell::new(true);
+    let body = json!({"title": "First", "source": "user"});
+    let mut title = |_ctx: &EffectContext, _op: &str, body: &Value| {
+        let result = worker_title_effect(&library, &session.id, body);
+        if first.replace(false) {
+            assert_eq!(
+                result.unwrap(),
+                json!({"value": true}),
+                "the catalog write must land before the lost publication"
+            );
+            return Err(RpcError::internal("fixture lost the registry publication"));
+        }
+        result
+    };
+    let failed = registry
+        .persist(
+            Some(1),
+            1,
+            0,
+            "exec-1",
+            &session.id,
+            Some(0),
+            Some(1),
+            "session.title",
+            &body,
+            &mut title,
+        )
+        .unwrap_err();
+    assert_eq!(failed.code, -32603);
+    assert_eq!(library.session(&session.id).unwrap().title, "First");
+
+    // A conflicting payload cannot reuse the fenced sequence ...
+    let different = json!({"title": "Different", "source": "user"});
+    let mut other = |_ctx: &EffectContext, _op: &str, _body: &Value| Ok(json!({"value": true}));
+    assert_eq!(
+        reason(
+            &registry
+                .persist(
+                    Some(1),
+                    1,
+                    0,
+                    "exec-1",
+                    &session.id,
+                    Some(0),
+                    Some(1),
+                    "session.title",
+                    &different,
+                    &mut other
+                )
+                .unwrap_err()
+        ),
+        "admission_conflict"
+    );
+    assert_eq!(library.session(&session.id).unwrap().title, "First");
+
+    // ... across an owner restart ...
+    let restarted = Registry::new(dir.path().to_path_buf());
+    let reopened = mercury_library::Library::open(dir.path()).unwrap();
+    assert_eq!(
+        reason(
+            &restarted
+                .persist(
+                    Some(1),
+                    1,
+                    0,
+                    "exec-1",
+                    &session.id,
+                    Some(0),
+                    Some(1),
+                    "session.title",
+                    &different,
+                    &mut other
+                )
+                .unwrap_err()
+        ),
+        "admission_conflict"
+    );
+
+    // ... while the exact payload settles it once and replays afterwards.
+    let calls = std::cell::Cell::new(0usize);
+    let mut exact = |_ctx: &EffectContext, _op: &str, body: &Value| {
+        calls.set(calls.get() + 1);
+        worker_title_effect(&reopened, &session.id, body)
+    };
+    assert_eq!(
+        restarted
+            .persist(
+                Some(1),
+                1,
+                0,
+                "exec-1",
+                &session.id,
+                Some(0),
+                Some(1),
+                "session.title",
+                &body,
+                &mut exact
+            )
+            .unwrap(),
+        json!({"value": true})
+    );
+    assert_eq!(calls.get(), 1);
+    assert_eq!(reopened.session(&session.id).unwrap().title, "First");
+    assert_eq!(
+        restarted
+            .persist(
+                Some(1),
+                1,
+                0,
+                "exec-1",
+                &session.id,
+                Some(0),
+                Some(1),
+                "session.title",
+                &body,
+                &mut exact
+            )
+            .unwrap(),
+        json!({"value": true})
+    );
+    assert_eq!(calls.get(), 1, "a settled receipt replays without the effect");
+}
