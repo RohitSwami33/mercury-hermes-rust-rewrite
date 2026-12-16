@@ -38,7 +38,7 @@ Compared [Hermes Desktop 1.0.0](https://hermes-assets.nousresearch.com/releases/
 
 ## Downloads
 
-Download [Mercury v0.3.1](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/tag/v0.3.1) for your platform.
+Download [Mercury v0.4.0](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/tag/v0.4.0) for your platform.
 
 | Platform | Installer or disk image | Archive |
 | --- | --- | --- |
