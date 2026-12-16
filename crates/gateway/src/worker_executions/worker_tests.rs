@@ -1064,6 +1064,10 @@ fn a_registry_written_before_pending_receipts_still_replays() {
     assert_eq!(calls.get(), 0, "a legacy receipt is already settled");
 }
 
+// The registry is blocked through a Windows handle without delete sharing.
+// On Unix the same blocked publication after the effect is covered by
+// `registry_persist_fences_an_unpublished_receipt_and_replays_the_same_payload`.
+#[cfg(windows)]
 #[test]
 fn registry_persist_runs_no_effect_when_the_registry_cannot_be_saved() {
     let (dir, registry) = temp_registry();
@@ -1086,11 +1090,9 @@ fn registry_persist_runs_no_effect_when_the_registry_cannot_be_saved() {
         .adopt(1, 1, || Ok(0), "exec-1", "session-1", Some(0), &secret)
         .unwrap();
 
-    // Make the registry unreplaceable: a held handle without delete sharing on
-    // Windows, a read-only directory elsewhere. The intent save is the first
-    // write, so the effect must never run.
+    // Hold the registry file without delete sharing: the intent save is the
+    // first write and cannot replace it, so the effect must never run.
     let workers = dir.path().join("workers");
-    #[cfg(windows)]
     let blocked = {
         use std::os::windows::fs::OpenOptionsExt;
         std::fs::OpenOptions::new()
@@ -1099,11 +1101,6 @@ fn registry_persist_runs_no_effect_when_the_registry_cannot_be_saved() {
             .open(workers.join("executions.json"))
             .unwrap()
     };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&workers, std::fs::Permissions::from_mode(0o500)).unwrap();
-    }
 
     let applied = std::cell::Cell::new(0usize);
     let mut effect = |_ctx: &EffectContext, _op: &str, _body: &Value| {
@@ -1128,13 +1125,7 @@ fn registry_persist_runs_no_effect_when_the_registry_cannot_be_saved() {
     assert_eq!(refused.code, -32603);
     assert_eq!(applied.get(), 0, "no effect runs before its intent is durable");
 
-    #[cfg(windows)]
     drop(blocked);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&workers, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
     assert_eq!(
         registry
             .persist(
