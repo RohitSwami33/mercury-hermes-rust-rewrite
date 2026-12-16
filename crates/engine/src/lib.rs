@@ -3,6 +3,7 @@ pub use attachment::{Attachment, MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES, MAX_ATTA
 /// The largest prompt the gateway admits; generated prompts are built to fit it.
 pub const MAX_PROMPT_BYTES: usize = 262_144;
 mod channel_attachments;
+mod channel_skill;
 pub use channel_attachments::{ChannelAttachment, ChannelAttachments, MAX_CHANNEL_ATTACHMENT_READ};
 pub mod environment;
 pub mod language;
@@ -799,14 +800,7 @@ impl Session {
             .map(|name| {
                 ensure!(allow_tools && self.settings.skill_tools && allowed_skills.is_some_and(|scope| scope.contains(name)),
                     "This skill is unavailable for the channel");
-                let arguments = json!({"name":name, "limit":300});
-                let local = tools::invoke("skill_view", &arguments, &self.tools);
-                let mut document = merge_skills(&self.profile_root, "skill_view", &arguments, local)?;
-                let text = document["content"].as_str().context("Skill document has no text")?;
-                ensure!(text.len() <= 64 * 1024, "Skill document exceeds the channel turn limit");
-                let text = text.to_owned();
-                record_skill_read(&self.profile_root, &mut document)?;
-                Ok::<_, anyhow::Error>(text)
+                channel_skill::read(&self.profile_root, &self.tools, name)
             }).transpose()?;
         let channel_instructions = channel_policy.and_then(|policy| policy.prompt.as_deref())
             .into_iter().chain(selected_skill.as_deref()).collect::<Vec<_>>().join("\n\n");
