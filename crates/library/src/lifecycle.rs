@@ -62,6 +62,32 @@ pub struct MemoryDeletionSource {
     pub protected: Option<serde_json::Value>,
 }
 
+/// A caller's last word on a chat, asked inside the catalog write that would
+/// archive or remove it.
+pub type DeletionGuard = dyn Fn(&SessionSummary) -> bool + Send + Sync;
+
+/// What `Library::archive_for_deletion` found in its catalog write.
+#[derive(Debug)]
+pub enum DeletionArchive {
+    /// The chat is gone, active, or no longer passes the caller's check.
+    /// Nothing changed.
+    Refused,
+    /// The chat was archived already.
+    Kept,
+    /// This call archived the chat.
+    Set(SessionSummary),
+}
+
+/// Where `Library::delete_archived_guarded` stopped.
+#[derive(Debug)]
+pub enum GuardedDeletion {
+    /// The chat no longer passes the caller's check. Nothing changed.
+    Refused,
+    /// The catalog no longer lists the chat. `cleanup` is the file removal
+    /// that follows the commit, which a later deletion retries.
+    Committed { cleanup: Result<()> },
+}
+
 /// Whether the chat was ever bound to profile memory. One that cannot be read counts as bound.
 fn has_memory_binding(directory: &Path) -> bool {
     match std::fs::read(directory.join("gateway.json")) {
@@ -106,6 +132,36 @@ impl Library {
     }
 
     pub fn delete_archived_with_memory(&self, id: &str, protected: Option<serde_json::Value>) -> Result<()> {
+        match self.delete_archived_guarded(id, protected, &|_| true)? {
+            GuardedDeletion::Committed { cleanup } => cleanup,
+            GuardedDeletion::Refused => Ok(()),
+        }
+    }
+
+    /// Archive a chat for the deletion that follows, only while `eligible`
+    /// holds for the stored record and the chat is not the active one. The
+    /// check and the flag share one catalog write, so a chat selected or
+    /// pinned a moment earlier is refused instead of losing its marker here.
+    pub fn archive_for_deletion(&self, id: &str, eligible: &DeletionGuard) -> Result<DeletionArchive> {
+        self.with_catalog(true, |catalog| {
+            let active = catalog.active_session.as_deref() == Some(id);
+            let Some(record) = catalog.sessions.iter_mut().find(|record| record.id == id) else {
+                return Ok(DeletionArchive::Refused);
+            };
+            if active || !eligible(&self.summary(record)) {
+                return Ok(DeletionArchive::Refused);
+            }
+            if record.archived {
+                return Ok(DeletionArchive::Kept);
+            }
+            record.archived = true;
+            Ok(DeletionArchive::Set(self.summary(record)))
+        })
+    }
+
+    /// `delete_archived_with_memory` behind a caller's check that runs inside
+    /// the catalog write removing the chat. An error means nothing was removed.
+    pub fn delete_archived_guarded(&self, id: &str, protected: Option<serde_json::Value>, eligible: &DeletionGuard) -> Result<GuardedDeletion> {
         let directory=self.session_dir(id)?;
         let lock=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(directory.join("session.lock"))?;
         lock.try_lock_exclusive().context("Close the conversation before deleting it")?;
@@ -115,8 +171,11 @@ impl Library {
             "Use the authenticated gateway to delete a conversation with a protected memory source");
         let bound = has_memory_binding(&directory);
         let roster = self.roster_audience(id)?;
-        self.with_catalog(true,|catalog|{
+        let removed = self.with_catalog(true,|catalog|{
             let record=find_session(catalog,id)?;
+            if !eligible(&self.summary(record)) {
+                return Ok(false);
+            }
             ensure!(record.archived && catalog.active_session.as_deref()!=Some(id),"Only archived, inactive conversations can be deleted here");
             catalog.sessions.retain(|s|s.id!=id);
             catalog.pinned_order.retain(|p|p!=id);
@@ -127,9 +186,13 @@ impl Library {
                     catalog.memory_deletion_sources.insert(id.to_owned(), MemoryDeletionSource { roster, protected });
                 }
             }
-            Ok(())
+            Ok(true)
         })?;
-        self.finish_deletions()
+        Ok(if removed {
+            GuardedDeletion::Committed { cleanup: self.finish_deletions() }
+        } else {
+            GuardedDeletion::Refused
+        })
     }
     /// Deletion commits leave this receipt even after session file cleanup. Reliquary recorded the
     /// copy's owner before staging it, so an interrupted copy can be removed without the chat.
