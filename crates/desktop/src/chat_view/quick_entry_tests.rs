@@ -115,8 +115,8 @@ fn slash_prompts_keep_their_command_semantics_outside_the_composer() {
                 "Side question — answer it without changing the current task:\n\nwhere",
             ),
             (
-                "/goal finish",
-                "Standing goal for this session — keep working on it across turns until it is achieved:\n\nfinish",
+                "/review",
+                "Independently review the work just discussed (code, docs or PR). Report concrete issues, most severe first.",
             ),
         ] {
             let summary = draft_chat(&mut app, false);
@@ -124,6 +124,14 @@ fn slash_prompts_keep_their_command_semantics_outside_the_composer() {
             assert_eq!(app.chat.pending.as_ref().unwrap().params["text"], expected);
             assert_draft(&app, &summary);
         }
+        // A goal command belongs to the owner parser, not to the model.
+        let summary = draft_chat(&mut app, false);
+        let task = crate::slash::run_with_origin(&mut app, "/goal finish", false).unwrap();
+        assert!(app.banner.is_none(), "the goal command runs natively");
+        assert!(app.chat.pending.is_none(), "a goal command submits no model prompt");
+        assert!(app.chat.pending_plugin.is_none(), "a ready chat dispatches at once");
+        drop(task);
+        assert_draft(&app, &summary);
         for (running, line, sends_literal) in [
             (true, "/queue /skills", true),
             (false, "/queue /skills", false),
