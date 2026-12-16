@@ -99,6 +99,9 @@ pub fn registry_root(home: &Path) -> Result<&Path> {
 
 impl mercury_engine::profile_home::ProfileTarget for Library {
     fn lock_for_write(&self) -> Result<mercury_engine::profile_home::ProfileWrite<'_>> {
+        if mercury_engine::profile_home::is_named_home(registry_root(self.root())?) {
+            return mercury_engine::profile_home::ProfileWrite::named(self.root(), self.identity());
+        }
         let registry = self.lock_profile_mutations()?;
         Self::refuse_incomplete_deletion(self.root())?;
         mercury_engine::profile_home::ProfileWrite::locked(self.root(), self.identity(), registry)

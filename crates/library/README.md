@@ -134,7 +134,9 @@ The gateway uses `Library::branch_session_keyed(source_id, title, count, request
 
 ## Roster transcripts
 
-New bots get a profile ID before they appear in the roster. When opening a direct or group session for an older bot, `Library::bot_session_profile` checks its roster entry and ownership marker before adding a missing ID. The marker still controls deletion. Reusing a bot name gives its replacement a fresh profile ID.
+New bots get a profile ID before they appear in the roster. When opening a session for an older bot, `Library::bot_session_profile` checks its roster entry, directory and any recorded ownership before adding a missing ID. A legacy roster with no owner and no marker can start plugins. Removing that bot still retains the directory. Only a marker that matches the recorded owner permits deletion.
+
+For a bot inside a named profile, plugin and settings writes lock the outer registry before the bot registry. A parent rename waits for local writes to finish. Later writes from an old handle fail even if the same parent and bot names are reused.
 
 Creating a named profile reports an occupied name when another profile owns the destination. A storage failure such as denied write access includes the operating system error.
 

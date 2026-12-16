@@ -119,14 +119,39 @@ pub trait ProfileTarget {
 pub struct ProfileWrite<'a> {
     pub(crate) root: &'a Path,
     pub(crate) identity: Option<&'a str>,
-    _registry: Option<std::fs::File>,
+    _registries: Vec<std::fs::File>,
 }
 
 impl<'a> ProfileWrite<'a> {
+    /// A bot can live under a named profile. Lock from the outermost registry
+    /// inward, so moving any parent waits until the local write has finished.
+    pub fn named(root: &'a Path, identity: Option<&'a str>) -> Result<Self> {
+        ensure!(is_named_home(root) && identity.is_some(), "Reopen the named profile before saving");
+        let homes: Vec<_> = root.ancestors().step_by(2).take_while(|home| is_named_home(home)).collect();
+        let mut locks = Vec::with_capacity(homes.len());
+        for home in homes.into_iter().rev() {
+            let registry = home.parent().and_then(Path::parent).context("Missing profile registry")?;
+            // The parent is now stable. Don't even create a lock file inside a
+            // replacement if the bot disappeared or its name was reused.
+            if !locks.is_empty() {
+                ensure_live(root, identity)?;
+            }
+            locks.push(lock_registry(registry)?);
+            let name = home.file_name().and_then(|n| n.to_str()).context("Missing profile name")?;
+            let marker = registry.join(format!("{DELETE_RECORD_PREFIX}{name}"));
+            ensure!(
+                matches!(std::fs::symlink_metadata(marker), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+                "Profile deletion is pending"
+            );
+        }
+        ensure_live(root, identity)?;
+        Ok(Self { root, identity, _registries: locks })
+    }
+
     pub fn locked(root: &'a Path, identity: Option<&'a str>, registry: std::fs::File) -> Result<Self> {
         ensure_live(root, identity)?;
         ensure!(!is_named_home(root) || identity.is_some(), "Reopen the named profile before saving");
-        Ok(Self { root, identity, _registry: Some(registry) })
+        Ok(Self { root, identity, _registries: vec![registry] })
     }
 }
 
@@ -135,7 +160,7 @@ impl<'a> ProfileWrite<'a> {
 impl ProfileTarget for Path {
     fn lock_for_write(&self) -> Result<ProfileWrite<'_>> {
         ensure!(!is_named_home(self), "Use the opened profile when saving to a named home");
-        Ok(ProfileWrite { root: self, identity: None, _registry: None })
+        Ok(ProfileWrite { root: self, identity: None, _registries: Vec::new() })
     }
 }
 
