@@ -140,7 +140,14 @@ impl Shared {
 
     fn session_control_snapshot(session: &LiveSession) -> Value {
         let view = lock(&session.view);
-        let state = view.authority.session_loop.as_ref();
+        Self::control_snapshot_of(&view.authority)
+    }
+
+    /// The control snapshot of one authority record. `session_control_snapshot` reads it through
+    /// the session lock; a mutation that must recheck an expected revision compares against the
+    /// record it is about to change, under the same lock.
+    pub(super) fn control_snapshot_of(authority: &authority::Authority) -> Value {
+        let state = authority.session_loop.as_ref();
         let loop_snapshot = state.and_then(|state| state.control_snapshot());
         let goal_snapshot = state.and_then(|state| state.control_goal_snapshot());
         let updated_at = state
@@ -230,6 +237,25 @@ impl Shared {
                 "This session control requires the native gateway protocol",
             ));
         }
+        // A dismissal carries the control revision it was offered on. Core rechecks it under the
+        // session lock, so a delayed reply or a replacement goal never clears a different one.
+        let expected = if action == "goal.clear" {
+            match params["args"].get("revision") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(revision)) if !revision.trim().is_empty() => {
+                    Some(revision.trim())
+                }
+                Some(_) => {
+                    return Err(RpcError::new(
+                        4004,
+                        "invalid_params",
+                        "args.revision must be a non-empty string",
+                    ));
+                }
+            }
+        } else {
+            None
+        };
         let session = self.attached(params, peer).await?;
         if UNSUPPORTED.contains(&action) {
             return Err(RpcError::unsupported(format!(
@@ -259,7 +285,7 @@ impl Shared {
             _ => LoopCommand::ClearCriteria,
         };
         let result = self
-            .control_session_loop(session.clone(), command, None)
+            .control_session_loop(session.clone(), command, None, expected)
             .await?;
         let control = Self::session_control_snapshot(&session);
         self.emit(

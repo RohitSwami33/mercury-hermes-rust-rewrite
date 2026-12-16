@@ -125,7 +125,12 @@ impl Shared {
             let session =
                 session.ok_or_else(|| RpcError::invalid("An attached conversation is required"))?;
             let result = self
-                .control_session_loop(session, command, optional_string(params, "request_id")?)
+                .control_session_loop(
+                    session,
+                    command,
+                    optional_string(params, "request_id")?,
+                    None,
+                )
                 .await?;
             return Ok(reply(action, args, result));
         }

@@ -3,6 +3,7 @@ use super::*;
 use serde_json::{Value, json};
 
 pub(super) mod approval_mode;
+pub(super) mod goal;
 pub(super) mod listing;
 pub(super) mod machines;
 #[cfg(test)]
@@ -59,6 +60,7 @@ fn has_workspace(path: &str) -> bool {
 pub(super) struct View {
     pub(super) connection: Option<Arc<remote::Connection>>,
     approval: approval_mode::State,
+    pub(super) goal: goal::State,
     listing_revision: u64,
     sid: Option<String>,
     pub detach: Option<CancellationToken>,
@@ -118,6 +120,7 @@ impl View {
     fn mark_unready(&mut self) {
         self.ready = false;
         self.approval = Default::default();
+        self.goal.reset();
     }
     pub fn is_remote(&self) -> bool { matches!(self.connection.as_ref().map(|c| &c.route), Some(remote::Route::Remote { .. })) }
     pub fn route_key(&self) -> Option<String> { self.connection.as_ref()?.route.view_key() }
@@ -125,6 +128,8 @@ impl View {
     /// no gateway to hear from; the local profile's key names its own list.
     pub fn route_event_key(&self) -> String { self.connection.as_ref().map(|connection| connection.route.event_key()).unwrap_or_else(|| "local".into()) }
     pub(super) fn connection(&self) -> Option<Arc<remote::Connection>> { self.connection.clone() }
+    /// The session this window has attached; a surface outside this module addresses it by id.
+    pub(super) fn session_id(&self) -> Option<&str> { self.sid.as_deref() }
     pub(super) fn connected(&self) -> bool { self.connection.as_ref().is_some_and(|connection|connection.is_open()) }
     pub fn remote_not_ready(&self) -> bool {
         !self.ready && self.is_remote()
@@ -1298,6 +1303,8 @@ impl Mercury {
                 let reply = if was_running && !self.running { self.read_finished_reply() } else { Task::none() };
                 let scroll = if self.follow_stream { self.schedule_chat_scroll_restore() } else { Task::none() };
                 followup = Task::batch([plugin, super::slash::refresh(self), reply, scroll]);
+                // A resume re-anchors the goal row, but only a read tells what the owner holds now.
+                followup = Task::batch([followup, self.refresh_goal()]);
                 self.approvals = snapshot["prompts"]
                     .as_array()
                     .map(|v| v.iter().collect::<Vec<_>>())
@@ -1351,6 +1358,8 @@ impl Mercury {
                                 self.error(e);
                             }
                         }
+                        // A goal turn may have parked, paused or achieved the goal.
+                        followup = Task::batch([followup, self.refresh_goal()]);
                     }
                     "message.error" | "error" => {
                         self.error(p["message"].as_str().unwrap_or(tr("Gateway request failed")))
@@ -1381,6 +1390,8 @@ impl Mercury {
                             self.show_memory_recall(status);
                         }
                     }
+                    // The owner pushed the goal and loop it now holds; no extra read is needed.
+                    "session.control.update" => self.accept_goal_event(p),
                     "subagent.progress" => {
                         if let Ok(progress) =
                             serde_json::from_value::<mercury_engine::subagents::Progress>(p.clone())
