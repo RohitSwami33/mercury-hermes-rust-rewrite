@@ -90,11 +90,7 @@ impl Session {
         let key = crate::prompt_snapshot::scope(&self.directory, &self.profile_root, "native");
         let mut tools = Vec::new();
         if let Some(pinned) = self.store.prompt_snapshot(&key) {
-            let mut system = pinned.system;
-            if !pinned.plugin_prompt.is_empty() {
-                system.push_str("\n\n");
-                system.push_str(&pinned.plugin_prompt);
-            }
+            let mut system = pinned.with_plugin_prompt(&pinned.system);
             crate::redact_system(&mut system, settings.redact_secrets, provider.config());
             messages[0]["content"] = serde_json::Value::String(system);
             tools = pinned.tools;

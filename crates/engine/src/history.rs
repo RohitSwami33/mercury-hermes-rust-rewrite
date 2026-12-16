@@ -177,6 +177,18 @@ pub(crate) struct PromptSnapshot {
     pub(crate) owners: BTreeMap<String, String>,
 }
 
+impl PromptSnapshot {
+    /// `base` followed by what the plugins pinned for this conversation, when they pinned any.
+    pub(crate) fn with_plugin_prompt(&self, base: &str) -> String {
+        let mut system = base.to_owned();
+        if !self.plugin_prompt.is_empty() {
+            system.push_str("\n\n");
+            system.push_str(&self.plugin_prompt);
+        }
+        system
+    }
+}
+
 /// Where chats were kept before `mercury.db`. Read until the chat is next opened by its owner.
 const LEGACY: &str = "conversation.json";
 /// The running turn between two full saves of `LEGACY`.
@@ -802,6 +814,14 @@ mod storage_tests {
         let mut schedules = Store::session_loop_deadlines(root.path()).unwrap();
         schedules.sort();
         assert_eq!(schedules, vec![("armed".into(), Some(1000)), ("pending".into(), None)]);
+    }
+
+    #[test]
+    fn a_pinned_plugin_prompt_follows_the_system_prompt_only_when_there_is_one() {
+        let mut snapshot = PromptSnapshot { system: "pinned".into(), host_system: None, plugin_prompt: String::new(), plugin_references: vec![], tools: vec![], owners: BTreeMap::new() };
+        assert_eq!(snapshot.with_plugin_prompt("base"), "base");
+        snapshot.plugin_prompt = "plugins".into();
+        assert_eq!(snapshot.with_plugin_prompt("base"), "base\n\nplugins");
     }
 
     #[test]
