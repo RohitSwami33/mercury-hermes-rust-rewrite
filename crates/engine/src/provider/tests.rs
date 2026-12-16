@@ -621,34 +621,38 @@ async fn openai_stream_assembles_parallel_tool_deltas_over_real_http() {
 
 #[tokio::test]
 async fn native_anthropic_stream_assembles_tools_and_sends_native_headers() {
-    let (captured_tx, mut captured_rx) = mpsc::channel(1);
+    // Every request is kept and none waits on the test, so a stream that is read as ending early
+    // or never ending shows up as a failed call or a second request instead of a stalled handler.
+    let requests = Arc::new(std::sync::Mutex::new(Vec::<(HeaderMap, Value)>::new()));
+    let seen = requests.clone();
     let router = Router::new().route(
         "/v1/messages",
-        post(
-            move |headers: HeaderMap, Json(body): Json<Value>| async move {
-                captured_tx.send((headers, body)).await.unwrap();
-                sse(ANTHROPIC_TOOLS)
-            },
-        ),
+        post(move |headers: HeaderMap, Json(body): Json<Value>| {
+            seen.lock().unwrap().push((headers, body));
+            async { sse(ANTHROPIC_TOOLS) }
+        }),
     );
     let (base, server) = serve(router).await;
     let mut config = config(format!("{base}/v1/messages"));
     config.api_key = "unit-test-key".into();
     let provider = Provider::new(config).unwrap();
     let mut text = String::new();
-    let calls = provider
-        .stream(user_messages(), |delta| {
-            text.push_str(delta);
-            Ok(())
-        })
+    let stream = provider.stream(user_messages(), |delta| {
+        text.push_str(delta);
+        Ok(())
+    });
+    let calls = tokio::time::timeout(Duration::from_secs(20), stream)
         .await
+        .expect("the stream settles without waiting on a retry")
         .unwrap();
     assert_eq!(text, "I'll read the note.");
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0].id, "toolu_read");
     assert_eq!(calls[0].arguments, "{\"path\":\"notes/hello.txt\"}");
     assert_eq!(calls[1].arguments, "{}");
-    let (headers, body) = captured_rx.recv().await.unwrap();
+    let mut requests = std::mem::take(&mut *requests.lock().unwrap());
+    assert_eq!(requests.len(), 1, "a complete stream is not requested again");
+    let (headers, body) = requests.remove(0);
     assert_eq!(headers["x-api-key"], "unit-test-key");
     assert_eq!(headers["anthropic-version"], "2023-06-01");
     assert!(!headers.contains_key("authorization"));
@@ -1489,6 +1493,29 @@ async fn a_decoded_stream_error_keeps_the_code_beside_its_error_object() {
         .unwrap_err();
     assert_eq!(anthropic.to_string(), "Provider stream error — insufficient_balance: Insufficient account balance");
     assert_eq!(failure(&anthropic), FailureKind::Quota);
+
+    // Responses reports a failure nested in the response or as a top-level error event. Either
+    // one ends the stream at that event with its code shown.
+    let responses = |event: Value| {
+        let mut stream = ResponsesStream::default();
+        let error = stream.accept(&event.to_string(), &mut |_| Ok(())).unwrap_err();
+        assert!(!stream.done);
+        error
+    };
+    let quota = json!({"code":"insufficient_quota","message":"You exceeded your current quota"});
+    for event in [
+        json!({"type":"response.failed","response":{"status":"failed","error":quota}}),
+        json!({"type":"error","error":quota}),
+        json!({"type":"response.error","error":quota}),
+        json!({"type":"error","code":"insufficient_quota","message":"You exceeded your current quota"}),
+    ] {
+        let error = responses(event.clone());
+        assert_eq!(error.to_string(), "Provider stream error — insufficient_quota: You exceeded your current quota", "{event}");
+        assert_eq!(failure(&error), FailureKind::Quota, "{event}");
+    }
+    let overloaded = responses(json!({"type":"response.failed","response":{"error":{"code":"server_error","message":"The server had an error"}}}));
+    assert_eq!(overloaded.to_string(), "Provider stream error — server_error: The server had an error");
+    assert_ne!(failure(&overloaded), FailureKind::Quota);
 
     // The explicit SSE error event takes the same path, and the configured key stays out of it.
     let attempts = Arc::new(AtomicUsize::new(0));
