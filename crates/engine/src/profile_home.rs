@@ -133,11 +133,10 @@ pub fn lock_named_registries(root: &Path, expected: Option<&str>) -> Result<Vec<
     let mut locks = Vec::with_capacity(homes.len());
     for home in homes.into_iter().rev() {
         let registry = home.parent().and_then(Path::parent).context("Missing profile registry")?;
-        // Check before creating even a lock file inside a replacement parent.
-        if !locks.is_empty() {
-            ensure_live(root, expected)?;
-        }
         locks.push(lock_registry(registry)?);
+        // Check under each lock, before creating a lock in the next registry
+        // and again once the innermost registry is stable.
+        ensure_live(root, expected)?;
         let name = home.file_name().and_then(|n| n.to_str()).context("Missing profile name")?;
         let marker = registry.join(format!("{DELETE_RECORD_PREFIX}{name}"));
         ensure!(
@@ -146,7 +145,6 @@ pub fn lock_named_registries(root: &Path, expected: Option<&str>) -> Result<Vec<
         );
         check_bot_deletion(registry, name)?;
     }
-    ensure_live(root, expected)?;
     Ok(locks)
 }
 
