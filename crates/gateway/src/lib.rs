@@ -1623,7 +1623,7 @@ impl Shared {
         };
         let actual_workspace = workspace.clone().unwrap_or_else(|| dir.join("workspace"));
         let profile = match summary.bot.as_deref() {
-            Some(name) if !name.starts_with("group:") => self.library.bot_profile(name).map_err(RpcError::internal)?,
+            Some(name) if !name.starts_with("group:") => self.library.bot_session_profile(name).map_err(RpcError::internal)?,
             _ => self.library.root().to_owned(),
         };
         let engine = if settings.channel_route.is_some() {
@@ -3933,7 +3933,7 @@ impl Shared {
             if let Some(member) = &admission.group {
                 ensure!(self.library.bots()?.iter().any(|bot| bot.name == member.name), "Group member no longer exists");
                 if !members.contains_key(&member.name) {
-                    let profile = self.library.bot_profile(&member.name)?;
+                    let profile = self.library.bot_session_profile(&member.name)?;
                     let variant = engine.profile_variant(&profile, &id)?;
                     if let Some(controls) = variant.process_controls() { lock(&session.member_controls).insert(member.name.clone(), controls); }
                     members.insert(member.name.clone(), variant);

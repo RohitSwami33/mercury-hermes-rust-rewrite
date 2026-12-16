@@ -134,6 +134,8 @@ The gateway uses `Library::branch_session_keyed(source_id, title, count, request
 
 ## Roster transcripts
 
+New bots get a profile ID before they appear in the roster. When opening a direct or group session for an older bot, `Library::bot_session_profile` checks its roster entry and ownership marker before adding a missing ID. The marker still controls deletion. Reusing a bot name gives its replacement a fresh profile ID.
+
 Creating a named profile reports an occupied name when another profile owns the destination. A storage failure such as denied write access includes the operating system error.
 
 The catalog keeps canonical Bot Chat and Group Chat transcripts under their existing session IDs. `registered_bots` returns stable registrations. Renaming a bot's display name leaves its registration unchanged. `roster_audience(session_id)` reads the original bot registration and profile name or durable group ID from the session record. Existing active roster chats derive the binding from the current registry and persist it on their next open.

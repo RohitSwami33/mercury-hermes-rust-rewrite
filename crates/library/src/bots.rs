@@ -204,6 +204,22 @@ impl Library {
         ensure!(profiles::valid_name(name), "Invalid bot name");
         Ok(self.root.join("profiles").join(name))
     }
+    /// Open a bot home for a session. Older bots can predate profile IDs.
+    /// Mint that first ID only after checking the roster and ownership marker.
+    pub fn bot_session_profile(&self, name: &str) -> Result<PathBuf> {
+        let _profiles = self.lock_profiles()?;
+        let _bots = self.lock_roster()?;
+        let roster = self.read_roster()?;
+        ensure!(!roster.profile_deletions.contains_key(name), "Retry deleting this bot before opening it");
+        let (home, owned) = self.checked_bot_profile(&roster, name)?
+            .context("The bot profile is unavailable")?;
+        Self::refuse_incomplete_deletion(&home)?;
+        if owned {
+            profiles::named_home_identity(&home)?;
+        }
+        Ok(home)
+    }
+
     /// Verify a bot profile is an exact canonical direct child of this library.
     /// Destructive cleanup separately requires its saved ownership marker.
     /// `None` is allowed after a prior directory-removal attempt, while the
@@ -281,6 +297,7 @@ impl Library {
         let owner = new_id("bot-owner");
         let initialized = (|| -> Result<()> {
             atomic_json(&profile.join(PROFILE_OWNER), &ProfileOwner { name: name.clone(), id: owner.clone() })?;
+            mercury_engine::profile_home::write_identity(&profile)?;
             fs::write(profile.join("SOUL.md"), soul(&bot, instructions))?;
             // A bot starts from the main profile's settings, then owns its own copy.
             let main_settings = self.root.join("agent-settings.json");
@@ -289,7 +306,9 @@ impl Library {
         })();
         if let Err(error) = initialized {
             // Remove only files initialized here; unrelated files are retained.
-            for file in [PROFILE_OWNER, "SOUL.md", "agent-settings.json"] { let _ = fs::remove_file(profile.join(file)); }
+            for file in [PROFILE_OWNER, mercury_engine::profile_home::IDENTITY_FILE, "SOUL.md", "agent-settings.json"] {
+                let _ = fs::remove_file(profile.join(file));
+            }
             let _ = fs::remove_dir(&profile);
             return Err(error);
         }
@@ -467,6 +486,52 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bot_profile_ids_are_fresh_on_creation_and_name_reuse() {
+        use mercury_engine::profile_home::{ProfileTarget, identity};
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let bot = library.create_bot("Worker", "", "", "").unwrap();
+        let home = library.bot_profile(&bot.name).unwrap();
+        let original = identity(&home).unwrap().unwrap();
+        let runtime = mercury_engine::plugins::PluginRuntime::new(home.clone(), None);
+        assert!(runtime.lock_for_write().is_ok());
+        library.delete_bot(&bot.name).unwrap();
+        assert!(runtime.lock_for_write().is_err());
+        assert!(!home.exists());
+        library.create_bot("Worker", "", "", "").unwrap();
+        assert_ne!(identity(&home).unwrap().unwrap(), original);
+        assert!(runtime.lock_for_write().is_err());
+        assert!(!home.join("plugin-data").exists());
+    }
+
+    #[test]
+    fn opening_an_older_bot_checks_ownership_before_recording_its_first_profile_id() {
+        use mercury_engine::profile_home::{IDENTITY_FILE, identity};
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let bot = library.create_bot("Worker", "", "", "").unwrap();
+        let home = library.bot_profile(&bot.name).unwrap();
+        let marker = home.join(PROFILE_OWNER);
+        let owner = fs::read(&marker).unwrap();
+        fs::remove_file(home.join(IDENTITY_FILE)).unwrap();
+        fs::remove_file(&marker).unwrap();
+        assert!(library.bot_session_profile(&bot.name).is_err());
+        assert_eq!(identity(&home).unwrap(), None);
+        fs::write(&marker, owner).unwrap();
+        assert_eq!(library.bot_session_profile(&bot.name).unwrap(), home);
+        let original = identity(&home).unwrap().unwrap();
+        library.bot_session_profile(&bot.name).unwrap();
+        assert_eq!(identity(&home).unwrap().unwrap(), original);
+
+        let mut roster = library.read_roster().unwrap();
+        roster.profile_deletions.insert(bot.name.clone(), roster.profile_owners[&bot.name].clone());
+        atomic_json(&library.roster_path(), &roster).unwrap();
+        fs::remove_file(home.join(IDENTITY_FILE)).unwrap();
+        assert!(library.bot_session_profile(&bot.name).is_err());
+        assert_eq!(identity(&home).unwrap(), None);
+    }
 
     #[test]
     fn bot_creation_does_not_adopt_an_existing_profile() {
