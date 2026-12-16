@@ -75,30 +75,16 @@ impl Recording {
             discard: discard.clone(),
         };
         std::thread::spawn(move || {
-            let result = record(&stop, mode, microphone, &device, |name, rate| {
-                let _ = sender.try_send((epoch, Signal::InputOpened(name, rate)));
-            })
-            .map_err(Signal::InputFailure)
-            .and_then(|samples| {
-                let Some((samples, locale)) = transcription_input(samples, locale, mode, &discard)
-                else {
-                    return Ok(String::new());
-                };
+            let transcribe = |samples, locale| {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
-                    .map_err(|e| Signal::Failure(e.to_string()))?;
+                    .map_err(|e| e.to_string())?;
                 runtime
                     .block_on(speech.transcribe(data, samples, locale, discard.clone()))
-                    .map_err(|e| Signal::Failure(format!("{e:#}")))
-            });
-            if !discard.is_cancelled() {
-                let signal = match result {
-                    Ok(text) => Signal::Transcript(text, true),
-                    Err(signal) => signal,
-                };
-                let _ = sender.send_blocking((epoch, signal));
-            }
+                    .map_err(|e| format!("{e:#}"))
+            };
+            run(&stop, &discard, mode, microphone, &device, locale, epoch, &sender, transcribe);
         });
         recording
     }
@@ -111,6 +97,69 @@ impl Drop for Recording {
         // Drop also cancels decoding after Finish (for example, when changing chats).
         self.discard.cancel();
         self.stop.store(true, Ordering::Release);
+    }
+}
+
+/// One recording from open microphone to its single result. A discarded recording sends nothing.
+fn run(
+    stop: &AtomicBool,
+    discard: &CancellationToken,
+    mode: Mode,
+    microphone: Microphone,
+    device: &Choice,
+    locale: String,
+    epoch: u64,
+    sender: &async_channel::Sender<(u64, Signal)>,
+    transcribe: impl FnOnce(Vec<i16>, String) -> Result<String, String>,
+) {
+    let take = record(stop, mode, microphone, device, |name, rate| {
+        let _ = sender.try_send((epoch, Signal::InputOpened(name, rate)));
+    });
+    let signal = outcome(take, locale, mode, discard, transcribe);
+    if !discard.is_cancelled() {
+        let _ = sender.send_blocking((epoch, signal));
+    }
+}
+
+/// The result of a take, transcribing it at most once. When the device ended the take and its
+/// speech then cannot be transcribed, both causes are reported as the device failure they began
+/// with, so the caller stops using that input instead of treating it as a recognizer fault.
+fn outcome(
+    take: Result<Take, String>,
+    locale: String,
+    mode: Mode,
+    discard: &CancellationToken,
+    transcribe: impl FnOnce(Vec<i16>, String) -> Result<String, String>,
+) -> Signal {
+    let take = match take {
+        Ok(take) => take,
+        Err(failure) => return Signal::InputFailure(failure),
+    };
+    let Some((samples, locale)) = transcription_input(take.samples, locale, mode, discard) else {
+        return heard(String::new(), take.interrupted);
+    };
+    match (transcribe(samples, locale), take.interrupted) {
+        (Ok(text), interrupted) => heard(text, interrupted),
+        (Err(error), None) => Signal::Failure(error),
+        (Err(error), Some(reason)) => Signal::InputFailure(format!("{reason} {error}")),
+    }
+}
+
+/// What one recording captured.
+#[derive(Debug, PartialEq, Eq)]
+struct Take {
+    samples: Vec<i16>,
+    /// The device failure that ended a manual take before the user stopped it.
+    interrupted: Option<String>,
+}
+
+/// The words of a finished take. One the device cut short carries the reason, and one with no
+/// words is only the device failure.
+fn heard(text: String, interrupted: Option<String>) -> Signal {
+    match interrupted {
+        None => Signal::Transcript(text, true),
+        Some(reason) if text.trim().is_empty() => Signal::InputFailure(reason),
+        Some(reason) => Signal::Interrupted(text, reason),
     }
 }
 
@@ -150,16 +199,23 @@ fn record(
     microphone: Microphone,
     device: &Choice,
     opened: impl FnOnce(String, u32),
-) -> Result<Vec<i16>, String> {
+) -> Result<Take, String> {
     let captured = Arc::new(Mutex::new(Captured::default()));
     let stream = (microphone.0)(mode, captured.clone(), device)?;
     opened(stream.name.clone(), stream.rate);
     let started = Instant::now();
+    let mut interrupted = None;
     while !stop.load(Ordering::Acquire) && started.elapsed() < MAX {
         std::thread::sleep(Duration::from_millis(50));
         let state = captured.lock().unwrap();
         if let Some(failure) = &state.failure {
-            return Err(failure.clone());
+            // Only a manual take is offered as a draft. A conversation would send what it
+            // heard, and wake audio never reaches the composer.
+            if mode != Mode::Dictation {
+                return Err(failure.clone());
+            }
+            interrupted = Some(failure.clone());
+            break;
         }
         if pause_elapsed(mode, state.last_heard, Instant::now()) {
             break;
@@ -175,7 +231,15 @@ fn record(
     {
         return Err(error);
     }
-    Ok(captured_pcm(&state, rate, mode, started.elapsed()))
+    let samples = captured_pcm(&state, rate, mode, started.elapsed());
+    match interrupted {
+        // Nothing usable was heard, so this is only a device failure.
+        Some(failure) if samples.is_empty() => Err(failure),
+        interrupted => Ok(Take {
+            samples,
+            interrupted,
+        }),
+    }
 }
 
 fn open_input(
@@ -428,8 +492,244 @@ mod tests {
                 |_, _| {}
             )
             .unwrap(),
-            [8191, 8191, -16383, -16383]
+            Take {
+                samples: vec![8191, 8191, -16383, -16383],
+                interrupted: None,
+            }
         );
+    }
+
+    #[test]
+    fn a_manual_take_keeps_its_speech_when_the_device_ends_before_stop() {
+        let ended_after_speech = Microphone(|_, captured, _| {
+            let mut captured = captured.lock().unwrap();
+            add(&mut captured, &[0.25, -0.5], None);
+            captured.failure = Some("fixture device ended".into());
+            Ok(InputStream {
+                name: "Test".into(),
+                rate: RATE,
+                _stream: None,
+            })
+        });
+        let take = |mode, microphone| {
+            record(
+                &AtomicBool::new(false),
+                mode,
+                microphone,
+                &Choice::Default,
+                |_, _| {},
+            )
+        };
+        assert_eq!(
+            take(Mode::Dictation, ended_after_speech).unwrap(),
+            Take {
+                samples: vec![8191, -16383],
+                interrupted: Some("fixture device ended".into()),
+            }
+        );
+        // A conversation would send what it heard, and wake audio is never a draft.
+        for mode in [Mode::Conversation, Mode::Wake] {
+            assert_eq!(
+                take(mode, ended_after_speech).unwrap_err(),
+                "fixture device ended"
+            );
+        }
+        let ended_in_silence = Microphone(|_, captured, _| {
+            let mut captured = captured.lock().unwrap();
+            add(&mut captured, &[0.0, 0.0], None);
+            captured.failure = Some("fixture device ended".into());
+            Ok(InputStream {
+                name: "Test".into(),
+                rate: RATE,
+                _stream: None,
+            })
+        });
+        assert_eq!(
+            take(Mode::Dictation, ended_in_silence).unwrap_err(),
+            "fixture device ended"
+        );
+    }
+
+    #[test]
+    fn an_interrupted_take_is_offered_only_when_it_has_words() {
+        assert!(matches!(heard("words".into(), None), Signal::Transcript(text, true) if text == "words"));
+        assert!(matches!(heard(String::new(), None), Signal::Transcript(text, true) if text.is_empty()));
+        assert!(matches!(
+            heard("words".into(), Some("ended".into())),
+            Signal::Interrupted(text, reason) if text == "words" && reason == "ended"
+        ));
+        assert!(matches!(heard(" \n".into(), Some("ended".into())), Signal::InputFailure(reason) if reason == "ended"));
+    }
+
+    /// Speech, then the device ends on its own a moment after the stream opens.
+    const ENDS_AFTER_SPEECH: Microphone = Microphone(|_, captured, _| {
+        add(&mut captured.lock().unwrap(), &[0.25, -0.5], None);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            captured.lock().unwrap().failure = Some("fixture device ended".into());
+        });
+        Ok(InputStream {
+            name: "Test".into(),
+            rate: RATE,
+            _stream: None,
+        })
+    });
+
+    #[test]
+    fn a_device_end_stays_an_input_failure_when_the_speech_cannot_be_transcribed() {
+        let live = CancellationToken::new();
+        let take = |interrupted: Option<&str>| {
+            Ok(Take {
+                samples: vec![1, 2],
+                interrupted: interrupted.map(str::to_owned),
+            })
+        };
+        let failing = |_, _| Err("The local speech model is unavailable".to_owned());
+        // Both causes are shown, and the caller follows the input-failure path.
+        assert!(matches!(
+            outcome(take(Some("fixture device ended")), String::new(), Mode::Dictation, &live, failing),
+            Signal::InputFailure(reason) if reason == "fixture device ended The local speech model is unavailable"
+        ));
+        // A recognizer fault on a take the user stopped is still only that.
+        assert!(matches!(
+            outcome(take(None), String::new(), Mode::Dictation, &live, failing),
+            Signal::Failure(reason) if reason == "The local speech model is unavailable"
+        ));
+        assert!(matches!(
+            outcome(Err("fixture device unavailable".into()), String::new(), Mode::Dictation, &live, failing),
+            Signal::InputFailure(reason) if reason == "fixture device unavailable"
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_failed_offline_recognizer_after_a_device_end_reports_the_device_and_a_second_take_opens() {
+        let home = tempfile::tempdir().unwrap();
+        // A file where the model folder belongs: the recognizer fails without any network.
+        let blocked_profile = home.path().join("profile");
+        std::fs::write(&blocked_profile, []).unwrap();
+        let (sender, receiver) = async_channel::unbounded();
+        let next = async || {
+            tokio::time::timeout(Duration::from_secs(10), receiver.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let start = |epoch| {
+            Recording::start(
+                blocked_profile.clone(),
+                Speech::default(),
+                String::new(),
+                Mode::Dictation,
+                epoch,
+                sender.clone(),
+                ENDS_AFTER_SPEECH,
+                Choice::Default,
+            )
+        };
+
+        let first = start(1);
+        assert!(matches!(next().await, (1, Signal::InputOpened(..))));
+        let (epoch, signal) = next().await;
+        let Signal::InputFailure(reason) = signal else {
+            panic!("a device end is an input failure even when transcription fails")
+        };
+        assert_eq!(epoch, 1);
+        assert!(reason.starts_with("fixture device ended ") && reason.len() > "fixture device ended ".len(), "{reason}");
+        drop(first);
+
+        // The failed take is settled: a second one opens the microphone and reports once more.
+        let _second = start(2);
+        assert!(matches!(next().await, (2, Signal::InputOpened(..))));
+        assert!(matches!(next().await, (2, Signal::InputFailure(_))));
+        assert!(receiver.is_empty(), "each take reports exactly once");
+    }
+
+    /// Cancellation that arrives while the take is being transcribed wins: the transcriber is
+    /// held until the recording is discarded, so the order is fixed and nothing is reported.
+    #[test]
+    fn a_take_cancelled_during_transcription_reports_nothing() {
+        let stop = AtomicBool::new(false);
+        let discard = CancellationToken::new();
+        let (sender, receiver) = async_channel::unbounded();
+        let (started, transcribing) = std::sync::mpsc::channel::<()>();
+        let (cancelled, proceed) = std::sync::mpsc::channel::<()>();
+        let canceller = {
+            let discard = discard.clone();
+            std::thread::spawn(move || {
+                if transcribing.recv().is_ok() {
+                    discard.cancel();
+                    cancelled.send(()).unwrap();
+                }
+            })
+        };
+        let mut transcriptions = 0;
+        run(&stop, &discard, Mode::Dictation, ENDS_AFTER_SPEECH, &Choice::Default, String::new(), 7, &sender, |samples, _| {
+            transcriptions += 1;
+            assert_eq!(samples, [8191, -16383]);
+            started.send(()).unwrap();
+            proceed.recv().unwrap();
+            Ok("words".into())
+        });
+        // A take that never reached the transcriber releases the canceller instead of hanging.
+        drop(started);
+        canceller.join().unwrap();
+        assert_eq!(transcriptions, 1);
+        let mut signals = Vec::new();
+        while let Ok(signal) = receiver.try_recv() {
+            signals.push(signal);
+        }
+        assert!(matches!(&signals[..], [(7, Signal::InputOpened(..))]), "a cancelled take reports nothing");
+    }
+
+    /// Stop, cancellation and the device's own end land within the same poll of the capture loop.
+    /// Whichever wins, the take is transcribed at most once and reports at most once. Cancellation
+    /// that loses the race to delivery leaves the one result that was already sent.
+    #[test]
+    fn stop_and_cancellation_racing_the_device_end_transcribe_at_most_once() {
+        use std::sync::atomic::AtomicUsize;
+        for round in 0..24 {
+            let (stops, cancels) = (round % 2 == 0, round % 3 == 0);
+            let stop = Arc::new(AtomicBool::new(false));
+            let discard = CancellationToken::new();
+            let transcriptions = Arc::new(AtomicUsize::new(0));
+            let (sender, receiver) = async_channel::unbounded();
+            let racer = {
+                let (stop, discard) = (stop.clone(), discard.clone());
+                std::thread::spawn(move || {
+                    // The fixture's device ends 60 ms after it opens.
+                    std::thread::sleep(Duration::from_millis(50 + round % 4 * 5));
+                    if stops {
+                        stop.store(true, Ordering::Release);
+                    }
+                    if cancels {
+                        discard.cancel();
+                    }
+                })
+            };
+            let counted = transcriptions.clone();
+            run(&stop, &discard, Mode::Dictation, ENDS_AFTER_SPEECH, &Choice::Default, String::new(), 7, &sender, |samples, _| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(samples, [8191, -16383], "the speech heard before the end is what is transcribed");
+                Ok("words".into())
+            });
+            racer.join().unwrap();
+            let mut results = Vec::new();
+            while let Ok((epoch, signal)) = receiver.try_recv() {
+                assert_eq!(epoch, 7);
+                if !matches!(signal, Signal::InputOpened(..)) {
+                    results.push(signal);
+                }
+            }
+            let transcribed = transcriptions.load(Ordering::SeqCst);
+            assert!(transcribed <= 1 && results.len() <= 1, "round {round}: {transcribed} transcriptions, {} results", results.len());
+            if !cancels {
+                assert_eq!(transcribed, 1, "round {round}: the take is transcribed whoever ended it");
+                assert!(matches!(
+                    &results[..],
+                    [Signal::Transcript(text, true)] | [Signal::Interrupted(text, _)] if text == "words"
+                ), "round {round}");
+            }
+        }
     }
 
     #[tokio::test]
