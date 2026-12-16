@@ -71,8 +71,7 @@ impl GatewayHost {
     }
 
     pub async fn start_profile(&self, mut config: GatewayConfig) -> anyhow::Result<owner::OwnerConnection> {
-        configure_optional_plugins(&mut config);
-        config.stock_adapters.extend_from_slice(STOCK_MESSENGERS);
+        configure_stock_plugins(&mut config);
         self.0.start_profile(config).await
     }
 
