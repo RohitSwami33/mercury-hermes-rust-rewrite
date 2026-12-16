@@ -276,7 +276,8 @@ impl Shared {
             .filter(|action| !action.is_empty())
             .unwrap_or("list")
             .to_owned();
-        let root = self.library.root().to_path_buf();
+        let profile = self.library.clone();
+        let root = profile.root().to_path_buf();
         match action.as_str() {
             "list" => {
                 let rows = plugins_manage_blocking({
@@ -316,7 +317,7 @@ impl Shared {
                             .into_iter()
                             .find(|plugin| plugin.name == name)
                             .map(|plugin| plugin.enabled);
-                        plugins::set_enabled(&root, &name, enable)?;
+                        plugins::set_enabled(&profile, &name, enable)?;
                         let catalog = plugins::updates::catalog(&root);
                         let record = plugins::installed(&root)?
                             .into_iter()
@@ -359,7 +360,7 @@ impl Shared {
                             })
                         };
                         let was_selected = selected(&root)?;
-                        plugins::uninstall(&root, &name)?;
+                        plugins::uninstall(&profile, &name)?;
                         let cleared = was_selected && !selected(&root)?;
                         Ok(json!({
                             "ok": true,
@@ -383,9 +384,8 @@ impl Shared {
                     Err(error) => return plugins_manage_refused(error),
                 };
                 let inspected = plugins_manage_blocking({
-                    let root = root.clone();
                     move || -> anyhow::Result<Value> {
-                        let reviewed = plugins::review_catalog_plugin(&root, &entry)?;
+                        let reviewed = plugins::review_catalog_plugin(&profile, &entry)?;
                         let mut result = json!({
                             "ok": true,
                             "sha": entry.sha,
@@ -450,9 +450,9 @@ impl Shared {
                                 }));
                             }
                         }
-                        let reviewed = plugins::review_catalog_plugin(&root, &entry)?;
+                        let reviewed = plugins::review_catalog_plugin(&profile, &entry)?;
                         let warnings = reviewed.unavailable_desktop_areas.clone();
-                        let record = reviewed.install_with_enabled(&root, enable)?;
+                        let record = reviewed.install_with_enabled(&profile, enable)?;
                         let missing_env: Vec<String> = plugins::secret_states(&root, &record.name)
                             .into_iter()
                             .filter(|(_, state)| *state == plugins::SecretState::Unset)
@@ -577,7 +577,7 @@ impl Shared {
                         // sealed-present instead of being wiped by this
                         // patch (the old full-map `set_config` deleted
                         // every secret the caller did not re-supply).
-                        plugins::merge_config(&root, &name, &validated, None)?;
+                        profile.merge_plugin_config(&name, &validated)?;
                         Ok(json!({"ok": true, "name": name, "written": written}))
                     }
                 })
@@ -639,7 +639,7 @@ impl Shared {
                     // Only engine-pending pin moves apply, each checked
                     // against the recorded provenance — never a raw
                     // catalog install that bypasses that consent routing.
-                    let outcomes = plugins::updates::apply_pending_updates(&root, &catalog)?;
+                    let outcomes = plugins::updates::apply_pending_updates(&profile, &catalog)?;
                     let mut results: Vec<Value> = Vec::new();
                     let mut settled: Vec<String> = Vec::new();
                     for outcome in &outcomes {

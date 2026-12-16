@@ -177,10 +177,26 @@ pub struct PythonMemory {
 
 pub struct PluginRuntime {
     root: PathBuf,
+    profile_identity: Option<String>,
     name: String,
     chat: Option<ProviderRoute>,
     activations: Mutex<ActivationRegistry>,
     closed: AtomicBool,
+}
+
+// Background connector refreshes belong to the profile that started the runtime.
+impl crate::profile_home::ProfileTarget for PluginRuntime {
+    fn lock_for_write(&self) -> Result<crate::profile_home::ProfileWrite<'_>> {
+        use crate::profile_home::{self, DELETE_RECORD_PREFIX, ProfileWrite};
+        if !profile_home::is_named_home(&self.root) {
+            return self.root.lock_for_write();
+        }
+        let registry = self.root.parent().and_then(Path::parent).context("Missing profile registry")?;
+        let lock = profile_home::lock_registry(registry)?;
+        let name = self.root.file_name().and_then(|n| n.to_str()).context("Missing profile name")?;
+        ensure!(!registry.join(format!("{DELETE_RECORD_PREFIX}{name}")).try_exists()?, "Profile deletion is pending");
+        ProfileWrite::locked(&self.root, self.profile_identity.as_deref(), lock)
+    }
 }
 
 /// Session identity used by local plugin commands and the tool callbacks they control.
@@ -289,6 +305,8 @@ impl PluginRuntime {
 
     fn for_profile_route(root: PathBuf, name: String, chat: Option<ProviderRoute>) -> Arc<Self> {
         Arc::new(Self {
+            // Missing or unreadable IDs fail closed for named-profile writes.
+            profile_identity: crate::profile_home::identity(&root).ok().flatten(),
             root,
             name,
             chat,
@@ -488,7 +506,7 @@ impl PluginRuntime {
         // Python plugin tools keep their prefix (a running worker cannot be renamed), so servers
         // avoid it: no two tools may share a name.
         let reserved = candidates.iter().filter(|candidate| candidate.activation.is_some()).map(|candidate| prefix(&candidate.installed.name)).collect();
-        let (mut live, mut errors) = connect_mcp(&self.root, reserved).await;
+        let (mut live, mut errors) = connect_mcp(self, &self.root, reserved).await;
         for candidate in candidates {
             if let Some(issue) = candidate.policy_issue
                 && candidate.installed.enabled && candidate.installed.servers.iter().any(|kind| kind == "python")

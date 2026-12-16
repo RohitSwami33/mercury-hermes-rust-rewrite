@@ -592,33 +592,30 @@ impl Shared {
                     (cleaned("disabled_skills"), cleaned("enabled_toolsets"), cleaned("enabled_mcp_servers"));
                 blocking(move || {
                     let home = profile_asset_home(&library, hosted, &requested)?;
+                    let profile = if home == library.root() { library } else { Library::open(&home)? };
                     let mut applied = serde_json::Map::new();
                     // No local ui_meta or description store serves a reader, so those
                     // sections report not applied instead of landing in an unread file.
                     if has_ui_meta { applied.insert("ui_meta".to_owned(), json!(false)); }
                     if let Some(text) = &soul {
-                        let saved = if hosted {
-                            library.set_profile_soul("default", text, None)
-                        } else {
-                            library.registry().and_then(|registry| registry.set_profile_soul(&requested, text, None))
-                        };
+                        let saved = profile.set_profile_soul("default", text, profile.identity());
                         applied.insert("soul".to_owned(), json!(saved.is_ok()));
                     }
                     if has_description { applied.insert("description".to_owned(), json!(false)); }
                     if let Some(model) = &pin_model {
                         // No provider-name pin or expensive-model guard exists locally, so a
                         // pin writes the model alone and never asks for confirmation.
-                        applied.insert("model".to_owned(), json!(pin_profile_model(&home, model).is_ok()));
+                        applied.insert("model".to_owned(), json!(profile.with_profile_write(|root| pin_profile_model(root, model)).is_ok()));
                     }
                     if let Some(wanted) = &disabled_skills {
-                        let landed = (|| -> Result<bool> {
-                            for id in skill_catalog::status(&home)?.installed {
-                                skill_catalog::enable(&home, &id, !wanted.contains(&id))?;
+                        let landed = profile.with_profile_write(|home| {
+                            for id in skill_catalog::status(home)?.installed {
+                                skill_catalog::enable(home, &id, !wanted.contains(&id))?;
                             }
-                            let now = skill_catalog::status(&home)?;
+                            let now = skill_catalog::status(home)?;
                             Ok(now.disabled.iter().filter(|id| now.installed.contains(*id)).collect::<std::collections::BTreeSet<_>>()
                                 == wanted.iter().filter(|id| now.installed.contains(*id)).collect::<std::collections::BTreeSet<_>>())
-                        })();
+                        });
                         applied.insert("skills".to_owned(), json!(landed.unwrap_or(false)));
                     }
                     if let Some(wanted) = &enabled_toolsets {
@@ -632,7 +629,7 @@ impl Shared {
                             for key in ["file_tools", "terminal_tools", "skill_tools", "memory_tool", "clock_tools"] {
                                 changes.insert(key.to_owned(), json!(keys.contains(key)));
                             }
-                            ProfileSettings::update(&home, &changes)?;
+                            ProfileSettings::update(&profile, &changes)?;
                             Ok(())
                         })();
                         applied.insert("toolsets".to_owned(), json!(saved.is_ok()));
@@ -647,7 +644,7 @@ impl Shared {
                             ensure!(wanted.iter().all(|name| known.contains(name)), "Unknown MCP server");
                             let mut changes = serde_json::Map::new();
                             changes.insert("mcp_tools".to_owned(), json!(!wanted.is_empty()));
-                            ProfileSettings::update(&home, &changes)?;
+                            ProfileSettings::update(&profile, &changes)?;
                             Ok(())
                         })();
                         applied.insert("mcp_servers".to_owned(), json!(saved.is_ok()));
@@ -878,8 +875,7 @@ impl Shared {
                     changes.insert(key.to_owned(), json!(enable));
                     changed.push(name.clone());
                 }
-                let root = library.root().to_owned();
-                let updated = tokio::task::spawn_blocking(move || ProfileSettings::update(&root, &changes))
+                let updated = tokio::task::spawn_blocking(move || ProfileSettings::update(&library, &changes))
                     .await.map_err(|_| RpcError::internal("Tools update failed"))?
                     .map_err(|error| RpcError::invalid(error.to_string()))?;
                 missing_servers.sort();
@@ -921,18 +917,9 @@ impl Shared {
                     .flat_map(|(plugin, _)| plugin.servers.iter()).filter(|kind| *kind != "python").collect::<Vec<_>>()}))
             }
             "mcp.catalog" => Ok(mcp::catalog()),
-            "mcp.servers.add" => {
-                let root = library.root().to_owned();
-                mcp::add(root, params).await
-            }
-            "mcp.servers.remove" => {
-                let root = library.root().to_owned();
-                mcp::remove(root, params).await
-            }
-            "mcp.servers.set_api_key" => {
-                let root = library.root().to_owned();
-                mcp::set_api_key(root, params).await
-            }
+            "mcp.servers.add" => mcp::add(library, params).await,
+            "mcp.servers.remove" => mcp::remove(library, params).await,
+            "mcp.servers.set_api_key" => mcp::set_api_key(library, params).await,
             "mcp.servers.oauth.start" => {
                 let root = library.root().to_owned();
                 mcp::oauth_start(self.mcp_oauth_flows.clone(), root, params).await
@@ -1172,9 +1159,8 @@ impl Shared {
                 // writing back a stale whole-map copy would drop sibling keys
                 // another client saved in the meantime.
                 let cleared = value.is_null();
-                let root = library.root().to_owned();
                 let key_for_update = key.clone();
-                let updated = tokio::task::spawn_blocking(move || ProfileSettings::update_dotted(&root, &key_for_update, value))
+                let updated = tokio::task::spawn_blocking(move || ProfileSettings::update_dotted(&library, &key_for_update, value))
                     .await.map_err(|_| RpcError::internal("Config update failed"))?
                     .map_err(|error| RpcError::invalid(error.to_string()))?;
                 let serialized = serde_json::to_value(updated).map_err(RpcError::internal)?;

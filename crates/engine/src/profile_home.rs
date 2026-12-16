@@ -94,6 +94,57 @@ pub fn ensure_live(home: &Path, expected: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// Plugin runtimes share the registry's write fence with the profile manager.
+pub fn lock_registry(registry: &Path) -> Result<std::fs::File> {
+    use std::fs;
+    let path = registry.join("profiles.lock");
+    if let Ok(metadata) = fs::symlink_metadata(&path) {
+        ensure!(metadata.file_type().is_file(), "Profile lock must be a regular file");
+    }
+    let lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)?;
+    fs2::FileExt::lock_exclusive(&lock)?;
+    Ok(lock)
+}
+
+/// The registry keeps a record outside a home until deletion finishes.
+pub const DELETE_RECORD_PREFIX: &str = "profile-delete-";
+
+/// A queued edit must keep the handle that was opened, even across a network
+/// request. Each local write borrows the handle and takes a fresh registry lock.
+pub trait ProfileTarget {
+    fn lock_for_write(&self) -> Result<ProfileWrite<'_>>;
+}
+
+/// Keep the registry locked from the identity check through the local commit.
+pub struct ProfileWrite<'a> {
+    pub(crate) root: &'a Path,
+    pub(crate) identity: Option<&'a str>,
+    _registry: Option<std::fs::File>,
+}
+
+impl<'a> ProfileWrite<'a> {
+    pub fn locked(root: &'a Path, identity: Option<&'a str>, registry: std::fs::File) -> Result<Self> {
+        ensure_live(root, identity)?;
+        ensure!(!is_named_home(root) || identity.is_some(), "Reopen the named profile before saving");
+        Ok(Self { root, identity, _registry: Some(registry) })
+    }
+}
+
+// Standalone engine users and the default profile have no retireable name.
+// A bare path cannot tell an old profile from one that has since taken its name.
+impl ProfileTarget for Path {
+    fn lock_for_write(&self) -> Result<ProfileWrite<'_>> {
+        ensure!(!is_named_home(self), "Use the opened profile when saving to a named home");
+        Ok(ProfileWrite { root: self, identity: None, _registry: None })
+    }
+}
+
+impl ProfileTarget for std::path::PathBuf {
+    fn lock_for_write(&self) -> Result<ProfileWrite<'_>> {
+        self.as_path().lock_for_write()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

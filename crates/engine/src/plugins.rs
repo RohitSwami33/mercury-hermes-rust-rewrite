@@ -11,6 +11,7 @@
 //! internals fall back to the installed Python agent. The bridge loads them with
 //! the upstream PluginManager.
 use crate::mcp::{Mcp, Stdio};
+use crate::profile_home::ProfileTarget;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -22,6 +23,8 @@ mod runtime;
 pub mod contract;
 pub mod updates;
 mod desktop;
+#[cfg(test)]
+mod profile_tests;
 #[cfg(test)]
 mod provenance_tests;
 pub use provenance::{
@@ -220,61 +223,67 @@ fn inside(base: &Path, relative: &str) -> Option<PathBuf> {
 }
 
 /// Clone `entry` at its pinned commit and install it. Blocking (git): run off the UI thread.
-pub fn install(root: &Path, entry: &CatalogEntry) -> Result<Installed> {
-    install_checked(root, entry, None)
+pub fn install(profile: &(impl ProfileTarget + ?Sized), entry: &CatalogEntry) -> Result<Installed> {
+    install_checked(profile, entry, None)
 }
 
-fn install_checked(root: &Path, entry: &CatalogEntry, expected: Option<&PluginSource>) -> Result<Installed> {
+fn install_checked(profile: &(impl ProfileTarget + ?Sized), entry: &CatalogEntry, expected: Option<&PluginSource>) -> Result<Installed> {
     ensure!(valid_name(&entry.name), "That plugin name is not valid");
     let pin = PluginSource::from_catalog(entry)?;
-    let home = root.canonicalize().context("The plugin profile no longer exists")?;
-    let root = home.as_path();
-    let _profiles = lock_profile_plugin_install(root)?;
-    PluginPolicy::read(root)?.check_source(&entry.name, &pin)?;
-    check_update_source(&installed(root)?, &entry.name, &pin, expected)?;
-    fs::create_dir_all(dir(root))?;
-    let staging = tempfile::tempdir_in(dir(root))?;
+    let write = profile.lock_for_write()?;
+    let home = write.root.canonicalize().context("The plugin profile no longer exists")?;
+    let _profiles = lock_profile_plugin_install(&home)?;
+    PluginPolicy::read(&home)?.check_source(&entry.name, &pin)?;
+    check_update_source(&installed(&home)?, &entry.name, &pin, expected)?;
+    drop(write);
+    let staging = tempfile::tempdir()?;
     let source = checked_catalog_source(staging.path(), entry, &pin)?;
-    install_checkout(root, entry, &source, expected, install_python_dependencies)
+    install_checkout(profile, entry, &source, expected, install_python_dependencies)
 }
 
 /// The pinned package inspected during catalog review. Dropping it discards the temporary files.
 #[derive(Debug)]
 pub struct ReviewedCatalogPlugin {
     profile: PathBuf,
+    identity: Option<String>,
     entry: CatalogEntry,
     checkout: tempfile::TempDir,
     pub unavailable_desktop_areas: Option<String>,
 }
 
 impl ReviewedCatalogPlugin {
-    pub fn install(&self, root: &Path) -> Result<Installed> {
-        self.install_with_enabled(root, None)
+    pub fn install(&self, target: &(impl ProfileTarget + ?Sized)) -> Result<Installed> {
+        self.install_with_enabled(target, None)
     }
 
     /// Publish the checkout and requested activation in one installation.
     /// When omitted, keep the previous activation or enable a new plugin.
-    pub fn install_with_enabled(&self, root: &Path, enabled: Option<bool>) -> Result<Installed> {
-        let home = root.canonicalize().context("The plugin profile no longer exists")?;
-        ensure!(home == self.profile, "This plugin was reviewed for a different profile");
+    pub fn install_with_enabled(&self, target: &(impl ProfileTarget + ?Sized), enabled: Option<bool>) -> Result<Installed> {
+        let write = target.lock_for_write()?;
+        let home = write.root.canonicalize().context("The plugin profile no longer exists")?;
+        ensure!(home == self.profile && write.identity == self.identity.as_deref(), "This plugin was reviewed for a different profile");
         let _profiles = lock_profile_plugin_install(&home)?;
-        install_checkout_with_enabled(&home, &self.entry, self.checkout.path(), None, enabled, install_python_dependencies)
+        drop(write);
+        install_checkout_with_enabled(target, &self.entry, self.checkout.path(), None, enabled, install_python_dependencies)
     }
 }
 
 /// Inspect the exact catalog pin without installing dependencies or publishing a plugin.
-pub fn review_catalog_plugin(root: &Path, entry: &CatalogEntry) -> Result<ReviewedCatalogPlugin> {
+pub fn review_catalog_plugin(target: &(impl ProfileTarget + ?Sized), entry: &CatalogEntry) -> Result<ReviewedCatalogPlugin> {
     ensure!(valid_name(&entry.name), "That plugin name is not valid");
     let pin = PluginSource::from_catalog(entry)?;
-    let profile = root.canonicalize().context("The plugin profile no longer exists")?;
+    let write = target.lock_for_write()?;
+    let identity = write.identity.map(str::to_owned);
+    let profile = write.root.canonicalize().context("The plugin profile no longer exists")?;
     PluginPolicy::read(&profile)?.check_source(&entry.name, &pin)?;
     check_update_source(&installed(&profile)?, &entry.name, &pin, None)?;
+    drop(write);
     let staging = tempfile::tempdir()?;
     let source = checked_catalog_source(staging.path(), entry, &pin)?;
-    review_catalog_checkout(profile, entry.clone(), &source)
+    review_catalog_checkout(profile, identity, entry.clone(), &source)
 }
 
-fn review_catalog_checkout(profile: PathBuf, entry: CatalogEntry, source: &Path) -> Result<ReviewedCatalogPlugin> {
+fn review_catalog_checkout(profile: PathBuf, identity: Option<String>, entry: CatalogEntry, source: &Path) -> Result<ReviewedCatalogPlugin> {
     let checkout = stage_tree(source, &std::env::temp_dir())?;
     let package = read_package(checkout.path())?;
     let pin = PluginSource::from_catalog(&entry)?;
@@ -282,7 +291,7 @@ fn review_catalog_checkout(profile: PathBuf, entry: CatalogEntry, source: &Path)
     let unavailable_desktop_areas = desktop::parts(checkout.path()).and_then(|parts| {
         (!parts.unsupported.is_empty()).then(|| parts.unsupported.into_iter().collect::<Vec<_>>().join(", "))
     });
-    Ok(ReviewedCatalogPlugin { profile, entry, checkout, unavailable_desktop_areas })
+    Ok(ReviewedCatalogPlugin { profile, identity, entry, checkout, unavailable_desktop_areas })
 }
 
 fn checked_catalog_source(staging: &Path, entry: &CatalogEntry, pin: &PluginSource) -> Result<PathBuf> {
@@ -426,17 +435,17 @@ fn install_python_dependencies(target: &Path, requirements: &[String]) -> Result
 }
 
 fn install_checkout(
-    root: &Path,
+    profile: &(impl ProfileTarget + ?Sized),
     entry: &CatalogEntry,
     source: &Path,
     expected: Option<&PluginSource>,
     install_dependencies: impl FnOnce(&Path, &[String]) -> Result<()>,
 ) -> Result<Installed> {
-    install_checkout_with_enabled(root, entry, source, expected, None, install_dependencies)
+    install_checkout_with_enabled(profile, entry, source, expected, None, install_dependencies)
 }
 
 fn install_checkout_with_enabled(
-    root: &Path,
+    profile: &(impl ProfileTarget + ?Sized),
     entry: &CatalogEntry,
     source: &Path,
     expected: Option<&PluginSource>,
@@ -445,24 +454,43 @@ fn install_checkout_with_enabled(
 ) -> Result<Installed> {
     ensure!(valid_name(&entry.name), "That plugin name is not valid");
     let pin = PluginSource::from_catalog(entry)?;
-    let policy = PluginPolicy::read(root)?;
+    let write = profile.lock_for_write()?;
+    let policy = PluginPolicy::read(write.root)?;
     policy.check_source(&entry.name, &pin)?;
-    check_update_source(&installed(root)?, &entry.name, &pin, expected)?;
-    let checkout = stage_tree(source, &dir(root))?;
-    let package = read_package(checkout.path())?;
+    check_update_source(&installed(write.root)?, &entry.name, &pin, expected)?;
+    let candidate = stage_tree(source, &std::env::temp_dir())?;
+    let package = read_package(candidate.path())?;
     policy.check_candidate(&entry.name, &pin, &package.python_dependencies)?;
-    let materialized = PluginProvenance::capture(pin.clone(), checkout.path(), &package.python_dependencies, None)?;
-    let data = root.join("plugin-data").join(&entry.name);
-    fs::create_dir_all(&data)?;
-    let staged = if package.servers.contains_key("python") {
+    let materialized = PluginProvenance::capture(pin.clone(), candidate.path(), &package.python_dependencies, None)?;
+    let python = package.servers.contains_key("python");
+    if python {
         ensure!(
             python_host().is_some() || upstream_python().is_some(),
             "This build has no Python runtime for upstream plugins"
         );
+    }
+    // The dependency installer can use the network. Give it only a temporary
+    // directory outside the home, which might be renamed or reused meanwhile.
+    let dependencies = if python && !package.python_dependencies.is_empty() {
+        PluginPolicy::read(write.root)?.check_candidate(&entry.name, &pin, &package.python_dependencies)?;
+        let downloads = tempfile::tempdir()?;
+        drop(write);
+        install_dependencies(downloads.path(), &package.python_dependencies)?;
+        Some(downloads)
+    } else {
+        drop(write);
+        None
+    };
+
+    let write = profile.lock_for_write()?;
+    let root = write.root;
+    let checkout = stage_tree(candidate.path(), &dir(root))?;
+    let data = root.join("plugin-data").join(&entry.name);
+    fs::create_dir_all(&data)?;
+    let staged = if python {
         let staged = python_packages::stage(&data)?;
-        if !package.python_dependencies.is_empty() {
-            PluginPolicy::read(root)?.check_candidate(&entry.name, &pin, &package.python_dependencies)?;
-            install_dependencies(staged.path(), &package.python_dependencies)?;
+        if let Some(downloads) = dependencies {
+            copy_tree(downloads.path(), staged.path())?;
         }
         Some(staged)
     } else {
@@ -550,7 +578,9 @@ fn install_checkout_with_enabled(
     Ok(record)
 }
 
-pub fn set_enabled(root: &Path, name: &str, on: bool) -> Result<()> {
+pub fn set_enabled(profile: &(impl ProfileTarget + ?Sized), name: &str, on: bool) -> Result<()> {
+    let write = profile.lock_for_write()?;
+    let root = write.root;
     let _lock = lock_installation(root)?;
     let mut list = installed(root)?;
     let plugin = list.iter_mut().find(|p| p.name == name).context("That plugin is not installed")?;
@@ -584,8 +614,10 @@ pub fn http_servers(root: &Path, name: &str) -> Result<Vec<(String, String)>> {
     Ok(package.servers.into_iter().filter_map(|(n, s)| match s { Server::Http { url, .. } => Some((n, url)), _ => None }).collect())
 }
 /// Browser sign-in for every HTTP server of a plugin (MCP OAuth 2.1).
-pub async fn sign_in(root: &Path, name: &str, open: impl Fn(&str) + Clone) -> Result<usize> {
+pub async fn sign_in(profile: &(impl ProfileTarget + ?Sized), name: &str, open: impl Fn(&str) + Clone) -> Result<usize> {
     ensure!(valid_name(name), "That plugin name is not valid");
+    let write = profile.lock_for_write()?;
+    let root = write.root;
     let lock = lock_plugin_startup(root)?;
     let plugin = installed(root)?.into_iter().find(|plugin| plugin.name == name).context("That plugin is not installed")?;
     require_admitted(root, &plugin)?;
@@ -594,9 +626,10 @@ pub async fn sign_in(root: &Path, name: &str, open: impl Fn(&str) + Clone) -> Re
     drop(lock);
     ensure!(!servers.is_empty(), "This plugin has no servers that sign in");
     let admission = PluginAdmission::new(root, &plugin);
+    drop(write);
     for (server, url) in &servers {
         admission.check_configured()?;
-        crate::mcp_oauth::sign_in(&data, server, url, open.clone()).await.with_context(|| format!("{server}"))?;
+        crate::mcp_oauth::sign_in(profile, &data, server, url, open.clone()).await.with_context(|| format!("{server}"))?;
     }
     Ok(servers.len())
 }
@@ -995,7 +1028,9 @@ fn sealed_config(
 /// The pinned commit the catalog now offers differs from the installed one.
 pub fn update_available(installed: &Installed, catalog_sha: &str) -> bool { !catalog_sha.is_empty() && !installed.sha.eq_ignore_ascii_case(catalog_sha) }
 
-pub fn uninstall(root: &Path, name: &str) -> Result<()> {
+pub fn uninstall(profile: &(impl ProfileTarget + ?Sized), name: &str) -> Result<()> {
+    let write = profile.lock_for_write()?;
+    let root = write.root;
     ensure!(valid_name(name), "That plugin name is not valid");
     let _lock = lock_installation(root)?;
     let mut list = installed(root)?;
@@ -1321,14 +1356,15 @@ async fn connect_all(root: &Path) -> (Vec<Mcp>, Vec<String>) {
 
 /// Connect Agent Plugins v1 servers. Embedded Python has its own profile-owned activation.
 /// `reserved`: prefixes already used by Python plugin tools, which a server must not share.
-async fn connect_mcp(root: &Path, reserved: std::collections::BTreeSet<String>) -> (Vec<Mcp>, Vec<String>) {
-    connect_mcp_selected(root, reserved, None).await
+async fn connect_mcp(profile: &(impl ProfileTarget + ?Sized), root: &Path, reserved: std::collections::BTreeSet<String>) -> (Vec<Mcp>, Vec<String>) {
+    connect_mcp_selected(profile, root, reserved, None).await
 }
 
 /// Test one admitted HTTP connector without starting installed processes or
 /// contacting other connectors in the same plugin.
-pub async fn probe_http_connector(root: &Path, plugin: &str, server: &str) -> Result<Vec<Value>> {
-    let (mut live, _) = connect_mcp_selected(root, Default::default(), Some((plugin, server))).await;
+pub async fn probe_http_connector(profile: &(impl ProfileTarget + ?Sized), plugin: &str, server: &str) -> Result<Vec<Value>> {
+    let root = profile.lock_for_write()?.root.to_owned();
+    let (mut live, _) = connect_mcp_selected(profile, &root, Default::default(), Some((plugin, server))).await;
     let mut connection = live.pop().context("Plugin HTTP connector did not answer the probe handshake")?;
     let rows = connection.tool_summaries();
     connection.close().await;
@@ -1336,6 +1372,7 @@ pub async fn probe_http_connector(root: &Path, plugin: &str, server: &str) -> Re
 }
 
 async fn connect_mcp_selected(
+    profile: &(impl ProfileTarget + ?Sized),
     root: &Path,
     reserved: std::collections::BTreeSet<String>,
     selected: Option<(&str, &str)>,
@@ -1383,7 +1420,7 @@ async fn connect_mcp_selected(
                         errors.push(format!("{} › {name}: {error:#}", plugin.title));
                         continue;
                     }
-                    let grant = match crate::mcp_oauth::authorization(&data, &name).await {
+                    let grant = match crate::mcp_oauth::authorization(profile, &data, &name).await {
                         Ok(Some(grant)) => Some(grant),
                         Ok(None) if !crate::mcp_oauth::token_path(&data, &name).exists() => None,
                         _ => {

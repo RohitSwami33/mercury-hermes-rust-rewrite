@@ -312,8 +312,8 @@ impl ProfileSettings {
             server.supports_parallel_tool_calls && !server.sampling.enabled && !server.elicitation.enabled
         })
     }
-    pub fn update(root:&Path, changes:&serde_json::Map<String, serde_json::Value>)->Result<Self>{
-        Self::update_locked(root, |previous| {
+    pub fn update(profile: &(impl crate::profile_home::ProfileTarget + ?Sized), changes:&serde_json::Map<String, serde_json::Value>)->Result<Self>{
+        Self::transact(profile, |previous| {
             let mut current=serde_json::to_value(previous)?;
             let fields=current.as_object_mut().context("Invalid profile settings")?;
             for (key,value) in changes {
@@ -332,8 +332,8 @@ impl ProfileSettings {
     /// sibling edits made concurrently are never overwritten by a stale copy.
     /// Supported fields omitted from the serialized settings while unset
     /// (`fallback_providers`, `provider_routing`) may be set first.
-    pub fn update_dotted(root:&Path, key:&str, value:serde_json::Value)->Result<Self>{
-        Self::update_locked(root, |previous| {
+    pub fn update_dotted(profile: &(impl crate::profile_home::ProfileTarget + ?Sized), key:&str, value:serde_json::Value)->Result<Self>{
+        Self::transact(profile, |previous| {
             let mut current=serde_json::to_value(previous)?;
             let mut segments=key.split('.');
             let top=segments.next().unwrap_or_default();
@@ -390,8 +390,8 @@ impl ProfileSettings {
 
     /// Apply a Warlock control to the current settings under the profile settings lock.
     #[cfg(feature = "warlock")]
-    pub fn update_warlock(root: &Path, edit: impl FnOnce(&mut WarlockSettings)) -> Result<Self> {
-        Self::update_locked(root, |previous| {
+    pub fn update_warlock(profile: &(impl crate::profile_home::ProfileTarget + ?Sized), edit: impl FnOnce(&mut WarlockSettings)) -> Result<Self> {
+        Self::transact(profile, |previous| {
             let mut next = previous.clone();
             edit(next.warlock.get_or_insert_with(WarlockSettings::default));
             Ok(next)
@@ -401,8 +401,8 @@ impl ProfileSettings {
     /// Set one MCP server's tool filter against the settings re-read inside
     /// the settings lock, so sibling edits made concurrently are never
     /// overwritten by a load taken outside the lock.
-    pub fn set_mcp_server_tools(root: &Path, url: &str, tools: McpToolFilter) -> Result<Self> {
-        Self::update_locked(root, |previous| {
+    pub fn set_mcp_server_tools(profile: &(impl crate::profile_home::ProfileTarget + ?Sized), url: &str, tools: McpToolFilter) -> Result<Self> {
+        Self::transact(profile, |previous| {
             let mut next = previous.clone();
             next.mcp_server_settings.entry(url.to_owned()).or_default().tools = tools;
             Ok(next)
@@ -410,7 +410,7 @@ impl ProfileSettings {
     }
 
     /// Retain the saved choice while invalidating deliveries admitted under a removed activation.
-    pub fn invalidate_plugin_memory(root: &Path, plugin_id: &str) -> Result<Self> {
+    pub(crate) fn invalidate_plugin_memory(root: &Path, plugin_id: &str) -> Result<Self> {
         Self::update_locked(root, |previous| {
             let mut next = previous.clone();
             if matches!(&next.memory_provider, MemoryProvider::Plugin(id) if id == plugin_id) {
@@ -425,8 +425,9 @@ impl ProfileSettings {
     /// check inside it cannot race a concurrent writer between the check
     /// and the save. The save (validate, sync, atomic persist) is the
     /// existing `update_locked` path; a no-change result writes nothing.
-    pub fn transact(root: &Path, modify: impl FnOnce(&Self) -> Result<Self>) -> Result<Self> {
-        Self::update_locked(root, modify)
+    pub fn transact(profile: &(impl crate::profile_home::ProfileTarget + ?Sized), modify: impl FnOnce(&Self) -> Result<Self>) -> Result<Self> {
+        let write = profile.lock_for_write()?;
+        Self::update_locked(write.root, modify)
     }
 
     fn advance_memory_provider_revision(&mut self) -> Result<()> {

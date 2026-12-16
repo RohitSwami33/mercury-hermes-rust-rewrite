@@ -201,7 +201,7 @@ impl Shared {
             | Action::ApprovalManual
             | Action::ApprovalSmart
             | Action::ApprovalOff => {
-                let root = self.library.root().to_owned();
+                let profile = self.library.clone();
                 let mode = match action {
                     Action::ApprovalManual => Some("manual"),
                     Action::ApprovalSmart => Some("smart"),
@@ -212,9 +212,9 @@ impl Shared {
                     if let Some(mode) = mode {
                         let mut patch = serde_json::Map::new();
                         patch.insert("approval_mode".into(), json!(mode));
-                        ProfileSettings::update(&root, &patch)
+                        ProfileSettings::update(&profile, &patch)
                     } else {
-                        ProfileSettings::load(&root)
+                        ProfileSettings::load(profile.root())
                     }
                 })
                 .await

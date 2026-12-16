@@ -4,7 +4,7 @@
 //! they are listed, but renamed and deleted from the Bots page.
 use crate::Library;
 use anyhow::{Context, Result, bail, ensure};
-use fs2::FileExt;
+use mercury_engine::profile_home::{DELETE_RECORD_PREFIX, lock_registry};
 use std::{fs, io::Write, path::{Path, PathBuf}, process::Command};
 
 mod archive;
@@ -12,6 +12,8 @@ mod backup_archive;
 mod backup_identity;
 #[cfg(test)]
 mod delete_tests;
+#[cfg(test)]
+mod pending_tests;
 #[cfg(test)]
 mod projection_tests;
 
@@ -86,10 +88,6 @@ const PROJECTION_VERSION: i64 = 1;
 /// removes the record once the projection is bound. The record is what identifies a moved
 /// profile after another profile takes its old name.
 const RENAME_RECORD: &str = "profile-rename.json";
-/// One deletion record per name in the registry root, written before destructive cleanup: a delete
-/// that stops partway leaves it `incomplete`, a finished removal rewrites it `deleted` before the
-/// record is cleared. It lives outside the profile folder so the removal cannot take it with the files.
-const DELETE_RECORD_PREFIX: &str = "profile-delete-";
 
 /// Locate the registry of a canonical profile home without opening either directory.
 pub fn registry_root(home: &Path) -> Result<&Path> {
@@ -97,6 +95,14 @@ pub fn registry_root(home: &Path) -> Result<&Path> {
         return Ok(home);
     }
     home.parent().and_then(Path::parent).context("A profile folder has no registry")
+}
+
+impl mercury_engine::profile_home::ProfileTarget for Library {
+    fn lock_for_write(&self) -> Result<mercury_engine::profile_home::ProfileWrite<'_>> {
+        let registry = self.lock_profile_mutations()?;
+        Self::refuse_incomplete_deletion(self.root())?;
+        mercury_engine::profile_home::ProfileWrite::locked(self.root(), self.identity(), registry)
+    }
 }
 
 impl Library {
@@ -118,13 +124,7 @@ impl Library {
         lock_registry(registry_root(self.root())?)
     }
     pub(crate) fn lock_profiles(&self) -> Result<fs::File> {
-        let path = self.root().join("profiles.lock");
-        if let Ok(metadata) = fs::symlink_metadata(&path) {
-            ensure!(metadata.file_type().is_file(), "Profile lock must be a regular file");
-        }
-        let lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)?;
-        lock.lock_exclusive()?;
-        Ok(lock)
+        lock_registry(self.root())
     }
     pub(crate) fn ensure_profiles_dir(&self) -> Result<PathBuf> {
         let path = self.profiles_dir();
@@ -401,12 +401,20 @@ impl Library {
         mercury_engine::profile_home::ensure_live(&path, expected)?;
         write_soul(&path, text)
     }
-    /// Save plugin settings in this library's profile. The profile mutation lock covers the check and
-    /// the write, and the home has to still be the profile this library opened.
+    /// Run a local edit on the profile this handle opened. Do not make network
+    /// requests or call another registry operation while this guard is held.
+    pub fn with_profile_write<T>(&self, edit: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+        use mercury_engine::profile_home::ProfileTarget;
+        let _write = self.lock_for_write()?;
+        edit(self.root())
+    }
+    /// Save plugin settings in this library's profile.
     pub fn set_plugin_config(&self, name: &str, values: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
-        let _lock = self.lock_profile_mutations()?;
-        Library::refuse_incomplete_deletion(self.root())?;
-        mercury_engine::plugins::set_config(self.root(), name, values, self.identity())
+        self.with_profile_write(|root| mercury_engine::plugins::set_config(root, name, values, self.identity()))
+    }
+    /// Merge a gateway settings patch into the profile that received the request.
+    pub fn merge_plugin_config(&self, name: &str, values: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+        self.with_profile_write(|root| mercury_engine::plugins::merge_config(root, name, values, self.identity()))
     }
     /// Save a validated desktop form for the profile this library opened.
     pub fn save_plugin_config_form(
@@ -415,9 +423,7 @@ impl Library {
         inputs: &std::collections::BTreeMap<String, String>,
         cleared_secrets: &std::collections::BTreeSet<String>,
     ) -> Result<()> {
-        let _lock = self.lock_profile_mutations()?;
-        Library::refuse_incomplete_deletion(self.root())?;
-        mercury_engine::plugins::save_config_form(self.root(), name, inputs, cleared_secrets, self.identity())
+        self.with_profile_write(|root| mercury_engine::plugins::save_config_form(root, name, inputs, cleared_secrets, self.identity()))
     }
     /// A `.tar.gz` of one named profile (its sessions, memory, settings, keys).
     pub fn export_profile(&self, name: &str, dest: &Path) -> Result<()> {
@@ -588,11 +594,6 @@ fn bind_projection_at(profile: &Path, home: &Path) -> Result<()> {
 /// finished after its old name is reused.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct RenameRecord { from: String, to: String }
-
-/// The registry's mutation lock, reached from the registry path: every change to the profile folders
-/// and to the rename record takes it, and so does an open that has something to repair, so a record is
-/// read, applied and cleared without another mutation replacing it in between.
-fn lock_registry(registry: &Path) -> Result<fs::File> { Library { root: registry.to_owned(), identity: None }.lock_profiles() }
 
 fn write_soul(home: &Path, text: &str) -> Result<()> {
     let file = tempfile::NamedTempFile::new_in(home)?;
