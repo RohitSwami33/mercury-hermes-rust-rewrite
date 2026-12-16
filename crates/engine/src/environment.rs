@@ -1,4 +1,5 @@
-//! Native configuration aliases. Stock agent variables belong to the upstream adapters.
+//! Native configuration aliases, and the environment a plugin process starts with. Stock agent
+//! variables belong to the upstream adapters.
 use anyhow::{Result, ensure};
 use std::ffi::OsString;
 
@@ -69,6 +70,56 @@ pub fn validate_provider() -> Result<()> {
     Ok(())
 }
 
+/// What a plugin process keeps from the app's environment.
+#[derive(Clone, Copy)]
+pub(crate) enum Inherit {
+    /// A stdio MCP server: the names the stock agent passes to its own.
+    Listed,
+    /// Python plugin code. The stock agent runs it inside its own process, so a tool's
+    /// `requires_env` names resolve there: everything but the app's own provider credential.
+    Plugin,
+}
+
+/// Parent variables a stdio MCP server keeps, as the stock agent gives its own.
+const PLUGIN_INHERITED: &[&str] = &["PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "SHELL", "TMPDIR"];
+
+/// Windows process and location variables that launcher-style tools need, in any case.
+const PLUGIN_INHERITED_WINDOWS: &[&str] = &[
+    "ALLUSERSPROFILE", "APPDATA", "COMMONPROGRAMFILES", "COMMONPROGRAMFILES(X86)",
+    "COMMONPROGRAMW6432", "COMPUTERNAME", "COMSPEC", "HOMEDRIVE", "HOMEPATH",
+    "LOCALAPPDATA", "NUMBER_OF_PROCESSORS", "OS", "PATHEXT", "PROCESSOR_ARCHITECTURE",
+    "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432", "PUBLIC",
+    "SYSTEMDRIVE", "SYSTEMROOT", "TEMP", "TMP", "USERDOMAIN", "USERNAME",
+    "USERPROFILE", "WINDIR", "NODEFAULTCURRENTDIRECTORYINEXEPATH",
+];
+
+fn plugin_inherits(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    // Windows names are case-insensitive, so `Path` is the same variable as `PATH` there.
+    let key = if cfg!(windows) { upper.as_str() } else { key };
+    PLUGIN_INHERITED.contains(&key) || key.starts_with("XDG_") || PLUGIN_INHERITED_WINDOWS.contains(&upper.as_str())
+}
+
+/// The app's own provider credential and settings, which no plugin process receives.
+fn app_owned(key: &str) -> bool {
+    ["MERCURY_API_KEY", crate::cliproxyapi::SETTINGS_ENV].into_iter().flat_map(|name| [Some(name), legacy(name)]).flatten()
+        .any(|name| if cfg!(windows) { key.eq_ignore_ascii_case(name) } else { key == name })
+}
+
+/// The environment a plugin process (a stdio MCP server or the Python plugin host) starts with:
+/// the `parent` variables it inherits, then the plugin's `configured` ones. The app's provider key
+/// reaches neither kind, and a stdio MCP server gets none of the user's shell secrets.
+pub(crate) fn plugin_process(
+    parent: impl IntoIterator<Item = (OsString, OsString)>, configured: &[(String, String)], inherit: Inherit,
+) -> Vec<(OsString, OsString)> {
+    let mut env: Vec<_> = parent.into_iter().filter(|(key, _)| match inherit {
+        Inherit::Listed => key.to_str().is_some_and(plugin_inherits),
+        Inherit::Plugin => !key.to_str().is_some_and(app_owned),
+    }).collect();
+    env.extend(configured.iter().map(|(key, value)| (key.into(), value.into())));
+    env
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,6 +163,48 @@ mod tests {
             }
         }
         assert_eq!(legacy("MERCURY_HOME"), None);
+    }
+
+    #[test]
+    fn a_stdio_server_keeps_only_the_allowed_parent_variables_and_its_own() {
+        let parent = [
+            ("PATH", "/usr/bin"), ("XDG_CONFIG_HOME", "/config"), ("SystemRoot", "C:\\Windows"),
+            ("path", "/lowercase"), ("MERCURY_API_KEY", "provider-key"), (legacy("MERCURY_API_KEY").unwrap(), "legacy-key"),
+            ("GITHUB_TOKEN", "github-token"), ("MY_XDG_SECRET", "secret"), ("MERCURY_CLIPROXYAPI_SETTINGS", "{}"),
+            ("LANG", "C.UTF-8"),
+        ].map(|(key, value)| (OsString::from(key), OsString::from(value)));
+        let configured = [("PLUGIN_ROOT".to_owned(), "/plugin".to_owned()), ("LANG".to_owned(), "en_US.UTF-8".to_owned())];
+        let env = plugin_process(parent, &configured, Inherit::Listed);
+        let value = |key: &str| env.iter().rev().find(|(name, _)| name == key).map(|(_, value)| value.to_str().unwrap());
+        assert_eq!(value("PATH"), Some("/usr/bin"));
+        assert_eq!(value("XDG_CONFIG_HOME"), Some("/config"));
+        assert_eq!(value("SystemRoot"), Some("C:\\Windows"));
+        assert_eq!(value("path").is_some(), cfg!(windows));
+        assert_eq!(value("PLUGIN_ROOT"), Some("/plugin"));
+        assert_eq!(value("LANG"), Some("en_US.UTF-8"), "the plugin's own value is applied last");
+        for secret in ["MERCURY_API_KEY", legacy("MERCURY_API_KEY").unwrap(), "GITHUB_TOKEN", "MY_XDG_SECRET", "MERCURY_CLIPROXYAPI_SETTINGS"] {
+            assert_eq!(value(secret), None, "{secret}");
+        }
+    }
+
+    #[test]
+    fn python_plugin_code_keeps_the_environment_except_the_app_credential() {
+        let parent = [
+            ("PATH", "/usr/bin"), ("TAVILY_API_KEY", "plugin-key"), ("MERCURY_API_KEY", "provider-key"),
+            (legacy("MERCURY_API_KEY").unwrap(), "legacy-key"), ("MERCURY_CLIPROXYAPI_SETTINGS", "{}"), (legacy("MERCURY_CLIPROXYAPI_SETTINGS").unwrap(), "{}"),
+            ("mercury_api_key", "other-case"), ("MERCURY_API_KEY_FILE", "/key"), ("LANG", "C.UTF-8"),
+        ].map(|(key, value)| (OsString::from(key), OsString::from(value)));
+        let configured = [("LANG".to_owned(), "en_US.UTF-8".to_owned())];
+        let env = plugin_process(parent, &configured, Inherit::Plugin);
+        let value = |key: &str| env.iter().rev().find(|(name, _)| name == key).map(|(_, value)| value.to_str().unwrap());
+        assert_eq!(value("PATH"), Some("/usr/bin"));
+        assert_eq!(value("TAVILY_API_KEY"), Some("plugin-key"), "a tool's requires_env name resolves");
+        assert_eq!(value("MERCURY_API_KEY_FILE"), Some("/key"), "only the exact names are the app's");
+        assert_eq!(value("mercury_api_key").is_none(), cfg!(windows));
+        assert_eq!(value("LANG"), Some("en_US.UTF-8"), "the plugin's own value is applied last");
+        for owned in ["MERCURY_API_KEY", legacy("MERCURY_API_KEY").unwrap(), "MERCURY_CLIPROXYAPI_SETTINGS", legacy("MERCURY_CLIPROXYAPI_SETTINGS").unwrap()] {
+            assert_eq!(value(owned), None, "{owned}");
+        }
     }
 
     #[test]

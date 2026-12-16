@@ -48,7 +48,18 @@ enum Transport {
 }
 
 /// How to start a stdio server.
-pub(crate) struct Stdio { pub command: String, pub args: Vec<String>, pub env: Vec<(String, String)>, pub cwd: std::path::PathBuf }
+pub(crate) struct Stdio { pub command: String, pub args: Vec<String>, pub env: Vec<(String, String)>, pub cwd: std::path::PathBuf, pub inherit: crate::environment::Inherit }
+
+impl Stdio {
+    /// The process to spawn. It starts from [`crate::environment::plugin_process`], never from the
+    /// app's whole environment.
+    pub(crate) fn command(&self) -> tokio::process::Command {
+        let mut command = tokio::process::Command::new(&self.command);
+        command.args(&self.args).current_dir(&self.cwd).env_clear()
+            .envs(crate::environment::plugin_process(std::env::vars_os(), &self.env, self.inherit));
+        command
+    }
+}
 
 pub(crate) struct Mcp {
     transport: Transport,
@@ -136,11 +147,8 @@ impl Mcp {
     }
 
     async fn open_stdio(spec: Stdio, prefix: &str, admission: Option<PluginAdmission>) -> Result<Self> {
-        let mut command = tokio::process::Command::new(&spec.command);
-        command.args(&spec.args).envs(spec.env.iter().map(|(k, v)| (k, v))).current_dir(&spec.cwd)
-            .env_remove(crate::environment::legacy(crate::cliproxyapi::SETTINGS_ENV).unwrap())
-            .env_remove(crate::cliproxyapi::SETTINGS_ENV)
-            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).kill_on_drop(true);
+        let mut command = spec.command();
+        command.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).kill_on_drop(true);
         if let Some(admission) = &admission {
             admission.verify_for_dispatch().await?;
         }
@@ -620,8 +628,26 @@ mod tests {
             args: vec![],
             env: vec![],
             cwd: home.path().into(),
+            inherit: crate::environment::Inherit::Listed,
         }, "fixture", admission).await.err().unwrap();
         assert_eq!(denied.to_string(), expected);
+    }
+
+    /// The spawned process sees exactly the plugin environment, not the test runner's own.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stdio_process_starts_from_the_plugin_environment() {
+        let home = tempfile::tempdir().unwrap();
+        let env = vec![("PLUGIN_ROOT".to_owned(), "/plugin".to_owned())];
+        let spec = Stdio { command: "env".into(), args: vec![], env, cwd: home.path().into(), inherit: crate::environment::Inherit::Listed };
+        let output = spec.command().output().await.unwrap();
+        assert!(output.status.success());
+        let printed: BTreeMap<String, String> = String::from_utf8(output.stdout).unwrap().lines()
+            .filter_map(|line| line.split_once('=')).map(|(key, value)| (key.to_owned(), value.to_owned())).collect();
+        let expected: BTreeMap<String, String> = crate::environment::plugin_process(std::env::vars_os(), &spec.env, spec.inherit).into_iter()
+            .map(|(key, value)| (key.into_string().unwrap(), value.into_string().unwrap())).collect();
+        assert_eq!(printed, expected);
+        assert_eq!(printed["PLUGIN_ROOT"], "/plugin");
     }
 
     /// A stdio server that reads requests and never answers. Skipped where there is no `sh`.

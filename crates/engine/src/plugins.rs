@@ -10,6 +10,7 @@
 //! package generation in the plugin's data folder. Plugins that import upstream
 //! internals fall back to the installed Python agent. The bridge loads them with
 //! the upstream PluginManager.
+use crate::environment::Inherit;
 use crate::mcp::{Mcp, Stdio};
 use crate::profile_home::ProfileTarget;
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -1442,13 +1443,15 @@ async fn connect_mcp_selected(
                     let scoped = cwd.canonicalize().ok().is_some_and(|c| c.starts_with(plugin_root.canonicalize().unwrap_or_default()) || c.starts_with(data.canonicalize().unwrap_or_default()));
                     if !scoped { errors.push(format!("{name}: cwd must stay inside the plugin")); continue }
                     env.iter_mut().for_each(|(_, v)| *v = expand(v));
+                    // The stock agent names the profile for its stdio servers; the server's own value wins.
+                    env.insert(0, ("HERMES_HOME".into(), root.to_string_lossy().into_owned()));
                     env.extend(config_env.iter().cloned());
                     env.push(("PLUGIN_ROOT".into(), plugin_root.to_string_lossy().into_owned()));
                     env.push(("PLUGIN_DATA".into(), data.to_string_lossy().into_owned()));
                     async {
                         let _lock = lock_plugin_startup(profile.lock_for_write()?.root)?;
                         Mcp::connect_installed_stdio(
-                            Stdio { command, args: args.iter().map(|a| expand(a)).collect(), env, cwd },
+                            Stdio { command, args: args.iter().map(|a| expand(a)).collect(), env, cwd, inherit: Inherit::Listed },
                             &prefix, admission.clone(),
                         ).await
                     }.await
