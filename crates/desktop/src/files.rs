@@ -1345,20 +1345,28 @@ mod tests {
         mid.extend_from_slice(b"\nEND-512K-LINE\n");
         tree.write("mid.txt", &mid);
 
-        // 2. Exact 8 MiB automatic threshold includes the final line without consent.
+        const EIGHT_MIB: usize = 8_388_608;
+        const SIXTEEN_MIB: usize = 16_777_216;
+
+        // 2. Exact 8 MiB automatic threshold (8,388,608 bytes) opens automatically with its final line.
         let tail_8m = b"\nEND-8M-EXACT\n";
-        let mut exact_8m = vec![b'b'; AUTO_PREVIEW_BYTES - tail_8m.len()];
+        let mut exact_8m = vec![b'b'; EIGHT_MIB - tail_8m.len()];
         exact_8m.extend_from_slice(tail_8m);
         tree.write("exact-8m.txt", &exact_8m);
 
-        // 3. Above 8 MiB requires consent, then shows the complete file including its final line.
+        // 3. One byte over 8 MiB (8,388,609 bytes) requires consent, then shows the complete file.
         let tail_large = b"\nEND-LARGE-LINE\n";
-        let mut large_buf = vec![b'x'; AUTO_PREVIEW_BYTES + 50];
+        let mut large_buf = vec![b'x'; EIGHT_MIB + 1 - tail_large.len()];
         large_buf.extend_from_slice(tail_large);
         tree.write("large.txt", &large_buf);
 
-        // 4. Above the 16 MiB hard limit returns Unavailable with guidance.
-        let too_large = vec![b'z'; MAX_PREVIEW_BYTES + 1];
+        // 4. Exact 16 MiB hard limit (16,777,216 bytes) shows the complete file with consent; 16,777,217 bytes returns Unavailable.
+        let tail_16m = b"\nEND-16M-EXACT\n";
+        let mut exact_16m = vec![b'y'; SIXTEEN_MIB - tail_16m.len()];
+        exact_16m.extend_from_slice(tail_16m);
+        tree.write("exact-16m.txt", &exact_16m);
+
+        let too_large = vec![b'z'; SIXTEEN_MIB + 1];
         tree.write("huge.txt", &too_large);
 
         let workspace = tree.workspace();
@@ -1379,7 +1387,7 @@ mod tests {
         ));
         assert!(matches!(
             preview(&workspace, Path::new("exact-8m.txt"), false).unwrap().body,
-            PreviewBody::Text(ref text) if text.len() == AUTO_PREVIEW_BYTES && text.ends_with("END-8M-EXACT\n")
+            PreviewBody::Text(ref text) if text.len() == EIGHT_MIB && text.ends_with("END-8M-EXACT\n")
         ));
 
         let mut files = Files::new();
@@ -1388,12 +1396,18 @@ mod tests {
         files.preview_path = Some("large.txt".into());
         files.preview = Some(Arc::new(pending));
         let labels = crate::interaction_tests::element_texts(files.preview_view().unwrap().map(crate::Message::Files));
-        assert!(labels.contains(&format!("large.txt is {} bytes (over 8 MiB). Previewing the full file may be slow.", large_buf.len())));
+        assert!(labels.contains(&format!("large.txt is {} bytes (over 8 MiB). Previewing the full file may be slow.", EIGHT_MIB + 1)));
         assert!(labels.iter().any(|label| label == "Preview anyway"));
         let large = preview(&workspace, Path::new("large.txt"), true).unwrap();
         assert!(matches!(
             large.body,
-            PreviewBody::Text(ref text) if text.len() == large_buf.len() && text.ends_with("END-LARGE-LINE\n")
+            PreviewBody::Text(ref text) if text.len() == EIGHT_MIB + 1 && text.ends_with("END-LARGE-LINE\n")
+        ));
+
+        let full_16m = preview(&workspace, Path::new("exact-16m.txt"), true).unwrap();
+        assert!(matches!(
+            full_16m.body,
+            PreviewBody::Text(ref text) if text.len() == SIXTEEN_MIB && text.ends_with("END-16M-EXACT\n")
         ));
 
         let huge = preview(&workspace, Path::new("huge.txt"), true).unwrap();
