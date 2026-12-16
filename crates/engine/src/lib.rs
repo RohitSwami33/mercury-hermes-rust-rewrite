@@ -636,8 +636,9 @@ impl Session {
                 match Provider::resolve_config(config).await {
                     Ok(config) => {
                         hosted_effects::check()?;
-                        let primary = Provider::new_with_options(config, options)?.with_model_route().await?
-                            .override_wire(controls.delegate_wire)?.renewing(&original);
+                        let primary = fallbacks.start_primary(
+                            &self.profile_root, &mut tried, config, options, &original, &events,
+                        ).await?.override_wire(controls.delegate_wire)?.renewing(&original);
                         hosted_effects::check()?;
                         let identity = primary.cooldown_identity();
                         tried.insert(primary.route_identity());

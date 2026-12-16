@@ -1268,6 +1268,72 @@ async fn provider_fallback_uses_the_same_prompt_and_ordered_tools() {
 }
 
 #[tokio::test]
+async fn a_primary_client_that_cannot_start_sends_the_turn_to_the_next_fallback() {
+    async fn model(State(requests): State<Requests>, Json(body): Json<Value>) -> Response {
+        requests.lock().unwrap().push(body);
+        let data = json!({"choices":[{"index":0,"delta":{"content":"Finished on fallback"},"finish_reason":"stop"}]});
+        let usage = json!({"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":3}});
+        Sse::new(stream::iter([
+            Ok::<_, Infallible>(SseEvent::default().data(data.to_string())),
+            Ok(SseEvent::default().data(usage.to_string())),
+            Ok(SseEvent::default().data("[DONE]")),
+        ])).into_response()
+    }
+
+    let seen = Requests::default();
+    let app = Router::new().route("/v1/chat/completions", post(model)).with_state(seen.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let profile = tempdir().unwrap();
+    let chat = tempdir().unwrap();
+    std::fs::create_dir_all(profile.path().join("providers")).unwrap();
+    std::fs::write(profile.path().join("providers/.sealed-in-tests"), []).unwrap();
+    let store = mercury_engine::credentials::EndpointStore::open(&profile.path().join("providers")).unwrap();
+    let saved = store.save(None, "Fixture", &Config {
+        base_url: format!("{origin}/v1"), model: "secondary".into(), api_key: "fallback-key".into(),
+        kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None,
+    }).unwrap();
+    mercury_engine::settings::ProfileSettings::update(profile.path(), json!({
+        "approval_mode": "off",
+        "fallback_providers": [
+            {"provider": "endpoint:absent", "model": "absent"},
+            {"provider": format!("endpoint:{}", saved.id), "model": "secondary"},
+        ],
+    }).as_object().unwrap()).unwrap();
+
+    // The primary resolves, but its inference client cannot be built without a key.
+    let primary = Config {
+        kind: mercury_engine::ProviderKind::CommandCode, base_url: mercury_engine::COMMANDCODE.into(),
+        model: "primary".into(), api_key: String::new(), commandcode_env_zdr: None, cliproxyapi: None,
+    };
+    let (tx, events) = async_channel::unbounded();
+    let mut session = Session::open_for_profile(chat.path(), None, profile.path()).unwrap();
+    session.turn(primary, "Use the fallback".into(), tx, CancellationToken::new()).await.unwrap();
+
+    assert_eq!(session.history().turns[0].status, Status::Complete);
+    assert_eq!(session.history().turns[0].model, "secondary");
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 1, "the failed primary sends no inference request");
+    assert_eq!(requests[0]["model"], "secondary");
+    drop(requests);
+    let warnings: Vec<String> = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event { Event::Warning(message) => Some(message), _ => None })
+        .collect();
+    assert!(
+        warnings.iter().any(|warning| warning.contains("Could not start the primary provider") && warning.contains("secondary")),
+        "{warnings:?}"
+    );
+    let usage = mercury_engine::usage::read(chat.path()).unwrap();
+    let record = usage.last().expect("the fallback request reports its usage");
+    assert_eq!(record.model, "secondary");
+    assert_eq!(record.route, format!("{origin}/v1"));
+    assert_eq!((record.usage.input, record.usage.output), (11, 3));
+    server.abort();
+}
+
+#[tokio::test]
 async fn a_tool_free_channel_can_use_a_fallback_without_tools() {
     mercury_cliproxyapi_plugin::register();
     async fn model(State(seen): State<Requests>, Json(body): Json<Value>) -> Response {

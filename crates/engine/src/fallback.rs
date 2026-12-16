@@ -524,6 +524,39 @@ impl Chain {
         )
     }
 
+    /// Start the resolved primary route, walking this chain when its client cannot be
+    /// built or its model route cannot be resolved. The chain is empty under an
+    /// explicit route pin or a restricted delegation, so the primary's own error is
+    /// then returned unchanged; a switch names the route that answers and keeps the
+    /// primary's credentials out of the fallback's failure text.
+    pub(crate) async fn start_primary(
+        &mut self,
+        profile: &Path,
+        seen: &mut HashSet<[u8; 32]>,
+        config: Config,
+        options: GenerationOptions,
+        original: &Config,
+        events: &async_channel::Sender<crate::Event>,
+    ) -> Result<Provider> {
+        let error = match Provider::new_with_options(config, options) {
+            Ok(provider) => match provider.with_model_route().await {
+                Ok(provider) => return Ok(provider),
+                Err(error) => error,
+            },
+            Err(error) => error,
+        };
+        // Cancellation and a hosted-room policy refusal stay authoritative over the walk.
+        crate::hosted_effects::check()?;
+        let Some(next) = self.next(profile, seen).await else {
+            return Err(self.exhaustion_error(error));
+        };
+        let _ = events.try_send(crate::Event::Warning(format!(
+            "Could not start the primary provider. Using fallback model {} for this turn.",
+            next.config().model
+        )));
+        Ok(next.protect_fallback(original.credential_values().map(str::to_owned).collect()))
+    }
+
     pub(crate) async fn next(
         &mut self,
         profile: &Path,
@@ -931,5 +964,113 @@ mod route_selection_tests {
         assert!(exhausted_chain.next(profile_a.path(), &mut seen).await.is_none());
         let message = exhausted_chain.exhaustion_error(anyhow::anyhow!("HTTP 429 rate limited")).to_string();
         assert!(message.contains("unavailable in this profile") && message.contains("blocked by profile routing ignore list"), "{message}");
+    }
+
+    fn sealed_profile() -> tempfile::TempDir {
+        let profile = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(profile.path().join("providers")).unwrap();
+        std::fs::write(profile.path().join("providers/.sealed-in-tests"), []).unwrap();
+        profile
+    }
+
+    fn saved_route(profile: &Path, model: &str, key: &str) -> String {
+        crate::credentials::EndpointStore::open(&profile.join("providers")).unwrap()
+            .save(None, "Fixture", &Config {
+                base_url: "http://127.0.0.1:9002/v1".into(), model: model.into(),
+                api_key: key.into(), ..Default::default()
+            }).unwrap().id
+    }
+
+    fn commandcode_primary() -> Config {
+        Config {
+            kind: ProviderKind::CommandCode, base_url: crate::COMMANDCODE.into(),
+            model: "primary".into(), api_key: "primary-key".into(), ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_primary_that_starts_is_kept_without_a_switch_notice() {
+        let profile = sealed_profile();
+        let usable = saved_route(profile.path(), "secondary", "fallback-key");
+        let primary = Config {
+            base_url: "http://127.0.0.1:9000/v1".into(), model: "primary".into(),
+            api_key: "primary-key".into(), ..Default::default()
+        };
+        let mut chain = Chain::new(primary.clone(), GenerationOptions::default(), vec![
+            FallbackProvider { provider: format!("endpoint:{usable}"), model: "secondary".into(), provider_group: None, api_mode: None, base_url: None },
+        ]);
+        let (events, received) = async_channel::unbounded();
+        let picked = chain.start_primary(
+            profile.path(), &mut HashSet::new(), primary.clone(), GenerationOptions::default(), &primary, &events,
+        ).await.unwrap();
+        assert_eq!(picked.config().model, "primary");
+        assert!(received.try_recv().is_err(), "a started primary needs no switch notice");
+    }
+
+    #[tokio::test]
+    async fn a_primary_that_cannot_start_switches_to_the_next_eligible_route() {
+        let profile = sealed_profile();
+        let usable = saved_route(profile.path(), "secondary", "fallback-key");
+        let primary = commandcode_primary();
+        // The resolved primary still cannot build its inference client without a key.
+        let broken = Config { api_key: String::new(), ..primary.clone() };
+        let mut chain = Chain::new(primary.clone(), GenerationOptions::default(), vec![
+            FallbackProvider { provider: "endpoint:absent".into(), model: "absent".into(), provider_group: None, api_mode: None, base_url: None },
+            FallbackProvider { provider: format!("endpoint:{usable}"), model: "secondary".into(), provider_group: None, api_mode: None, base_url: None },
+        ]);
+        let (events, received) = async_channel::unbounded();
+        let picked = chain.start_primary(
+            profile.path(), &mut HashSet::new(), broken, GenerationOptions::default(), &primary, &events,
+        ).await.expect("the second fallback starts");
+        assert_eq!(picked.config().model, "secondary");
+        assert!(
+            picked.failed_credentials().iter().any(|key| key == "primary-key"),
+            "the primary's credentials stay out of the fallback's failure text"
+        );
+        let crate::Event::Warning(notice) = received.try_recv().unwrap() else { panic!("expected a switch notice") };
+        assert!(notice.contains("Could not start the primary provider") && notice.contains("secondary"), "{notice}");
+    }
+
+    #[tokio::test]
+    async fn a_primary_whose_model_route_fails_switches_to_the_next_eligible_route() {
+        let profile = sealed_profile();
+        let usable = saved_route(profile.path(), "secondary", "fallback-key");
+        // A CLIProxyAPI route resolves after its client is built; no provider plugin is
+        // installed in this fixture, so that resolution fails.
+        let primary = Config {
+            kind: ProviderKind::CliProxyApi, base_url: "http://127.0.0.1:8317/v1".into(),
+            model: "primary".into(), api_key: "primary-key".into(), ..Default::default()
+        };
+        let mut chain = Chain::new(primary.clone(), GenerationOptions::default(), vec![
+            FallbackProvider { provider: format!("endpoint:{usable}"), model: "secondary".into(), provider_group: None, api_mode: None, base_url: None },
+        ]);
+        let (events, _received) = async_channel::unbounded();
+        let picked = chain.start_primary(
+            profile.path(), &mut HashSet::new(), primary.clone(), GenerationOptions::default(), &primary, &events,
+        ).await.expect("the fallback starts after the route fails");
+        assert_eq!(picked.config().model, "secondary");
+    }
+
+    #[tokio::test]
+    async fn a_primary_that_cannot_start_without_an_eligible_route_reports_the_setup_failure() {
+        let profile = sealed_profile();
+        let primary = commandcode_primary();
+        let broken = Config { api_key: String::new(), ..primary.clone() };
+        let mut chain = Chain::new(primary.clone(), GenerationOptions::default(), vec![
+            FallbackProvider { provider: "endpoint:absent".into(), model: "absent".into(), provider_group: None, api_mode: None, base_url: None },
+        ]);
+        let (events, received) = async_channel::unbounded();
+        let error = match chain.start_primary(
+            profile.path(), &mut HashSet::new(), broken, GenerationOptions::default(), &primary, &events,
+        ).await {
+            Ok(_) => panic!("no route should start"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("Enter your Command Code API key"), "{error}");
+        assert!(
+            error.contains("No eligible fallback route remained") && error.contains("route is unavailable in this profile"),
+            "{error}"
+        );
+        assert!(received.try_recv().is_err(), "no switch notice is sent when no route answers");
     }
 }
