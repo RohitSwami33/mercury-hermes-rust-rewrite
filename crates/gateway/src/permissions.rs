@@ -279,18 +279,19 @@ impl Principal {
 pub(crate) fn operation(method: &str) -> Option<SessionOperation> {
     use SessionOperation::*;
     Some(match method {
-        "rpc.discover" | "runtime.describe" | "session.list" | "session.active_list" => Discover,
+        "rpc.discover" | "runtime.describe" | "session.list" | "session.active_list" | "subagent.roster" => Discover,
         "session.resume" | "session.activate" | "session.close" | "session.detach" | "session.account_usage" | "session.history" | "session.info" | "session.status" | "session.export" | "session.transcript" | "session.stats" |
-        "session.events.since" | "session.events.stats" | "prompt.receipt" | "session.control.read" | "approval.pending" | "approval.received" | "rollback.session_diff" => Read,
+        "session.events.since" | "session.events.stats" | "prompt.receipt" | "session.control.read" | "approval.pending" | "approval.received" | "rollback.session_diff" | "subagent.list" | "subagent.tail" => Read,
         "prompt.submit" => Submit,
         "prompt.background" => Submit,
-        "session.interrupt" | "prompt.cancel" | "prompt.replace_queued" | "prompt.steer_queued" | "session.steer" |
+        "prompt.btw" => Submit,
+        "session.interrupt" | "subagent.interrupt" | "subagent.steer" | "prompt.cancel" | "prompt.replace_queued" | "prompt.steer_queued" | "session.steer" |
         "session.redirect" | "clarify.respond" | "session.control" | "session.cwd.set" | "approval.respond" | "prompt.resolve_unknown" |
-        "prompt.resume_parked" => Control,
+        "prompt.resume_parked" | "prompt.resume_queue" => Control,
         _ => return None,
     })
 }
 
 pub(crate) fn handshake(method: &str) -> bool {
-    matches!(method, "ping" | "gateway.ping" | "gateway.capabilities" | "client.capabilities")
+    matches!(method, "ping" | "gateway.ping" | "gateway.capabilities" | "client.capabilities" | "client.hello")
 }

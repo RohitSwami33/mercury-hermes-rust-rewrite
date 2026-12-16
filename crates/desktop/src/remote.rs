@@ -226,6 +226,12 @@ impl Route {
         Self::Local => None,
     }
     }
+
+    /// The key an unsolicited, route-scoped event is addressed by. The local gateway has no view
+    /// key, so its events all carry one name.
+    pub fn event_key(&self) -> String {
+        self.view_key().unwrap_or_else(|| "local".into())
+    }
 }
 
 pub(super) struct Connection {
@@ -275,6 +281,14 @@ impl Connection {
     }
     pub fn close(&self) { self.stop.cancel(); self.client.close(); }
     pub fn is_open(&self) -> bool { self.client.connection_state() == ConnectionState::Open }
+    /// Ask over the socket this connection already holds. Unlike `request`, a closed socket is
+    /// refused rather than dialed: reading a machine's version must never wake it.
+    pub async fn ask_open(&self, method: &str, params: Value) -> Result<Value, String> {
+        if !self.is_open() {
+            return Err("The gateway is not connected".into());
+        }
+        self.client.request(method, params).await.map_err(|error| describe_error(method, &error))
+    }
     /// Whether this connection speaks the stock gateway's dialect: the route recognized one,
     /// or a refused Mercury-shaped call made the gateway prove it.
     pub fn is_stock(&self) -> bool { self.route.is_stock() || self.stock.load(Ordering::SeqCst) }
@@ -297,6 +311,27 @@ impl Connection {
             }
         });
         Task::run(stream, move |event| match event {Some(withdrawn)=>Message::GatewayPolicy(route.clone(), withdrawn),None=>Message::GatewayOffline(source.clone())})
+    }
+    /// Watches this connection's gateway for `model_catalog.changed`, so an open model picker can
+    /// re-read the list it shows. Subscribing is local: a route nobody connected publishes
+    /// nothing, and opening the picker never dials a gateway or wakes another machine.
+    pub fn watch_catalog(self: Arc<Self>) -> Task<Message> {
+        let mut events = self.client.subscribe();
+        let stop = self.stop.clone();
+        let key = self.route.event_key();
+        let stream = iced::stream::channel::<()>(4, async move |mut out| loop {
+            let message = tokio::select! { _ = stop.cancelled() => return, result = events.recv() => result };
+            match message {
+                Ok(ClientMessage::Event(frame)) => {
+                    let event = frame.get("params").unwrap_or(&frame);
+                    if event["type"] == "model_catalog.changed" && out.send(()).await.is_err() { return; }
+                }
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            }
+        });
+        Task::run(stream, move |()| Message::Models(crate::models::Action::CatalogChanged(key.clone())))
     }
     pub fn matches(&self, root: &Path, route: &Route) -> bool {
         self.root == root && self.route == *route
@@ -395,6 +430,22 @@ impl Connection {
             .profiles;
         profiles.retain(|profile| valid_stock_profile(&profile.name));
         Ok(profiles)
+    }
+    fn can_send_approval(open: bool, stock: bool, cancelled: bool) -> bool {
+        open && !stock && !cancelled
+    }
+
+    /// Use only the socket that supplied the policy. Do not connect on
+    /// demand or replay a settings write through another dialect.
+    pub async fn approval_request(&self, sid: &str, change: Option<&str>, cancel: &CancellationToken) -> Option<Value> {
+        if !Self::can_send_approval(self.is_open(), self.is_stock(), cancel.is_cancelled()) {
+            return None;
+        }
+        let (method, params) = match change {
+            Some(mode) => ("config.set", json!({"key":"approval_mode","value":mode})),
+            None => ("session.info", json!({"session_id":sid})),
+        };
+        self.client.request_with_cancel(method, params, Duration::from_secs(10), Some(cancel)).await.ok()
     }
     pub async fn request(&self, method: &str, mut params: Value) -> Result<Value, String> {
         self.connect().await?;
@@ -1039,6 +1090,7 @@ pub fn remote_summary(
         bot: None,
         source: mercury_library::SessionSource::Native,
         archived: row["archived"].as_bool().unwrap_or(false),
+        hidden: row["hidden"].as_bool().unwrap_or(false),
         pinned: row["pinned"].as_bool().unwrap_or(false),
         parent_id: row["parent_id"].as_str().map(Into::into),
         member_readable: None,
@@ -1172,3 +1224,93 @@ pub(super) fn terminal_status(payload: &Value) -> Option<Status> {
 #[cfg(test)]
 #[path = "remote/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod catalog_watch_tests {
+    use super::*;
+    use crate::models;
+    use iced::futures::StreamExt;
+
+    /// The picker hears a replaced catalog and nothing else: `gateway.ready` (and any other event
+    /// the connection carries) must not send it looking for a new list.
+    #[test]
+    fn the_catalog_watcher_forwards_only_catalog_notices() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let (app, _boot) = crate::Mercury::new();
+                    let root = app.library.as_ref().unwrap().root().to_owned();
+                    let config = Config {
+                        base_url: "http://127.0.0.1:1/v1".into(),
+                        model: "fixture".into(),
+                        ..Default::default()
+                    };
+                    let gateway = mercury_gateway::Gateway::start(
+                        mercury_gateway::GatewayConfig::new(&root, config.clone()),
+                    )
+                    .await
+                    .unwrap();
+                    let origin = gateway.http_url();
+                    connections::save_test_token(&root, &origin, gateway.token()).unwrap();
+                    let route = Route::remote(&root, &origin, "").unwrap();
+                    let key = route.event_key();
+                    let connection = Connection::new(root, route, config);
+                    let mut messages =
+                        iced_runtime::task::into_stream(connection.clone().watch_catalog()).unwrap();
+
+                    // Connecting publishes `gateway.ready`, which is not a catalog notice.
+                    connection.request("session.create", json!({})).await.unwrap();
+                    let quiet = tokio::time::timeout(std::time::Duration::from_millis(750), async {
+                        while let Some(action) = messages.next().await {
+                            if let iced_runtime::Action::Output(message) = action {
+                                return message;
+                            }
+                        }
+                        panic!("the watcher closed");
+                    })
+                    .await;
+                    assert!(quiet.is_err(), "only a catalog notice reaches the picker");
+
+                    connection
+                        .request(
+                            "provider.set",
+                            json!({"base_url":"https://openrouter.ai/api/v1",
+                                "model":"anthropic/claude-sonnet-4","api_key":"fixture-key",
+                                "kind":"auto"}),
+                        )
+                        .await
+                        .unwrap();
+                    let message = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                        while let Some(action) = messages.next().await {
+                            if let iced_runtime::Action::Output(message) = action {
+                                return message;
+                            }
+                        }
+                        panic!("the watcher closed");
+                    })
+                    .await
+                    .expect("a replaced catalog reaches the picker");
+                    match message {
+                        Message::Models(models::Action::CatalogChanged(route)) => {
+                            assert_eq!(route, key, "the notice names the connection it arrived on")
+                        }
+                        other => panic!("expected a catalog notice, got {other:?}"),
+                    }
+
+                    connection.close();
+                    gateway.shutdown().await.unwrap();
+                });
+        });
+    }
+}
+
+#[test]
+fn approval_writes_need_an_open_native_socket_and_a_live_request() {
+    assert!(Connection::can_send_approval(true, false, false));
+    assert!(!Connection::can_send_approval(false, false, false));
+    assert!(!Connection::can_send_approval(true, true, false));
+    assert!(!Connection::can_send_approval(true, false, true));
+}

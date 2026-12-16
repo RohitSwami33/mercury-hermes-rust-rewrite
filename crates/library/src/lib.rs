@@ -13,6 +13,7 @@ pub mod memory_plugin;
 mod import;
 mod lifecycle;
 mod native_backup;
+mod storage;
 
 pub use import::{
     Disposition, UpstreamArchive, UpstreamHistory, UpstreamMessage, UpstreamSession, ImportPreview,
@@ -23,6 +24,7 @@ pub use catalog_snapshot::CatalogSnapshot;
 pub use bots::{Bot, BotDeletion, Group, RegisteredBot, RosterAudience, BOT_CHAT_TITLE};
 pub use lifecycle::{ArchiveFilter, HistorySearchHit, HistorySearchPage, MemoryDeletionSource, SessionQuery, UnknownSearchProject};
 pub use native_backup::{NativeBackupPlan, NativeBackupSummary, NativeRestoreReport, inspect_native_backup};
+pub use storage::{ProfileStorage, StorageTally, expired_web_upload};
 
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{SecondsFormat, Utc};
@@ -39,15 +41,64 @@ use std::{
 use tempfile::NamedTempFile;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProjectFolder {
+    pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub is_primary: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_at: Option<String>,
+}
+
+/// A repo root recorded from a client-side (desktop) scan via `projects.record_repos`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiscoveredRepo {
+    pub root: PathBuf,
+    #[serde(default)]
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Project {
     pub id: String,
     pub name: String,
-    /// An existing, canonical workspace directory selected by the user.
+    /// The primary workspace folder, mirrored from `folders` so existing
+    /// single-path callers keep working. Older catalogs carry only this field;
+    /// `folders` is seeded from it on load (see `migrate_project_folders`).
     pub path: PathBuf,
     /// Archived workspaces stay in the catalog (and keep their chats) but
     /// are marked out of the active list. Missing in older catalogs.
     #[serde(default)]
     pub archived: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<ProjectFolder>,
+}
+
+impl Project {
+    /// Attached folders, synthesizing the primary from `path` for a project
+    /// that predates folders (or whose folders were all detached).
+    pub fn folder_list(&self) -> Vec<ProjectFolder> {
+        if self.folders.is_empty() {
+            vec![ProjectFolder {
+                path: self.path.clone(),
+                label: None,
+                is_primary: true,
+                added_at: None,
+            }]
+        } else {
+            self.folders.clone()
+        }
+    }
+
+    /// The primary folder path (the primary folder, else the first, else `path`).
+    pub fn primary_path(&self) -> PathBuf {
+        self.folders
+            .iter()
+            .find(|folder| folder.is_primary)
+            .or_else(|| self.folders.first())
+            .map_or_else(|| self.path.clone(), |folder| folder.path.clone())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -87,6 +138,10 @@ pub struct SessionSummary {
     pub source: SessionSource,
     #[serde(default)]
     pub archived: bool,
+    /// Hidden chats leave the default list but stay resumable by their owner
+    /// (`session.set_hidden`), across the branch lineage.
+    #[serde(default)]
+    pub hidden: bool,
     #[serde(default)]
     pub pinned: bool,
     /// The session this chat was branched from (`session.branch`), if any.
@@ -129,6 +184,8 @@ struct SessionRecord {
     #[serde(default)]
     archived: bool,
     #[serde(default)]
+    hidden: bool,
+    #[serde(default)]
     pinned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parent_id: Option<String>,
@@ -152,6 +209,9 @@ struct Catalog {
     pending_memory_deletions: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     memory_deletion_sources: BTreeMap<String, lifecycle::MemoryDeletionSource>,
+    /// Repo roots recorded by a client-side scan (`projects.record_repos`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    discovered_repos: Vec<DiscoveredRepo>,
     /// Set once `last_active` has been backfilled for pre-existing sessions.
     #[serde(default)]
     activity_migrated: bool,
@@ -169,6 +229,7 @@ impl Default for Catalog {
             sessions: vec![],
             selected_project: None,
             active_session: None,
+            discovered_repos: vec![],
             pinned_order: vec![], pending_deletion:vec![], pending_memory_deletions: vec![], memory_deletion_sources: BTreeMap::new(), activity_migrated: true,
             unavailable: vec![],
         }
@@ -313,7 +374,8 @@ impl Library {
         let Some(identity) = mercury_engine::profile_home::identity(root)? else { return Ok(None) };
         let Some(mut db) = db::open_current_read_only(root)? else { return Ok(None) };
         let Some(document) = db::read_document(&mut db, CATALOG)? else { return Ok(None) };
-        let catalog = Catalog::from_document(&document)?;
+        let mut catalog = Catalog::from_document(&document)?;
+        migrate_project_folders(&mut catalog);
         validate_catalog(&catalog)?;
         let library = Self { root: root.to_owned(), identity: Some(identity) };
         if !catalog.activity_migrated || !catalog.pending_deletion.is_empty()
@@ -414,6 +476,19 @@ impl Library {
         count: Option<usize>,
         request_key: Option<&str>,
     ) -> Result<SessionSummary> {
+        self.branch_session_keyed_with_status(source_id, title, count, request_key)
+            .map(|(summary, _)| summary)
+    }
+
+    /// Return the child and whether this invocation created it. Only the
+    /// creating invocation owns cleanup when a later step fails.
+    pub fn branch_session_keyed_with_status(
+        &self,
+        source_id: &str,
+        title: Option<&str>,
+        count: Option<usize>,
+        request_key: Option<&str>,
+    ) -> Result<(SessionSummary, bool)> {
         self.with_catalog(true, |catalog| {
             let source = find_session(catalog, source_id)?.clone();
             // Roster chats (bot or group) carry a restricted audience the
@@ -439,8 +514,10 @@ impl Library {
             if let Some(id) = &deterministic_id
                 && let Some(existing) = catalog.sessions.iter().find(|record| &record.id == id)
             {
-                return Ok(self.summary(existing));
+                return Ok((self.summary(existing), false));
             }
+            // An idempotent retry returned above never reaches here.
+            ensure_branch_capacity(catalog, source_id)?;
             let source_dir = self.checked_directory(source_id)?;
             let (mut history, _) = mercury_engine::saved_conversation(&source_dir)?
                 .context("nothing to branch — send a message first")?;
@@ -474,6 +551,10 @@ impl Library {
                 turns: history.turns.len(),
             });
             record.member_readable = source.member_readable;
+            // A branch of a hidden or archived chat stays hidden or archived:
+            // copying must not resurface a chat its owner put away.
+            record.hidden = source.hidden;
+            record.archived = source.archived;
             record.last_active = source.last_active.clone();
             let directory = self.create_directory(&record.id).map_err(|error| {
                 let kind = error.downcast_ref::<std::io::Error>().map(std::io::Error::kind);
@@ -506,10 +587,12 @@ impl Library {
                 return Err(error);
             }
             let summary = self.summary(&record);
-            catalog.active_session = Some(record.id.clone());
-            catalog.selected_project = record.project_id.clone();
+            if !record.archived {
+                catalog.active_session = Some(record.id.clone());
+                catalog.selected_project = record.project_id.clone();
+            }
             catalog.sessions.push(record);
-            Ok(summary)
+            Ok((summary, true))
         })
     }
 
@@ -526,7 +609,7 @@ impl Library {
         self.with_catalog(true, |catalog| {
             let workspace = project_id.map(|id| ensure_project(catalog, id).map(|project| project.path.clone())).transpose()?;
             if request_key.is_none() && title.is_none() && let Some(existing) = catalog.sessions.iter().find(|record| {
-                record.last_active.is_none() && record.bot.is_none() && matches!(record.source, SessionSource::Native) && !record.archived && !record.pinned
+                record.last_active.is_none() && record.bot.is_none() && matches!(record.source, SessionSource::Native) && !record.archived && !record.hidden && !record.pinned
                     && record.title == "New chat" && record.project_id.as_deref() == project_id
                     && mercury_engine::has_conversation(&self.root.join("sessions").join(&record.id)).unwrap_or(false)
                     && mercury_engine::conversation_turns(&self.root.join("sessions").join(&record.id)).is_ok_and(|turns| turns == 0)
@@ -651,25 +734,10 @@ impl Library {
     }
 
     /// Add a workspace, optionally naming and selecting it, as one change: a name that is refused
-    /// leaves no project behind.
+    /// leaves no project behind. Deduplication is by any attached folder (see
+    /// `create_project_with_folders`), not only by the primary path.
     pub fn create_project(&self, path: &Path, name: Option<&str>, select: bool) -> Result<Project> {
-        let name = name.map(project_name).transpose()?;
-        let path = fs::canonicalize(path).context("Choose an existing workspace folder")?;
-        ensure!(path.is_dir(), "The workspace must be an existing folder");
-        self.with_catalog(true, |catalog| {
-            let index = match catalog.projects.iter().position(|project| project.path == path) {
-                Some(index) => index,
-                None => {
-                    let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
-                    catalog.projects.push(Project { id: new_id("project"), name, path, archived: false });
-                    catalog.projects.len() - 1
-                }
-            };
-            if let Some(name) = name { catalog.projects[index].name = name.to_owned(); }
-            let project = catalog.projects[index].clone();
-            if select { select_in(catalog, Some(&project.id)); }
-            Ok(project)
-        })
+        self.create_project_with_folders(path, name, select, &[])
     }
 
     pub fn rename_project(&self, id: &str, name: &str) -> Result<Project> {
@@ -784,6 +852,7 @@ impl Library {
             updated_at: timestamp,
             source,
             archived: false,
+            hidden: false,
             pinned: false,
             parent_id: None,
             branched_from: None,
@@ -833,6 +902,7 @@ impl Library {
             roster_audience: record.roster_audience.clone(),
             source: record.source.clone(),
             archived: record.archived,
+            hidden: record.hidden,
             pinned: record.pinned,
             parent_id: record.parent_id.clone(),
         }
@@ -880,6 +950,7 @@ impl Library {
                 }
             },
         };
+        migrate_project_folders(&mut catalog);
         validate_catalog(&catalog)?;
         let mut index = 0;
         catalog.sessions.retain(|session| {
@@ -896,6 +967,7 @@ impl Library {
                     catalog.sessions.insert(index, record);
                 }
             }
+            migrate_project_folders(&mut catalog);
             validate_catalog(&catalog)?;
             db::write_document(&mut db, CATALOG, saved.as_ref(), &catalog.to_document()?)
                 .context("Could not save the native conversation catalog")?;
@@ -959,6 +1031,26 @@ impl Catalog {
     }
 }
 
+/// Seed `folders` for projects stored before folders existed: the stored
+/// single `path` becomes the primary folder, and `path` is re-synced to the
+/// primary folder. Idempotent; runs on every catalog load.
+fn migrate_project_folders(catalog: &mut Catalog) {
+    for project in &mut catalog.projects {
+        if project.folders.is_empty() {
+            project.folders.push(ProjectFolder {
+                path: project.path.clone(),
+                label: None,
+                is_primary: true,
+                added_at: None,
+            });
+        }
+        if !project.folders.iter().any(|folder| folder.is_primary) {
+            project.folders[0].is_primary = true;
+        }
+        project.path = project.primary_path();
+    }
+}
+
 fn validate_catalog(catalog: &Catalog) -> Result<()> {
     ensure!(
         catalog.version == 1,
@@ -974,6 +1066,28 @@ fn validate_catalog(catalog: &Catalog) -> Result<()> {
         ensure!(
             project.path.is_absolute(),
             "Workspace paths in the catalog must be absolute"
+        );
+        let mut folder_paths = HashSet::new();
+        let mut primaries = 0;
+        for folder in &project.folders {
+            ensure!(
+                folder.path.is_absolute() && folder_paths.insert(&folder.path),
+                "Project folder paths in the catalog must be absolute and unique per project"
+            );
+            if folder.is_primary {
+                primaries += 1;
+            }
+        }
+        ensure!(
+            primaries <= 1,
+            "A project catalog entry may have at most one primary folder"
+        );
+    }
+    let mut roots = HashSet::new();
+    for repo in &catalog.discovered_repos {
+        ensure!(
+            repo.root.is_absolute() && roots.insert(&repo.root),
+            "Discovered repo roots in the catalog must be absolute and unique"
         );
     }
     ids.clear();
@@ -1029,6 +1143,26 @@ fn safe_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+}
+const MAX_BRANCHES_PER_PARENT: usize = 32;
+
+fn ensure_branch_capacity(catalog: &Catalog, parent_id: &str) -> Result<()> {
+    let children = catalog
+        .sessions
+        .iter()
+        .filter(|record| {
+            record.parent_id.as_deref() == Some(parent_id)
+                || record
+                    .branched_from
+                    .as_ref()
+                    .is_some_and(|origin| origin.session == parent_id)
+        })
+        .count();
+    ensure!(
+        children < MAX_BRANCHES_PER_PARENT,
+        "This conversation already has the maximum number of branches ({MAX_BRANCHES_PER_PARENT})"
+    );
+    Ok(())
 }
 fn ensure_project<'a>(catalog: &'a Catalog, id: &str) -> Result<&'a Project> {
     catalog

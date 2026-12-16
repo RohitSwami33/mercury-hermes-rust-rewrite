@@ -172,7 +172,28 @@ impl Shared {
         profile: ProfileId,
         summary: &SessionSummary,
     ) -> Result<ScopeId, RpcError> {
-        self.session_scope_for_policy(profile,summary,false)
+        self.session_scope_for_policy(profile, summary, false)
+    }
+
+    /// The project scope a workspace move lands in: the project registered
+    /// for the destination folder, matching how the library assigns (or
+    /// would create) it. Fail closed when the folder is missing or no
+    /// project covers it yet.
+    pub(super) fn member_move_destination_scope(
+        &self,
+        profile: ProfileId,
+        params: &Value,
+    ) -> Result<ScopeId, RpcError> {
+        // Same normalization the move handler applies, so the authorized
+        // destination is the folder the chat actually lands in.
+        let cwd = normalize_cwd(required_string(params, "cwd")?).map_err(|_| denied())?;
+        self.library
+            .projects()
+            .map_err(RpcError::internal)?
+            .into_iter()
+            .find(|project| project.folder_list().iter().any(|folder| folder.path == cwd))
+            .map(|project| resource_scope(profile, ScopeKind::Project, &project.id))
+            .ok_or_else(denied)
     }
 
     pub(super) fn session_scope_for_policy(
@@ -569,34 +590,95 @@ impl Shared {
                 if !member_session_effect(method, params) {
                     return Err(denied());
                 }
-                let id = optional_string(params, "session_id")?
-                    .or(optional_string(params, "session_key")?)
+                // One session per request: `session_id` and `session_key`
+                // naming different chats is refused, never resolved by
+                // precedence, so the checked chat is the acted-on chat.
+                let id = member_session_address(params).ok_or_else(denied)?;
+                let resolved = self
+                    .library
+                    .resolve_session_id(&id)
+                    .map_err(|_| denied())?
                     .ok_or_else(denied)?;
-                let summary = self.library.session(id).map_err(|_| denied())?;
-                self.member_session_scope(profile, &summary)?
+                let summary = self.library.session(&resolved).map_err(|_| denied())?;
+                let scope = self.member_session_scope(profile, &summary)?;
+                if method == "session.workspace.move" {
+                    // The library homes the chat at the destination folder's
+                    // project (creating one when none exists): members need
+                    // the operation on that scope too, and a folder with no
+                    // project yet has no scope they can hold.
+                    let destination = self.member_move_destination_scope(profile, params)?;
+                    self.member_scope_access(actor, destination, operation.actions)?;
+                }
+                if method == "session.set_hidden" {
+                    // Hiding flips the whole lineage, which may span scopes:
+                    // every flipped chat must be inside the member's reach.
+                    for member in self.library.lineage_sessions(&resolved).map_err(|_| denied())? {
+                        let member_scope = self.member_session_scope(profile, &member)?;
+                        self.member_scope_access(actor, member_scope, operation.actions)?;
+                    }
+                }
+                scope
             }
             Target::SessionCreate => {
-                if !params["cwd"].is_null()
+                let stored = method == "session.branch_stored";
+                if (!stored && !params["cwd"].is_null())
                     || !params["model"].is_null()
                     || !params["generation_options"].is_null()
                     || !params["reasoning_effort"].is_null()
                 {
                     return Err(denied());
                 }
-                match optional_string(params, "project_id")? {
-                    Some(id) => self.registered_scope(profile, ScopeKind::Project, id)?.0,
-                    None => general_scope(profile),
+                if stored || matches!(method, "session.branch" | "session.branch_whole") {
+                    // Authorize against the actual parent. A caller-supplied
+                    // project_id cannot change the project the child inherits.
+                    let key = if stored { "parent_session_id" } else { "session_id" };
+                    let parent = optional_string(params, key)?
+                        .filter(|value| !value.is_empty())
+                        .ok_or_else(denied)?;
+                    let resolved = self
+                        .library
+                        .resolve_session_id(parent)
+                        .map_err(|_| denied())?
+                        .ok_or_else(denied)?;
+                    let summary = self.library.session(&resolved).map_err(|_| denied())?;
+                    if !params["cwd"].is_null() {
+                        // The handler re-homes the child with an internal
+                        // workspace move that bypasses dispatch authz, so
+                        // the move's own permission is required here too:
+                        // `set_session_cwd` on the destination scope and on
+                        // the parent (child source) scope, exactly as a
+                        // direct move requires both. A folder with no
+                        // project yet has no scope a member can hold.
+                        let destination = self.member_move_destination_scope(profile, params)?;
+                        self.member_scope_access(actor, destination, operation.actions)?;
+                        self.member_scope_access(actor, destination, &["set_session_cwd"])?;
+                        let scope = self.member_session_scope(profile, &summary)?;
+                        self.member_scope_access(actor, scope, &["set_session_cwd"])?;
+                    }
+                    self.member_session_scope(profile, &summary)?
+                } else {
+                    match optional_string(params, "project_id")? {
+                        Some(id) => self.registered_scope(profile, ScopeKind::Project, id)?.0,
+                        None => general_scope(profile),
+                    }
                 }
             }
             Target::ProjectPath => {
-                let cwd =
-                    std::fs::canonicalize(required_string(params, "cwd")?).map_err(|_| denied())?;
+                let cwd = normalize_cwd(required_string(params, "cwd")?).map_err(|_| denied())?;
                 self.library
                     .projects()
                     .map_err(RpcError::internal)?
                     .into_iter()
-                    .filter(|project| cwd.starts_with(&project.path))
-                    .max_by_key(|project| project.path.as_os_str().len())
+                    .filter(|project| project.folder_list().iter().any(|folder| cwd.starts_with(&folder.path)))
+                    .max_by_key(|project| {
+                        project
+                            .folder_list()
+                            .iter()
+                            .filter(|folder| cwd.starts_with(&folder.path))
+                            .map(|folder| folder.path.as_os_str().len())
+                            .max()
+                            .unwrap_or(0)
+                    })
                     .map(|project| resource_scope(profile, ScopeKind::Project, &project.id))
                     .ok_or_else(denied)?
             }
@@ -1029,6 +1111,7 @@ fn member_profile_read(method: &str) -> bool {
         "profiles.describe"
             | "profiles.list"
             | "profiles.get_asset"
+            | "subagent.roster"
             | "spawn_tree.list"
             | "spawn_tree.load"
             | "model.options"
@@ -1048,6 +1131,19 @@ fn member_profile_read(method: &str) -> bool {
             | "config.get"
             | "config.show"
     )
+}
+
+/// The one session a member request addresses: `session_id` or
+/// `session_key`, never both at different chats.
+fn member_session_address(params: &Value) -> Option<String> {
+    let by_id = optional_string(params, "session_id").ok().flatten().filter(|value| !value.is_empty());
+    let by_key = optional_string(params, "session_key").ok().flatten().filter(|value| !value.is_empty());
+    match (by_id, by_key) {
+        (Some(id), Some(key)) if id != key => None,
+        (Some(id), _) => Some(id.to_owned()),
+        (_, Some(key)) => Some(key.to_owned()),
+        _ => None,
+    }
 }
 
 fn member_session_effect(method: &str, params: &Value) -> bool {
@@ -1073,17 +1169,27 @@ fn member_session_effect(method: &str, params: &Value) -> bool {
         | "plugins.memory.archive_search"
         | "prompt.submit"
         | "prompt.background"
+        | "prompt.btw"
         | "prompt.cancel"
         | "prompt.resolve_unknown"
         | "prompt.resume_parked"
+        | "prompt.resume_queue"
         | "session.interrupt"
         | "approval.pending"
         | "approval.received"
+        | "subagent.list"
+        | "subagent.tail"
+        | "subagent.steer"
+        | "subagent.interrupt"
         | "process.list"
         | "file.attach"
         | "session.archive"
+        | "session.set_hidden"
+        | "session.save"
+        | "session.workspace.move"
         | "catalog.session.set"
         | "catalog.session.move"
+        | "session.undo"
         | "catalog.session.delete"
         | "session.delete" => true,
         "session.title" => true,
@@ -1107,8 +1213,12 @@ mod tests {
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 192);
+        assert_eq!(methods.len(), 239);
         assert!(!member_profile_read("profiles.configure"));
+        assert!(member_profile_read("subagent.roster"));
+        for method in ["subagent.list", "subagent.tail", "subagent.steer", "subagent.interrupt"] {
+            assert!(member_session_effect(method, &json!({})), "{method}");
+        }
         assert!(member_profile_read("spawn_tree.list"));
         assert!(member_profile_read("spawn_tree.load"));
         assert!(!member_profile_read("spawn_tree.save"));
@@ -1117,6 +1227,9 @@ mod tests {
         assert!(!member_profile_read("profiles.create"));
         assert_eq!(actions::classify("reload.env", &json!({})).unwrap(), actions::Operation { target: Target::Profile, actions: &["reload_env"] });
         assert_eq!(actions::classify("session.context.refresh", &json!({})).unwrap().target, Target::UnscopedProfile);
+        // `request.answer` settles prompts by bare id across sessions, so it
+        // has no session scope to authorize: members stay refused.
+        assert_eq!(actions::classify("request.answer", &json!({})).unwrap().target, Target::UnscopedProfile);
         for method in methods {
             let params = match method {
                 "session.mutate" => json!({"operation":"rename"}),
@@ -1378,7 +1491,11 @@ mod tests {
                             definition: RoleDefinition {
                                 name: "Participate".into(),
                                 tier: 0,
-                                permissions: [Permission::Access, Permission::Host(HostAction::new("mercury.rename_session").unwrap())].into(),
+                                permissions: [
+                                    Permission::Access,
+                                    Permission::Host(HostAction::new("mercury.rename_session").unwrap()),
+                                    Permission::Host(HostAction::new("mercury.archive_session").unwrap()),
+                                ].into(),
                                 scopes: [site_scope, docs_scope].into(),
                             },
                         },
@@ -1421,6 +1538,24 @@ mod tests {
             "the refused move leaves the chat's own settings untouched"
         );
 
+        // A branch can leave its parent's project. Hiding the parent still
+        // needs permission to affect that descendant in the other scope.
+        let lineage = library.create_session(Some(&site_project.id), Some("Lineage")).unwrap();
+        let mut history = mercury_engine::History::default();
+        history.turns.push(mercury_engine::Turn {
+            message_times: vec![], context: String::new(), attachments: vec![],
+            prompt: "Fixture prompt".into(), model: "fixture".into(), entries: vec![],
+            status: mercury_engine::Status::Complete,
+        });
+        mercury_engine::restore_conversation(&lineage.directory, serde_json::to_value(&history).unwrap()).unwrap();
+        let branch = library.branch_session_keyed(&lineage.id, None, None, None).unwrap();
+        library.move_session(&branch.id, Some(&docs_project.id)).unwrap();
+        let hide = json!({"session_id":lineage.id,"hidden":true});
+        let refused = shared.dispatch("session.set_hidden", &hide, &peer).await.unwrap_err();
+        assert_eq!(refused.code, 4403);
+        assert!(!library.session(&lineage.id).unwrap().hidden);
+        assert!(!library.session(&branch.id).unwrap().hidden);
+
         // Granting the destination scope allows the move, and the workspace follows it.
         catalog
             .apply(
@@ -1432,6 +1567,9 @@ mod tests {
                 },
             )
             .unwrap();
+        shared.dispatch("session.set_hidden", &hide, &peer).await.unwrap();
+        assert!(library.session(&lineage.id).unwrap().hidden);
+        assert!(library.session(&branch.id).unwrap().hidden);
         let moved = shared.dispatch("catalog.session.move", &json!({"session_id":id,"project_id":docs_project.id}), &peer).await.unwrap();
         assert_eq!(moved["session"]["project_id"], json!(docs_project.id));
         assert_eq!(

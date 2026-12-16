@@ -19,6 +19,8 @@ The interface language does not select a model region or change where your messa
 
 You can choose a different model or reasoning effort during a reply for your next message.
 
+The model picker keeps the list it last showed. Opening it draws that list immediately and, once the list is five minutes old, asks the selected provider once for a newer one without moving the current model, the search text or the keyboard focus. A gateway that reports a changed catalog (`model_catalog.changed`) makes an open picker re-read its list in place and marks a closed picker's list stale so the next open refreshes it; automatic refreshes leave the remote provider and route alone. An explicit refresh only sends a changed route, and saving a provider record the gateway already has announces nothing. A failed refresh keeps the cached rows, waits five minutes before the next open tries again, and the **Refresh** control asks again immediately. Mercury only asks the desktop's own provider connection, so opening the picker never dials a gateway or wakes another machine.
+
 ![Mercury welcome screen on Windows](../assets/docs/first-launch.png)
 
 ![An example prompt and reply above the desktop composer](../assets/docs/first-chat.png)
@@ -75,6 +77,10 @@ When a remote machine is connected, choose **All connected machines** in the sid
 
 **Refresh** updates the combined list. If a machine is unavailable, use **Retry** beside it while the other chats remain usable. **Stop** appears beside the running chat on its own machine. Choose **Back to this machine** to leave the combined view.
 
+## Check which build a machine runs
+
+**Settings → About** lists this app's own build first, then every saved machine once, each with the version that machine reported for itself. A gateway is asked only while Mercury already holds a connection to it (for an SSH machine, only while its own tunnel is the one connected), so a machine that is asleep, offline or not connected reads **Version unknown** instead of being woken up to answer; connect to it, or choose **Check again**, to replace that with its version. A version that was never checked is never shown as up to date. Mercury updates only itself from this page — a gateway is updated on the machine it runs on.
+
 ## Follow what a tool did
 
 A reply's tool calls fold into one line above it, such as **Read system clock and 2 more steps**. Select the line to see each call and its result. A run with a failed or refused call starts open and says how many failed or did not run; select the line to fold it like any other.
@@ -98,6 +104,9 @@ When a turn reaches a tool requiring approval, Mercury shows **Approval required
 | Queue a message while a turn runs | Ctrl+Enter | Command+Return |
 | Open a new session | Ctrl+N | Command+N |
 | Open the model picker | Ctrl+Shift+M | Command+Shift+M |
+| Open the command palette | Ctrl+K or Ctrl+P | Command+K or Command+P |
+
+In the palette, type **Routines** or **Star map** and press Enter to open that page. **Library** and **Artifacts** find the same page in either layout. You can also search for **Cron jobs** to open Routines.
 
 When the terminal pane is open beside chat, click the pane you want to type in. A focused terminal also accepts text committed by an input method.
 

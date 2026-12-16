@@ -47,6 +47,10 @@ row, so a reply writes its own rows rather than the whole chat, and a chat's tra
 state are saved in one transaction. The database uses WAL, full syncing, and overwrites what is
 deleted. It is readable only by the user's account.
 
+In **Settings → Backup**, choose **Measure** under **Local chat storage**. The desktop runs [`Library::storage_usage`](src/storage.rs) on a background thread. File counts and logical sizes include the database and journals, chat attachments, usage ledgers, other session files (including governed-memory receipts), locally stored gateway views, profile uploads and session-scoped uploads. Database totals also cover routines. Hard links count once per name. Workspaces, other profiles and files on remote machines are outside the scan.
+
+The report is read-only. It counts regular `web-` files strictly older than seven days as a subset of staged uploads, using the gateway's cleanup rule. The gateway checks those files on the next web upload. The scanner marks a total as partial if it skips links or inaccessible entries, or if a tree exceeds 24 directory levels or the shared 100,000-entry budget.
+
 Webhook subscriptions live per profile in `webhooks.json` (`Library::webhooks`, `create_webhook`, `rotate_webhook_secret`, `set_webhook_enabled`, `delete_webhook`). Each route pins a `SignatureScheme` (`generic` timestamped V2 / Standard Webhooks by default, or `github`, `gitlab`, `linear`), optional declarative `filters`, and optional entity `coalesce` settings. Obsolete body-only generic V1 signatures are rejected.
 
 Every named profile records a random id in `mercury-profile-identity.json`, minted the first time anything opens a profile that predates the record. Loading `SOUL.md` for editing and saving it or a plugin's settings run under the profile mutation lock, the same lock creation, rename, deletion and import take. A save refuses a home that no longer exists or records another id and asks the user to reopen the profile. Creation and import record a fresh id. Opening a retired home is refused.
@@ -225,21 +229,27 @@ Mercury profile and listed in `copied`. A file Mercury already holds with
 different text is left alone and comes back in `pending`, with a reason asking
 the operator to merge the two. An empty Mercury file is filled in.
 
-Each skill folder becomes a managed-skill review, listed in `reviews`. Nothing
+A skill disabled in the source stays behind. Each enabled skill folder becomes
+a managed-skill review, listed in `reviews`. Nothing
 in it is used until that review is accepted. A skill Mercury already has with
 the same files counts as copied. A skill with a different version, or one that
 breaks the managed-skill rules (frontmatter, supporting folders, size), comes
 back in `pending` with the reason.
 
-Each routine in `cron/jobs.json` becomes a Mercury routine, created paused and
-listed in `routines` with its Mercury id, so a moved profile never runs the
-same job on both installations. Its schedule, time zone, prompt, model,
-provider, repeat count and catch-up settings carry over. A delivery target
-from Hermes is not a Mercury channel route, so the routine delivers locally
-until the operator chooses a channel, and the reason names the old target. A
-working folder missing on this computer is dropped and named the same way. A
-job that runs a script or watches for changes, or that has no prompt or no
-schedule Mercury reads, comes back in `pending` with the reason.
+Supported prompt routines in `cron/jobs.json` appear in `routines` with a
+Mercury id and a pending review. The preview shows the schedule, time zone,
+and whether a destination needs reconnecting. Only numeric Telegram and
+Discord chat identifiers are displayed. The original binding is never used.
+A missing working folder is dropped. Scripts, monitors, missing prompts and
+unrecognized schedules remain in `pending` for manual setup.
+
+A new import has no next run. Run now and Resume refuse it, even after a
+restart. Review the prompt, folder and schedule in Routines. **Activate
+locally** uses this profile's current model and local delivery. For a pinned
+model and an authorized channel, use the
+[gateway review action](../gateway/README.md#activate-an-imported-routine).
+Both choices check the reviewed revision and save the next occurrence in the
+routine's time zone. An elapsed one-shot needs a new future time.
 
 Supported `config.yaml` settings include time zone, maximum
 turns, approval mode and timeout, checkpoints, secret redaction, memory
@@ -249,7 +259,9 @@ Mercury's value, and a value Mercury refuses is named with the reason. Either
 puts `config.yaml` in `pending`; otherwise it is listed in `copied`. The
 reason lists what was applied. The model, provider and fallback providers are
 not copied, because their sign-ins do not move: a `model` item in `pending`
-names them so the operator can choose them in Mercury.
+names them so the operator can choose them in Mercury. Preview and report use
+model and provider identifiers for structured fallback entries. They omit
+credential fields, headers and endpoint URLs. Sign in again on this machine.
 
 Running it again reuses those projects, conversations, reviews and routines,
 and leaves settings that already match, so new Mercury turns and edits are

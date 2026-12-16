@@ -51,6 +51,7 @@ pub enum Action {
     CatchUp(CatchUp),
     Pause(String),
     Resume(String),
+    ActivateLocal(String, u64),
     Trigger(String),
     Triggered(String, String, Result<TriggerResult, String>),
     OpenedRoutine(Result<String, String>),
@@ -402,6 +403,7 @@ impl Scheduled {
                         let _ = self.update(Action::Scratch, config.clone());
                         if let Some(editor) = &mut self.editor {
                             editor.draft.name = tr(&name).to_owned(); editor.draft.schedule = schedule.clone(); editor.draft.prompt = prompt.clone();
+                            editor.draft.required_skills.clone_from(&t.required_skills);
                             editor.prompt = text_editor::Content::with_text(&prompt);
                             editor.frequency = Frequency::for_expression(&schedule);
                         }
@@ -520,12 +522,14 @@ impl Scheduled {
                     draft.provider = None;
                 }
                 let id = editor.id.clone();
+                let profile = self.profile.clone();
                 let scope = self.scope;
                 self.busy = true;
                 self.error = None;
                 return Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
+                            super::routines::check_setup(profile.as_deref(), &draft.required_skills)?;
                             if let Some(id) = id {
                                 store.update(&id, draft, Utc::now())
                             } else {
@@ -562,6 +566,12 @@ impl Scheduled {
                     store
                         .resume(&id, Utc::now())
                         .map_err(|error| format!("{error:#}"))
+                });
+            }
+            Action::ActivateLocal(id, revision) => {
+                return self.mutate(move |store| {
+                    store.activate_import_locally(&id, revision, Utc::now())
+                        .map(|_| ()).map_err(|error| format!("{error:#}"))
                 });
             }
             Action::Delete(id) => self.delete = Some(id),
@@ -621,6 +631,13 @@ impl Scheduled {
         use super::routines::TEMPLATES;
         if let Some((i, values)) = &self.template && let Some(t) = TEMPLATES.get(*i) {
             let mut form = column![text(tr(&t.title)).size(15).font(semibold()), text(tr(&t.description)).size(12).style(muted)].spacing(10);
+            for skill in &t.required_skills {
+                form = form.push(text(crate::tr_format!(
+                    "Install and enable {skill} in Skills for this profile. Installing a skill grants no account access.",
+                    "请在此配置的技能中安装并启用 {skill}。安装技能不会授予账号访问权限。",
+                    "請在此設定檔的技能中安裝並啟用 {skill}。安裝技能不會授予帳號存取權限。"
+                )).size(12));
+            }
             for slot in t.slots.iter().filter(|s| s.name != "deliver") {
                 let value = values.get(&slot.name).cloned().unwrap_or_default();
                 let name = slot.name.clone();
@@ -913,14 +930,18 @@ impl Scheduled {
         let live = self.runs_for(&job.id).iter().find(|run| run.status.live());
         let run: Element<'_, Action> = match live {
             Some(run) => portal_text_button("\u{ead7}", tr("Stop"), Some(Action::Stop(run.id.clone())), false, dark),
+            None if job.import_review_pending() => portal_text_button("\u{eb2c}", tr("Activate locally"),
+                (!self.busy).then(|| Action::ActivateLocal(job.id.clone(), job.definition_revision)), true, dark),
             None => portal_text_button("\u{eb2c}", if job.enabled { tr("Run now") } else { tr("Run routine") }, (!self.busy).then(|| Action::Trigger(job.id.clone())), true, dark),
         };
         let toggle = if job.enabled { Action::Pause(job.id.clone()) } else { Action::Resume(job.id.clone()) };
-        let actions = row![run,
-            portal_icon_button(if job.enabled { "\u{ead1}" } else { "\u{eb2c}" }, (!self.busy).then_some(toggle), dark),
-            portal_icon_button("\u{ea73}", (!self.busy).then(|| Action::Edit(job.id.clone())), dark),
-            portal_icon_button("\u{ea81}", (!self.busy).then(|| Action::Delete(job.id.clone())), dark),
-        ].spacing(8).align_y(Alignment::Center);
+        let mut actions = row![run].spacing(8).align_y(Alignment::Center);
+        if !job.import_review_pending() {
+            actions = actions.push(portal_icon_button(if job.enabled { "\u{ead1}" } else { "\u{eb2c}" }, (!self.busy).then_some(toggle), dark));
+        }
+        let actions = actions
+            .push(portal_icon_button("\u{ea73}", (!self.busy).then(|| Action::Edit(job.id.clone())), dark))
+            .push(portal_icon_button("\u{ea81}", (!self.busy).then(|| Action::Delete(job.id.clone())), dark));
         let crumb = row![text(tr("Routines")).size(13).color(roles::ink(dark, 0.5)), text("\u{eab6}").font(iced::Font::with_name("codicon")).size(12).color(roles::ink(dark, 0.4)),
             text(super::profiles::current_name()).size(13).color(roles::ink(dark, 0.75))].spacing(6).align_y(Alignment::Center);
         column![crumb, container(row![container(title).width(Fill), actions].spacing(16).align_y(Alignment::Center))
@@ -948,8 +969,10 @@ impl Scheduled {
         let runs = self.runs_for(&job.id);
         let live = runs.iter().find(|run| run.status.live());
         let mut actions = row![
-            button(text(if job.enabled { tr("Pause") } else { tr("Resume") }).size(12))
-                .on_press_maybe((!self.busy).then(|| if job.enabled {
+            button(text(if job.import_review_pending() { tr("Activate locally") } else if job.enabled { tr("Pause") } else { tr("Resume") }).size(12))
+                .on_press_maybe((!self.busy).then(|| if job.import_review_pending() {
+                    Action::ActivateLocal(job.id.clone(), job.definition_revision)
+                } else if job.enabled {
                     Action::Pause(job.id.clone())
                 } else {
                     Action::Resume(job.id.clone())
@@ -969,6 +992,8 @@ impl Scheduled {
                     .on_press(Action::Stop(run.id.clone()))
                     .style(button::danger),
             )
+        } else if job.import_review_pending() {
+            actions
         } else {
             actions.push(
                 button(
@@ -1004,6 +1029,13 @@ impl Scheduled {
                     })
             ]
             .spacing(8)).push(actions);
+        }
+        if job.import_review_pending() {
+            detail = detail.push(text(crate::tr_format!(
+                "Review this imported prompt and its {} schedule. Activate locally uses this profile’s current model and keeps the result here. Choose an approved channel through the gateway for external delivery.",
+                "请审阅导入的提示词和按 {} 时区运行的计划。在本机激活后，将使用此配置的当前模型，并把结果保留在这里。如需对外发送，请通过网关选择已批准的频道。",
+                "請審閱匯入的提示詞和按 {} 時區執行的排程。在本機啟用後，將使用此設定檔的目前模型，並將結果保留在這裡。若要傳送到外部，請透過閘道選擇已核准的頻道。",
+                job.timezone())).size(13));
         }
         let mut detail = detail.extend([
             meta(tr("Frequency"), job.schedule.display()),
@@ -1258,6 +1290,9 @@ fn delivery_label(deliver: &str) -> &str {
 }
 
 #[cfg(test)]
+mod import_controls;
+
+#[cfg(test)]
 mod trigger_tests {
     use super::*;
     use mercury_engine::cron::Outcome;
@@ -1304,6 +1339,28 @@ mod trigger_tests {
     }
 
     #[tokio::test]
+    async fn activating_an_import_uses_the_reviewed_revision_and_local_profile_model() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open_gateway(directory.path()).unwrap();
+        let job = store.stage_import(Draft {
+            prompt: "Summarize".into(), model: Some("old".into()), provider: Some("prior".into()),
+            schedule: "every 30m".into(), ..Draft::default()
+        }, Utc::now()).unwrap();
+        let mut scheduled = Scheduled::new();
+        scheduled.profile = Some(directory.path().to_owned());
+        scheduled.store = Some(Store::open_view(directory.path()).unwrap());
+        refresh(&mut scheduled).await;
+        assert!(scheduled.jobs[0].import_review_pending());
+        let action = Action::ActivateLocal(job.id, job.definition_revision);
+        apply(&mut scheduled, action).await;
+        refresh(&mut scheduled).await;
+        let saved = &scheduled.jobs[0];
+        assert!(saved.enabled && saved.next_run_at.is_some());
+        assert_eq!(saved.deliver, "local");
+        assert!(saved.model.is_none() && saved.provider.is_none());
+    }
+
+    #[tokio::test]
     async fn sidebar_history_keeps_each_routines_runs_when_another_is_selected() {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::open_gateway(directory.path()).unwrap();
@@ -1336,6 +1393,70 @@ mod trigger_tests {
         assert_eq!(scheduled.recent_runs(&first.id, 5), vec![(first_run.run.id, cron::stamp(now))]);
         assert_eq!(scheduled.runs_for(&first.id).len(), 1);
         assert_eq!(scheduled.runs_for(&second.id).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn morning_briefing_checks_the_current_profiles_optional_skill_at_save_time() {
+        use mercury_engine::skill_catalog::{self, WORKSPACE_ID};
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let other = tempfile::tempdir().unwrap();
+        let store = Store::open_gateway(root).unwrap();
+        let mut scheduled = Scheduled::new();
+        scheduled.store = Some(Store::open_view(root).unwrap());
+        scheduled.profile = Some(root.to_owned());
+        let i = crate::routines::TEMPLATES.iter().position(|t| t.key == "morning-brief").unwrap();
+        let _ = scheduled.update(Action::New, config());
+        let _ = scheduled.update(Action::TemplatePick(i), config());
+        let _ = scheduled.update(Action::TemplateUse, config());
+        let prompt = scheduled.editor.as_ref().unwrap().prompt.text();
+        assert!(prompt.contains(WORKSPACE_ID));
+        assert!(!prompt.contains("references/daily-brief.md"));
+        skill_catalog::install(other.path(), WORKSPACE_ID).await.unwrap();
+        let [current, previous] = skill_catalog::workspace_ids();
+        assert_ne!(current, previous);
+        assert_eq!(scheduled.editor.as_ref().unwrap().draft.required_skills, [current]);
+        for expected in ["Install ", "disabled"] {
+            for id in [current, previous] {
+                scheduled.editor.as_mut().unwrap().draft.required_skills = vec![id.to_owned()];
+                let draft = "Review today's calendar";
+                scheduled.editor.as_mut().unwrap().prompt = text_editor::Content::with_text(&draft);
+                apply(&mut scheduled, Action::Save).await;
+                assert!(scheduled.error.as_deref().unwrap().contains(expected));
+                assert!(store.jobs().unwrap().is_empty());
+                assert_eq!(scheduled.editor.as_ref().unwrap().prompt.text(), draft);
+            }
+            if expected == "Install " {
+                // An older profile keeps the document under its original catalog key.
+                let saved = serde_json::json!({"installed":{(previous):"Legacy briefing instructions"}});
+                std::fs::write(root.join("desktop-skills.json"), saved.to_string()).unwrap();
+                skill_catalog::enable(root, WORKSPACE_ID, false).unwrap();
+            }
+        }
+        skill_catalog::enable(root, WORKSPACE_ID, true).unwrap();
+        apply(&mut scheduled, Action::Save).await;
+        assert!(scheduled.error.is_none(), "{:?}", scheduled.error);
+        assert!(scheduled.editor.is_none());
+        let jobs = store.jobs().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].prompt, "Review today's calendar");
+        let required = jobs[0].draft().required_skills;
+        assert_eq!(required, [previous]);
+        assert!(crate::routines::check_setup(Some(root), &required).is_ok());
+        skill_catalog::remove(root, WORKSPACE_ID).unwrap();
+        assert!(crate::routines::check_setup(Some(root), &required).is_err());
+        assert!(crate::routines::check_setup(None, &required).is_err());
+        assert!(crate::routines::check_setup(None, &[]).is_ok());
+        assert!(crate::routines::check_setup(Some(root), &["other/skill".into()]).is_err());
+
+        let _ = scheduled.update(Action::Scratch, config());
+        let unrelated = format!("Write about Google Workspace and catalog:{current}");
+        scheduled.editor.as_mut().unwrap().prompt = text_editor::Content::with_text(&unrelated);
+        apply(&mut scheduled, Action::Save).await;
+        assert!(scheduled.error.is_none(), "{:?}", scheduled.error);
+        let jobs = store.jobs().unwrap();
+        let scratch = jobs.iter().find(|j| j.prompt == unrelated).unwrap();
+        assert!(scratch.draft().required_skills.is_empty());
     }
 
     #[tokio::test]

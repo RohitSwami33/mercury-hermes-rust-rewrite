@@ -57,13 +57,20 @@ mod session_loop;
 mod catalog;
 mod drain;
 mod host;
+mod shutdown_bound;
 mod readiness;
 mod status_report;
 pub use status_report::capture_report_environment;
 mod socket_events;
 mod turn_control;
+mod client_hello;
+mod worker_executions;
 use authority::{Authority, Receipt};
 pub use host::GatewayHost;
+use shutdown_bound::{
+    SHUTDOWN_PHASE_TIMEOUT, ShutdownFuture, await_profile_released, await_shutdown_group,
+    await_shutdown_phase, await_shutdown_task,
+};
 mod telegram_host;
 use mercury_engine::{
     Attachment, ConversationWriter,
@@ -94,7 +101,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex as StdMutex, OnceLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -124,6 +131,7 @@ pub const METHODS: &[&str] = &[
     "runtime.describe",
     "gateway.capabilities",
     "client.capabilities",
+    "client.hello",
     "session.create",
     "session.route",
     "session.handoff",
@@ -162,6 +170,7 @@ pub const METHODS: &[&str] = &[
     "session.steer",
     "session.redirect",
     "clarify.respond",
+    "request.answer",
     "session.control",
     "session.control.read",
     "catalog.session.set",
@@ -179,6 +188,8 @@ pub const METHODS: &[&str] = &[
     "provider.get",
     "provider.set",
     "provider.usage",
+    "model.save_key",
+    "model.disconnect",
     "process.list",
     "process.kill",
     "process.stop",
@@ -186,6 +197,7 @@ pub const METHODS: &[&str] = &[
     "delegation.cancel",
     "prompt.resolve_unknown",
     "prompt.resume_parked",
+    "prompt.resume_queue",
     "prompt.steer_queued",
     "file.attach",
     "shell.exec",
@@ -363,24 +375,78 @@ impl RunningGateway {
         self.shared.messaging.restore_route(route).await
     }
     /// Stop the gateway immediately and wait for its profile lock to be released.
+    /// Fails when the profile was not released within the phase bound, so a
+    /// caller never reads success while other clones still hold the lock.
     pub async fn shutdown(mut self) -> Result<()> {
         self.shared.stop_now();
-        if let Some(task) = self.scheduler_task.take() {
-            let _ = task.await;
+        if let Some(mut task) = self.scheduler_task.take() {
+            if let Err(error) = await_shutdown_task(
+                "scheduler",
+                "Scheduler task stopped unexpectedly",
+                &mut task,
+            )
+            .await
+            {
+                eprintln!("gateway shutdown phase scheduler task failed: {error:#}");
+            }
         }
         let listener_result = match self.task.take() {
-            Some(task) => task.await.context("Gateway task stopped unexpectedly").and_then(|result| result),
+            Some(mut task) => {
+                match await_shutdown_task(
+                    "listener",
+                    "Gateway task stopped unexpectedly",
+                    &mut task,
+                )
+                .await
+                {
+                    Ok(Some(result)) => result,
+                    Ok(None) => Ok(()),
+                    Err(error) => Err(error),
+                }
+            }
             None => Ok(()),
         };
+        // On timeout the services task is aborted (see `stop_turns`):
+        // futures drop at their await points, so processes a turn
+        // itself spawned (shell capture, cron scripts) are killed on
+        // drop. Plugin workers and MCP stdio servers are runtime-owned:
+        // they survive a turn abort and die at plugins close or
+        // process exit. Effects a turn already performed outside the
+        // process are not undone.
         let services_result = match self.services_task.take() {
-            Some(task) => task.await.context("Profile services stopped unexpectedly"),
+            Some(mut task) => {
+                match await_shutdown_task(
+                    "services",
+                    "Profile services stopped unexpectedly",
+                    &mut task,
+                )
+                .await
+                {
+                    Ok(_) => Ok(()),
+                    Err(error) => Err(error),
+                }
+            }
             None => Ok(()),
         };
         // Closing HTTP connections can still hold the router state after the listener finishes.
         let profile_released = self.profile_released.clone();
+        let shared_weak = Arc::downgrade(&self.shared);
         drop(self);
-        profile_released.cancelled().await;
-        listener_result.and(services_result)
+        let released = await_profile_released(&profile_released, || {
+            shared_weak
+                .upgrade()
+                .map_or(0, |shared| Arc::strong_count(&shared).saturating_sub(1))
+        })
+        .await;
+        let result = listener_result.and(services_result);
+        match result {
+            Err(error) => Err(error),
+            Ok(()) if released => Ok(()),
+            Ok(()) => Err(anyhow::anyhow!(
+                "gateway profile was not released within {SHUTDOWN_PHASE_TIMEOUT:?}; \
+                 other Shared clones still hold the profile lock"
+            )),
+        }
     }
 }
 
@@ -484,18 +550,13 @@ impl Gateway {
             ensure!(names.insert(adapter.name.clone()), "Duplicate messaging connection name");
         }
         let library = Library::open(&config.library_root)?;
-        let saved_provider = if config.allow_remote {
-            provider::load(library.root())?
-        } else {
-            None
-        };
-        let provider_source = if saved_provider.is_some() {
-            provider::Source::Profile
-        } else {
-            provider::Source::Environment
-        };
-        let (provider_config, provider_route) =
-            saved_provider.unwrap_or_else(|| (config.provider.clone(), Default::default()));
+        // The saved active record wins in every mode (see
+        // provider::boot_provider): local boots must not resurrect an
+        // environment key over a saved or explicitly cleared one. The
+        // hosted-mount refusal above (`mount` requires a local profile)
+        // is unchanged.
+        let (provider_config, provider_route, provider_source) =
+            provider::boot_provider(library.root(), config.provider.clone())?;
         let messaging = messaging::Host::open(library.root(), config.messaging_audio, config.stock_adapters)?;
         let scheduler_store = mercury_engine::cron::Store::open_gateway(library.root())?;
         // A wildcard bind serves remote peers, but the local control plane and
@@ -554,7 +615,7 @@ impl Gateway {
             other_plugin_profiles: Mutex::new(HashMap::new()),
             python_memory: python_memory::PythonSlot::default(),
             profile_name,
-            memory_task: Mutex::new(None),
+            memory_task: StdMutex::new(None),
             library,
             provider,
             token: config.token,
@@ -566,6 +627,7 @@ impl Gateway {
             instance_id: new_id(),
             shutdown,
             admission_paused: CancellationToken::new(),
+            delegation_paused: AtomicBool::new(false),
             drain_deadline: OnceLock::new(),
             admitted_operations: tokio_util::task::TaskTracker::new(),
             readiness: readiness::Readiness::new(),
@@ -586,13 +648,15 @@ impl Gateway {
             gateway_tasks: tokio_util::task::TaskTracker::new(),
             scheduler: scheduler_store.clone(),
             scheduler_notify: tokio::sync::Notify::new(),
+            catalog_changed: tokio::sync::broadcast::channel(8).0,
             skill_curator: skill_curator::SkillCurator::new(),
             webhook_watches: Mutex::new(std::collections::HashSet::new()),
             webhook_coalescer: Mutex::new(webhooks::Coalescer::default()),
+            mcp_oauth_flows: Arc::new(mercury_engine::mcp_oauth::Flows::default()),
         });
         let restored: Result<()> = async {
             shared.recover_queued().await?;
-            shared.start_python_memory().await;
+            shared.start_python_memory();
             webhooks::recover(&shared).await?;
             shared.telegram.restore(Some(Arc::downgrade(&shared)));
             for adapter in config.adapters {
@@ -604,9 +668,21 @@ impl Gateway {
             // Restoration can already have started workers which own the profile lock.
             shared.stop_now();
             shared.stop_services().await;
+            let shared_weak = Arc::downgrade(&shared);
             drop(shared);
-            profile_released.cancelled().await;
-            return Err(error);
+            let released = await_profile_released(&profile_released, || {
+                shared_weak
+                    .upgrade()
+                    .map_or(0, |shared| Arc::strong_count(&shared).saturating_sub(1))
+            })
+            .await;
+            return if released {
+                Err(error)
+            } else {
+                Err(error.context(
+                    "gateway profile was not released during startup-failure cleanup",
+                ))
+            };
         }
         let scheduler_task = scheduler::start(shared.clone(), scheduler_store);
         shared.skill_curator.note_activity();
@@ -614,7 +690,7 @@ impl Gateway {
         plugin_updates::start(shared.clone());
         if stock_plugins::has_memory_plugin() {
             let owner = shared.clone();
-            *shared.memory_task.lock().await = Some(tokio::spawn(owner.run_memory_capture()));
+            *lock(&shared.memory_task) = Some(tokio::spawn(owner.run_memory_capture()));
             shared.selected_memory().await;
             shared.memory.wake.notify_one();
         }
@@ -623,7 +699,6 @@ impl Gateway {
         let services = shared.clone();
         let services_task = tokio::spawn(async move {
             services.shutdown.cancelled().await;
-            services.stop_turns().await;
             services.stop_services().await;
         });
         Ok((RunningGateway {
@@ -754,6 +829,7 @@ struct ListFilter {
     query: Option<String>,
     workspace: Option<PathBuf>,
     archive: mercury_library::ArchiveFilter,
+    include_hidden: bool,
     live_only: bool,
     canonical: bool,
     compact: bool,
@@ -769,7 +845,7 @@ struct Shared {
     plugins: Arc<mercury_engine::plugins::PluginRuntime>,
     other_plugin_profiles: Mutex<HashMap<PathBuf, Arc<mercury_engine::plugins::PluginRuntime>>>,
     python_memory: python_memory::PythonSlot,
-    memory_task: Mutex<Option<JoinHandle<()>>>,
+    memory_task: StdMutex<Option<JoinHandle<()>>>,
     library: Library,
     provider: Arc<StdMutex<provider::ProviderState>>,
     token: String,
@@ -783,6 +859,9 @@ struct Shared {
     instance_id: String,
     shutdown: CancellationToken,
     admission_paused: CancellationToken,
+    /// Profile-wide delegation spawn pause (`delegation.pause`). Seeded into
+    /// each live session's ledger at open and pushed to live ledgers on change.
+    delegation_paused: AtomicBool,
     drain_deadline: OnceLock<tokio::time::Instant>,
     admitted_operations: tokio_util::task::TaskTracker,
     readiness: readiness::Readiness,
@@ -806,9 +885,13 @@ struct Shared {
     gateway_tasks: tokio_util::task::TaskTracker,
     scheduler: mercury_engine::cron::Store,
     scheduler_notify: tokio::sync::Notify,
+    /// Every connected client re-reads the model list when this profile's provider record is
+    /// replaced, so an open picker does not keep showing the previous owner's models.
+    catalog_changed: tokio::sync::broadcast::Sender<()>,
     skill_curator: skill_curator::SkillCurator,
     webhook_watches: Mutex<std::collections::HashSet<(String, String)>>,
     webhook_coalescer: Mutex<webhooks::Coalescer>,
+    mcp_oauth_flows: Arc<mercury_engine::mcp_oauth::Flows>,
     // Drop the scheduler and other owned resources before the profile becomes available.
     _owner_lock: owner::ProfileLock,
     // Fields drop in declaration order. Notify shutdown only after releasing the lock.
@@ -933,6 +1016,12 @@ struct Settings {
     /// project workspace, matching upstream's pinned session cwd.
     #[serde(default)]
     cwd_explicit: bool,
+    /// The client column width last recorded by `terminal.resize`.
+    /// Absent until a client names one. Recorded only: no server-side
+    /// renderer reads this value at this revision (host-terminal attach
+    /// uses its own per-request cols).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cols: Option<u16>,
     #[serde(default)]
     creation_key: Option<String>,
     #[serde(default)]
@@ -983,12 +1072,27 @@ impl Settings {
     }
 }
 
+/// A credential rotation recorded while a session's turn was running.
+/// The session config keeps the running turn's credential until the turn
+/// ends; `Shared::apply_pending_rotation` (worker loop, turn end) and the
+/// admission path then apply it so the next admission uses the new key.
+/// Receipts admitted before the rotation keep their admitted scope.
+#[derive(Clone)]
+struct PendingKeyRotation {
+    /// Saved endpoint id rotated, or `None` for the gateway-wide provider.
+    endpoint_id: Option<String>,
+    api_key: String,
+    /// Credential config the rotation was saved with (base, kind, key).
+    config: Config,
+}
+
 struct LiveSession {
     summary: StdMutex<SessionSummary>,
     dir: PathBuf,
     profile_root: PathBuf,
     settings: StdMutex<Settings>,
     config: StdMutex<Config>,
+    pending_rotation: StdMutex<Option<PendingKeyRotation>>,
     engine: Arc<Mutex<Session>>,
     processes: mercury_engine::ProcessControls,
     delegations: mercury_engine::subagents::DelegationControls,
@@ -1047,6 +1151,14 @@ fn with_approval_mode(mut info: Value, view: &View, configured: &str) -> Value {
     };
     info["approval_mode"] = json!(mode);
     info
+}
+
+// This hint is specific to the requesting socket. Never put it in a shared
+// replay event. A bot's effective policy may come from a different profile.
+fn approval_hint(info: &mut Value, peer: &Peer, summary: &SessionSummary, settings: &Settings) {
+    info["approval_mode_editable"] = json!(peer.canonical && peer.local_native
+        && peer.member.is_none() && !peer.scoped() && peer.peer_route().is_none()
+        && summary.roster_audience.is_none() && operator_conversation(summary, settings));
 }
 
 struct View {
@@ -1246,17 +1358,35 @@ impl Shared {
 
     async fn stop_services(&self) {
         self.shutdown.cancel();
-        self.webhook_coalescer.lock().await.abort_all();
-        self.telegram.shutdown().await;
-        self.messaging.shutdown().await;
+        self.stop_turns().await;
+        let _ = await_shutdown_phase("webhook_coalescer", async {
+            self.webhook_coalescer.lock().await.abort_all();
+        })
+        .await;
+        let _ = await_shutdown_phase("telegram", self.telegram.shutdown()).await;
+        let _ = await_shutdown_phase("messaging", self.messaging.shutdown()).await;
         self.stop_turns().await;
         self.gateway_tasks.close();
-        self.gateway_tasks.wait().await;
+        let _ = await_shutdown_phase("gateway_tasks", self.gateway_tasks.wait()).await;
         self.admitted_operations.close();
-        self.admitted_operations.wait().await;
+        let _ = await_shutdown_phase("admitted_operations", self.admitted_operations.wait()).await;
     }
 
     async fn stop_turns(&self) {
+        use futures_util::stream::{FuturesUnordered, StreamExt};
+        use tokio_util::task::AbortOnDropHandle;
+
+        // Own every worker before waiting for sessions. Memory workers also
+        // hold Shared, so detaching either one would keep the profile locked.
+        // Share one deadline and leave two seconds for service cleanup.
+        let worker_budget = SHUTDOWN_PHASE_TIMEOUT - Duration::from_secs(2);
+        let deadline = tokio::time::Instant::now() + worker_budget;
+        let mut tasks: FuturesUnordered<_> = std::mem::take(&mut *lock(&self.turns))
+            .into_iter()
+            .chain(lock(&self.memory_task).take())
+            .chain(lock(&self.python_memory.task).take())
+            .map(AbortOnDropHandle::new)
+            .collect();
         let mut delegations = Vec::new();
         for session in self.sessions.lock().await.values() {
             if let Some(cancel) = &lock(&session.view).cancel {
@@ -1268,24 +1398,61 @@ impl Shared {
             session.delegations.interrupt_all();
             delegations.push(session.delegations.clone());
         }
-        let tasks = std::mem::take(&mut *lock(&self.turns));
-        for task in tasks {
-            let _ = task.await;
+        // Consume each completion once. Dropping the remaining handles on
+        // timeout or supervisor cancellation aborts every unfinished worker.
+        loop {
+            match tokio::time::timeout_at(deadline, tasks.next()).await {
+                Ok(Some(Ok(()))) => {}
+                Ok(Some(Err(error))) => eprintln!("gateway shutdown turn or memory worker failed: {error}"),
+                Ok(None) => break,
+                Err(_) => {
+                    eprintln!("gateway shutdown timed out; aborting unfinished turn and memory workers");
+                    break;
+                }
+            }
         }
-        for controls in delegations {
-            controls.wait_idle().await;
-        }
-        if let Some(task) = self.memory_task.lock().await.take() {
-            let _ = task.await;
-        }
-        self.stop_python_memory().await;
-        let _ = self.plugins.close().await;
+        drop(tasks);
+        let delegation_items: Vec<(String, ShutdownFuture)> = delegations
+            .into_iter()
+            .enumerate()
+            .map(|(index, controls)| {
+                (
+                    format!("delegations[{index}]"),
+                    Box::pin(async move {
+                        controls.wait_idle().await;
+                    }) as ShutdownFuture,
+                )
+            })
+            .collect();
+        let _ = await_shutdown_group(
+            "delegations",
+            SHUTDOWN_PHASE_TIMEOUT,
+            delegation_items,
+        )
+        .await;
+        self.close_python_memory_sessions().await;
+        let _ = await_shutdown_phase("plugins", self.plugins.close()).await;
         // A concurrent bot deletion can still find each profile's workers
         // here until their exits have been confirmed.
         let profiles: Vec<_> = self.other_plugin_profiles.lock().await.values().cloned().collect();
-        for runtime in profiles {
-            let _ = runtime.close().await;
-        }
+        let profile_items: Vec<(String, ShutdownFuture)> = profiles
+            .into_iter()
+            .enumerate()
+            .map(|(index, runtime)| {
+                (
+                    format!("other_plugin_profiles[{index}]"),
+                    Box::pin(async move {
+                        let _ = runtime.close().await;
+                    }) as ShutdownFuture,
+                )
+            })
+            .collect();
+        let _ = await_shutdown_group(
+            "other_plugin_profiles",
+            SHUTDOWN_PHASE_TIMEOUT,
+            profile_items,
+        )
+        .await;
     }
 
     /// Stop plugins of bots that were deleted, so their folders can be removed, and disabled ones.
@@ -1477,6 +1644,7 @@ impl Shared {
         }
         let processes = engine.enable_local_processes(id).map_err(RpcError::internal)?;
         let delegations = engine.delegation_controls();
+        delegations.set_paused(self.delegation_paused.load(Ordering::SeqCst));
         if operator_conversation(&summary, &settings) {
             engine.allow_terminal_checkpoints(id);
         }
@@ -1508,6 +1676,7 @@ impl Shared {
             profile_root: profile,
             settings: StdMutex::new(settings.clone()),
             config: StdMutex::new(config),
+            pending_rotation: StdMutex::new(None),
             writer,
             engine: Arc::new(Mutex::new(engine)),
             processes,
@@ -1635,12 +1804,19 @@ impl Shared {
     }
 
     fn info(&self, session: &LiveSession) -> Value {
+        self.info_for(session, None)
+    }
+
+    fn info_for(&self, session: &LiveSession, peer: Option<&Peer>) -> Value {
         let configured_approval_mode = session.configured_approval_mode();
         let summary = lock(&session.summary);
         let settings = lock(&session.settings);
         let config = lock(&session.config);
         let view = lock(&session.view);
-        let info = self.session_info(&summary, &settings, &config, &view);
+        let mut info = self.session_info(&summary, &settings, &config, &view);
+        if let Some(peer) = peer {
+            approval_hint(&mut info, peer, &summary, &settings);
+        }
         with_approval_mode(info, &view, &configured_approval_mode)
     }
 
@@ -1660,7 +1836,7 @@ impl Shared {
             .and_then(|profile| profile.error.as_deref()) == Some(provider_catalog::PROVIDER_CHANGED);
         json!({ "desktop_protocol":PROTOCOL,"version":concat!(env!("CARGO_PKG_VERSION"),"-rust"),
             "model":config.model,"provider":provider,"provider_kind":config.kind,"profile_id":self.profile_id,"profile_name":self.profile_name,
-            "title":summary.title,"source":settings.source,"stored_session_id":summary.id,
+            "title":summary.title,"source":settings.source,"stored_session_id":summary.id,"hidden":summary.hidden,"archived":summary.archived,
             "project_id":summary.project_id,"generation_options":settings.generation_options,"cwd":settings.cwd.as_ref().map(|p|p.to_string_lossy().to_string()).unwrap_or_default(),
             "running":view.running,"pending":view.authority.pending(&self.profile_id, &summary.id, self.authority_epoch),"execution_generation":view.generation,"revision":view.revision,
             "turn_started_at":view.started,"started_at":epoch_time(&summary.created_at),
@@ -1698,7 +1874,8 @@ impl Shared {
         config: &Config,
         view: &View,
     ) -> Value {
-        let info = self.session_info(summary, settings, config, view);
+        let mut info = self.session_info(summary, settings, config, view);
+        approval_hint(&mut info, peer, summary, settings);
         let info = with_approval_mode(info, view, configured_approval_mode);
         let id = summary.id.clone();
         let messages = transcript(&id, &view.history, Some(&view.authority));
@@ -1808,7 +1985,9 @@ impl Shared {
         // receipt lives under. None is this gateway's routing label, so the
         // label check would refuse every cross-profile relay call before its
         // handler resolves the name (unknown names still answer 4092 there).
-        if !matches!(method, "bot_relay.deliver" | "bot_delivery.list" | "bot_relay.cancel" | "bot_relay.settle")
+        // `worker.*` likewise names its serving profile as a claim field;
+        // the handler answers `profile_mismatch` for a foreign profile.
+        if !matches!(method, "bot_relay.deliver" | "bot_delivery.list" | "bot_relay.cancel" | "bot_relay.settle" | "worker.register" | "worker.adopt" | "worker.persist")
             && (label.is_some_and(|p| p != self.profile_name && p != self.profile_id)
                 || [explicit, nested].into_iter().flatten().any(|p| p != self.profile_id))
         {
@@ -1852,6 +2031,7 @@ impl Shared {
             "client.capabilities" => Ok(
                 json!({"server_requests":[],"declines_not_shown":false,"canonical_clarify_batch":false}),
             ),
+            "client.hello" => self.client_hello(params, peer).await,
             "cron.chat" => {
                 if !peer.canonical { return Err(RpcError::unsupported("A native session is required")); }
                 let id = required_string(params, "job_id")?;
@@ -1903,7 +2083,7 @@ impl Shared {
             }
             "session.info" => {
                 let session = self.resolve(params).await?;
-                Ok(self.info(&session))
+                Ok(self.info_for(&session, Some(peer)))
             }
             "session.status" => {
                 let session = self.resolve(params).await?;
@@ -1967,6 +2147,7 @@ impl Shared {
             "prompt.submit" => self.submit(params, peer).await,
             "prompt.background" => self.submit_background_rpc(params, peer).await,
             "prompt.resume_parked" => self.resume_parked(params, peer).await,
+            "prompt.resume_queue" => self.resume_queue(params, peer).await,
             "prompt.resolve_unknown" => self.resolve_unknown(params, peer).await,
             "prompt.replace_queued" | "prompt.steer_queued" | "session.steer" | "session.redirect" | "clarify.respond" => {
                 self.native_turn_control(method, params, peer).await
@@ -2034,6 +2215,24 @@ impl Shared {
                     ));
                 }
                 provider::set(self, params).await
+            }
+            // Same gate as `provider.set`: a provider credential change
+            // needs the provider-admin scope, never merely a canonical
+            // session. Members never reach this arm (their classification
+            // is ProviderAdministration, which member dispatch refuses).
+            "model.save_key" | "model.disconnect" => {
+                if !peer.provider_admin {
+                    return Err(RpcError::new(
+                        4403,
+                        "permission_denied",
+                        "Provider changes require the deployment token",
+                    ));
+                }
+                if method == "model.save_key" {
+                    self.model_save_key(params).await
+                } else {
+                    self.model_disconnect(params).await
+                }
             }
             "process.list" | "process.kill" | "process.stop" => {
                 let session = self.attached(params, peer).await?;
@@ -2110,6 +2309,7 @@ impl Shared {
                 Ok(json!({"acknowledged":acknowledged}))
             }
             "approval.respond" => self.respond(params, peer).await,
+            "request.answer" => self.request_answer(params, peer).await,
             method if method.starts_with("messaging.") && !peer.local_native => {
                 Err(RpcError::new(4403, "permission_denied", "Messaging operations require the private profile client"))
             }
@@ -2666,7 +2866,7 @@ impl Shared {
             }
             let model = model.or_else(|| provider.endpoint.as_ref().map(|_| provider.config.model));
             let mut prepared = Settings {
-                source: source.into(), channel_route: None, model, model_endpoint: provider.endpoint, cwd, cwd_explicit: false, creation_key: key.clone(),
+                source: source.into(), channel_route: None, model, model_endpoint: provider.endpoint, cwd, cwd_explicit: false, cols: None, creation_key: key.clone(),
                 creation_fingerprint: Some(fingerprint.clone()), metadata_revision: 0,
                 execution_generation: 0, generation_options: options, memory_binding: None, governed_memory: None, shell_policy: None,
             };
@@ -2733,6 +2933,17 @@ impl Shared {
     /// transcript so far. The result is the child's snapshot plus the
     /// upstream `title` and `parent` (the source session id) fields.
     async fn branch(self: &Arc<Self>, params: &Value, peer: &Peer, omit_messages: bool) -> RpcResult {
+        let _keyed = if params["idempotency_key"].is_string() {
+            Some(self.creates.lock().await)
+        } else {
+            None
+        };
+        self.branch_with_status(params, peer, omit_messages).await.map(|(reply, _)| reply)
+    }
+
+    async fn branch_with_status(
+        self: &Arc<Self>, params: &Value, peer: &Peer, omit_messages: bool,
+    ) -> std::result::Result<(Value, bool), RpcError> {
         let source_id = required_string(params, "session_id")?;
         let name = optional_string(params, "name")?.filter(|s| !s.trim().is_empty());
         if name.is_some_and(|name| name.chars().count() > 200) {
@@ -2781,9 +2992,9 @@ impl Shared {
         let key = peer.member.zip(key.as_deref()).map_or(key.clone(), |(actor, key)| {
             Some(format!("teams:{}:{key}", actor.member()))
         });
-        let summary = self
+        let (summary, created) = self
             .library
-            .branch_session_keyed(
+            .branch_session_keyed_with_status(
                 source_id,
                 name,
                 count.map(|count| count as usize),
@@ -2817,7 +3028,7 @@ impl Shared {
         drop(sessions);
         result["title"] = json!(summary.title);
         result["parent"] = json!(source_id);
-        Ok(result)
+        Ok((result, created))
     }
 
     async fn list(self: &Arc<Self>, params: &Value, peer: &Peer, active: bool) -> RpcResult {
@@ -2850,6 +3061,7 @@ impl Shared {
             query,
             workspace,
             archive,
+            include_hidden: params["include_hidden"].as_bool().unwrap_or(false),
             live_only: active || (peer.canonical && scope == "live"),
             canonical: peer.canonical,
             compact: active && !peer.canonical,
@@ -2882,6 +3094,7 @@ impl Shared {
             .library
             .list_sessions(&mercury_library::SessionQuery {
                 archive: filter.archive,
+                include_hidden: filter.include_hidden,
                 ..Default::default()
             })
             .map_err(RpcError::internal)?
@@ -2956,7 +3169,7 @@ impl Shared {
                     "message_count":message_count,"model":model,"preview":preview,"session_key":summary.id,
                     "source":settings.source,"started_at":epoch_time(&summary.created_at),"status":if running {"running"} else {"idle"},"title":summary.title}));
             } else {
-                let mut row = json!({"id":summary.id,"title":summary.title,"preview":preview,"started_at":epoch_time(&summary.created_at),"message_count":message_count,"source":settings.source,"archived":summary.archived,"pinned":summary.pinned});
+                let mut row = json!({"id":summary.id,"title":summary.title,"preview":preview,"started_at":epoch_time(&summary.created_at),"message_count":message_count,"source":settings.source,"archived":summary.archived,"hidden":summary.hidden,"pinned":summary.pinned});
                 if filter.canonical {
                     row["session_id"] = json!(summary.id);
                     row["project_id"] = json!(summary.project_id);
@@ -4240,6 +4453,34 @@ struct TurnStream {
     results: std::collections::HashSet<String>,
 }
 
+/// The one cwd normalization shared by member authorization and the
+/// handlers it gates: trim, `~` expansion, absolute-path and
+/// existing-directory checks, then canonicalize, so the destination the
+/// authorizer resolves is the folder the handler moves to.
+fn normalize_cwd(raw: &str) -> std::result::Result<PathBuf, RpcError> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err(RpcError::invalid("cwd required"));
+    }
+    let expanded = if raw == "~" {
+        std::env::var_os("HOME").map(PathBuf::from)
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(rest))
+    } else {
+        Some(PathBuf::from(raw))
+    };
+    let candidate = expanded.ok_or_else(|| RpcError::invalid("cwd home directory is not available"))?;
+    if !candidate.is_absolute() {
+        return Err(RpcError::invalid("cwd must be an absolute path"));
+    }
+    let target = fs::canonicalize(&candidate)
+        .map_err(|_| RpcError::invalid(format!("working directory does not exist: {raw}")))?;
+    if !target.is_dir() {
+        return Err(RpcError::invalid("cwd must be an existing directory"));
+    }
+    Ok(target)
+}
+
 fn required_string<'a>(params: &'a Value, name: &str) -> std::result::Result<&'a str, RpcError> {
     params[name]
         .as_str()
@@ -5066,12 +5307,70 @@ impl Shared {
     fn provider_route(&self) -> NativeRoute {
         lock(&self.provider).route.clone()
     }
-    fn replace_provider(&self, config: Config, route: NativeRoute) -> (Config, NativeRoute) {
+    /// Swap the active provider. Callers pass the provenance they actually
+    /// established: `Profile` only when the new credential was just written
+    /// to the saved record, so `provider.get` never claims profile storage
+    /// for a key that lives only in memory.
+    fn replace_provider(
+        &self,
+        config: Config,
+        route: NativeRoute,
+        source: provider::Source,
+    ) -> (Config, NativeRoute, bool) {
         let mut state = lock(&self.provider);
+        // The model catalog belongs to the provider record, not to the selected model: writing
+        // the same endpoint, credential and route again (or only moving the selection) leaves
+        // the list every picker already holds valid.
+        let catalog_changed = state.source != source
+            || state.config.kind != config.kind
+            || state.config.base_url != config.base_url
+            || state.config.api_key != config.api_key
+            || state.config.cliproxyapi != config.cliproxyapi
+            || state.route != route;
         let old = std::mem::replace(&mut state.config, config);
         let old_route = std::mem::replace(&mut state.route, route);
-        state.source = provider::Source::Profile;
-        (old, old_route)
+        state.source = source;
+        (old, old_route, catalog_changed)
+    }
+
+    /// Announce that this profile's model catalog owner changed, so every connected client
+    /// re-reads the model list instead of keeping the replaced provider's models. The payload is
+    /// empty like the stock gateway's: the notification names nothing a client must trust.
+    pub(crate) fn announce_catalog_change(&self) {
+        let _ = self.catalog_changed.send(());
+    }
+
+    /// Apply a key rotation deferred while this session was running
+    /// (recorded by the model key verbs): once no turn is running, the
+    /// session config takes the rotated credential. The session's
+    /// endpoint scope was already re-minted and persisted when the
+    /// rotation was recorded, so the next admission mints its receipt
+    /// against the new key; receipts admitted earlier keep the scope
+    /// they were admitted under. Lock order matches the rotation writer:
+    /// settings, config, view, pending rotation.
+    fn apply_pending_rotation(&self, session: &LiveSession) {
+        let mut settings = lock(&session.settings);
+        let mut config = lock(&session.config);
+        let view = lock(&session.view);
+        if view.running {
+            return;
+        }
+        let Some(rotation) = lock(&session.pending_rotation).take() else {
+            return;
+        };
+        config.api_key.clone_from(&rotation.api_key);
+        config.base_url.clone_from(&rotation.config.base_url);
+        config.kind = rotation.config.kind;
+        if let Some(endpoint) = &mut settings.model_endpoint
+            && let Ok(fresh) =
+                provider_catalog::ModelEndpoint::new(endpoint.id.clone(), &config)
+            && fresh != *endpoint
+        {
+            *endpoint = fresh;
+            if let Err(error) = settings.save(&session.dir) {
+                eprintln!("Could not save the rotated session provider: {error:#}");
+            }
+        }
     }
 }
 
@@ -5247,6 +5546,7 @@ async fn serve_socket(shared: Arc<Shared>, socket: WebSocket, canonical: bool, t
     let writer_shared = Arc::clone(&shared);
     let writer_peer = peer.clone();
     let events = peer.events.clone();
+    let mut catalog_changed = shared.catalog_changed.subscribe();
     let writer = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(200));
         let mut observed = writer_peer.member.and_then(|actor| writer_shared.auth.teams.current(&actor).ok());
@@ -5286,6 +5586,19 @@ async fn serve_socket(shared: Arc<Shared>, socket: WebSocket, canonical: bool, t
                         &writer_shared, &mut sink, &writer_peer, &event, &writer_revoked,
                     ).await.is_err() {
                         break;
+                    }
+                }
+                // A replaced catalog is not session-scoped: every socket on this profile hears it,
+                // and a client on a backend that never sends it simply revalidates on open.
+                changed = catalog_changed.recv() => {
+                    if changed.is_ok() {
+                        let notice = json!({"jsonrpc":"2.0","method":"event","params":{
+                            "type":"model_catalog.changed","payload":{}}});
+                        if publish_socket_frame(
+                            &writer_shared, &mut sink, &writer_peer, notice.into(), &writer_revoked,
+                        ).await.is_err() {
+                            break;
+                        }
                     }
                 }
             }

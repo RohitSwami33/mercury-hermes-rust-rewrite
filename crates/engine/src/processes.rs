@@ -4,6 +4,12 @@ use crate::{checkpoint, settings::ProfileSettings, tools};
 use anyhow::{Context, Result, bail, ensure};
 use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
 mod controls;
+#[cfg(unix)]
+#[path = "processes/group_unix.rs"]
+mod group;
+#[cfg(windows)]
+#[path = "processes/group.windows.rs"]
+mod group;
 pub use controls::ProcessControls;
 mod pty;
 mod receipt;
@@ -989,41 +995,35 @@ fn log_page(data: &Value, a: &Manage, limits: OutputLimits) -> Value {
 // exit and keep the outer job for stopping descendants and cleanup.
 pub(crate) fn process_leader(child: &mut dyn ChildWrapper) -> &mut dyn ChildWrapper {
     #[cfg(windows)]
-    let child = child.inner_mut();
+    {
+        // Peel layers (our drop guard, then the JobObject) until the
+        // native child, whose `inner_mut` returns itself. The wrapper
+        // chain is acyclic and ends in the native child. Capture the
+        // outer pointer before the mutable borrow so the identity
+        // check does not reborrow `child` while `inner` is live.
+        let child_ptr: *const dyn ChildWrapper = child;
+        let inner = child.inner_mut();
+        if std::ptr::addr_eq(inner as *const dyn ChildWrapper, child_ptr) {
+            inner
+        } else {
+            process_leader(inner)
+        }
+    }
+    #[cfg(not(windows))]
     child
 }
 
 pub(crate) fn wrap_process_group(command: &mut CommandWrap) {
     command.wrap(KillOnDrop);
-    #[cfg(unix)]
-    command.wrap(process_wrap::tokio::ProcessGroup::leader());
-    #[cfg(windows)]
-    command
-        .wrap(process_wrap::tokio::CreationFlags(
-            windows::Win32::System::Threading::CREATE_NO_WINDOW.0,
-        ))
-        .wrap(process_wrap::tokio::JobObject);
+    group::wrap(command);
 }
 
 #[cfg(windows)]
-pub(crate) fn shell() -> Result<PathBuf> {
-    for root in [
-        "ProgramW6432",
-        "ProgramFiles",
-        "ProgramFiles(x86)",
-        "LOCALAPPDATA",
-    ] {
-        if let Some(root) = std::env::var_os(root) {
-            for name in ["Git/bin/bash.exe", "Programs/Git/bin/bash.exe"] {
-                let candidate = Path::new(&root).join(name);
-                if candidate.is_file() {
-                    return Ok(candidate);
-                }
-            }
-        }
-    }
-    bail!("Local agent commands require Git for Windows Bash")
-}
+#[path = "processes/shell.windows.rs"]
+mod windows_shell;
+
+#[cfg(windows)]
+pub(crate) use windows_shell::shell;
 
 #[cfg(unix)]
 pub(crate) fn shell() -> Result<PathBuf> {
@@ -1122,6 +1122,7 @@ mod tests {
         wrap_process_group(&mut command);
 
         assert!(command.has_wrap::<KillOnDrop>());
+        assert!(command.has_wrap::<group::GroupKillOnDrop>());
         #[cfg(unix)]
         assert!(command.has_wrap::<process_wrap::tokio::ProcessGroup>());
         #[cfg(windows)]

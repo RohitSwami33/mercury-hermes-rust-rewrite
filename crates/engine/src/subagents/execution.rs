@@ -1,4 +1,5 @@
 use super::{ChildGrant, DelegationControls, Progress, now, run_child, validate_tasks};
+use super::budget::Batch;
 use crate::{CancellationToken, Config, ConversationWriter, Event, models::GenerationOptions};
 use anyhow::{Result, ensure};
 use async_channel::Sender;
@@ -21,6 +22,8 @@ pub(crate) struct Parent {
     pub settings: crate::settings::ProfileSettings,
     pub grant: Option<ChildGrant>,
     pub unattended: bool,
+    /// The prompt tokens the parent's route can still take before it compresses, when known.
+    pub headroom_tokens: Option<usize>,
 }
 
 pub(super) struct Child {
@@ -60,18 +63,22 @@ async fn run(
     cancel: CancellationToken,
 ) -> Result<Value> {
     let id = optional_str(&args, "id")?;
+    // One allowance per response: a batch shares what the parent still has left, and every
+    // child's summary is bounded against the same envelope.
+    let batch = Batch::new(&parent.settings, parent.headroom_tokens);
     match optional_str(&args, "action")?.unwrap_or("start") {
         "status" => {
-            return Ok(
-                json!({"results": parent.controls.list(id).iter().map(outcome).collect::<Vec<_>>()}),
-            );
+            let results = parent.controls.list(id);
+            return Ok(bounded(json!({"results":results.iter().map(outcome).collect::<Vec<_>>()}), &results, &batch));
         }
         "cancel" => {
             let id = id
                 .filter(|id| !id.is_empty())
                 .ok_or_else(|| anyhow::anyhow!("Specify a delegation or task ID"))?;
-            return Ok(json!({"cancelled":parent.controls.cancel(Some(id))?,
-                "results":parent.controls.list(Some(id)).iter().map(outcome).collect::<Vec<_>>()}));
+            let cancelled = parent.controls.cancel(Some(id))?;
+            let results = parent.controls.list(Some(id));
+            return Ok(bounded(json!({"cancelled":cancelled,
+                "results":results.iter().map(outcome).collect::<Vec<_>>()}), &results, &batch));
         }
         "start" => {}
         _ => anyhow::bail!("Unknown delegation action"),
@@ -89,6 +96,10 @@ async fn run(
     ensure!(
         !background || (!parent.unattended && crate::hosted_effects::expires_at_ms().is_none()),
         "Background delegation requires an attended native conversation"
+    );
+    ensure!(
+        !parent.controls.is_paused(),
+        "Delegation spawning is paused; clear the pause before spawning new children"
     );
     use ring::rand::{SecureRandom, SystemRandom};
     let mut random = [0; 16];
@@ -194,9 +205,19 @@ async fn run(
     } else {
         run_children(parent, jobs, Some(events)).await
     };
-    Ok(
-        json!({"delegation_id":delegation,"results":results.iter().map(outcome).collect::<Vec<_>>() }),
-    )
+    Ok(bounded(
+        json!({"delegation_id":delegation,"results":results.iter().map(outcome).collect::<Vec<_>>()}),
+        &results,
+        &batch,
+    ))
+}
+
+/// Keep one delegation response inside the share of its parent's context it may use, before the
+/// parent ever reads it. A trimmed result keeps its complete text under its child's own session.
+fn bounded(mut payload: Value, results: &[Progress], batch: &Batch) -> Value {
+    let sessions: Vec<PathBuf> = results.iter().map(|row| row.session_dir.clone()).collect();
+    super::budget::fit(&mut payload, &sessions, batch);
+    payload
 }
 
 fn optional_str<'a>(input: &'a Value, key: &str) -> Result<Option<&'a str>> {
@@ -326,6 +347,7 @@ mod tests {
             settings,
             grant: None,
             unattended: false,
+            headroom_tokens: None,
         }
     }
 
@@ -364,6 +386,34 @@ mod tests {
         drop(completion);
         assert!(tokens[1].is_cancelled());
         assert_eq!(controls.list(Some("second"))[0].status, "interrupted");
+    }
+
+    #[tokio::test]
+    async fn a_paused_spawn_is_refused_but_status_still_answers() {
+        let profile = tempfile::tempdir().unwrap();
+        let parent = parent(profile.path(), Default::default());
+        parent.controls.set_paused(true);
+        let (events, _rx) = async_channel::unbounded();
+        let refused = delegate(
+            json!({"tasks":[{"goal":"Should not run"}]}),
+            parent.clone(),
+            events.clone(),
+            CancellationToken::new(),
+        )
+        .await;
+        assert!(
+            refused["error"].as_str().unwrap().contains("paused"),
+            "{refused}"
+        );
+        assert!(parent.controls.list(None).is_empty());
+        let status = delegate(
+            json!({"action":"status"}),
+            parent,
+            events,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(status["results"], json!([]));
     }
 
     #[tokio::test]

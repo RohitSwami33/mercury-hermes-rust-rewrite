@@ -8,12 +8,12 @@ use mercury_engine::credentials::{EndpointStore, scope_for};
 use mercury_engine::models::NativeRoute;
 use mercury_engine::ProviderKind;
 
-const ACTIVE: &str = "active";
-const ACTIVE_NAME: &str = "Remote provider";
+pub(crate) const ACTIVE: &str = "active";
+pub(crate) const ACTIVE_NAME: &str = "Remote provider";
 const MAX_URL: usize = 2048;
 const MAX_MODEL: usize = 512;
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum Source {
     Profile,
@@ -39,6 +39,84 @@ pub(super) fn load(root: &Path) -> Result<Option<(Config, NativeRoute)>> {
         return Ok(None);
     };
     Ok(Some((store.config(ACTIVE)?, profile.native.unwrap_or_default())))
+}
+
+/// The provider a fresh gateway boots with: the saved active record when
+/// one exists, otherwise the boot (environment/profile) configuration.
+/// The saved record wins in every mode, including local ones with no
+/// remote listener, so a key saved or explicitly cleared through the key
+/// verbs persists across a restart instead of the environment key
+/// resurrecting. A cleared record loads here with an empty key, which is
+/// what suppresses the environment fallback. Portal/OAuth configs never
+/// reach the store (both save paths refuse them), so no saved record can
+/// shadow an OAuth sign-in.
+pub(super) fn boot_provider(root: &Path, fallback: Config) -> Result<(Config, NativeRoute, Source)> {
+    Ok(match load(root)? {
+        Some((config, route)) => (config, route, Source::Profile),
+        None => (fallback, NativeRoute::default(), Source::Environment),
+    })
+}
+
+/// Shared wording for the provider-change busy refusal, so `provider.set`
+/// and the model key verbs refuse with identical semantics.
+pub(super) const BUSY_MESSAGE: &str =
+    "provider_busy: wait for active turns or scheduled work to finish";
+
+/// Whether changing the active provider's credential now would strand
+/// work on the old endpoint: a running turn, a non-terminal receipt in a
+/// loaded session, a scheduler claim, or, for sessions not loaded here, a
+/// persisted non-terminal receipt or a queued prompt. Callers hold the
+/// sessions (and, where they also write, the admissions) lock, matching
+/// the order `apply` has always used.
+pub(super) fn provider_busy(
+    shared: &Shared,
+    sessions: &HashMap<String, Arc<LiveSession>>,
+) -> std::result::Result<bool, Error> {
+    let busy = sessions.values().any(|session| {
+        let view = lock(&session.view);
+        view.running
+            || view
+                .authority
+                .receipts
+                .iter()
+                .any(|receipt| receipt.status != "terminal")
+    });
+    if busy
+        || !shared
+            .scheduler
+            .gateway_claims()
+            .map_err(internal)?
+            .is_empty()
+    {
+        return Ok(true);
+    }
+    // A session that is not loaded here still owns committed work. Inspect its
+    // persisted authority and legacy queue so a parked receipt cannot be
+    // stranded on the old endpoint.
+    for summary in shared.library.authority_sessions().map_err(internal)? {
+        if sessions.contains_key(&summary.id) {
+            continue;
+        }
+        let (_, authority) =
+            mercury_engine::read_conversation(&summary.directory).map_err(internal)?;
+        let pending = authority.unwrap_or_default()["receipts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|receipt| receipt["status"] != "terminal");
+        if pending {
+            return Ok(true);
+        }
+        if let Ok(file) = std::fs::File::open(summary.directory.join("queued-prompts.json")) {
+            let queue: Value = serde_json::from_reader(file).map_err(internal)?;
+            let queued = !queue["entries"].as_array().is_none_or(Vec::is_empty)
+                || !queue["in_flight"].is_null();
+            if queued {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn value(shared: &Shared) -> Value {
@@ -191,55 +269,8 @@ async fn apply(shared: &Shared, body: Configure) -> std::result::Result<(), Erro
     };
     config.validate().map_err(invalid)?;
 
-    let busy = sessions.values().any(|session| {
-        let view = lock(&session.view);
-        view.running
-            || view
-                .authority
-                .receipts
-                .iter()
-                .any(|receipt| receipt.status != "terminal")
-    });
-    if busy
-        || !shared
-            .scheduler
-            .gateway_claims()
-            .map_err(internal)?
-            .is_empty()
-    {
-        return Err(Error::Busy(
-            "provider_busy: wait for active turns or scheduled work to finish".into(),
-        ));
-    }
-    // A session that is not loaded here still owns committed work. Inspect its
-    // persisted authority and legacy queue so a parked receipt cannot be
-    // stranded on the old endpoint.
-    for summary in shared.library.authority_sessions().map_err(internal)? {
-        if sessions.contains_key(&summary.id) {
-            continue;
-        }
-        let (_, authority) =
-            mercury_engine::read_conversation(&summary.directory).map_err(internal)?;
-        let pending = authority.unwrap_or_default()["receipts"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|receipt| receipt["status"] != "terminal");
-        if pending {
-            return Err(Error::Busy(
-                "provider_busy: wait for active turns or scheduled work to finish".into(),
-            ));
-        }
-        if let Ok(file) = std::fs::File::open(summary.directory.join("queued-prompts.json")) {
-            let queue: Value = serde_json::from_reader(file).map_err(internal)?;
-            let queued = !queue["entries"].as_array().is_none_or(Vec::is_empty)
-                || !queue["in_flight"].is_null();
-            if queued {
-                return Err(Error::Busy(
-                    "provider_busy: wait for active turns or scheduled work to finish".into(),
-                ));
-            }
-        }
+    if provider_busy(shared, &sessions)? {
+        return Err(Error::Busy(BUSY_MESSAGE.into()));
     }
 
     let vault = store(shared.library.root()).map_err(invalid)?;
@@ -249,7 +280,7 @@ async fn apply(shared: &Shared, body: Configure) -> std::result::Result<(), Erro
     vault
         .set_route(ACTIVE, (!route.is_empty()).then_some(&route))
         .map_err(invalid)?;
-    let (old, _) = shared.replace_provider(config.clone(), route.clone());
+    let (old, _, catalog_changed) = shared.replace_provider(config.clone(), route.clone(), Source::Profile);
     for session in sessions.values() {
         // Match the lock order used by info(): settings, config, view.
         let mut settings = lock(&session.settings);
@@ -288,6 +319,9 @@ async fn apply(shared: &Shared, body: Configure) -> std::result::Result<(), Erro
         if let Err(error) = settings.save(&session.dir) {
             eprintln!("Could not save the updated session provider: {error:#}");
         }
+    }
+    if catalog_changed {
+        shared.announce_catalog_change();
     }
     Ok(())
 }
@@ -771,6 +805,68 @@ mod tests {
             lock(&session.settings).model.as_deref(),
             Some("second-model")
         );
+
+        drop(session);
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn model_key_verbs_share_the_provider_busy_gate_with_apply() {
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = Gateway::start(gateway_config(dir.path())).await.unwrap();
+        let summary = gateway.shared.library.create_session(None, None).unwrap();
+        let session = gateway.shared.session(&summary.id).await.unwrap();
+        // A saved non-active endpoint, whose key verbs are not gated.
+        {
+            let vault = store(dir.path()).unwrap();
+            let endpoint = config("https://example.test/v1", "endpoint-model", "endpoint-old-key");
+            vault.save(Some("saved-endpoint"), "Saved Endpoint", &endpoint).unwrap();
+        }
+
+        lock(&session.view).running = true;
+        // provider.set (apply) refuses while busy ...
+        assert_busy(
+            apply(
+                &gateway.shared,
+                body("https://api.openai.com/v1", "second-model", Some("second-key")),
+            )
+            .await
+            .unwrap_err(),
+        );
+        // ... and both active-provider key verbs refuse with the same code,
+        // the same reason, and no write.
+        for refused in [
+            gateway
+                .shared
+                .model_save_key(&json!({"slug": "current", "api_key": "second-key"}))
+                .await
+                .unwrap_err(),
+            gateway
+                .shared
+                .model_disconnect(&json!({"slug": "current"}))
+                .await
+                .unwrap_err(),
+        ] {
+            assert_eq!(refused.code, 4001);
+            assert_eq!(refused.data["reason"], "provider_busy");
+            assert!(!refused.value().to_string().contains("second-key"));
+        }
+        assert_eq!(gateway.shared.provider().api_key, "first-key");
+        // An endpoint-targeted save needs no gate and lands while busy.
+        let saved = gateway
+            .shared
+            .model_save_key(&json!({"slug": "saved-endpoint", "api_key": "endpoint-new-key"}))
+            .await
+            .unwrap();
+        assert_eq!(saved["provider"]["slug"], "saved-endpoint");
+
+        lock(&session.view).running = false;
+        gateway
+            .shared
+            .model_save_key(&json!({"slug": "current", "api_key": "second-key"}))
+            .await
+            .unwrap();
+        assert_eq!(gateway.shared.provider().api_key, "second-key");
 
         drop(session);
         gateway.shutdown().await.unwrap();

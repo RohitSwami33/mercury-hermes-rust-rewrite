@@ -268,7 +268,7 @@ impl Mercury {
                 .padding(Padding { top: 0.0, right: 6.0, bottom: 22.0 - self.reveal.rise(), left: 6.0 })).on_press(Message::Statusbar(statusbar::Action::Close)));
         }
         if self.onboarding.open { layers = layers.push(onboarding::view(self)); }
-        if self.commands.is_open() { layers = layers.push(self.commands.view(self.dark).map(Message::Commands)); }
+        if self.commands.is_open() { layers = layers.push(self.commands.view(self.dark, portal).map(Message::Commands)); }
         if self.models.picker {
             let scrim = self.reveal.scrim(0.22);
             layers=layers.push(container(Space::new().width(Fill).height(Fill)).style(move |_|container::Style {background:Some(Color {a:scrim,..Color::BLACK}.into()),..Default::default()}))
@@ -315,7 +315,10 @@ impl Mercury {
                 else { (p.muted, "—".into()) };
             let hovered = ui_state.hover.as_deref() == Some(id.as_str());
             let peeking = ui_state.peek.as_deref() == Some(id.as_str());
-            let trailing: Element<'_, Message> = if hovered {
+            let trailing: Element<'_, Message> = if job.import_review_pending() {
+                button(text(tr("Review")).size(11)).padding(3).style(quiet_button)
+                    .on_press(Message::Cron(CronUi::Manage(id.clone()))).into()
+            } else if hovered {
                 row![tooltip(button(icon("zap", 11, p.muted)).padding(3).style(quiet_button).on_press_maybe(running.is_none().then(|| Message::Cron(CronUi::Trigger(id.clone())))), text(tr("Trigger now")).size(11), tooltip::Position::Top),
                     tooltip(button(icon("watch", 11, p.muted)).padding(3).style(quiet_button).on_press(Message::Cron(CronUi::Manage(id.clone()))), text(tr("Manage")).size(11), tooltip::Position::Top)].spacing(1).into()
             } else { text(meta).size(10).color(p.muted).into() };
@@ -328,12 +331,15 @@ impl Mercury {
             col = col.push(mouse_area(container(line).style(move |_| panel(if hovered { p.ink(0.05) } else { Color::TRANSPARENT }, 5.0, None)))
                 .on_enter(Message::Cron(CronUi::Hover(Some(id.clone())))).on_exit(Message::Cron(CronUi::Hover(None))).on_right_press(Message::Cron(CronUi::Menu(id.clone()))));
             if ui_state.menu.as_deref() == Some(id.as_str()) {
-                col = col.push(container(column![
-                    menu_action("zap", tr("Trigger now"), Message::Cron(CronUi::Trigger(id.clone())), p),
-                    menu_action(if paused { "play" } else { "debug-pause" }, if paused { tr("Resume") } else { tr("Pause") }, Message::Cron(CronUi::Pause(id.clone(), !paused)), p),
-                    menu_action("watch", tr("Manage"), Message::Cron(CronUi::Manage(id.clone())), p),
-                    menu_action("trash", tr("Delete"), Message::Cron(CronUi::Delete(id.clone())), p),
-                ].spacing(1)).padding(5).width(Fill).style(move |_| panel(p.background, 5.0, Some(p.border))));
+                let mut menu = column![].spacing(1);
+                if !job.import_review_pending() {
+                    menu = menu
+                        .push(menu_action("zap", tr("Trigger now"), Message::Cron(CronUi::Trigger(id.clone())), p))
+                        .push(menu_action(if paused { "play" } else { "debug-pause" }, if paused { tr("Resume") } else { tr("Pause") }, Message::Cron(CronUi::Pause(id.clone(), !paused)), p));
+                }
+                menu = menu.push(menu_action("watch", tr("Manage"), Message::Cron(CronUi::Manage(id.clone())), p))
+                    .push(menu_action("trash", tr("Delete"), Message::Cron(CronUi::Delete(id.clone())), p));
+                col = col.push(container(menu).padding(5).width(Fill).style(move |_| panel(p.background, 5.0, Some(p.border))));
             }
             if peeking {
                 let runs = self.scheduled.recent_runs(&id, 5);
@@ -617,10 +623,9 @@ impl Mercury {
             let label = sb.memory.map_or("RAM —".into(), |(used, total)| format!("RAM {}/{}", statusbar::gigabytes(used), statusbar::gigabytes(total)));
             right = right.push(bar_item("pulse", label, tr("System resources"), Message::Statusbar(statusbar::Action::Resources), sb.menu == Some(statusbar::Menu::Resources), p));
         }
-        if backend_ready && sb.shows("approval-mode") {
-            let mode = self.profile_settings.saved.approval_mode.as_str();
-            let (_, label, _) = statusbar::APPROVAL_MODES.iter().find(|(v, _, _)| *v == mode).copied().unwrap_or(statusbar::APPROVAL_MODES[1]);
-            right = right.push(bar_item("zap", tr(label).into(), tr("Approval mode"), Message::Statusbar(statusbar::Action::Approval), mode == "off" || sb.menu == Some(statusbar::Menu::Approval), p));
+        if sb.shows("approval-mode") {
+            let label = self.approval_label();
+            right = right.push(bar_item("zap", label.into(), tr("Approval mode"), Message::Statusbar(statusbar::Action::Approval), self.approval_highlighted(), p));
         }
         if sb.shows("terminal") && self.screen == Screen::Chat {
             right = right.push(bar_item("terminal", String::new(), tr("Show terminal"), Message::Navigate(Screen::Terminal), false, p));
@@ -708,14 +713,18 @@ impl Mercury {
                     .push(menu_action("folder", tr("Change workspace"), Message::Navigate(Screen::Workspaces), p));
             }
             statusbar::Menu::Approval => {
-                let current = self.profile_settings.saved.approval_mode.as_str();
+                let current = self.approval_mode();
+                let reason = self.approval_unavailable();
                 content = content.push(heading(tr("Approval mode"))).push(rule::horizontal(1));
+                if let Some(reason) = reason {
+                    content = content.push(text(reason).size(11).color(p.muted));
+                }
                 for (value, label, description) in statusbar::APPROVAL_MODES {
                     let selected = current == value;
                     content = content.push(button(row![
                         container(if selected { icon("circle-filled", 7, p.foreground) } else { text("") }).width(14).center_x(14).padding(iced::Padding { top: 4.0, ..Default::default() }),
                         column![text(tr(label)).size(12), text(tr(description)).size(11).color(p.muted)].spacing(2)].spacing(6).align_y(Alignment::Start))
-                        .on_press(Message::Statusbar(statusbar::Action::SetApproval(value))).padding([6, 8]).width(Fill)
+                        .on_press_maybe(reason.is_none().then_some(Message::Statusbar(statusbar::Action::SetApproval(value)))).padding([6, 8]).width(Fill)
                         .style(move |t, s| bar_button(t, s, false)));
                 }
             }
@@ -898,7 +907,7 @@ impl Mercury {
             .style(move |_| panel(tint, 12.0, Some(p.border)));
         // The composer's pickers live in this window while the HUD is up (the app window is hidden).
         let mut layers = stack![band];
-        if self.commands.is_open() { layers = layers.push(self.commands.view(self.dark).map(Message::Commands)); }
+        if self.commands.is_open() { layers = layers.push(self.commands.view(self.dark, self.artwork.is_some()).map(Message::Commands)); }
         if self.models.picker {
             layers = layers.push(container(Space::new().width(Fill).height(Fill)).style(|_| container::Style { background: Some(Color { a: 0.22, ..Color::BLACK }.into()), border: iced::Border { radius: 12.0.into(), ..Default::default() }, ..Default::default() }))
                 .push(container(models::picker(self)).width(Fill).height(Fill).center_x(Fill).padding(10));

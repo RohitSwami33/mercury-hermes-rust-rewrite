@@ -1,7 +1,10 @@
 //! Branches: a new conversation that starts as a copy of another one up to a chosen turn. The
 //! parent is only read, so its turns, files and lineage stay as they were, and each branch keeps
 //! its own transcript, attachments and project from then on.
-use super::{Library, SessionRecord, SessionSource, SessionSummary, find_session, normalize_title};
+use super::{
+    Library, SessionRecord, SessionSource, SessionSummary, ensure_branch_capacity, find_session,
+    normalize_title,
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::Path};
@@ -25,6 +28,9 @@ impl Library {
         self.with_catalog(true, |catalog| {
             let parent = find_session(catalog, id)?;
             ensure!(parent.bot.is_none(), "A bot chat cannot be branched");
+            // Same per-parent bound as the keyed gateway branch: the
+            // desktop door must not grow the catalog without limit either.
+            ensure_branch_capacity(catalog, id)?;
             let parent_directory = self.checked_directory(id)?;
             let (mut history, _) = mercury_engine::saved_conversation(&parent_directory)?
                 .context("This conversation has no saved transcript to branch from")?;
@@ -56,6 +62,8 @@ impl Library {
             });
             record.parent_id = Some(id.to_owned());
             record.member_readable = parent.member_readable;
+            record.hidden = parent.hidden;
+            record.archived = parent.archived;
             if keep_turns > 0 {
                 record.last_active = Some(record.created_at.clone());
             }

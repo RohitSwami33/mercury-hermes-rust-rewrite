@@ -87,7 +87,7 @@ fn help(language: Language) -> String {
         language.select(" for published sign-in.", "", ""),
         "\n",
         language.select(
-            "Use mercury-gateway gateway status for private readiness and mercury-gateway gateway drain to settle work before restart. Ctrl-C or SIGTERM shuts down immediately.",
+            "Use mercury-gateway gateway status for private readiness and mercury-gateway gateway drain to settle work before restart. Ctrl-C or SIGTERM drains active work before shutdown.",
             "使用 mercury-gateway gateway status 检查本地就绪状态，使用 mercury-gateway gateway drain 在重启前完成在途任务。按 Ctrl-C 或发送 SIGTERM 将立即关闭网关。",
             "使用 mercury-gateway gateway status 檢查本機就緒狀態，使用 mercury-gateway gateway drain 在重新啟動前完成進行中的工作。按 Ctrl-C 或傳送 SIGTERM 會立即關閉閘道。",
         ),
@@ -106,8 +106,8 @@ pub async fn serve(
     args: impl IntoIterator<Item = String>,
     configure_stock_plugins: impl FnOnce(&mut GatewayConfig),
 ) -> Result<()> {
-    let mut port = 8765;
-    let mut host: IpAddr = "127.0.0.1".parse()?;
+    let mut port: Option<u16> = None;
+    let mut host: Option<IpAddr> = None;
     let mut allow_remote = false;
     let mut tls_cert = None;
     let mut tls_key = None;
@@ -156,18 +156,20 @@ pub async fn serve(
             }
             "--bound-provider-env" => bound_provider = true,
             "--port" => {
-                port = args
-                    .next()
-                    .context("--port requires a port number")?
-                    .parse()
-                    .context("Invalid port")?
+                port = Some(
+                    args.next()
+                        .context("--port requires a port number")?
+                        .parse()
+                        .context("Invalid port")?,
+                )
             }
             "--host" => {
-                host = args
-                    .next()
-                    .context("--host requires an IP address")?
-                    .parse()
-                    .context("Invalid IP address")?
+                host = Some(
+                    args.next()
+                        .context("--host requires an IP address")?
+                        .parse()
+                        .context("Invalid IP address")?,
+                )
             }
             "--allow-remote" => allow_remote = true,
             "--tls-cert" => {
@@ -197,6 +199,9 @@ pub async fn serve(
             _ => bail!("Unknown option: {arg}. Use --help"),
         }
     }
+    let host = resolve_host(host, env_value("MERCURY_GATEWAY_HOST")?)?;
+    let port = resolve_port(port, env_value("MERCURY_GATEWAY_PORT")?)?;
+    let drain_timeout = parse_drain_timeout(env_value("MERCURY_DRAIN_TIMEOUT_SECS")?)?;
     ensure!(
         host.is_loopback() || allow_remote,
         "Only loopback gateway listeners are supported unless --allow-remote is present"
@@ -211,7 +216,7 @@ pub async fn serve(
         "Remote mode requires --tls-cert and --tls-key"
     );
     mercury_engine::environment::validate_provider()?;
-    let root = match root {
+    let root = match resolve_data_dir(root, env_value("MERCURY_DATA_DIR")?) {
         Some(root) => root,
         None => default_dir().await?,
     };
@@ -256,15 +261,79 @@ pub async fn serve(
     let ctrl = tokio_util::sync::CancellationToken::new();
     let shared = gateway.shared.clone();
     let shutdown = shared.shutdown.clone();
+    let drain_shared = shared.clone();
     let service = serve_control(control, &root, shared, ctrl.clone());
     let cause = tokio::select! {
-        result = service => result,
-        _ = ctrl.cancelled() => Ok(()),
-        _ = shutdown.cancelled() => Ok(()),
-        result = shutdown_signal() => result,
+        result = service => result.map(|()| false),
+        _ = ctrl.cancelled() => Ok(false),
+        _ = shutdown.cancelled() => Ok(false),
+        result = drain_on_signal(drain_shared.clone(), drain_timeout) => result,
     };
-    gateway.shutdown().await?;
-    cause
+    // The drain clone must go before teardown: `shutdown` waits for the
+    // last `Shared` clone to release the profile, and this frame's clone
+    // would otherwise outlive the wait and fail every owner stop.
+    drop(drain_shared);
+    // Bound the teardown on every path: shutdown's tail can linger on a
+    // stuck service or connection, and a supervisor (Docker, systemd)
+    // must still see the process exit after the drain. Profile locks are
+    // flock-based and release on exit. A timeout is logged, not hidden.
+    // The normal bound sits above the inner worst case (four 5s phases:
+    // scheduler, listener, services, profile release = 20s), so an
+    // honest inner failure surfaces as this process's error instead of
+    // being swallowed by an outer abort. Only the explicit impatient
+    // paths (a second signal) may abandon teardown with success.
+    let impatient = matches!(cause, Ok(true));
+    let bound = if impatient {
+        IMPATIENT_TEARDOWN_TIMEOUT
+    } else {
+        SERVE_TEARDOWN_TIMEOUT
+    };
+    // Total teardown is capped at `bound` from now. On the
+    // non-impatient path this runs after any drain, so the
+    // signal-to-exit worst case is the drain timeout plus this
+    // teardown bound, not `bound` alone. The second-signal future is registered
+    // and polled before the teardown await below; a second signal
+    // during teardown tightens the wait to min(now + 2s, deadline)
+    // instead of extending it.
+    let deadline = std::time::Instant::now() + bound;
+    let mut second = register_second_signal().await;
+    let mut teardown = tokio::spawn(gateway.shutdown());
+    let shutdown_result = tokio::select! {
+        result = tokio::time::timeout(bound, &mut teardown) => {
+            teardown_outcome(result, bound, &mut teardown, "Gateway shutdown task stopped unexpectedly", impatient)
+        }
+        signal = &mut second => {
+            let _ = signal;
+            let tighter = IMPATIENT_TEARDOWN_TIMEOUT
+                .min(deadline.saturating_duration_since(std::time::Instant::now()));
+            let result = tokio::time::timeout(tighter, &mut teardown).await;
+            teardown_outcome(result, tighter, &mut teardown, "Gateway shutdown task stopped unexpectedly", true)
+        }
+    };
+    // The initiating cause wins: a shutdown failure must not mask why the
+    // serve loop actually ended.
+    cause.and(shutdown_result).map(|_| ())
+}
+
+/// Register the second-signal future and poll it once before teardown
+/// starts, so its handlers are installed before any teardown await and
+/// a registration failure is logged distinctly. A setup error degrades
+/// to a pending future (teardown keeps its full bound) instead of
+/// reading as an impatient second signal.
+async fn register_second_signal(
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {
+    use futures_util::future::FutureExt;
+    let mut signal = Box::pin(shutdown_signal());
+    match signal.as_mut().now_or_never() {
+        Some(Err(error)) => {
+            eprintln!(
+                "gateway could not register a second shutdown signal ({error:#}); \
+                 continuing with the normal teardown bound"
+            );
+            Box::pin(std::future::pending())
+        }
+        _ => signal,
+    }
 }
 
 async fn control(command: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
@@ -293,7 +362,10 @@ async fn control(command: &str, mut args: impl Iterator<Item = String>) -> Resul
             _ => bail!("Unknown {command} option {arg}. Use --help"),
         }
     }
-    let root = match root { Some(root) => root, None => existing_dir()? };
+    let root = match resolve_data_dir(root, env_value("MERCURY_DATA_DIR")?) {
+        Some(root) => root,
+        None => existing_dir()?,
+    };
     let owner = discover(&root).await?.context("No gateway owns this profile")?;
     if drain {
         owner.drain(grace).await?;
@@ -310,17 +382,17 @@ async fn serve_host(
 ) -> Result<()> {
     use serde_json::json;
 
-    let mut port = 8765;
-    let mut host: IpAddr = "127.0.0.1".parse()?;
+    let mut port: Option<u16> = None;
+    let mut host: Option<IpAddr> = None;
     let mut homes = Vec::new();
     let mut hosted_rooms = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--host" => {
-                host = args.next().context("--host requires an address")?.parse()?;
+                host = Some(args.next().context("--host requires an address")?.parse()?);
             }
             "--port" => {
-                port = args.next().context("--port requires a number")?.parse()?;
+                port = Some(args.next().context("--port requires a number")?.parse()?);
             }
             "--profile" => homes.push(PathBuf::from(
                 args.next().context("--profile requires a profile home")?,
@@ -334,6 +406,8 @@ async fn serve_host(
             _ => bail!("Unknown host option {arg}. Use --help"),
         }
     }
+    let host = resolve_host(host, env_value("MERCURY_GATEWAY_HOST")?)?;
+    let port = resolve_port(port, env_value("MERCURY_GATEWAY_PORT")?)?;
     ensure!(!homes.is_empty(), "Supply at least one --profile home");
     let gateway = GatewayHost::bind((host, port).into()).await?;
     mercury_engine::environment::validate_provider()?;
@@ -357,12 +431,114 @@ async fn serve_host(
     }
     println!("{}", json!({"implementation":"mercury","http_url":format!("http://{}", gateway.address()),"profiles":profiles}));
     if served == 0 {
-        gateway.shutdown().await?;
+        shutdown_host(gateway).await?;
         bail!("Could not start any requested profile");
     }
     let signal = shutdown_signal().await;
-    gateway.shutdown().await?;
-    signal
+    // The hosted listener stops immediately on signal (no drain), but the
+    // teardown is still bounded like `serve`: thirty-five seconds
+    // normally, and a second signal abandons it after two seconds. The
+    // signal cause wins over a teardown failure, mirroring `serve`.
+    signal.and(shutdown_host(gateway).await)
+}
+
+/// Normal outer teardown bound for `serve`. Above the single-profile
+/// inner worst case (scheduler 5s + listener 5s + services 5s +
+/// profile release 5s = 20s) so the cap only fires when teardown is
+/// genuinely stuck beyond every inner bound.
+const SERVE_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(25);
+/// Normal outer teardown bound for the hosted listener. Above the
+/// hosted inner worst case (25s collective profile bound + 5s
+/// listener phase = 30s), for the same reason as `serve`.
+const HOST_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(35);
+/// Teardown bound after an explicit second signal: the operator asked
+/// to stop now, so abandoning the teardown may still report success.
+const IMPATIENT_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Bound hosted teardown the way `serve` bounds its own. Total
+/// teardown is capped at thirty-five seconds from the first signal
+/// (this function's entry): the second-signal future is registered
+/// and polled before the teardown await, a second signal during
+/// teardown tightens the wait to min(now + 2s, deadline) and may
+/// abandon the teardown with success, and any other timeout is an
+/// error so a stuck host exits nonzero instead of falsely succeeding.
+async fn shutdown_host(gateway: GatewayHost) -> Result<()> {
+    let deadline = std::time::Instant::now() + HOST_TEARDOWN_TIMEOUT;
+    let mut second = register_second_signal().await;
+    let mut teardown = tokio::spawn(gateway.shutdown());
+    tokio::select! {
+        result = tokio::time::timeout(HOST_TEARDOWN_TIMEOUT, &mut teardown) => {
+            return host_teardown_outcome(result, HOST_TEARDOWN_TIMEOUT, &mut teardown, false);
+        }
+        signal = &mut second => {
+            let _ = signal;
+        }
+    }
+    let tighter = IMPATIENT_TEARDOWN_TIMEOUT
+        .min(deadline.saturating_duration_since(std::time::Instant::now()));
+    await_host_teardown(&mut teardown, tighter).await
+}
+
+async fn await_host_teardown(
+    teardown: &mut tokio::task::JoinHandle<Result<()>>,
+    bound: Duration,
+) -> Result<()> {
+    let result = tokio::time::timeout(bound, &mut *teardown).await;
+    host_teardown_outcome(result, bound, teardown, true)
+}
+
+fn host_teardown_outcome(
+    result: std::result::Result<
+        std::result::Result<Result<()>, tokio::task::JoinError>,
+        tokio::time::error::Elapsed,
+    >,
+    bound: Duration,
+    teardown: &mut tokio::task::JoinHandle<Result<()>>,
+    impatient: bool,
+) -> Result<()> {
+    teardown_outcome(
+        result,
+        bound,
+        teardown,
+        "Gateway host shutdown task stopped unexpectedly",
+        impatient,
+    )
+}
+
+/// Map a bounded teardown await to its result. A task that finished
+/// as the deadline expired keeps its real result instead of a timeout.
+/// A genuine timeout aborts the task and is an error, so the process
+/// exits nonzero rather than reporting success for unfinished
+/// teardown — except on the impatient second-signal path
+/// (`impatient`), where the operator explicitly forced abandonment.
+fn teardown_outcome(
+    result: std::result::Result<
+        std::result::Result<Result<()>, tokio::task::JoinError>,
+        tokio::time::error::Elapsed,
+    >,
+    bound: Duration,
+    teardown: &mut tokio::task::JoinHandle<Result<()>>,
+    context: &str,
+    impatient: bool,
+) -> Result<()> {
+    match result {
+        Ok(joined) => joined.context(context.to_owned()).and_then(|result| result),
+        Err(_) => {
+            use futures_util::future::FutureExt;
+            if let Some(joined) = (&mut *teardown).now_or_never() {
+                return joined.context(context.to_owned()).and_then(|result| result);
+            }
+            teardown.abort();
+            eprintln!("gateway shutdown did not finish within {bound:?}; exiting anyway");
+            if impatient {
+                Ok(())
+            } else {
+                Err(anyhow::anyhow!(
+                    "gateway shutdown did not finish within {bound:?}"
+                ))
+            }
+        }
+    }
 }
 
 async fn shutdown_signal() -> Result<()> {
@@ -375,6 +551,103 @@ async fn shutdown_signal() -> Result<()> {
     #[cfg(not(unix))]
     tokio::signal::ctrl_c().await?;
     Ok(())
+}
+
+const DEFAULT_GATEWAY_HOST: &str = "127.0.0.1";
+const DEFAULT_GATEWAY_PORT: u16 = 8765;
+
+/// Read an env var, treating unset, empty, and whitespace-only values as
+/// unset. A non-UTF8 value is a startup error naming the variable, never a
+/// silent unset.
+fn env_value(name: &str) -> Result<Option<String>> {
+    match std::env::var(name) {
+        Ok(value) if !value.trim().is_empty() => Ok(Some(value)),
+        Ok(_) => Ok(None),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("{name} is not valid UTF-8")
+        }
+    }
+}
+
+fn resolve_host(cli: Option<IpAddr>, env: Option<String>) -> Result<IpAddr> {
+    // An invalid env value refuses startup even when a flag overrides it:
+    // silently ignoring a misconfigured variable hides operator mistakes.
+    let env_host = env
+        .map(|value| {
+            value.trim().parse().map_err(|_| {
+                anyhow::anyhow!(
+                    "Invalid MERCURY_GATEWAY_HOST '{value}': expected an IP address"
+                )
+            })
+        })
+        .transpose()?;
+    if let Some(host) = cli {
+        return Ok(host);
+    }
+    match env_host {
+        Some(host) => Ok(host),
+        None => Ok(DEFAULT_GATEWAY_HOST.parse()?),
+    }
+}
+
+fn resolve_port(cli: Option<u16>, env: Option<String>) -> Result<u16> {
+    let env_port = env
+        .map(|value| {
+            value.trim().parse().map_err(|_| {
+                anyhow::anyhow!(
+                    "Invalid MERCURY_GATEWAY_PORT '{value}': expected a port number 0-65535"
+                )
+            })
+        })
+        .transpose()?;
+    if let Some(port) = cli {
+        return Ok(port);
+    }
+    match env_port {
+        Some(port) => Ok(port),
+        None => Ok(DEFAULT_GATEWAY_PORT),
+    }
+}
+
+fn resolve_data_dir(cli: Option<PathBuf>, env: Option<String>) -> Option<PathBuf> {
+    cli.or_else(|| env.map(|value| PathBuf::from(value.trim())))
+}
+
+fn parse_drain_timeout(env: Option<String>) -> Result<Duration> {
+    let Some(value) = env else {
+        return Ok(crate::drain::DEFAULT_GRACE);
+    };
+    let seconds: u64 = value.trim().parse().map_err(|_| {
+        anyhow::anyhow!(
+            "Invalid MERCURY_DRAIN_TIMEOUT_SECS '{value}': expected whole seconds 0-60"
+        )
+    })?;
+    let grace = Duration::from_secs(seconds);
+    crate::drain::validate_grace(grace).map_err(|error| {
+        anyhow::anyhow!("Invalid MERCURY_DRAIN_TIMEOUT_SECS '{value}': {error}")
+    })?;
+    Ok(grace)
+}
+
+/// Drain in-flight work on the first signal. A second signal during the
+/// grace window returns `true` ("impatient"): the operator asked to stop
+/// now, so the caller bounds the remaining teardown instead of waiting
+/// on it indefinitely.
+async fn drain_on_signal(
+    shared: std::sync::Arc<crate::Shared>,
+    grace: Duration,
+) -> Result<bool> {
+    shutdown_signal().await?;
+    // start_drain fences new work and cancels `shutdown` once admitted work
+    // settles or the grace deadline passes. A repeat call (or one racing an
+    // existing shutdown) just reports the standing deadline or errors, and
+    // waiting on `shutdown` below is correct either way.
+    let _ = shared.start_drain(grace);
+    tokio::select! {
+        _ = shared.shutdown.cancelled() => Ok(false),
+        result = shutdown_signal() => result.map(|()| true),
+    }
 }
 
 fn read_or_create_token(path: &Path) -> Result<String> {
@@ -431,6 +704,121 @@ fn read_or_create_token(path: &Path) -> Result<String> {
 mod tests {
     use super::*;
 
+    fn some_env(value: &str) -> Option<String> {
+        Some(value.to_string())
+    }
+
+    #[test]
+    fn port_cli_wins_over_env() {
+        assert_eq!(resolve_port(Some(1234), some_env("9999")).unwrap(), 1234);
+    }
+
+    #[test]
+    fn port_env_used_without_cli() {
+        assert_eq!(resolve_port(None, some_env("9999")).unwrap(), 9999);
+        assert_eq!(resolve_port(None, some_env("0")).unwrap(), 0);
+    }
+
+    #[test]
+    fn port_defaults_to_8765() {
+        assert_eq!(resolve_port(None, None).unwrap(), 8765);
+    }
+
+    #[test]
+    fn port_invalid_env_refuses_startup() {
+        for value in ["abc", "65536", "-1", "80.5"] {
+            let error = resolve_port(None, some_env(value)).unwrap_err();
+            assert!(
+                error.to_string().contains("MERCURY_GATEWAY_PORT"),
+                "{value}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_env_refuses_even_with_cli_flag() {
+        assert!(resolve_port(Some(1234), some_env("abc")).is_err());
+        assert!(
+            resolve_host(Some("127.0.0.1".parse().unwrap()), some_env("localhost")).is_err()
+        );
+    }
+
+    #[test]
+    fn host_cli_wins_over_env() {
+        let cli: IpAddr = "127.0.0.1".parse().unwrap();
+        assert_eq!(resolve_host(Some(cli), some_env("0.0.0.0")).unwrap(), cli);
+    }
+
+    #[test]
+    fn host_env_used_without_cli() {
+        let expected: IpAddr = "0.0.0.0".parse().unwrap();
+        assert_eq!(resolve_host(None, some_env("0.0.0.0")).unwrap(), expected);
+    }
+
+    #[test]
+    fn host_defaults_to_loopback() {
+        let expected: IpAddr = "127.0.0.1".parse().unwrap();
+        assert_eq!(resolve_host(None, None).unwrap(), expected);
+    }
+
+    #[test]
+    fn host_invalid_env_refuses_startup() {
+        for value in ["localhost", "999.0.0.1", "127.0.0.1:8000"] {
+            let error = resolve_host(None, some_env(value)).unwrap_err();
+            assert!(
+                error.to_string().contains("MERCURY_GATEWAY_HOST"),
+                "{value}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn data_dir_cli_wins_over_env() {
+        let cli = resolve_data_dir(Some(PathBuf::from("/cli")), some_env("/env"));
+        assert_eq!(cli, Some(PathBuf::from("/cli")));
+    }
+
+    #[test]
+    fn data_dir_env_used_without_cli() {
+        assert_eq!(
+            resolve_data_dir(None, some_env("/env")),
+            Some(PathBuf::from("/env"))
+        );
+        assert_eq!(resolve_data_dir(None, None), None);
+    }
+
+    #[test]
+    fn drain_timeout_defaults_to_15_seconds() {
+        assert_eq!(parse_drain_timeout(None).unwrap(), Duration::from_secs(15));
+    }
+
+    #[test]
+    fn drain_timeout_parses_env_seconds() {
+        assert_eq!(
+            parse_drain_timeout(some_env("10")).unwrap(),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            parse_drain_timeout(some_env("0")).unwrap(),
+            Duration::from_secs(0)
+        );
+        assert_eq!(
+            parse_drain_timeout(some_env(" 60 ")).unwrap(),
+            Duration::from_secs(60)
+        );
+    }
+
+    #[test]
+    fn drain_timeout_invalid_env_refuses_startup() {
+        for value in ["abc", "-5", "61", "99999999999999999999999"] {
+            let error = parse_drain_timeout(some_env(value)).unwrap_err();
+            assert!(
+                error.to_string().contains("MERCURY_DRAIN_TIMEOUT_SECS"),
+                "{value}: {error}"
+            );
+        }
+    }
+
     #[test]
     fn chinese_help_preserves_command_syntax_and_protocol_names() {
         for (language, gateway, client, chat, session) in [
@@ -451,5 +839,43 @@ mod tests {
             assert!(chat::help(language).contains("replay_epoch"));
             assert!(admin::help(language).contains("session_id"));
         }
+    }
+
+    #[tokio::test]
+    async fn teardown_outcome_propagates_the_inner_error() {
+        let mut task = tokio::spawn(async { anyhow::bail!("inner boom") });
+        let joined = (&mut task).await;
+        let error = teardown_outcome(
+            Ok(joined),
+            Duration::from_secs(5),
+            &mut task,
+            "test teardown",
+            false,
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("inner boom"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn teardown_timeout_is_an_error_unless_impatient() {
+        let bound = Duration::from_millis(10);
+        let mut stuck = tokio::spawn(std::future::pending::<Result<()>>());
+        let timed_out = tokio::time::timeout(bound, &mut stuck).await;
+        let error = teardown_outcome(
+            timed_out,
+            bound,
+            &mut stuck,
+            "test teardown",
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("did not finish within"),
+            "{error}"
+        );
+
+        let mut stuck = tokio::spawn(std::future::pending::<Result<()>>());
+        let timed_out = tokio::time::timeout(bound, &mut stuck).await;
+        teardown_outcome(timed_out, bound, &mut stuck, "test teardown", true).unwrap();
     }
 }

@@ -5587,6 +5587,7 @@ dependencies = [
  "mercury-engine",
  "mercury-native-speech",
  "mercury-warlock-tools",
+ "mutants",
  "process-wrap",
  "rcgen",
  "regex",
@@ -5687,6 +5688,7 @@ version = "0.3.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "cap-primitives",
  "cap-std",
  "chrono",
  "flate2",

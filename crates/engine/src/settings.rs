@@ -180,7 +180,7 @@ pub struct McpServerSettings {
 /// Which of a server's tools the agent may use, by the server's own tool names. Entries are exact
 /// names or `*`/`?` patterns. `include` keeps only matching tools (an empty list keeps none) and
 /// wins over `exclude`, which drops matching tools.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct McpToolFilter {
     // Keep explicit clears visible when config.set checks the round trip.
@@ -197,7 +197,7 @@ impl McpToolFilter {
         }
     }
 
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         let entries: Vec<&String> = self.include.iter().flatten().chain(&self.exclude).collect();
         ensure!(entries.len() <= 256, "An MCP tool filter can hold at most 256 names");
         ensure!(
@@ -388,6 +388,17 @@ impl ProfileSettings {
         })
     }
 
+    /// Set one MCP server's tool filter against the settings re-read inside
+    /// the settings lock, so sibling edits made concurrently are never
+    /// overwritten by a load taken outside the lock.
+    pub fn set_mcp_server_tools(root: &Path, url: &str, tools: McpToolFilter) -> Result<Self> {
+        Self::update_locked(root, |previous| {
+            let mut next = previous.clone();
+            next.mcp_server_settings.entry(url.to_owned()).or_default().tools = tools;
+            Ok(next)
+        })
+    }
+
     /// Retain the saved choice while invalidating deliveries admitted under a removed activation.
     pub fn invalidate_plugin_memory(root: &Path, plugin_id: &str) -> Result<Self> {
         Self::update_locked(root, |previous| {
@@ -448,7 +459,7 @@ impl ProfileSettings {
             && self.warlock.as_ref().is_some_and(|warlock| warlock.enabled)
     }
 
-    pub(crate) fn connect_profile_mcp(&self) -> bool {
+    pub fn connect_profile_mcp(&self) -> bool {
         self.mcp_tools && (!self.external_memory_connector
             || (self.memory_provider == MemoryProvider::External && self.memory_tool))
     }
