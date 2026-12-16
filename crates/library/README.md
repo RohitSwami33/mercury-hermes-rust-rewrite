@@ -149,6 +149,17 @@ decodes `\0json:` content and JSON tool calls, and combines compression ancestry
 and its preferred continuation without merging explicitly marked branches,
 delegates or resets. It deduplicates copied display/message identities.
 
+The history picker shows each conversation once. Search matches the titles and
+IDs of its own compression segments. An imported chat keeps the source start
+time and latest activity when dated. The archive records the import time
+separately. A worker's later messages cannot move its parent up the list.
+
+Preview, search and import use the original `created_source` when available,
+even when a worker was relabelled as a chat. An explicit `_chat_adopted`
+marker lets the adopted segment continue a chat. Its new workers remain
+separate. Older databases keep using the recorded source and fork markers.
+A direct archive read of a worker can follow its own compressed history.
+
 The visible transcript excludes model-only rows, including older rows whose
 display metadata was encoded twice. Imported messages with a source timestamp
 keep their original send time in the native transcript.

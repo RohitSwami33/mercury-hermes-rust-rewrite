@@ -20,7 +20,7 @@ const VISIBLE_SESSIONS: usize = 150;
 #[derive(Clone)]
 pub(crate) struct LoadedSource {
     history: Arc<Mutex<UpstreamHistory>>,
-    sessions: Vec<UpstreamSession>,
+    conversations: Vec<Vec<UpstreamSession>>,
     path: PathBuf,
 }
 
@@ -157,12 +157,12 @@ impl ImportPanel {
                     self.error = Some(tr("Open a history file first.").into());
                     return (Task::none(), None);
                 };
-                if !source.sessions.iter().any(|session| session.id == id) {
+                let Some(tip) = selected_tip(&source.conversations, &id) else {
                     self.error = Some(tr("Choose a conversation from the loaded history.").into());
                     return (Task::none(), None);
-                }
+                };
                 let history = Arc::clone(&source.history);
-                self.importing = Some(id.clone());
+                self.importing = Some(tip.id.clone());
                 self.working = Some(tr("Copying the selected conversation…"));
                 self.error = None;
                 self.result = None;
@@ -308,17 +308,13 @@ impl ImportPanel {
             content = content.push(container(result).padding([10, 0]).width(Length::Fill));
         }
         if let Some(source) = &self.source {
-            let matches: Vec<_> = source
-                .sessions
-                .iter()
-                .filter(|session| matches_search(session, &self.query))
-                .collect();
+            let matches = matching_tips(&source.conversations, &self.query);
             let mut list = column![
                 text(tr("Sessions")).size(14).font(semibold()),
                 text(crate::tr_format!(
                     "{} matching conversations · {} total", "匹配 {} 条对话，共 {} 条", "符合 {} 條對話，共 {} 條",
                     matches.len(),
-                    source.sessions.len()
+                    source.conversations.len()
                 ))
                 .size(12)
                 .style(muted),
@@ -425,13 +421,13 @@ fn muted(theme: &Theme) -> iced::widget::text::Style {
 fn load_source(path: &Path) -> Result<LoadedSource, String> {
     let history = UpstreamHistory::open(path)
         .map_err(|error| crate::tr_format!("Could not read this history file: {error:#}", "无法读取此历史记录文件：{error:#}", "無法讀取此歷史記錄檔案：{error:#}"))?;
-    let sessions = history
-        .sessions()
+    let conversations = history
+        .conversations()
         .map_err(|error| crate::tr_format!("Could not list this history: {error:#}", "无法列出此历史记录：{error:#}", "無法列出此歷史記錄：{error:#}"))?;
     let path = history.database().to_owned();
     Ok(LoadedSource {
         history: Arc::new(Mutex::new(history)),
-        sessions,
+        conversations,
         path,
     })
 }
@@ -456,22 +452,50 @@ fn short_label(value: &str, limit: usize) -> String {
     }
 }
 
-fn matches_search(session: &UpstreamSession, query: &str) -> bool {
+fn selected_tip<'a>(chats: &'a [Vec<UpstreamSession>], id: &str) -> Option<&'a UpstreamSession> {
+    chats.iter().filter_map(|chat| chat.last()).find(|tip| tip.id == id)
+}
+
+fn matching_tips<'a>(chats: &'a [Vec<UpstreamSession>], query: &str) -> Vec<&'a UpstreamSession> {
     let query = query.trim().to_lowercase();
-    query.is_empty()
-        || [
+    chats.iter().filter(|chat| query.is_empty() || chat.iter().any(|session| {
+        [
             session.title.as_str(),
             session.id.as_str(),
             session.source.as_str(),
             session.model.as_deref().unwrap_or(""),
-        ]
-        .iter()
-        .any(|field| field.to_lowercase().contains(&query))
+        ].iter().any(|field| field.to_lowercase().contains(&query))
+    })).filter_map(|chat| chat.last()).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_matches_earlier_segments_but_only_offers_the_selected_tip() {
+        let segment = |id: &str, title: &str| -> UpstreamSession {
+            serde_json::from_value(serde_json::json!({
+                "id":id, "title":title, "source":"cli", "model":"fixture",
+                "started_at":1.0, "last_activity_at":2.0, "message_count":1,
+                "archived":false, "hidden":false, "raw":{}
+            })).unwrap()
+        };
+        let chats = vec![
+            vec![segment("root", "Launch plans"), segment("tip", "Final plan")],
+            vec![segment("other", "Another chat")],
+        ];
+        for query in ["root", "  LAUNCH  ", "tip", "Final", "plan"] {
+            let matches = matching_tips(&chats, query);
+            assert_eq!(matches.len(), 1);
+            assert_eq!(matches[0].id, "tip");
+        }
+        assert_eq!(matching_tips(&chats, "").len(), 2);
+        assert!(matching_tips(&chats, "worker").is_empty());
+        assert_eq!(selected_tip(&chats, "tip").unwrap().title, "Final plan");
+        assert!(selected_tip(&chats, "root").is_none());
+        assert!(selected_tip(&chats, "worker").is_none());
+    }
 
     #[test]
     fn opening_panel_does_not_select_or_load_any_source() {
