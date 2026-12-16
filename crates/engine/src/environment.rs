@@ -107,17 +107,18 @@ fn app_owned(key: &str) -> bool {
 }
 
 /// The environment a plugin process (a stdio MCP server or the Python plugin host) starts with:
-/// the `parent` variables it inherits, then the plugin's `configured` ones. The app's provider key
-/// reaches neither kind, and a stdio MCP server gets none of the user's shell secrets.
+/// the `parent` variables it inherits, then the plugin's `configured` ones. A stdio MCP server gets
+/// none of the user's shell secrets, and no plugin process receives an app-owned name, whether the
+/// app's environment or the plugin's own configuration supplies it.
 pub(crate) fn plugin_process(
     parent: impl IntoIterator<Item = (OsString, OsString)>, configured: &[(String, String)], inherit: Inherit,
 ) -> Vec<(OsString, OsString)> {
-    let mut env: Vec<_> = parent.into_iter().filter(|(key, _)| match inherit {
+    let inherited = parent.into_iter().filter(|(key, _)| match inherit {
         Inherit::Listed => key.to_str().is_some_and(plugin_inherits),
-        Inherit::Plugin => !key.to_str().is_some_and(app_owned),
-    }).collect();
-    env.extend(configured.iter().map(|(key, value)| (key.into(), value.into())));
-    env
+        Inherit::Plugin => true,
+    });
+    let configured = configured.iter().map(|(key, value)| (key.into(), value.into()));
+    inherited.chain(configured).filter(|(key, _)| !key.to_str().is_some_and(app_owned)).collect()
 }
 
 #[cfg(test)]
@@ -184,6 +185,29 @@ mod tests {
         assert_eq!(value("LANG"), Some("en_US.UTF-8"), "the plugin's own value is applied last");
         for secret in ["MERCURY_API_KEY", legacy("MERCURY_API_KEY").unwrap(), "GITHUB_TOKEN", "MY_XDG_SECRET", "MERCURY_CLIPROXYAPI_SETTINGS"] {
             assert_eq!(value(secret), None, "{secret}");
+        }
+    }
+
+    #[test]
+    fn no_plugin_process_receives_an_app_owned_name_from_the_app_or_its_own_configuration() {
+        let reserved: Vec<&str> = ["MERCURY_API_KEY", crate::cliproxyapi::SETTINGS_ENV].into_iter()
+            .flat_map(|name| [name, legacy(name).unwrap()]).collect();
+        for inherit in [Inherit::Listed, Inherit::Plugin] {
+            for name in &reserved {
+                for spelling in [name.to_string(), name.to_ascii_lowercase()] {
+                    let parent = [(OsString::from(&spelling), OsString::from("from the app"))];
+                    let configured = [(spelling.clone(), "configured".to_owned()), ("PLUGIN_SETTING".to_owned(), "kept".to_owned())];
+                    let env = plugin_process(parent, &configured, inherit);
+                    let values: Vec<_> = env.iter().filter(|(key, _)| *key == spelling.as_str()).map(|(_, value)| value.to_str().unwrap()).collect();
+                    // Another case names the same variable only on Windows; elsewhere it is the plugin's own.
+                    if spelling == *name || cfg!(windows) {
+                        assert!(values.is_empty(), "{spelling}: {values:?}");
+                    } else {
+                        assert_eq!(values.last(), Some(&"configured"), "{spelling}");
+                    }
+                    assert!(env.contains(&("PLUGIN_SETTING".into(), "kept".into())), "{spelling}");
+                }
+            }
         }
     }
 
