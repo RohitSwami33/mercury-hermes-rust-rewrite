@@ -1540,6 +1540,7 @@
   ["Prompt", "提示词", "提示詞"],
   ["Prompt cache hit rate (not reported by this provider)", "提示词缓存命中率（此提供商未报告）", "提示詞快取命中率（此供應商未報告）"],
   ["Prompt cache lifetime", "提示词缓存时长", "提示詞快取時間"],
+  ["Protected locations could not be checked, so this file is blocked.", "无法检查受保护的位置，因此已阻止此文件。", "無法檢查受保護的位置，因此已封鎖此檔案。"],
   ["Protocol", "协议", "通訊協定"],
   ["Provider", "提供商", "供應商"],
   ["Provider applied to the remote gateway", "已将提供商应用到远程网关", "已將供應商套用到遠端閘道"],

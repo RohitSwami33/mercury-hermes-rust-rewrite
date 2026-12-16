@@ -656,7 +656,7 @@ pub fn load(library: &Library, live: Option<(SessionSummary, History)>) -> Resul
 /// The local file an artifact names, once the path policy allows reading or opening it. Every
 /// read and open of a model-named file goes through here.
 pub fn readable_path(artifact: &Artifact) -> Result<PathBuf, String> {
-    policy::check(&artifact.value, &artifact.base_dir, &policy::Homes::current())
+    policy::check(&artifact.value, &artifact.base_dir, &policy::Homes::current()?)
 }
 
 #[cfg(test)]

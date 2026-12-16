@@ -49,6 +49,21 @@ fn an_ordinary_file_in_the_chat_folder_or_elsewhere_is_allowed() {
 }
 
 #[test]
+fn profiles_that_cannot_be_listed_block_every_file_and_a_home_without_profiles_does_not() {
+    let fixture = Fixture::new();
+    let report = fixture.file("native/sessions/chat/workspace/report.md");
+    assert_eq!(fixture.check("./report.md").unwrap(), report, "a home without a profiles folder has no profiles");
+    for home in ["native", "stock"] {
+        // A regular file where the folder belongs cannot be listed on any platform.
+        let profiles = fixture.file(&format!("{home}/profiles"));
+        assert_eq!(fixture.check("./report.md").unwrap_err(), UNCHECKED, "{home}");
+        fs::remove_file(&profiles).unwrap();
+        fs::create_dir(&profiles).unwrap();
+        assert_eq!(fixture.check("./report.md").unwrap(), report, "{home}: an empty profiles folder");
+    }
+}
+
+#[test]
 fn a_folder_and_a_missing_file_are_refused() {
     let fixture = Fixture::new();
     fs::create_dir_all(fixture.workspace().join("out")).unwrap();
@@ -203,14 +218,14 @@ fn a_drive_path_off_windows_names_another_machine() {
 #[test]
 fn system_folders_are_refused_unless_they_are_the_home() {
     let homes = |home: &str| Homes { users: vec![PathBuf::from(home)], stock: vec![], native: vec![] };
-    let elsewhere = homes("/nonexistent/fixture-home").refused();
+    let elsewhere = homes("/nonexistent/fixture-home").refused().unwrap();
     for path in ["/etc/passwd", "/proc/self/environ", "/var/log/syslog", "/root/notes.txt"] {
         assert_eq!(refuse(Path::new(path), &elsewhere).unwrap_err(), SYSTEM_FILE, "{path}");
     }
     assert!(refuse(Path::new("/var/tmp/notes.txt"), &elsewhere).is_ok());
     assert!(refuse(Path::new("/etcetera/notes.txt"), &elsewhere).is_ok());
     // A desktop run as root still opens its own files, but not its credentials.
-    let root = homes("/root").refused();
+    let root = homes("/root").refused().unwrap();
     assert!(refuse(Path::new("/root/notes.txt"), &root).is_ok());
     assert_eq!(refuse(Path::new("/root/.docker/config.json"), &root).unwrap_err(), HOME_FOLDER);
 }

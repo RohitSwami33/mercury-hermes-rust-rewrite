@@ -269,6 +269,29 @@ fn a_sensitive_file_is_neither_opened_decoded_nor_downloaded_but_an_ordinary_one
 }
 
 #[test]
+fn an_unresolved_data_root_blocks_open_thumbnails_download_and_preview_alike() {
+    // The data root comes from the process environment, and an empty one cannot be resolved.
+    if !crate::interaction_tests::in_profile_with(&[("MERCURY_DATA_DIR", "")]) {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let ordinary = directory.path().join("render.png");
+    std::fs::write(&ordinary, b"fixture").unwrap();
+    let file = item(Kind::File, ordinary.to_str().unwrap());
+    let index = model::Index { artifacts: vec![file.clone()], ..Default::default() };
+    let mut library = Artifacts { index: Some(index.into()), ..Default::default() };
+    let unchecked = "Protected locations could not be checked, so this file is blocked.";
+
+    match update(&mut library, Msg::OpenItem(file.id.clone())).1 {
+        Some(Effect::Notice(text, true)) => assert_eq!(text, format!("Open failed: {unchecked}")),
+        _ => panic!("no file opens while the protected locations are unknown"),
+    }
+    assert_eq!(image_bytes(&item(Kind::Image, ordinary.to_str().unwrap())).unwrap_err(), unchecked);
+    assert_eq!(save_with(&file, |_, _| panic!("no save dialog for a blocked file")).unwrap_err(), unchecked);
+    assert_eq!(super::super::preview(&file).err().unwrap(), unchecked);
+}
+
+#[test]
 fn cancelling_a_local_image_download_preserves_the_source() {
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("image.png");

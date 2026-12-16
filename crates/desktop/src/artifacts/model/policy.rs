@@ -7,7 +7,7 @@
 use crate::i18n::tr;
 use std::{
     borrow::Cow,
-    fs,
+    fs, io,
     path::{Component, Path, PathBuf},
 };
 use url::Url;
@@ -45,6 +45,12 @@ const NATIVE_STORES: [&str; 12] = [
 const STORE: &str = "Credential stores are blocked.";
 const HOME_FOLDER: &str = "Credential and configuration folders are blocked.";
 const SYSTEM_FILE: &str = "System files are blocked.";
+/// The answer for every file while the protected locations are unknown.
+const UNCHECKED: &str = "Protected locations could not be checked, so this file is blocked.";
+
+fn unchecked<E>(_: E) -> String {
+    tr(UNCHECKED).to_owned()
+}
 
 /// The homes whose credentials the rules cover.
 pub(super) struct Homes {
@@ -57,31 +63,39 @@ pub(super) struct Homes {
 }
 
 impl Homes {
-    pub(super) fn current() -> Self {
+    /// The homes on this machine. A home folder or a data root that cannot be found is a failure,
+    /// not an empty list: without them the stores to protect are unknown, so no file is allowed.
+    pub(super) fn current() -> Result<Self, String> {
         let mut users: Vec<PathBuf> = directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_owned()).into_iter()
             .chain(std::env::var_os("HOME").map(PathBuf::from))
             .collect();
         users.dedup();
-        Self {
+        if users.is_empty() {
+            return Err(unchecked(()));
+        }
+        // The data root, and the earlier one while it still waits to be migrated.
+        let (root, earlier) = mercury_engine::native_root::resolve().map_err(unchecked)?;
+        Ok(Self {
             users,
             stock: mercury_engine::accounts::upstream_home().into_iter().collect(),
-            // The data root, and the earlier one while it still waits to be migrated.
-            native: mercury_engine::native_root::resolve().map(|(root, earlier)| [Some(root), earlier]).into_iter().flatten().flatten().collect(),
-        }
+            native: std::iter::once(root).chain(earlier).collect(),
+        })
     }
 
     /// Every refused location, under its given and its resolved spelling, with its reason. Resolving
-    /// each store catches one linked elsewhere, as the stock desktop does.
-    fn refused(&self) -> Vec<(String, &'static str)> {
+    /// each store catches one linked elsewhere, as the stock desktop does. Fails when a home's
+    /// profiles cannot be listed, because their stores would go unprotected.
+    fn refused(&self) -> io::Result<Vec<(String, &'static str)>> {
         let mut refused = vec![];
         let mut add = |path: &Path, reason| refused.extend(spellings(path).into_iter().map(|key| (key, reason)));
-        for (roots, stores) in [(&self.stock, &STOCK_STORES[..]), (&self.native, &NATIVE_STORES[..])] {
-            for home in with_profiles(roots) {
+        let stock = with_profiles(&self.stock)?;
+        for (homes, stores) in [(&stock, &STOCK_STORES[..]), (&with_profiles(&self.native)?, &NATIVE_STORES[..])] {
+            for home in homes {
                 stores.iter().for_each(|store| add(&home.join(store), STORE));
             }
         }
         // A stock profile may give its tools `<home>/home` as their home folder.
-        let users: Vec<PathBuf> = self.users.iter().cloned().chain(with_profiles(&self.stock).into_iter().map(|home| home.join("home"))).collect();
+        let users: Vec<PathBuf> = self.users.iter().cloned().chain(stock.iter().map(|home| home.join("home"))).collect();
         for home in &users {
             for folder in HOME_FOLDERS.iter().chain(mercury_engine::references::SENSITIVE) {
                 add(&home.join(folder), HOME_FOLDER);
@@ -91,20 +105,29 @@ impl Homes {
         for prefix in SYSTEM {
             refused.extend(spellings(Path::new(prefix)).into_iter().filter(|key| !homes.contains(key)).map(|key| (key, SYSTEM_FILE)));
         }
-        refused
+        Ok(refused)
     }
 }
 
-fn with_profiles(roots: &[PathBuf]) -> Vec<PathBuf> {
+/// Each root with every entry of its `profiles` folder. A root without that folder has no
+/// profiles; one whose profiles cannot be listed is an error. An entry that is not a folder holds
+/// no stores, so it is listed without being examined.
+fn with_profiles(roots: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
     let mut homes = roots.to_vec();
     for root in roots {
-        let Ok(entries) = fs::read_dir(root.join("profiles")) else { continue };
-        homes.extend(entries.flatten().map(|entry| entry.path()).filter(|path| path.is_dir()));
+        let entries = match fs::read_dir(root.join("profiles")) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            homes.push(entry?.path());
+        }
     }
-    homes
+    Ok(homes)
 }
 
-/// The path as written and, when it exists, as resolved.
+/// The path as written and, when it can be resolved, as resolved. The written spelling is always kept.
 fn spellings(path: &Path) -> Vec<String> {
     let mut keys = vec![key(path)];
     if let Ok(real) = fs::canonicalize(path) && !keys.contains(&key(&real)) {
@@ -229,7 +252,7 @@ fn lexical(path: &Path) -> PathBuf {
 /// path as written and again once links and `..` are resolved.
 pub(super) fn check(value: &str, base_dir: &Path, homes: &Homes) -> Result<PathBuf, String> {
     let path = requested(value, base_dir, homes.users.first().map(PathBuf::as_path))?;
-    let refused = homes.refused();
+    let refused = homes.refused().map_err(unchecked)?;
     refuse(&lexical(&path), &refused)?;
     let real = fs::canonicalize(&path).map_err(|_| tr("The file does not exist. It may have been deleted or moved, or it lives on another machine.").to_owned())?;
     let real = match real.to_str() {
