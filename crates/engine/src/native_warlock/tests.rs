@@ -438,7 +438,7 @@ async fn stdio_binding_exposes_full_catalog_and_uses_its_status() {
     assert_eq!(sidecar.tool_specs().count(), 67);
     let (ok, status) = fixture.call(&sidecar, "warlock_status", "{}").await;
     assert!(ok, "{status}");
-    assert_eq!(status["versions"]["lexicon"], "0.5.2");
+    assert_eq!(status["versions"]["lexicon"], "0.5.3");
     let (ok, help) = fixture
         .call(&sidecar, "warlock_help", r#"{"topic":"tools"}"#)
         .await;

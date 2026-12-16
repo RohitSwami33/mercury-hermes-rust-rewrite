@@ -40,7 +40,7 @@ The [rename rollout](../../docs/mercury-rename-plan.md) started with a naming-on
 
 The source rules protect the foundation, restrict stock adapter imports and resolved calls into profile ownership and assembly code, and check cycles between declared areas. The owner rule also applies to calls through fully qualified Rust paths. Runtime lifecycle and persistence are covered by [behavioral tests](../../docs/verification.md). Each stock provider remains independent of other concrete providers through the Cargo check.
 
-Standards and the build tests use the same [Warlock v0.5.2 installer](../../scripts/fetch-warlock.sh). It verifies the platform ZIP before unpacking it. Keep `bin/` and `adapters/` together. With an existing release, put its `bin/` on `PATH` and export `LEXICON_ADAPTERS` pointing to its absolute `adapters/` path.
+Standards and the build tests use the same [Warlock v0.5.3 installer](../../scripts/fetch-warlock.sh). It verifies the platform ZIP before unpacking it. Keep `bin/` and `adapters/` together. With an existing release, put its `bin/` on `PATH` and export `LEXICON_ADAPTERS` pointing to its absolute `adapters/` path.
 
 For a fresh installation, run these commands in Bash from the repository root.
 

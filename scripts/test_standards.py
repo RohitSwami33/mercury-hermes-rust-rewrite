@@ -176,6 +176,35 @@ class RustLayers(unittest.TestCase):
             check_scan_regressions("pitlord", repo, after, base, before, deadline)
 
     @unittest.skipUnless(os.environ.get("LEXICON_ADAPTERS"), "needs pinned Rust graph tools")
+    def test_knot_ratchet_accepts_partial_repair_and_rejects_new_cyclic_imports(self):
+        deadline = time.monotonic() + 60
+
+        def graph(repo, edges):
+            src = repo / "crates/engine/src"
+            src.mkdir(parents=True)
+            (src.parent / "Cargo.toml").write_text('[package]\nname = "engine"\nversion = "0.1.0"\nedition = "2024"\n')
+            (src / "lib.rs").write_text("".join(f"pub mod {m};\n" for m in "abcd"))
+            for module in "abcd":
+                (src / module).mkdir()
+                targets = [dst for origin, dst in edges.split() if origin == module]
+                imports = "".join(f"use crate::{dst}::Marker as {dst.upper()}Marker;\n" for dst in targets)
+                uses = "".join(f"    let _ = {dst.upper()}Marker;\n" for dst in targets)
+                (src / module / "mod.rs").write_text(imports + "pub struct Marker;\npub fn run() {\n" + uses + "}\n")
+            return repo, build_snapshot(repo, "lexicon", "arcana", Path(os.environ["LEXICON_ADAPTERS"]), deadline)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            original = graph(root / "original", "ab bc ca cd da")
+            smaller = graph(root / "smaller", "ab bc ca da")
+            denser = graph(root / "denser", "ab bc ca cd da ac")
+            check_scan_regressions("pitlord", *original, *smaller, deadline)
+            for before, after, edge in [(smaller, original, "c/mod.rs -> crates/engine/src/d/mod.rs"),
+                                        (original, denser, "a/mod.rs -> crates/engine/src/c/mod.rs")]:
+                with redirect_stdout(io.StringIO()) as output, self.assertRaisesRegex(RuntimeError, "exited with 1$"):
+                    check_scan_regressions("pitlord", *before, *after, deadline)
+                self.assertIn(edge, output.getvalue())
+
+    @unittest.skipUnless(os.environ.get("LEXICON_ADAPTERS"), "needs pinned Rust graph tools")
     def test_complexity_ceiling_only_moves_down(self):
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory)

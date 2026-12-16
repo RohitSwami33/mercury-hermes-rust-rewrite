@@ -167,7 +167,7 @@ def check_ceilings(repo: Path, base: Path) -> None:
 def check_scan_regressions(pitlord: str, base: Path, before: Path, repo: Path, after: Path, deadline: float) -> None:
     with tempfile.TemporaryDirectory() as directory:
         scan = [pitlord, "scan", "--path-prefix", "crates", "--ratchet", str(Path(directory) / "scan.json"),
-                "--analyzers", "boundary-bypass,dependency-depth,hub-bottleneck,dependency-pressure"]
+                "--analyzers", "boundary-bypass,dependency-depth,hub-bottleneck,dependency-pressure,dependency-knots"]
         run([*scan, "--repo", str(base), "--snapshot", str(before), "--ratchet-seed"], base, deadline)
         print(run([*scan, "--repo", str(repo), "--snapshot", str(after)], repo, deadline), end="")
 
