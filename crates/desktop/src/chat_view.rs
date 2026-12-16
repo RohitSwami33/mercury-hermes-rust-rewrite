@@ -3,7 +3,6 @@ use super::*;
 use serde_json::{Value, json};
 
 pub(super) mod approval_mode;
-pub(super) mod goal;
 pub(super) mod listing;
 pub(super) mod machines;
 #[cfg(test)]
@@ -60,7 +59,7 @@ fn has_workspace(path: &str) -> bool {
 pub(super) struct View {
     pub(super) connection: Option<Arc<remote::Connection>>,
     approval: approval_mode::State,
-    pub(super) goal: goal::State,
+    pub(super) goal: approval_mode::goal::State,
     listing_revision: u64,
     sid: Option<String>,
     pub detach: Option<CancellationToken>,
@@ -1756,7 +1755,7 @@ mod kept_row_tests {
     }
 }
 
-use goal::{Action, Op, Reply, Request, now_ms, should_reread};
+use approval_mode::goal::{Action, Op, Reply, Request, now_ms, should_reread};
 
 /// The app plus a pooled connection for the goal fixtures: they must not name the app type
 /// themselves, or the architecture scan counts this module as another dependent of the root hub.

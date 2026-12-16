@@ -1188,7 +1188,7 @@ impl Mercury {
     /// The selected chat's standing goal: its state and progress, and a dismiss affordance only
     /// while a fresh snapshot says it is idle. The decision is `chat_view::goal`'s; this draws it.
     fn goal_row(&self) -> Option<Element<'_, Message>> {
-        use crate::chat_view::goal::{self, Status};
+        use crate::chat_view::approval_mode::goal::{self, Status};
         let now = goal::now_ms();
         let snapshot = self.chat.goal.current(self.chat.session_id(), self.run_id)?;
         let goal = snapshot.goal.as_ref()?;

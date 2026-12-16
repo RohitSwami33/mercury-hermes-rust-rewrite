@@ -459,7 +459,7 @@ enum Message {
     GatewayListing(chat_view::listing::Event),
     MachineChats(chat_view::machines::Event),
     ApprovalResult(chat_view::approval_mode::Reply),
-    Goal(chat_view::goal::Action),
+    Goal(chat_view::approval_mode::goal::Action),
     Approve(String, u64, bool), Gateway(u64, remote::Update), GatewayPolicy(remote::Route, bool), GatewayOffline(std::sync::Weak<remote::Connection>), Teams(teams::Action),
     NewChat, SelectChat(String), Search(String), Navigate(Screen), GatewayScope(Option<String>), GatewayQueue(String, String, chat_view::QueueAction),
     ChoosePortal(bool), BaseUrl(String), Model(String), ApiKey(String), SaveProvider,
@@ -776,7 +776,7 @@ impl Mercury {
         let system_theme=if self.appearance.preferences.mode==appearance::Mode::System && appearance::kde_session() {iced::time::every(std::time::Duration::from_secs(5)).map(|_|Message::SystemThemePoll)}else{Subscription::none()};
         let preview=if self.screen==Screen::Artifacts && self.artifacts.html_preview().is_some() {iced::time::every(std::time::Duration::from_millis(500)).map(|_|Message::WebviewTick)}else{Subscription::none()};
         // Keep an idle goal's age current, so its dismissal appears while the window sits open.
-        let goal=if self.chat.goal.has_goal() {iced::time::every(std::time::Duration::from_secs(60)).map(|_|Message::Goal(chat_view::goal::Action::Tick))}else{Subscription::none()};
+        let goal=if self.chat.goal.has_goal() {iced::time::every(std::time::Duration::from_secs(60)).map(|_|Message::Goal(chat_view::approval_mode::goal::Action::Tick))}else{Subscription::none()};
         // The main window's id, for the native preview webview (window::latest can run before it opens).
         let window=iced::window::open_events().map(|id|Message::WindowId(Some(id)));
         let window = if window_frame::INTEGRATED { Subscription::batch([window, window_frame::subscription()]) } else { window };
