@@ -470,7 +470,13 @@ impl PluginRuntime {
         }).buffered(4).collect().await
     }
 
-    pub(crate) fn callback_context(&self, id: &str, workspace: &Path, platform: &str) -> Arc<Value> {
+    pub(crate) fn callback_context(&self, id: &str, workspace: &Path, scope: &str) -> Arc<Value> {
+        let platform = match scope {
+            "child" => "delegate",
+            "scheduled" => "cron",
+            _ if scope.starts_with("channel") => "channel",
+            _ => "local",
+        };
         Arc::new(serde_json::json!({
             "session_id": id, "session_key": local_session_key(&self.name, id),
             "cwd": workspace, "platform": platform,
@@ -740,6 +746,21 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
     use tokio::time::timeout;
+
+    #[test]
+    fn callback_platform_tracks_the_turn_scope_without_changing_the_chat() {
+        let home = tempdir().unwrap();
+        let runtime = PluginRuntime::new(home.path().to_owned(), None);
+        for (scope, expected) in [
+            ("native", "local"), ("native-bot-chat", "local"), ("child", "delegate"),
+            ("scheduled", "cron"), ("channel", "channel"), ("channel-tools", "channel"),
+            ("channel-interactive", "channel"), ("channel-questions", "channel"),
+        ] {
+            let context = runtime.callback_context("chat", home.path(), scope);
+            assert_eq!(context["platform"], expected, "{scope}");
+            assert_eq!(context["session_key"], "agent:main:local:dm:chat");
+        }
+    }
 
     fn activation(id: &str) -> Arc<Activation> {
         Arc::new(Activation {

@@ -874,13 +874,7 @@ impl Session {
             let (_, conversation) = db::place(&self.directory);
             let session_id = conversation.strip_prefix("sessions/")
                 .map(str::to_owned).unwrap_or_else(|| self.opencode_session_id());
-            let platform = match scope {
-                "child" => "delegate",
-                "scheduled" => "cron",
-                _ if channel_policy.is_some() => "channel",
-                _ => "local",
-            };
-            let context = runtime.callback_context(&session_id, self.tools.workspace_root(), platform);
+            let context = runtime.callback_context(&session_id, self.tools.workspace_root(), scope);
             mcp.extend(live.into_iter().map(|server| server.with_plugin_context(&context)));
             for error in errors {
                 eprintln!("plugin server unavailable: {error}");

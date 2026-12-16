@@ -818,6 +818,12 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"finished":true}}'"#;
         assert_eq!(client.specs()[0]["function"]["name"],"mcp__echo");
         assert_eq!(client.call("mcp__echo",&json!({"value":"worked"})).await.unwrap()["content"][0]["text"],"worked");
         assert!(client.call("mcp__missing",&json!({})).await.is_err());
+
+        // A plugin removed after connection may no longer send notifications.
+        let home = tempfile::tempdir().unwrap();
+        client.admission = Some(PluginAdmission::new(home.path(), &Default::default()));
+        let result = client.notify(json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await;
+        assert!(result.unwrap_err().to_string().contains("no longer installed"));
     }
 
     #[tokio::test]

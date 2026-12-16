@@ -605,6 +605,23 @@ def register(ctx):
     assert_eq!(tool_payload(&run(&mut first, "status").await),
         json!({"mode":"on","write":"ok","writes":0}));
 
+    let (mut connections, errors) = runtime.tool_connections().await;
+    assert!(errors.is_empty(), "{errors:?}");
+    let connection = connections.remove(0);
+    assert!(!connection.is_embedded_tool("mcp_shout__protected"), "unbound worker");
+    let context = runtime.callback_context("first", first.workspace_root(), "native");
+    let mut bound = [connection.with_plugin_context(&context)];
+    assert!(bound[0].is_embedded_tool("mcp_shout__protected"));
+    assert!(!bound[0].is_embedded_tool("write_file"), "a hook does not own foreign tools");
+    let write = crate::history::ToolCall {
+        id: "failed-write".into(), name: "write_file".into(), arguments: "{}".into(),
+    };
+    for failure in [json!({"isError":true}), json!(r#"{"error":"fixture"}"#)] {
+        crate::plugin_hooks::after_tool_value(&mut bound, &write, failure).await;
+        assert_eq!(tool_payload(&run(&mut first, "status").await)["write"], "error");
+    }
+    drop(bound);
+
     let mut second = open("second");
     assert_eq!(toggle("second", second.workspace_root(), "status").await, "off");
     run(&mut second, "other.txt").await;
