@@ -29,7 +29,7 @@ use windows::{
             WIN32_FIND_DATAW,
         },
     },
-    core::{HRESULT, PCWSTR},
+    core::PCWSTR,
 };
 
 const MAX_ENTRIES: usize = 16_384;
@@ -312,7 +312,7 @@ fn enumerate(
         Err(error)
             if [ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND]
                 .iter()
-                .any(|missing| error.code() == HRESULT::from_win32(missing.0)) =>
+                .any(|missing| error.code() == missing.to_hresult()) =>
         {
             return Ok(());
         }
@@ -323,7 +323,7 @@ fn enumerate(
         // SAFETY: handle is live and entry remains writable.
         match unsafe { FindNextFileW(handle.0, &mut entry) } {
             Ok(()) => {}
-            Err(error) if error.code() == HRESULT::from_win32(ERROR_NO_MORE_FILES.0) => {
+            Err(error) if error.code() == ERROR_NO_MORE_FILES.to_hresult() => {
                 return Ok(());
             }
             Err(_) => return Err(Error::Failed),
