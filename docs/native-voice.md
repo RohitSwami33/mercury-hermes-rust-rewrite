@@ -10,6 +10,8 @@ Dictate, have a voice conversation, or turn on a wake phrase without a Python re
 
 Windows and Linux use Mercury's Rust recognizer for dictation and conversation input. It runs quantized Whisper base on the CPU, without taking graphics memory. macOS desktop uses the system's on-device speech recognizer. The gateway uses the Rust recognizer for eligible voice notes. None of these paths use the Python plugin host.
 
+While the Rust recorder is listening for dictation or a conversation, the composer shows a small level meter beside the microphone, so you can tell whether sound is reaching Mercury. During dictation it also shows the words heard so far. These words are temporary: they come from the same recording and the same local model, appear only once the model is installed, and are replaced by the transcript when you finish. A preview is never added to your draft or sent. Stopping, cancelling, changing chats or switching microphones clears it. Silence asks for no preview, one preview runs at a time at most every two seconds, and a recording longer than thirty seconds keeps its level meter and leaves the words to the final transcript.
+
 ## Get started
 
 1. Review **Settings → Voice** and use the microphone button in chat. On Windows and Linux, Mercury downloads about 77 MiB of model files on first use and verifies them before loading. Subsequent recognition works offline.

@@ -1061,6 +1061,18 @@ impl Mercury {
         ].spacing(10)).padding(14).width(Fill).style(move |_| panel(p.background, 8.0, Some(p.border))).into()
     }
 
+    /// The dictation row: what the recorder is doing, how loud its input is and the words
+    /// heard so far. The words are temporary until the recording's transcript arrives.
+    fn dictation_status(&self, p: Palette) -> Element<'_, Message> {
+        let heard: &str = if self.voice.transcript.is_empty() { &self.voice.preview } else { &self.voice.transcript };
+        let label = if self.voice.authorizing {tr("Waiting for microphone and speech permission…")} else if self.voice.finishing {tr("Finishing dictation…")} else if heard.is_empty() {tr("Listening…")} else {heard};
+        let mut status = row![icon("mic",12,p.accent)].spacing(6).align_y(Alignment::Center);
+        if let Some(step) = self.voice.level.filter(|_| self.voice.recording) {
+            status = status.push(container(iced::widget::progress_bar(0.0..=f32::from(voice::LEVEL_STEPS), f32::from(step)).girth(4)).width(36));
+        }
+        status.push(text(label).size(12).color(p.muted)).push(Space::new().width(Fill))
+            .push(button(text(tr("Cancel")).size(11)).on_press(Message::Voice(voice::Action::CancelRecord)).padding([3,6]).style(quiet_button)).into()
+    }
     pub(super) fn composer_view(&self) -> Element<'_, Message> {
         let p = palette(self.dark);
         let bindings = self.shortcuts.bindings();
@@ -1144,10 +1156,7 @@ impl Mercury {
             dock = dock.push(row![icon("pulse", 12, p.accent), text(state).size(12).color(p.muted), Space::new().width(Fill),
                 button(text(tr("End")).size(11)).on_press(Message::Voice(voice::Action::Conversation(false))).padding([3, 8]).style(quiet_button)].spacing(6).align_y(Alignment::Center));
         }
-        if dictation_busy {
-            let label=if self.voice.authorizing {tr("Waiting for microphone and speech permission…")} else if self.voice.finishing {tr("Finishing dictation…")} else if self.voice.transcript.is_empty() {tr("Listening…")} else {&self.voice.transcript};
-            dock=dock.push(row![icon("mic",12,p.accent),text(label).size(12).color(p.muted),Space::new().width(Fill),button(text(tr("Cancel")).size(11)).on_press(Message::Voice(voice::Action::CancelRecord)).padding([3,6]).style(quiet_button)].spacing(6).align_y(Alignment::Center));
-        }
+        if dictation_busy { dock=dock.push(self.dictation_status(p)); }
         if let Some(error)=&self.voice.error {dock=dock.push(text(error).size(11).color(p.muted));}
         if let Some(current) = &self.current {
             for entry in &self.chat.pending_queue {

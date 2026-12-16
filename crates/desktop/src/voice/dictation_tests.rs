@@ -209,3 +209,108 @@ fn failed_dictation_keeps_its_error_and_drops_the_deferred_read_aloud() {
         assert!(app.voice.error.is_none());
     });
 }
+
+#[test]
+fn a_preview_is_shown_while_capturing_and_only_the_transcript_reaches_the_draft() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        app.composer = iced::widget::text_editor::Content::with_text("typed draft");
+        app.composer.perform(iced::widget::text_editor::Action::Move(iced::widget::text_editor::Motion::DocumentEnd));
+        app.voice.recording = true;
+        let epoch = app.voice.epoch;
+        let _ = app.voice_update(Action::Signal(epoch, Signal::Level(5)));
+        let _ = app.voice_update(Action::Signal(epoch, Signal::Preview("dictated wor".into())));
+        assert_eq!(app.voice.level, Some(5));
+        assert_eq!(app.voice.preview, "dictated wor");
+        // Another recording's feedback never replaces this one's.
+        let _ = app.voice_update(Action::Signal(epoch.wrapping_sub(1), Signal::Level(1)));
+        let _ = app.voice_update(Action::Signal(epoch.wrapping_sub(1), Signal::Preview("stale".into())));
+        assert_eq!((app.voice.level, app.voice.preview.as_str()), (Some(5), "dictated wor"));
+        assert!(app.voice.transcript.is_empty());
+        assert_eq!(app.composer.text().trim_end(), "typed draft");
+
+        let _ = app.voice_update(Action::Signal(epoch, Signal::Transcript("dictated words".into(), true)));
+        assert_eq!(app.composer.text().trim_end(), "typed draft dictated words");
+        assert!(app.voice.preview.is_empty() && app.voice.level.is_none());
+        // A preview still in flight when the transcript landed changes nothing.
+        let _ = app.voice_update(Action::Signal(epoch, Signal::Preview("dictated wor".into())));
+        let _ = app.voice_update(Action::Signal(app.voice.epoch, Signal::Preview("late".into())));
+        assert!(app.voice.preview.is_empty());
+        assert_eq!(app.composer.text().trim_end(), "typed draft dictated words");
+    });
+}
+
+#[test]
+fn stopping_cancelling_or_leaving_clears_a_preview_and_keeps_the_typed_draft() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let preview = |app: &mut Mercury| {
+            app.composer = iced::widget::text_editor::Content::with_text("typed draft");
+            app.voice.recording = true;
+            let epoch = app.voice.epoch;
+            let _ = app.voice_update(Action::Signal(epoch, Signal::Level(3)));
+            let _ = app.voice_update(Action::Signal(epoch, Signal::Preview("temporary words".into())));
+            assert_eq!(app.voice.preview, "temporary words");
+            epoch
+        };
+        let cleared = |app: &Mercury| {
+            assert!(app.voice.preview.is_empty() && app.voice.level.is_none());
+            assert_eq!(app.composer.text().trim_end(), "typed draft");
+        };
+
+        // Finishing: the preview goes at once, and a late one is not shown or inserted.
+        let epoch = preview(&mut app);
+        let _ = app.voice_update(Action::StopRecord);
+        cleared(&app);
+        let _ = app.voice_update(Action::Signal(epoch, Signal::Preview("late words".into())));
+        let _ = app.voice_update(Action::Signal(epoch, Signal::Level(8)));
+        cleared(&app);
+        let _ = app.voice_update(Action::FinishTimeout(epoch));
+        cleared(&app);
+        assert!(!app.voice.finishing);
+
+        let epoch = preview(&mut app);
+        let _ = app.voice_update(Action::CancelRecord);
+        cleared(&app);
+        let _ = app.voice_update(Action::Signal(epoch, Signal::Preview("late words".into())));
+        cleared(&app);
+
+        // Changing chat or input device stops every voice activity the same way.
+        preview(&mut app);
+        app.voice.stop_all();
+        cleared(&app);
+
+        // Restarting begins without the last recording's words.
+        let epoch = preview(&mut app);
+        app.voice.cancel_input();
+        app.voice.recording = true;
+        assert_ne!(app.voice.epoch, epoch);
+        assert!(app.voice.preview.is_empty());
+    });
+}
+
+#[test]
+fn a_preview_never_sends_a_voice_turn_and_wake_listening_shows_none() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        app.voice.conversation = true;
+        app.voice.recording = true;
+        let epoch = app.voice.epoch;
+        let _ = app.voice_update(Action::Signal(epoch, Signal::Preview("send this".into())));
+        // The pause timer ends a turn only on recognized words, never on a preview.
+        let _ = app.voice_update(Action::Silence(epoch, app.voice.transcript_revision));
+        assert!(app.voice.recording && !app.running);
+        assert!(app.composer.text().trim().is_empty());
+        let _ = app.voice_update(Action::Signal(epoch, Signal::Transcript(String::new(), true)));
+        assert!(app.composer.text().trim().is_empty() && !app.running);
+        assert!(app.voice.preview.is_empty());
+
+        app.voice.conversation = false;
+        app.voice.recording = false;
+        app.voice.wake_listening = true;
+        let epoch = app.voice.epoch;
+        let _ = app.voice_update(Action::Signal(epoch, Signal::Level(6)));
+        let _ = app.voice_update(Action::Signal(epoch, Signal::Preview("hey".into())));
+        assert!(app.voice.preview.is_empty() && app.voice.level.is_none());
+    });
+}
