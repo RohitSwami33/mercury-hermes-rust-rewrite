@@ -403,7 +403,9 @@ async fn linked_quoted_media_and_native_poll_answers_use_the_original_actor_and_
     quoted["quote"] = json!("attachment");
     fixture.handoff("quoted", vec![quoted]);
     wait(|| fixture.trace("media").len() == 2 && fixture.trace("send").len() == 2).await;
-    assert!(model.requests()[1].to_string().contains("original caption"));
+    let quoting = model.requests()[1].to_string();
+    assert!(quoting.contains("original caption"));
+    assert!(!quoting.contains("unverified"), "Alice is on the allow-list");
     fixture.handoff("ask", vec![message("poll-intake", ALICE, ALICE, "clarify")]);
     wait(|| fixture.trace("send").len() == 3).await;
     let poll = fixture.trace("send")[2].clone();
