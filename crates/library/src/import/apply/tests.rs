@@ -380,6 +380,140 @@ fn importing_again_reuses_what_the_first_import_made() {
 }
 
 #[test]
+fn interrupted_attachment_copy_never_publishes_an_incomplete_chat() {
+    let fixture = profile();
+    let (_dir, library) = library();
+    let diagram = fixture.root.join("attachments/diagram.png");
+    let preview = preview_upstream_profile(&fixture.root).unwrap();
+    let source = UpstreamHistory::open(&fixture.root.join("state.db")).unwrap();
+    // Simulate the source changing after the second preview, during the copy.
+    for changed in [None, Some(b"PNG BYTES")] {
+        match changed {
+            None => fs::remove_file(&diagram).unwrap(),
+            Some(bytes) => fs::write(&diagram, bytes).unwrap(),
+        }
+        let result = library.import_upstream_with_attachments(
+            &source, "root", None, Some(&preview.attachment_digests), false,
+        );
+        let error = result.expect_err("a reviewed file must survive the copy");
+        assert!(format!("{error:#}").contains("diagram.png"));
+        assert!(library.sessions(None).unwrap().is_empty());
+    }
+    fs::write(diagram, b"png bytes").unwrap();
+    let report = library.import_upstream_profile(&fixture.root, &preview).unwrap();
+    assert!(report.conversations.iter().all(|chat| !chat.already_imported));
+    assert!(!report.pending.iter().any(|item| item.origin.ends_with("/diagram.png")));
+}
+
+#[test]
+fn interrupted_catalog_publication_recovers_one_copy_on_restart() {
+    let fixture = profile();
+    let (_dir, library) = library();
+    let root = library.root().to_owned();
+    let preview = preview_upstream_profile(&fixture.root).unwrap();
+    let db = db::open(&root).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER interrupt_import BEFORE INSERT ON records
+         WHEN NEW.document = 'catalog' AND NEW.kind = 'session' AND instr(NEW.body, 'Plan the launch')
+         BEGIN SELECT RAISE(ABORT, 'interrupted catalog publication'); END;
+         CREATE TRIGGER interrupt_cleanup BEFORE DELETE ON conversations
+         BEGIN SELECT RAISE(ABORT, 'interrupted cleanup'); END;"
+    ).unwrap();
+    let error = library.import_upstream_profile(&fixture.root, &preview).unwrap_err();
+    assert!(format!("{error:#}").contains("interrupted catalog publication"));
+    assert!(format!("{error:#}").contains("interrupted cleanup"));
+    db.execute_batch("DROP TRIGGER interrupt_import; DROP TRIGGER interrupt_cleanup").unwrap();
+    drop(db);
+    drop(library);
+
+    let recovered = Library::open(&root).unwrap();
+    let report = recovered.import_upstream_profile(&fixture.root, &preview).unwrap();
+    let chat = report.conversations.iter().find(|r| origin(r) == "root").unwrap();
+    let dir = chat.archive_path.parent().unwrap();
+    let (history, _) = mercury_engine::read_conversation(dir).unwrap();
+    let files: Vec<_> = history.turns.iter().flat_map(|t| &t.attachments).collect();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].data(dir).unwrap(), b"png bytes");
+    assert_eq!(fs::read(fixture.root.join("attachments/diagram.png")).unwrap(), b"png bytes");
+    let count = recovered.sessions(None).unwrap().len();
+    assert_eq!(count, 2);
+    assert_eq!(fs::read_dir(root.join("sessions")).unwrap().count(), count);
+    let rows: i64 = db::open(&root).unwrap()
+        .query_row("SELECT count(*) FROM conversations", [], |row| row.get(0)).unwrap();
+    assert_eq!(rows, count as i64);
+}
+
+#[test]
+fn interrupted_profile_staging_keeps_later_turns_and_one_paused_routine() {
+    let fixture = profile();
+    fs::write(fixture.root.join("cron/jobs.json"),
+        r#"{"jobs":[{"id":"daily","prompt":"Daily brief","schedule":"0 8 * * *"}]}"#,
+    ).unwrap();
+    let (_dir, library) = library();
+    let root = library.root().to_owned();
+    let preview = preview_upstream_profile(&fixture.root).unwrap();
+    // Stop after chat publication but before the profile files and routines are staged.
+    let blocker = root.join("SOUL.md");
+    fs::create_dir(&blocker).unwrap();
+    let error = library.import_upstream_profile(&fixture.root, &preview).unwrap_err();
+    assert!(format!("{error:#}").contains("SOUL.md"));
+    let chats = library.sessions(None).unwrap();
+    let chat = chats.iter().find(|c| c.title == "Plan the launch").unwrap();
+    let (writer, mut history) = mercury_engine::ConversationWriter::open(&chat.directory).unwrap();
+    history.turns.push(Turn {
+        prompt: "After import".into(), model: "test".into(), status: Status::Complete,
+        context: String::new(), entries: vec![], message_times: vec![], attachments: vec![],
+    });
+    writer.save(&history).unwrap();
+    drop(writer);
+    drop(library);
+
+    fs::remove_dir(blocker).unwrap();
+    let recovered = Library::open(&root).unwrap();
+    for _ in 0..2 {
+        let report = recovered.import_upstream_profile(&fixture.root, &preview).unwrap();
+        assert_eq!(report.conversations.len(), 2);
+        assert!(report.conversations.iter().all(|r| r.already_imported));
+        assert_eq!(report.routines.len(), 1);
+    }
+    let saved = mercury_engine::read_history(&chat.directory).unwrap();
+    assert_eq!(saved.turns.len(), history.turns.len());
+    assert_eq!(saved.turns.last().unwrap().prompt, "After import");
+    let jobs = mercury_engine::cron::Store::open_view(&root).unwrap().jobs().unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert!(jobs[0].import_review_pending() && !jobs[0].enabled && jobs[0].next_run_at.is_none());
+}
+
+#[test]
+fn cutover_archive_restores_the_chat_and_leaves_the_original_source_intact() {
+    let fixture = profile();
+    let snapshot = fs::read(fixture.root.join("state.db")).unwrap();
+    let preview = preview_upstream_profile(&fixture.root).unwrap();
+    let (dir, registry) = library();
+    let profile = registry.create_profile("cutover").unwrap();
+    let library = Library::open(&profile.path).unwrap();
+    let report = library.import_upstream_profile(&fixture.root, &preview).unwrap();
+    let chat = report.conversations.iter().find(|r| origin(r) == "root").unwrap();
+    let workspace = library.workspace_for_session(&chat.session.id).unwrap();
+    assert!(workspace.is_some());
+    fs::write(profile.path.join("mercury.db.notes"), b"cutover notes").unwrap();
+    let backup = dir.path().join("cutover.mercury-profile.tar.gz");
+    registry.export_profile("cutover", &backup).unwrap();
+
+    let target = Library::open(dir.path().join("restored")).unwrap();
+    let name = target.import_profile(&backup).unwrap();
+    let restored = Library::open(target.profile_path(&name).unwrap()).unwrap();
+    assert_eq!(fs::read(restored.root().join("mercury.db.notes")).unwrap(), b"cutover notes");
+    assert_eq!(restored.workspace_for_session(&chat.session.id).unwrap(), workspace);
+    let directory = restored.session_dir(&chat.session.id).unwrap();
+    let history = mercury_engine::read_history(&directory).unwrap();
+    let attachment = history.turns.iter().flat_map(|turn| &turn.attachments).next().unwrap();
+    assert_eq!(attachment.data(&directory).unwrap(), b"png bytes");
+    assert_eq!(preview_upstream_profile(&fixture.root).unwrap(), preview);
+    assert_eq!(fs::read(fixture.root.join("state.db")).unwrap(), snapshot);
+}
+
+#[test]
 fn changing_attachment_bytes_requires_review_again() {
     let fixture = profile();
     let (_directory, library) = library();

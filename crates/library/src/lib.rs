@@ -925,16 +925,13 @@ impl Library {
     }
 
     fn with_catalog<T>(&self, save: bool, f: impl FnOnce(&mut Catalog) -> Result<T>) -> Result<T> {
+        self.holding_catalog(|| self.locked_catalog(save, f))
+    }
+
+    /// Caller holds `library.lock` through `holding_catalog`.
+    fn locked_catalog<T>(&self, save: bool, f: impl FnOnce(&mut Catalog) -> Result<T>) -> Result<T> {
         #[cfg(test)]
         catalog_snapshot::CATALOG_READS.set(catalog_snapshot::CATALOG_READS.get() + 1);
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(self.root.join("library.lock"))?;
-        lock.lock_exclusive()
-            .context("Could not lock the native conversation catalog")?;
         let mut db = db::open(&self.root)?;
         let saved = db::read_document(&mut db, CATALOG)?;
         // The catalog was this file before the database.
