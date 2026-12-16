@@ -135,6 +135,8 @@ pub struct ProfileSettings {
     /// `manual` asks before every tool; `smart` runs read-only tools and asks before
     /// changes; `off` never asks (approval-mode-menu.tsx).
     pub approval_mode: String,
+    /// Ask before `reload.mcp` refreshes a conversation's tools, which re-sends its full prompt.
+    pub mcp_reload_confirm: bool,
     pub max_turns: usize,
     pub file_read_max_chars:usize,
     pub tool_output_bytes: usize,
@@ -194,14 +196,6 @@ pub struct McpToolFilter {
 }
 
 impl McpToolFilter {
-    pub fn allows(&self, tool: &str) -> bool {
-        let matches = |patterns: &[String]| patterns.iter().any(|pattern| glob_matches(pattern, tool));
-        match &self.include {
-            Some(include) => matches(include),
-            None => !matches(&self.exclude),
-        }
-    }
-
     pub(crate) fn validate(&self) -> Result<()> {
         let entries: Vec<&String> = self.include.iter().flatten().chain(&self.exclude).collect();
         ensure!(entries.len() <= 256, "An MCP tool filter can hold at most 256 names");
@@ -211,33 +205,6 @@ impl McpToolFilter {
         );
         Ok(())
     }
-}
-
-/// Whether `text` matches a pattern where `*` stands for any run of characters and `?` for one.
-pub(crate) fn glob_matches(pattern: &str, text: &str) -> bool {
-    let pattern: Vec<_> = pattern.chars().collect();
-    let text: Vec<_> = text.chars().collect();
-    let (mut p, mut t, mut star, mut retry) = (0, 0, None, 0);
-    while t < text.len() {
-        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == text[t]) {
-            p += 1;
-            t += 1;
-        } else if p < pattern.len() && pattern[p] == '*' {
-            star = Some(p);
-            p += 1;
-            retry = t;
-        } else if let Some(previous_star) = star {
-            retry += 1;
-            t = retry;
-            p = previous_star + 1;
-        } else {
-            return false;
-        }
-    }
-    while p < pattern.len() && pattern[p] == '*' {
-        p += 1;
-    }
-    p == pattern.len()
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -271,7 +238,7 @@ impl Default for ProfileSettings {
         subscription_compaction: false,
         warlock: None,
         memory_enabled:true,user_profile_enabled:true,memory_char_limit:crate::memory::DEFAULT_MEMORY_CHAR_LIMIT,
-        user_char_limit:crate::memory::DEFAULT_USER_CHAR_LIMIT, approval_timeout:300, approval_mode:"smart".into(), max_turns:DEFAULT_MAX_TURNS, settings_version:SETTINGS_VERSION,
+        user_char_limit:crate::memory::DEFAULT_USER_CHAR_LIMIT, approval_timeout:300, approval_mode:"smart".into(), mcp_reload_confirm:true, max_turns:DEFAULT_MAX_TURNS, settings_version:SETTINGS_VERSION,
         file_read_max_chars:100_000,tool_output_bytes:50000,tool_output_lines:2000,tool_output_line_length:2000,
         delegation: crate::subagents::DelegationSettings::default(),
         auto_archive:false,auto_archive_days:3,keep_awake:false,plugin_auto_update:true, prompt_cache_ttl:"auto".into(), prompt_cache_prices:Vec::new() }}

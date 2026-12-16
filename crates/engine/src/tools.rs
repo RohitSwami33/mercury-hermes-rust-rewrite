@@ -1064,7 +1064,31 @@ fn walk(context: &Context, start: &Path) -> Result<Walk> {
     Ok(result)
 }
 
-pub(crate) use crate::settings::glob_matches;
+pub(crate) fn glob_matches(pattern: &str, text: &str) -> bool {
+    let pattern: Vec<_> = pattern.chars().collect();
+    let text: Vec<_> = text.chars().collect();
+    let (mut p, mut t, mut star, mut retry) = (0, 0, None, 0);
+    while t < text.len() {
+        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == text[t]) {
+            p += 1;
+            t += 1;
+        } else if p < pattern.len() && pattern[p] == '*' {
+            star = Some(p);
+            p += 1;
+            retry = t;
+        } else if let Some(previous_star) = star {
+            retry += 1;
+            t = retry;
+            p = previous_star + 1;
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == '*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
 
 fn name_matches(pattern: &str, path: &Path, case_sensitive: bool) -> bool {
     let name = if pattern.contains('/') {
