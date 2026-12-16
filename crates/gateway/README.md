@@ -416,6 +416,10 @@ An attached private client can explicitly request `session.compress` with `actio
 
 The owner keeps at most one 1 MiB replay in memory for a priced, opted-in direct key. It discards the replay on a new turn, context change, restart or refresh attempt. No background timer sends provider requests. A refresh never executes returned tool calls or creates a chat message.
 
+### When a conversation summary fails
+
+If an ordinary summary times out or returns no usable answer, Mercury keeps the last usable summary and finishes the remaining turns locally. It stops requesting more pieces for that compression. The local summary records declined tools as **not run** and points to the original result by turn and entry, both counted from one. Tool output and arguments stay in the stored transcript. The fallback keeps up to 16 KiB, including up to 4 KiB for recent refusals. It works with the optimization plugin disabled.
+
 ### Preparing a summary before a long chat fills up
 
 On a direct Chat Completions route with an explicit API key, set `prepare_summary_budget_micros` on the matching `prompt_cache_prices` entry. The amount is in millionths of a US dollar per attempt. For example, `50000` allows an estimated five cents. The default is zero, and the largest accepted value is 10000000. This choice is independent of `allow_keep_alive`.
