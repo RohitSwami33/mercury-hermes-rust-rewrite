@@ -277,11 +277,13 @@ impl TerminalPane {
             self.new_shell(None)
         }
     }
+    /// Whether the selected profile's gateway runs on this computer. A remote gateway's terminal
+    /// and its provider CLIs are on the server, so a local attempt must not pretend to be theirs.
+    pub fn local(&self) -> bool {
+        matches!(self.target.as_ref().map(|t| &t.access), Some(Access::Local { .. }))
+    }
     pub fn account_shell(&mut self, command: String) -> Task<Action> {
-        if !matches!(
-            self.target.as_ref().map(|t| &t.access),
-            Some(Access::Local { .. })
-        ) {
+        if !self.local() {
             self.error =
                 Some(tr("Select the local gateway to sign in to a local provider CLI.").into());
             return Task::none();

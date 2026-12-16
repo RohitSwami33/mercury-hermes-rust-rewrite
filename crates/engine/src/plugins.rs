@@ -30,7 +30,7 @@ pub use provenance::{
 };
 pub(crate) use provenance::PluginAdmission;
 use provenance::require_admitted;
-pub use runtime::{ContributionKind, PluginCommand, PluginContribution, PluginRuntime, PluginStatus, PythonMemory, PythonPlugin};
+pub use runtime::{ContributionKind, PluginCommand, PluginContribution, PluginRuntime, PluginStatus, PythonMemory, PythonPlugin, local_session_key};
 pub(crate) mod contributions;
 
 const PLUGIN_SCHEMA: &str = "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json";
@@ -1322,9 +1322,30 @@ async fn connect_all(root: &Path) -> (Vec<Mcp>, Vec<String>) {
 /// Connect Agent Plugins v1 servers. Embedded Python has its own profile-owned activation.
 /// `reserved`: prefixes already used by Python plugin tools, which a server must not share.
 async fn connect_mcp(root: &Path, reserved: std::collections::BTreeSet<String>) -> (Vec<Mcp>, Vec<String>) {
+    connect_mcp_selected(root, reserved, None).await
+}
+
+/// Test one admitted HTTP connector without starting installed processes or
+/// contacting other connectors in the same plugin.
+pub async fn probe_http_connector(root: &Path, plugin: &str, server: &str) -> Result<Vec<Value>> {
+    let (mut live, _) = connect_mcp_selected(root, Default::default(), Some((plugin, server))).await;
+    let mut connection = live.pop().context("Plugin HTTP connector did not answer the probe handshake")?;
+    let rows = connection.tool_summaries();
+    connection.close().await;
+    Ok(rows)
+}
+
+async fn connect_mcp_selected(
+    root: &Path,
+    reserved: std::collections::BTreeSet<String>,
+    selected: Option<(&str, &str)>,
+) -> (Vec<Mcp>, Vec<String>) {
     let (mut live, mut errors) = (vec![], vec![]);
     let mut prefixes = reserved;
     for plugin in installed(root).unwrap_or_default().into_iter().filter(|p| p.enabled && !p.servers.is_empty() && !p.servers.iter().any(|kind| kind == "python") && valid_name(&p.name)) {
+        if selected.is_some_and(|(plugin_name, _)| plugin.name != plugin_name) {
+            continue;
+        }
         let admission = PluginAdmission::new(root, &plugin);
         let plugin_root = dir(root).join(&plugin.name);
         let data = root.join("plugin-data").join(&plugin.name);
@@ -1350,6 +1371,9 @@ async fn connect_mcp(root: &Path, reserved: std::collections::BTreeSet<String>) 
         };
         let config_env: Vec<(String, String)> = defaults.iter().map(|f| (format!("PLUGIN_CONFIG_{}", f.key.to_uppercase().replace(|c: char| !c.is_ascii_alphanumeric(), "_")), setting(&f.key))).collect();
         for (name, server) in package.servers {
+            if selected.is_some_and(|(_, server_name)| name != server_name || !matches!(server, Server::Http { .. })) {
+                continue;
+            }
             let prefix = unique_prefix(&mut prefixes, &plugin.name, &name);
             let mut oauth = None;
             let connected = match server {

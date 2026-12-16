@@ -44,7 +44,7 @@ pub(crate) fn acknowledges_effect(message: &Value) -> bool {
 enum Transport {
     Http(Http),
     Stdio { child: tokio::process::Child, stdin: tokio::process::ChildStdin, lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>> },
-    Plugin(Worker),
+    Plugin { worker: Worker, context: Option<Arc<Value>> },
 }
 
 /// How to start a stdio server.
@@ -85,6 +85,7 @@ fn server_reply(message: &Value) -> Option<Value> {
 }
 
 impl Mcp {
+    #[cfg(test)]
     pub(crate) async fn connect(url:&str,token:Option<String>)->Result<Self>{ Self::connect_http(url, token, vec![], "mcp").await }
     pub(crate) async fn connect_http(url:&str,token:Option<String>,headers:Vec<(String,String)>,prefix:&str)->Result<Self>{
         Self::open_http(url, token, headers, prefix, None).await
@@ -128,7 +129,7 @@ impl Mcp {
 
     pub(crate) async fn connect_plugin(worker: Worker, prefix: &str) -> Result<Self> {
         Self {
-            transport: Transport::Plugin(worker),
+            transport: Transport::Plugin { worker, context: None },
             admission: None,
             version: VERSION.into(),
             next_id: 0,
@@ -143,10 +144,10 @@ impl Mcp {
     /// This turn's view of a shared plugin worker. Tools are listed again because a plugin's
     /// `check_fn` can change between turns; a busy worker keeps its last known list.
     pub(crate) async fn plugin_view(&self) -> Option<Self> {
-        let Transport::Plugin(worker) = &self.transport else { return None };
+        let Transport::Plugin { worker, .. } = &self.transport else { return None };
         worker.check_admission().ok()?;
         let mut view = Self {
-            transport: Transport::Plugin(worker.clone()),
+            transport: Transport::Plugin { worker: worker.clone(), context: None },
             admission: None,
             version: self.version.clone(),
             next_id: 0,
@@ -249,7 +250,7 @@ impl Mcp {
 
     async fn notify_unbounded(&mut self, body: Value) -> Result<()> {
         self.check_admission()?;
-        if matches!(self.transport, Transport::Plugin(_)) {
+        if matches!(self.transport, Transport::Plugin { .. }) {
             return Ok(()); // The embedded worker is initialized by its request/reply handshake.
         }
         if let Transport::Stdio { stdin, .. } = &mut self.transport {
@@ -260,8 +261,13 @@ impl Mcp {
         Ok(())
     }
 
-    async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
-        if let Transport::Plugin(worker) = &self.transport {
+    async fn request(&mut self, method: &str, mut params: Value) -> Result<Value> {
+        if let Transport::Plugin { worker, context } = &self.transport {
+            if let Some(context) = context
+                && matches!(method, "tools/call" | "hermes/hook")
+            {
+                params["context"] = (**context).clone();
+            }
             return worker.request(method, params).await;
         }
         let limit = if is_tool_method(method) { TOOL_TIMEOUT } else { REQUEST_TIMEOUT };
@@ -344,6 +350,19 @@ impl Mcp {
     pub fn specs(&self) -> Vec<Value> {
         self.tools.iter().map(|(name, tool)| Self::spec(name, tool)).collect()
     }
+    /// Server-side tool rows for a probe: raw name, description, schema size.
+    pub fn tool_summaries(&self) -> Vec<Value> {
+        let safe_specs = self.model_specs();
+        let safe_names: std::collections::BTreeSet<_> = safe_specs.iter()
+            .filter_map(|spec| spec["function"]["name"].as_str())
+            .collect();
+        self.tools.iter().filter(|(exposed, _)| safe_names.contains(exposed.as_str()))
+            .map(|(exposed, tool)| json!({
+            "name": tool["name"].as_str().unwrap_or(exposed),
+            "description": tool["description"].as_str().unwrap_or("External MCP tool"),
+            "schema_chars": serde_json::to_string(&tool["inputSchema"]).ok().map(|schema| schema.len()),
+        })).collect()
+    }
     pub(crate) fn model_specs(&self) -> Vec<Value> {
         let mut credentials = Vec::new();
         if let Transport::Http(Http { token, headers, .. }) = &self.transport {
@@ -383,8 +402,20 @@ impl Mcp {
     }
     pub fn contains(&self, name: &str) -> bool { self.tools.contains_key(name) }
     pub(crate) fn has_hook(&self, hook: &str) -> bool { self.hooks.iter().any(|h| h == hook) }
+
+    pub(crate) fn is_embedded_tool(&self, name: &str) -> bool {
+        matches!(self.transport, Transport::Plugin { context: Some(_), .. }) && self.contains(name)
+    }
+
+    pub(crate) fn with_plugin_context(mut self, context: &Arc<Value>) -> Self {
+        if let Transport::Plugin { context: current, .. } = &mut self.transport {
+            *current = Some(context.clone());
+        }
+        self
+    }
+
     /// Run a Mercury lifecycle hook on the server; its callbacks' non-null results.
-    pub(crate) async fn hook(&mut self, hook: &str, kwargs: Value) -> Result<Vec<Value>> {
+    pub(crate) async fn hook(&mut self, hook: &str, mut kwargs: Value) -> Result<Vec<Value>> {
         if let Some(source) = &self.authority
             && !crate::settings::ProfileSettings::load(&source.profile).is_ok_and(|settings| {
                 self.current(&source.profile, &settings)
@@ -392,14 +423,33 @@ impl Mcp {
         {
             return Ok(Vec::new());
         }
+        if let Transport::Plugin { context: Some(context), .. } = &self.transport {
+            kwargs["session_id"] = context["session_id"].clone();
+            kwargs["platform"] = context["platform"].clone();
+            // Hooks see the name they registered for their own tools.
+            // Foreign tool names keep their prefix.
+            if let Some(raw) = kwargs["tool_name"].as_str()
+                .and_then(|name| self.tools.get(name))
+                .and_then(|tool| tool["name"].as_str())
+            {
+                kwargs["tool_name"] = json!(raw);
+            }
+        }
         let reply = self.request("hermes/hook", json!({"name": hook, "kwargs": kwargs})).await?;
         Ok(reply["results"].as_array().cloned().unwrap_or_default())
     }
 
     pub async fn call(&mut self, name: &str, args: &Value) -> Result<Value> {
+        self.call_with_task(name, args, None).await
+    }
+
+    pub(crate) async fn call_with_task(&mut self, name: &str, args: &Value, task_id: Option<&str>) -> Result<Value> {
         let tool = self.tools.get(name).context("Unknown MCP tool")?;
         ensure!(args.is_object(), "MCP arguments must be an object");
-        let (method, params) = utilities::request(tool, args);
+        let (method, mut params) = utilities::request(tool, args);
+        if let Some(task_id) = task_id.filter(|_| self.is_embedded_tool(name)) {
+            params["task_id"] = json!(task_id);
+        }
         self.request(&method, params).await
     }
 
@@ -462,7 +512,7 @@ impl Mcp {
         if let Some(admission) = &self.admission {
             admission.check()?;
         }
-        if let Transport::Plugin(worker) = &self.transport {
+        if let Transport::Plugin { worker, .. } = &self.transport {
             worker.check_admission()?;
         }
         Ok(())
@@ -768,6 +818,13 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"finished":true}}'"#;
         assert_eq!(client.specs()[0]["function"]["name"],"mcp__echo");
         assert_eq!(client.call("mcp__echo",&json!({"value":"worked"})).await.unwrap()["content"][0]["text"],"worked");
         assert!(client.call("mcp__missing",&json!({})).await.is_err());
+
+        // Even after the initial async verification, the last check at the
+        // transport must reject a plugin removed before the send.
+        let home = tempfile::tempdir().unwrap();
+        client.admission = Some(PluginAdmission::new(home.path(), &Default::default()));
+        let result = client.notify_unbounded(json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await;
+        assert!(result.unwrap_err().to_string().contains("no longer installed"));
     }
 
     #[tokio::test]
@@ -895,5 +952,42 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"finished":true}}'"#;
         assert_eq!(calls.iter().filter(|(_, text, _)| text == "expired").count(), 1);
         assert!(calls.iter().any(|(_, text, session)| text == "fresh" && session == "fixture-2"));
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn tool_summaries_project_names_descriptions_and_schema_sizes() {
+        let schema = json!({"type": "object", "properties": {"x": {"type": "string"}}});
+        let schema_chars = serde_json::to_string(&schema).unwrap().len() as u64;
+        let mut tools = BTreeMap::new();
+        tools.insert(
+            "mcp__t__alpha".to_string(),
+            json!({"name": "alpha", "description": "Alpha tool", "inputSchema": schema}),
+        );
+        tools.insert("mcp__t__beta".to_string(), json!({}));
+        let server = Mcp {
+            transport: Transport::Http(Http::new(
+                Client::new(),
+                "http://127.0.0.1:9".parse().unwrap(),
+                None,
+                vec![],
+            )),
+            admission: None,
+            version: VERSION.into(),
+            next_id: 0,
+            tools,
+            prefix: "t".into(),
+            hooks: vec![],
+            authority: None,
+            filter: Default::default(),
+            capabilities: Value::Null,
+        };
+        let summaries = server.tool_summaries();
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0]["name"], "alpha");
+        assert_eq!(summaries[0]["description"], "Alpha tool");
+        assert_eq!(summaries[0]["schema_chars"].as_u64(), Some(schema_chars));
+        assert_eq!(summaries[1]["name"], "mcp__t__beta");
+        assert_eq!(summaries[1]["description"], "External MCP tool");
+        assert_eq!(summaries[1]["schema_chars"].as_u64(), Some(4));
     }
 }

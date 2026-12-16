@@ -73,7 +73,7 @@ impl<'a> Batch<'a> {
             }) {
                 continue;
             }
-            if let Some(message) = plugin_hooks::pre_tool_call(servers, call).await {
+            if let Some(message) = plugin_hooks::pre_tool_call(servers, call, None).await {
                 results[index].1 = json!({"error":message});
                 continue;
             }

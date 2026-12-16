@@ -8,6 +8,8 @@ fn record(at_ms: i64, cache_ttl: Option<Tier>) -> Record {
         model: "m".into(),
         route: "r".into(),
         cache_ttl,
+        keep_alive: false,
+        prepared_summary_micros: None,
         usage: Usage::default(),
     }
 }

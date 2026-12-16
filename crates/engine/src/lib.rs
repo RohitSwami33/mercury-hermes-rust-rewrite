@@ -3,6 +3,7 @@ pub use attachment::{Attachment, MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES, MAX_ATTA
 /// The largest prompt the gateway admits; generated prompts are built to fit it.
 pub const MAX_PROMPT_BYTES: usize = 262_144;
 mod channel_attachments;
+mod channel_skill;
 pub use channel_attachments::{ChannelAttachment, ChannelAttachments, MAX_CHANNEL_ATTACHMENT_READ};
 pub mod environment;
 pub mod language;
@@ -49,8 +50,9 @@ pub mod native_memory;
 pub mod native_ego;
 mod python_memory;
 pub use python_memory::RecallStatus;
+pub use context::prepared::{SummaryPreparation, discard_prepared_summary};
 pub use context::{
-    compress_history, compress_history_in, compress_history_with_group, compress_history_with_options,
+    compress_history, compress_history_in, compress_history_with_group, compress_history_with_options, compress_history_with_plugin,
     endpoint_window, oneshot, oneshot_on_route, oneshot_with_group, oneshot_with_options,
     window_for as context_window,
 };
@@ -256,6 +258,9 @@ pub struct Session { processes: Option<processes::Registry>, child: bool, profil
     python_memory: Option<plugins::PythonMemory>,
     reasoning_summaries: Vec<memory_capture::CapturedReasoningSummary>,
     effective_route: Option<inference::ModelIdentity>,
+    cache_clock: Option<prompt_cache::Clock>,
+    optimization_plugin: Option<prompt_cache::OptimizationPlugin>,
+    summary_plan: Option<Box<context::prepared::Plan>>,
     delegation: subagents::DelegationControls,
     delegation_grant: Option<subagents::ChildGrant>,
     /// Canonical Bot Chat bot name when the gateway opened this session as one.
@@ -402,7 +407,7 @@ impl Session {
         let memory = Self::open_notes(profile_root,config.clone())?;
         let mut tools=tools::Context::new(&workspace)?.with_checkpoints(profile_root,settings.checkpoints_enabled && input != SessionInput::TextOnly,settings.checkpoint_max_snapshots)?;
         tools.configure(&settings);
-        Ok(Self { #[cfg(feature = "warlock")] warlock: None, processes:None, child: false, profile_root:profile_root.into(), scheduled, input, settings, directory: dir.into(), store: Arc::new(store), history, tools, memory, notes_config:config, native_enrolled, native_query: None, native_ego: None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, delegation, delegation_grant:None, bot_chat:None, dm_chain: Default::default() })
+        Ok(Self { #[cfg(feature = "warlock")] warlock: None, processes:None, child: false, profile_root:profile_root.into(), scheduled, input, settings, directory: dir.into(), store: Arc::new(store), history, tools, memory, notes_config:config, native_enrolled, native_query: None, native_ego: None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, cache_clock:None, optimization_plugin:None, summary_plan:None, delegation, delegation_grant:None, bot_chat:None, dm_chain: Default::default() })
     }
     /// Create an independently configured profile view over this session's
     /// exclusive writer and transcript. The caller serializes all turns.
@@ -415,7 +420,7 @@ impl Session {
             .with_checkpoints(profile_root, settings.checkpoints_enabled, settings.checkpoint_max_snapshots)?;
         tools.configure(&settings);
         let mut session = Self { #[cfg(feature = "warlock")] warlock: None, processes: None, child: false, profile_root: profile_root.into(), scheduled: false, input: SessionInput::Native,
-            settings, directory: self.directory.clone(), store: self.store.clone(), history: self.history.clone(), tools, memory, notes_config, native_enrolled:false, native_query:None, native_ego:None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None,
+            settings, directory: self.directory.clone(), store: self.store.clone(), history: self.history.clone(), tools, memory, notes_config, native_enrolled:false, native_query:None, native_ego:None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, cache_clock:None, optimization_plugin:None, summary_plan:None,
             delegation: self.delegation.clone(), delegation_grant: None, bot_chat: None, dm_chain: Default::default() };
         // Terminals belong to the gateway's authorized profile while tools and
         // memory continue to use the member's profile.
@@ -439,7 +444,16 @@ impl Session {
     }
 
     /// Install a snapshot already written through this session's exclusive writer.
-    pub fn accept_committed_history(&mut self, history: History) { self.history = history; }
+    pub fn accept_committed_history(&mut self, history: History) {
+        if self.cache_clock.is_some() && self.history != history {
+            self.clear_prompt_cache();
+        }
+        self.history = history;
+    }
+
+    pub fn clear_prompt_cache(&mut self) {
+        self.cache_clock = None;
+    }
     pub fn writer(&self) -> Arc<ConversationWriter> { self.store.clone() }
 
     fn system_instructions(&self, input: SessionInput, persona: &str) -> String {
@@ -501,6 +515,8 @@ impl Session {
 
     async fn execute(&mut self, config:Config, options:models::GenerationOptions, prompt:String, attachments:Vec<Attachment>, events:Sender<Event>, cancel:CancellationToken, save_terminal: bool, mut controls: TurnControls) -> Result<()> {
         self.effective_route = None;
+        self.summary_plan = None;
+        self.clear_prompt_cache();
         let python_memory = self.python_memory.take();
         let mut options = options;
         if options.session_id.is_empty() {
@@ -591,13 +607,6 @@ impl Session {
             let routing = self.settings.provider_routing.clone().unwrap_or_default();
             let mut options = options;
             options.openrouter_provider = routing.openrouter_provider_json(&original.model);
-            let machine_paced = self.scheduled || self.child;
-            // Only adaptive chats need history. A missing or damaged ledger starts at five minutes.
-            let earlier = match (self.settings.prompt_cache_ttl.as_str(), machine_paced) {
-                ("auto", false) => usage::summary(&self.directory).unwrap_or_default(),
-                _ => usage::Summary::default(),
-            };
-            options.cache_tier = prompt_cache::Tier::from_summary(&self.settings.prompt_cache_ttl, machine_paced, &earlier, chrono::Utc::now().timestamp_millis());
             let skipped = self.history.summary.as_ref().map_or(0, |s| s.through).min(self.history.turns.len());
             let history_has_images = self.history.turns[skipped..].iter().any(|turn| {
                 turn.attachments.iter().any(|a| a.media_type.starts_with("image/"))
@@ -636,8 +645,9 @@ impl Session {
                 match Provider::resolve_config(config).await {
                     Ok(config) => {
                         hosted_effects::check()?;
-                        let primary = Provider::new_with_options(config, options)?.with_model_route().await?
-                            .override_wire(controls.delegate_wire)?.renewing(&original);
+                        let primary = fallbacks.start_primary(
+                            &self.profile_root, &mut tried, config, options, controls.delegate_wire, &events,
+                        ).await?;
                         hosted_effects::check()?;
                         let identity = primary.cooldown_identity();
                         tried.insert(primary.route_identity());
@@ -731,7 +741,7 @@ impl Session {
         defer_commit: bool,
     ) -> Result<()> {
         let redact = self.settings.redact_secrets;
-        if context::compress(&mut self.history, index, provider, budget, redact, &self.directory).await? {
+        if context::compress(&mut self.history, index, provider, budget, redact, &self.directory, self.optimization_plugin).await? {
             let entries = self.history.turns[index].entries.len();
             let mut earlier = provider::conversation_messages(&self.history, &self.directory, replay)?;
             let prefix = earlier.len().checked_sub(entries + 1).context("Missing history prefix")?;
@@ -790,14 +800,7 @@ impl Session {
             .map(|name| {
                 ensure!(allow_tools && self.settings.skill_tools && allowed_skills.is_some_and(|scope| scope.contains(name)),
                     "This skill is unavailable for the channel");
-                let arguments = json!({"name":name, "limit":300});
-                let local = tools::invoke("skill_view", &arguments, &self.tools);
-                let mut document = merge_skills(&self.profile_root, "skill_view", &arguments, local)?;
-                let text = document["content"].as_str().context("Skill document has no text")?;
-                ensure!(text.len() <= 64 * 1024, "Skill document exceeds the channel turn limit");
-                let text = text.to_owned();
-                record_skill_read(&self.profile_root, &mut document)?;
-                Ok::<_, anyhow::Error>(text)
+                channel_skill::read(&self.profile_root, &self.tools, name)
             }).transpose()?;
         let channel_instructions = channel_policy.and_then(|policy| policy.prompt.as_deref())
             .into_iter().chain(selected_skill.as_deref()).collect::<Vec<_>>().join("\n\n");
@@ -846,8 +849,13 @@ impl Session {
         let mut python_results = Vec::new();
         let mut mcp = Vec::new();
         if allow_tools && self.settings.connect_profile_mcp() {
-            match connector::connect(&self.profile_root).await {
-                Ok(server) => mcp.extend(server),
+            match connector::connect_all(&self.profile_root).await {
+                Ok((connected, failed)) => {
+                    mcp.extend(connected);
+                    if failed {
+                        let _ = events.try_send(Event::Warning("The profile MCP server is unavailable for this turn.".into()));
+                    }
+                }
                 Err(error) => {
                     eprintln!("profile MCP server unavailable: {error:#}");
                     let _ = events.try_send(Event::Warning("The profile MCP server is unavailable for this turn.".into()));
@@ -857,7 +865,11 @@ impl Session {
         // Enabled catalog plugins (Agent Plugins v1) add their MCP servers; one that fails is skipped.
         if let Some(runtime) = &runtime && self.settings.mcp_tools {
             let (live, errors) = runtime.tool_connections().await;
-            mcp.extend(live);
+            let (_, conversation) = db::place(&self.directory);
+            let session_id = conversation.strip_prefix("sessions/")
+                .map(str::to_owned).unwrap_or_else(|| self.opencode_session_id());
+            let context = runtime.callback_context(&session_id, self.tools.workspace_root(), scope);
+            mcp.extend(live.into_iter().map(|server| server.with_plugin_context(&context)));
             for error in errors {
                 eprintln!("plugin server unavailable: {error}");
             }
@@ -1038,7 +1050,7 @@ impl Session {
             hosted_effects::check()?;
             let compaction = TurnCompaction::begin(self, input, controls, &mut provider, budget);
             if compaction.needs_summary(size, budget) {
-                if context::compress(&mut self.history, index, &provider, budget, self.settings.redact_secrets, &self.directory).await? {
+                if context::compress(&mut self.history, index, &provider, budget, self.settings.redact_secrets, &self.directory, self.optimization_plugin).await? {
                     self.publish(events, controls.defer_history())?;
                 }
             }
@@ -1176,7 +1188,11 @@ impl Session {
                 let checkpoint_required = compaction.requires_checkpoint(retried);
                 let mut streamed = false;
                 hosted_effects::check()?;
-                self.effective_route = Some(inference::effective_identity(&provider));
+                let identity = inference::effective_identity(&provider);
+                if provider.cache_marks().is_some() {
+                    self.configure_cache_tier(&mut provider, &identity);
+                }
+                self.effective_route = Some(identity);
                 let reply = provider.stream_with_replay(request, advertised, continuation_route.as_deref(), checkpoint_required, |delta| {
                     streamed = true;
                     if let Some(Entry::Assistant { text, .. }) = self.history.turns[index].entries.last_mut() {
@@ -1291,7 +1307,18 @@ impl Session {
                     reply => break reply?,
                 }
             };
-            if let Some(usage) = output.usage { usage::record(&self.directory, self.effective_route.as_ref(), index, (usage, provider.cache_marks()), events)?; }
+            self.clear_prompt_cache();
+            self.summary_plan = None;
+            if let Some(usage) = output.usage {
+                usage::record(&self.directory, self.effective_route.as_ref(), index, (usage, provider.cache_marks()), events)?;
+                if self.can_retain_prompt(controls, output.calls.is_empty()) {
+                    self.cache_clock = prompt_cache::Clock::capture(&provider, &self.settings,
+                        chrono::Utc::now().timestamp_millis(), index, usage, output.cache_body.filter(|_| self.optimization_plugin.is_some()));
+                    if context::prepared::Plan::eligible_turn(controls.unattended, cancel.is_cancelled(), self.bot_chat.is_some()) {
+                        self.summary_plan = context::prepared::Plan::capture(self.optimization_plugin,&provider,&self.settings,usage,budget,index).map(Box::new);
+                    }
+                }
+            }
             if output.rejected_reasoning && let Some(route) = continuation_route.as_deref() {
                 for entry in self.history.turns.iter_mut().flat_map(|turn| &mut turn.entries) {
                     if let Entry::Assistant { continuation, .. } = entry
@@ -1363,6 +1390,8 @@ impl Session {
                     server.owner() == Some(owner.as_str()) && server.contains(&call.name)
                 }));
                 let external_owner = external.and_then(mcp::Mcp::owner).map(str::to_owned);
+                let mut plugin_request = external.filter(|server| server.is_embedded_tool(&call.name))
+                    .map(|_| plugin_hooks::ToolRequest::new()).transpose()?;
                 let python_tool = python.as_ref().filter(|memory| memory.owns_tool(&call.name));
                 let current_python = if let (Some(memory), Some(runtime)) = (python_tool, &runtime) {
                     memory.active_selection(&self.profile_root).is_some() && runtime.is_current(memory.plugin()).await
@@ -1431,7 +1460,7 @@ impl Session {
                         .and_then(|args| args["name"].as_str().map(|name| scope.contains(name))).unwrap_or(false)
                 {
                     (false, json!({"error":"This skill is unavailable for the channel"}).to_string())
-                } else if let Some(message) = plugin_hooks::pre_tool_call(&mut mcp, &call).await {
+                } else if let Some(message) = plugin_hooks::pre_tool_call(&mut mcp, &call, plugin_request.as_mut()).await {
                     (false, json!({"error": message}).to_string())
                 } else if owner.is_some_and(|owner| owner == "native-warlock") {
                     #[cfg(feature = "warlock")]
@@ -1543,6 +1572,7 @@ impl Session {
                         warlock: warlock.as_ref(),
                         spec: spec.context("Missing advertised tool definition")?,
                         external_owner,
+                        plugin_request: plugin_request.as_ref(),
                         notes_config: &self.notes_config,
                         native_enrolled: self.native_enrolled,
                         session_id,
@@ -1633,6 +1663,7 @@ struct ToolContract<'a> {
     warlock: Option<&'a native_warlock::Turn>,
     spec: &'a Value,
     external_owner: Option<String>,
+    plugin_request: Option<&'a plugin_hooks::ToolRequest>,
     notes_config: &'a memory::MemoryConfig,
     native_enrolled: bool,
     session_id: Option<String>,
@@ -1676,58 +1707,8 @@ fn refresh_pinned_terminal(
     snapshot
 }
 
-#[test]
-fn refresh_pinned_terminal_migrates_only_recognized_processes_definitions() {
-    let [disabled, _] = processes::specs(false);
-    let [enabled, _] = processes::specs(true);
-    let mut legacy = enabled.clone();
-    legacy["function"]["parameters"]["properties"]["checkpoint_paths"]["description"] =
-        json!("With workspace checkpoints enabled, select workspace-relative UTF-8 files for a foreground command's rollback.");
-
-    let make = |owner: Option<&str>, spec: Value| {
-        let mut owners = std::collections::BTreeMap::new();
-        if let Some(owner) = owner {
-            owners.insert("terminal".into(), owner.into());
-        }
-        history::PromptSnapshot {
-            system: String::new(),
-            host_system: None,
-            plugin_prompt: String::new(),
-            plugin_references: Vec::new(),
-            tools: vec![spec],
-            owners,
-        }
-    };
-
-    // Legacy -> disabled refreshes cleanly.
-    let refreshed = refresh_pinned_terminal(make(Some("processes"), legacy.clone()), &make(Some("processes"), disabled.clone()));
-    assert_eq!(refreshed.tools[0], disabled);
-
-    // Different owner in snapshot or live is left untouched.
-    let foreign_pinned = refresh_pinned_terminal(make(Some("plugin"), legacy.clone()), &make(Some("processes"), disabled.clone()));
-    assert_eq!(foreign_pinned.tools[0], legacy);
-    let foreign_live = refresh_pinned_terminal(make(Some("processes"), legacy.clone()), &make(Some("plugin"), disabled.clone()));
-    assert_eq!(foreign_live.tools[0], legacy);
-
-    // Unrecognized schema is left untouched.
-    let mut tampered = enabled.clone();
-    tampered["function"]["description"] = json!("tampered");
-    let kept = refresh_pinned_terminal(make(Some("processes"), tampered.clone()), &make(Some("processes"), disabled.clone()));
-    assert_eq!(kept.tools[0], tampered);
-}
-
-#[test]
-fn a_tool_with_a_pinned_schema_requires_its_live_owner_and_supported_definition() {
-    let pinned = json!({"definition":"pinned"});
-    let updated = json!({"definition":"refreshed"});
-    assert!(pinned_tool_is_current(Some("stock"), Some(&pinned), Some("stock"), Some(&pinned)));
-    assert!(!pinned_tool_is_current(Some("stock"), Some(&pinned), Some("stock"), Some(&updated)));
-    assert!(!pinned_tool_is_current(Some("stock"), Some(&pinned), Some("other"), Some(&pinned)));
-    assert!(!pinned_tool_is_current(Some("stock"), None, Some("stock"), Some(&pinned)));
-    assert!(pinned_tool_is_current(Some("notes"), Some(&pinned), Some("notes"), Some(&updated)));
-    assert!(pinned_tool_is_current(Some("delegate"), Some(&pinned), Some("delegate"), Some(&updated)));
-    assert!(!pinned_tool_is_current(Some("delegate"), Some(&pinned), Some("delegate"), None));
-}
+#[cfg(test)]
+mod pinned_tool_tests;
 
 fn redact_system(system: &mut String, redact: bool, provider: &Config) {
     if redact {
@@ -1821,7 +1802,13 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
             Err(error) => return Ok((false, json!({"error":format!("{error:#}")}))),
         }
     } else { false };
-    if settings.needs_approval(&call.name, mutates, external.is_some()) && !request_approval(call.clone(), events, settings.approval_timeout).await? { return Ok((false, denial_result())); }
+    let review = contract.plugin_request
+        .and_then(|request| request.approval(call, &args))
+        .or_else(|| settings.needs_approval(&call.name, mutates, external.is_some()).then(|| call.clone()));
+    if let Some(review) = review {
+        let approved = request_approval(review, events, settings.approval_timeout).await?;
+        if !approved { return Ok((false, denial_result())); }
+    }
     // Local operations are bounded and have one atomic commit. Execute synchronously once
     // approved so cancelling the model future cannot detach an in-flight filesystem write.
     let Ok(current) = settings::ProfileSettings::load(profile) else { return Ok((false, unavailable_tool())); };
@@ -1836,7 +1823,7 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
                 return Ok((false, unavailable_tool()));
             }
             let _effect = hosted_effects::enter()?;
-            mcp.call(&call.name, &args).await
+            mcp.call_with_task(&call.name, &args, contract.plugin_request.map(|request| request.id.as_str())).await
         }
         None => {
             hosted_effects::check()?;

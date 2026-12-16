@@ -17,6 +17,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 POLICY = Path("tools/pitlord/policy.json")
+RATCHET = POLICY.with_name("complexity-ratchet.json")
 
 
 def executable(flag: str | None, name: str) -> str:
@@ -28,13 +29,13 @@ def executable(flag: str | None, name: str) -> str:
     return found
 
 
-def run(command: list[str], repo: Path, deadline: float) -> str:
-    timeout = min(120, deadline - time.monotonic())
+def run(command: list[str], repo: Path, deadline: float, *, env: dict[str, str] | None = None) -> str:
+    timeout = min(240, deadline - time.monotonic())
     if timeout <= 0:
         raise RuntimeError("Semantic architecture check reached its overall timeout")
     print("+ " + subprocess.list2cmdline(command), flush=True)
     group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
-    with subprocess.Popen(command, cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    with subprocess.Popen(command, cwd=repo, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           text=True, encoding="utf-8", errors="replace", **group) as process:
         try:
             output, errors = process.communicate(timeout=timeout)
@@ -132,6 +133,45 @@ def check_naming(repo: Path, pitlord: str, deadline: float) -> None:
             raise ValueError("Unapproved legacy names:\n" + "\n".join(violations))
 
 
+def build_snapshot(repo: Path, lexicon: str, arcana: str, adapters: Path, deadline: float) -> Path:
+    lexicon_state = repo / ".warlock/lexicon"
+    arcana_state = repo / ".warlock/arcana"
+    if (lexicon_state / "config.json").is_file():
+        scan = [lexicon, "scan", "--repo", str(repo)]
+    else:
+        scan = [lexicon, "init", "--repo", str(repo), "--languages", "rust",
+                "--adapters", str(adapters)]
+    # Pin the input too, even in checkouts with pre-0.5 state or a user override.
+    print(run(scan, repo, deadline, env={**os.environ, "LEXICON_STATE_DIR": str(lexicon_state)}), end="")
+    print(run([arcana, "sync", "--lexicon", str(lexicon_state), "--state", str(arcana_state)], repo, deadline), end="")
+    snapshot_id = (lexicon_state / "CURRENT").read_text(encoding="utf-8").strip()
+    if (arcana_state / "CURRENT").read_text(encoding="utf-8").strip() != snapshot_id:
+        raise RuntimeError("Arcana did not consume the current Lexicon snapshot")
+    digest = snapshot_id.removeprefix("sha256:")
+    if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        raise RuntimeError("Invalid Lexicon snapshot identity")
+    return arcana_state / "snapshots" / digest
+
+
+def check_ceilings(repo: Path, base: Path) -> None:
+    # Only the initial adoption has no ratchet on the base branch.
+    if not (base / RATCHET).is_file():
+        return
+    previous = json.loads((base / RATCHET).read_text(encoding="utf-8"))["entries"]
+    current = json.loads((repo / RATCHET).read_text(encoding="utf-8"))["entries"]
+    raised = [key for key, value in current.items() if key not in previous or value > previous[key]]
+    if raised:
+        raise ValueError("New or increased complexity ceilings: " + ", ".join(sorted(raised)))
+
+
+def check_scan_regressions(pitlord: str, base: Path, before: Path, repo: Path, after: Path, deadline: float) -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        scan = [pitlord, "scan", "--path-prefix", "crates", "--ratchet", str(Path(directory) / "scan.json"),
+                "--analyzers", "boundary-bypass,dependency-depth,hub-bottleneck,dependency-pressure,dependency-knots"]
+        run([*scan, "--repo", str(base), "--snapshot", str(before), "--ratchet-seed"], base, deadline)
+        print(run([*scan, "--repo", str(repo), "--snapshot", str(after)], repo, deadline), end="")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=ROOT)
@@ -140,11 +180,15 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--adapters", type=Path, help="adapter directory from the pinned Lexicon source")
     mode.add_argument("--naming-only", action="store_true", help="check tracked names without loading the Rust graph")
+    parser.add_argument("--base-repo", type=Path, help="separate checkout for layer and scan regression checks")
+    parser.add_argument("--tighten", action="store_true", help="record improvements to existing complexity ceilings")
     args = parser.parse_args()
+    if (args.base_repo or args.tighten) and args.naming_only:
+        parser.error("--base-repo and --tighten require --adapters")
 
     repo = args.repo.resolve(strict=True)
     policy = repo / POLICY
-    deadline = time.monotonic() + 300
+    deadline = time.monotonic() + (600 if args.base_repo else 420)
     try:
         pitlord = executable(args.pitlord, "pitlord")
         if args.naming_only:
@@ -152,28 +196,30 @@ def main() -> int:
             return 0
         lexicon = executable(args.lexicon, "lexicon")
         arcana = executable(args.arcana, "arcana")
+        base = args.base_repo.resolve(strict=True) if args.base_repo else None
+        if base:
+            if base == repo:
+                raise ValueError("Use a separate base checkout for the layer comparison")
+            check_ceilings(repo, base)
         print(run([pitlord, "validate", "--policy", str(policy)], repo, deadline), end="")
-        lexicon_state = repo / ".lexicon"
-        arcana_state = repo / ".arcana"
-        if (lexicon_state / "config.json").is_file():
-            scan = [lexicon, "scan", "--repo", str(repo)]
-        else:
-            scan = [lexicon, "init", "--repo", str(repo), "--languages", "rust",
-                    "--adapters", str(args.adapters.resolve(strict=True))]
-        print(run(scan, repo, deadline), end="")
-        print(run([arcana, "sync", "--lexicon", str(lexicon_state), "--state", str(arcana_state)], repo, deadline), end="")
-        snapshot_id = (lexicon_state / "CURRENT").read_text(encoding="utf-8").strip()
-        if (arcana_state / "CURRENT").read_text(encoding="utf-8").strip() != snapshot_id:
-            raise RuntimeError("Arcana did not consume the current Lexicon snapshot")
-        digest = snapshot_id.removeprefix("sha256:")
-        if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
-            raise RuntimeError("Invalid Lexicon snapshot identity")
-        snapshot = arcana_state / "snapshots" / digest
-        graph_args = ["--repo", str(repo), "--arcana", arcana, "--snapshot", str(snapshot), "--timeout", "90s"]
+        adapters = args.adapters.resolve(strict=True)
+        snapshot = build_snapshot(repo, lexicon, arcana, adapters, deadline)
+        common = ["--repo", str(repo)]
+        graph_args = [*common, "--snapshot", str(snapshot)]
         analysis = run([pitlord, "analyze", *graph_args, "--policy", str(policy), "--scope", "crates",
                         "--relations", "imports,depends-on", "--ownership-kinds", "file", "--format", "json"], repo, deadline)
         require_evidence(json.loads(analysis), policy.with_name("semantic.json"))
-        print(run([pitlord, "check", *graph_args, "--policy", str(policy)], repo, deadline), end="")
+        check = [pitlord, "check", *graph_args, "--policy", str(policy)]
+        if not args.tighten:
+            check.append("--no-tighten")
+        print(run(check, repo, deadline), end="")
+        if base:
+            before = build_snapshot(base, lexicon, arcana, adapters, deadline)
+            print(run([pitlord, "diff", "--full", *common, "--policy", str(policy.with_name("layers.json")),
+                       "--before-snapshot", str(before), "--after-snapshot", str(snapshot)], repo, deadline), end="")
+            check_scan_regressions(pitlord, base, before, repo, snapshot, deadline)
+        else:
+            print("Supply --base-repo to compare layer violations and scan findings.")
 
         return 0
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.CalledProcessError) as error:

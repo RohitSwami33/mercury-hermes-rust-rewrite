@@ -281,8 +281,8 @@ dependencies = [
 
 [[package]]
 name = "arcana"
-version = "0.4.0"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=93046e298808bef9a24456c19199adce84c49c0c#93046e298808bef9a24456c19199adce84c49c0c"
+version = "0.5.3"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=278b34d9ad0df536dab24220005024678337cf2c#278b34d9ad0df536dab24220005024678337cf2c"
 dependencies = [
  "atomicwrites",
  "fs2",
@@ -290,6 +290,93 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+]
+
+[[package]]
+name = "archivist-cli"
+version = "0.5.3"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=278b34d9ad0df536dab24220005024678337cf2c#278b34d9ad0df536dab24220005024678337cf2c"
+dependencies = [
+ "archivist-codemap",
+ "archivist-core",
+ "archivist-links",
+ "archivist-policy",
+ "archivist-search",
+ "archivist-watch",
+ "ctrlc",
+ "jiff",
+ "serde_json",
+]
+
+[[package]]
+name = "archivist-codemap"
+version = "0.5.3"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=278b34d9ad0df536dab24220005024678337cf2c#278b34d9ad0df536dab24220005024678337cf2c"
+dependencies = [
+ "arcana",
+ "archivist-core",
+ "regex",
+ "serde",
+]
+
+[[package]]
+name = "archivist-core"
+version = "0.5.3"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=278b34d9ad0df536dab24220005024678337cf2c#278b34d9ad0df536dab24220005024678337cf2c"
+dependencies = [
+ "atomicwrites",
+ "fs2",
+ "globset",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "toml 0.8.2",
+ "winapi-util",
+]
+
+[[package]]
+name = "archivist-links"
+version = "0.5.3"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=278b34d9ad0df536dab24220005024678337cf2c#278b34d9ad0df536dab24220005024678337cf2c"
+dependencies = [
+ "archivist-core",
+ "serde",
+]
+
+[[package]]
+name = "archivist-policy"
+version = "0.5.3"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=278b34d9ad0df536dab24220005024678337cf2c#278b34d9ad0df536dab24220005024678337cf2c"
+dependencies = [
+ "archivist-core",
+ "globset",
+ "jiff",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "toml 0.8.2",
+ "yaml_serde",
+]
+
+[[package]]
+name = "archivist-search"
+version = "0.5.3"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=278b34d9ad0df536dab24220005024678337cf2c#278b34d9ad0df536dab24220005024678337cf2c"
+dependencies = [
+ "archivist-core",
+ "serde",
+]
+
+[[package]]
+name = "archivist-watch"
+version = "0.5.3"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=278b34d9ad0df536dab24220005024678337cf2c#278b34d9ad0df536dab24220005024678337cf2c"
+dependencies = [
+ "archivist-core",
+ "archivist-links",
+ "archivist-search",
+ "serde",
 ]
 
 [[package]]
@@ -4839,8 +4926,8 @@ dependencies = [
 
 [[package]]
 name = "lexicon"
-version = "0.4.0"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=93046e298808bef9a24456c19199adce84c49c0c#93046e298808bef9a24456c19199adce84c49c0c"
+version = "0.5.3"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=278b34d9ad0df536dab24220005024678337cf2c#278b34d9ad0df536dab24220005024678337cf2c"
 dependencies = [
  "anyhow",
  "atomicwrites",
@@ -4864,8 +4951,8 @@ dependencies = [
 
 [[package]]
 name = "lexicon-cli"
-version = "0.4.0"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=93046e298808bef9a24456c19199adce84c49c0c#93046e298808bef9a24456c19199adce84c49c0c"
+version = "0.5.3"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=278b34d9ad0df536dab24220005024678337cf2c#278b34d9ad0df536dab24220005024678337cf2c"
 dependencies = [
  "ctrlc",
  "humantime",
@@ -5179,6 +5266,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "libyaml-rs"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2e126dda6f34391ab7b444f9922055facc83c07a910da3eb16f1e4d9c45dc777"
+
+[[package]]
 name = "lilt"
 version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5425,7 +5518,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-cliproxyapi-launcher"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "mercury-cliproxyapi-plugin",
@@ -5439,7 +5532,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-cliproxyapi-plugin"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -5468,7 +5561,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-desktop"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -5532,7 +5625,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-discord-plugin"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -5562,7 +5655,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-engine"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -5586,6 +5679,7 @@ dependencies = [
  "mercury-cliproxyapi-plugin",
  "mercury-engine",
  "mercury-native-speech",
+ "mercury-optimization-plugin",
  "mercury-warlock-tools",
  "mutants",
  "process-wrap",
@@ -5609,7 +5703,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-gateway"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -5620,6 +5714,7 @@ dependencies = [
  "mercury-engine",
  "mercury-gateway-core",
  "mercury-library",
+ "mercury-optimization-plugin",
  "mercury-reliquary-plugin",
  "mercury-slack-plugin",
  "mercury-teams-plugin",
@@ -5638,7 +5733,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-gateway-core"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -5677,14 +5772,14 @@ dependencies = [
  "tokio-util",
  "tower",
  "uuid",
- "webpki-roots 0.26.11",
+ "webpki-roots 1.0.12",
  "windows-sys 0.61.2",
  "zeroize",
 ]
 
 [[package]]
 name = "mercury-library"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5706,7 +5801,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-native-speech"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -5718,8 +5813,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "mercury-optimization-plugin"
+version = "0.4.0"
+
+[[package]]
 name = "mercury-python-host"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "libc",
  "pyo3",
@@ -5730,7 +5829,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-reliquary-plugin"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -5749,7 +5848,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-slack-plugin"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -5772,7 +5871,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-teams-plugin"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "reliquary-governance",
@@ -5781,7 +5880,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-telegram"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "fs2",
  "futures-util",
@@ -5799,7 +5898,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-telegram-plugin"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -5821,7 +5920,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-warlock-tools"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "process-wrap",
@@ -5834,7 +5933,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-whatsapp-plugin"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -7279,8 +7378,8 @@ dependencies = [
 
 [[package]]
 name = "pitlord-arcana"
-version = "0.4.0"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=93046e298808bef9a24456c19199adce84c49c0c#93046e298808bef9a24456c19199adce84c49c0c"
+version = "0.5.3"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=278b34d9ad0df536dab24220005024678337cf2c#278b34d9ad0df536dab24220005024678337cf2c"
 dependencies = [
  "arcana",
  "pitlord-core",
@@ -7291,11 +7390,10 @@ dependencies = [
 
 [[package]]
 name = "pitlord-calibrate"
-version = "0.4.0"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=93046e298808bef9a24456c19199adce84c49c0c#93046e298808bef9a24456c19199adce84c49c0c"
+version = "0.5.3"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=278b34d9ad0df536dab24220005024678337cf2c#278b34d9ad0df536dab24220005024678337cf2c"
 dependencies = [
  "pitlord-core",
- "pitlord-scan",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -7303,8 +7401,8 @@ dependencies = [
 
 [[package]]
 name = "pitlord-cli"
-version = "0.4.0"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=93046e298808bef9a24456c19199adce84c49c0c#93046e298808bef9a24456c19199adce84c49c0c"
+version = "0.5.3"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=278b34d9ad0df536dab24220005024678337cf2c#278b34d9ad0df536dab24220005024678337cf2c"
 dependencies = [
  "pitlord-arcana",
  "pitlord-calibrate",
@@ -7317,9 +7415,10 @@ dependencies = [
 
 [[package]]
 name = "pitlord-core"
-version = "0.4.0"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=93046e298808bef9a24456c19199adce84c49c0c#93046e298808bef9a24456c19199adce84c49c0c"
+version = "0.5.3"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=278b34d9ad0df536dab24220005024678337cf2c#278b34d9ad0df536dab24220005024678337cf2c"
 dependencies = [
+ "atomicwrites",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -7327,8 +7426,8 @@ dependencies = [
 
 [[package]]
 name = "pitlord-docguard"
-version = "0.4.0"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=93046e298808bef9a24456c19199adce84c49c0c#93046e298808bef9a24456c19199adce84c49c0c"
+version = "0.5.3"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=278b34d9ad0df536dab24220005024678337cf2c#278b34d9ad0df536dab24220005024678337cf2c"
 dependencies = [
  "pitlord-core",
  "serde",
@@ -7337,8 +7436,8 @@ dependencies = [
 
 [[package]]
 name = "pitlord-policy"
-version = "0.4.0"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=93046e298808bef9a24456c19199adce84c49c0c#93046e298808bef9a24456c19199adce84c49c0c"
+version = "0.5.3"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=278b34d9ad0df536dab24220005024678337cf2c#278b34d9ad0df536dab24220005024678337cf2c"
 dependencies = [
  "pitlord-arcana",
  "pitlord-core",
@@ -7350,8 +7449,8 @@ dependencies = [
 
 [[package]]
 name = "pitlord-report"
-version = "0.4.0"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=93046e298808bef9a24456c19199adce84c49c0c#93046e298808bef9a24456c19199adce84c49c0c"
+version = "0.5.3"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=278b34d9ad0df536dab24220005024678337cf2c#278b34d9ad0df536dab24220005024678337cf2c"
 dependencies = [
  "pitlord-core",
  "pitlord-docguard",
@@ -7362,8 +7461,8 @@ dependencies = [
 
 [[package]]
 name = "pitlord-scan"
-version = "0.4.0"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=93046e298808bef9a24456c19199adce84c49c0c#93046e298808bef9a24456c19199adce84c49c0c"
+version = "0.5.3"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=278b34d9ad0df536dab24220005024678337cf2c#278b34d9ad0df536dab24220005024678337cf2c"
 dependencies = [
  "pitlord-core",
  "rustc-hash 1.1.0",
@@ -11410,10 +11509,11 @@ dependencies = [
 
 [[package]]
 name = "warlock-operations"
-version = "0.4.0"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=93046e298808bef9a24456c19199adce84c49c0c#93046e298808bef9a24456c19199adce84c49c0c"
+version = "0.5.3"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=278b34d9ad0df536dab24220005024678337cf2c#278b34d9ad0df536dab24220005024678337cf2c"
 dependencies = [
  "arcana",
+ "archivist-cli",
  "lexicon",
  "lexicon-cli",
  "pitlord-cli",
@@ -12751,6 +12851,19 @@ name = "xmlwriter"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
+
+[[package]]
+name = "yaml_serde"
+version = "0.10.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33b729a08a9a6be689bbad3e2bf8015926db54b6622cc89c3a5f7dc174b9e918"
+dependencies = [
+ "indexmap",
+ "itoa",
+ "libyaml-rs",
+ "ryu",
+ "serde",
+]
 
 [[package]]
 name = "yasna"

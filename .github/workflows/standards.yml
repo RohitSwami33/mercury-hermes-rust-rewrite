@@ -49,30 +49,24 @@ jobs:
           python -B scripts/test_pr_triage.py
       - name: Check the macOS notarization preflight
         run: sh scripts/test-notary-preflight.sh
-      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
-        with:
-          repository: Lokee86/demon-docs
-          ref: 45318a8f2602aeebaeea4828894769256773f4f4
-          path: tool-sources/demon-docs
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: '1.26.5'
-          cache: false
-      - name: Build pinned Demon Docs
-        working-directory: tool-sources/demon-docs
-        run: CGO_ENABLED=0 GOTOOLCHAIN=local go build -mod=readonly -trimpath -buildvcs=false -o "$RUNNER_TEMP/ddocs" ./cmd/ddocs
-      - name: Check section links and orphan pages with Demon Docs
+      - &warlock
+        name: Install verified Warlock tools
+        working-directory: mercury
         shell: bash
         run: |
-          ddocs="$RUNNER_TEMP/ddocs"
-          "$ddocs" fix --config demon-docs.toml --root docs --links
+          bash scripts/fetch-warlock.sh "$RUNNER_TEMP/warlock" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/warlock/bin" >> "$GITHUB_PATH"
+      - name: Check section links and orphan pages with Archivist
+        shell: bash
+        run: |
+          scribe check --repo . --json | tee "$RUNNER_TEMP/archivist.json"
+          # Archivist reports orphans as warnings. Mercury requires an incoming link.
+          jq -e '.ok and all(.diagnostics[]; .code != "DOC_ORPHAN")' "$RUNNER_TEMP/archivist.json"
           changed="$(git status --porcelain --untracked-files=all -- docs)"
           if [[ -n "$changed" ]]; then
-            printf 'Demon Docs initialization modified the following paths.\n%s\n' "$changed" >&2
+            printf 'Archivist modified the following paths.\n%s\n' "$changed" >&2
             exit 1
           fi
-          "$ddocs" check --config demon-docs.toml --root docs --links
 
   semantic:
     name: ${{ github.event_name == 'pull_request' && github.event.label.name != 'run-ci' && 'Idle - ' || '' }}Rust source boundaries
@@ -83,44 +77,37 @@ jobs:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
           path: mercury
+          fetch-depth: 0
           persist-credentials: false
-      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
-        with:
-          repository: Lokee86/lexicon-arcana
-          ref: adb8f3bf80260273f76486f1056edb088ac456b9
-          path: tool-sources/lexicon-arcana
-          persist-credentials: false
-      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
-        with:
-          repository: Lokee86/pitlord
-          ref: 9dedd4b556b9e54de514e4cafe4d94093780178f
-          path: tool-sources/pitlord
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: '1.26.5'
-          cache: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v6
         with:
           python-version: '3.12'
-      - name: Build pinned analysis tools
-        shell: bash
-        run: |
-          bin="$RUNNER_TEMP/mercury-standards-bin"
-          mkdir -p "$bin"
-          tool_src="$GITHUB_WORKSPACE/tool-sources/lexicon-arcana"
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/mercury-standards-rust"
-          rustup toolchain install 1.100.0 --profile minimal
-          cargo +1.100.0 build --release --locked --manifest-path "$tool_src/lexicon-cli/Cargo.toml" --bin lexicon
-          cargo +1.100.0 build --release --locked --manifest-path "$tool_src/arcana/Cargo.toml" --bin arcana
-          cp "$CARGO_TARGET_DIR/release/lexicon" "$CARGO_TARGET_DIR/release/arcana" "$bin/"
-          (cd tool-sources/pitlord && GOTOOLCHAIN=local go build -trimpath -buildvcs=false -o "$bin/pitlord" ./cmd/pitlord)
-          echo "$bin" >> "$GITHUB_PATH"
+      - *warlock
       - name: Enforce Mercury naming on tracked files
         working-directory: mercury
         run: |
-          PITLORD=pitlord python -B scripts/test_standards.py Naming
+          python -B scripts/test_standards.py Naming
           python -B scripts/check_semantic_architecture.py --naming-only
-      - name: Enforce the current Rust graph
+      - name: Enforce Rust boundaries, complexity and dependency ratchets
         working-directory: mercury
-        run: python -B scripts/check_semantic_architecture.py --adapters "$GITHUB_WORKSPACE/tool-sources/lexicon-arcana/lexicon/adapters"
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before || 'HEAD^' }}
+        run: |
+          python -B scripts/test_standards.py RustLayers
+          base="$RUNNER_TEMP/mercury-base"
+          mkdir "$base"
+          git archive "$BASE" | tar -x -C "$base"
+          python -B scripts/check_semantic_architecture.py --adapters "$LEXICON_ADAPTERS" --base-repo "$base" --tighten
+          git diff --exit-code -- tools/pitlord/complexity-ratchet.json
+      - name: Report architecture and complexity advisories
+        working-directory: mercury
+        run: |
+          report="$RUNNER_TEMP/architecture.json"
+          pitlord scan --repo . --analyzers architecture,cyclomatic-complexity --path-prefix crates --format json > "$report"
+          jq -r '"## Architecture advisories", (.findings | group_by(.detector)[] | "- \(.[0].detector) — \(length)")' "$report" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: architecture-advisories
+          path: ${{ runner.temp }}/architecture.json
+          if-no-files-found: error

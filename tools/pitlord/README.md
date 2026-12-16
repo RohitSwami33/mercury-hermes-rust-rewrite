@@ -40,18 +40,59 @@ The [rename rollout](../../docs/mercury-rename-plan.md) started with a naming-on
 
 The source rules protect the foundation, restrict stock adapter imports and resolved calls into profile ownership and assembly code, and check cycles between declared areas. The owner rule also applies to calls through fully qualified Rust paths. Runtime lifecycle and persistence are covered by [behavioral tests](../../docs/verification.md). Each stock provider remains independent of other concrete providers through the Cargo check.
 
-Build the exact source revisions specified in the [Standards workflow](../../.github/workflows/standards.yml). The workflow checks out the tools beside Mercury and builds Lexicon and Arcana with Rust and Pitlord with Go. The Lexicon–Arcana pin supplies the Tree-sitter Rust adapter, Cargo workspace import resolution, and support for indexed snapshots.
+Standards and the build tests use the same [Warlock v0.5.3 installer](../../scripts/fetch-warlock.sh). It verifies the platform ZIP before unpacking it. Keep `bin/` and `adapters/` together. With an existing release, put its `bin/` on `PATH` and export `LEXICON_ADAPTERS` pointing to its absolute `adapters/` path.
 
-Run from the repo root with the pinned binaries on `PATH`. Set `LEXICON_ADAPTERS` to the absolute `lexicon/adapters` directory of the pinned tool checkout.
+For a fresh installation, run these commands in Bash from the repository root.
 
 ```sh
+bundle="$PWD/.warlock/tools"
+bash scripts/fetch-warlock.sh "$bundle"
+export PATH="$bundle/bin:$PATH" LEXICON_ADAPTERS="$bundle/adapters"
 python -B scripts/check_semantic_architecture.py --adapters "$LEXICON_ADAPTERS"
 ```
 
-In PowerShell use `$env:LEXICON_ADAPTERS` in that invocation. Pass `--lexicon`, `--arcana`, and `--pitlord` to use explicit executable paths.
+Keep the bundled adapters in place for subsequent scans. In PowerShell use `$env:LEXICON_ADAPTERS` in that invocation. Pass `--lexicon`, `--arcana`, and `--pitlord` to use explicit executable paths. The [contributor walkthrough](../../CONTRIBUTING.md#run-the-standards-checks-locally) also compares a separate base tree and verifies documentation.
 
-The wrapper validates policy, initializes or refreshes Rust facts, checks the current synchronized snapshot and graph evidence, and runs Pitlord. The tool stage bound is 120 seconds with a 300-second overall bound, and Pitlord graph requests have a 90-second deadline. Failures are reported by stage. Fix a missing executable, policy error, incomplete graph or timeout before relying on the result. State stays in ignored `.lexicon/` and `.arcana/` directories. The policy runs without a baseline.
+The wrapper checks that Lexicon and Arcana published the same current snapshot under `.warlock/`, validates graph coverage and runs Pitlord. The full check keeps concrete adapters and gateway assembly out of gateway core and [session export](../../crates/gateway/src/session_export.rs) independent of runtime code. Each stage has 240 seconds within a 420-second total for one tree or 600 seconds for a comparison.
+
+## Cyclomatic complexity
+
+Pitlord measures branching in the indexed Rust sources under `crates/`. The scan reports scores above 15. The [policy](semantic.json) blocks named functions above 25 unless a [reviewed ceiling](complexity-ratchet.json) already applies. Closures use line and column identifiers that change when code moves, so their individual scores stay advisory. Functions with the same name in one file share the highest ceiling for that path and name.
+
+The wrapper checks without writing ceilings by default. After simplifying a function, run the following command and commit the lowered or removed entries. CI runs the same tightening pass and requires a clean diff. The base comparison rejects new or raised ceilings. A move to a new file changes the key, so simplify a high-scoring function before moving it. Remove obsolete entries when deleting a function. Pitlord keeps entries it cannot observe.
+
+```sh
+python -B scripts/check_semantic_architecture.py --adapters "$LEXICON_ADAPTERS" --tighten
+git diff -- tools/pitlord/complexity-ratchet.json
+```
+
+## Layer regressions
+
+Standards builds a second Rust graph from the PR base, the previous main revision on push, or the first parent on a manual run. `pitlord diff --full` applies the same [module rules](layers.json) to both complete graphs. Each new forbidden import or resolved call fails, even when another disappears. Once a removal lands, adding that edge back fails. These rules use no checked-in list of allowed violations.
+
+- Gateway authorization, session lifecycle, workers and messaging stay below server transport and RPC dispatch. Authorization and workers also stay independent of messaging.
+- Engine provider protocols, context preparation and persistence keep execution of tools, plugins and inference outside those modules.
+- Desktop state, local configuration and gateway communication stay independent of presentation. Local configuration stays independent of gateway communication.
+
+## Architecture scan ratchet
+
+For each comparison, the wrapper seeds a temporary `pitlord scan --ratchet` file from the base graph alone. The candidate fails on a new boundary bypass, dependency depth corridor, hub bottleneck or dependency pressure finding. For matching findings, it also rejects increases in hop count, direct dependents of a hub or outgoing dependencies of a file under pressure. Once an improvement lands, the next comparison picks it up automatically.
+
+For `dependency-knots`, Pitlord compares every directed file dependency inside the cycles it detects. The gate includes knots outside the 20 displayed results. A partial repair passes when no new edge becomes cyclic. A new internal import can fail even if the same files still form one knot. An existing edge can also become cyclic when you add a return path. Trace that path before editing the source named in the finding.
+
+Use a separate clean checkout or archive at the intended base revision to run the same comparison locally. Omitting `--base-repo` runs only the full-tree checks.
+
+```sh
+python -B scripts/check_semantic_architecture.py --adapters "$LEXICON_ADAPTERS" --base-repo ../mercury-base
+python -B scripts/test_standards.py RustLayers
+pitlord scan --repo . --path-prefix crates --analyzers architecture,cyclomatic-complexity
+```
+
+The workflow publishes the full scan as `architecture-advisories`. Change impact and symbol bypasses remain advisory. Their lists can reach Pitlord's 20-result limit, so fixing one item can expose an older finding. Inspect the named calls before changing code because tests and re-exports can appear in the graph.
+
+The [workspace rules](semantic.json) own every Rust file under `crates/`. The layer rules cover selected module paths within those owners. Keep both the Rust file and its submodule directory in the matching area when splitting code. Add a failing example to [the Rust fixture](../../scripts/test_standards.py) for each new direction. Promote a clean boundary to the full check when it must hold everywhere.
 
 When moving authentication test fixtures, move their registered wire literals to the new test path and recount them there.
 
 The optional OpenAI adapter preserves the stock `X-Hermes-Session-Id` header and `hermes` error key. Keep the naming exceptions limited to the adapter and its wire tests while clients rely on these fields.
+Named MCP fixture exceptions cover the legacy environment aliases and the sealed token marker accepted by older profiles.

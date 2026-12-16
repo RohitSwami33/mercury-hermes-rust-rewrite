@@ -49,6 +49,7 @@ keyring = { version = "3.6", default-features = false, features = ["windows-nati
 windows = { version = "0.62.2", features = ["Win32_System_Threading", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_Security"] }
 
 [dev-dependencies]
+mercury-optimization-plugin = { path = "../plugins/optimization" }
 # `#[cfg_attr(test, mutants::skip)]` marks code the tests can never reach: the
 # directory sync is an OS call, so a mutant of it cannot be told apart from
 # the real thing in CI.

@@ -54,6 +54,7 @@ mod archived_tools;
 mod authority;
 mod plugin_updates;
 mod scheduler;
+mod session_export;
 mod session_stats;
 mod session_loop;
 mod catalog;
@@ -63,8 +64,10 @@ mod shutdown_bound;
 mod readiness;
 mod storage_notice;
 mod status_report;
+mod summary_preparation;
 pub use status_report::capture_report_environment;
 mod socket_events;
+mod socket_dispatch;
 mod turn_control;
 mod client_hello;
 mod worker_executions;
@@ -191,6 +194,8 @@ pub const METHODS: &[&str] = &[
     "provider.get",
     "provider.set",
     "provider.usage",
+    "model.save_key",
+    "model.disconnect",
     "process.list",
     "process.kill",
     "process.stop",
@@ -258,6 +263,7 @@ pub struct GatewayConfig {
     pub adapters: Vec<messaging::AdapterConfig>,
     pub stock_adapters: Vec<messaging::StockAdapter>,
     pub teams_plugin: Option<stock_plugins::TeamsPlugin>,
+    pub optimization_plugin: Option<OptimizationPlugin>,
     pub messaging_audio: Option<Arc<dyn messaging::AudioService>>,
     #[cfg(any(test, feature = "test-support"))]
     telegram_transport: Option<Arc<dyn mercury_telegram::Transport>>,
@@ -279,6 +285,7 @@ impl GatewayConfig {
             adapters: Vec::new(),
             stock_adapters: Vec::new(),
             teams_plugin: None,
+            optimization_plugin: None,
             messaging_audio: None,
             #[cfg(any(test, feature = "test-support"))]
             telegram_transport: None,
@@ -554,18 +561,13 @@ impl Gateway {
             ensure!(names.insert(adapter.name.clone()), "Duplicate messaging connection name");
         }
         let library = Library::open(&config.library_root)?;
-        let saved_provider = if config.allow_remote {
-            provider::load(library.root())?
-        } else {
-            None
-        };
-        let provider_source = if saved_provider.is_some() {
-            provider::Source::Profile
-        } else {
-            provider::Source::Environment
-        };
-        let (provider_config, provider_route) =
-            saved_provider.unwrap_or_else(|| (config.provider.clone(), Default::default()));
+        // The saved active record wins in every mode (see
+        // provider::boot_provider): local boots must not resurrect an
+        // environment key over a saved or explicitly cleared one. The
+        // hosted-mount refusal above (`mount` requires a local profile)
+        // is unchanged.
+        let (provider_config, provider_route, provider_source) =
+            provider::boot_provider(library.root(), config.provider.clone())?;
         let messaging = messaging::Host::open(library.root(), config.messaging_audio, config.stock_adapters)?;
         let scheduler_store = mercury_engine::cron::Store::open_gateway(library.root())?;
         // A wildcard bind serves remote peers, but the local control plane and
@@ -627,6 +629,7 @@ impl Gateway {
             memory_task: StdMutex::new(None),
             library,
             provider,
+            optimization_plugin: config.optimization_plugin,
             token: config.token,
             address,
             listen: bound,
@@ -661,6 +664,7 @@ impl Gateway {
             skill_curator: skill_curator::SkillCurator::new(),
             webhook_watches: Mutex::new(std::collections::HashSet::new()),
             webhook_coalescer: Mutex::new(webhooks::Coalescer::default()),
+            mcp_oauth_flows: Arc::new(mercury_engine::mcp_oauth::Flows::default()),
         });
         let restored: Result<()> = async {
             shared.recover_queued().await?;
@@ -846,7 +850,10 @@ struct ListFilter {
     scoped_sessions: Option<std::collections::BTreeSet<String>>,
 }
 
+pub use mercury_engine::prompt_cache::OptimizationPlugin;
+
 struct Shared {
+    optimization_plugin: Option<OptimizationPlugin>,
     authority_epoch: u64,
     hosted_rooms: bool,
     profile_id: String,
@@ -901,6 +908,7 @@ struct Shared {
     skill_curator: skill_curator::SkillCurator,
     webhook_watches: Mutex<std::collections::HashSet<(String, String)>>,
     webhook_coalescer: Mutex<webhooks::Coalescer>,
+    mcp_oauth_flows: Arc<mercury_engine::mcp_oauth::Flows>,
     // Drop the scheduler and other owned resources before the profile becomes available.
     _owner_lock: owner::ProfileLock,
     // Fields drop in declaration order. Notify shutdown only after releasing the lock.
@@ -1085,12 +1093,27 @@ impl Settings {
     }
 }
 
+/// A credential rotation recorded while a session's turn was running.
+/// The session config keeps the running turn's credential until the turn
+/// ends; `Shared::apply_pending_rotation` (worker loop, turn end) and the
+/// admission path then apply it so the next admission uses the new key.
+/// Receipts admitted before the rotation keep their admitted scope.
+#[derive(Clone)]
+struct PendingKeyRotation {
+    /// Saved endpoint id rotated, or `None` for the gateway-wide provider.
+    endpoint_id: Option<String>,
+    api_key: String,
+    /// Credential config the rotation was saved with (base, kind, key).
+    config: Config,
+}
+
 struct LiveSession {
     summary: StdMutex<SessionSummary>,
     dir: PathBuf,
     profile_root: PathBuf,
     settings: StdMutex<Settings>,
     config: StdMutex<Config>,
+    pending_rotation: StdMutex<Option<PendingKeyRotation>>,
     engine: Arc<Mutex<Session>>,
     processes: mercury_engine::ProcessControls,
     delegations: mercury_engine::subagents::DelegationControls,
@@ -1634,6 +1657,7 @@ impl Shared {
                     format!("Could not open session: {e:#}"),
                 )
             })?;
+        engine.set_optimization_plugin(self.optimization_plugin);
         // Opening the engine now holds the same conversation lock as workspace remapping.
         if matches!(&summary.source, mercury_library::SessionSource::Upstream { .. }) && settings.source != "scheduled"
             && self.library.workspace_for_session(id).map_err(RpcError::internal)?.or_else(|| settings.cwd.clone()) != workspace
@@ -1674,6 +1698,7 @@ impl Shared {
             profile_root: profile,
             settings: StdMutex::new(settings.clone()),
             config: StdMutex::new(config),
+            pending_rotation: StdMutex::new(None),
             writer,
             engine: Arc::new(Mutex::new(engine)),
             processes,
@@ -1949,6 +1974,10 @@ impl Shared {
             })
     }
 
+    fn discovers_static_method(&self, method: &str) -> bool {
+        self.auth.teams.installed() || !teams::METHODS.contains(&method)
+    }
+
     async fn dispatch(self: &Arc<Self>, method: &str, params: &Value, peer: &Peer) -> RpcResult {
         let denied = || RpcError::new(4403, "permission_denied", "Permission denied");
         let bound_profile = peer.principal.as_ref()
@@ -2016,6 +2045,7 @@ impl Shared {
             "rpc.discover" => {
                 let protocols = if peer.scoped() { vec![PROTOCOL] } else { vec!["legacy", PROTOCOL] };
                 let methods: Vec<_> = static_methods()
+                    .filter(|method| self.discovers_static_method(method))
                     .filter(|method| peer.member.is_none_or(|actor| self.member_discovers(&actor, method)))
                     .map(str::to_owned)
                     .chain(self.messaging.stock_methods().into_iter().filter(|_| peer.member.is_none()))
@@ -2094,7 +2124,7 @@ impl Shared {
                 archived_tools::page(&self.profile_id, &sid, &view.history, &view.authority.transcript_gaps(), params)
             }
             "session.export" => {
-                let format = export_format(params)?;
+                let format = session_export::format(params).map_err(RpcError::invalid)?;
                 let redact = match params.get("redact") {
                     None | Some(Value::Null) => false,
                     Some(value) => value
@@ -2108,20 +2138,8 @@ impl Shared {
                     let view = lock(&session.view);
                     transcript(&sid, &view.history, Some(&view.authority))
                 };
-                let mut document = session_export_document(&sid, &info, messages);
-                if redact {
-                    redact_export_document(&mut document);
-                }
-                let content = match format {
-                    ExportFormat::Jsonl => {
-                        format!("{}\n", serde_json::to_string(&document).unwrap_or_default())
-                    }
-                    ExportFormat::Json => serde_json::to_string_pretty(&document).unwrap_or_default(),
-                    ExportFormat::Markdown => render_session_export_markdown(&document),
-                };
-                let filename = export_filename(&sid, format);
-                Ok(json!({"session_id":sid,"format":format.normalized(),"filename":filename,
-                    "content":content,"message_count":document["message_count"]}))
+                let document = session_export::document(&sid, &info, messages);
+                Ok(session_export::render(&sid, format, redact, document))
             }
             "session.transcript" => {
                 let session = self.resolve(params).await?;
@@ -2212,6 +2230,24 @@ impl Shared {
                     ));
                 }
                 provider::set(self, params).await
+            }
+            // Same gate as `provider.set`: a provider credential change
+            // needs the provider-admin scope, never merely a canonical
+            // session. Members never reach this arm (their classification
+            // is ProviderAdministration, which member dispatch refuses).
+            "model.save_key" | "model.disconnect" => {
+                if !peer.provider_admin {
+                    return Err(RpcError::new(
+                        4403,
+                        "permission_denied",
+                        "Provider changes require the deployment token",
+                    ));
+                }
+                if method == "model.save_key" {
+                    self.model_save_key(params).await
+                } else {
+                    self.model_disconnect(params).await
+                }
             }
             "process.list" | "process.kill" | "process.stop" => {
                 let session = self.attached(params, peer).await?;
@@ -3580,9 +3616,15 @@ impl Shared {
                 {
                     return Err(RpcError::fenced("session_busy", "Settle queued turns before changing providers", &view));
                 }
+                let changed = saved.model_endpoint != settings.model_endpoint
+                    || saved.generation_options.native_route() != settings.generation_options.native_route()
+                    || saved.generation_options.provider_group != settings.generation_options.provider_group
+                    || config.model != model
+                    || selected.as_ref().is_some_and(|route| route.config != *config);
                 saved.metadata_revision += 1;
                 saved.save(&session.dir).map_err(RpcError::internal)?;
                 *settings = saved;
+                if changed { let _ = mercury_engine::discard_prepared_summary(&session.dir); }
                 if let Some(route) = selected { *config = route.config; }
                 config.model = model.into();
             } else {
@@ -4026,6 +4068,7 @@ impl Shared {
             engine.accept_committed_history(history.clone());
         }
         drop(members);
+        let preparation = engine.take_summary_preparation();
         let mut committing_engine = (hosted || admission.loop_occurrence.is_some()).then_some(engine);
         let unconfirmed_effect = result.as_ref().is_err_and(|error| error.is::<mercury_engine::HostedEffectUnconfirmed>());
         let (status, error) = match result {
@@ -4238,6 +4281,11 @@ impl Shared {
             self.emit_group_round_settlement_locked(&session, &id, &mut view, open_round);
         }
         drop(committing_engine);
+        if status == "complete" && !restricted && !hosted && !cancel.is_cancelled()
+            && let Some(work) = preparation
+        {
+            self.schedule_summary(&session, &admission, work, cancel.clone());
+        }
         if restricted { session.engine.lock().await.accept_committed_history(history); }
         if admission.loop_occurrence.is_some() { self.scheduler_notify.notify_one(); }
         if has_capture { self.memory.wake.notify_one(); }
@@ -4616,56 +4664,6 @@ fn turn_transcript<'a>(
     })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ExportFormat {
-    Jsonl,
-    Json,
-    Markdown,
-}
-
-impl ExportFormat {
-    fn normalized(self) -> &'static str {
-        match self {
-            Self::Jsonl => "jsonl",
-            Self::Json => "json",
-            Self::Markdown => "md",
-        }
-    }
-}
-
-fn export_format(params: &Value) -> std::result::Result<ExportFormat, RpcError> {
-    match params.get("format") {
-        None | Some(Value::Null) => Ok(ExportFormat::Json),
-        Some(value) => {
-            let raw = value
-                .as_str()
-                .ok_or_else(|| RpcError::invalid("format must be a string"))?;
-            match raw.trim().to_ascii_lowercase().as_str() {
-                "" | "jsonl" => Ok(if raw.trim().is_empty() { ExportFormat::Json } else { ExportFormat::Jsonl }),
-                "json" | "snapshot" => Ok(ExportFormat::Json),
-                "md" | "markdown" => Ok(ExportFormat::Markdown),
-                token => Err(RpcError::invalid(format!(
-                    "Unknown format '{token}' - expected one of: jsonl, json, md"
-                ))),
-            }
-        }
-    }
-}
-
-fn export_filename(session_id: &str, format: ExportFormat) -> String {
-    let safe: String = session_id
-        .chars()
-        .filter(|ch| ch.is_alphanumeric() || *ch == '-' || *ch == '_')
-        .collect();
-    let safe = if safe.is_empty() { "session".to_owned() } else { safe };
-    format!("hermes_session_{safe}.{}", format.normalized())
-}
-
-fn session_export_document(session_id: &str, info: &Value, messages: Vec<Value>) -> Value {
-    json!({"id":session_id,"title":info["title"],"source":info["source"],"model":info["model"],
-        "started_at":info["started_at"],"message_count":messages.len(),"messages":messages})
-}
-
 /// One page of the live transcript in the upstream `StoredTranscriptResult` shape.
 /// Mercury pages its in-memory transcript by decimal-offset cursor (upstream cursors are
 /// opaque lineage cursors); `reset` stays false because this live view has no rotated
@@ -4734,523 +4732,6 @@ fn stored_transcript_page(
     Ok(result)
 }
 
-/// Whether a settings/object key names a credential, so its string value
-/// is scrubbed wholesale in a redacted export.
-fn secret_named_key(key: &str) -> bool {
-    let key = key.to_ascii_lowercase();
-    ["password", "passwd", "passphrase", "secret", "token", "api_key", "apikey", "api-key",
-        "access_key", "private_key", "authorization", "credential", "cookie"]
-        .iter().any(|word| key.contains(word))
-}
-
-fn is_export_token_char(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
-}
-
-/// Scrub common credential shapes from one export string: secret-named
-/// `key=value` assignments, `<secret keyword> is <value>` prose, Bearer
-/// tokens, and known token prefixes (`sk-`, `ghp_`, `AKIA…`). This is a
-/// subset of upstream `agent.redact` force mode, applied only when the
-/// caller asked for `redact: true`.
-fn redact_export_text(text: &str) -> String {
-    scrub_secret_keyword_values(&scrub_secret_assignments(text))
-}
-
-/// Opening quote of a scrubbed value, allowing JSON-escaped quotes (`\"v\"`).
-/// Returns the quote byte and whether it was escape-prefixed.
-fn value_quote(bytes: &[u8], at: usize) -> Option<(u8, bool)> {
-    match bytes.get(at) {
-        Some(q @ (b'"' | b'\'')) => Some((*q, false)),
-        Some(b'\\') => match bytes.get(at + 1) {
-            Some(q @ (b'"' | b'\'')) => Some((*q, true)),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-/// Skip the rest of a compound key token (`password` in `password_hash`).
-fn skip_key_tail(bytes: &[u8], mut probe: usize) -> usize {
-    while probe < bytes.len()
-        && (bytes[probe].is_ascii_alphanumeric() || matches!(bytes[probe], b'_' | b'-' | b'.')) {
-        probe += 1;
-    }
-    probe
-}
-
-/// Content end and closer-quote index for a quoted value starting just past
-/// its opener. Plain openers close at the next unescaped quote, so an
-/// interior `\"` stays content. Escaped openers (`\"v\"`, JSON embedded in
-/// text) close at an escaped quote followed by a non-word byte (delimiter
-/// or end), so an interior `\"bravo` stays content without eating the text
-/// after the real closer; absent such a closer, the first escaped quote is
-/// the fallback so following text still survives.
-fn scan_quoted_value(bytes: &[u8], mut value: usize, quote: u8, escaped_opener: bool) -> (usize, Option<usize>) {
-    let mut fallback: Option<usize> = None;
-    while value < bytes.len() {
-        if bytes[value] == b'\\' {
-            if escaped_opener && bytes.get(value + 1) == Some(&quote) {
-                let after = bytes.get(value + 2);
-                if after.is_none_or(|byte| !byte.is_ascii_alphanumeric() && *byte != b'_') {
-                    return (value, Some(value + 1));
-                }
-                if fallback.is_none() { fallback = Some(value); }
-            }
-            value += 2;
-        } else if bytes[value] == quote {
-            return (value, Some(value));
-        } else {
-            value += 1;
-        }
-    }
-    match fallback {
-        Some(at) => (at, Some(at + 1)),
-        None => (bytes.len(), None),
-    }
-}
-
-fn scrub_secret_assignments(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut cursor = 0;
-    while let Some(eq_rel) = text[cursor..].find('=') {
-        let eq = cursor + eq_rel;
-        let mut key_end = eq;
-        while key_end > cursor && bytes[key_end - 1].is_ascii_whitespace() { key_end -= 1; }
-        let mut key_start = key_end;
-        while key_start > cursor && (bytes[key_start - 1].is_ascii_alphanumeric() || matches!(bytes[key_start - 1], b'_' | b'-' | b'.')) {
-            key_start -= 1;
-        }
-        if !secret_named_key(&text[key_start..key_end]) {
-            out.push_str(&text[cursor..=eq]);
-            cursor = eq + 1;
-            continue;
-        }
-        out.push_str(&text[cursor..=eq]);
-        let mut value = eq + 1;
-        while value < bytes.len() && bytes[value].is_ascii_whitespace() { value += 1; }
-        let (quote, escaped) = match value_quote(bytes, value) {
-            Some((quote, escaped)) => (Some(quote), escaped),
-            None => (None, false),
-        };
-        if quote.is_some() { value += if escaped { 2 } else { 1 }; }
-        let start = value;
-        if let Some(quote) = quote {
-            // Quoted values may contain spaces: scan to the matching closer
-            // (see scan_quoted_value), so `password="alpha\"bravo secret"`
-            // cannot leak its tail and following text survives.
-            let (content_end, closer) = scan_quoted_value(bytes, value, quote, escaped);
-            value = content_end;
-            if closer.is_some() || value > start {
-                if escaped { out.push('\\'); }
-                out.push(quote as char);
-            }
-            if value > start {
-                out.push_str("***");
-            }
-            if let Some(quote_at) = closer {
-                if escaped { out.push('\\'); }
-                out.push(quote as char);
-                value = quote_at + 1;
-            }
-        } else {
-            while value < bytes.len() && !bytes[value].is_ascii_whitespace() && !matches!(bytes[value], b'"' | b'\'' | b',' | b'}' | b']') {
-                value += 1;
-            }
-            if value > start {
-                out.push_str("***");
-            }
-        }
-        cursor = value.min(bytes.len());
-    }
-    out.push_str(&text[cursor..]);
-    out
-}
-
-/// Skip whitespace and JSON key quoting (`"key"`, `'key'`, `\"key\"`) between
-/// a secret keyword and its separator.
-fn skip_spaces_and_key_quotes(bytes: &[u8], mut probe: usize) -> usize {
-    loop {
-        while probe < bytes.len() && bytes[probe].is_ascii_whitespace() { probe += 1; }
-        match bytes.get(probe) {
-            Some(b'"' | b'\'') => probe += 1,
-            Some(b'\\') if matches!(bytes.get(probe + 1), Some(b'"' | b'\'')) => probe += 2,
-            _ => break,
-        }
-    }
-    probe
-}
-
-fn scrub_secret_keyword_values(text: &str) -> String {
-    const KEYWORDS: [&str; 15] = ["password", "passwd", "passphrase", "token", "secret",
-        "authorization", "credential", "cookie", "api_key", "api-key", "apikey",
-        "access_token", "auth_token", "access_key", "private_key"];
-    let lower = text.to_ascii_lowercase();
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut cursor = 0;
-    while cursor < bytes.len() {
-        let mut matched: Option<(usize, usize)> = None;
-        for keyword in KEYWORDS {
-            let mut search = cursor;
-            while let Some(rel) = lower[search..].find(keyword) {
-                let start = search + rel;
-                // Segment boundaries count: `_`, camelCase humps, and
-                // non-alphanumerics all separate a credential keyword from
-                // surrounding compound key text (`refresh_token`, `accessToken`).
-                let before_ok = start == 0 || bytes[start - 1] == b'_'
-                    || (!bytes[start - 1].is_ascii_alphanumeric() && bytes[start - 1] != b'_')
-                    || (bytes[start - 1].is_ascii_lowercase() && bytes[start].is_ascii_uppercase());
-                let after = start + keyword.len();
-                let after_ok = bytes.get(after).is_none_or(|byte| *byte == b'_'
-                    || (!byte.is_ascii_alphanumeric() && *byte != b'_')
-                    || (byte.is_ascii_uppercase() && bytes[after - 1].is_ascii_lowercase()));
-                // A bare keyword (no value separator) is prose, not a credential.
-                // A JSON key adds its closing quote before the colon.
-                let probe = skip_spaces_and_key_quotes(bytes, skip_key_tail(bytes, after));
-                let has_separator = bytes.get(probe).is_some_and(|byte| matches!(byte, b':' | b'='))
-                    || lower[probe..].starts_with("is")
-                        && bytes.get(probe + 2).is_none_or(|byte| !byte.is_ascii_alphanumeric());
-                if before_ok && after_ok && has_separator {
-                    if matched.is_none_or(|(best, _)| start < best) {
-                        matched = Some((start, after));
-                    }
-                    break;
-                }
-                search = start + keyword.len();
-            }
-        }
-        let Some((_start, after)) = matched else { break };
-        let mut probe = skip_spaces_and_key_quotes(bytes, skip_key_tail(bytes, after));
-        if lower[probe..].starts_with("is") {
-            probe += 2;
-            while probe < bytes.len() && bytes[probe].is_ascii_whitespace() { probe += 1; }
-        }
-        if matches!(bytes.get(probe), Some(b':' | b'=')) {
-            probe += 1;
-            while probe < bytes.len() && bytes[probe].is_ascii_whitespace() { probe += 1; }
-        }
-        let (quote, escaped) = match value_quote(bytes, probe) {
-            Some((quote, escaped)) => (Some(quote), escaped),
-            None => (None, false),
-        };
-        if quote.is_some() { probe += if escaped { 2 } else { 1 }; }
-        let value_start = probe;
-        let mut closer: Option<usize> = None;
-        if let Some(quote) = quote {
-            // Quoted values may contain spaces: scan to the matching closer
-            // (see scan_quoted_value), so `{"password":"alpha\"bravo
-            // secret"}` cannot leak its tail and following text survives.
-            let (content_end, found) = scan_quoted_value(bytes, probe, quote, escaped);
-            probe = content_end;
-            closer = found;
-        } else {
-            while probe < bytes.len() && !bytes[probe].is_ascii_whitespace() && !matches!(bytes[probe], b'"' | b'\'' | b',' | b'}' | b']') {
-                probe += 1;
-            }
-        }
-        if probe == value_start {
-            out.push_str(&text[cursor..after]);
-            cursor = after;
-            continue;
-        }
-        out.push_str(&text[cursor..value_start]);
-        out.push_str("***");
-        if let Some(quote) = quote
-            && let Some(quote_at) = closer
-        {
-            if escaped { out.push('\\'); }
-            out.push(quote as char);
-            probe = quote_at + 1;
-        }
-        cursor = probe.min(bytes.len());
-    }
-    out.push_str(&text[cursor..]);
-    scrub_bearer_and_known_tokens(&out)
-}
-
-fn scrub_bearer_and_known_tokens(text: &str) -> String {
-    let lower = text.to_ascii_lowercase();
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut cursor = 0;
-    while cursor < bytes.len() {
-        // Bearer tokens first: keep the scheme word, replace the credential.
-        // Any whitespace run (or a colon) may separate scheme and token.
-        if lower[cursor..].starts_with("bearer")
-            && (cursor == 0 || !(bytes[cursor - 1].is_ascii_alphanumeric() || bytes[cursor - 1] == b'_'))
-        {
-            let mut value = cursor + "bearer".len();
-            let mut separated = false;
-            while value < bytes.len() && bytes[value].is_ascii_whitespace() { value += 1; separated = true; }
-            if bytes.get(value) == Some(&b':') {
-                value += 1;
-                while value < bytes.len() && bytes[value].is_ascii_whitespace() { value += 1; }
-                separated = true;
-            }
-            let start = value;
-            while value < bytes.len() && (bytes[value].is_ascii_alphanumeric() || matches!(bytes[value], b'_' | b'-' | b'.' | b'~' | b'+' | b'/' | b'=')) {
-                value += 1;
-            }
-            if separated && value >= start + 8 {
-                out.push_str(&text[cursor..start]);
-                out.push_str("***");
-                cursor = value;
-                continue;
-            }
-        }
-        if is_export_token_char(bytes[cursor]) {
-            let mut end = cursor;
-            while end < bytes.len() && (is_export_token_char(bytes[end]) || matches!(bytes[end], b'.' | b'+' | b'/' | b'=')) { end += 1; }
-            let run = &text[cursor..end];
-            let known = run.len() >= 16 && (run.starts_with("sk-") || run.starts_with("sk-proj-") || run.starts_with("sk_live_") || run.starts_with("SK-")
-                || run.starts_with("ghp_") || run.starts_with("gho_") || run.starts_with("ghs_") || run.starts_with("github_pat_")
-                || run.starts_with("xoxb-") || run.starts_with("xoxp-") || run.starts_with("xoxa-")
-                || run.starts_with("xoxr-") || run.starts_with("AKIA") || run.starts_with("ASIA") || run.starts_with("AIza")
-                || (run.starts_with("eyJ") && run.contains('.')));
-            if known {
-                out.push_str("***");
-            } else {
-                out.push_str(run);
-            }
-            cursor = end;
-            continue;
-        }
-        let next = text[cursor..].chars().next().unwrap_or_default();
-        out.push(next);
-        cursor += next.len_utf8();
-    }
-    out
-}
-
-/// Scrub every string (and object key) in an export document, mirroring
-/// upstream `redact_session_data`: secret-named string values are replaced
-/// wholesale, keys that mask to the same text gain a numeric suffix.
-fn redact_export_document(document: &mut Value) {
-    match document {
-        Value::String(text) => *text = redact_export_text(text),
-        Value::Array(items) => {
-            for item in items {
-                redact_export_document(item);
-            }
-        }
-        Value::Object(fields) => {
-            let mut cleaned = serde_json::Map::new();
-            for (key, mut value) in std::mem::take(fields) {
-                if secret_named_key(&key) && !value.is_null() {
-                    value = json!("***");
-                } else {
-                    redact_export_document(&mut value);
-                }
-                let base = redact_export_text(&key);
-                let mut unique = base.clone();
-                let mut suffix = 2;
-                while cleaned.contains_key(&unique) {
-                    unique = format!("{base}#{suffix}");
-                    suffix += 1;
-                }
-                cleaned.insert(unique, value);
-            }
-            *fields = cleaned;
-        }
-        _ => {}
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn redact_export_text_covers_compound_quoted_and_whitespace_forms() {
-    let cases = [
-        ("{\"refresh_token\":\"refreshsecretvalue\"}", "refreshsecretvalue"),
-        ("{\"accessToken\":\"tokvalue123456\"}", "tokvalue123456"),
-        ("{\"password_hash\":\"hashvalue123456\"}", "hashvalue123456"),
-        ("password:\nnewlinevalsecret", "newlinevalsecret"),
-        ("password\t=\ttabeqsecret", "tabeqsecret"),
-        ("password\tis\ttabsecretvalue", "tabsecretvalue"),
-        ("{'password':'sqkeydqval'}", "sqkeydqval"),
-        ("{\\\"password\\\":\\\"deepsecretvalue\\\"}", "deepsecretvalue"),
-        ("Authorization: opaqueheadervalue123", "opaqueheadervalue123"),
-        ("custom credential: credvalue123456", "credvalue123456"),
-        ("Bearer  abcdefgh12345678", "abcdefgh12345678"),
-        ("Bearer\tabcdefgh12345678", "abcdefgh12345678"),
-        ("Bearer: abcdefgh12345678", "abcdefgh12345678"),
-        ("{\"password\":\"alpha\\\"bravotail secret\"}", "bravotail secret"),
-        ("password=\"alpha\\\"bravotail secret\"", "bravotail secret"),
-        ("{\\\"password\\\":\\\"alpha\\\"bravotail secret\\\"}", "bravotail secret"),
-    ];
-    for (index, (input, secret)) in cases.iter().enumerate() {
-        let out = redact_export_text(input);
-        assert!(!out.contains(secret), "redaction must hide the secret (case {index})");
-        assert!(out.contains("***"), "redaction must mark the scrub (case {index})");
-    }
-    // Text after an escaped-JSON password must survive the scrub.
-    let preserved = redact_export_text("{\\\"password\\\":\\\"hunter2secret\\\"} keep this tail text");
-    assert!(!preserved.contains("hunter2secret"), "escaped-JSON password must be scrubbed");
-    assert!(preserved.contains("keep this tail text"), "following text must survive the scrub");
-    let preserved = redact_export_text("{\"password\":\"alpha\\\"bravotail secret\"} and schema note");
-    assert!(!preserved.contains("bravotail"), "escaped-quote tail must be scrubbed");
-    assert!(preserved.contains("and schema note"), "following text must survive the scrub");
-    let mut document = json!({"token": 123456789012u64, "cookie": "session=cookvalue123",
-        "nested": {"password_hash": "$2b$10$abcdefvalue"}});
-    redact_export_document(&mut document);
-    let rendered = document.to_string();
-    assert!(!rendered.contains("123456789012"), "numeric secret field must be scrubbed");
-    assert!(!rendered.contains("cookvalue123"), "cookie secret must be scrubbed");
-    assert!(!rendered.contains("abcdefvalue"), "nested password hash must be scrubbed");
-}
-
-fn export_heading_text(value: &str) -> String {
-    let text = value.lines().collect::<Vec<_>>().join(" ").trim().to_owned();
-    if text.is_empty() { "unknown".to_owned() } else { text }
-}
-
-fn export_html_escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#x27;")
-}
-
-fn export_fenced_text(text: &str) -> String {
-    let mut fence = "```".to_owned();
-    while text.contains(&fence) {
-        fence.push('`');
-    }
-    format!("{fence}text\n{text}\n{fence}")
-}
-
-fn export_epoch_text(seconds: f64) -> Option<String> {
-    chrono::DateTime::from_timestamp(seconds.floor() as i64, 0)
-        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
-}
-
-fn export_value_timestamp(value: &Value) -> Option<String> {
-    if let Some(seconds) = value.as_f64() {
-        export_epoch_text(seconds)
-    } else {
-        value.as_str().filter(|text| !text.is_empty()).map(str::to_owned)
-    }
-}
-
-fn export_message_text(message: &Value) -> String {
-    if let Some(parts) = message["content"].as_array() {
-        return parts
-            .iter()
-            .filter_map(|part| {
-                part.as_str()
-                    .or_else(|| part["text"].as_str())
-                    .or_else(|| part["content"].as_str())
-                    .filter(|text| !text.is_empty())
-                    .map(str::to_owned)
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-    }
-    if let Some(text) = message["content"].as_str().or_else(|| message["text"].as_str()) {
-        return text.to_owned();
-    }
-    match message.get("content") {
-        Some(value) if !value.is_null() => serde_json::to_string(value).unwrap_or_default(),
-        _ => String::new(),
-    }
-}
-
-fn export_role_label(role: &str) -> String {
-    match role {
-        "user" => "User".to_owned(),
-        "assistant" => "Assistant".to_owned(),
-        _ => {
-            let mut chars = role.chars();
-            match chars.next() {
-                Some(first) => {
-                    first.to_uppercase().collect::<String>() + &chars.as_str().to_ascii_lowercase()
-                }
-                None => "Unknown".to_owned(),
-            }
-        }
-    }
-}
-
-fn render_session_export_markdown(session: &Value) -> String {
-    let session_id = session["id"].as_str().filter(|id| !id.is_empty()).unwrap_or("unknown");
-    let title = session["title"]
-        .as_str()
-        .map(str::trim)
-        .filter(|title| !title.is_empty())
-        .unwrap_or(session_id);
-    let mut lines = vec![format!("# Session: {}", export_heading_text(title))];
-    lines.push(format!("- Session ID: `{session_id}`"));
-    for (key, label) in [("source", "Source"), ("model", "Model")] {
-        if let Some(value) = session[key].as_str().filter(|value| !value.is_empty()) {
-            lines.push(format!("- {label}: `{value}`"));
-        }
-    }
-    if let Some(title) = session["title"]
-        .as_str()
-        .map(|title| title.lines().collect::<Vec<_>>().join(" ").trim().to_owned())
-        .filter(|title| !title.is_empty())
-    {
-        lines.push(format!("- Title: {title}"));
-    }
-    if let Some(started) = session["started_at"]
-        .as_f64()
-        .filter(|seconds| *seconds > 0.0)
-        .and_then(export_epoch_text)
-    {
-        lines.push(format!("- Started: {started}"));
-    }
-    if let Some(count) = session["message_count"].as_u64() {
-        lines.push(format!("- Messages: {count}"));
-    }
-    lines.push(String::new());
-    let visible: Vec<&Value> = session["messages"]
-        .as_array()
-        .map(|messages| {
-            messages
-                .iter()
-                .filter(|message| message["role"].as_str() != Some("system"))
-                .collect()
-        })
-        .unwrap_or_default();
-    if visible.is_empty() {
-        lines.push("_No messages found._".to_owned());
-        lines.push(String::new());
-    }
-    for message in visible {
-        let role = message["role"].as_str().unwrap_or("unknown");
-        let suffix = export_value_timestamp(&message["timestamp"])
-            .map(|timestamp| format!(" - {timestamp}"))
-            .unwrap_or_default();
-        let text = export_message_text(message);
-        if role == "tool" {
-            let tool_name = message["tool_name"]
-                .as_str()
-                .or_else(|| message["name"].as_str())
-                .filter(|name| !name.is_empty())
-                .unwrap_or("tool");
-            lines.push(format!("## Tool: {}{suffix}", export_heading_text(tool_name)));
-            lines.push(String::new());
-            lines.push(format!("<details><summary>{}</summary>", export_html_escape(tool_name)));
-            lines.push(String::new());
-            lines.push(export_fenced_text(&text));
-            lines.push(String::new());
-            lines.push("</details>".to_owned());
-            lines.push(String::new());
-        } else {
-            lines.push(format!("## {}{suffix}", export_role_label(role)));
-            lines.push(String::new());
-            lines.push(text);
-            lines.push(String::new());
-        }
-    }
-    while lines.last().is_some_and(|line| line.is_empty()) {
-        lines.pop();
-    }
-    lines.join("\n") + "\n"
-}
-
 // HTTP/upgrade auth. No proxy or forwarded headers can widen the local authority.
 fn header_token(headers: &HeaderMap) -> Option<&str> {
     let bearer = headers
@@ -5312,12 +4793,21 @@ impl Shared {
     fn provider_route(&self) -> NativeRoute {
         lock(&self.provider).route.clone()
     }
-    fn replace_provider(&self, config: Config, route: NativeRoute) -> (Config, NativeRoute, bool) {
+    /// Swap the active provider. Callers pass the provenance they actually
+    /// established: `Profile` only when the new credential was just written
+    /// to the saved record, so `provider.get` never claims profile storage
+    /// for a key that lives only in memory.
+    fn replace_provider(
+        &self,
+        config: Config,
+        route: NativeRoute,
+        source: provider::Source,
+    ) -> (Config, NativeRoute, bool) {
         let mut state = lock(&self.provider);
         // The model catalog belongs to the provider record, not to the selected model: writing
         // the same endpoint, credential and route again (or only moving the selection) leaves
         // the list every picker already holds valid.
-        let catalog_changed = state.source != provider::Source::Profile
+        let catalog_changed = state.source != source
             || state.config.kind != config.kind
             || state.config.base_url != config.base_url
             || state.config.api_key != config.api_key
@@ -5325,7 +4815,7 @@ impl Shared {
             || state.route != route;
         let old = std::mem::replace(&mut state.config, config);
         let old_route = std::mem::replace(&mut state.route, route);
-        state.source = provider::Source::Profile;
+        state.source = source;
         (old, old_route, catalog_changed)
     }
 
@@ -5334,6 +4824,39 @@ impl Shared {
     /// empty like the stock gateway's: the notification names nothing a client must trust.
     pub(crate) fn announce_catalog_change(&self) {
         let _ = self.catalog_changed.send(());
+    }
+
+    /// Apply a key rotation deferred while this session was running
+    /// (recorded by the model key verbs): once no turn is running, the
+    /// session config takes the rotated credential. The session's
+    /// endpoint scope was already re-minted and persisted when the
+    /// rotation was recorded, so the next admission mints its receipt
+    /// against the new key; receipts admitted earlier keep the scope
+    /// they were admitted under. Lock order matches the rotation writer:
+    /// settings, config, view, pending rotation.
+    fn apply_pending_rotation(&self, session: &LiveSession) {
+        let mut settings = lock(&session.settings);
+        let mut config = lock(&session.config);
+        let view = lock(&session.view);
+        if view.running {
+            return;
+        }
+        let Some(rotation) = lock(&session.pending_rotation).take() else {
+            return;
+        };
+        config.api_key.clone_from(&rotation.api_key);
+        config.base_url.clone_from(&rotation.config.base_url);
+        config.kind = rotation.config.kind;
+        if let Some(endpoint) = &mut settings.model_endpoint
+            && let Ok(fresh) =
+                provider_catalog::ModelEndpoint::new(endpoint.id.clone(), &config)
+            && fresh != *endpoint
+        {
+            *endpoint = fresh;
+            if let Err(error) = settings.save(&session.dir) {
+                eprintln!("Could not save the rotated session provider: {error:#}");
+            }
+        }
     }
 }
 
@@ -5579,7 +5102,7 @@ async fn serve_socket(shared: Arc<Shared>, socket: WebSocket, canonical: bool, t
     });
     // Keep dispatch ordered while the reader continues polling WebSocket
     // control frames. The bounded queue applies backpressure during bursts.
-    let (requests, mut queued) = mpsc::channel(8);
+    let (requests, queued) = mpsc::channel(8);
     let read = async {
         loop {
             let incoming = tokio::select! {
@@ -5621,21 +5144,20 @@ async fn serve_socket(shared: Arc<Shared>, socket: WebSocket, canonical: bool, t
         }
         stop.cancel();
     };
-    let dispatch = async {
-        loop {
-            let request = tokio::select! {
-                biased;
-                _ = stop.cancelled() => break,
-                request = queued.recv() => request,
-            };
-            let Some(request) = request else { break };
-            if let Some(reply) = socket_reply(&shared, &peer, request).await
-                && tx.send(reply).await.is_err()
-            {
-                break;
+    let dispatch = socket_dispatch::dispatch_requests(
+        queued,
+        tx.clone(),
+        stop.clone(),
+        |id| peer.events.is_live(id),
+        {
+            let shared = shared.clone();
+            let peer = peer.clone();
+            move |request| {
+                let (shared, peer) = (shared.clone(), peer.clone());
+                async move { socket_reply(&shared, &peer, request).await }
             }
-        }
-    };
+        },
+    );
     tokio::join!(read, dispatch);
     stop.cancel();
     for (sid, session) in shared.sessions.lock().await.iter() {

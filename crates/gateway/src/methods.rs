@@ -20,6 +20,11 @@ pub(super) const METHODS: &[&str] = &[
     "config.get",
     "config.set",
     "config.show",
+    "connectors.catalog",
+    "connectors.list",
+    "connectors.policy.get",
+    "connectors.policy.set",
+    "connectors.tools",
     "cron.cancel",
     "cron.manage",
     "cron.recover",
@@ -48,7 +53,17 @@ pub(super) const METHODS: &[&str] = &[
     "insights.get",
     "llm.oneshot",
     "machine.facts",
+    "mcp.catalog",
+    "mcp.servers.add",
     "mcp.servers.list",
+    "mcp.servers.oauth.callback",
+    "mcp.servers.oauth.cancel",
+    "mcp.servers.oauth.poll",
+    "mcp.servers.oauth.start",
+    "mcp.servers.remove",
+    "mcp.servers.set_api_key",
+    "mcp.servers.status",
+    "mcp.servers.test",
     "model.options",
     "onboarding.state",
     "plugins.catalog.lookup",
@@ -138,6 +153,14 @@ pub(super) const METHODS: &[&str] = &[
 
 /// Methods reserved for the private profile client.
 const PRIVATE: &[&str] = &[
+    "mcp.servers.add",
+    "mcp.servers.oauth.callback",
+    "mcp.servers.oauth.cancel",
+    "mcp.servers.oauth.poll",
+    "mcp.servers.oauth.start",
+    "mcp.servers.remove",
+    "mcp.servers.set_api_key",
+    "mcp.servers.test",
     "session.search.rebuild",
     "profiles.configure", "profiles.create", "profiles.set_asset", "projects.add_folder", "projects.archive", "projects.create", "projects.delete", "projects.record_repos", "projects.remove_folder", "projects.set_active", "projects.set_primary", "projects.update", "rollback.restore", "spawn_tree.save",
     "session.archive", "session.branch_stored", "session.context.refresh", "session.delete", "session.prune", "session.save", "session.set_hidden", "session.workspace.move", "terminal.resize", "llm.oneshot", "complete.path", "rollback.diff", "config.set", "tools.configure",
@@ -146,6 +169,11 @@ const PRIVATE: &[&str] = &[
     "free_tier.provision", "free_tier.ack_notice", "free_tier.challenge_result",
     "display.install", "display.lease.acquire", "display.lease.release", "display.start", "display.stop", "display.thumbnail",
     "skill.protect", "skill.review.approve", "skill.review.get", "skill.review.list", "skill.review.reject", "skill.rollback",
+    "connectors.policy.set",
+    // Model key verbs change the active provider credential, like
+    // `provider.set`: private local client only (the provider-admin
+    // gate in `dispatch` still applies on top of this).
+    "model.save_key", "model.disconnect",
     "worker.adopt", "worker.persist", "worker.register",
 ];
 
@@ -1350,11 +1378,15 @@ fn unlink_profile_assets(dir: &Path, asset: &str) -> Result<usize> {
     Ok(removed)
 }
 
+mod cache_maintenance;
 mod btw;
+mod connectors;
 mod delegation;
 mod dispatch;
+mod mcp;
 mod external_routine;
 mod images;
+mod model;
 mod native_cron;
 mod plugins_catalog;
 mod plugins_manage;

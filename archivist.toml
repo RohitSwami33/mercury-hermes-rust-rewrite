@@ -1,2 +1,2 @@
-root = "docs"
+docs_root = "docs"
 index_file = "INDEX.md"

@@ -930,6 +930,32 @@ async fn snapshot_info_and_revision_describe_the_same_state() {
 }
 
 #[tokio::test]
+async fn cache_maintenance_is_private_and_a_cold_read_does_not_bill() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        base_url: "http://127.0.0.1:1/anthropic".into(), model: "fixture".into(),
+        api_key: "fake-cache-key".into(), ..Default::default()
+    };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    let local = peer(true);
+    let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &local).await;
+    let created = call("session.create", json!({"source":"gui"})).await.unwrap();
+    let session = json!({"session_id":created["session_id"]});
+    call("session.resume", session.clone()).await.unwrap();
+    let action = json!({"session_id":created["session_id"], "action":"keep_alive"});
+    let error = gateway.shared.dispatch("session.compress", &action, &peer(false)).await.unwrap_err();
+    assert_eq!(error.code, 4403);
+    let before = call("session.usage", session.clone()).await.unwrap();
+    assert_eq!(before["prompt_cache"]["state"], "cold");
+    assert_eq!(before["keep_alives"], 0);
+    assert_eq!(call("session.compress", action.clone()).await.unwrap()["sent"], false);
+    assert_eq!(call("session.usage", session).await.unwrap(), before);
+    gateway.shared.admission_paused.cancel();
+    assert_eq!(call("session.compress", action).await.unwrap_err().code, 4001);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn model_options_report_the_catalog_authentication_outcome() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();

@@ -192,7 +192,9 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "config.get" => on(Profile, &["read_configuration"]),
         "config.set" => on(Profile, &["set_configuration"]),
         "config.show" => on(Profile, &["read_configuration"]),
-        "provider.get" | "provider.set" => on(ProviderAdministration, &[]),
+        "provider.get" | "provider.set" | "model.save_key" | "model.disconnect" => {
+            on(ProviderAdministration, &[])
+        }
         "provider.usage" => on(Profile, &["view_model_options"]),
         "session.route"
         | "session.handoff"
@@ -280,7 +282,12 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
                 _ => return Err(UnknownAction),
             },
         },
-        "mcp.servers.list" => on(Profile, &["discover_mcp_servers"]),
+        "mcp.catalog" | "mcp.servers.list" | "mcp.servers.status" | "mcp.servers.test" => {
+            on(Profile, &["discover_mcp_servers"])
+        }
+        "mcp.servers.add" | "mcp.servers.remove" | "mcp.servers.set_api_key"
+        | "mcp.servers.oauth.start" | "mcp.servers.oauth.poll" | "mcp.servers.oauth.callback"
+        | "mcp.servers.oauth.cancel" => on(UnscopedProfile, &[]),
         "memory.providers" => on(Profile, &["discover_memory_providers"]),
         "reload.env" => on(Profile, &["reload_env"]),
         "reload.mcp" => on(Profile, &["reload_mcp"]),
@@ -342,6 +349,20 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "messaging.profile.pair" => on(Messaging, &["pair_connector"]),
         "messaging.profile.pending_pairings" => on(Messaging, &["view_pairings"]),
         "messaging.profile.unpair" => on(Messaging, &["unpair_connector"]),
+        // Connector reads stay on Profile with view_connector_state, mirroring
+        // telegram.status's view_connector_state action on the Profile
+        // target. The classification stays for the owner-facing scope,
+        // but the reads stay off member_profile_read (like
+        // mcp.servers.list), so members neither discover nor
+        // call them; the handlers keep private substrates private.
+        "connectors.catalog" | "connectors.list" | "connectors.tools" | "connectors.policy.get" => {
+            on(Profile, &["view_connector_state"])
+        }
+        // The policy write stays off member_profile_read like the reads
+        // and is PRIVATE-gated in dispatch, so members and non-local
+        // peers never reach the handler; the classification names the
+        // effect for the owner-facing scope.
+        "connectors.policy.set" => on(Profile, &["configure_connector_policy"]),
         _ => return Err(UnknownMethod),
     };
     Ok(operation)
@@ -528,6 +549,22 @@ mod tests {
         let session_diff = classify("rollback.session_diff", &json!({"session_id":"s"})).unwrap();
         assert_eq!(session_diff.target, Target::Session);
         assert_eq!(session_diff.actions, &["view_session"]);
+        // Connector reads mirror telegram.status's view_connector_state
+        // action on the Profile target.
+        for method in [
+            "connectors.catalog",
+            "connectors.list",
+            "connectors.tools",
+            "connectors.policy.get",
+        ] {
+            let classified = classify(method, &json!({})).unwrap();
+            assert_eq!(classified.target, Target::Profile, "{method}");
+            assert_eq!(classified.actions, &["view_connector_state"], "{method}");
+        }
+        let policy_write = classify("connectors.policy.set", &json!({})).unwrap();
+        assert_eq!(policy_write.target, Target::Profile);
+        assert_eq!(policy_write.actions, &["configure_connector_policy"]);
+
         // Only local owners may read image paths on the host.
         for method in ["image.attach_bytes", "image.detach"] {
             let classified = classify(method, &json!({"session_id": "s"})).unwrap();

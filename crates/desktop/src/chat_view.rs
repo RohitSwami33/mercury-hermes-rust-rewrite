@@ -308,6 +308,8 @@ impl Mercury {
             detach.cancel();
         }
         self.run_id = self.run_id.wrapping_add(1);
+        // Old-run picker and capture callbacks will now be discarded.
+        self.advance_draft_epoch();
         self.chat.mark_unready();
         self.chat.held.applying = false;
         let detach = CancellationToken::new();
@@ -977,6 +979,7 @@ impl Mercury {
         let mut followup = Task::none();
         match update {
             Update::PolicyChanged | Update::AccessWithdrawn | Update::SignedOut => {
+                crate::accounts::sign_in::gateway_down(self);
                 if let Some(connection) = &self.chat.connection {
                     self.machines.invalidate(&connection.route);
                 }
@@ -1206,9 +1209,11 @@ impl Mercury {
                     if let Some(current) = &self.current && !typed {
                         let draft = std::fs::read_to_string(current.directory.join("draft.txt")).unwrap_or_default();
                         self.composer = text_editor::Content::with_text(&draft);
+                        self.advance_draft_epoch();
                     }
                     if let Some(current) = &self.current {
-                        self.draft_files = attachments::DraftFiles::load(&current.directory).unwrap_or_default();
+                        // Keep in-flight work if we kept the user's new text.
+                        self.draft_files.files = attachments::DraftFiles::load(&current.directory).unwrap_or_default().files;
                     }
                     self.chat.draft_loaded = true;
                     keep_typed = typed;
@@ -1393,6 +1398,7 @@ impl Mercury {
                 }
             }
             Update::Offline(e) => {
+                crate::accounts::sign_in::gateway_down(self);
                 if matches!(self.chat.connection.as_ref().map(|c| &c.route), Some(remote::Route::Remote { .. })) {
                     if self.chat.ready { let _ = self.save_draft(); }
                     self.bots.clear_remote();
@@ -1401,6 +1407,7 @@ impl Mercury {
                     self.chat.pending_queue.clear(); self.chat.pending_plugin=None; self.chat.quick_prompt=None;
                     if !self.chat.pause.active() { self.chat.pending=None; self.chat.submitting=false; }
                     self.composer = text_editor::Content::new(); self.draft_files = attachments::DraftFiles::default();
+                    self.advance_draft_epoch();
                     self.tabs = tabs::State::default();
                     self.terminal.clear_context();
                     if let Some(current) = &mut self.current { current.title = "New chat".into(); }
@@ -1463,6 +1470,7 @@ impl Mercury {
                     {
                         self.composer = text_editor::Content::new();
                         self.clear_draft_files();
+                        self.advance_draft_epoch();
                         if let Err(e) = self.save_draft() {
                             self.error(e);
                         }

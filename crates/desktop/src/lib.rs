@@ -485,7 +485,7 @@ enum Message {
     QueueCurrent, QueueResume, QueuePause,
     SessionMenu(String), TogglePin(String), ArchiveSession(String, bool),
     MessageMenu(u64, usize, usize), Resend(u64, usize), ToggleToolRun(u64, usize, usize, bool), TogglePinnedSection, ToggleAgentChats(String), ToggleFolder(String),
-    ComposerMenu, ComposerCut, ComposerCopy, ComposerPaste, ComposerSelectAll, PasteIntoComposer(u64, Option<String>),
+    ComposerMenu, ComposerCut, ComposerCopy, ComposerPaste, ComposerSelectAll, PasteIntoComposer(u64, u64, Option<String>),
     CatalogPinned(u64, String, bool, Result<serde_json::Value, String>),
     /// Reordering pinned chats by dragging (reorderable-list.tsx).
     PinDrag(PinDrag),
@@ -494,7 +494,7 @@ enum Message {
     CatalogSessionChanged(u64, String, bool, Result<serde_json::Value, String>),
     RenameFor(String),
     CommandSearch(String), CommandSource(command_center::Source), CommandRefresh, CommandOpenSession(String),
-    ToggleSessionFilter, ToggleAgentsMenu, PickAgent(String), ToggleThinking(usize, usize), PasteImageCheck(iced::window::Id), PastedImage(u64, bool, Result<Option<std::path::PathBuf>, String>), ArchiveFilter(ArchiveFilter), SessionOrder(session_order::SessionOrder),
+    ToggleSessionFilter, ToggleAgentsMenu, PickAgent(String), ToggleThinking(usize, usize), PasteImageCheck(iced::window::Id), PastedImage(u64, u64, bool, Result<Option<std::path::PathBuf>, String>), ArchiveFilter(ArchiveFilter), SessionOrder(session_order::SessionOrder),
     Statusbar(statusbar::Action),
     Appearance(appearance::Action),
     Tab(tabs::Action),
@@ -570,6 +570,9 @@ struct ArchiveScope {
 
 struct Mercury {
     intro_width:f32, backdrop: bool, backdrop_image: Option<iced::widget::image::Handle>, portal_connected: bool, draft_revision:u64, draft_save_pending:bool,
+    /// Identifies the composer draft. It advances whenever the draft is replaced or ended, so a
+    /// delayed clipboard read or attachment capture can tell it no longer belongs here.
+    draft_epoch:u64,
     library: Option<Library>, sessions: Vec<SessionSummary>, current: Option<SessionSummary>,
     project: Option<Project>, projects: Vec<Project>,
     session: Option<Arc<tokio::sync::Mutex<Session>>>, history: History,
@@ -634,7 +637,7 @@ impl Mercury {
     fn new() -> (Self, Task<Message>) {
         free_tier::reserve_on_first_launch();
         let mut app = Self {
-            intro_width: 960.0, backdrop: Session::default_dir().ok().is_some_and(|dir|backdrop::enabled(&dir)), backdrop_image:None, portal_connected:portal::is_available(), draft_revision:0, draft_save_pending:false,
+            intro_width: 960.0, backdrop: Session::default_dir().ok().is_some_and(|dir|backdrop::enabled(&dir)), backdrop_image:None, portal_connected:portal::is_available(), draft_revision:0, draft_save_pending:false, draft_epoch:0,
             library: None, sessions: vec![], current: None, project: None, projects: vec![],
             session: None, history: History::default(), rendered: vec![], composer: text_editor::Content::new(),
             config: Preferences::load(), screen: Screen::Chat, search: String::new(), workspace_path: String::new(),
@@ -782,12 +785,13 @@ impl Mercury {
     fn paste_clipboard(&mut self, fallback_to_text: bool) -> Task<Message> {
         self.composer_menu = false;
         let epoch = self.run_id;
+        let draft = self.draft_epoch;
         Task::perform(
             async {
                 tokio::task::spawn_blocking(attachments::clipboard_image).await
                     .map_err(|e| e.to_string()).and_then(|result| result)
             },
-            move |result| Message::PastedImage(epoch, fallback_to_text, result))
+            move |result| Message::PastedImage(epoch, draft, fallback_to_text, result))
     }
     fn error(&mut self, text: impl Into<String>) {
         let text = text.into();
@@ -881,6 +885,7 @@ impl Mercury {
     }
     /// Read a finished reply aloud during auto-read or a voice conversation.
     fn read_finished_reply(&mut self) -> Task<Message> {
+        self.voice.end_unspoken_conversation();
         let wait_for_dictation = self.voice.defer_automatic_reply();
         if (self.reads_replies_now() || wait_for_dictation)
             && let Some((turn_index, turn))=self.history.turns.iter().enumerate().next_back()
@@ -898,6 +903,14 @@ impl Mercury {
     fn clear_draft_files(&mut self) {
         if !self.draft_files.files.is_empty() && let Some(current) = &self.current
             && let Err(error) = self.draft_files.replace(&current.directory, vec![]) { self.error(error); }
+    }
+    /// Ends the composer draft. A clipboard read or capture started for it checks this before it
+    /// lands, so a delayed result cannot join the next draft of the same chat.
+    fn advance_draft_epoch(&mut self) {
+        self.draft_epoch = self.draft_epoch.wrapping_add(1);
+        // Discarded callbacks cannot release their slots in the next draft.
+        self.draft_files.pending = 0;
+        self.draft_files.picking = None;
     }
     fn rebuild_markdown(&mut self) {
         self.rendered = self.history.turns.iter().map(|turn| turn.entries.iter().map(|entry| match entry {
@@ -1284,6 +1297,7 @@ impl Mercury {
         if self.hud.on && matches!(&message, Message::Edit(_) | Message::Send | Message::Gateway(..)) { self.hud.touch(); }
         if matches!(&message,Message::Models(models::Action::Disconnected(_))|Message::PortalStart){self.billing.clear();}
         let work = self.update_inner(message);
+        accounts::sign_in::retain_local(self);
         let after = (self.config.kind, self.config.base_url.clone(), self.config.model.clone(), self.config.api_key.clone(), self.config.cliproxyapi.clone(), serde_json::json!(self.models.options));
         let changed = before != after;
         if changed { self.chat.settings_explicit = true; }
@@ -1547,19 +1561,19 @@ impl Mercury {
                 }
                 return self.paste_clipboard(false);
             }
-            Message::PastedImage(epoch, _, Ok(Some(path))) if epoch == self.run_id => {
+            Message::PastedImage(epoch, draft, _, Ok(Some(path))) if epoch == self.run_id && draft == self.draft_epoch => {
                 return self.attachment_action(attachments::Action::Pasted(path));
             }
-            Message::PastedImage(epoch, true, Ok(None)) if epoch == self.run_id => {
+            Message::PastedImage(epoch, draft, true, Ok(None)) if epoch == self.run_id && draft == self.draft_epoch => {
                 // No image on the clipboard: the menu's Paste inserts its text.
-                return iced::clipboard::read().map(move |contents| Message::PasteIntoComposer(epoch, contents));
+                return iced::clipboard::read().map(move |contents| Message::PasteIntoComposer(epoch, draft, contents));
             }
             Message::PastedImage(.., Ok(Some(path))) => {
-                // The chat moved on before the clipboard came back: drop the copy it wrote.
+                // The chat or draft moved on before the clipboard came back: drop the copy it wrote.
                 let _ = std::fs::remove_file(path);
             }
             Message::PastedImage(..) => {}
-            Message::PasteIntoComposer(epoch, Some(contents)) if epoch == self.run_id => {
+            Message::PasteIntoComposer(epoch, draft, Some(contents)) if epoch == self.run_id && draft == self.draft_epoch => {
                 let edit = self.update_inner(Message::Edit(text_editor::Action::Edit(text_editor::Edit::Paste(std::sync::Arc::new(contents)))));
                 return Task::batch([edit, widget::operation::focus(COMPOSER_ID)]);
             }
@@ -2119,6 +2133,9 @@ impl Mercury {
                 return self.scheduled.update(action, self.config.clone()).map(Message::Scheduled);
             }
             Message::LocalGateway(action) => {
+                if matches!(action, local_gateway::Action::Stop | local_gateway::Action::Restart) {
+                    accounts::sign_in::gateway_down(self);
+                }
                 let profile = self.library.as_ref().map(|library| library.root().to_path_buf());
                 return self.local_gateway.update(action, profile, self.config.clone()).map(Message::LocalGateway);
             }
@@ -2169,6 +2186,7 @@ impl Mercury {
                 if let Some(library) = &self.library && let Err(error) = self.appearance.flush(library.root()) { self.error(crate::tr_format!("Could not save appearance settings: {error}", "无法保存外观设置：{error}", "無法儲存外觀設定：{error}")); return Task::none(); }
                 if let Err(error) = self.save_draft() { self.error(crate::tr_format!("Could not save your draft: {error}", "无法保存草稿：{error}", "無法儲存草稿：{error}")); return Task::none(); }
                 if let Some(detach) = self.chat.detach.take() { detach.cancel(); }
+                accounts::sign_in::gateway_down(self);
                 self.messaging.shutdown();
                 self.project_discovery.stop();
                 if let Some(cancel) = self.portal_cancel.take() { cancel.cancel(); }
@@ -2373,6 +2391,7 @@ impl Mercury {
                 if view==settings::View::Vault { self.profile_settings.feedback=None; self.settings_view=view; self.screen=Screen::Provider; return vault::update(self,vault::Message::Refresh); }
                 if view==settings::View::Sessions && let Some(lib)=&self.library {self.profile_settings.archived(lib);}
                 self.profile_settings.feedback=None; self.settings_view = view; self.screen = Screen::Provider;
+                if view==settings::View::Accounts { return accounts::sign_in::refresh(self, None); }
                 if view==settings::View::Safety{return checkpoint_ui::update(self,checkpoint_ui::Action::Refresh);}
                 if view==settings::View::Billing{return billing::update(self,billing::Action::Refresh);}
                 if view==settings::View::About{return machine_versions::update(self,machine_versions::Action::Refresh);}
@@ -2755,7 +2774,7 @@ mod sidebar_row_tests {
         crate::interaction_tests::isolated_ui_test(|| {
             let (mut app, _boot) = Mercury::new();
             let stale = app.run_id.wrapping_add(1);
-            let out = app.update_inner(Message::PastedImage(stale, true, Ok(None)));
+            let out = app.update_inner(Message::PastedImage(stale, app.draft_epoch, true, Ok(None)));
             assert!(iced_runtime::task::into_stream(out).is_none(),
                 "a paste from another chat does not insert its text here");
         });
@@ -2857,11 +2876,11 @@ mod sidebar_row_tests {
             let epoch = app.run_id;
 
             // The menu's Paste asks for the text when the clipboard holds no image ...
-            let out = app.update_inner(Message::PastedImage(epoch, true, Ok(None)));
+            let out = app.update_inner(Message::PastedImage(epoch, app.draft_epoch, true, Ok(None)));
             assert!(iced_runtime::task::into_stream(out).is_some(), "the menu's paste reads the clipboard text");
 
             // ... the composer's Ctrl+V does not: there is nothing to insert, so nothing is read.
-            let out = app.update_inner(Message::PastedImage(epoch, false, Ok(None)));
+            let out = app.update_inner(Message::PastedImage(epoch, app.draft_epoch, false, Ok(None)));
             assert!(iced_runtime::task::into_stream(out).is_none(), "a composer paste with no image does nothing");
         });
     }
@@ -2879,7 +2898,7 @@ mod sidebar_row_tests {
             std::fs::write(&path, b"png").unwrap();
 
             let epoch = app.run_id;
-            let _ = app.update_inner(Message::PastedImage(epoch, true, Ok(Some(path.clone()))));
+            let _ = app.update_inner(Message::PastedImage(epoch, app.draft_epoch, true, Ok(Some(path.clone()))));
             assert!(path.exists(), "the capture still has its file");
             assert_eq!(app.draft_files.pending, 1, "and the capture is counted");
         });
@@ -2903,13 +2922,13 @@ mod sidebar_row_tests {
             let source = tempfile::tempdir().unwrap();
             let path = source.path().join("paste.png");
             std::fs::write(&path, b"png").unwrap();
-            let out = app.update_inner(Message::PastedImage(stale, true, Ok(Some(path.clone()))));
+            let out = app.update_inner(Message::PastedImage(stale, app.draft_epoch, true, Ok(Some(path.clone()))));
             assert!(iced_runtime::task::into_stream(out).is_none(), "the new draft starts no capture");
             assert_eq!(app.draft_files.pending, 0);
             assert!(!path.exists(), "the copy leaves with the chat it was pasted into");
             app.current = None;
             std::fs::write(&path, b"png").unwrap();
-            let _ = app.update_inner(Message::PastedImage(app.run_id, true, Ok(Some(path.clone()))));
+            let _ = app.update_inner(Message::PastedImage(app.run_id, app.draft_epoch, true, Ok(Some(path.clone()))));
             assert!(!path.exists(), "a paste without a chat also releases its copy");
         });
     }

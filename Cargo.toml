@@ -1,12 +1,12 @@
 [workspace]
-members = ["crates/native-speech", "crates/engine", "crates/desktop", "crates/library", "crates/gateway", "crates/gateway/core", "crates/plugins/discord", "crates/plugins/telegram", "crates/plugins/slack", "crates/plugins/whatsapp", "crates/telegram", "crates/python-host", "crates/plugins/reliquary", "crates/support/warlock", "crates/providers/cliproxyapi", "crates/providers/cliproxyapi-launcher", "crates/plugins/teams"]
+members = ["crates/native-speech", "crates/engine", "crates/desktop", "crates/library", "crates/gateway", "crates/gateway/core", "crates/plugins/discord", "crates/plugins/telegram", "crates/plugins/slack", "crates/plugins/whatsapp", "crates/telegram", "crates/python-host", "crates/plugins/reliquary", "crates/support/warlock", "crates/providers/cliproxyapi", "crates/providers/cliproxyapi-launcher", "crates/plugins/teams", "crates/plugins/optimization"]
 default-members = ["crates/desktop"]
 exclude = ["vendor"]
 resolver = "2"
 
 [workspace.package]
 edition = "2024"
-version = "0.3.1"
+version = "0.4.0"
 
 [workspace.dependencies]
 reliquary-memory = { git = "https://github.com/Lokee86/Reliquary.git", rev = "1a18e743c86e4b3ce139af8cf2adf2d04bc7479e" }

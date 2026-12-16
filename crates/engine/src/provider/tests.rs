@@ -3519,6 +3519,25 @@ fn only_hosts_known_to_accept_it_are_asked_to_stream_usage() {
 }
 
 #[tokio::test]
+async fn unmarked_and_fallback_streams_do_not_retain_a_cache_body() {
+    let router = Router::new()
+        .route("/v1/chat/completions", post(|| async { sse(OPENAI_TEXT) }))
+        .route("/v1/messages", post(|| async { sse(ANTHROPIC_TEXT) }));
+    let (base, server) = serve(router).await;
+    let plain = Provider::new(config(format!("{base}/v1"))).unwrap();
+    let fallback = Provider::new(config(format!("{base}/v1/messages")))
+        .unwrap()
+        .protect_fallback(vec!["test-key".into()]);
+    assert!(plain.cache_marks().is_none());
+    assert!(fallback.cache_marks().is_some());
+    for provider in [plain, fallback] {
+        let output = provider.stream_with_evidence(user_messages(), &[], |_| Ok(())).await.unwrap();
+        assert!(output.cache_body.is_none());
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn a_streamed_reply_carries_its_usage_to_the_caller() {
     let (base, server) =
         serve(Router::new().route("/v1/messages", post(|| async { sse(ANTHROPIC_TEXT) }))).await;
@@ -3526,4 +3545,41 @@ async fn a_streamed_reply_carries_its_usage_to_the_caller() {
     let output = provider.stream_with_evidence(user_messages(), &[], |_| Ok(())).await.unwrap();
     assert_eq!(output.usage, Some(crate::usage::Usage { input: 12, output: 4, cache_read: 0, cache_write: 0 }));
     server.abort();
+}
+
+#[tokio::test]
+async fn openrouter_length_preserves_usage_only_for_a_cache_refresh() {
+    let provider = Provider::new(Config {
+        model: "anthropic/claude-fixture".into(),
+        api_key: "unused-fixture".into(),
+        ..config("https://openrouter.ai/api/v1")
+    }).unwrap();
+    assert!(provider.cache_marks().is_some());
+    let wire = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"A\"},\"finish_reason\":\"length\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":4012,\"completion_tokens\":1,",
+        "\"prompt_tokens_details\":{\"cached_tokens\":4000}}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let response = || axum::http::Response::builder()
+        .header("content-type", "text/event-stream")
+        .body(wire).unwrap().into();
+    let normal = provider.read_stream_with_items(response(), &mut |_| Ok(()), false, "", false).await;
+    assert!(normal.is_err());
+    let output = provider.read_stream_with_items(response(), &mut |_| Ok(()), false, "", true)
+        .await.unwrap();
+    let usage = output.usage.unwrap();
+    assert_eq!((usage.cache_read, usage.input, usage.output), (4000, 12, 1));
+    assert!(output.calls.is_empty());
+    // A one-token refresh is expected to hit its limit. A provider refusal
+    // still carries the bill, but cannot count as a successful refresh.
+    assert!(output.maintenance_error.is_none());
+    let refused = axum::http::Response::builder()
+        .header("content-type", "text/event-stream")
+        .body(wire.replace("length", "content_filter")).unwrap().into();
+    let failed = provider.read_stream_with_items(refused, &mut |_| Ok(()), false, "", true)
+        .await.unwrap();
+    assert_eq!(failed.usage.unwrap().cache_read, 4000);
+    assert!(failed.calls.is_empty());
+    assert!(failed.maintenance_error.unwrap().to_string().contains("content filter"));
 }

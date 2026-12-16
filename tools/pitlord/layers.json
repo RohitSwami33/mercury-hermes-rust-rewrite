@@ -1,0 +1,185 @@
+{
+  "version": 1,
+  "areas": [
+    {
+      "id": "gateway-transport",
+      "paths": [
+        "crates/gateway/src/client_hello.rs",
+        "crates/gateway/src/rest.rs", "crates/gateway/src/http_runs.rs",
+        "crates/gateway/src/socket_events.rs", "crates/gateway/src/tls.rs",
+        "crates/gateway/src/upload.rs", "crates/gateway/src/webhooks.rs"
+      ]
+    },
+    {
+      "id": "gateway-dispatch",
+      "paths": [
+        "crates/gateway/src/socket_dispatch.rs", "crates/gateway/src/methods.rs",
+        "crates/gateway/src/methods"
+      ]
+    },
+    {
+      "id": "gateway-authorization",
+      "paths": [
+        "crates/gateway/src/auth.rs", "crates/gateway/src/auth",
+        "crates/gateway/src/authority.rs", "crates/gateway/src/authority",
+        "crates/gateway/src/permissions.rs"
+      ]
+    },
+    {
+      "id": "gateway-sessions",
+      "paths": [
+        "crates/gateway/src/owner", "crates/gateway/src/owner.rs", "crates/gateway/src/session_loop.rs",
+        "crates/gateway/src/session_loop", "crates/gateway/src/session_stats.rs",
+        "crates/gateway/src/session_stats", "crates/gateway/src/turn_control.rs",
+        "crates/gateway/src/replay.rs", "crates/gateway/src/run_projection.rs"
+      ],
+      "exclude_paths": ["crates/gateway/src/owner/cli.rs", "crates/gateway/src/owner/cli"]
+    },
+    {
+      "id": "gateway-workers",
+      "paths": ["crates/gateway/src/worker_executions.rs", "crates/gateway/src/worker_executions"]
+    },
+    {
+      "id": "gateway-messaging",
+      "paths": [
+        "crates/gateway/src/messaging", "crates/gateway/src/messaging.rs", "crates/gateway/src/telegram_host.rs",
+        "crates/gateway/src/telegram_host"
+      ]
+    },
+    {
+      "id": "engine-inference",
+      "paths": [
+        "crates/engine/src/inference.rs", "crates/engine/src/inference",
+        "crates/engine/src/fallback.rs", "crates/engine/src/fallback",
+        "crates/engine/src/subagents.rs", "crates/engine/src/subagents"
+      ]
+    },
+    {
+      "id": "engine-protocol",
+      "paths": [
+        "crates/engine/src/provider.rs", "crates/engine/src/provider",
+        "crates/engine/src/models.rs", "crates/engine/src/models"
+      ],
+      "exclude_paths": ["crates/engine/src/provider/tests.rs"]
+    },
+    {
+      "id": "engine-tools",
+      "paths": [
+        "crates/engine/src/tools.rs", "crates/engine/src/tools",
+        "crates/engine/src/tool_media.rs", "crates/engine/src/shell.rs",
+        "crates/engine/src/shell", "crates/engine/src/processes.rs",
+        "crates/engine/src/processes"
+      ]
+    },
+    {
+      "id": "engine-plugins",
+      "paths": [
+        "crates/engine/src/plugins.rs", "crates/engine/src/plugins",
+        "crates/engine/src/plugin_hooks.rs", "crates/engine/src/plugin_inference.rs",
+        "crates/engine/src/plugin_worker.rs"
+      ]
+    },
+    {
+      "id": "engine-context",
+      "paths": [
+        "crates/engine/src/context.rs", "crates/engine/src/context",
+        "crates/engine/src/prompt_cache.rs", "crates/engine/src/prompt_cache",
+        "crates/engine/src/prompt_snapshot.rs", "crates/engine/src/turn_compaction.rs"
+      ],
+      "exclude_paths": ["crates/engine/src/prompt_cache/lifecycle/tests.rs"]
+    },
+    {
+      "id": "engine-persistence",
+      "paths": [
+        "crates/engine/src/db.rs", "crates/engine/src/checkpoint.rs",
+        "crates/engine/src/checkpoint", "crates/engine/src/memory.rs",
+        "crates/engine/src/memory", "crates/engine/src/history.rs",
+        "crates/engine/src/accounts.rs", "crates/engine/src/accounts",
+        "crates/engine/src/credentials.rs", "crates/engine/src/settings.rs"
+      ]
+    },
+    {
+      "id": "desktop-presentation",
+      "paths": [
+        "crates/desktop/src/ui.rs", "crates/desktop/src/screens.rs",
+        "crates/desktop/src/hud.rs", "crates/desktop/src/chat_view.rs",
+        "crates/desktop/src/chat_view", "crates/desktop/src/appearance.rs",
+        "crates/desktop/src/appearance", "crates/desktop/src/overlays.rs",
+        "crates/desktop/src/window_frame.rs", "crates/desktop/src/bot_screen.rs",
+        "crates/desktop/src/bot_screen", "crates/desktop/src/command_center.rs"
+      ]
+    },
+    {
+      "id": "desktop-state",
+      "paths": [
+        "crates/desktop/src/session_catalog.rs", "crates/desktop/src/session_catalog",
+        "crates/desktop/src/session_order.rs", "crates/desktop/src/chat_scroll.rs",
+        "crates/desktop/src/reply_pause.rs", "crates/desktop/src/usage_frames.rs"
+      ]
+    },
+    {
+      "id": "desktop-gateway",
+      "paths": [
+        "crates/desktop/src/remote.rs", "crates/desktop/src/remote",
+        "crates/desktop/src/local_gateway.rs", "crates/desktop/src/gateway_oauth.rs"
+      ]
+    },
+    {
+      "id": "desktop-config",
+      "paths": [
+        "crates/desktop/src/credential_files.rs", "crates/desktop/src/gateway_registry.rs",
+        "crates/desktop/src/window_bounds.rs"
+      ]
+    }
+  ],
+  "rules": [
+    {
+      "id": "gateway-services-stay-below-dispatch",
+      "type": "forbid_dependency",
+      "from_areas": ["gateway-authorization", "gateway-sessions", "gateway-workers", "gateway-messaging"],
+      "to_areas": ["gateway-dispatch", "gateway-transport"],
+      "relations": ["imports", "calls"],
+      "message": "Keep RPC dispatch and transport outside session, authorization, worker and messaging logic"
+    },
+    {
+      "id": "gateway-authorization-and-workers-stay-independent",
+      "type": "forbid_dependency",
+      "from_areas": ["gateway-authorization", "gateway-workers"],
+      "to_areas": ["gateway-messaging"],
+      "relations": ["imports", "calls"],
+      "message": "Route messaging through gateway coordination, outside authorization and worker execution"
+    },
+    {
+      "id": "engine-protocol-and-context-stay-below-execution",
+      "type": "forbid_dependency",
+      "from_areas": ["engine-protocol", "engine-context"],
+      "to_areas": ["engine-tools", "engine-plugins", "engine-inference"],
+      "relations": ["imports", "calls"],
+      "message": "Keep model protocols and context preparation independent of tool, plugin and inference execution"
+    },
+    {
+      "id": "engine-persistence-stays-below-execution",
+      "type": "forbid_dependency",
+      "from_areas": ["engine-persistence"],
+      "to_areas": ["engine-inference", "engine-tools", "engine-plugins"],
+      "relations": ["imports", "calls"],
+      "message": "Pass data to persistence without invoking inference, tools or plugin execution"
+    },
+    {
+      "id": "desktop-data-stays-below-presentation",
+      "type": "forbid_dependency",
+      "from_areas": ["desktop-state", "desktop-config", "desktop-gateway"],
+      "to_areas": ["desktop-presentation"],
+      "relations": ["imports", "calls"],
+      "message": "Keep session state, local configuration and gateway communication independent of views"
+    },
+    {
+      "id": "desktop-configuration-stays-offline",
+      "type": "forbid_dependency",
+      "from_areas": ["desktop-config"],
+      "to_areas": ["desktop-gateway"],
+      "relations": ["imports", "calls"],
+      "message": "Let the desktop apply local configuration to the gateway"
+    }
+  ]
+}

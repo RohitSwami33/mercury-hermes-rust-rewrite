@@ -38,7 +38,7 @@ Compared [Hermes Desktop 1.0.0](https://hermes-assets.nousresearch.com/releases/
 
 ## Downloads
 
-Download [Mercury v0.3.1](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/tag/v0.3.1) for your platform.
+Download [Mercury v0.4.0](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/tag/v0.4.0) for your platform.
 
 | Platform | Installer or disk image | Archive |
 | --- | --- | --- |
@@ -162,7 +162,7 @@ All three settings sections are optional. You can also use the upstream plugin's
 
 CLIProxyAPI reads the profile’s `.env` each time it loads settings. The `reload.env` RPC rereads that file and reports how many values are new or changed since the last reload for this profile. It leaves running sessions, the process environment and child processes unchanged.
 
-Native clients can list the current provider and saved CLIProxyAPI endpoints with `model.options`. Pass a provider or group handle from that response to `session.create` or the session model update. Clients can also use `generation_options.provider_group` to choose a group on the selected endpoint.
+Native clients can list the current provider and saved CLIProxyAPI endpoints with `model.options`. Pass a provider or group handle from that response to `session.create` or the session model update. Clients can also use `generation_options.provider_group` to choose a group on the selected endpoint. Provider-admin clients save a provider key with `model.save_key` (sealed in the credential store, never echoed back; the reply carries the refreshed provider row and the at-rest storage policy) and clear one with `model.disconnect`, which refuses when nothing is stored for the slug. Both writes share `provider.set`'s provider-admin gate and, for the active provider, its busy gate.
 
 Mercury saves the catalog after discovery, including group membership, model limits, and routing metadata. Startup loads it from disk. A new billing route can reuse the source catalog when it shares the proxy URL, client key, and management key. Opening the model picker or calling `model.options` refreshes a catalog after 30 seconds, with the saved list available if the refresh fails. A successful empty catalog clears the old models. When moving from Python, run discovery once to warm Mercury's credential-scoped cache. Choose **Refresh** in the model picker or pass `{"refresh":true}` to `model.options` to reload immediately.
 
@@ -241,6 +241,10 @@ Mercury runs compatible Python plugins (`plugin.yaml` and `__init__.py` with `re
 - An import of an unavailable private Hermes module fails activation. Check the reported compatibility details or run that plugin through a compatible upstream installation.
 
 The [Python host reference](crates/python-host/README.md) documents process startup, protocol versioning, framing, cancellation, and verification.
+
+With the catalogue's **Plan mode** plugin enabled, new chats start with Plan Mode off. Use `/planmode on` in the chat you want to plan in, `/planmode status` to check its state, and `/planmode approve` or `/planmode off` to leave it. While it is on, write the plan under that chat's workspace `.hermes/plans/` directory.
+
+**Google Workspace via gwscli** uses a standalone `gwscli` install. If the app cannot find it, set `gwscli_path` to the executable's absolute path in the plugin settings. Use `/gwscli` to check the accounts the plugin sees. Mercury asks for a one-time confirmation for the writes and reads the plugin marks for approval.
 
 ### Catalog plugin provenance
 

@@ -1,0 +1,5 @@
+[package]
+name = "mercury-optimization-plugin"
+version.workspace = true
+edition.workspace = true
+publish = false

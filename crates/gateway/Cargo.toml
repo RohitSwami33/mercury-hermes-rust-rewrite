@@ -13,10 +13,12 @@ harness = false
 
 [features]
 warlock = ["mercury-gateway-core/warlock"]
-default = ["reliquary"]
+default = ["reliquary", "optimization"]
+optimization = ["dep:mercury-optimization-plugin"]
 reliquary = ["mercury-gateway-core/reliquary", "dep:mercury-reliquary-plugin"]
 
 [dependencies]
+mercury-optimization-plugin = { path = "../plugins/optimization", optional = true }
 anyhow.workspace = true
 mercury-gateway-core = { path = "core" }
 mercury-discord-plugin = { path = "../plugins/discord" }

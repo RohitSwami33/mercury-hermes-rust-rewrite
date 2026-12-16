@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::path::Path;
 
 mod ledger;
-use ledger::append;
+pub(crate) use ledger::append;
 pub use ledger::{Summary, read, summary};
 
 const LEDGER: &str = "usage.jsonl";
@@ -105,6 +105,11 @@ pub struct Record {
     /// The lifetime the request's cache marks asked for. None when it carried no marks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_ttl: Option<crate::prompt_cache::Tier>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_alive: bool,
+    /// Cost computed from metered tokens and this route's configured prices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_summary_micros: Option<u64>,
     #[serde(flatten)]
     pub usage: Usage,
 }
@@ -128,6 +133,8 @@ pub(crate) fn record(
         model: identity.model.clone(),
         route,
         cache_ttl,
+        keep_alive: false,
+        prepared_summary_micros: None,
         usage,
     };
     if append(directory, &record).is_err() {

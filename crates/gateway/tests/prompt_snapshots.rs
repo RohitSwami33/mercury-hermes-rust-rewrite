@@ -15,6 +15,9 @@ use std::{
 };
 use tokio::{net::TcpListener, sync::broadcast, time::timeout};
 
+#[path = "prompt_snapshots/prepared.rs"]
+mod prepared;
+
 struct Process(Child);
 impl Drop for Process {
     fn drop(&mut self) {
@@ -23,8 +26,16 @@ impl Drop for Process {
     }
 }
 fn launch(root: &Path, base_url: &str) -> Process {
+    launch_with_key(root, base_url, None)
+}
+fn launch_with_key(root: &Path, base_url: &str, key: Option<&str>) -> Process {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mercury-gateway"));
+    command.env_remove("MERCURY_API_KEY");
+    if let Some(key) = key {
+        command.env("MERCURY_API_KEY", key);
+    }
     Process(
-        Command::new(env!("CARGO_BIN_EXE_mercury-gateway"))
+        command
             .args([
                 "gateway",
                 "run",
@@ -36,7 +47,6 @@ fn launch(root: &Path, base_url: &str) -> Process {
             .arg(root)
             .env("MERCURY_BASE_URL", base_url)
             .env("MERCURY_MODEL", "snapshot-fixture")
-            .env_remove("MERCURY_API_KEY")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .spawn()

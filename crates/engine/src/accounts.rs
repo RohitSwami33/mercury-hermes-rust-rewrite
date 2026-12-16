@@ -1,9 +1,8 @@
 //! Settings › Providers › Accounts: the subscription sign-ins beyond Nous
 //! Portal, ported from hermes_cli/web_server_oauth.py `_OAUTH_PROVIDER_CATALOG`
 //! and the device-code flows in hermes_cli/auth_{codex,xai,minimax}.py.
-//! Device-code providers sign in inside the app; "external" ones (Qwen CLI,
-//! Anthropic, Claude Code) run their own CLI in the terminal, exactly as the
-//! Electron card does, and the app reads the credential they leave behind.
+//! Device-code providers sign in inside the app. The Claude CLI signs in under
+//! the selected profile. Other external CLIs keep their terminal flow.
 //! Tokens are stored in the desktop's own `accounts-oauth.json` (0600) and
 //! refreshed before each turn; a chat whose base URL is an account's inference
 //! URL with no API key is authenticated with that account.
@@ -15,14 +14,32 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 use tokio::time::{Instant, sleep};
 
+mod sign_in;
+
+pub use sign_in::{Event, Outcome, SignIn, Start, Step, cli_connected, cli_disconnect};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Flow { DeviceCode, External }
+
+/// A CLI-backed provider's own sign-in, when Mercury can run it and judge its outcome.
+#[derive(Clone, Copy, Debug)]
+pub struct Login {
+    /// The CLI that runs the sign-in.
+    pub program: &'static str,
+    /// Its sign-in argv tail.
+    pub args: &'static [&'static str],
+    pub dir_env: &'static str,
+    pub status: &'static [&'static str],
+    pub logout: &'static [&'static str],
+}
 
 #[derive(Clone, Debug)]
 pub struct Provider {
     pub id: &'static str, pub name: &'static str, pub flow: Flow, pub cli_command: &'static str, pub docs_url: &'static str,
     /// Where chats run once signed in, and a sensible first model.
     pub base_url: &'static str, pub default_model: &'static str, pub description: &'static str,
+    /// The sign-in Mercury can run for this provider; `None` keeps its terminal/device-code flow.
+    pub login: Option<Login>,
 }
 
 const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
@@ -41,22 +58,26 @@ const QWEN_TOKEN_URL: &str = "https://chat.qwen.ai/api/v1/oauth2/token";
 pub const CATALOG: &[Provider] = &[
     Provider { id: "openai-codex", name: "ChatGPT or Codex Subscription", flow: Flow::DeviceCode, cli_command: "hermes auth add openai-codex",
         docs_url: "https://platform.openai.com/docs", base_url: "https://chatgpt.com/backend-api/codex", default_model: "gpt-5.5",
-        description: "Use your ChatGPT Plus, Pro or Business plan" },
+        description: "Use your ChatGPT Plus, Pro or Business plan", login: None },
     Provider { id: "qwen-oauth", name: "Qwen (via Qwen CLI)", flow: Flow::External, cli_command: "qwen",
         docs_url: "https://github.com/QwenLM/qwen-code", base_url: "https://portal.qwen.ai/v1", default_model: "qwen3-coder-plus",
-        description: "Signs in through the Qwen CLI, then Mercury reuses it" },
+        description: "Signs in through the Qwen CLI, then Mercury reuses it", login: None },
     Provider { id: "minimax-oauth", name: "MiniMax (OAuth)", flow: Flow::DeviceCode, cli_command: "hermes auth add minimax-oauth",
         docs_url: "https://www.minimax.io", base_url: "https://api.minimax.io/anthropic", default_model: "MiniMax-M2",
-        description: "MiniMax coding plan" },
+        description: "MiniMax coding plan", login: None },
     Provider { id: "xai-oauth", name: "xAI Grok OAuth (SuperGrok / Premium+)", flow: Flow::DeviceCode, cli_command: "hermes auth add xai-oauth",
         docs_url: "https://hermes-agent.nousresearch.com/docs/guides/xai-grok-oauth", base_url: "https://api.x.ai/v1", default_model: "grok-4",
-        description: "Use your SuperGrok or X Premium+ subscription" },
+        description: "Use your SuperGrok or X Premium+ subscription", login: None },
     Provider { id: "anthropic", name: "Anthropic Account", flow: Flow::External, cli_command: "hermes auth add anthropic",
         docs_url: "https://docs.claude.com/en/api/getting-started", base_url: "https://api.anthropic.com/v1", default_model: "claude-sonnet-4-5",
-        description: "Sign in from the terminal, or use an API key" },
-    Provider { id: "claude-code", name: "Anthropic OAuth: Required Extra Usage Credits to Use Subscription", flow: Flow::External, cli_command: "claude setup-token",
+        description: "Sign in from the terminal, or use an API key", login: None },
+    Provider { id: "claude-code", name: "Anthropic OAuth: Required Extra Usage Credits to Use Subscription", flow: Flow::External, cli_command: "claude auth login",
         docs_url: "https://docs.claude.com/en/docs/claude-code", base_url: "https://api.anthropic.com/v1", default_model: "claude-sonnet-4-5",
-        description: "Set up a Claude Code token from the terminal" },
+        description: "Sign in to Claude Code for this profile",
+        login: Some(Login {
+            program: "claude", args: &["auth", "login"], dir_env: "CLAUDE_CONFIG_DIR",
+            status: &["auth", "status"], logout: &["auth", "logout"],
+        }) },
 ];
 pub fn provider(id: &str) -> Option<&'static Provider> { CATALOG.iter().find(|p| p.id == id) }
 /// The account whose inference URL a chat's base URL names.

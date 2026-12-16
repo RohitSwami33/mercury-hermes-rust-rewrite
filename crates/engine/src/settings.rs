@@ -145,6 +145,7 @@ pub struct ProfileSettings {
     pub plugin_auto_update: bool,
     /// `auto`, `5m` or `1h`: how long prompt cache marks ask the provider to keep the prefix.
     pub prompt_cache_ttl: String,
+    pub prompt_cache_prices: Vec<crate::prompt_cache::Rates>,
     /// Which defaults the saved file was written with. Not a user setting.
     pub settings_version: u32,
 }
@@ -182,7 +183,7 @@ pub struct McpServerSettings {
 /// Which of a server's tools the agent may use, by the server's own tool names. Entries are exact
 /// names or `*`/`?` patterns. `include` keeps only matching tools (an empty list keeps none) and
 /// wins over `exclude`, which drops matching tools.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct McpToolFilter {
     // Keep explicit clears visible when config.set checks the round trip.
@@ -199,7 +200,7 @@ impl McpToolFilter {
         }
     }
 
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         let entries: Vec<&String> = self.include.iter().flatten().chain(&self.exclude).collect();
         ensure!(entries.len() <= 256, "An MCP tool filter can hold at most 256 names");
         ensure!(
@@ -231,7 +232,7 @@ impl Default for ProfileSettings {
         user_char_limit:crate::memory::DEFAULT_USER_CHAR_LIMIT, approval_timeout:300, approval_mode:"smart".into(), max_turns:DEFAULT_MAX_TURNS, settings_version:SETTINGS_VERSION,
         file_read_max_chars:100_000,tool_output_bytes:50000,tool_output_lines:2000,tool_output_line_length:2000,
         delegation: crate::subagents::DelegationSettings::default(),
-        auto_archive:false,auto_archive_days:3,keep_awake:false,plugin_auto_update:true, prompt_cache_ttl:"auto".into() }}
+        auto_archive:false,auto_archive_days:3,keep_awake:false,plugin_auto_update:true, prompt_cache_ttl:"auto".into(), prompt_cache_prices:Vec::new() }}
 }
 // A typed setting may add defaults. No requested field may disappear,
 // including fields inside map entries or lists of objects.
@@ -248,6 +249,11 @@ fn settings_retained(want: &serde_json::Value, got: &serde_json::Value) -> bool 
 }
 
 impl ProfileSettings {
+    /// Use the same model-specific routing rule as a foreground turn.
+    pub(crate) fn openrouter_provider_for(&self, model: &str) -> Option<serde_json::Value> {
+        self.provider_routing.as_ref()?.openrouter_provider_json(model)
+    }
+
     pub fn load(root:&Path)->Result<Self>{
         match fs::File::open(root.join("agent-settings.json")) {
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(Self::default()),
@@ -292,6 +298,7 @@ impl ProfileSettings {
         ensure!((1..=1_000_000).contains(&self.memory_char_limit) && (1..=1_000_000).contains(&self.user_char_limit),"Memory limits must be between 1 and 1,000,000 characters");
         ensure!(["manual","smart","off"].contains(&self.approval_mode.as_str()),"Approval mode must be manual, smart or off");
         ensure!(crate::prompt_cache::SETTINGS.contains(&self.prompt_cache_ttl.as_str()),"Prompt cache lifetime must be auto, 5m or 1h");
+        crate::prompt_cache::validate(&self.prompt_cache_prices)?;
         ensure!((1..=86400).contains(&self.approval_timeout),"Approval timeout must be between 1 and 86,400 seconds");
         ensure!((1..=1000).contains(&self.max_turns),"Maximum iterations must be between 1 and 1,000");
         ensure!((1..=1_000_000).contains(&self.file_read_max_chars),"File read limit must be between 1 and 1,000,000 characters");
@@ -391,6 +398,17 @@ impl ProfileSettings {
         })
     }
 
+    /// Set one MCP server's tool filter against the settings re-read inside
+    /// the settings lock, so sibling edits made concurrently are never
+    /// overwritten by a load taken outside the lock.
+    pub fn set_mcp_server_tools(root: &Path, url: &str, tools: McpToolFilter) -> Result<Self> {
+        Self::update_locked(root, |previous| {
+            let mut next = previous.clone();
+            next.mcp_server_settings.entry(url.to_owned()).or_default().tools = tools;
+            Ok(next)
+        })
+    }
+
     /// Retain the saved choice while invalidating deliveries admitted under a removed activation.
     pub fn invalidate_plugin_memory(root: &Path, plugin_id: &str) -> Result<Self> {
         Self::update_locked(root, |previous| {
@@ -400,6 +418,15 @@ impl ProfileSettings {
             }
             Ok(next)
         })
+    }
+
+    /// Apply a checked edit under the profile settings lock: `modify` sees
+    /// the settings re-read inside the lock, so a caller-side revision
+    /// check inside it cannot race a concurrent writer between the check
+    /// and the save. The save (validate, sync, atomic persist) is the
+    /// existing `update_locked` path; a no-change result writes nothing.
+    pub fn transact(root: &Path, modify: impl FnOnce(&Self) -> Result<Self>) -> Result<Self> {
+        Self::update_locked(root, modify)
     }
 
     fn advance_memory_provider_revision(&mut self) -> Result<()> {
@@ -451,7 +478,7 @@ impl ProfileSettings {
             && self.warlock.as_ref().is_some_and(|warlock| warlock.enabled)
     }
 
-    pub(crate) fn connect_profile_mcp(&self) -> bool {
+    pub fn connect_profile_mcp(&self) -> bool {
         self.mcp_tools && (!self.external_memory_connector
             || (self.memory_provider == MemoryProvider::External && self.memory_tool))
     }
@@ -734,6 +761,25 @@ mod memory_provider_tests {
         assert!(!settings_retained(&requested, &json!([{"model":"first"}])));
         assert!(!settings_retained(&requested, &json!([{"model":"second"}, {"model":"first"}])));
         assert!(!settings_retained(&json!([{"model":"first"}]), &saved));
+    }
+
+    #[test]
+    fn connector_transaction_persists_only_an_accepted_edit_to_current_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let prior = ProfileSettings::update_dotted(root.path(), "clock_tools", json!(false)).unwrap();
+        let saved = ProfileSettings::transact(root.path(), |current| {
+            assert_eq!(current, &prior);
+            Ok(ProfileSettings { mcp_tools: false, ..current.clone() })
+        }).unwrap();
+        assert!(!saved.mcp_tools && !saved.clock_tools);
+        assert_eq!(ProfileSettings::load(root.path()).unwrap(), saved);
+
+        let rejected = ProfileSettings::transact(root.path(), |current| {
+            ensure!(current == &prior, "stale connector revision");
+            Ok(prior.clone())
+        });
+        assert_eq!(rejected.unwrap_err().to_string(), "stale connector revision");
+        assert_eq!(ProfileSettings::load(root.path()).unwrap(), saved);
     }
 
     #[test]

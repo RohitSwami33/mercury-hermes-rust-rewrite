@@ -99,6 +99,15 @@
   ],
   "rules": [
     {
+      "id": "rust-function-complexity",
+      "type": "max_cyclomatic_complexity",
+      "include_paths": ["crates"],
+      "ignore_functions": ["closure@*"],
+      "max_complexity": 25,
+      "ratchet_file": "tools/pitlord/complexity-ratchet.json",
+      "ratchet_tighten": true
+    },
+    {
       "id": "mercury-rust-has-one-owner",
       "type": "require_ownership",
       "scope_paths": [
@@ -135,6 +144,23 @@
         "imports"
       ],
       "message": "Engine and storage source may use shared support and foundational code"
+    },
+    {
+      "id": "gateway-core-stays-below-assembly",
+      "type": "forbid_dependency",
+      "from_areas": ["gateway-core"],
+      "to_areas": ["gateway-assembly", "stock-adapters", "provider-plugins", "plugin-assembly"],
+      "relations": ["imports", "calls"],
+      "message": "Wire concrete adapters and providers in the host, outside gateway core"
+    },
+    {
+      "id": "session-export-uses-captured-data",
+      "type": "forbid_dependency",
+      "from_paths": ["crates/gateway/src/session_export.rs", "crates/gateway/src/session_export"],
+      "to_paths": ["crates"],
+      "to_exclude_paths": ["crates/gateway/src/session_export.rs", "crates/gateway/src/session_export"],
+      "relations": ["imports", "calls"],
+      "message": "Render session exports from captured data without calling back into Mercury"
     },
     {
       "id": "stock-adapters-use-the-gateway-contract",

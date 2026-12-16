@@ -8,7 +8,7 @@ use super::{
     LiveSession, Peer, RpcError, RpcResult, Shared, lock, optional_string, required_string,
 };
 use mercury_engine::{
-    plugins::{PluginCommand, PluginStatus, PythonPlugin},
+    plugins::{PluginCommand, PluginStatus, PythonPlugin, local_session_key},
     settings::ProfileSettings,
 };
 use serde::Serialize;
@@ -699,15 +699,6 @@ impl Shared {
         };
         Ok(json!({"type":"exec","output":output}))
     }
-}
-
-fn local_session_key(profile_name: &str, session_id: &str) -> String {
-    let profile = match profile_name {
-        "default" => "main",
-        "main" => "main~",
-        other => other,
-    };
-    format!("agent:{profile}:local:dm:{session_id}")
 }
 
 #[cfg(test)]
