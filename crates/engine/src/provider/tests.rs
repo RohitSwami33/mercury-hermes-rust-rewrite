@@ -1445,6 +1445,28 @@ fn an_upstream_error_code_leads_the_message_unless_the_message_names_it() {
     }
     assert_eq!(detail(json!({"error":{"code":"a".repeat(64)}})), Some("a".repeat(64)));
     assert_eq!(upstream_detail(None, None), None);
+    // An unusable nested code does not hide a usable top-level one, and a usable nested code wins.
+    for nested in [Value::Null, json!(""), json!(403), json!("403"), json!("out of credit"), json!(["x"])] {
+        let body = json!({"code":"insufficient_balance","error":{"code":nested,"type":"api_error","message":"Insufficient account balance"}});
+        assert_eq!(detail(body).as_deref(), Some("insufficient_balance: Insufficient account balance"), "{nested}");
+    }
+    assert_eq!(detail(json!({"code":"outer_code","error":{"code":"inner_code","message":"Denied"}})).as_deref(), Some("inner_code: Denied"));
+}
+
+/// An error that arrives inside a stream is formatted by its own path. It shows the code the
+/// same way, and an exhausted balance there is a quota failure too.
+#[test]
+fn a_stream_error_shows_the_upstream_code() {
+    let shown = |error: Value| provider_error(&error);
+    let balance = shown(json!({"code":"insufficient_balance","type":"api_error","message":"Insufficient account balance"}));
+    assert_eq!(balance.to_string(), "Provider stream error — insufficient_balance: Insufficient account balance");
+    assert_eq!(balance.downcast_ref::<ProviderFailure>().unwrap().kind, FailureKind::Quota);
+    assert_eq!(shown(json!({"code":"insufficient_balance"})).to_string(), "Provider stream error — insufficient_balance");
+    assert_eq!(shown(json!({"code":429,"message":"Slow down"})).to_string(), "Provider stream error — Slow down");
+    assert_eq!(shown(json!({"message":"rate_limit_exceeded: slow down","code":"rate_limit_exceeded"})).to_string(),
+        "Provider stream error — rate_limit_exceeded: slow down");
+    assert_eq!(shown(json!({})).to_string(), "Provider stream error — Unknown provider error");
+    assert_eq!(shown(json!("plain text")).to_string(), "Provider stream error — plain text");
 }
 
 #[tokio::test]

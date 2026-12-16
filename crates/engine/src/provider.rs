@@ -1195,17 +1195,18 @@ pub(crate) fn is_overflow(error: &anyhow::Error) -> Option<bool> {
 }
 
 fn provider_error(value: &Value) -> anyhow::Error {
-    let message = value
+    let named = value
         .get("message")
         .and_then(Value::as_str)
         .or_else(|| value["detail"].as_str())
-        .or_else(|| value.as_str())
-        .unwrap_or("Unknown provider error");
+        .or_else(|| value.as_str());
+    let message = named.unwrap_or("Unknown provider error");
     let status = ["status", "status_code", "code"].into_iter()
         .find_map(|field| value[field].as_u64().or_else(|| value[field].as_str()?.parse().ok()))
         .and_then(|code| reqwest::StatusCode::from_u16(u16::try_from(code).ok()?).ok());
     let kind = classify_failure(status, value, message, true);
-    let mut failure = ProviderFailure::new(kind, format!("Provider stream error — {message}"));
+    let detail = upstream_detail(Some(value), named).unwrap_or_else(|| message.to_owned());
+    let mut failure = ProviderFailure::new(kind, format!("Provider stream error — {detail}"));
     failure.status = status;
     failure.into()
 }
@@ -3113,14 +3114,17 @@ pub(crate) async fn http_error(mut response: Response, authenticated: bool, kind
 /// What the provider said went wrong: its message, led by its error code when the message does
 /// not already name it. The code is often the only actionable part (`insufficient_balance`).
 fn upstream_detail(value: Option<&Value>, reason: Option<&str>) -> Option<String> {
-    let code = value
-        .and_then(|value| value.pointer("/error/code").or_else(|| value.get("code")))
-        .and_then(Value::as_str)
-        .filter(|code| {
-            (1..=64).contains(&code.len())
-                && code.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
-                && code.bytes().any(|byte| byte.is_ascii_alphabetic())
-        });
+    // The nested code wins when it is usable; a null, empty, numeric or malformed one falls back
+    // to the top-level code instead of hiding it.
+    let usable = |code: &&str| {
+        (1..=64).contains(&code.len())
+            && code.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+            && code.bytes().any(|byte| byte.is_ascii_alphabetic())
+    };
+    let code = value.and_then(|value| {
+        [value.pointer("/error/code"), value.get("code")].into_iter()
+            .find_map(|candidate| candidate.and_then(Value::as_str).filter(usable))
+    });
     match (code, reason) {
         (Some(code), Some(reason)) if !reason.to_ascii_lowercase().contains(&code.to_ascii_lowercase()) => {
             Some(format!("{code}: {reason}"))
