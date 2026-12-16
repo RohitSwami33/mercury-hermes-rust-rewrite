@@ -310,9 +310,11 @@ fn enumerate(
     let handle = match unsafe { FindFirstFileW(PCWSTR(query.as_ptr()), &mut entry) } {
         Ok(handle) => FindHandle(handle),
         Err(error)
-            if [ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND]
-                .iter()
-                .any(|missing| error.code() == missing.to_hresult()) =>
+            if [
+                ERROR_FILE_NOT_FOUND.to_hresult(),
+                ERROR_PATH_NOT_FOUND.to_hresult(),
+            ]
+            .contains(&error.code()) =>
         {
             return Ok(());
         }
