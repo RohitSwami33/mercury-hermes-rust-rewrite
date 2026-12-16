@@ -1530,9 +1530,12 @@ mod trigger_tests {
         // Create still schedules, and an existing routine has no paused save.
         let _ = scheduled.update(Action::Scratch, config());
         scheduled.editor.as_mut().unwrap().prompt = text_editor::Content::with_text("Check the build");
+        scheduled.editor.as_mut().unwrap().model = " routine-model ".into();
         apply(&mut scheduled, Action::Save).await;
         let created = store.jobs().unwrap().into_iter().find(|job| job.prompt == "Check the build").unwrap();
         assert!(created.enabled && created.next_run_at.is_some());
+        assert_eq!(created.model.as_deref(), Some("routine-model"), "a typed model is saved trimmed");
+        assert_eq!(jobs[0].model, None, "an empty model field saves none");
         scheduled.jobs = store.jobs().unwrap();
         let _ = scheduled.update(Action::Edit(created.id.clone()), config());
         apply(&mut scheduled, Action::SavePaused).await;
@@ -1553,6 +1556,17 @@ mod trigger_tests {
         apply(&mut scheduled, Action::SavePaused).await;
         assert!(scheduled.error.is_none(), "{:?}", scheduled.error);
         assert_eq!(store.jobs().unwrap().iter().filter(|job| job.prompt == "Read the news" && !job.enabled).count(), 1);
+
+        // While another change is in flight, neither save starts a second one.
+        let _ = scheduled.update(Action::Scratch, config());
+        scheduled.editor.as_mut().unwrap().prompt = text_editor::Content::with_text("Sent twice");
+        scheduled.busy = true;
+        for save in [Action::Save, Action::SavePaused] {
+            let ignored = scheduled.update(save, config());
+            assert!(iced_runtime::task::into_stream(ignored).is_none(), "a busy screen starts no save");
+        }
+        assert!(scheduled.editor.as_ref().unwrap().draft_key.is_none());
+        assert!(store.jobs().unwrap().iter().all(|job| job.prompt != "Sent twice"));
     }
 
     #[tokio::test]

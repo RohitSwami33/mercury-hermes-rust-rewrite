@@ -283,6 +283,37 @@ mod tests {
     }
 
     #[test]
+    fn a_key_lasts_exactly_its_lifetime_and_carries_the_uuid_variant() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path()).unwrap();
+        let now = instant("2026-12-01T10:00:00Z").unwrap();
+        // The last millisecond of the lifetime still saves. One earlier does not.
+        let edge = key(now - KEY_LIFETIME, 1);
+        assert!(!draft_key_expired(&edge, now));
+        store.create_paused_draft(&edge, draft("2026-12-01T10:05:00Z"), now).unwrap();
+        let older = key(now - KEY_LIFETIME - Duration::milliseconds(1), 2);
+        assert!(draft_key_expired(&older, now));
+        expired(store.create_paused_draft(&older, draft("2026-12-01T10:05:00Z"), now));
+        assert_eq!(store.jobs().unwrap().len(), 1);
+
+        let with_variant = |variant: char| {
+            let mut key = KEY.to_owned();
+            key.replace_range(19..20, &variant.to_string());
+            key
+        };
+        for variant in ['8', '9', 'a', 'b'] {
+            assert!(is_draft_key(&with_variant(variant)), "{variant}");
+        }
+        for variant in ['0', '7', 'c', 'f'] {
+            assert!(!is_draft_key(&with_variant(variant)), "{variant}");
+        }
+
+        // Each refusal tells the user what to do next.
+        assert!(DraftConflict.to_string().contains("already saved"));
+        assert!(DraftExpired.to_string().contains("waited too long"));
+    }
+
+    #[test]
     fn a_draft_key_is_a_uuid_and_each_profile_has_its_own() {
         let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let now = instant("2026-12-01T10:00:00Z").unwrap();
