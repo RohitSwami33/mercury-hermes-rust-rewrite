@@ -1925,7 +1925,6 @@
   ["Show your Nous balance and manage billing on the portal", "查看 Nous 余额并在门户中管理账单", "查看 Nous 餘額並在入口網站管理帳務"],
   ["Show your slash command access (admin / user)", "查看斜杠命令权限（管理员或用户）", "查看斜線命令權限（管理員或使用者）"],
   ["Show:", "显示：", "顯示："],
-  ["Showing first 512 KB.", "仅显示前 512 KB。", "僅顯示前 512 KB。"],
   ["Sidecar control port", "辅助进程控制端口", "輔助程序控制連接埠"],
   ["Sidecar token", "辅助进程令牌", "輔助程序權杖"],
   ["Sign in", "登录", "登入"],
