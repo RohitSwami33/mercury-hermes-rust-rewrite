@@ -106,6 +106,24 @@ Use `gateway admin --help` for available actions and `gateway chat --help` for c
 
 For an interactive Windows terminal, use `mercury-gateway.exe`. The release `Mercury.exe` is a GUI application; when invoking its `gateway` role from a script, capture or redirect stdout and stderr.
 
+### Provider credentials on a headless profile
+
+Check the running profile's storage policy before saving a key. Supply a private file or a secret manager's output through standard input. The key stays out of the command arguments, shell history and process environment.
+
+```sh
+mercury-gateway admin --data-dir "$home" --profile research settings credentials status
+mercury-gateway admin --data-dir "$home" --profile research settings credentials save active --key-stdin < "$key_file"
+mercury-gateway admin --data-dir "$home" --profile research settings provider get
+```
+
+`status` calls `setup.status`. Check `credentials.storage` for `system_store` or `owner_only_files`. In the latter case, read `credentials.reason` and protect the profile directory. If the system store is unavailable, restore access, restart the owner and check again before saving.
+
+Use `active` for the current provider or supply a saved endpoint ID. Redirect one UTF-8 key of up to 4,096 bytes, optionally followed by LF or CRLF. The command reads through end of input and refuses interactive entry. It uses `model.save_key` and returns the owner's storage result. Repeat the save to rotate the key. The owner keeps its own copy under the reported policy. Changing the input file alone has no effect.
+
+To remove the saved credential, run `mercury-gateway admin --data-dir "$home" --profile research settings credentials disconnect active`. This calls `model.disconnect` for that profile. Revoke the key at the provider separately if needed.
+
+Saving and disconnecting require a local owner. Use `--data-dir` or `--profile` to select it when `MERCURY_GATEWAY_URL` is set. Remote connections can check status.
+
 ## Connect
 
 Native clients first send authenticated `POST /api/auth/ws-ticket`, using either `Authorization: Bearer <gateway token>` or `X-Hermes-Session-Token: <gateway token>`. The reply is `{"ticket":"…","ttl_seconds":30}` with `Cache-Control: no-store`.
