@@ -404,6 +404,67 @@ async fn cron_manage_refuses_a_new_run_after_the_owner_starts_draining() {
 }
 
 #[tokio::test]
+async fn a_paused_draft_is_created_once_and_a_changed_resumed_or_deleted_one_conflicts() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config.clone())).await.unwrap();
+    let local = peer(true);
+    // A draft key is a UUIDv7: the time it was made, then random bits.
+    let made_at = |time: chrono::DateTime<chrono::Utc>| {
+        let made = time.timestamp_millis();
+        format!("{:08x}-{:04x}-7a52-8a0e-9c1d3f2a6b7c", made >> 16, made & 0xffff)
+    };
+    let key = &made_at(chrono::Utc::now());
+    let draft = |prompt: &str| json!({"name":"brief","prompt":prompt,"schedule":"* * * * *","paused":true,"draft_id":key});
+    let submit = async |gateway: &RunningGateway, params: Value| gateway.shared.dispatch("cron.submit", &params, &local).await;
+    let conflict = |error: RpcError| {
+        assert_eq!((error.code, error.data["reason"].as_str()), (4090, Some("draft_conflict")), "{}", error.message);
+    };
+
+    let first = submit(&gateway, draft("report")).await.unwrap();
+    assert_eq!((&first["job"]["enabled"], &first["job"]["state"]), (&json!(false), &json!("paused")), "{first}");
+    assert_eq!(submit(&gateway, draft("report")).await.unwrap()["job_id"], first["job_id"]);
+    gateway.shutdown().await.unwrap();
+
+    // A retry after a restart still answers with the first job, and it never ran in between.
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    assert_eq!(submit(&gateway, draft("report")).await.unwrap()["job_id"], first["job_id"]);
+    let manage = async |params: Value| gateway.shared.dispatch("cron.manage", &params, &local).await.unwrap();
+    let listed = manage(json!({"action":"list"})).await;
+    assert_eq!(listed["jobs"].as_array().unwrap().len(), 1, "{listed}");
+    let status = gateway.shared.dispatch("cron.status", &json!({"job_id":first["job_id"]}), &local).await.unwrap();
+    assert_eq!(status["runs"], json!([]), "a paused draft has no run before it is resumed");
+
+    conflict(submit(&gateway, draft("another report")).await.unwrap_err());
+    manage(json!({"action":"resume","name":first["job_id"]})).await;
+    conflict(submit(&gateway, draft("report")).await.unwrap_err());
+    manage(json!({"action":"remove","name":first["job_id"]})).await;
+    conflict(submit(&gateway, draft("report")).await.unwrap_err());
+    assert_eq!(manage(json!({"action":"list"})).await["jobs"], json!([]), "a late retry does not bring a deleted routine back");
+
+    // A key made more than a day ago creates nothing: whether its routine was deleted is unknown.
+    let stale = made_at(chrono::Utc::now() - chrono::Duration::hours(25));
+    let error = submit(&gateway, json!({"prompt":"report","paused":true,"draft_id":stale})).await.unwrap_err();
+    assert_eq!((error.code, error.data["reason"].as_str()), (4100, Some("draft_expired")), "{}", error.message);
+    assert_eq!(manage(json!({"action":"list"})).await["jobs"], json!([]));
+
+    // The key is a lowercase UUIDv7 and only saves a paused routine. Plain creation is unchanged.
+    for params in [
+        json!({"prompt":"report","paused":true,"draft_id":"draft-1"}),
+        json!({"prompt":"report","paused":true,"draft_id":key.to_uppercase()}),
+        json!({"prompt":"report","paused":true,"draft_id":"5d2c8e4a-1f3b-4c6d-8e9f-0a1b2c3d4e5f"}),
+        json!({"prompt":"report","draft_id":made_at(chrono::Utc::now())}),
+        json!({"prompt":"report","paused":true,"draft_id":7}),
+    ] {
+        assert_eq!(submit(&gateway, params.clone()).await.unwrap_err().code, -32602, "{params}");
+    }
+    let (one, two) = (submit(&gateway, json!({"prompt":"report"})).await.unwrap(), submit(&gateway, json!({"prompt":"report"})).await.unwrap());
+    assert_ne!(one["job_id"], two["job_id"]);
+    assert_eq!(one["job"]["enabled"], true);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn native_cron_submit_status_and_cancel_match_the_admission_contract() {
     let dir = tempfile::tempdir().unwrap();
     let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };

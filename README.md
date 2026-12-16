@@ -100,7 +100,7 @@ In an eligible native Reliquary chat, ask the assistant to remember something an
   - skills and MCP servers (HTTP, stdio, OAuth 2.1);
   - the plugin catalog, with Agent Plugins v1 packages running natively;
   - Python plugins, run in the built-in Python interpreter.
-- **Routines (cron):** templates, scripts that collect data or are the whole job, monitors that run only on a change, a sidebar section with countdowns, and one chat per routine that streams its run live.
+- **Routines (cron):** templates, scripts that collect data or are the whole job, monitors that run only on a change, a sidebar section with countdowns, and one chat per routine that streams its run live. **Save paused** keeps a new routine without scheduling it until you resume it.
 - **Pages:** artifacts (with HTML preview in the OS webview), messaging, webhooks, profiles, agents, command center, star map.
 - **Floating windows:**
   - HUD mode with native frosted glass, idle fade and click-through;

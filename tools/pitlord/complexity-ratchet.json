@@ -47,7 +47,7 @@
     "crates/desktop/src/remote.rs#prepare_stock_request_for": 33,
     "crates/desktop/src/remote.rs#watch": 34,
     "crates/desktop/src/remote/tests.rs#stock_profiles_share_the_dashboard_login_and_use_distinct_session_ids": 33,
-    "crates/desktop/src/scheduled.rs#update": 85,
+    "crates/desktop/src/scheduled.rs#update": 84,
     "crates/desktop/src/shortcuts.rs#combo_from_key": 56,
     "crates/desktop/src/shortcuts.rs#format_combo": 36,
     "crates/desktop/src/shortcuts.rs#view": 27,

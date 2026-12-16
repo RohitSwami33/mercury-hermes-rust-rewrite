@@ -1758,6 +1758,7 @@
   ["Save for next restart", "保存并在下次重启时生效", "儲存並在下次重新啟動時生效"],
   ["Save group", "保存群组", "儲存群組"],
   ["Save model settings", "保存模型设置", "儲存模型設定"],
+  ["Save paused", "保存并暂停", "儲存並暫停"],
   ["Save provider", "保存提供商", "儲存供應商"],
   ["Save role changes", "保存角色更改", "儲存角色變更"],
   ["Save settings", "保存设置", "儲存設定"],
