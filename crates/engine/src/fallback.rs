@@ -124,6 +124,16 @@ impl RequiredCapabilities {
         }
         Ok(())
     }
+
+    /// Checks a fallback against its catalog entry. A route whose catalog does not list the model
+    /// stays eligible, except for a turn that carries a clip: nothing says that model hears it.
+    fn check_route(&self, model: Option<&Model>) -> Result<(), &'static str> {
+        match model {
+            Some(model) => self.check_model(model),
+            None if self.audio => Err("model does not advertise audio input"),
+            None => Ok(()),
+        }
+    }
 }
 
 /// Whether the request carries a clip this profile sends as audio, so a fallback has to accept it.
@@ -470,6 +480,7 @@ fn fallback_options(
             .flatten(),
         session_id: base.session_id.clone(),
         cache_tier: base.cache_tier,
+        audio_input: base.audio_input,
         ..Default::default()
     };
     if !proxy {
@@ -626,9 +637,7 @@ impl Chain {
                 self.skipped.push(format!("{label}: {reason}"));
                 continue;
             }
-            if let Some(meta) = &model_meta
-                && let Err(reason) = self.required.check_model(meta)
-            {
+            if let Err(reason) = self.required.check_route(model_meta.as_ref()) {
                 self.skipped.push(format!("{label}: {reason}"));
                 continue;
             }
@@ -723,6 +732,7 @@ mod route_selection_tests {
             cache_tier: crate::prompt_cache::Tier::OneHour,
             max_output_tokens: Some(321),
             reasoning_effort: Some("high".into()),
+            audio_input: crate::settings::AudioInput::Text,
             ..Default::default()
         };
         let native = crate::models::NativeRoute {
@@ -743,6 +753,9 @@ mod route_selection_tests {
         assert_eq!(direct.api_protocol.as_deref(), Some("responses"));
         assert_eq!(direct.api_base_url.as_deref(), Some("https://native.example/v1"));
         assert_eq!(direct.reasoning_effort, None);
+        // The profile's choice about clips follows the turn to every fallback.
+        assert_eq!(proxy.audio_input, crate::settings::AudioInput::Text);
+        assert_eq!(direct.audio_input, crate::settings::AudioInput::Text);
     }
 
     #[test]
@@ -876,7 +889,11 @@ mod route_selection_tests {
         assert_eq!(chain.required.check_model(&text_only), Err("model does not advertise audio input"));
         let hears = Model { id: "hears".into(), supports_audio: Some(true), ..Default::default() };
         assert!(chain.required.check_model(&hears).is_ok());
+        // Nor is a route whose catalog has no entry for the model at all.
+        assert_eq!(chain.required.check_route(None), Err("model does not advertise audio input"));
+        assert!(chain.required.check_route(Some(&hears)).is_ok());
         chain.set_audio(false);
+        assert!(chain.required.check_route(None).is_ok());
         assert!(chain.required.check_model(&uncataloged).is_ok());
 
         // Candidate policy checks free_only (fail-closed for unknown pricing), saved ZDR under
