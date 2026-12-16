@@ -1,5 +1,9 @@
 //! Browser file staging for file.attach. The authenticated profile chooses the directory.
-use super::{Shared, auth::Access, rest::profile_matches};
+use super::{
+    Attachment, Peer, RpcError, RpcResult, Shared, auth::Access,
+    authority::{require_attachment_route, staged_cap_error}, lock, peer_routes::initial_route_generation,
+    required_string, rest::profile_matches,
+};
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json,
@@ -21,6 +25,72 @@ use tempfile::NamedTempFile;
 use uuid::Uuid;
 
 pub(super) const MAX_BYTES: usize = 16 * 1024 * 1024;
+
+impl Shared {
+    pub(super) async fn attach_file(&self, params: &Value, peer: &Peer) -> RpcResult {
+        let session = self.attached(params, peer).await?;
+        let name = required_string(params, "name")?.to_owned();
+        let _admissions = lock(&self.admissions);
+        self.require_admission()?;
+        let summary = lock(&session.summary).clone();
+        let expected = params.get("expected_route_generation").map(|v| v.as_u64().filter(|n| *n > 0)
+            .ok_or_else(|| RpcError::invalid("expected_route_generation must be a positive integer"))).transpose()?.unwrap_or_else(initial_route_generation);
+        let mut view = lock(&session.view);
+        require_attachment_route(&view, expected)?;
+        self.member_session_publication(peer.member, &summary, &["view_session", "attach_files"], || {
+            // Preview first: identify the attachment without writing its
+            // blob, refuse over-cap staging, and only then capture. A
+            // refused `file.attach` leaves no new blob behind.
+            let source = match params.get("staged_upload").filter(|v| !v.is_null()) {
+                Some(descriptor) => Some(if let Some(member) = peer.member {
+                    resolve_scoped(&session.dir, member.member(), descriptor)
+                } else {
+                    resolve_staged(self.library.root(), descriptor)
+                }.map_err(|_| RpcError::invalid("Invalid or unavailable staged upload"))?),
+                None => None,
+            };
+            // A staged upload is read exactly once: the preview and the
+            // capture both derive from these in-memory bytes, so the
+            // checked identity and the stored snapshot cannot diverge
+            // if the source file changes between the two steps (the
+            // `image.*` path variants do the same).
+            let staged_data = match &source {
+                Some(source) => {
+                    let opened = fs::File::open(source).map_err(|e| RpcError::invalid(e.to_string()))?;
+                    Some(Attachment::read_validated(&name, opened).map_err(|e| RpcError::invalid(e.to_string()))?)
+                }
+                None => None,
+            };
+            let preview = match &staged_data {
+                Some(data) => Attachment::preview_bytes(name.clone(), data).map_err(|e| RpcError::invalid(e.to_string()))?,
+                None => Attachment::preview_data_url(name.clone(), required_string(params, "data_url")?).map_err(|e| RpcError::invalid(e.to_string()))?,
+            };
+            let preview_key = preview.blob_path(&session.dir).to_string_lossy().into_owned();
+            if let Some(error) = staged_cap_error(&view.authority.staged, &preview_key, &preview) {
+                return Err(error);
+            }
+            let attachment = match &staged_data {
+                Some(data) => Attachment::capture_bytes(&session.dir, name.clone(), data).map_err(|e| RpcError::invalid(e.to_string()))?,
+                None => Attachment::capture_data_url(&session.dir, name.clone(), required_string(params, "data_url")?).map_err(|e| RpcError::invalid(e.to_string()))?,
+            };
+            let path = attachment.snapshot_path(&session.dir).map_err(|e| RpcError::invalid(e.to_string()))?;
+            let key = path.to_string_lossy().into_owned();
+            if attachment != preview
+                && let Some(error) = staged_cap_error(&view.authority.staged, &key, &attachment)
+            {
+                return Err(error);
+            }
+            if view.authority.staged.get(&key) != Some(&attachment) {
+                let mut next = view.authority.clone();
+                next.staged.insert(key.clone(),attachment.clone());
+                next.persist(&session.writer,None).map_err(RpcError::internal)?;
+                view.authority = next;
+            }
+            Ok(json!({"attached":true,"uploaded":true,"path":path,"name":attachment.name,
+                "ref_text":format!("@file:{key}"),"attachment":attachment}))
+        })
+    }
+}
 
 #[derive(Deserialize)]
 pub(super) struct UploadQuery {

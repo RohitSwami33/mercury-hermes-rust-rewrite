@@ -1,6 +1,7 @@
 use super::*;
 use crate::permissions::{Principal, SessionGrant, SessionOperation};
 use crate::{Approval, ApprovalAction, Clarification};
+use crate::socket_tests::prompt_identity;
 
 async fn started_gateway() -> (tempfile::TempDir, RunningGateway) {
     let dir = tempfile::tempdir().unwrap();
@@ -39,9 +40,11 @@ async fn request_answer_settles_clarification_by_id_across_sessions() {
     let (send, recv) = async_channel::bounded(1);
     {
         let session = shared.session(&holder).await.unwrap();
+        let identity = prompt_identity(shared, &session);
         lock(&session.view).clarifications.insert(
             "req-clarify".into(),
             Clarification {
+                identity,
                 payload: json!({"kind": "clarification", "request_id": "req-clarify"}),
                 expires_ms: i64::MAX,
                 answer: send,
@@ -129,9 +132,11 @@ async fn request_answer_settles_clarification_by_id_across_sessions() {
     let (send, _recv) = async_channel::bounded(1);
     {
         let session = shared.session(&holder).await.unwrap();
+        let identity = prompt_identity(shared, &session);
         lock(&session.view).clarifications.insert(
             "req-stale".into(),
             Clarification {
+                identity,
                 payload: json!({}),
                 expires_ms: 0,
                 answer: send,
@@ -151,6 +156,8 @@ async fn request_answer_settles_clarification_by_id_across_sessions() {
             .await
             .is_err()
     );
+    let session = shared.session(&holder).await.unwrap();
+    lock(&session.view).running = false;
     gateway.shutdown().await.unwrap();
 }
 
@@ -167,6 +174,7 @@ async fn request_answer_settles_tool_approval_by_choice() {
     let (keep_send, keep_recv) = async_channel::bounded(1);
     {
         let session = shared.session(&sid).await.unwrap();
+        let identity = prompt_identity(shared, &session);
         let mut view = lock(&session.view);
         for (id, send) in [
             ("tool-once", once_send),
@@ -181,7 +189,7 @@ async fn request_answer_settles_tool_approval_by_choice() {
                     tool: Some("fixture_tool".into()),
                     expires_ms: i64::MAX,
                     timeout: CancellationToken::new(),
-                    identity: None,
+                    identity: Some(identity.clone()),
                 },
             );
         }
@@ -247,10 +255,11 @@ async fn request_answer_settles_tool_approval_by_choice() {
     assert_eq!(review, json!({"status": "expired"}));
     {
         let session = shared.session(&sid).await.unwrap();
-        let view = lock(&session.view);
+        let mut view = lock(&session.view);
         assert!(view.approvals.contains_key("identity-review"));
         assert!(view.approvals.contains_key("tool-keep"));
         assert!(!view.approvals.contains_key("tool-once"));
+        view.running = false;
     }
     gateway.shutdown().await.unwrap();
 }
@@ -269,9 +278,11 @@ async fn request_answer_expires_a_stale_session_arc_without_settling() {
 
     let (send, recv) = async_channel::bounded(1);
     let holder = shared.session(&sid).await.unwrap();
+    let identity = prompt_identity(shared, &holder);
     lock(&holder.view).clarifications.insert(
         "req-stale-arc".into(),
         Clarification {
+            identity,
             payload: json!({"kind": "clarification", "request_id": "req-stale-arc"}),
             expires_ms: i64::MAX,
             answer: send,

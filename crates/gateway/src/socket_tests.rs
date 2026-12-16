@@ -8,11 +8,28 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest, http::HeaderValue},
 };
 
+/// Establish the same live scope a turn supplies when a fixture injects a
+/// pending request directly instead of starting a provider.
+pub(super) fn prompt_identity(shared: &super::Shared, session: &super::LiveSession) -> super::EffectIdentity {
+    let sid = super::lock(&session.summary).id.clone();
+    let settings = super::lock(&session.settings);
+    let mut view = super::lock(&session.view);
+    view.running = true;
+    super::EffectIdentity {
+        profile: shared.profile_id.clone(),
+        session: sid,
+        workspace: settings.cwd.as_ref().map(|path| path.to_string_lossy().into_owned()),
+        actor: super::EffectActor::operator(None),
+        execution_generation: view.generation,
+        route_generation: Some(view.authority.route.generation),
+    }
+}
+
 #[tokio::test]
 async fn a_scoped_controller_cannot_settle_an_operators_tool_approval() {
     use super::client::{ClientOptions, GatewayClient};
     use super::permissions::{SessionGrant, SessionOperation};
-    use super::{Approval, ApprovalAction, EffectActor, EffectIdentity};
+    use super::{Approval, ApprovalAction, EffectActor};
 
     let profile = tempfile::tempdir().unwrap();
     let gateway = Gateway::start(GatewayConfig::new(profile.path(), Config::from_env()))
@@ -35,24 +52,17 @@ async fn a_scoped_controller_cannot_settle_an_operators_tool_approval() {
         .unwrap();
 
     let (answer, decided) = async_channel::bounded(1);
+    let session = gateway.shared.session(&sid).await.unwrap();
+    let identity = prompt_identity(&gateway.shared, &session);
     {
-        let session = gateway.shared.session(&sid).await.unwrap();
         let mut view = super::lock(&session.view);
-        let identity = EffectIdentity {
-            profile: gateway.shared.profile_id.clone(),
-            session: sid.clone(),
-            workspace: None,
-            actor: EffectActor::operator(None),
-            execution_generation: view.generation,
-            route_generation: None,
-        };
         view.approvals.insert("tool-once".into(), Approval {
             payload: json!({"prompt_id":"tool-once"}),
             action: ApprovalAction::Tool(answer),
             tool: Some("get_current_time".into()),
             expires_ms: i64::MAX,
             timeout: tokio_util::sync::CancellationToken::new(),
-            identity: Some(identity),
+            identity: Some(identity.clone()),
         });
     }
 
@@ -67,7 +77,7 @@ async fn a_scoped_controller_cannot_settle_an_operators_tool_approval() {
         ]
         .into(),
     };
-    let scoped_ticket = gateway.shared.issue_scoped_ticket(grant).unwrap();
+    let scoped_ticket = gateway.shared.issue_scoped_ticket(grant.clone()).unwrap();
     let scoped = GatewayClient::new(ClientOptions::default());
     scoped
         .connect_scoped_grant(&gateway.http_url(), &scoped_ticket)
@@ -87,6 +97,46 @@ async fn a_scoped_controller_cannot_settle_an_operators_tool_approval() {
     );
     scoped.close();
 
+    // A grant that no longer names the current route and a read-only ticket
+    // are both refused at the transport gate before any tool decision.
+    let stale = super::Principal::scoped_at_route(gateway.shared.profile_id.clone(), grant.clone(), 999);
+    let readonly = SessionGrant { operations: [SessionOperation::Read].into(), ..grant };
+    for (ticket, reason) in [
+        (gateway.shared.tickets.issue_scoped(stale).unwrap(), "stale_route"),
+        (gateway.shared.issue_scoped_ticket(readonly).unwrap(), "permission_denied"),
+    ] {
+        let peer = GatewayClient::new(ClientOptions::default());
+        peer.connect_scoped_grant(&gateway.http_url(), &ticket).await.unwrap();
+        let refused = peer.request("approval.respond", json!({
+            "session_id":sid, "prompt_id":"tool-once", "execution_generation":0, "choice":"once",
+        })).await.unwrap_err();
+        assert_eq!(refused.reason(), Some(reason));
+        assert!(decided.try_recv().is_err());
+        peer.close();
+    }
+
+    // A successful callback records the decision at the adapter. Scope refusals
+    // must not consume the prompt or mint a reusable adapter authorization.
+    for reason in ["stale_route", "stale_workspace", "stale_generation", "unsupported_profile"] {
+        let mut stale = identity.clone();
+        match reason {
+            "stale_route" => stale.route_generation = Some(999),
+            "stale_workspace" => stale.workspace = Some("/private/workspace-canary".into()),
+            "stale_generation" => stale.execution_generation += 1,
+            _ => stale.profile = "private-profile-canary".into(),
+        }
+        super::lock(&session.view).approvals.get_mut("tool-once").unwrap().identity = Some(stale);
+        let refused = gateway.shared.answer_prompt_checked(
+            &session, "tool-once", identity.execution_generation, &super::messaging::Response::Approve,
+            None, &EffectActor::operator(None),
+            || panic!("adapter persisted a refused decision"),
+        ).unwrap_err();
+        assert_eq!(refused.data["reason"], reason);
+        assert!(!refused.value().to_string().contains("canary"));
+        assert!(decided.try_recv().is_err());
+    }
+    super::lock(&session.view).approvals.get_mut("tool-once").unwrap().identity = Some(identity);
+
     // The operator that admitted the turn settles it on the same transport.
     let settled = native
         .request(
@@ -97,6 +147,7 @@ async fn a_scoped_controller_cannot_settle_an_operators_tool_approval() {
         .unwrap();
     assert_eq!(settled["status"], "resolved");
     assert_eq!(decided.try_recv(), Ok(true));
+    super::lock(&session.view).running = false;
     native.close();
     gateway.shutdown().await.unwrap();
 }
@@ -605,6 +656,25 @@ async fn prompt_background_admits_a_background_receipt() {
         .await
         .unwrap();
     assert_eq!(retry["admission_id"], admission_id);
+
+    // Identical content from a different actor cannot read back the owner's
+    // admission by reusing its key, even through the foreground RPC.
+    let ticket = gateway.shared.issue_scoped_ticket(super::SessionGrant {
+        actor: "foreign-actor-canary".into(),
+        sessions: [sid.clone()].into(),
+        operations: [super::SessionOperation::Read, super::SessionOperation::Submit].into(),
+    }).unwrap();
+    let scoped = GatewayClient::new(ClientOptions::default());
+    scoped.connect_scoped_grant(&gateway.http_url(), &ticket).await.unwrap();
+    scoped.request("session.resume", json!({"session_id":sid})).await.unwrap();
+    for method in ["prompt.background", "prompt.submit"] {
+        let error = scoped.request(method, json!({
+            "session_id":sid, "submission_id":"bg-test-1", "text":"run in background",
+        })).await.unwrap_err();
+        assert_eq!(error.reason(), Some("admission_conflict"));
+        assert!(!error.to_string().contains("foreign-actor-canary"));
+    }
+    scoped.close();
 
     // Without a caller identity the gateway mints a bg_ task id (upstream shape).
     let generated = client

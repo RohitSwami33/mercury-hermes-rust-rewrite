@@ -1250,6 +1250,7 @@ impl View {
 }
 
 struct Clarification {
+    identity: EffectIdentity,
     payload: Value,
     expires_ms: i64,
     answer: async_channel::Sender<String>,
@@ -1283,13 +1284,6 @@ impl Approval {
     fn tool_is_live(&self) -> bool {
         matches!(&self.action, ApprovalAction::Tool(answer) if !answer.is_closed())
             && self.expires_ms > chrono::Utc::now().timestamp_millis()
-    }
-
-    /// Whether this approval belongs to the given actor and turn.
-    fn settles(&self, settler: &EffectActor, profile: &str, session: &str, generation: u64) -> bool {
-        self.identity.as_ref().is_none_or(|identity| {
-            identity.admit_settlement(settler, profile, session, generation).is_ok()
-        })
     }
 
     fn decline(&self) {
@@ -3267,6 +3261,7 @@ impl Shared {
                 .iter()
                 .find(|r| r.id == admission_id)
                 .ok_or_else(|| RpcError::new(4004, "not_found", "Admission is not retained"))?;
+            receipt.check_controller(peer)?;
             if receipt.status == "terminal" {
                 return Ok(receipt.value(&self.profile_id, &id, self.authority_epoch, false));
             }
@@ -3320,6 +3315,14 @@ impl Shared {
             }
         }
         let interrupted = view.running;
+        if interrupted && !admission {
+            Self::check_active_controller(&view, peer)?;
+            // A session interrupt also parks queued work; a scoped actor may not
+            // park a different actor's admissions as a side effect.
+            for queued in view.authority.receipts.iter().filter(|r| r.status == "queued") {
+                queued.check_controller(peer)?;
+            }
+        }
         self.member_session_publication(peer.member, &summary, &[action], || {
             Self::stop_active_turn(&session, &mut view, !admission)
         })?;
@@ -3363,6 +3366,7 @@ impl Shared {
         let mut resolved = 0;
         let mut identity = Vec::new();
         {
+            let settings = lock(&session.settings);
             let mut view = lock(&session.view);
             peer.check_native_route(&view)?;
             if peer.canonical {
@@ -3393,11 +3397,16 @@ impl Shared {
                 // "The pending approval" means this actor's live tool approval; a draft
                 // review and another actor's request are answered only by id.
                 live_tool_approvals(&view.approvals)
-                    .find(|(_, approval)| approval.settles(&settler, &self.profile_id, &session_id, view.generation))
+                    .find(|(_, approval)| approval.identity.as_ref().is_some_and(|identity| {
+                        self.check_prompt_identity(&session_id, &view, settings.cwd.as_deref(), identity, &settler).is_ok()
+                    }))
                     .map(|(id, _)| id.clone()).into_iter().collect()
             };
             for id in ids {
-                if self.answer_tool_approval(&session, &session_id, &mut view, &id, choice == "once", &settler)? {
+                if self.answer_tool_approval(
+                    &session, &session_id, &mut view, settings.cwd.as_deref(),
+                    &id, choice == "once", &settler, || Ok(()),
+                )? {
                     resolved += 1;
                     continue;
                 }
@@ -3690,34 +3699,22 @@ impl Shared {
                 ));
             }
         }
-        let previous = lock(&session.settings).cwd.clone();
         {
-            // Lock order matches run_turn: engine, then member engines, then
-            // view. A turn admitted in the gap is refused here, before tools
-            // move, instead of running from the old root.
+            // Lock engines as in run_turn, then session state as in info().
+            // No claim may observe the old cwd once the tools have moved.
             let mut engine = session.engine.lock().await;
-            {
-                let view = lock(&session.view);
-                if view.running {
-                    return Err(RpcError::fenced(
-                        "session_busy",
-                        "Change the working directory after the turn finishes",
-                        &view,
-                    ));
-                }
-            }
-            engine.set_workspace_root(&target).map_err(RpcError::internal)?;
             let mut members = session.member_engines.lock().await;
-            for variant in members.values_mut() {
-                variant.set_workspace_root(&target).map_err(RpcError::internal)?;
-            }
-        }
-        // The lock order is shared with info(): summary, settings, config, view.
-        let save_result = {
             let _summary = lock(&session.summary);
             let mut settings = lock(&session.settings);
             let _config = lock(&session.config);
             let mut view = lock(&session.view);
+            if view.running {
+                return Err(RpcError::fenced(
+                    "session_busy",
+                    "Change the working directory after the turn finishes",
+                    &view,
+                ));
+            }
             let mut saved = settings.clone();
             saved.cwd = Some(target.clone());
             saved.cwd_explicit = true;
@@ -3725,23 +3722,24 @@ impl Shared {
             if let Some(policy) = &mut saved.shell_policy {
                 policy.cwd = target.clone();
             }
-            let result = saved.save(&session.dir);
-            if result.is_ok() {
-                *settings = saved;
-                view.revision += 1;
-            }
-            result
-        };
-        if let Err(error) = save_result {
-            if let Some(previous) = previous {
-                let mut engine = session.engine.lock().await;
-                let _ = engine.set_workspace_root(&previous);
-                let mut members = session.member_engines.lock().await;
+            let result: Result<()> = (|| {
+                engine.set_workspace_root(&target)?;
                 for variant in members.values_mut() {
-                    let _ = variant.set_workspace_root(&previous);
+                    variant.set_workspace_root(&target)?;
                 }
+                saved.save(&session.dir)
+            })();
+            if let Err(error) = result {
+                if let Some(previous) = &settings.cwd {
+                    let _ = engine.set_workspace_root(previous);
+                    for variant in members.values_mut() {
+                        let _ = variant.set_workspace_root(previous);
+                    }
+                }
+                return Err(RpcError::internal(error));
             }
-            return Err(RpcError::internal(error));
+            *settings = saved;
+            view.revision += 1;
         }
         let info = self.info(&session);
         self.emit(&session, "session.info", info.clone());
@@ -3901,9 +3899,13 @@ impl Shared {
         };
         let feedback_stop = cancel.child_token();
         let _feedback_lifetime = feedback_stop.clone().drop_guard();
+        let mut identity = admission.effect_identity(&self.profile_id, &id);
+        // Older receipts predate workspace binding.
+        identity.workspace = identity.workspace.or_else(|| {
+            lock(&session.settings).cwd.as_ref().map(|path| path.to_string_lossy().into_owned())
+        });
         let mut stream = TurnStream {
-            actor: admission.actor.clone().unwrap_or_else(|| EffectActor::producer("recovered")),
-            workspace: admission.workspace.clone(),
+            identity,
             first_tool_feedback: admission.channel.as_mut()
                 .and_then(|channel| channel.first_tool_feedback.take())
                 .map(|feedback| (feedback, feedback_stop.clone())),
@@ -4339,6 +4341,7 @@ impl Shared {
                 let payload = json!({"kind":"clarification","request_id":request,"execution_generation":view.generation,
                     "question":question,"choices":choices});
                 view.clarifications.insert(request, Clarification {
+                    identity: stream.identity.clone(),
                     payload:payload.clone(), expires_ms:chrono::Utc::now().timestamp_millis() + 300_000, answer,
                 });
                 self.emit_locked(session, &id, &mut view, "clarify.request", payload);
@@ -4401,7 +4404,15 @@ impl Shared {
                 if let (Some(context), Some(tool)) = (&stream.approval_context, &tool)
                     && context.authorized(tool)
                 {
-                    let _ = answer.try_send(true);
+                    // The channel authorized reuse for this tool. The admitting
+                    // turn must still own the current route and workspace.
+                    let id = lock(&session.summary).id.clone();
+                    let settings = lock(&session.settings);
+                    let view = lock(&session.view);
+                    let allowed = self.check_prompt_identity(
+                        &id, &view, settings.cwd.as_deref(), &stream.identity, &EffectActor::operator(None),
+                    ).is_ok();
+                    let _ = answer.try_send(allowed);
                     return;
                 }
                 let expires_ms = chrono::Utc::now().timestamp_millis() + 300_000;
@@ -4415,17 +4426,6 @@ impl Shared {
                 let session_id = lock(&session.summary).id.clone();
                 {
                     let mut view = lock(&session.view);
-                    let identity = view.authority.receipts.iter()
-                        .find(|receipt| receipt.id == stream.id)
-                        .and_then(|receipt| receipt.effect_identity(&self.profile_id, &session_id, view.authority.route.generation))
-                        .unwrap_or_else(|| EffectIdentity {
-                            profile: self.profile_id.clone(),
-                            session: session_id.clone(),
-                            workspace: stream.workspace.clone(),
-                            actor: stream.actor.clone(),
-                            execution_generation: view.generation,
-                            route_generation: Some(view.authority.route.generation),
-                        });
                     let payload = json!({"kind":"approval","prompt_id":id,"request_id":id,"execution_generation":view.generation,
                         "choices":["once","deny"],"allow_session":false,"allow_permanent":false,"tool_name":call.name,
                         "command":command,"description":"Approve this Rust tool call once?","timeout_s":300});
@@ -4437,7 +4437,7 @@ impl Shared {
                             tool,
                             expires_ms,
                             timeout: timeout.clone(),
-                            identity: Some(identity),
+                            identity: Some(stream.identity.clone()),
                         },
                     );
                     self.emit_locked(session, &session_id, &mut view, "approval.request", payload);
@@ -4478,9 +4478,8 @@ enum HostedTurnUncertainty {
 struct TurnStream {
     first_tool_feedback: Option<(messaging::FirstToolFeedback, CancellationToken)>,
     unattended: bool,
-    /// Carried from the admission so each approval names the actor that asked.
-    actor: EffectActor,
-    workspace: Option<String>,
+    /// Freeze the admitting actor and route for the lifetime of this turn.
+    identity: EffectIdentity,
     approval_context: Option<messaging::ToolApprovalContext>,
     id: String,
     segment: u64,
