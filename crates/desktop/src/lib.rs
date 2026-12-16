@@ -552,9 +552,7 @@ impl fmt::Debug for Message {
             Self::Shortcuts(_) => "Shortcuts", Self::GlobalKey(..) => "GlobalKey",
             Self::Vault(_) => "Vault([redacted])", Self::Checkpoint(_) => "Checkpoint",
             #[cfg(feature = "ui-test")]
-            Self::Capture => "Capture",
-            #[cfg(feature = "ui-test")]
-            Self::Captured(_) => "Captured",
+            Self::Capture | Self::Captured(_) => "Capture",
         })
     }
 }
@@ -1396,11 +1394,15 @@ impl Mercury {
         }
         task
     }
+    fn focus_commands(&mut self) -> Task<Message> {
+        if self.commands.is_open() { self.commands.focus().map(Message::Commands) } else { Task::none() }
+    }
+
     fn update_message(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Tab(action) => return self.tab_action(action),
             Message::GlobalKey(event, status) => return self.dispatch_keyboard(event, status),
-            Message::FocusCommands => return if self.commands.is_open() { self.commands.focus().map(Message::Commands) } else { Task::none() },
+            Message::FocusCommands => return self.focus_commands(),
             Message::Shortcuts(message) => return self.shortcuts.update(message).map(Message::Shortcuts),
             Message::Vault(message) => return profiles::with_owner(self, |app| vault::update(app, message)),
             Message::OpenCommands => {

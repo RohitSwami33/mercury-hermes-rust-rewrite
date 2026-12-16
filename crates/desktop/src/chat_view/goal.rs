@@ -363,6 +363,14 @@ impl Mercury {
         )
     }
 
+    /// Event kinds the transcript dispatch does not name itself. The owner's pushed control
+    /// snapshot is applied here, so the dispatch's default arm stays one arm.
+    pub(crate) fn accept_other_event(&mut self, frame: &Value) {
+        if frame["type"] == "session.control.update" {
+            self.accept_goal_event(&frame["payload"]);
+        }
+    }
+
     /// A `session.control` snapshot the gateway pushed for this chat.
     pub(crate) fn accept_goal_event(&mut self, payload: &Value) {
         let Some(sid) = self.chat.sid.clone() else {

@@ -1169,7 +1169,7 @@ impl Mercury {
             dock = dock.push(button(row![icon("git-branch", 12, hex(0x1f8a65)), text(branch).size(11).color(p.muted)].spacing(5).align_y(Alignment::Center))
                 .on_press(Message::Navigate(Screen::Git)).padding([2, 6]).style(quiet_button));
         }
-        if let Some(goal) = self.goal_row() { dock = dock.push(goal); }
+        dock = dock.extend(self.goal_row());
         if let Some(popup) = slash::popup(self) { dock = dock.push(popup); }
         if self.composer_menu {
             let has_text = !self.composer.is_empty();

@@ -1390,8 +1390,6 @@ impl Mercury {
                             self.show_memory_recall(status);
                         }
                     }
-                    // The owner pushed the goal and loop it now holds; no extra read is needed.
-                    "session.control.update" => self.accept_goal_event(p),
                     "subagent.progress" => {
                         if let Ok(progress) =
                             serde_json::from_value::<mercury_engine::subagents::Progress>(p.clone())
@@ -1405,7 +1403,8 @@ impl Mercury {
                             }
                         }
                     }
-                    _ => {}
+                    // The owner pushed the goal and loop it now holds; no extra read is needed.
+                    _ => self.accept_other_event(&frame),
                 }
             }
             Update::Offline(e) => {

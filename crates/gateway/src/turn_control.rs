@@ -38,6 +38,23 @@ fn clarification_answer(result: &Value) -> Result<String, RpcError> {
     Ok(answer)
 }
 
+/// The control revision a `goal.clear` was offered on, when the caller sent one. Only that action
+/// acts on it, and a revision that is not a non-empty string is refused before it reaches state.
+fn expected_control<'a>(action: &str, params: &'a Value) -> Result<Option<&'a str>, RpcError> {
+    if action != "goal.clear" {
+        return Ok(None);
+    }
+    match params["args"].get("revision") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(revision)) if !revision.trim().is_empty() => Ok(Some(revision.trim())),
+        Some(_) => Err(RpcError::new(
+            4004,
+            "invalid_params",
+            "args.revision must be a non-empty string",
+        )),
+    }
+}
+
 impl Shared {
     pub(super) async fn control_http_run(
         &self,
@@ -239,23 +256,7 @@ impl Shared {
         }
         // A dismissal carries the control revision it was offered on. Core rechecks it under the
         // session lock, so a delayed reply or a replacement goal never clears a different one.
-        let expected = if action == "goal.clear" {
-            match params["args"].get("revision") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(revision)) if !revision.trim().is_empty() => {
-                    Some(revision.trim())
-                }
-                Some(_) => {
-                    return Err(RpcError::new(
-                        4004,
-                        "invalid_params",
-                        "args.revision must be a non-empty string",
-                    ));
-                }
-            }
-        } else {
-            None
-        };
+        let expected = expected_control(action, params)?;
         let session = self.attached(params, peer).await?;
         if UNSUPPORTED.contains(&action) {
             return Err(RpcError::unsupported(format!(
