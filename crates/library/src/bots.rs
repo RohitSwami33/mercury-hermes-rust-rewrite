@@ -600,6 +600,31 @@ mod tests {
     }
 
     #[test]
+    fn restoring_the_parent_archive_invalidates_writers_of_a_bot_inside_a_bot() {
+        use mercury_engine::profile_home::ProfileTarget;
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Library::open(dir.path()).unwrap();
+        let team = Library::open(registry.create_profile("team").unwrap().path).unwrap();
+        team.create_bot("Worker", "", "", "").unwrap();
+        let worker = Library::open(team.bot_session_profile("worker").unwrap()).unwrap();
+        worker.create_bot("Helper", "", "", "").unwrap();
+        let home = worker.bot_session_profile("helper").unwrap();
+        let helper = Library::open(&home).unwrap();
+        let runtime = mercury_engine::plugins::PluginRuntime::new(home.clone(), None);
+        let archive = dir.path().join("team.tar.gz");
+        registry.export_profile("team", &archive).unwrap();
+        registry.rename_profile("team", "office").unwrap();
+        registry.import_profile(&archive).unwrap();
+        assert!(home.is_dir());
+        assert!(runtime.lock_for_write().is_err());
+        assert!(helper.lock_for_write().is_err());
+        let reopened = Library::open(&home).unwrap();
+        assert_ne!(helper.identity(), reopened.identity());
+        reopened.lock_for_write().unwrap();
+        mercury_engine::plugins::PluginRuntime::new(home, None).lock_for_write().unwrap();
+    }
+
+    #[test]
     fn interrupted_bot_deletion_refuses_writers_before_the_directory_moves() {
         use mercury_engine::profile_home::ProfileTarget;
         let dir = tempfile::tempdir().unwrap();
