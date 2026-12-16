@@ -248,6 +248,20 @@ fn a_take_the_microphone_cut_short_is_offered_in_the_draft_and_never_sent() {
         let _ = app.voice_update(Action::Signal(epoch, interrupted("words before the cable came out")));
         assert_eq!(app.composer.text().trim(), "words before the cable came out");
 
+        // A take the device ended and the recognizer then failed on arrives as the device
+        // failure, so wake listening is switched off instead of reopening the failed input.
+        app.voice.error = None;
+        app.voice.preferences.wake_word = true;
+        app.voice.recording = true;
+        let epoch = app.voice.epoch;
+        let both = "The microphone stopped The local speech model is unavailable";
+        let _ = app.voice_update(Action::Signal(epoch, Signal::InputFailure(both.into())));
+        assert!(!app.voice.preferences.wake_word && !app.voice.wake_listening && !app.voice.recording);
+        assert!(app.voice.wake_failure.as_deref().is_some_and(|shown| shown.contains(both)), "both causes are shown");
+        assert_eq!(app.composer.text().trim(), "words before the cable came out", "the draft is kept and not sent");
+        assert!(!app.running);
+        app.voice.wake_failure = None;
+
         // Wake audio is never a draft.
         app.composer = iced::widget::text_editor::Content::new();
         app.voice.error = None;
