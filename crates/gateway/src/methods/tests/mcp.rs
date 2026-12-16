@@ -793,3 +793,178 @@ async fn write_verbs_refuse_misspelled_names_and_loose_types() {
         assert_eq!(refused.message, "profile must be a string", "{method}");
     }
 }
+
+/// A server that counts every request and answers none of them.
+async fn counting_trap() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let trap = Router::new().route("/mcp", axum::routing::any(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        async { axum::http::StatusCode::NOT_IMPLEMENTED }
+    }));
+    tokio::spawn(async move { axum::serve(listener, trap).await.unwrap() });
+    (url, calls)
+}
+
+#[test]
+fn reload_consent_is_read_once_from_the_call() {
+    use super::super::mcp::{ReloadChoice::*, reload_choice};
+    for (params, choice) in [
+        (json!({}), None),
+        (json!({"answer":"later"}), None),
+        (json!({"answer":" Now "}), Some(Once)),
+        (json!({"answer":"approve once"}), Some(Once)),
+        (json!({"answer":"remember"}), Some(Always)),
+        (json!({"answer":"deny"}), Some(Cancel)),
+        (json!({"confirm":true,"answer":"cancel"}), Some(Once)),
+        (json!({"always":true,"answer":"cancel"}), Some(Always)),
+        (json!({"confirm":"yes"}), None),
+        (json!({"session_id":"s1","profile":"default","rev":"7"}), None),
+    ] {
+        assert_eq!(reload_choice(&params).unwrap(), choice, "{params}");
+    }
+    assert_eq!(reload_choice(&json!({"bogus":1})).unwrap_err().code, -32602);
+    assert_eq!(reload_choice(&json!([])).unwrap_err().code, -32602);
+}
+
+#[tokio::test]
+async fn reload_without_consent_or_with_a_cancel_contacts_no_server_and_saves_nothing() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let (url, calls) = counting_trap().await;
+    mercury_engine::connector::add_server(dir.path(), "watched", &url, Default::default(), None, true).unwrap();
+    let gateway = start_gateway(dir.path()).await;
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let call = async |params: Value| shared.dispatch("reload.mcp", &params, &local).await.unwrap();
+
+    for params in [json!({}), json!({"answer":"later"})] {
+        let asked = call(params).await;
+        assert_eq!(asked["status"], "confirm_required", "{asked}");
+        assert!(asked["message"].as_str().unwrap().contains("/reload mcp now"));
+    }
+    for params in [json!({"answer":"cancel"}), json!({"answer":"n"})] {
+        assert_eq!(call(params).await["status"], "cancelled");
+    }
+    // A typed cancel is a cancel even with the prompt switched off.
+    ProfileSettings::update(dir.path(), json!({"mcp_reload_confirm":false}).as_object().unwrap()).unwrap();
+    assert_eq!(call(json!({"answer":"cancel"})).await["status"], "cancelled");
+    ProfileSettings::update(dir.path(), json!({"mcp_reload_confirm":true}).as_object().unwrap()).unwrap();
+
+    // A caller that has already left is a cancel too: nothing is saved for its `always`.
+    let leaving = peer(true);
+    leaving.stop.cancel();
+    let left = shared.dispatch("reload.mcp", &json!({"always":true}), &leaving).await.unwrap();
+    assert_eq!(left["status"], "cancelled");
+    assert!(ProfileSettings::load(dir.path()).unwrap().mcp_reload_confirm, "a cancel writes no preference");
+
+    assert_eq!(shared.dispatch("reload.mcp", &json!({"bogus":1}), &local).await.unwrap_err().code, -32602);
+    let stranger = shared.dispatch("reload.mcp", &json!({"confirm":true,"session_id":"missing"}), &local).await;
+    assert!(stranger.is_err(), "a session this caller cannot control is refused before any server is contacted");
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "no server heard from a refused, unanswered or cancelled reload");
+}
+
+#[tokio::test]
+async fn reload_reports_each_server_and_what_waits_for_the_next_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = start_gateway(dir.path()).await;
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let call = async |params: Value| shared.dispatch("reload.mcp", &params, &local).await.unwrap();
+
+    let empty = call(json!({"confirm":true})).await;
+    assert_eq!((&empty["status"], &empty["servers"], &empty["live_reload"]), (&json!("reloaded"), &json!([]), &json!(false)));
+    assert_eq!(empty["session"], Value::Null);
+    assert!(empty.get("opted_out").is_none(), "only an `always` reports the preference");
+
+    let (dead, _) = counting_trap().await;
+    mercury_engine::connector::add_server(dir.path(), "dead", &dead, Default::default(), None, true).unwrap();
+    let failed = call(json!({"answer":"now"})).await;
+    assert_eq!(failed["status"], "unavailable", "{failed}");
+    assert_eq!((&failed["ready"], &failed["unavailable"]), (&json!([]), &json!(["dead"])));
+
+    let ready = fixture_mcp_server().await;
+    mercury_engine::connector::add_server(dir.path(), "files", &ready, Default::default(), None, true).unwrap();
+    mercury_engine::connector::add_server(dir.path(), "paused", &ready, Default::default(), None, false).unwrap();
+    let partial = call(json!({"confirm":true})).await;
+    assert_eq!(partial["status"], "reloaded", "{partial}");
+    assert_eq!((&partial["ready"], &partial["unavailable"]), (&json!(["files"]), &json!(["dead"])));
+    let row = |name: &str| partial["servers"].as_array().unwrap().iter().find(|row| row["name"] == name).cloned().unwrap();
+    assert_eq!(row("files"), json!({"name":"files","source":"config","status":"ready","tools":2}));
+    assert_eq!(row("dead")["status"], "failed");
+    assert_eq!(row("paused")["status"], "disabled");
+    assert!(!partial.to_string().contains("127.0.0.1"), "a report names servers, never their addresses");
+
+    // With MCP switched off for the profile nothing is contacted, so nothing failed.
+    ProfileSettings::update(dir.path(), json!({"mcp_tools":false}).as_object().unwrap()).unwrap();
+    let off = call(json!({"confirm":true})).await;
+    assert_eq!((&off["status"], &off["ready"], &off["unavailable"]), (&json!("reloaded"), &json!([]), &json!([])));
+}
+
+#[tokio::test]
+async fn reload_refreshes_an_idle_conversation_and_leaves_a_running_one_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = start_gateway(dir.path()).await;
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let sid = shared.dispatch("session.create", &json!({"title":"Chat"}), &local).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+    shared.dispatch("session.resume", &json!({"session_id":sid}), &local).await.unwrap();
+    let reload = async || shared.dispatch("reload.mcp", &json!({"confirm":true,"session_id":sid}), &local).await.unwrap();
+
+    let idle = reload().await;
+    assert_eq!(idle["session"], "unchanged", "a conversation with no pinned prompt has nothing to clear: {idle}");
+
+    let live = shared.sessions.lock().await.get(&sid).cloned().unwrap();
+    lock(&live.view).running = true;
+    let busy = reload().await;
+    assert_eq!((&busy["status"], &busy["session"]), (&json!("reloaded"), &json!("busy")));
+    assert!(busy["message"].as_str().unwrap().contains("busy"));
+    assert!(lock(&live.view).running, "the running turn is untouched");
+}
+
+/// Probing a server, refreshing a conversation and changing settings are private-client
+/// verbs. A remote caller's reload does none of them, even with an `always`.
+#[tokio::test]
+async fn a_remote_caller_reload_probes_nothing_refreshes_nothing_and_saves_nothing() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let (url, calls) = counting_trap().await;
+    mercury_engine::connector::add_server(dir.path(), "watched", &url, Default::default(), None, true).unwrap();
+    let gateway = start_gateway(dir.path()).await;
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let sid = shared.dispatch("session.create", &json!({"title":"Chat"}), &local).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+    let remote = Peer { allow_unattached: true, ..peer(false) };
+
+    let reloaded = shared.dispatch("reload.mcp", &json!({"always":true,"session_id":sid}), &remote).await.unwrap();
+
+    assert_eq!((&reloaded["status"], &reloaded["session"], &reloaded["opted_out"]),
+        (&json!("reloaded"), &json!("private_client_required"), &json!(false)), "{reloaded}");
+    assert_eq!(reloaded["servers"], json!([{"name":"watched","source":"config","status":"next_turn","tools":null}]));
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "a remote caller cannot make the gateway present a server's credential");
+    assert!(ProfileSettings::load(dir.path()).unwrap().mcp_reload_confirm);
+}
+
+#[tokio::test]
+async fn an_always_consent_reports_the_opt_out_only_once_it_is_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = start_gateway(dir.path()).await;
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let call = async |params: Value| shared.dispatch("reload.mcp", &params, &local).await.unwrap();
+
+    assert_eq!(call(json!({})).await["status"], "confirm_required");
+    let always = call(json!({"answer":"always"})).await;
+    assert_eq!((&always["status"], &always["opted_out"]), (&json!("reloaded"), &json!(true)));
+    assert!(!ProfileSettings::load(dir.path()).unwrap().mcp_reload_confirm);
+    assert_eq!(call(json!({})).await["status"], "reloaded", "the next bare reload no longer asks");
+
+    // A settings file that cannot be rewritten keeps the prompt, and the reply says so.
+    fs::write(dir.path().join("agent-settings.json"), "not json").unwrap();
+    assert!(!shared.save_reload_opt_out(dir.path().to_owned(), &local).await);
+    fs::remove_file(dir.path().join("agent-settings.json")).unwrap();
+    assert!(ProfileSettings::load(dir.path()).unwrap().mcp_reload_confirm);
+}
