@@ -1808,11 +1808,12 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
             Err(error) => return Ok((false, json!({"error":format!("{error:#}")}))),
         }
     } else { false };
-    let plugin_review = contract.plugin_request.and_then(|request| request.approval(call, &args));
-    if (plugin_review.is_some() || settings.needs_approval(&call.name, mutates, external.is_some()))
-        && !request_approval(plugin_review.unwrap_or_else(|| call.clone()), events, settings.approval_timeout).await?
-    {
-        return Ok((false, denial_result()));
+    let review = contract.plugin_request
+        .and_then(|request| request.approval(call, &args))
+        .or_else(|| settings.needs_approval(&call.name, mutates, external.is_some()).then(|| call.clone()));
+    if let Some(review) = review {
+        let approved = request_approval(review, events, settings.approval_timeout).await?;
+        if !approved { return Ok((false, denial_result())); }
     }
     // Local operations are bounded and have one atomic commit. Execute synchronously once
     // approved so cancelling the model future cannot detach an in-flight filesystem write.

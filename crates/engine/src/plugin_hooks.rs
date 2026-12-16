@@ -30,7 +30,8 @@ impl ToolRequest {
     }
 
     pub(crate) fn approval(&self, call: &ToolCall, arguments: &Value) -> Option<ToolCall> {
-        (!self.review.is_empty()).then(|| ToolCall {
+        if self.review.is_empty() { return None; }
+        Some(ToolCall {
             // The gateway's approval reuse keys off these arguments. Including
             // the per-call id makes this review a one-time approval.
             arguments: json!({

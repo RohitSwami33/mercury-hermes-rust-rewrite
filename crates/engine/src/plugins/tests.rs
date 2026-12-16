@@ -495,7 +495,7 @@ async fn plugin_hooks_share_the_chat_binding_and_confirm_protected_tools_once() 
 
     assert!(python_host().is_some(), "build mercury-python-host first");
     let root = tempfile::tempdir().unwrap();
-    fs::write(root.path().join("agent-settings.json"), r#"{"approval_mode":"off","mcp_tools":true}"#).unwrap();
+    fs::write(root.path().join("agent-settings.json"), r#"{"approval_mode":"off","approval_timeout":5,"mcp_tools":true}"#).unwrap();
     shout_plugin(root.path(), r#"
 from gateway.session_context import get_session_env
 
