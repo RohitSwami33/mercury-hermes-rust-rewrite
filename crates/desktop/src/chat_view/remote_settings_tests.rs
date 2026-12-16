@@ -317,3 +317,40 @@ fn a_local_settings_draft_leaves_the_session_alone_until_settings_are_saved() {
         assert_eq!(app.chat.settings_revision, 2);
     });
 }
+
+#[test]
+fn a_clipboard_read_started_before_the_saved_draft_loads_lands_nowhere() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let chat = offline_remote_chat(&mut app);
+        std::fs::create_dir_all(&chat.directory).unwrap();
+        let read = app.draft_epoch;
+        let _ = app.gateway_update(snapshot());
+        assert!(app.chat.draft_loaded, "the first snapshot loads the saved draft");
+        assert_eq!(app.draft_epoch, read.wrapping_add(1), "loading the saved draft replaces the one the read started in");
+        let source = tempfile::tempdir().unwrap();
+        let path = source.path().join("paste.png");
+        std::fs::write(&path, b"png").unwrap();
+        let out = app.update_inner(Message::PastedImage(app.run_id, read, false, Ok(Some(path.clone()))));
+        assert!(iced_runtime::task::into_stream(out).is_none(), "the old image starts no capture");
+        assert!(!path.exists(), "and its copy is removed");
+        assert_eq!(app.draft_files.pending, 0);
+    });
+}
+
+#[test]
+fn a_clipboard_read_started_before_the_gateway_went_offline_lands_nowhere() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let _chat = offline_remote_chat(&mut app);
+        let read = app.draft_epoch;
+        let _ = app.gateway_update(remote::Update::Offline("fixture disconnect".into()));
+        assert_eq!(app.draft_epoch, read.wrapping_add(1), "the offline reset discards the draft the read started in");
+        let source = tempfile::tempdir().unwrap();
+        let path = source.path().join("paste.png");
+        std::fs::write(&path, b"png").unwrap();
+        let out = app.update_inner(Message::PastedImage(app.run_id, read, false, Ok(Some(path.clone()))));
+        assert!(iced_runtime::task::into_stream(out).is_none(), "the old image starts no capture");
+        assert!(!path.exists(), "and its copy is removed");
+    });
+}

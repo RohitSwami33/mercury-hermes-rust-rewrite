@@ -1201,6 +1201,9 @@ impl Mercury {
                 }
                 let mut keep_typed = false;
                 if !self.chat.draft_loaded && matches!(self.chat.connection.as_ref().map(|c| &c.route), Some(remote::Route::Remote { .. })) {
+                    // The saved draft replaces what the composer held, so a clipboard read
+                    // started for the old one must not land in it.
+                    self.advance_draft_epoch();
                     // Text typed while the chat was connecting is newer than the saved draft, and
                     // autosave skipped it, so it stays and is saved now.
                     let typed = !self.composer.text().trim().is_empty();
@@ -1403,6 +1406,7 @@ impl Mercury {
                     self.chat.pending_queue.clear(); self.chat.pending_plugin=None; self.chat.quick_prompt=None;
                     if !self.chat.pause.active() { self.chat.pending=None; self.chat.submitting=false; }
                     self.composer = text_editor::Content::new(); self.draft_files = attachments::DraftFiles::default();
+                    self.advance_draft_epoch();
                     self.tabs = tabs::State::default();
                     self.terminal.clear_context();
                     if let Some(current) = &mut self.current { current.title = "New chat".into(); }
@@ -1465,6 +1469,7 @@ impl Mercury {
                     {
                         self.composer = text_editor::Content::new();
                         self.clear_draft_files();
+                        self.advance_draft_epoch();
                         if let Err(e) = self.save_draft() {
                             self.error(e);
                         }
