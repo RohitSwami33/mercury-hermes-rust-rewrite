@@ -205,6 +205,9 @@ struct Catalog {
     pinned_order: Vec<String>,
     #[serde(default)]
     pending_deletion: Vec<String>,
+    /// One catalog lock serializes imports. Retry cleanup without blocking profile startup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_import: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pending_memory_deletions: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -230,6 +233,7 @@ impl Default for Catalog {
             selected_project: None,
             active_session: None,
             discovered_repos: vec![],
+            pending_import: None,
             pinned_order: vec![], pending_deletion:vec![], pending_memory_deletions: vec![], memory_deletion_sources: BTreeMap::new(), activity_migrated: true,
             unavailable: vec![],
         }

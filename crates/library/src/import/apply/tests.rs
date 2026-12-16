@@ -422,11 +422,12 @@ fn interrupted_catalog_publication_recovers_one_copy_on_restart() {
     let error = library.import_upstream_profile(&fixture.root, &preview).unwrap_err();
     assert!(format!("{error:#}").contains("interrupted catalog publication"));
     assert!(format!("{error:#}").contains("interrupted cleanup"));
-    db.execute_batch("DROP TRIGGER interrupt_import; DROP TRIGGER interrupt_cleanup").unwrap();
-    drop(db);
     drop(library);
 
+    // A blocked cleanup must not keep the operator out of the rest of the profile.
     let recovered = Library::open(&root).unwrap();
+    db.execute_batch("DROP TRIGGER interrupt_import; DROP TRIGGER interrupt_cleanup").unwrap();
+    drop(db);
     let report = recovered.import_upstream_profile(&fixture.root, &preview).unwrap();
     let chat = report.conversations.iter().find(|r| origin(r) == "root").unwrap();
     let dir = chat.archive_path.parent().unwrap();
@@ -441,6 +442,40 @@ fn interrupted_catalog_publication_recovers_one_copy_on_restart() {
     let rows: i64 = db::open(&root).unwrap()
         .query_row("SELECT count(*) FROM conversations", [], |row| row.get(0)).unwrap();
     assert_eq!(rows, count as i64);
+}
+
+#[cfg(windows)]
+#[test]
+fn interrupted_copy_with_an_open_file_keeps_saved_chats_available() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let fixture = profile();
+    let (_dir, library) = library();
+    let root = library.root().to_owned();
+    let saved = library.create_session(None, Some("Saved chat")).unwrap();
+    let preview = preview_upstream_profile(&fixture.root).unwrap();
+
+    // Model a stopped importer and a reader that still has its attachment open.
+    let id = new_id("chat");
+    library.with_catalog(true, |catalog| {
+        catalog.pending_import = Some(id.clone());
+        Ok(())
+    }).unwrap();
+    let staging = library.create_directory(&id).unwrap();
+    fs::create_dir(staging.join("attachments")).unwrap();
+    let file = staging.join("attachments/partial");
+    fs::write(&file, b"partial").unwrap();
+    let reader = OpenOptions::new().read(true).share_mode(3).open(&file).unwrap();
+    drop(library);
+
+    let reopened = Library::open(&root).unwrap();
+    let error = reopened.import_upstream_profile(&fixture.root, &preview).unwrap_err();
+    assert!(format!("{error:#}").contains("Close files in the unfinished chat"));
+    assert_eq!(reopened.session(&saved.id).unwrap().title, "Saved chat");
+    drop(reader);
+    let report = reopened.import_upstream_profile(&fixture.root, &preview).unwrap();
+    assert_eq!(report.conversations.len(), 2);
+    assert!(!staging.exists());
+    assert_eq!(reopened.sessions(None).unwrap().len(), 3);
 }
 
 #[test]
@@ -469,8 +504,8 @@ fn interrupted_profile_staging_keeps_later_turns_and_one_paused_routine() {
     drop(library);
 
     fs::remove_dir(blocker).unwrap();
-    let recovered = Library::open(&root).unwrap();
     for _ in 0..2 {
+        let recovered = Library::open(&root).unwrap();
         let report = recovered.import_upstream_profile(&fixture.root, &preview).unwrap();
         assert_eq!(report.conversations.len(), 2);
         assert!(report.conversations.iter().all(|r| r.already_imported));

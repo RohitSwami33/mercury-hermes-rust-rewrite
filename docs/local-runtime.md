@@ -44,7 +44,7 @@ For native backups, open the backup screen, choose the JSON file and review the 
 
 Keep the original profile and its reviewed snapshot intact. Pause work on the
 source before switching to Mercury. If importing stops, reopen the same Mercury
-profile and [retry from the same snapshot](../crates/library/README.md#resume-an-interrupted-profile-import).
+profile and [retry the unchanged snapshot from its original folder](../crates/library/README.md#resume-an-interrupted-profile-import).
 Check the imported chats, attachments and workspace paths before activating any
 routine. Run a schedule on only one side.
 

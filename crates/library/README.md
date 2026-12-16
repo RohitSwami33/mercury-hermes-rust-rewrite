@@ -239,10 +239,14 @@ remain in `pending`.
 
 ### Resume an interrupted profile import
 
-Reopen the same Mercury profile and retry the import from the same source
-snapshot. Mercury records each new chat for cleanup before copying its files.
-Publishing the chat clears that record in the same catalog transaction. On
-restart, Mercury removes unfinished copies, including their transcript rows.
+Reopen the same Mercury profile and retry the unchanged snapshot **from the
+same source folder**. Mercury identifies a conversation by its source database
+path and session ID. Moving the snapshot can create a second copy.
+
+Mercury reserves a new chat before creating its directory. Publishing the
+chat clears the reservation in the same catalog transaction. A retry cleans
+up an unfinished copy, including its transcript rows. If another process has
+an unfinished file open, close it and retry. You can still use saved chats.
 
 The import commits one chat at a time. Projects and chats that already appeared
 in Mercury stay in place, including turns added after import. Retry completes
