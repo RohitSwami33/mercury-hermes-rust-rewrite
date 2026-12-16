@@ -45,13 +45,13 @@ Standards and the build tests use the same [Warlock v0.5.2 installer](../../scri
 For a fresh installation, run these commands in Bash from the repository root.
 
 ```sh
-bundle="$(mktemp -d)"
+bundle="$PWD/.warlock/tools"
 bash scripts/fetch-warlock.sh "$bundle"
 export PATH="$bundle/bin:$PATH" LEXICON_ADAPTERS="$bundle/adapters"
 python -B scripts/check_semantic_architecture.py --adapters "$LEXICON_ADAPTERS"
 ```
 
-In PowerShell use `$env:LEXICON_ADAPTERS` in that invocation. Pass `--lexicon`, `--arcana`, and `--pitlord` to use explicit executable paths.
+Keep the bundled adapters in place for subsequent scans. In PowerShell use `$env:LEXICON_ADAPTERS` in that invocation. Pass `--lexicon`, `--arcana`, and `--pitlord` to use explicit executable paths. The [contributor walkthrough](../../CONTRIBUTING.md#run-the-standards-checks-locally) also compares a separate base tree and verifies documentation.
 
 The wrapper checks that Lexicon and Arcana published the same current snapshot under `.warlock/`, validates graph coverage and runs Pitlord. The full check keeps concrete adapters and gateway assembly out of gateway core and [session export](../../crates/gateway/src/session_export.rs) independent of runtime code. Each stage has 240 seconds within a 420-second total for one tree or 600 seconds for a comparison.
 
@@ -78,6 +78,8 @@ Standards builds a second Rust graph from the PR base, the previous main revisio
 
 For each comparison, the wrapper seeds a temporary `pitlord scan --ratchet` file from the base graph alone. The candidate fails on a new boundary bypass, dependency depth corridor, hub bottleneck or dependency pressure finding. For matching findings, it also rejects increases in hop count, direct dependents of a hub or outgoing dependencies of a file under pressure. Once an improvement lands, the next comparison picks it up automatically.
 
+For `dependency-knots`, Pitlord compares every directed file dependency inside the cycles it detects. The gate includes knots outside the 20 displayed results. A partial repair passes when no new edge becomes cyclic. A new internal import can fail even if the same files still form one knot. An existing edge can also become cyclic when you add a return path. Trace that path before editing the source named in the finding.
+
 Use a separate clean checkout or archive at the intended base revision to run the same comparison locally. Omitting `--base-repo` runs only the full-tree checks.
 
 ```sh
@@ -86,7 +88,7 @@ python -B scripts/test_standards.py RustLayers
 pitlord scan --repo . --path-prefix crates --analyzers architecture,cyclomatic-complexity
 ```
 
-The workflow publishes the full scan as `architecture-advisories`. Impact and symbol bypass lists already hit Pitlord's 20-result limit. Fixing one entry can surface a pre-existing finding. Dependency knots also change identity when their membership shrinks. These detectors stay advisory. Inspect the named calls before changing code because tests and re-exports can appear in the graph.
+The workflow publishes the full scan as `architecture-advisories`. Change impact and symbol bypasses remain advisory. Their lists can reach Pitlord's 20-result limit, so fixing one item can expose an older finding. Inspect the named calls before changing code because tests and re-exports can appear in the graph.
 
 The [workspace rules](semantic.json) own every Rust file under `crates/`. The layer rules cover selected module paths within those owners. Keep both the Rust file and its submodule directory in the matching area when splitting code. Add a failing example to [the Rust fixture](../../scripts/test_standards.py) for each new direction. Promote a clean boundary to the full check when it must hold everywhere.
 
