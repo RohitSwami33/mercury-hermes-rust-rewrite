@@ -314,6 +314,32 @@ mod tests {
     }
 
     #[test]
+    fn only_forgetting_an_expired_key_moves_the_saved_cutoff() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path()).unwrap();
+        let now = instant("2026-12-01T10:00:00Z").unwrap();
+        let made = |age: Duration| (now - age).timestamp_millis();
+        let cutoff = made(KEY_LIFETIME);
+        store.transaction(|document| {
+            // One spent key that is still young: an ordinary admission remembers it and writes no cutoff.
+            retired(document).push(serde_json::json!({"key": "young", "made": made(Duration::hours(1))}));
+            assert_eq!(admit(document, made(Duration::zero()), now)?, 1);
+            assert!(!document.extra.contains_key(EXPIRED_BEFORE));
+            // Nor does it replace a cutoff that is already saved.
+            document.extra.insert(EXPIRED_BEFORE.into(), 5.into());
+            assert_eq!(admit(document, made(Duration::zero()), now)?, 1);
+            assert_eq!(document.extra[EXPIRED_BEFORE], 5);
+
+            // A spent key past its lifetime is forgotten, and the cutoff that refuses it is saved.
+            retired(document).push(serde_json::json!({"key": "old", "made": cutoff - 1}));
+            assert_eq!(admit(document, made(Duration::zero()), now)?, 1);
+            assert_eq!(document.extra[EXPIRED_BEFORE], cutoff);
+            assert_eq!(retired(document).iter().map(|entry| entry["key"].as_str().unwrap()).collect::<Vec<_>>(), ["young"]);
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
     fn a_draft_key_is_a_uuid_and_each_profile_has_its_own() {
         let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let now = instant("2026-12-01T10:00:00Z").unwrap();

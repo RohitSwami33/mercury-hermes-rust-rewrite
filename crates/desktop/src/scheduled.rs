@@ -1557,6 +1557,14 @@ mod trigger_tests {
         assert!(scheduled.error.is_none(), "{:?}", scheduled.error);
         assert_eq!(store.jobs().unwrap().iter().filter(|job| job.prompt == "Read the news" && !job.enabled).count(), 1);
 
+        // The missed-run choice is part of the draft that is saved.
+        let _ = scheduled.update(Action::Scratch, config());
+        let choice = |scheduled: &Scheduled| scheduled.editor.as_ref().unwrap().draft.catch_up;
+        for (picked, saved) in [(CatchUp::Run, Some(true)), (CatchUp::Skip, Some(false)), (CatchUp::Default, None), (CatchUp::Skip, Some(false))] {
+            let _ = scheduled.update(Action::CatchUp(picked), config());
+            assert_eq!(choice(&scheduled), saved);
+        }
+
         // While another change is in flight, neither save starts a second one.
         let _ = scheduled.update(Action::Scratch, config());
         scheduled.editor.as_mut().unwrap().prompt = text_editor::Content::with_text("Sent twice");
