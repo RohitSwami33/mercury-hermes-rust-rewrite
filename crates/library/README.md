@@ -78,6 +78,12 @@ conversation supplies its own workspace, so desktop and gateway share history
 without depending on process cwd. The catalog lock is never kept for a model
 turn. The engine separately rejects two owners opening the same conversation.
 
+`Library::project_for_cwd` checks attached folders first, including secondary
+folders. Outside those folders it follows a linked checkout only when the
+nearest Git marker, the main repository's `.git/worktrees` entry and both
+backlinks agree. A nested repository stops the search. The lookup does not
+register a new folder or change the project's primary folder.
+
 The gateway checks every project chat under the catalog lock before deleting
 a project. Move chats that still use its workspace or memory first. Restore
 any unavailable chats so the gateway can check them. If a check fails, the

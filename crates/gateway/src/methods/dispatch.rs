@@ -769,13 +769,13 @@ impl Shared {
                 Ok(json!({"active_id":id}))
             }
             "projects.for_cwd" => {
-                let cwd = optional_string(params, "cwd")?.unwrap_or_default().to_owned();
-                let folder = cwd.clone();
-                let found = blocking(move || {
-                    let folder = Path::new(&folder).canonicalize().unwrap_or_else(|_| folder.into());
-                    Ok(library.projects()?.into_iter().filter(|p| p.folder_list().iter().any(|f| folder.starts_with(&f.path)))
-                        .max_by_key(|p| p.folder_list().iter().filter(|f| folder.starts_with(&f.path)).map(|f| f.path.as_os_str().len()).max().unwrap_or(0)))
-                }).await?;
+                let cwd = optional_string(params, "cwd")?.unwrap_or_default();
+                let folder = if peer.member.is_some() {
+                    normalize_cwd(cwd).map_err(|_| crate::teams::denied())?
+                } else {
+                    PathBuf::from(cwd)
+                };
+                let found = self.visible_project_for_folder(folder, peer).await?;
                 Ok(json!({"project":found.as_ref().map(project),"cwd":cwd}))
             }
             "projects.archive" => {
