@@ -346,6 +346,12 @@ fn skill_result_text(value: &serde_json::Value) -> String {
 #[path = "slash_skill_tests.rs"]
 mod skill_tests;
 
+/// Goal controls belong to the owner parser in the gateway, never to a model
+/// instruction: a model cannot read or change the owner's persisted goal.
+fn owner_goal_command(name: &str) -> bool {
+    matches!(name, "/goal" | "/subgoal")
+}
+
 /// Runs a "/command args" line. Returns None when the text is not a slash command.
 pub(super) fn run(app: &mut Mercury, line: &str) -> Option<Task<Message>> {
     run_with_origin(app, line, true)
@@ -373,6 +379,8 @@ fn native_commands_show_the_installed_version_and_save_a_mercury_transcript() {
     assert_eq!(std::fs::read(file).unwrap(), serde_json::to_vec_pretty(&app.history).unwrap());
     let _ = run_with_origin(&mut app, "/bg", false).unwrap();
     assert!(app.screen == Screen::Cron);
+    assert!(owner_goal_command("/goal") && owner_goal_command("/subgoal"));
+    assert!(!owner_goal_command("/plan") && !owner_goal_command("/btw"));
 }
 
 pub(super) fn run_with_origin(app: &mut Mercury, line: &str, from_composer: bool) -> Option<Task<Message>> {
@@ -502,16 +510,18 @@ pub(super) fn run_with_origin(app: &mut Mercury, line: &str, from_composer: bool
         Some("/skills") => { clear(app); super::capabilities::open_skills(app) }
         Some("/tools") => { clear(app); app.update(Message::Navigate(Screen::Tools)) }
         Some(name @ ("/learn" | "/refine")) => app.run_skill_command(name[1..].to_owned(),arg.to_owned(),from_composer),
-        Some("/plan") | Some("/init") | Some("/review") | Some("/btw") | Some("/goal") | Some("/subgoal") => {
+        Some(name) if owner_goal_command(name) => {
+            clear(app);
+            app.run_plugin_command(name[1..].to_owned(), arg.to_owned())
+        }
+        Some("/plan") | Some("/init") | Some("/review") | Some("/btw") => {
             let instruction = match canonical.unwrap() {
                 "/plan" => format!("Write a markdown implementation plan for the following and save it under .mercury/plans/. Do not execute anything else.\n\n{arg}"),
                 "/init" => "Scan this project and generate or update AGENTS.md with concise project instructions for agents.".to_owned(),
                 "/review" => format!("Independently review the work just discussed (code, docs or PR). Report concrete issues, most severe first.{}", if arg.is_empty() { String::new() } else { format!("\n\nFocus: {arg}") }),
-                "/btw" => format!("Side question — answer it without changing the current task:\n\n{arg}"),
-                "/goal" => format!("Standing goal for this session — keep working on it across turns until it is achieved:\n\n{arg}"),
-                _ => format!("Add this criterion to the active goal:\n\n{arg}"),
+                _ => format!("Side question — answer it without changing the current task:\n\n{arg}"),
             };
-            if matches!(canonical, Some("/plan") | Some("/btw") | Some("/goal") | Some("/subgoal")) && arg.is_empty() {
+            if matches!(canonical, Some("/plan") | Some("/btw")) && arg.is_empty() {
                 clear(app); app.note(crate::tr_format!("Use {} <text>.", "请使用 {} <文本>。", "請使用 {} <文字>。", canonical.unwrap())); return Some(Task::none());
             }
             send_command_prompt(app, instruction, from_composer, false)

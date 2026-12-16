@@ -819,6 +819,43 @@ fn deleting_a_chat_removes_it_from_the_database() {
     }
 }
 
+#[test]
+fn a_guarded_deletion_asks_inside_each_catalog_write() {
+    let temporary = tempfile::tempdir().unwrap();
+    let library = Library::open(temporary.path()).unwrap();
+    let unpinned: &DeletionGuard = &|summary| !summary.pinned;
+    let active = library.create_session(None, Some("Active")).unwrap();
+    let pinned = library.create_session(None, Some("Pinned")).unwrap();
+    let gone = library.create_session(None, Some("Gone")).unwrap();
+    library.select_session(&active.id).unwrap();
+
+    // The active chat keeps its marker, and a missing one is not an error.
+    assert!(matches!(library.archive_for_deletion(&active.id, unpinned).unwrap(), DeletionArchive::Refused));
+    assert_eq!(library.active_session().unwrap().map(|summary| summary.id), Some(active.id.clone()));
+    assert!(!library.session(&active.id).unwrap().archived);
+    assert!(matches!(library.archive_for_deletion("missing", unpinned).unwrap(), DeletionArchive::Refused));
+
+    // A pin that lands after the archive still stops the deletion.
+    assert!(matches!(library.archive_for_deletion(&pinned.id, unpinned).unwrap(), DeletionArchive::Set(summary) if summary.archived));
+    library.set_pinned(&pinned.id, true).unwrap();
+    assert!(matches!(library.archive_for_deletion(&pinned.id, unpinned).unwrap(), DeletionArchive::Refused));
+    assert!(matches!(library.delete_archived_guarded(&pinned.id, None, unpinned).unwrap(), GuardedDeletion::Refused));
+    assert!(library.session(&pinned.id).unwrap().pinned && pinned.directory.exists());
+
+    // A chat whose folder cannot be read is an error, not a missing or a deleted chat.
+    let aside = temporary.path().join("aside");
+    fs::rename(&gone.directory, &aside).unwrap();
+    assert!(library.archive_for_deletion(&gone.id, unpinned).is_err());
+    assert!(library.delete_archived_guarded(&gone.id, None, unpinned).is_err());
+    fs::rename(&aside, &gone.directory).unwrap();
+    assert!(!library.session(&gone.id).unwrap().archived);
+
+    library.set_archived(&gone.id, true).unwrap();
+    assert!(matches!(library.archive_for_deletion(&gone.id, unpinned).unwrap(), DeletionArchive::Kept));
+    assert!(matches!(library.delete_archived_guarded(&gone.id, None, unpinned).unwrap(), GuardedDeletion::Committed { cleanup: Ok(()) }));
+    assert!(library.session(&gone.id).is_err() && !gone.directory.exists());
+}
+
 fn send_turn(library: &Library, session: &SessionSummary, prompt: &str) {
     let mut history = History::default();
     history.turns.push(Turn { message_times: vec![], context: String::new(), attachments: vec![], prompt: prompt.to_owned(), model: "test".to_owned(), entries: vec![], status: Status::Complete });

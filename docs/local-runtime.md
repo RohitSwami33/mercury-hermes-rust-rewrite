@@ -40,6 +40,20 @@ Mercury saves a custom SSH executable path in `connection.json` as `ssh.agent_pa
 
 For native backups, open the backup screen, choose the JSON file and review the preview before restoring. New files end in `.mercury-native.json` and use `mercury.native.profile-backup` version 1. Existing `.hermes-native.json` files with the old format ID still open. For a profile archive, use the profile importer with either `.mercury-profile.tar.gz` or `.hermes-profile.tar.gz`. Keep the original export until you have checked the restored profile.
 
+### Recover a whole-profile import
+
+Keep the original profile and its reviewed snapshot intact. Pause work on the
+source before switching to Mercury. If importing stops, reopen the same Mercury
+profile and [retry the unchanged snapshot from its original folder](../crates/library/README.md#resume-an-interrupted-profile-import).
+Check the imported chats, attachments and workspace paths before activating any
+routine. Run a schedule on only one side.
+
+Before starting new work, you can stop Mercury and reopen the original profile.
+Later Mercury turns stay in Mercury. To keep them, export the updated Mercury
+profile before switching back and verify the archive in a separate data
+directory. Retain the original export and the updated copy. Reopening the
+source does not merge the two histories.
+
 ## Review imported messaging settings
 
 When using the [whole-profile importer](../crates/library/README.md#review-messaging-connections), check the platform entries in the returned `pending` list. Confirm the source account, channel and allowlist against the original profile. Keep that profile until you have reviewed every destination. A paused routine with an old channel target needs a new destination before you resume it.
