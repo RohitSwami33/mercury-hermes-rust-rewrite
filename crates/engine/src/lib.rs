@@ -59,7 +59,7 @@ pub use context::{
 pub mod settings;
 mod privacy;
 mod processes;
-pub use processes::ProcessControls;
+pub use processes::{ProcessCompletion, ProcessControls};
 pub mod tools;
 pub mod shell;
 pub mod cron;
