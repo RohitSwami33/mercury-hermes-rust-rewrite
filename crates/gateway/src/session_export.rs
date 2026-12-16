@@ -68,13 +68,19 @@ pub(super) fn render(sid: &str, format: ExportFormat, redact: bool, mut document
         "content":content,"message_count":document["message_count"]})
 }
 
-/// Whether a settings/object key names a credential, so its string value
-/// is scrubbed wholesale in a redacted export.
+// Keep structured fields, assignments and embedded text in sync.
+// ASCII case folding covers camelCase with the unseparated spellings.
+const CREDENTIAL_KEYS: &[&str] = &[
+    "password", "passwd", "passphrase", "secret", "token", "authorization",
+    "credential", "cookie", "access_token", "auth_token",
+    "api_key", "api-key", "apikey",
+    "access_key", "access-key", "accesskey",
+    "private_key", "private-key", "privatekey",
+];
+
 fn secret_named_key(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
-    ["password", "passwd", "passphrase", "secret", "token", "api_key", "apikey", "api-key",
-        "access_key", "private_key", "authorization", "credential", "cookie"]
-        .iter().any(|word| key.contains(word))
+    CREDENTIAL_KEYS.iter().any(|word| key.contains(word))
 }
 
 fn is_export_token_char(byte: u8) -> bool {
@@ -216,16 +222,13 @@ fn skip_spaces_and_key_quotes(bytes: &[u8], mut probe: usize) -> usize {
 }
 
 fn scrub_secret_keyword_values(text: &str) -> String {
-    const KEYWORDS: [&str; 15] = ["password", "passwd", "passphrase", "token", "secret",
-        "authorization", "credential", "cookie", "api_key", "api-key", "apikey",
-        "access_token", "auth_token", "access_key", "private_key"];
     let lower = text.to_ascii_lowercase();
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
     while cursor < bytes.len() {
         let mut matched: Option<(usize, usize)> = None;
-        for keyword in KEYWORDS {
+        for &keyword in CREDENTIAL_KEYS {
             let mut search = cursor;
             while let Some(rel) = lower[search..].find(keyword) {
                 let start = search + rel;
@@ -583,4 +586,30 @@ fn render_session_export_markdown(session: &Value) -> String {
         lines.pop();
     }
     lines.join("\n") + "\n"
+}
+
+#[test]
+fn export_credential_spellings_are_consistent_across_formats() {
+    for key in ["privateKey", "PRIVATE-KEY", "private_key", "accessKey", "Access-Key", "access_key"] {
+        let message = json!({
+            "role": "user",
+            "content": format!(r#"{key}=exampleA and {{"{key}":"exampleB"}} keep-this"#),
+            "metadata": [{(key): "exampleC", "publicKey": "visible"}]
+        });
+        let doc = document("sample", &json!({}), vec![message]);
+        for format in [ExportFormat::Json, ExportFormat::Jsonl, ExportFormat::Markdown] {
+            let output = render("sample", format, true, doc.clone());
+            let text = output["content"].as_str().unwrap();
+            assert!(!text.contains("example"), "{key} in {}", format.normalized());
+            assert!(text.contains("keep-this"));
+            if !matches!(format, ExportFormat::Markdown) {
+                let parsed: Value = serde_json::from_str(text).unwrap();
+                let fields = &parsed["messages"][0]["metadata"][0];
+                assert_eq!(fields[key], "***");
+                assert_eq!(fields["publicKey"], "visible");
+            }
+            let original = render("sample", format, false, doc.clone());
+            assert!(original["content"].as_str().unwrap().contains("exampleA"));
+        }
+    }
 }
