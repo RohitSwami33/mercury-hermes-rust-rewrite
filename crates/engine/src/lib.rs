@@ -865,7 +865,11 @@ impl Session {
         // Enabled catalog plugins (Agent Plugins v1) add their MCP servers; one that fails is skipped.
         if let Some(runtime) = &runtime && self.settings.mcp_tools {
             let (live, errors) = runtime.tool_connections().await;
-            mcp.extend(live);
+            let (_, conversation) = db::place(&self.directory);
+            let session_id = conversation.strip_prefix("sessions/")
+                .map(str::to_owned).unwrap_or_else(|| self.opencode_session_id());
+            let context = runtime.callback_context(&session_id, self.tools.workspace_root(), scope);
+            mcp.extend(live.into_iter().map(|server| server.with_plugin_context(&context)));
             for error in errors {
                 eprintln!("plugin server unavailable: {error}");
             }
@@ -1386,6 +1390,8 @@ impl Session {
                     server.owner() == Some(owner.as_str()) && server.contains(&call.name)
                 }));
                 let external_owner = external.and_then(mcp::Mcp::owner).map(str::to_owned);
+                let mut plugin_request = external.filter(|server| server.is_embedded_tool(&call.name))
+                    .map(|_| plugin_hooks::ToolRequest::new()).transpose()?;
                 let python_tool = python.as_ref().filter(|memory| memory.owns_tool(&call.name));
                 let current_python = if let (Some(memory), Some(runtime)) = (python_tool, &runtime) {
                     memory.active_selection(&self.profile_root).is_some() && runtime.is_current(memory.plugin()).await
@@ -1454,7 +1460,7 @@ impl Session {
                         .and_then(|args| args["name"].as_str().map(|name| scope.contains(name))).unwrap_or(false)
                 {
                     (false, json!({"error":"This skill is unavailable for the channel"}).to_string())
-                } else if let Some(message) = plugin_hooks::pre_tool_call(&mut mcp, &call).await {
+                } else if let Some(message) = plugin_hooks::pre_tool_call(&mut mcp, &call, plugin_request.as_mut()).await {
                     (false, json!({"error": message}).to_string())
                 } else if owner.is_some_and(|owner| owner == "native-warlock") {
                     #[cfg(feature = "warlock")]
@@ -1566,6 +1572,7 @@ impl Session {
                         warlock: warlock.as_ref(),
                         spec: spec.context("Missing advertised tool definition")?,
                         external_owner,
+                        plugin_request: plugin_request.as_ref(),
                         notes_config: &self.notes_config,
                         native_enrolled: self.native_enrolled,
                         session_id,
@@ -1656,6 +1663,7 @@ struct ToolContract<'a> {
     warlock: Option<&'a native_warlock::Turn>,
     spec: &'a Value,
     external_owner: Option<String>,
+    plugin_request: Option<&'a plugin_hooks::ToolRequest>,
     notes_config: &'a memory::MemoryConfig,
     native_enrolled: bool,
     session_id: Option<String>,
@@ -1794,7 +1802,13 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
             Err(error) => return Ok((false, json!({"error":format!("{error:#}")}))),
         }
     } else { false };
-    if settings.needs_approval(&call.name, mutates, external.is_some()) && !request_approval(call.clone(), events, settings.approval_timeout).await? { return Ok((false, denial_result())); }
+    let review = contract.plugin_request
+        .and_then(|request| request.approval(call, &args))
+        .or_else(|| settings.needs_approval(&call.name, mutates, external.is_some()).then(|| call.clone()));
+    if let Some(review) = review {
+        let approved = request_approval(review, events, settings.approval_timeout).await?;
+        if !approved { return Ok((false, denial_result())); }
+    }
     // Local operations are bounded and have one atomic commit. Execute synchronously once
     // approved so cancelling the model future cannot detach an in-flight filesystem write.
     let Ok(current) = settings::ProfileSettings::load(profile) else { return Ok((false, unavailable_tool())); };
@@ -1809,7 +1823,7 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
                 return Ok((false, unavailable_tool()));
             }
             let _effect = hosted_effects::enter()?;
-            mcp.call(&call.name, &args).await
+            mcp.call_with_task(&call.name, &args, contract.plugin_request.map(|request| request.id.as_str())).await
         }
         None => {
             hosted_effects::check()?;

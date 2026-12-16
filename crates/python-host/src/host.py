@@ -350,6 +350,8 @@ class PluginHost:
     def __init__(self, plugin_id, compat, service, version):
         self.plugin_id = plugin_id
         self._compat = compat
+        if compat is not None:
+            self.state = compat.PluginState(plugin_id)
         self._register = None
         self._commands = {}
         self._tools = {}
@@ -547,7 +549,9 @@ class PluginHost:
         if entry is None or not self._tool_available(entry):
             raise ValueError(f"Unknown tool: {name}")
         try:
-            text = dumps(call(entry[1], (params.get("arguments", {}),), {}, running))
+            with self._scope(params.get("context", {})):
+                kwargs = {"task_id": params["task_id"]} if "task_id" in params else {}
+                text = dumps(call(entry[1], (params.get("arguments", {}),), kwargs, running))
             try:
                 decoded = json.loads(text)
             except ValueError:

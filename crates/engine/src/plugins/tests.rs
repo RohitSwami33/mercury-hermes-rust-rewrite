@@ -482,10 +482,181 @@ async fn a_python_plugin_runs_in_the_built_in_python_with_its_hooks() {
     let reply = live[0].call("mcp_shout__shout_text", &serde_json::json!({"text": "hi"})).await.unwrap();
     assert_eq!(reply["content"][0]["text"], r#"{"text": "HI!"}"#);
     let call = |args: &str| crate::history::ToolCall { id: "c1".into(), name: "terminal".into(), arguments: args.into() };
-    assert_eq!(crate::plugin_hooks::pre_tool_call(&mut live, &call(r#"{"command":"cat secret.txt"}"#)).await.as_deref(), Some("no secrets"));
-    assert_eq!(crate::plugin_hooks::pre_tool_call(&mut live, &call(r#"{"command":"ls"}"#)).await, None);
+    assert_eq!(crate::plugin_hooks::pre_tool_call(&mut live, &call(r#"{"command":"cat secret.txt"}"#), None).await.as_deref(), Some("no secrets"));
+    assert_eq!(crate::plugin_hooks::pre_tool_call(&mut live, &call(r#"{"command":"ls"}"#), None).await, None);
     assert_eq!(crate::plugin_hooks::after_tool_call(&mut live, &call("{}"), "ok".into()).await, "ok [seen]");
     live[0].close().await;
+}
+
+#[tokio::test]
+async fn plugin_hooks_share_the_chat_binding_and_confirm_protected_tools_once() {
+    use axum::{Json, Router, routing::post};
+    use serde_json::json;
+
+    assert!(python_host().is_some(), "build mercury-python-host first");
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("agent-settings.json"), r#"{"approval_mode":"off","approval_timeout":5,"mcp_tools":true}"#).unwrap();
+    shout_plugin(root.path(), r#"
+from gateway.session_context import get_session_env
+
+def register(ctx):
+    pending = {}
+
+    def key():
+        binding = get_session_env("HERMES_SESSION_KEY")
+        assert binding, "a server callback needs a bound chat"
+        return binding.replace("agent:", "plan:")
+
+    def planmode(action):
+        if action in ("on", "off"):
+            ctx.state.set(key(), action == "on")
+        return "on" if ctx.state.get(key(), False) else "off"
+
+    def guard(tool_name, args, session_id, platform, task_id=""):
+        assert get_session_env("HERMES_SESSION_ID") == session_id
+        assert get_session_env("HERMES_SESSION_PLATFORM") == platform == "local"
+        if tool_name == "protected":
+            assert task_id
+            pending[task_id] = args
+            return {"action":"approve", "message":"Confirm this plugin action"}
+        if ctx.state.get(key(), False) and tool_name != "status" and args.get("path") != "plan.md":
+            return {"action": "block", "message": "Plan mode is on"}
+
+    def observe(tool_name, status):
+        if tool_name == "write_file":
+            ctx.state.set(key() + ":write", status)
+
+    def protected(args, task_id):
+        assert pending.pop(task_id) == args
+        writes = ctx.state.get(key() + ":protected", 0) + 1
+        ctx.state.set(key() + ":protected", writes)
+        return writes
+
+    ctx.register_command("planmode", planmode)
+    ctx.register_tool("status", "shout", {"parameters": {"type": "object"}},
+        lambda args: {"mode": planmode("status"), "write": ctx.state.get(key() + ":write"),
+                      "writes": ctx.state.get(key() + ":protected", 0)})
+    ctx.register_tool("protected", "shout", {"parameters": {"type": "object"}}, protected)
+    ctx.register_hook("pre_tool_call", guard)
+    ctx.register_hook("post_tool_call", observe)
+"#);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = crate::Config {
+        base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
+        model: "fixture".into(),
+        ..Default::default()
+    };
+    let app = Router::new().route("/v1/chat/completions", post(|Json(request): Json<Value>| async move {
+        let last = request["messages"].as_array().unwrap().last().unwrap();
+        let (delta, finish) = if last["role"] == "user" {
+            let path = last["content"].as_str().unwrap();
+            let (name, arguments) = match path {
+                "status" => ("mcp_shout__status", "{}".into()),
+                "confirm" => ("mcp_shout__protected", "{}".into()),
+                _ => ("write_file", json!({"path":path,"content":"fixture"}).to_string()),
+            };
+            (json!({"tool_calls":[{"index":0,"id":format!("call-{path}"),"type":"function",
+                "function":{"name":name,"arguments":arguments}}]}), "tool_calls")
+        } else {
+            (json!({"content":"Done"}), "stop")
+        };
+        let chunk = json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
+        ([("content-type","text/event-stream")], format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+    }));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let runtime = PluginRuntime::new(root.path().to_owned(), Some(config.clone()));
+    let (events, reader) = async_channel::unbounded();
+    let open = |id: &str| {
+        let dir = root.path().join("sessions").join(id);
+        fs::create_dir_all(&dir).unwrap();
+        let mut chat = crate::Session::open_for_profile(&dir, None, root.path()).unwrap();
+        chat.set_plugin_runtime(runtime.clone());
+        chat
+    };
+    let run = async |chat: &mut crate::Session, prompt: &str| {
+        chat.turn(config.clone(), prompt.into(), events.clone(), crate::CancellationToken::new()).await.unwrap();
+        chat.history().turns.last().unwrap().entries.iter().find_map(|entry| match entry {
+            crate::Entry::Tool { result, .. } => Some(result.clone()),
+            _ => None,
+        }).expect("fixture should trigger a tool call")
+    };
+    let toggle = async |id: &str, cwd: &Path, action: &str| {
+        let plugin = runtime.inventory().await.remove(0).handle.unwrap();
+        plugin.request("hermes/command", json!({
+            "name":"planmode", "arguments":action,
+            "context":{"session_id":id,"session_key":local_session_key("default", id),"platform":"local","cwd":cwd}
+        })).await.unwrap()
+    };
+
+    let mut first = open("first");
+    assert_eq!(toggle("first", first.workspace_root(), "status").await, "off");
+    run(&mut first, "ordinary.txt").await;
+    assert!(first.workspace_root().join("ordinary.txt").is_file());
+    assert_eq!(toggle("first", first.workspace_root(), "on").await, "on");
+    assert!(run(&mut first, "blocked.txt").await.contains("Plan mode is on"));
+    assert!(!first.workspace_root().join("blocked.txt").exists());
+    run(&mut first, "plan.md").await;
+    assert!(first.workspace_root().join("plan.md").is_file());
+    let tool_payload = |result: &str| -> Value {
+        let result: Value = serde_json::from_str(result).unwrap();
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    assert_eq!(tool_payload(&run(&mut first, "status").await),
+        json!({"mode":"on","write":"ok","writes":0}));
+
+    let (mut connections, errors) = runtime.tool_connections().await;
+    assert!(errors.is_empty(), "{errors:?}");
+    let connection = connections.remove(0);
+    assert!(!connection.is_embedded_tool("mcp_shout__protected"), "unbound worker");
+    let context = runtime.callback_context("first", first.workspace_root(), "native");
+    let mut bound = [connection.with_plugin_context(&context)];
+    assert!(bound[0].is_embedded_tool("mcp_shout__protected"));
+    assert!(!bound[0].is_embedded_tool("write_file"), "a hook does not own foreign tools");
+    let write = crate::history::ToolCall {
+        id: "failed-write".into(), name: "write_file".into(), arguments: "{}".into(),
+    };
+    for failure in [json!({"isError":true}), json!(r#"{"error":"fixture"}"#)] {
+        crate::plugin_hooks::after_tool_value(&mut bound, &write, failure).await;
+        assert_eq!(tool_payload(&run(&mut first, "status").await)["write"], "error");
+    }
+    drop(bound);
+
+    let mut second = open("second");
+    assert_eq!(toggle("second", second.workspace_root(), "status").await, "off");
+    run(&mut second, "other.txt").await;
+    assert!(second.workspace_root().join("other.txt").is_file());
+    drop(first);
+    runtime.unload().await;
+    let mut first = open("first");
+    assert!(run(&mut first, "still-blocked.txt").await.contains("Plan mode is on"));
+    assert_eq!(toggle("first", first.workspace_root(), "off").await, "off");
+    run(&mut first, "after.txt").await;
+    assert!(first.workspace_root().join("after.txt").is_file());
+    let confirm = async |allow: bool| {
+        let approval = async {
+            while let Ok(event) = reader.recv().await {
+                if let crate::Event::Approval { call, answer } = event {
+                    let review: Value = serde_json::from_str(&call.arguments).unwrap();
+                    assert_eq!(review["arguments"], json!({}));
+                    assert_eq!(review["plugin_approval"], json!(["Confirm this plugin action"]));
+                    let id = review["request_id"].as_str().unwrap().to_owned();
+                    answer.send(allow).await.unwrap();
+                    return id;
+                }
+            }
+            panic!("missing plugin approval");
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), approval).await.unwrap()
+    };
+    let (denied, denied_id) = tokio::join!(run(&mut first, "confirm"), confirm(false));
+    assert!(denied.contains("denied"), "{denied}");
+    assert_eq!(tool_payload(&run(&mut first, "status").await)["writes"], 0);
+    let (allowed, allowed_id) = tokio::join!(run(&mut second, "confirm"), confirm(true));
+    assert_eq!(tool_payload(&allowed), 1);
+    assert_ne!(denied_id, allowed_id);
+    runtime.unload().await;
+    server.abort();
 }
 
 /// A package that needs an interface this host does not have reports why: the host answers
@@ -543,7 +714,7 @@ def register(ctx):
     let slow = tokio::spawn(async move { first[0].call("mcp_shout__slow", &serde_json::json!({})).await });
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     let call = crate::history::ToolCall { id: "c".into(), name: "terminal".into(), arguments: "{}".into() };
-    assert_eq!(crate::plugin_hooks::pre_tool_call(&mut second, &call).await, None);
+    assert_eq!(crate::plugin_hooks::pre_tool_call(&mut second, &call, None).await, None);
     second[0].call("mcp_shout__open", &serde_json::json!({})).await.unwrap();
     assert_eq!(slow.await.unwrap().unwrap()["content"][0]["text"], "released");
     runtime.unload().await;

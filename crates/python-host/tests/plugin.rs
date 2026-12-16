@@ -517,6 +517,31 @@ def register(ctx):
 }
 
 #[test]
+fn plugin_state_distinguishes_the_default_profile_from_a_profile_named_main() {
+    let (_dir, mut host) = launch_plugin(r#"
+def register(ctx):
+    def mode(raw, session_key):
+        if raw:
+            ctx.state.set(session_key, raw)
+        return ctx.state.get(session_key, "off")
+    ctx.register_command("mode", mode)
+"#, false);
+    let hello = host.request("initialize", json!({"protocolVersion":"2025-06-18"}));
+    assert!(hello.get("result").is_some(), "{hello}");
+    let mut mode = |profile: &str, action: &str| {
+        let response = host.request("hermes/command", json!({
+            "name":"mode", "arguments":action,
+            "context":{"session_key":format!("agent:{profile}:local:dm:sid-1")}
+        }));
+        assert!(response.get("error").is_none(), "{response}");
+        response["result"].clone()
+    };
+    assert_eq!(mode("main~", "on"), "on");
+    assert_eq!(mode("main", ""), "off");
+    assert_eq!(mode("main~", ""), "on");
+}
+
+#[test]
 fn commands_and_session_memory_share_one_plugin_activation() {
     let (dir, mut host) = launch_plugin(COMMAND_AND_MEMORY, true);
     let info = host.request("hermes/describe", json!({}));
