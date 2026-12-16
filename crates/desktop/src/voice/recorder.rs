@@ -644,9 +644,43 @@ mod tests {
         assert!(receiver.is_empty(), "each take reports exactly once");
     }
 
+    /// Cancellation that arrives while the take is being transcribed wins: the transcriber is
+    /// held until the recording is discarded, so the order is fixed and nothing is reported.
+    #[test]
+    fn a_take_cancelled_during_transcription_reports_nothing() {
+        let stop = AtomicBool::new(false);
+        let discard = CancellationToken::new();
+        let (sender, receiver) = async_channel::unbounded();
+        let (started, transcribing) = std::sync::mpsc::channel::<()>();
+        let (cancelled, proceed) = std::sync::mpsc::channel::<()>();
+        let canceller = {
+            let discard = discard.clone();
+            std::thread::spawn(move || {
+                transcribing.recv().unwrap();
+                discard.cancel();
+                cancelled.send(()).unwrap();
+            })
+        };
+        let mut transcriptions = 0;
+        run(&stop, &discard, Mode::Dictation, ENDS_AFTER_SPEECH, &Choice::Default, String::new(), 7, &sender, |samples, _| {
+            transcriptions += 1;
+            assert_eq!(samples, [8191, -16383]);
+            started.send(()).unwrap();
+            proceed.recv().unwrap();
+            Ok("words".into())
+        });
+        canceller.join().unwrap();
+        assert_eq!(transcriptions, 1);
+        let mut signals = Vec::new();
+        while let Ok(signal) = receiver.try_recv() {
+            signals.push(signal);
+        }
+        assert!(matches!(&signals[..], [(7, Signal::InputOpened(..))]), "a cancelled take reports nothing");
+    }
+
     /// Stop, cancellation and the device's own end land within the same poll of the capture loop.
-    /// Whichever wins, the take is transcribed at most once and reports at most once, and a
-    /// cancelled take reports nothing.
+    /// Whichever wins, the take is transcribed at most once and reports at most once. Cancellation
+    /// that loses the race to delivery leaves the one result that was already sent.
     #[test]
     fn stop_and_cancellation_racing_the_device_end_transcribe_at_most_once() {
         use std::sync::atomic::AtomicUsize;
@@ -685,9 +719,7 @@ mod tests {
             }
             let transcribed = transcriptions.load(Ordering::SeqCst);
             assert!(transcribed <= 1 && results.len() <= 1, "round {round}: {transcribed} transcriptions, {} results", results.len());
-            if cancels {
-                assert!(results.is_empty(), "round {round}: a cancelled take reports nothing");
-            } else {
+            if !cancels {
                 assert_eq!(transcribed, 1, "round {round}: the take is transcribed whoever ended it");
                 assert!(matches!(
                     &results[..],
