@@ -99,6 +99,15 @@
   ],
   "rules": [
     {
+      "id": "rust-function-complexity",
+      "type": "max_cyclomatic_complexity",
+      "include_paths": ["crates"],
+      "ignore_functions": ["closure@*"],
+      "max_complexity": 25,
+      "ratchet_file": "tools/pitlord/complexity-ratchet.json",
+      "ratchet_tighten": true
+    },
+    {
       "id": "mercury-rust-has-one-owner",
       "type": "require_ownership",
       "scope_paths": [

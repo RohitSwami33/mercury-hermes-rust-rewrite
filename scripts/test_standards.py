@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Exercise Cargo, naming and Rust source boundaries on small repositories."""
+from contextlib import redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
@@ -12,7 +14,7 @@ import unittest
 from unittest.mock import patch
 
 from check_crate_boundaries import check, read_metadata
-from check_semantic_architecture import ROOT, build_snapshot, check_naming
+from check_semantic_architecture import RATCHET, ROOT, build_snapshot, check_ceilings, check_naming, check_scan_regressions
 
 
 class GlibBackport(unittest.TestCase):
@@ -130,8 +132,8 @@ class RustLayers(unittest.TestCase):
             root = Path(directory)
             before = self.graph(root / "before", False)
             after = self.graph(root / "after", True)
-            common = ["--repo", str(root / "after"), "--arcana", shutil.which("arcana"), "--format", "json"]
-            diff = ["pitlord", "diff", *common, "--policy", str(self.policies / "layers.json")]
+            common = ["--repo", str(root / "after"), "--format", "json"]
+            diff = ["pitlord", "diff", "--full", *common, "--policy", str(self.policies / "layers.json")]
             added = subprocess.run([*diff, "--before-snapshot", before, "--after-snapshot", after],
                                    capture_output=True, timeout=60)
             self.assertEqual(added.returncode, 1, added.stderr)
@@ -147,6 +149,62 @@ class RustLayers(unittest.TestCase):
             self.assertEqual(hard.returncode, 1, hard.stderr)
             self.assertEqual({d["rule_id"] for d in json.loads(hard.stdout)["diagnostics"]},
                              {"gateway-core-stays-below-assembly", "session-export-uses-captured-data"})
+
+    @unittest.skipUnless(os.environ.get("LEXICON_ADAPTERS"), "needs pinned Rust graph tools")
+    def test_scan_ratchet_rejects_growing_fan_out_and_accepts_reduction(self):
+        deadline = time.monotonic() + 60
+
+        def graph(repo, degree):
+            src = repo / "crates/engine/src"
+            src.mkdir(parents=True)
+            (src.parent / "Cargo.toml").write_text('[package]\nname = "engine"\nversion = "0.1.0"\n')
+            peers = [f"peer{i}" for i in range(10)]
+            (src / "lib.rs").write_text("".join(f"pub mod {name};\n" for name in ["common", "driver", *peers]))
+            (src / "common.rs").write_text("pub fn tick() {}\n")
+            for name in peers:
+                (src / f"{name}.rs").write_text("pub fn run() { crate::common::tick(); }\n")
+            calls = "".join(f"crate::{name}::run();\n" for name in peers[:degree])
+            (src / "driver.rs").write_text("pub fn drive() {\n" + calls + "}\n")
+            return build_snapshot(repo, "lexicon", "arcana", Path(os.environ["LEXICON_ADAPTERS"]), deadline)
+
+        with tempfile.TemporaryDirectory() as directory:
+            base, repo = Path(directory) / "base", Path(directory) / "repo"
+            before, after = graph(base, 4), graph(repo, 5)
+            with redirect_stdout(io.StringIO()) as output, self.assertRaisesRegex(RuntimeError, "pitlord.* exited with 1$"):
+                check_scan_regressions("pitlord", base, before, repo, after, deadline)
+            self.assertIn("measured=5, ceiling=4", output.getvalue())
+            check_scan_regressions("pitlord", repo, after, base, before, deadline)
+
+    @unittest.skipUnless(os.environ.get("LEXICON_ADAPTERS"), "needs pinned Rust graph tools")
+    def test_complexity_ceiling_only_moves_down(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            source = repo / "crates/engine/src/lib.rs"
+            source.parent.mkdir(parents=True)
+            (source.parents[1] / "Cargo.toml").write_text('[package]\nname = "engine"\nversion = "0.1.0"\n')
+            source.write_text("pub fn choose() {\n" + "    if true {}\n" * 26 + "}\n")
+            snapshot = build_snapshot(repo, "lexicon", "arcana", Path(os.environ["LEXICON_ADAPTERS"]), time.monotonic() + 60)
+            ratchet = repo / RATCHET
+            ratchet.parent.mkdir(parents=True)
+            key = "crates/engine/src/lib.rs#choose"
+            check = ["pitlord", "check", "--repo", repo, "--snapshot", snapshot,
+                     "--policy", self.policies / "semantic.json", "--format", "json"]
+            for entries in ({}, {key: 26}):
+                ratchet.write_text(json.dumps({"version": 1, "entries": entries}))
+                rejected = subprocess.run(check, capture_output=True, timeout=60)
+                self.assertEqual(rejected.returncode, 1, rejected.stderr)
+                self.assertEqual(json.loads(rejected.stdout)["diagnostics"][0]["rule_id"], "rust-function-complexity")
+            ratchet.write_text(json.dumps({"version": 1, "entries": {key: 28}}))
+            subprocess.run([*check, "--no-tighten"], check=True, capture_output=True, timeout=60)
+            self.assertEqual(json.loads(ratchet.read_text())["entries"], {key: 28})
+            subprocess.run(check, check=True, capture_output=True, timeout=60)
+            self.assertEqual(json.loads(ratchet.read_text())["entries"], {key: 27})
+            base = repo / "base"
+            (base / RATCHET).parent.mkdir(parents=True)
+            for entries in ({}, {key: 26}):
+                (base / RATCHET).write_text(json.dumps({"version": 1, "entries": entries}))
+                with self.assertRaisesRegex(ValueError, "complexity ceilings"):
+                    check_ceilings(repo, base)
 
 
 class CrateBoundaries(unittest.TestCase):
