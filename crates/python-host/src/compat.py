@@ -31,7 +31,7 @@ _HISTORY_BYTES = 128 * 1024
 _APPLICATION_ID = 0x48525048
 _SCHEMA_VERSION = 1
 _KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
-_STATE_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
+_STATE_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:~-]{0,127}\Z")
 _PROVIDED = set()
 
 
