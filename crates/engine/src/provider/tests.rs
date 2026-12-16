@@ -1424,6 +1424,54 @@ async fn transient_retry_is_bounded_and_never_reopens_a_stream_after_model_outpu
     }
 }
 
+#[test]
+fn an_upstream_error_code_leads_the_message_unless_the_message_names_it() {
+    let detail = |body: Value| {
+        let reason = body.pointer("/error/message").and_then(Value::as_str).map(str::to_owned);
+        upstream_detail(Some(&body), reason.as_deref())
+    };
+    assert_eq!(
+        detail(json!({"error":{"code":"insufficient_balance","message":"Insufficient account balance","type":"api_error"}})).as_deref(),
+        Some("insufficient_balance: Insufficient account balance")
+    );
+    assert_eq!(detail(json!({"code":"model_api_key_required","error":{"message":"No key"}})).as_deref(), Some("model_api_key_required: No key"));
+    assert_eq!(detail(json!({"error":{"code":"Invalid_Api_Key","message":"invalid_api_key for this route"}})).as_deref(), Some("invalid_api_key for this route"));
+    assert_eq!(detail(json!({"error":{"code":"insufficient_balance"}})).as_deref(), Some("insufficient_balance"));
+    assert_eq!(detail(json!({"error":{"message":"Denied"}})).as_deref(), Some("Denied"));
+    // A status number, free text or an oversized value is not an error code.
+    for code in [json!(403), json!("403"), json!("out of credit"), json!(""), json!("a".repeat(65))] {
+        assert_eq!(detail(json!({"error":{"code":code,"message":"Denied"}})).as_deref(), Some("Denied"), "{code}");
+        assert_eq!(detail(json!({"error":{"code":code}})), None, "{code}");
+    }
+    assert_eq!(detail(json!({"error":{"code":"a".repeat(64)}})), Some("a".repeat(64)));
+    assert_eq!(upstream_detail(None, None), None);
+}
+
+#[tokio::test]
+async fn an_exhausted_balance_is_a_quota_failure_that_shows_the_upstream_code() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let observed = attempts.clone();
+    let (base, server) = serve(Router::new().route("/v1/chat/completions", post(move || {
+        observed.fetch_add(1, Ordering::SeqCst);
+        async {
+            (StatusCode::FORBIDDEN, axum::Json(json!({"error":{"code":"insufficient_balance","message":"Insufficient account balance","type":"api_error"}})))
+        }
+    }))).await;
+    let error = Provider::new(config(format!("{base}/v1"))).unwrap().stream(user_messages(), |_| Ok(())).await.unwrap_err();
+    assert_eq!(error.to_string(), "Provider HTTP 403 Forbidden — insufficient_balance: Insufficient account balance");
+    assert_eq!(error.downcast_ref::<ProviderFailure>().unwrap().kind, FailureKind::Quota);
+    assert_eq!(attempts.load(Ordering::SeqCst), 1, "an empty account is not retried as a transient fault");
+    server.abort();
+    for code in ["insufficient_balance", "insufficient_funds", "insufficient_user_quota"] {
+        let body = json!({"error":{"code":code,"type":"api_error"}});
+        assert_eq!(classify_failure(Some(StatusCode::FORBIDDEN), &body, "", true), FailureKind::Quota, "{code}");
+    }
+    assert_eq!(
+        classify_failure(Some(StatusCode::FORBIDDEN), &json!({"error":{"type":"api_error"}}), "", true),
+        FailureKind::Transient
+    );
+}
+
 #[tokio::test]
 async fn rate_limit_and_long_service_retry_after_preserve_the_route_cooldown() {
     for (status, kind) in [

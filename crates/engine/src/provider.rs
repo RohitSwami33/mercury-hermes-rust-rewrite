@@ -1224,6 +1224,8 @@ fn classify_failure(status: Option<reqwest::StatusCode>, value: &Value, message:
     if status == Some(402) || has_code(&[
         "insufficient_quota", "usage_limit_reached", "quota_exceeded", "billing_hard_limit_reached",
         "payment_required", "insufficient_credits", "upgrade_required",
+        // An account out of credit is reported with 403 and a generic `api_error` type by some proxies.
+        "insufficient_balance", "insufficient_funds", "insufficient_user_quota",
     ]) {
         return Quota;
     }
@@ -3086,8 +3088,8 @@ pub(crate) async fn http_error(mut response: Response, authenticated: bool, kind
         failure.set_retry_after(retry_after);
         failure.into()
     };
-    if let Some(reason) = reason {
-        return failure(format!("Provider HTTP {status} — {reason}"));
+    if let Some(detail) = upstream_detail(value.as_ref(), reason) {
+        return failure(format!("Provider HTTP {status} — {detail}"));
     }
     let hint = match status.as_u16() {
         401 => "Authentication rejected; sign in again or check this endpoint's API key",
@@ -3106,6 +3108,27 @@ pub(crate) async fn http_error(mut response: Response, authenticated: bool, kind
         "non-JSON error"
     };
     failure(format!("Provider HTTP {status} — {hint} ({format}; content type: {content_type})"))
+}
+
+/// What the provider said went wrong: its message, led by its error code when the message does
+/// not already name it. The code is often the only actionable part (`insufficient_balance`).
+fn upstream_detail(value: Option<&Value>, reason: Option<&str>) -> Option<String> {
+    let code = value
+        .and_then(|value| value.pointer("/error/code").or_else(|| value.get("code")))
+        .and_then(Value::as_str)
+        .filter(|code| {
+            (1..=64).contains(&code.len())
+                && code.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+                && code.bytes().any(|byte| byte.is_ascii_alphabetic())
+        });
+    match (code, reason) {
+        (Some(code), Some(reason)) if !reason.to_ascii_lowercase().contains(&code.to_ascii_lowercase()) => {
+            Some(format!("{code}: {reason}"))
+        }
+        (_, Some(reason)) => Some(reason.to_owned()),
+        (Some(code), None) => Some(code.to_owned()),
+        (None, None) => None,
+    }
 }
 
 /// Command Code error codes that need more than a generic class: `upgrade_required` is quota
