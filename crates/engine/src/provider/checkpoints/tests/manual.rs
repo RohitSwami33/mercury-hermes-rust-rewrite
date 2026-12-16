@@ -263,6 +263,37 @@ fn only_a_new_checkpoint_on_a_replayed_reply_changes_the_history() {
     assert_eq!(empty, before);
 }
 
+#[test]
+fn a_checkpoint_follows_what_the_reply_already_saved_for_this_route_and_covers_the_rest_of_its_text() {
+    let owner = provider("fixture-a");
+    let scope = owner.continuation_route().unwrap();
+    let sealed = |route: &str, saved: Vec<ResponsePart>| {
+        let mut history = idle();
+        let Some(Entry::Assistant { continuation, .. }) = history.turns[0].entries.last_mut() else { panic!("reply") };
+        *continuation = Some(ProviderContinuation { route: route.into(), reasoning_content: String::new(), parts: saved });
+        assert!(accept(&mut history, responses_reasoning::capture(&scope, vec![item("seal")])));
+        let Some(Entry::Assistant { continuation: Some(saved), .. }) = history.turns[0].entries.pop() else { panic!("reply") };
+        assert_eq!(saved.route, scope);
+        saved.parts
+    };
+    let reasoning = ResponsePart::Reasoning { item: json!({"type":"reasoning","encrypted_content":"state"}) };
+    let message = |bytes| ResponsePart::Message { bytes, phase: None };
+    let checkpoint = ResponsePart::Checkpoint { item: item("seal") };
+    let reply = "It was noon.".len();
+
+    // Items another route saved cannot be replayed here, so the checkpoint covers the whole reply.
+    assert_eq!(sealed("another-route", vec![reasoning.clone()]), [message(reply), checkpoint.clone()]);
+    // This route's items stay, and only the text they do not account for is added.
+    let commentary = ResponsePart::Message { bytes: 5, phase: Some("commentary".into()) };
+    assert_eq!(
+        sealed(&scope, vec![reasoning.clone(), commentary.clone()]),
+        [reasoning, commentary, message(reply - 5), checkpoint.clone()]
+    );
+    // A reply already accounted for, in either saved form, gains only the checkpoint.
+    assert_eq!(sealed(&scope, vec![ResponsePart::Text]), [ResponsePart::Text, checkpoint.clone()]);
+    assert_eq!(sealed(&scope, vec![message(reply)]), [message(reply), checkpoint]);
+}
+
 #[tokio::test]
 async fn a_stream_without_its_completion_or_a_cancelled_one_seals_nothing() {
     let sealed = json!({"type":"response.output_item.done","output_index":0,"item":item("partial")});
