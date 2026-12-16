@@ -1064,6 +1064,121 @@ fn a_registry_written_before_pending_receipts_still_replays() {
     assert_eq!(calls.get(), 0, "a legacy receipt is already settled");
 }
 
+/// A registry whose `exec-1` carries one unpublished intent at sequence 1:
+/// the state a lost registry save after the effect leaves behind.
+fn pending_registry(dir: &std::path::Path) -> Registry {
+    let registry = Registry::new(dir.to_path_buf());
+    let secret = digest("s".repeat(32).as_str());
+    registry
+        .register(
+            1,
+            1,
+            || Ok((0, false)),
+            "exec-1",
+            "session-1",
+            Some(0),
+            "compute",
+            &secret,
+            0,
+            0.0,
+        )
+        .unwrap();
+    registry
+        .adopt(1, 1, || Ok(0), "exec-1", "session-1", Some(0), &secret)
+        .unwrap();
+    let mut file = registry.load().unwrap();
+    file.receipts.push(ReceiptRow {
+        execution_id: "exec-1".into(),
+        sequence: 1,
+        operation: "session.title".into(),
+        payload_digest: receipt_digest(
+            "session-1",
+            "session.title",
+            &json!({"title": "First", "source": "user"}),
+        ),
+        result: Value::Null,
+        retired: false,
+        pending: true,
+    });
+    registry.save(&file).unwrap();
+    registry
+}
+
+#[test]
+fn a_pending_intent_cannot_revive_a_finished_or_dead_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = pending_registry(dir.path());
+    let body = json!({"title": "First", "source": "user"});
+    let calls = std::cell::Cell::new(0usize);
+    let mut effect = |_ctx: &EffectContext, _op: &str, _body: &Value| {
+        calls.set(calls.get() + 1);
+        Ok(json!({"value": true}))
+    };
+
+    // The worker finished while the retry waited for the lock.
+    let mut file = registry.load().unwrap();
+    file.executions[0].status = "terminal".into();
+    registry.save(&file).unwrap();
+    assert_eq!(
+        reason(
+            &registry
+                .persist(
+                    Some(1),
+                    1,
+                    0,
+                    "exec-1",
+                    "session-1",
+                    Some(0),
+                    Some(1),
+                    "session.title",
+                    &body,
+                    &mut effect
+                )
+                .unwrap_err()
+        ),
+        "stale_generation"
+    );
+    assert_eq!(calls.get(), 0);
+    let after = registry.load().unwrap();
+    assert_eq!(
+        after.executions[0].status, "terminal",
+        "the retry must not revive the worker"
+    );
+    assert_eq!(after.executions[0].last_sequence, 0);
+    assert_eq!(after.receipts.len(), 1);
+    assert!(after.receipts[0].pending);
+
+    // The process is gone: the execution still says running, its pid is not.
+    let mut file = registry.load().unwrap();
+    file.executions[0].status = "running".into();
+    file.executions[0].pid = 1_000_000_000;
+    file.executions[0].birth = 0.0;
+    registry.save(&file).unwrap();
+    assert_eq!(
+        reason(
+            &registry
+                .persist(
+                    Some(1),
+                    1,
+                    0,
+                    "exec-1",
+                    "session-1",
+                    Some(0),
+                    Some(1),
+                    "session.title",
+                    &body,
+                    &mut effect
+                )
+                .unwrap_err()
+        ),
+        "worker_not_live"
+    );
+    assert_eq!(calls.get(), 0);
+    let after = registry.load().unwrap();
+    assert_eq!(after.executions[0].last_sequence, 0);
+    assert!(after.receipts[0].pending);
+}
+
 // The registry is blocked through a Windows handle without delete sharing.
 // On Unix the same blocked publication after the effect is covered by
 // `registry_persist_fences_an_unpublished_receipt_and_replays_the_same_payload`.

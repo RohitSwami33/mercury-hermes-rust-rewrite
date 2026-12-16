@@ -871,41 +871,47 @@ impl Registry {
                             "Receipt retired when the execution finished",
                         ));
                     }
+                    // A settled receipt replays even after the execution
+                    // finishes; only an unpublished intent needs the fences.
                     if !old.pending {
                         return Ok(old.result.clone());
                     }
                     true
                 }
-                None => {
-                    if !matches!(status.as_str(), "registered" | "running") {
-                        return Err(refusal("stale_generation", "Worker execution is finished"));
-                    }
-                    if last_sequence.checked_add(1) != Some(sequence) {
-                        return Err(invalid("Sequence is not the next in the receipt stream"));
-                    }
-                    // The process proved live in the handler may have died during
-                    // the await before this lock; a dead worker settles nothing.
-                    if pid > 0 && prove_live(pid, birth).is_err() {
-                        return Err(refusal("worker_not_live", "Worker process is not live"));
-                    }
-                    // Publish the intent before the effect. If the effect's own
-                    // write lands and this registry's final save does not, the
-                    // durable pending row still fences the sequence: a
-                    // conflicting payload is refused instead of silently
-                    // reusing it, and the same payload settles it on retry.
-                    file.receipts.push(ReceiptRow {
-                        execution_id: execution_id.to_owned(),
-                        sequence,
-                        operation: operation.clone(),
-                        payload_digest: digest,
-                        result: Value::Null,
-                        retired: false,
-                        pending: true,
-                    });
-                    self.save(file)?;
-                    false
-                }
+                None => false,
             };
+            // Every attempt that can run an effect rechecks, under the lock,
+            // that the execution is still open and its process still live. A
+            // worker can exit while the request waits for the lock, and a
+            // pending retry must never revive a finished execution.
+            if !matches!(status.as_str(), "registered" | "running") {
+                return Err(refusal("stale_generation", "Worker execution is finished"));
+            }
+            if !replaying && last_sequence.checked_add(1) != Some(sequence) {
+                return Err(invalid("Sequence is not the next in the receipt stream"));
+            }
+            // The process proved live in the handler may have died during
+            // the await before this lock; a dead worker settles nothing.
+            if pid > 0 && prove_live(pid, birth).is_err() {
+                return Err(refusal("worker_not_live", "Worker process is not live"));
+            }
+            if !replaying {
+                // Publish the intent before the effect. If the effect's own
+                // write lands and this registry's final save does not, the
+                // durable pending row still fences the sequence: a
+                // conflicting payload is refused instead of silently
+                // reusing it, and the same payload settles it on retry.
+                file.receipts.push(ReceiptRow {
+                    execution_id: execution_id.to_owned(),
+                    sequence,
+                    operation: operation.clone(),
+                    payload_digest: digest,
+                    result: Value::Null,
+                    retired: false,
+                    pending: true,
+                });
+                self.save(file)?;
+            }
             let context = EffectContext {
                 executions: file
                     .executions
