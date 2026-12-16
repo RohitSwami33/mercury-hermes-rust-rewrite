@@ -2,7 +2,8 @@
 //!
 //! A picker is opened for one owner: the machine and profile selected at the time. Its reply
 //! names the request it answers, so a folder chosen for an earlier request or another owner is
-//! never applied to the current one.
+//! never applied to the current one. A request is retired as soon as its owner is no longer
+//! selected, so returning to that owner later does not revive it.
 
 struct Request<Owner> {
     id: u64,
@@ -39,6 +40,15 @@ impl<Owner: PartialEq> Picker<Owner> {
         Some(self.last)
     }
 
+    pub(super) fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+
+    /// Drop the open request once `owner` is no longer the one that opened it.
+    pub(super) fn retire_unless(&mut self, owner: &Owner) {
+        self.open.take_if(|request| request.owner != *owner);
+    }
+
     /// Close the request this reply answers. Returns whether to add the folder as a project, or
     /// nothing when the reply is for an earlier request or the owner has changed since.
     pub(super) fn settle(&mut self, id: u64, owner: &Owner) -> Option<bool> {
@@ -55,6 +65,13 @@ mod tests {
     fn a_reply_settles_only_the_open_request_for_the_same_owner() {
         let mut picker = Picker::default();
         assert_eq!(picker.settle(1, &"home"), None, "nothing is open");
+        // A request whose owner was left is gone for good, also once that owner is selected again.
+        let left = picker.open("home", true).unwrap();
+        picker.retire_unless(&"home");
+        assert!(picker.is_open(), "the same owner keeps its request");
+        picker.retire_unless(&"work");
+        assert!(!picker.is_open());
+        assert_eq!(picker.settle(left, &"home"), None, "returning to the owner does not revive it");
         let first = picker.open("home", true).unwrap();
         assert_eq!(picker.open("home", false), None, "one picker at a time");
         assert_eq!(picker.open_request(), Some(first));

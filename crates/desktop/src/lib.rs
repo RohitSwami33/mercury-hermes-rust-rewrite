@@ -819,6 +819,20 @@ impl Mercury {
         if !local { self.error(tr("Folders on this computer can only be added as projects while This computer is selected.")); }
         local
     }
+    /// Switching machine or profile is a message, so the one after it finds a picker request the
+    /// selection has left and drops it. Returning to that selection later cannot revive it.
+    fn retire_stale_project_folder(&mut self) {
+        if self.project_folder.is_open() {
+            let owner = self.project_owner();
+            self.project_folder.retire_unless(&owner);
+        }
+    }
+    /// The palette's Open Folder: refused before leaving the current screen when it cannot run.
+    fn open_folder_as_project(&mut self) -> Task<Message> {
+        if self.running || !self.local_projects() { return Task::none(); }
+        self.screen = Screen::Workspaces;
+        self.browse_project_folder(true)
+    }
     fn browse_project_folder(&mut self, add: bool) -> Task<Message> {
         if self.running || !self.local_projects() { return Task::none(); }
         let Some(id) = self.project_folder.open(self.project_owner(), add) else { return Task::none() };
@@ -1052,7 +1066,7 @@ impl Mercury {
             Command::Artifacts => self.update(Message::Navigate(Screen::Artifacts)),
             Command::Routines => self.update(Message::Navigate(Screen::Cron)),
             Command::Starmap => self.update(Message::Navigate(Screen::Starmap)),
-            Command::OpenFolder => { self.screen = Screen::Workspaces; self.browse_project_folder(true) }
+            Command::OpenFolder => self.open_folder_as_project(),
             Command::SessionsImport => self.update(Message::Navigate(Screen::Import)),
             Command::Models => self.update(Message::SettingsView(settings::View::Models)),
             Command::Accounts => self.update(Message::SettingsView(settings::View::Accounts)),
@@ -1310,6 +1324,7 @@ impl Mercury {
         self.webview.sync(file, revision, background, scale, Message::WebviewBounds)
     }
     fn update(&mut self, message: Message) -> Task<Message> {
+        self.retire_stale_project_folder();
         let edits_settings = matches!(&message,
             Message::ChoosePortal(_) | Message::BaseUrl(_) | Message::Model(_) | Message::ApiKey(_)
             | Message::Models(models::Action::Select(..) | models::Action::Preset(_) | models::Action::UseEndpoint(_)
@@ -2768,6 +2783,63 @@ mod project_folder_tests {
             app.library = library;
             assert!(app.project_folder.open_request().is_none() && app.workspace_path.is_empty());
             assert!(paths(&app).is_empty());
+        });
+    }
+
+    #[test]
+    fn leaving_and_returning_to_a_machine_does_not_revive_its_picker() {
+        isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let folder = tempfile::tempdir().unwrap();
+            let chosen = || Ok(Some(folder.path().to_owned()));
+
+            // A, then B, then A again: the first request was retired while B was selected.
+            let first = open(&mut app, true);
+            app.connections.config.mode = connections::Mode::Remote;
+            let _ = app.update(Message::FocusCommands);
+            assert!(app.project_folder.open_request().is_none(), "the request ends when its machine is left");
+            app.connections.config.mode = connections::Mode::Local;
+            let _ = app.update(Message::FocusCommands);
+
+            // A new picker for A is the only one a reply can answer; the late first reply is dropped.
+            let second = open(&mut app, false);
+            assert_ne!(second, first);
+            let _ = app.update(Message::FolderChosen(first, chosen()));
+            assert!(app.workspace_path.is_empty() && paths(&app).is_empty(), "the late reply adds nothing");
+            assert_eq!(app.project_folder.open_request(), Some(second));
+            let _ = app.update(Message::FolderChosen(second, chosen()));
+            assert_eq!(app.workspace_path, folder.path().to_string_lossy());
+            assert!(paths(&app).is_empty(), "the second request only filled the field");
+
+            // The same holds for a profile that was left and selected again.
+            app.workspace_path.clear();
+            let first = open(&mut app, true);
+            let library = app.library.take();
+            let _ = app.update(Message::FocusCommands);
+            app.library = library;
+            let _ = app.update(Message::FolderChosen(first, chosen()));
+            assert!(app.workspace_path.is_empty() && paths(&app).is_empty());
+        });
+    }
+
+    #[test]
+    fn the_palette_refuses_a_remote_machine_without_leaving_the_chat() {
+        isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            app.workspace_path = "typed/by/hand".into();
+            let screen = app.screen;
+            app.connections.config.mode = connections::Mode::Remote;
+
+            let _ = app.palette_command(commands::Command::OpenFolder);
+
+            assert!(app.screen == screen, "the refusal leaves the current screen");
+            assert_eq!(app.workspace_path, "typed/by/hand");
+            assert!(app.project_folder.open_request().is_none());
+            assert_eq!(app.banner.take().map(|banner| (banner.text, banner.error)), Some((UNAVAILABLE.into(), true)));
+
+            app.connections.config.mode = connections::Mode::Local;
+            let _ = app.palette_command(commands::Command::OpenFolder);
+            assert!(app.screen == Screen::Workspaces && app.project_folder.open_request().is_some());
         });
     }
 
