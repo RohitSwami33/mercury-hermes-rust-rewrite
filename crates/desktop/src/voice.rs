@@ -80,6 +80,9 @@ pub(super) enum Signal {
     /// Provisional words for the recording in progress. Never a transcript.
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     Preview(String),
+    /// The words of a manual take and why its microphone stopped before the user did.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    Interrupted(String, String),
     InputOpened(String, u32),
     InputFailure(String),
     Failure(String),
@@ -412,6 +415,14 @@ impl Mercury {
             Action::Signal(epoch, signal @ (Signal::Level(_) | Signal::Preview(_))) => {
                 self.voice.show_feedback(epoch, signal);
                 Task::none()
+            }
+            // A device failure that keeps the words heard so far. They go to the draft with
+            // the failure shown, and are never sent.
+            Action::Signal(epoch, Signal::Interrupted(text, reason)) => {
+                if epoch == self.voice.epoch && !self.voice.wake_listening {
+                    self.voice.transcript = text;
+                }
+                self.voice_update_rest(Action::Signal(epoch, Signal::InputFailure(reason)))
             }
             action => self.voice_update_rest(action),
         }
