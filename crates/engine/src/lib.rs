@@ -1809,7 +1809,7 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
         let approved = request_approval(review, events, settings.approval_timeout).await?;
         if !approved { return Ok((false, denial_result())); }
     }
-    // Local operations are bounded and have one atomic commit. Execute synchronously once
+    // Local operations are bounded and replace each file atomically. Execute synchronously once
     // approved so cancelling the model future cannot detach an in-flight filesystem write.
     let Ok(current) = settings::ProfileSettings::load(profile) else { return Ok((false, unavailable_tool())); };
     if !current.tool_enabled(&call.name) { return Ok((false, unavailable_tool())); }

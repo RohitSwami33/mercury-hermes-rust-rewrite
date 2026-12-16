@@ -141,6 +141,23 @@ A moved profile can reopen a chat whose private workspace path no longer exists.
 
 If the gateway reports `session_busy`, identify the process still holding the conversation, then close it gracefully. Protect the existing profile and try a disposable profile to distinguish setup problems from corrupt or unreadable saved state.
 
+## Patch existing workspace files
+
+Read every page of each file in the conversation first. The local `patch` tool edits up to eight UTF-8 files in one request. It follows the file tool setting and the same approval policy as `write_file`. The JSON arguments and each resulting file have a 64 KiB limit.
+
+Each hunk names the first original line, counting from one. Supply the exact original rows in `remove` and their replacements in `insert`, without line endings. Use an empty `insert` array to delete rows. Order hunks by their position in the original file and avoid overlapping removals. Optional `before` and `after` arrays check the immediately adjacent rows, ignoring trailing spaces and tabs in context only.
+
+```json
+{"files":[
+  {"path":"src/lib.rs","hunks":[{"line":1,"remove":["mod old;"],"insert":["mod new;"]}]},
+  {"path":"notes.txt","hunks":[{"line":2,"before":["Plan"],"remove":["Rename module"],"insert":[]}]}
+]}
+```
+
+Mercury checks every target and reserves one checkpoint per file when checkpoints are enabled. The retention limit must accommodate the whole batch. Each save replaces one file atomically. A later failure stops the batch and reports the failed path and receipts for verified saves. Reread affected files before retrying. Restore each saved checkpoint separately after checking for subsequent edits.
+
+To check types, request a separate terminal call for the project's compiler. Its normal command approvals apply. Review the exit code and any diagnostics before continuing. Editing files alone never starts a build.
+
 ## Configure child agent routes and background work
 
 When the context window is known, delegated results share a quarter of the parent’s remaining prompt space. Short summaries leave room for longer ones. Mercury reserves up to 2,000 bytes per summary when the tool limit allows it. A shortened result names the complete `summary.md` in the child session if saving succeeded and the reference fits.
