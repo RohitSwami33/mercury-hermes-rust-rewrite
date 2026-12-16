@@ -43,8 +43,11 @@ fn configure_stock_plugins(config: &mut GatewayConfig) {
 fn stock_gateway_installs_the_optimization_policy_only_when_bundled() {
     let mut config = GatewayConfig::new("fixture", Default::default());
     assert!(config.optimization_plugin.is_none());
+    assert!(config.teams_plugin.is_none());
     configure_stock_plugins(&mut config);
     assert_eq!(config.optimization_plugin.is_some(), cfg!(feature = "optimization"));
+    assert!(config.teams_plugin.is_some());
+    assert_eq!(config.stock_adapters.len(), STOCK_MESSENGERS.len());
 }
 
 impl Gateway {
@@ -67,8 +70,7 @@ impl GatewayHost {
     }
 
     pub async fn start_profile(&self, mut config: GatewayConfig) -> anyhow::Result<owner::OwnerConnection> {
-        configure_optimization(&mut config);
-        config.stock_adapters.extend_from_slice(STOCK_MESSENGERS);
+        configure_stock_plugins(&mut config);
         self.0.start_profile(config).await
     }
 

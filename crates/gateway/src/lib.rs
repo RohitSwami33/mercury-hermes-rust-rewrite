@@ -2030,6 +2030,7 @@ impl Shared {
             "rpc.discover" => {
                 let protocols = if peer.scoped() { vec![PROTOCOL] } else { vec!["legacy", PROTOCOL] };
                 let methods: Vec<_> = static_methods()
+                    .filter(|method| self.auth.teams.installed() || !teams::METHODS.contains(method))
                     .filter(|method| peer.member.is_none_or(|actor| self.member_discovers(&actor, method)))
                     .map(str::to_owned)
                     .chain(self.messaging.stock_methods().into_iter().filter(|_| peer.member.is_none()))
