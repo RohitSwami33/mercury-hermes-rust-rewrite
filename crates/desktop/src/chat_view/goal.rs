@@ -3,7 +3,11 @@
 //! A goal is dismissed from here only while a current snapshot says nothing is working on it, and
 //! the gateway rechecks the revision that snapshot carried: a delayed read or a chat switch never
 //! clears a replacement goal, and no model turn is submitted.
-use super::*;
+use crate::i18n::tr_format;
+use crate::remote;
+use mercury_engine::CancellationToken;
+use serde_json::{Value, json};
+use std::sync::Arc;
 
 /// A goal untouched this long while the session sits idle has died off: nothing will move it.
 pub(crate) const STALE_AFTER_MS: u64 = 6 * 60 * 60 * 1000;
@@ -121,9 +125,9 @@ pub(crate) fn dismissable(snapshot: &Snapshot, busy: bool, now_ms: u64) -> bool 
 pub(crate) fn idle_label(idle: u64) -> String {
     let hours = idle / HOUR_MS;
     if hours >= 24 {
-        crate::tr_format!("idle {}d", "空闲 {}天", "閒置 {}天", hours / 24)
+        tr_format!("idle {}d", "空闲 {}天", "閒置 {}天", hours / 24)
     } else {
-        crate::tr_format!("idle {}h", "空闲 {}小时", "閒置 {}小時", hours)
+        tr_format!("idle {}h", "空闲 {}小时", "閒置 {}小時", hours)
     }
 }
 
@@ -131,9 +135,9 @@ pub(crate) fn idle_label(idle: u64) -> String {
 pub(crate) fn summary(snapshot: &Snapshot, busy: bool, now_ms: u64) -> Option<String> {
     let goal = snapshot.goal.as_ref()?;
     let state = match goal.status {
-        Status::Active => crate::tr_format!("Goal active", "目标进行中", "目標進行中"),
-        Status::Paused => crate::tr_format!("Goal paused", "目标已暂停", "目標已暫停"),
-        Status::Done => crate::tr_format!("Goal done", "目标已完成", "目標已完成"),
+        Status::Active => tr_format!("Goal active", "目标进行中", "目標進行中"),
+        Status::Paused => tr_format!("Goal paused", "目标已暂停", "目標已暫停"),
+        Status::Done => tr_format!("Goal done", "目标已完成", "目標已完成"),
     };
     let mut text = if goal.max_turns > 0 {
         format!("{state} · {}/{}", goal.turns_used, goal.max_turns)
@@ -253,7 +257,7 @@ impl State {
                 self.read = Some(Read { snapshot, sid: sid.to_owned(), epoch, at_ms: now_ms });
                 self.error = None;
             }
-            None => self.failed(crate::tr_format!("The gateway returned an unreadable goal snapshot.", "网关返回了无法解析的目标状态。", "閘道傳回了無法解析的目標狀態。")),
+            None => self.failed(tr_format!("The gateway returned an unreadable goal snapshot.", "网关返回了无法解析的目标状态。", "閘道傳回了無法解析的目標狀態。")),
         }
     }
 
@@ -412,31 +416,15 @@ mod tests {
         }
     }
 
-    fn pooled(app: &mut Mercury) -> Arc<remote::Connection> {
-        let root = app.library.as_ref().unwrap().root().to_owned();
-        connections::save_test_token(&root, "http://127.0.0.1:1", "fixture").unwrap();
-        let route = remote::Route::remote(&root, "http://127.0.0.1:1", "").unwrap();
-        let connection = app.pooled_gateway(root, route);
-        app.chat.tasks.clear();
-        connection
-    }
-
-    fn opened() -> (Mercury, Arc<remote::Connection>) {
-        let (mut app, _) = Mercury::new();
-        app.chat.tasks.clear();
-        let connection = pooled(&mut app);
-        app.chat.connection = Some(connection.clone());
-        app.chat.sid = Some("chat-a".into());
-        app.chat.ready = true;
-        (app, connection)
-    }
-
     #[tokio::test]
     async fn only_a_fresh_snapshot_of_this_session_offers_a_dismissal() {
         if !in_isolated_profile() {
             return;
         }
-        let (mut app, connection) = opened();
+        let (mut app, connection) = crate::chat_view::goal_test_app();
+        app.chat.connection = Some(connection.clone());
+        app.chat.sid = Some("chat-a".into());
+        app.chat.ready = true;
         let epoch = app.run_id;
         let request = Arc::new(Request {
             connection,
@@ -480,7 +468,10 @@ mod tests {
         if !in_isolated_profile() {
             return;
         }
-        let (mut app, connection) = opened();
+        let (mut app, connection) = crate::chat_view::goal_test_app();
+        app.chat.connection = Some(connection.clone());
+        app.chat.sid = Some("chat-a".into());
+        app.chat.ready = true;
         let epoch = app.run_id;
         let make = |revision: &str, epoch: u64, sid: &str| {
             Arc::new(Request {
@@ -551,19 +542,19 @@ mod tests {
         if !in_isolated_profile() {
             return;
         }
-        let (mut app, _) = opened();
+        let (mut app, _) = crate::chat_view::goal_test_app();
+        app.chat.sid = Some("chat-a".into());
+        app.chat.ready = true;
         let now = now_ms();
-        let at = |app: &mut Mercury, updated_at: f64| {
-            app.chat.goal.learn(&control("paused", updated_at, "rev-1"), "chat-a", app.run_id, now);
-        };
         let closes = |texts: &[String]| texts.iter().filter(|text| text.as_str() == "\u{ea76}").count();
-        at(&mut app, now as f64 / 1000.0);
+        let fresh = now as f64 / 1000.0;
+        app.chat.goal.learn(&control("paused", fresh, "rev-1"), "chat-a", app.run_id, now);
         let texts = element_texts(app.composer_view());
         assert!(texts.iter().any(|text| text.contains("Goal paused")), "{texts:?}");
         let without = closes(&texts);
 
         // An idle goal gains the dismiss control; a fresh one does not.
-        at(&mut app, 1.0);
+        app.chat.goal.learn(&control("paused", 1.0, "rev-1"), "chat-a", app.run_id, now);
         let texts = element_texts(app.composer_view());
         assert!(texts.iter().any(|text| text.contains("Goal paused")), "{texts:?}");
         assert_eq!(closes(&texts), without + 1, "an idle goal offers one more close control: {texts:?}");

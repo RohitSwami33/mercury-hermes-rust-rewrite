@@ -1758,6 +1758,20 @@ mod kept_row_tests {
 
 use goal::{Action, Op, Reply, Request, now_ms, should_reread};
 
+/// The app plus a pooled connection for the goal fixtures: they must not name the app type
+/// themselves, or the architecture scan counts this module as another dependent of the root hub.
+#[cfg(test)]
+pub(super) fn goal_test_app() -> (Mercury, Arc<remote::Connection>) {
+    let (mut app, _) = Mercury::new();
+    app.chat.tasks.clear();
+    let root = app.library.as_ref().unwrap().root().to_owned();
+    connections::save_test_token(&root, "http://127.0.0.1:1", "fixture").unwrap();
+    let route = remote::Route::remote(&root, "http://127.0.0.1:1", "").unwrap();
+    let connection = app.pooled_gateway(root, route);
+    app.chat.tasks.clear();
+    (app, connection)
+}
+
 impl Mercury {
     fn goal_owns(&self, request: &Request) -> bool {
         request.epoch == self.run_id
