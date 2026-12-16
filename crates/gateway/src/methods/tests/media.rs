@@ -47,19 +47,19 @@ async fn a_clip_is_staged_from_a_host_file_or_uploaded_bytes_and_detached_like_a
     assert_eq!(
         (&memo["attached"], &memo["kind"], &memo["mime"], &memo["name"], &memo["seconds"], &memo["count"], &memo["bytes"]),
         (&json!(true), &json!("audio"), &json!("audio/wav"), &json!("memo.wav"), &json!(3), &json!(1), &json!(wav(3).len())),
-        "{memo}"
     );
     assert_ne!(memo["path"], json!(host), "the reply names the staged snapshot, not the host file");
 
     let upload = format!("data:audio/mp3;base64,{}", STANDARD.encode(mp3(39)));
     let song = shared.dispatch("media.attach_bytes", &json!({"session_id":sid,"content_base64":upload,"filename":"../song.mp3"}), &local).await.unwrap();
-    assert_eq!((&song["mime"], &song["name"], &song["seconds"], &song["count"]), (&json!("audio/mpeg"), &json!("song.mp3"), &json!(2), &json!(2)), "{song}");
+    assert_eq!((&song["mime"], &song["name"], &song["seconds"], &song["count"]), (&json!("audio/mpeg"), &json!("song.mp3"), &json!(2), &json!(2)));
     // An unnamed upload is named by its bytes, and the same clip is not staged twice.
     let unnamed = shared.dispatch("media.attach_bytes", &json!({"session_id":sid,"data":STANDARD.encode(wav(1))}), &local).await.unwrap();
     assert_eq!((&unnamed["name"], &unnamed["count"]), (&json!("audio.wav"), &json!(3)));
     let again = shared.dispatch("media.attach_bytes", &json!({"session_id":sid,"data":STANDARD.encode(wav(1)),"ext":"wav"}), &local).await;
     let live = shared.session(&sid).await.unwrap();
-    assert_eq!(lock(&live.view).authority.staged.len(), 3, "{again:?}");
+    assert!(again.is_ok(), "a repeated upload is accepted");
+    assert_eq!(lock(&live.view).authority.staged.len(), 3, "the same clip is not staged twice");
     {
         let view = lock(&live.view);
         let staged = &view.authority.staged[memo["path"].as_str().unwrap()];
