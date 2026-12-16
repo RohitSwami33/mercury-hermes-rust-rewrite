@@ -799,6 +799,7 @@
   ["Folder depth limit reached", "已达到文件夹深度上限", "已達到資料夾深度上限"],
   ["Folders", "文件夹", "資料夾"],
   ["Folders and their descendants to skip during repository discovery, one per line.", "每行填写一个文件夹。发现仓库时将跳过这些文件夹及其子文件夹。", "每行填寫一個資料夾。探索存放庫時將跳過這些資料夾及其子資料夾。"],
+  ["Folders on this computer can only be added as projects while This computer is selected.", "只有在选择“此电脑”时，才能将此电脑上的文件夹添加为项目。", "只有在選擇「這部電腦」時，才能將這部電腦上的資料夾新增為專案。"],
   ["Folders to scan, one per line. Empty uses only registered projects.", "每行填写一个待扫描的文件夹。留空时仅使用已注册的项目。", "每行填寫一個待掃描的資料夾。留空時僅使用已註冊的專案。"],
   ["Free", "免费", "免費"],
   ["Free Nous inference is now available. Sign in with a Nous account to unlock more models and tools.", "现在可以免费使用 Nous 推理。登录 Nous 账户以解锁更多模型和工具。", "現在可以免費使用 Nous 推理。登入 Nous 帳戶以解鎖更多模型和工具。"],
