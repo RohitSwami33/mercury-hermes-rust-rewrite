@@ -2285,6 +2285,10 @@ impl Mercury {
             }
             Message::Tls(action) => return tls_prompt::update(self, action),
             Message::Connection(action) => {
+                let root = self.library.as_ref().map(|library| library.root());
+                let Some(action) = self.connections.accept_reply(root, action) else {
+                    return Task::none();
+                };
                 let disconnecting = matches!(&action, connections::Action::DisconnectSaved(_));
                 let mut purge = Vec::new();
                 if matches!(action, connections::Action::ResetUnreadableGatewaySignIns) {
@@ -2295,7 +2299,7 @@ impl Mercury {
                         if let Some(conn) = self.gateway_pool.remove(&route) { conn.close(); }
                     }
                 }
-                if let connections::Action::GatewaySignedIn(_, url, Ok(())) | connections::Action::GatewaySignedOut(url, Ok(())) = &action {
+                if let connections::Action::GatewaySignedIn(_, url, Ok(_)) | connections::Action::GatewaySignedOut(_, url, Ok(())) = &action {
                     let stale: Vec<_> = self.gateway_pool.keys().filter(|route| route.auth_origin() == Some(url.trim().trim_end_matches('/'))).cloned().collect();
                     for route in stale {
                         if matches!(action, connections::Action::GatewaySignedOut(..)) {
@@ -2307,12 +2311,7 @@ impl Mercury {
                         if let Some(conn) = self.gateway_pool.remove(&route) { conn.close(); }
                     }
                 }
-                let switch = matches!(&action, connections::Action::Save | connections::Action::UseSaved(_) | connections::Action::StockProfile(_)
-                    | connections::Action::Mode(connections::Mode::Local)
-                    | connections::Action::GatewaySignedIn(_, _, Ok(()))
-                    | connections::Action::ResetUnreadableGatewaySignIns
-                    | connections::Action::SshConnected(_, Ok(_)) | connections::Action::DisconnectSsh)
-                    || matches!(&action, connections::Action::GatewaySignedOut(url, Ok(())) if url.trim().trim_end_matches('/') == self.connections.config.url.trim().trim_end_matches('/'));
+                let switch = self.connections.switches_gateway(&action);
                 let connection = connections::update(self, action);
                 if switch { self.refresh_gateway_route(); teams::clear(self); }
                 else if disconnecting { teams::clear(self); }

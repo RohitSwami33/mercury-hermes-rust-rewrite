@@ -412,7 +412,14 @@ impl Mercury {
             }).cloned().collect();
             for key in stale { if let Some(connection) = self.gateway_pool.remove(&key) { connection.close(); } }
         }
-        if let Some(connection) = self.gateway_pool.get(&route) { return connection.clone(); }
+        // A saved URL and even a binding can be identical in two profile
+        // stores. Reuse requires the owner of the watch tasks to match too.
+        if let Some(connection) = self.gateway_pool.get(&route) {
+            if connection.matches(&root, &route) {
+                return connection.clone();
+            }
+            connection.close();
+        }
         let connection = remote::Connection::new(root, route.clone(), self.config.clone());
         self.chat.tasks.push(connection.clone().watch_policy());
         self.chat.tasks.push(connection.clone().watch_catalog());
