@@ -209,3 +209,52 @@ fn failed_dictation_keeps_its_error_and_drops_the_deferred_read_aloud() {
         assert!(app.voice.error.is_none());
     });
 }
+
+#[test]
+fn a_take_the_microphone_cut_short_is_offered_in_the_draft_and_never_sent() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let chat = app
+            .library
+            .as_ref()
+            .unwrap()
+            .create_session(None, Some("Dictation"))
+            .unwrap();
+        app.current = Some(chat.clone());
+        app.voice.preferences.wake_word = false;
+        let interrupted = |text: &str| Signal::Interrupted(text.into(), "The microphone stopped".into());
+
+        // A take from an earlier recording is stale.
+        app.voice.recording = true;
+        let epoch = app.voice.epoch;
+        let _ = app.voice_update(Action::Signal(epoch.wrapping_sub(1), interrupted("stale words")));
+        assert!(app.composer.text().trim().is_empty());
+        assert!(app.voice.recording && app.voice.error.is_none());
+
+        // The device ends first, even in a voice conversation that would send a finished turn.
+        app.voice.conversation = true;
+        let _ = app.voice_update(Action::Signal(epoch, interrupted("words before the cable came out")));
+        assert_eq!(app.composer.text().trim(), "words before the cable came out");
+        assert_eq!(
+            std::fs::read_to_string(chat.directory.join("draft.txt")).unwrap().trim(),
+            "words before the cable came out"
+        );
+        assert_eq!(app.voice.error.as_deref(), Some("The microphone stopped"));
+        assert!(!app.voice.recording && !app.voice.finishing && !app.running);
+        assert_ne!(app.voice.epoch, epoch, "the interrupted take is settled");
+        app.voice.conversation = false;
+
+        // The same take arriving again, or racing a Stop, adds nothing.
+        let _ = app.voice_update(Action::Signal(epoch, interrupted("words before the cable came out")));
+        assert_eq!(app.composer.text().trim(), "words before the cable came out");
+
+        // Wake audio is never a draft.
+        app.composer = iced::widget::text_editor::Content::new();
+        app.voice.error = None;
+        app.voice.wake_listening = true;
+        let epoch = app.voice.epoch;
+        let _ = app.voice_update(Action::Signal(epoch, interrupted("Hey Mercury send it")));
+        assert!(app.composer.text().trim().is_empty());
+        assert!(!app.voice.wake_listening && app.voice.transcript.is_empty());
+    });
+}
