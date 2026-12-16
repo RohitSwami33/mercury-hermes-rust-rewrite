@@ -1141,6 +1141,7 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
 #[derive(Debug)]
 enum Server { Http { url: String, headers: Vec<(String, String)> }, Stdio { command: String, args: Vec<String>, env: Vec<(String, String)>, cwd: Option<String> }, Python }
 
+const BRIDGE_FILE: &str = "python_plugin_bridge.py";
 const BRIDGE: &str = include_str!("../assets/python_plugin_bridge.py");
 
 /// mercury-python-host, next to the running executable (Mercury.app/Contents/MacOS, the Linux
@@ -1387,7 +1388,7 @@ async fn connect_mcp_selected(
         let plugin_root = dir(root).join(&plugin.name);
         let data = root.join("plugin-data").join(&plugin.name);
         let snapshot = (|| -> Result<_> {
-            let _lock = lock_plugin_startup(root)?;
+            let _lock = lock_plugin_startup(profile.lock_for_write()?.root)?;
             admission.verify()?;
             let bytes = read_tool_config(root, &plugin.name)?;
             let stamp = bytes.as_deref().map(tool_config_digest);
@@ -1445,7 +1446,7 @@ async fn connect_mcp_selected(
                     env.push(("PLUGIN_ROOT".into(), plugin_root.to_string_lossy().into_owned()));
                     env.push(("PLUGIN_DATA".into(), data.to_string_lossy().into_owned()));
                     async {
-                        let _lock = lock_plugin_startup(root)?;
+                        let _lock = lock_plugin_startup(profile.lock_for_write()?.root)?;
                         Mcp::connect_installed_stdio(
                             Stdio { command, args: args.iter().map(|a| expand(a)).collect(), env, cwd },
                             &prefix, admission.clone(),
@@ -1493,15 +1494,14 @@ fn bridge_env(plugin_root: &Path, data: &Path, config_env: &[(String, String)], 
     env
 }
 
-/// The installed-agent compatibility path serves legacy tools.
-async fn connect_python_bridge(plugin_root: &Path, data: &Path, packages: &Path, config_env: &[(String, String)], profile: (&Path, &str), prefix: &str, admission: PluginAdmission) -> Result<Mcp> {
-    let env = bridge_env(plugin_root, data, config_env, profile);
-    let (python, agent) = upstream_python().context("The installed upstream agent is unavailable")?;
-    let bridge = data.join("python_plugin_bridge.py");
-    if fs::read_to_string(&bridge).ok().as_deref() != Some(BRIDGE) { fs::create_dir_all(data)?; fs::write(&bridge, BRIDGE)?; }
-    let args = vec!["-I".to_owned(), "-B".to_owned(), bridge.to_string_lossy().into_owned(), agent.to_string_lossy().into_owned(), plugin_root.to_string_lossy().into_owned(), packages.to_string_lossy().into_owned()];
-    Mcp::connect_installed_stdio(Stdio { command: python.to_string_lossy().into_owned(), args, env, cwd: plugin_root.to_path_buf() }, prefix, admission).await
-        .context("Installed upstream agent tool bridge failed")
+/// Stage the installed-agent compatibility bridge while the original profile is locked.
+fn prepare_python_bridge(data: &Path) -> Result<()> {
+    let bridge = data.join(BRIDGE_FILE);
+    if fs::read_to_string(&bridge).ok().as_deref() != Some(BRIDGE) {
+        fs::create_dir_all(data)?;
+        fs::write(&bridge, BRIDGE)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

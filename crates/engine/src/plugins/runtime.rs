@@ -1,6 +1,6 @@
 //! Profile-owned activations of the embedded Python plugin host.
 use super::{
-    InstallationLock, Installed, config, config_schema, connect_mcp, connect_python_bridge, dir, installed,
+    InstallationLock, Installed, config, config_schema, connect_mcp, dir, installed,
     lock_plugin_startup, prefix, python_host, python_packages, valid_name, yaml_field,
     provenance::{PluginAdmission, ProvenanceState, provenance_status},
 };
@@ -184,19 +184,28 @@ pub struct PluginRuntime {
     closed: AtomicBool,
 }
 
-// Background connector refreshes belong to the profile that started the runtime.
+// Connector refreshes and plugin startup belong to the profile that opened the runtime.
 impl crate::profile_home::ProfileTarget for PluginRuntime {
     fn lock_for_write(&self) -> Result<crate::profile_home::ProfileWrite<'_>> {
-        use crate::profile_home::{self, DELETE_RECORD_PREFIX, ProfileWrite};
-        if !profile_home::is_named_home(&self.root) {
-            return self.root.lock_for_write();
-        }
-        let registry = self.root.parent().and_then(Path::parent).context("Missing profile registry")?;
-        let lock = profile_home::lock_registry(registry)?;
-        let name = self.root.file_name().and_then(|n| n.to_str()).context("Missing profile name")?;
-        ensure!(!registry.join(format!("{DELETE_RECORD_PREFIX}{name}")).try_exists()?, "Profile deletion is pending");
-        ProfileWrite::locked(&self.root, self.profile_identity.as_deref(), lock)
+        lock_runtime_profile(&self.root, self.profile_identity.as_deref())
     }
+}
+
+fn lock_runtime_profile<'a>(root: &'a Path, identity: Option<&'a str>) -> Result<crate::profile_home::ProfileWrite<'a>> {
+    use crate::profile_home::{self, DELETE_RECORD_PREFIX, ProfileTarget, ProfileWrite};
+    if !profile_home::is_named_home(root) {
+        return root.lock_for_write();
+    }
+    let registry = root.parent().and_then(Path::parent).context("Missing profile registry")?;
+    let lock = profile_home::lock_registry(registry)?;
+    let name = root.file_name().and_then(|n| n.to_str()).context("Missing profile name")?;
+    // A broken link or an unreadable marker is still a pending deletion.
+    let marker = registry.join(format!("{DELETE_RECORD_PREFIX}{name}"));
+    ensure!(
+        matches!(fs::symlink_metadata(marker), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+        "Profile deletion is pending"
+    );
+    ProfileWrite::locked(root, identity, lock)
 }
 
 /// Session identity used by local plugin commands and the tool callbacks they control.
@@ -622,18 +631,26 @@ impl Activation {
         result.as_ref().map_err(|error| anyhow::anyhow!("{error}"))
     }
 
-    async fn lock_packages(&self, root: &Path) -> Result<(InstallationLock, PathBuf)> {
+    async fn lock_packages(
+        &self,
+        runtime: &PluginRuntime,
+        prepare: impl FnOnce(&Path) -> Result<()> + Send + 'static,
+    ) -> Result<(InstallationLock, PathBuf)> {
         ensure!(self.active.load(Ordering::Acquire), "Plugin activation has ended");
-        let root = root.to_owned();
+        let root = runtime.root.clone();
+        let identity = runtime.profile_identity.clone();
         let id = self.id.clone();
         let generation = self.key.python_package_generation.clone();
         let admission = self.admission.clone();
         let verify = tokio::task::spawn_blocking(move || -> Result<_> {
+            // Take the registry before the installation lock, as publication does.
+            // Both the lock file and the host's data may need creating.
+            let _write = lock_runtime_profile(&root, identity.as_deref())?;
             let lock = lock_plugin_startup(&root)?;
-            // Verify the exact checkout and packages while publication is fenced.
             admission.verify()?;
             let data = root.join("plugin-data").join(id);
             let packages = python_packages::selected(&data, generation.as_deref())?;
+            prepare(&data)?;
             Ok((lock, packages))
         });
         let (lock, packages) = tokio::select! {
@@ -657,11 +674,10 @@ impl Activation {
             previous.stop_and_wait().await.context("Could not join an abandoned Python plugin startup")?;
             *worker_slot = None;
         }
-        let (_installation, packages) = self.lock_packages(&runtime.root).await?;
         let path = python_host().context("The bundled Python host is unavailable")?;
+        let (_installation, packages) = self.lock_packages(runtime, |data| Ok(fs::create_dir_all(data)?)).await?;
         let plugin = dir(&runtime.root).join(&self.id);
         let data = runtime.root.join("plugin-data").join(&self.id);
-        fs::create_dir_all(&data)?;
         let mut env = self.key.env.clone();
         env.extend([
             ("PLUGIN_ROOT".into(), plugin.to_string_lossy().into_owned()),
@@ -718,19 +734,19 @@ impl Activation {
         let _lifecycle = self.lifecycle.lock().await;
         ensure!(!runtime.closed.load(Ordering::Acquire), "Plugin runtime is closed");
         ensure!(self.active.load(Ordering::Acquire), "Plugin activation has ended");
-        let (_installation, packages) = self.lock_packages(&runtime.root).await?;
+        let (python, agent) = super::upstream_python().context("The installed upstream agent is unavailable")?;
+        let (_installation, packages) = self.lock_packages(runtime, super::prepare_python_bridge).await?;
+        let plugin = dir(&runtime.root).join(&self.id);
         let data = runtime.root.join("plugin-data").join(&self.id);
-        let bridge = connect_python_bridge(
-            &dir(&runtime.root).join(&self.id),
-            &data,
-            &packages,
-            &self.key.env,
-            (&runtime.root, &runtime.name),
-            &prefix(&self.id),
-            self.admission.clone(),
-        )
-        .await?;
-        ensure!(!runtime.closed.load(Ordering::Acquire), "Plugin runtime is closed");
+        let env = super::bridge_env(&plugin, &data, &self.key.env, (&runtime.root, &runtime.name));
+        let args = vec![
+            "-I".to_owned(), "-B".to_owned(), data.join(super::BRIDGE_FILE).to_string_lossy().into_owned(),
+            agent.to_string_lossy().into_owned(), plugin.to_string_lossy().into_owned(), packages.to_string_lossy().into_owned(),
+        ];
+        let bridge = Mcp::connect_installed_stdio(
+            Stdio { command: python.to_string_lossy().into_owned(), args, env, cwd: plugin },
+            &prefix(&self.id), self.admission.clone(),
+        ).await.context("Installed upstream agent tool bridge failed")?;
         ensure!(self.active.load(Ordering::Acquire), "Plugin activation has ended");
         Ok(bridge)
     }
@@ -801,6 +817,20 @@ mod tests {
             test_start_gate: None,
             test_unload_gate: None,
         })
+    }
+
+    #[tokio::test]
+    async fn replacement_stops_host_preparation_before_opening_the_installation_lock() {
+        let home = tempdir().unwrap();
+        let profile = super::super::profile_tests::NamedProfile::open(home.path());
+        let root = home.path().join("profiles/work");
+        let runtime = PluginRuntime::new(root.clone(), None);
+        profile.replace();
+        fs::create_dir_all(root.join("plugins")).unwrap();
+        let result = activation("kit").lock_packages(&runtime, |_| panic!("prepared a retired host")).await;
+        assert!(result.err().unwrap().to_string().contains("created again"));
+        assert!(!root.join("plugins/.install.lock").exists());
+        assert!(!root.join("plugin-data").exists());
     }
 
     #[tokio::test]

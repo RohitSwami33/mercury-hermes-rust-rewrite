@@ -85,10 +85,75 @@ async fn a_queued_sign_in_refuses_a_replacement_before_opening_the_browser() {
     let dir = tempfile::tempdir().unwrap();
     let profile = NamedProfile::open(dir.path());
     profile.replace();
-    let error = sign_in(&profile, "kit", |_| panic!("stale sign-in opened a browser"))
-        .await
-        .unwrap_err();
+    let error = sign_in(&profile, "kit", |_| {
+        panic!("stale sign-in opened a browser")
+    })
+    .await
+    .unwrap_err();
     assert!(format!("{error:#}").contains("created again"));
     assert!(!profile.root.join("plugins").exists());
     assert!(!profile.root.join("plugin-data").exists());
+}
+
+#[tokio::test]
+async fn a_retired_runtime_cannot_open_a_startup_lock_in_the_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = NamedProfile::open(dir.path());
+    let runtime = PluginRuntime::new(profile.root.clone(), None);
+    profile.replace();
+    let plugin = Installed {
+        name: "kit".into(),
+        enabled: true,
+        servers: vec!["http".into()],
+        ..Default::default()
+    };
+    save(&profile.root, &[plugin]).unwrap();
+    let (connections, errors) = runtime.tool_connections().await;
+    assert!(connections.is_empty());
+    assert!(!profile.root.join("plugins/.install.lock").exists());
+    assert!(!profile.root.join("plugin-data").exists());
+    assert!(errors.iter().any(|error| error.contains("created again")));
+}
+
+#[test]
+fn a_runtime_locks_only_its_original_live_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = NamedProfile::open(dir.path());
+    let runtime = PluginRuntime::new(profile.root.clone(), None);
+    let write = runtime.lock_for_write().unwrap();
+    assert_eq!(write.root, profile.root);
+    assert_eq!(write.identity, Some(profile.id.as_str()));
+    assert!(profile.lock_for_write().is_err());
+    drop(write);
+    let marker = dir.path().join("profile-delete-work");
+    fs::write(&marker, "incomplete").unwrap();
+    assert!(runtime.lock_for_write().is_err());
+    fs::remove_file(&marker).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("missing", &marker).unwrap();
+        assert!(runtime.lock_for_write().is_err());
+        fs::remove_file(&marker).unwrap();
+    }
+    profile.replace();
+    assert!(runtime.lock_for_write().is_err());
+    let next = PluginRuntime::new(profile.root.clone(), None);
+    assert!(next.lock_for_write().is_ok());
+    fs::remove_file(profile.root.join(crate::profile_home::IDENTITY_FILE)).unwrap();
+    let unknown = PluginRuntime::new(profile.root.clone(), None);
+    assert!(unknown.lock_for_write().is_err());
+    let default = PluginRuntime::new(dir.path().to_owned(), None);
+    assert!(default.lock_for_write().is_ok());
+}
+
+#[test]
+fn bridge_preparation_creates_the_data_dir_and_repairs_an_old_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("plugin-data/kit");
+    let bridge = data.join("python_plugin_bridge.py");
+    prepare_python_bridge(&data).unwrap();
+    assert_eq!(fs::read_to_string(&bridge).unwrap(), BRIDGE);
+    fs::write(&bridge, "old").unwrap();
+    prepare_python_bridge(&data).unwrap();
+    assert_eq!(fs::read_to_string(&bridge).unwrap(), BRIDGE);
 }
