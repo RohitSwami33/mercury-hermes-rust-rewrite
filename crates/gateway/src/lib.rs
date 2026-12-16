@@ -22,6 +22,7 @@ mod ego_commands;
 mod methods;
 mod permissions;
 mod peer_routes;
+pub use peer_routes::peer_adapter;
 pub use permissions::{SessionGrant, SessionOperation};
 pub use peer_routes::{HostedRoomLease, PeerIdentity, SessionRoute};
 use permissions::{EffectActor, EffectIdentity, Principal, Refusal};
@@ -142,6 +143,7 @@ pub const METHODS: &[&str] = &[
     "room.handoff",
     "peer.submit",
     "peer.result",
+    "peer.cancel",
     "session.resume",
     "session.activate",
     "session.branch",
@@ -260,6 +262,7 @@ pub struct GatewayConfig {
     pub stock_adapters: Vec<messaging::StockAdapter>,
     pub teams_plugin: Option<stock_plugins::TeamsPlugin>,
     pub optimization_plugin: Option<OptimizationPlugin>,
+    pub peer_adapter: Option<peer_adapter::Loader>,
     pub messaging_audio: Option<Arc<dyn messaging::AudioService>>,
     #[cfg(any(test, feature = "test-support"))]
     telegram_transport: Option<Arc<dyn mercury_telegram::Transport>>,
@@ -281,6 +284,7 @@ impl GatewayConfig {
             stock_adapters: Vec::new(),
             teams_plugin: None,
             optimization_plugin: None,
+            peer_adapter: None,
             messaging_audio: None,
             #[cfg(any(test, feature = "test-support"))]
             telegram_transport: None,
@@ -608,6 +612,13 @@ impl Gateway {
             route: provider_route,
             source: provider_source,
         }));
+        let adapter = match config.peer_adapter {
+            Some(load) => {
+                let scheme = if tls_enabled { "https" } else { "http" };
+                load(library.root(), &format!("{scheme}://{address}{mount}"))?
+            }
+            None => peer_adapter::Adapter::default(),
+        };
         let shared = Arc::new(Shared {
             _owner_lock: owner_lock,
             _signal_profile_release: profile_released.clone().drop_guard(),
@@ -625,6 +636,7 @@ impl Gateway {
             library,
             provider,
             optimization_plugin: config.optimization_plugin,
+            forward: adapter.forward,
             token: config.token,
             address,
             listen: bound,
@@ -702,7 +714,8 @@ impl Gateway {
             shared.memory.wake.notify_one();
         }
         readiness::Readiness::start(&shared).await;
-        let router = profile_router(shared.clone());
+        let router = profile_router(shared.clone())
+            .merge(adapter.routes.with_state(peer_adapter::PeerOwner(shared.clone())));
         let services = shared.clone();
         let services_task = tokio::spawn(async move {
             services.shutdown.cancelled().await;
@@ -846,6 +859,7 @@ struct ListFilter {
 pub use mercury_engine::prompt_cache::OptimizationPlugin;
 
 struct Shared {
+    forward: Option<peer_adapter::Forward>,
     optimization_plugin: Option<OptimizationPlugin>,
     authority_epoch: u64,
     hosted_rooms: bool,
@@ -1938,9 +1952,13 @@ impl Shared {
     fn allows_method(&self, peer: &Peer, method: &str) -> bool {
         if peer.peer_route().is_some() {
             return permissions::handshake(method)
-                || matches!(method, "rpc.discover" | "runtime.describe" | "peer.submit" | "peer.result");
+                || matches!(method, "rpc.discover" | "runtime.describe" | "peer.submit" | "peer.result" | "peer.cancel");
         }
-        if matches!(method, "peer.submit" | "peer.result") {
+        if method == "a2a.forward" {
+            return self.forward.is_some() && peer.canonical && peer.local_native
+                && !peer.scoped() && peer.member.is_none();
+        }
+        if matches!(method, "peer.submit" | "peer.result" | "peer.cancel") {
             return false;
         }
         if matches!(method, "delegation.list" | "delegation.cancel") {
@@ -1955,6 +1973,21 @@ impl Shared {
                 permissions::handshake(method) || permissions::operation(method)
                     .is_some_and(|op| grant.operations.contains(&op))
             })
+    }
+
+    fn check_rpc_profile(&self, method: &str, params: &Value) -> Result<(), RpcError> {
+        let label = optional_string(params, "profile")?;
+        let explicit = optional_string(params, "profile_id")?;
+        let nested = optional_string(&params["ref"], "profile_id")?;
+        // Relay and worker RPCs use profile fields as delivery targets or claim
+        // identities. Their handlers validate those fields, not this routing gate.
+        if !matches!(method, "bot_relay.deliver" | "bot_delivery.list" | "bot_relay.cancel" | "bot_relay.settle" | "worker.register" | "worker.adopt" | "worker.persist")
+            && (label.is_some_and(|p| p != self.profile_name && p != self.profile_id)
+                || [explicit, nested].into_iter().flatten().any(|p| p != self.profile_id))
+        {
+            return Err(RpcError::new(4001, "unsupported_profile", "This gateway serves a different profile"));
+        }
+        Ok(())
     }
 
     async fn dispatch(self: &Arc<Self>, method: &str, params: &Value, peer: &Peer) -> RpcResult {
@@ -1982,22 +2015,7 @@ impl Shared {
                 return Err(denied());
             }
         }
-        let label = optional_string(params, "profile")?;
-        let explicit = optional_string(params, "profile_id")?;
-        let nested = optional_string(&params["ref"], "profile_id")?;
-        // bot_relay.deliver names its target profile and bot_delivery.list its
-        // sender profile; bot_relay.cancel/settle name the target home the
-        // receipt lives under. None is this gateway's routing label, so the
-        // label check would refuse every cross-profile relay call before its
-        // handler resolves the name (unknown names still answer 4092 there).
-        // `worker.*` likewise names its serving profile as a claim field;
-        // the handler answers `profile_mismatch` for a foreign profile.
-        if !matches!(method, "bot_relay.deliver" | "bot_delivery.list" | "bot_relay.cancel" | "bot_relay.settle" | "worker.register" | "worker.adopt" | "worker.persist")
-            && (label.is_some_and(|p| p != self.profile_name && p != self.profile_id)
-                || [explicit, nested].into_iter().flatten().any(|p| p != self.profile_id))
-        {
-            return Err(RpcError::new(4001, "unsupported_profile", "This gateway serves a different profile"));
-        }
+        self.check_rpc_profile(method, params)?;
         let scoped_action = peer.scoped()
             && matches!(operation, Some(SessionOperation::Submit | SessionOperation::Control));
         let scoped_peer = scoped_action.then(|| Peer { allow_unattached: true, ..peer.clone() });
@@ -2024,6 +2042,7 @@ impl Shared {
             "rpc.discover" => {
                 let protocols = if peer.scoped() { vec![PROTOCOL] } else { vec!["legacy", PROTOCOL] };
                 let methods: Vec<_> = static_methods()
+                    .chain(self.forward.as_ref().map(|_| "a2a.forward"))
                     .filter(|method| peer.member.is_none_or(|actor| self.member_discovers(&actor, method)))
                     .map(str::to_owned)
                     .chain(self.messaging.stock_methods().into_iter().filter(|_| peer.member.is_none()))
@@ -2068,6 +2087,13 @@ impl Shared {
             }
             "peer.submit" => self.submit_peer(params, peer.peer_route().ok_or_else(denied)?).await,
             "peer.result" => self.peer_result(params, peer.peer_route().ok_or_else(denied)?).await,
+            "peer.cancel" => self.cancel_peer(params, peer.peer_route().ok_or_else(denied)?).await,
+            "a2a.forward" => {
+                let forward = self.forward.as_ref().ok_or_else(denied)?;
+                forward(params).await.map_err(|_| RpcError::new(
+                    4001, "a2a_forward_failed", "The configured peer could not complete the request",
+                ))
+            }
             "session.route" => self.session_route_rpc(params).await,
             "session.handoff" => self.handoff_route(params).await,
             "room.handoff" => self.handoff_hosted_room(params).await,

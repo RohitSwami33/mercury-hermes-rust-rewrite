@@ -3,6 +3,20 @@
 version = 4
 
 [[package]]
+name = "a2a-lf"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f28300b03cd5de82c7d2547ea6afa43c59ad435ac91f69fbfffbe7442d52dab0"
+dependencies = [
+ "base64 0.23.1",
+ "chrono",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
 name = "ab_glyph"
 version = "0.2.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1326,6 +1340,7 @@ dependencies = [
  "iana-time-zone",
  "js-sys",
  "num-traits",
+ "serde",
  "wasm-bindgen",
  "windows-link",
 ]
@@ -5517,6 +5532,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "mercury-a2a-plugin"
+version = "0.4.0"
+dependencies = [
+ "a2a-lf",
+ "anyhow",
+ "axum",
+ "futures-util",
+ "libc",
+ "mercury-gateway-core",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "mercury-cliproxyapi-launcher"
 version = "0.4.0"
 dependencies = [
@@ -5710,6 +5744,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "futures-util",
+ "mercury-a2a-plugin",
  "mercury-discord-plugin",
  "mercury-engine",
  "mercury-gateway-core",

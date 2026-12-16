@@ -201,6 +201,8 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         | "room.handoff"
         | "peer.submit"
         | "peer.result"
+        | "peer.cancel"
+        | "a2a.forward"
         | "catalog.session.move_pin"
         | "display.install"
         | "display.lease.acquire"

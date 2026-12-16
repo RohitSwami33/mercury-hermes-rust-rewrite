@@ -380,6 +380,7 @@ fn install_host_plugins(config: &mut GatewayConfig, plugins: &GatewayConfig) {
     config.stock_adapters.clone_from(&plugins.stock_adapters);
     config.teams_plugin = plugins.teams_plugin.clone();
     config.optimization_plugin = plugins.optimization_plugin;
+    config.peer_adapter = plugins.peer_adapter;
 }
 
 #[test]

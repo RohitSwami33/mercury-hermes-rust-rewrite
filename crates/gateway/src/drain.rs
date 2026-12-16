@@ -17,6 +17,7 @@ pub(super) fn starts_operation(method: &str, action: Option<&str>) -> bool {
         "cron.manage" => action.is_some_and(|action| action != "list"),
         "inbox.read" | "shell.exec"
         | "llm.oneshot"
+        | "a2a.forward"
         | "file.attach"
         | "cron.chat"
         | "cron.submit"
