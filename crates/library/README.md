@@ -136,6 +136,14 @@ The catalog keeps canonical Bot Chat and Group Chat transcripts under their exis
 
 A deleted bot or group leaves its transcript archived for the owner. The record keeps the original roster audience for source maintenance. Detached backups imported into another profile keep their history and receive a new local session ID. Their former scope stays outside the receiving profile's member policy until the host can establish ownership.
 
+## Retry a native backup
+
+Call `Library::review_native_backup` with the archive path, show the summary and pass that request to `Library::restore_native_backup` after confirmation. The [restore code](src/native_backup/restore.rs) binds the operation to the inspected bytes and the resolved destination. It checks the profile again as it publishes the chats. Two profiles can review the same archive independently.
+
+If the worker stops, reopen the destination and review the same file again. The catalog lock serializes restores across windows and processes. A reservation records the new chat directories before staging starts. A retry removes unfinished copies and starts that operation again. Publication saves the chat list and its receipt together. If the reply or completion file is lost, the receipt supplies the original count and recovery directory, even after a different backup was imported.
+
+A retry reports the original operation. It does not bring back a chat you subsequently deleted. The separate `import_native_backup` API starts a fresh import, counts only the missing conversations and retains earlier recovery files. The [restart tests](src/native_backup/restore/tests.rs) exercise both sides of publication.
+
 ## Manual Hermes import
 
 The catalog writes `"kind":"upstream"` for imported chats and accepts

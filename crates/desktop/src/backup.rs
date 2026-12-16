@@ -4,7 +4,7 @@
 use crate::i18n::tr;
 use crate::{Mercury, Message, appearance::text, ui};
 use mercury_library::{
-    Library, NativeBackupPlan, NativeBackupSummary, NativeRestoreReport, inspect_native_backup,
+    Library, NativeBackupSummary, NativeRestoreReport, NativeRestoreRequest,
 };
 use iced::{
     Alignment, Element, Fill, Font, Padding, Task,
@@ -13,6 +13,8 @@ use iced::{
 use std::{fmt, path::PathBuf, sync::Arc};
 
 mod storage;
+#[cfg(test)]
+mod restore_tests;
 
 #[derive(Clone)]
 pub(super) enum Action {
@@ -27,9 +29,9 @@ pub(super) enum Action {
     Export,
     Exported(Result<NativeBackupSummary, String>),
     Inspect,
-    Inspected(Result<Arc<NativeBackupPlan>, String>),
+    Inspected(Arc<Library>, Result<Arc<NativeRestoreRequest>, String>),
     Import,
-    Imported(Result<NativeRestoreReport, String>),
+    Imported(Arc<Library>, Result<NativeRestoreReport, String>),
 }
 impl fmt::Debug for Action {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -45,9 +47,9 @@ impl fmt::Debug for Action {
             Self::Export => "ExportNativeBackup",
             Self::Exported(_) => "NativeBackupExported",
             Self::Inspect => "InspectNativeBackup",
-            Self::Inspected(_) => "NativeBackupInspected",
+            Self::Inspected(..) => "NativeBackupInspected",
             Self::Import => "ImportNativeBackup",
-            Self::Imported(_) => "NativeBackupImported",
+            Self::Imported(..) => "NativeBackupImported",
         })
     }
 }
@@ -59,7 +61,8 @@ pub(super) struct State {
     source_path: String,
     busy: bool,
     operation: &'static str,
-    plan: Option<Arc<NativeBackupPlan>>,
+    request: Option<Arc<Library>>,
+    plan: Option<Arc<NativeRestoreRequest>>,
     error: Option<String>,
     result: Option<String>,
 }
@@ -70,6 +73,9 @@ impl State {
         library: Option<Library>,
         running: bool,
     ) -> Task<Action> {
+        if !self.accept_reply(&action, library.as_ref()) {
+            return Task::none();
+        }
         match action {
             Action::MeasureStorage if !self.busy => return self.storage.measure(library),
             Action::StorageMeasured(reading) => self.storage.accept(reading, library.as_ref()),
@@ -167,63 +173,13 @@ impl State {
                     Err(error) => self.error = Some(error),
                 }
             }
-            Action::Inspect if !self.busy => {
-                if self.source_path.trim().is_empty() {
-                    return self.update(Action::BrowseSource, library, running);
-                }
-                let path = PathBuf::from(self.source_path.trim());
-                self.plan = None;
-                self.begin("Inspecting backup…");
-                return Task::perform(
-                    async move {
-                        tokio::task::spawn_blocking(move || {
-                            inspect_native_backup(&path)
-                                .map(Arc::new)
-                                .map_err(|error| format!("{error:#}"))
-                        })
-                        .await
-                        .map_err(|_| tr("Could not inspect native backup").to_owned())
-                        .and_then(|result| result)
-                    },
-                    Action::Inspected,
-                );
-            }
-            Action::Inspected(result) => {
-                self.busy = false;
-                match result {
-                    Ok(plan) => self.plan = Some(plan),
-                    Err(error) => self.error = Some(error),
-                }
-            }
-            Action::Import if !self.busy => {
-                if running {
-                    self.error = Some(
-                        tr("Stop the current response and scheduled runs before importing a backup.")
-                            .into(),
-                    );
-                    return Task::none();
-                }
-                let (Some(library), Some(plan)) = (library, self.plan.clone()) else {
-                    self.error = Some(tr("Inspect a native backup first").into());
-                    return Task::none();
-                };
-                self.begin("Importing backup…");
-                return Task::perform(
-                    async move {
-                        tokio::task::spawn_blocking(move || {
-                            library
-                                .import_native_backup(&plan)
-                                .map_err(|error| format!("{error:#}"))
-                        })
-                        .await
-                        .map_err(|_| tr("Could not import native backup").to_owned())
-                        .and_then(|result| result)
-                    },
-                    Action::Imported,
-                );
-            }
-            Action::Imported(result) => {
-                self.busy = false;
+            Action::Inspect if !self.busy => return self.inspect(library, running),
+            Action::Inspected(_, result) => match result {
+                Ok(plan) => self.plan = Some(plan),
+                Err(error) => self.error = Some(error),
+            },
+            Action::Import if !self.busy => return self.import(library, running),
+            Action::Imported(_, result) => {
                 match result {
                     Ok(report) => {
                         self.storage = storage::State::default();
@@ -241,6 +197,94 @@ impl State {
         }
         Task::none()
     }
+
+    fn start(&mut self, library: Library, operation: &'static str) -> Arc<Library> {
+        self.begin(operation);
+        let request = Arc::new(library);
+        self.request = Some(request.clone());
+        request
+    }
+
+    fn matches_request(&self, request: &Arc<Library>, library: Option<&Library>) -> bool {
+        self.request.as_ref().is_some_and(|active| Arc::ptr_eq(active, request))
+            && library.is_some_and(|current| {
+                current.root() == request.root() && current.identity() == request.identity()
+            })
+    }
+
+    pub(super) fn imported(&self, action: &Action, library: Option<&Library>) -> bool {
+        matches!(action, Action::Imported(request, Ok(_)) if self.matches_request(request, library))
+    }
+
+    fn accept_reply(&mut self, action: &Action, library: Option<&Library>) -> bool {
+        let (Action::Inspected(request, _) | Action::Imported(request, _)) = action else {
+            return true;
+        };
+        let accept = self.matches_request(request, library);
+        if self.request.as_ref().is_some_and(|active| Arc::ptr_eq(active, request)) {
+            self.request = None;
+            self.busy = false;
+            if !accept {
+                self.plan = None;
+            }
+        }
+        accept
+    }
+
+    fn inspect(&mut self, library: Option<Library>, running: bool) -> Task<Action> {
+        if self.source_path.trim().is_empty() {
+            return self.update(Action::BrowseSource, library, running);
+        }
+        self.plan = None;
+        let Some(library) = library else {
+            self.error = Some(tr("Native profile is unavailable").into());
+            return Task::none();
+        };
+        let path = PathBuf::from(self.source_path.trim());
+        let request = self.start(library.clone(), "Inspecting backup…");
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    library.review_native_backup(&path)
+                        .map(Arc::new)
+                        .map_err(|error| format!("{error:#}"))
+                })
+                .await
+                .map_err(|_| tr("Could not inspect native backup").to_owned())
+                .and_then(|result| result)
+            },
+            move |result| Action::Inspected(request.clone(), result),
+        )
+    }
+
+    fn import(&mut self, library: Option<Library>, running: bool) -> Task<Action> {
+        if running {
+            self.error = Some(
+                tr("Stop the current response and scheduled runs before importing a backup.").into(),
+            );
+            return Task::none();
+        }
+        let Some((library, plan)) = library.zip(self.plan.clone())
+            .filter(|(library, plan)| plan.is_for(library))
+        else {
+            self.plan = None;
+            self.error = Some(tr("Inspect a native backup first").into());
+            return Task::none();
+        };
+        let request = self.start(library.clone(), "Importing backup…");
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    library.restore_native_backup(&plan).map_err(|error| format!("{error:#}"))
+                })
+                .await
+                .map_err(|_| tr("Could not import native backup").to_owned())
+                .and_then(|result| result)
+            },
+            move |result| Action::Imported(request.clone(), result),
+        )
+    }
+
     fn begin(&mut self, operation: &'static str) {
         self.busy = true;
         self.operation = operation;
@@ -271,7 +315,7 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
             button(text(tr("Inspect")).size(12)).on_press_maybe((!state.busy).then_some(Message::Backup(Action::Inspect))).padding([7,10]).style(button::secondary)
         ].spacing(8),
     ].spacing(12);
-    if let Some(plan) = &state.plan {
+    if let Some(plan) = state.plan.as_ref().filter(|plan| app.library.as_ref().is_some_and(|library| plan.is_for(library))) {
         let summary = plan.summary();
         content = content.push(
             row![
