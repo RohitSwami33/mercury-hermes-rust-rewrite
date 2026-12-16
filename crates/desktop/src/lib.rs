@@ -13,6 +13,7 @@ mod chat_scroll;
 mod sync;
 mod hud_native;
 mod files;
+mod project_folder;
 mod imports;
 #[cfg(target_os = "macos")]
 mod picker;
@@ -468,7 +469,7 @@ enum Message {
     WorkspacePath(String), AddWorkspace, SelectWorkspace(Option<String>), BrowseWorkspace, ProjectDiscovery(project_discovery::Action),
     RenameWorkspace(String), MoveWorkspace(String, bool), WorkspaceName(String), SaveWorkspaceName, CancelWorkspaceRename, WorkspaceMemorySynced(Result<serde_json::Value,String>),
     ArchiveResults(ArchiveScope, Result<serde_json::Value, String>), DismissArchiveResults, OpenPluginPage(plugin_pages::Page), OpenPluginLink(String), Updates(updates::Action), MachineVersions(machine_versions::Action),
-    FolderChosen(Result<Option<PathBuf>, String>), Dismiss,
+    FolderChosen(u64, Result<Option<PathBuf>, String>), Dismiss,
     RenameStart, RenameChanged(String), RenameSave, Copy(String), Link(String),
     Scrolled(bool, bool, widget::scrollable::AbsoluteOffset), JumpToLatest, ChatAnchorMeasured(bool, Option<chat_scroll::Anchor>), RestoreChatScroll(u64), ApplyChatScroll(u64, bool, Option<widget::scrollable::AbsoluteOffset>), FinishChatScrollRestore(u64),
     Files(files::Action), Git(git::GitMessage), Import(imports::Message), Close,
@@ -526,7 +527,7 @@ impl fmt::Debug for Message {
             Self::RenameWorkspace(_) => "RenameWorkspace", Self::MoveWorkspace(..) => "MoveWorkspace", Self::WorkspaceName(_) => "WorkspaceName", Self::SaveWorkspaceName => "SaveWorkspaceName",
             Self::CancelWorkspaceRename => "CancelWorkspaceRename", Self::WorkspaceMemorySynced(_) => "WorkspaceMemorySynced",
             Self::Updates(_) => "Updates", Self::MachineVersions(_) => "MachineVersions", Self::OpenPluginPage(_) => "OpenPluginPage", Self::OpenPluginLink(_) => "OpenPluginLink", Self::ArchiveResults(..) => "ArchiveResults", Self::DismissArchiveResults => "DismissArchiveResults",
-            Self::BrowseWorkspace => "BrowseWorkspace", Self::FolderChosen(_) => "FolderChosen", Self::ProjectDiscovery(_) => "ProjectDiscovery",
+            Self::BrowseWorkspace => "BrowseWorkspace", Self::FolderChosen(..) => "FolderChosen", Self::ProjectDiscovery(_) => "ProjectDiscovery",
             Self::Dismiss => "Dismiss", Self::RenameStart => "RenameStart", Self::RenameChanged(_) => "RenameChanged",
             Self::RenameSave => "RenameSave", Self::Copy(_) => "Copy", Self::Link(_) => "Link",
             Self::Scrolled(..) => "Scrolled", Self::JumpToLatest => "JumpToLatest", Self::ChatAnchorMeasured(..) => "ChatAnchorMeasured", Self::RestoreChatScroll(_) => "RestoreChatScroll", Self::ApplyChatScroll(..) => "ApplyChatScroll", Self::FinishChatScrollRestore(_) => "FinishChatScrollRestore",
@@ -560,6 +561,9 @@ impl fmt::Debug for Message {
 struct Approval { call: ToolCall, generation: u64 }
 struct Banner { text: String, error: bool }
 
+/// Connection mode, gateway route and profile folder.
+type ProjectOwner = (connections::Mode, String, Option<PathBuf>);
+
 #[derive(Clone, PartialEq, Eq)]
 struct ArchiveScope {
     profile_root: PathBuf,
@@ -581,7 +585,7 @@ struct Mercury {
     workspace_rename: Option<(String, String)>,
     archive_results: Option<(ArchiveScope, Vec<(String, String)>)>,
     banner: Option<Banner>, approvals: Vec<Approval>, chat: chat_view::View, tls_prompt: Option<tls_prompt::Prompt>,
-    run_id: u64, running: bool, stopping: bool, follow_stream: bool, chat_scroll: Option<widget::scrollable::AbsoluteOffset>, chat_anchor: Option<chat_scroll::Anchor>, pending_scroll_restore: bool, scroll_restore_epoch: u64, rename: Option<String>, browsing: bool,
+    run_id: u64, running: bool, stopping: bool, follow_stream: bool, chat_scroll: Option<widget::scrollable::AbsoluteOffset>, chat_anchor: Option<chat_scroll::Anchor>, pending_scroll_restore: bool, scroll_restore_epoch: u64, rename: Option<String>, project_folder: project_folder::Picker<ProjectOwner>,
     portal_login: Option<portal::DeviceLogin>, portal_cancel: Option<CancellationToken>, portal_starting: bool, portal_id: u64,
     files: files::Files, git: git::GitPanel, imports: imports::ImportPanel, terminal: terminal::TerminalPane, artifacts: artifacts::Artifacts,
     dark: bool, sidebar_open: bool, flipped: bool, right_pane: Option<RightPane>, layout_menu: bool, attach_menu: bool,
@@ -619,7 +623,7 @@ struct Mercury {
     /// scheme file becomes unavailable.
     portal_dark: bool,
     tabs: tabs::State,
-    commands: commands::Commands, palette_open_folder: bool,
+    commands: commands::Commands,
     shortcuts: shortcuts::State,
     vault: vault::State,
     scheduled: scheduled::Scheduled,
@@ -644,7 +648,7 @@ impl Mercury {
             workspace_rename: None,
             archive_results: None,
             banner: None, approvals: vec![], chat: chat_view::View::default(), tls_prompt: None, run_id: 0, running: false, stopping: false,
-            follow_stream: true, chat_scroll: None, chat_anchor: None, pending_scroll_restore: false, scroll_restore_epoch: 0, rename: None, browsing: false, portal_login: None, portal_cancel: None, portal_starting: false, portal_id: 0,
+            follow_stream: true, chat_scroll: None, chat_anchor: None, pending_scroll_restore: false, scroll_restore_epoch: 0, rename: None, project_folder: Default::default(), portal_login: None, portal_cancel: None, portal_starting: false, portal_id: 0,
             files: files::Files::new(), git: git::GitPanel::new(PathBuf::new()), imports: imports::ImportPanel::default(), terminal: terminal::TerminalPane::new(), artifacts: artifacts::Artifacts::default(),
             dark: false, sidebar_open: true, flipped: false, right_pane: None, layout_menu: false, attach_menu: false,
             capabilities:capabilities::State::default(), billing:billing::State::default(), notifications:notifications::State::default(), profile_settings:profile_settings::State::default(), settings_view: settings::View::default(),
@@ -657,7 +661,7 @@ impl Mercury {
             reasoning:reasoning::State::default(), return_to_composer:false, hud: hud::State::default(), sync: sync::State::default(), secondary: false, main_window_ready: false, stream_mode: tokio::sync::watch::channel(stream_pacing::Mode::Visible).0, visibility_revision: 0, minimized: false, accounts: accounts::State::default(), webhooks: webhooks::State::default(), profiles: profiles::State::default(), starmap: starmap::State::default(), subagents: Vec::new(), subagent_open: None, quick_entry: quick_entry::State::default(), overlays: overlays::State::default(), window_frame: window_frame::State::default(), pets: pets::State::default(), cron_ui: CronSidebar { open: true, visible: 3, ..Default::default() }, statusbar: statusbar::State::default(), bots: bots::State::default(), artwork: None, chat_search: false, connections: connections::State::default(), onboarding: onboarding::State::default(), slash: slash::State::default(), webview: webview::Host::default(), plugin_page: None, updates: updates::State::open(), machine_versions: machine_versions::State::default(), tray: tray::State::load(), starter: starter::State::load(), usage_stats: usage_stats::State::load(), usage_frames: usage_frames::State::load(), bot_screen: bot_screen::State::default(),
             appearance: appearance::State::default(), system_dark: false, color_picker: color_picker::State::default(), portal_dark: false,
             tabs: tabs::State::default(),
-            commands: commands::Commands::default(), palette_open_folder: false,
+            commands: commands::Commands::default(),
             shortcuts: shortcuts::State::default(),
             vault: vault::State::default(),
             scheduled: scheduled::Scheduled::new(),
@@ -805,6 +809,57 @@ impl Mercury {
         self.banner = Some(Banner { text, error: true });
     }
     fn note(&mut self, text: impl Into<String>) { self.banner = Some(Banner { text: text.into(), error: false }); }
+    /// The machine and profile a project folder is chosen for.
+    fn project_owner(&self) -> ProjectOwner {
+        (self.connections.config.mode, self.chat.route_event_key(), self.library.as_ref().map(|library| library.root().to_owned()))
+    }
+    /// Projects are folders on this computer. Says so when another machine is selected.
+    fn local_projects(&mut self) -> bool {
+        let local = self.connections.config.mode == connections::Mode::Local;
+        if !local { self.error(tr("Folders on this computer can only be added as projects while This computer is selected.")); }
+        local
+    }
+    /// Switching machine or profile is a message, so the one after it finds a picker request the
+    /// selection has left and drops it. Returning to that selection later cannot revive it.
+    fn retire_stale_project_folder(&mut self) {
+        if self.project_folder.is_open() {
+            let owner = self.project_owner();
+            self.project_folder.retire_unless(&owner);
+        }
+    }
+    /// The palette's Open Folder: refused before leaving the current screen when it cannot run.
+    fn open_folder_as_project(&mut self) -> Task<Message> {
+        if self.running || !self.local_projects() { return Task::none(); }
+        self.screen = Screen::Workspaces;
+        self.browse_project_folder(true)
+    }
+    fn browse_project_folder(&mut self, add: bool) -> Task<Message> {
+        if self.running || !self.local_projects() { return Task::none(); }
+        let Some(id) = self.project_folder.open(self.project_owner(), add) else { return Task::none() };
+        Task::perform(async { tokio::task::spawn_blocking(|| choose_folder(picker::choose)).await.map_err(|e| e.to_string()).and_then(|r| r) }, move |chosen| Message::FolderChosen(id, chosen))
+    }
+    fn project_folder_chosen(&mut self, id: u64, chosen: Result<Option<PathBuf>, String>) -> Task<Message> {
+        let Some(add) = self.project_folder.settle(id, &self.project_owner()) else { return Task::none() };
+        match chosen {
+            Ok(Some(path)) => { self.workspace_path = path.to_string_lossy().into_owned(); if add { return self.add_project_folder(); } }
+            Ok(None) => {}
+            Err(error) => self.error(error),
+        }
+        Task::none()
+    }
+    fn add_project_folder(&mut self) -> Task<Message> {
+        if self.running || !self.local_projects() { return Task::none(); }
+        let Some(library) = &self.library else { return Task::none() };
+        match library.add_project(&expand_path(self.workspace_path.trim())) {
+            Ok(project) => {
+                let root = library.root().to_owned();
+                self.projects = library.projects().unwrap_or_default();
+                self.workspace_path.clear();
+                Task::batch([self.update(Message::SelectWorkspace(Some(project.id))), self.sync_workspace_memory(root)])
+            }
+            Err(error) => { self.error(crate::tr_format!("Could not add workspace: {error:#}", "无法添加工作区：{error:#}", "無法新增工作區：{error:#}")); Task::none() }
+        }
+    }
     fn show_memory_recall(&mut self, status: mercury_engine::RecallStatus) {
         if status.count == 0 {
             self.note(format!("{} recalled context", status.provider_label));
@@ -1011,7 +1066,7 @@ impl Mercury {
             Command::Artifacts => self.update(Message::Navigate(Screen::Artifacts)),
             Command::Routines => self.update(Message::Navigate(Screen::Cron)),
             Command::Starmap => self.update(Message::Navigate(Screen::Starmap)),
-            Command::OpenFolder => { self.screen = Screen::Workspaces; self.palette_open_folder = true; self.update(Message::BrowseWorkspace) }
+            Command::OpenFolder => self.open_folder_as_project(),
             Command::SessionsImport => self.update(Message::Navigate(Screen::Import)),
             Command::Models => self.update(Message::SettingsView(settings::View::Models)),
             Command::Accounts => self.update(Message::SettingsView(settings::View::Accounts)),
@@ -1269,6 +1324,7 @@ impl Mercury {
         self.webview.sync(file, revision, background, scale, Message::WebviewBounds)
     }
     fn update(&mut self, message: Message) -> Task<Message> {
+        self.retire_stale_project_folder();
         let edits_settings = matches!(&message,
             Message::ChoosePortal(_) | Message::BaseUrl(_) | Message::Model(_) | Message::ApiKey(_)
             | Message::Models(models::Action::Select(..) | models::Action::Preset(_) | models::Action::UseEndpoint(_)
@@ -1838,23 +1894,7 @@ impl Mercury {
             }
             Message::PortalBegun(..) | Message::PortalFinished(..) => {},
             Message::WorkspacePath(value) => self.workspace_path = value,
-            Message::AddWorkspace if !self.running => {
-                let path = expand_path(self.workspace_path.trim());
-                if let Some(library) = &self.library {
-                    match library.add_project(&path) {
-                        Ok(project) => {
-                            let root = library.root().to_owned();
-                            self.projects = library.projects().unwrap_or_default();
-                            self.workspace_path.clear();
-                            return Task::batch([
-                                self.update(Message::SelectWorkspace(Some(project.id))),
-                                self.sync_workspace_memory(root),
-                            ]);
-                        }
-                        Err(error) => self.error(crate::tr_format!("Could not add workspace: {error:#}", "无法添加工作区：{error:#}", "無法新增工作區：{error:#}")),
-                    }
-                }
-            }
+            Message::AddWorkspace => return self.add_project_folder(),
             Message::SelectWorkspace(id) if !self.running && self.connections.config.mode == connections::Mode::Local => {
                 if let Some(library) = &self.library {
                     match library.select_project(id.as_deref()) {
@@ -1867,7 +1907,7 @@ impl Mercury {
                     }
                 }
             }
-            Message::AddWorkspace | Message::SelectWorkspace(_) => {},
+            Message::SelectWorkspace(_) => {},
             Message::RenameWorkspace(id) => {
                 self.workspace_rename = self.projects.iter().find(|project| project.id == id)
                     .map(|project| (id, project.name.clone()));
@@ -1937,20 +1977,8 @@ impl Mercury {
             Message::Updates(action) => return updates::update(self, action),
             Message::MachineVersions(action) => return machine_versions::update(self, action),
             Message::OpenPluginLink(link) => { self.webview.clear_offer(); return self.update(Message::Link(link)); }
-            Message::BrowseWorkspace if !self.running && !self.browsing => {
-                self.browsing = true;
-                return Task::perform(async { tokio::task::spawn_blocking(|| choose_folder(picker::choose)).await.map_err(|e| e.to_string()).and_then(|r| r) }, Message::FolderChosen);
-            }
-            Message::BrowseWorkspace => {},
-            Message::FolderChosen(result) => {
-                self.browsing = false;
-                let open_project = std::mem::take(&mut self.palette_open_folder);
-                if open_project && let Ok(Some(path)) = &result {
-                    self.workspace_path = path.to_string_lossy().into_owned();
-                    return self.update(Message::AddWorkspace);
-                }
-                match result { Ok(Some(path)) => self.workspace_path = path.to_string_lossy().into_owned(), Ok(None) => {}, Err(error) => self.error(error) }
-            }
+            Message::BrowseWorkspace => return self.browse_project_folder(false),
+            Message::FolderChosen(id, chosen) => return self.project_folder_chosen(id, chosen),
             Message::Dismiss => self.banner = None,
             Message::RenameStart => self.rename = self.current.as_ref().map(|s| s.title.clone()),
             Message::RenameChanged(value) => self.rename = Some(value),
@@ -2672,6 +2700,172 @@ mod tests {
         let value = serde_json::to_value(Preferences { base_url: "https://example.test/v1".into(), model: "example".into(), kind: ProviderKind::Auto, endpoint: Some("endpoint-1".into()), ..Default::default() }).unwrap();
         assert_eq!(value.as_object().unwrap().len(), 3); assert!(value.get("api_key").is_none());
         assert_eq!(value["endpoint"], "endpoint-1", "the endpoint is named by its id, never its key");
+    }
+}
+
+#[cfg(test)]
+mod project_folder_tests {
+    use super::*;
+    use crate::interaction_tests::isolated_ui_test;
+
+    const UNAVAILABLE: &str = "Folders on this computer can only be added as projects while This computer is selected.";
+
+    fn open(app: &mut Mercury, add: bool) -> u64 {
+        // The task that would show the system dialog is never run here.
+        let _ = app.browse_project_folder(add);
+        app.project_folder.open_request().expect("a picker is open")
+    }
+
+    fn paths(app: &Mercury) -> Vec<PathBuf> {
+        let saved = app.library.as_ref().unwrap().projects().unwrap();
+        saved.into_iter().map(|project| project.path).collect()
+    }
+
+    #[test]
+    fn a_chosen_folder_answers_only_the_picker_that_is_open() {
+        isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let folder = tempfile::tempdir().unwrap();
+            let chosen = || Ok(Some(folder.path().to_owned()));
+
+            let id = open(&mut app, false);
+            assert_eq!(open(&mut app, true), id, "one picker at a time");
+            let _ = app.update(Message::FolderChosen(id.wrapping_sub(1), chosen()));
+            assert!(app.workspace_path.is_empty() && app.project_folder.open_request().is_some());
+            let _ = app.update(Message::FolderChosen(id, chosen()));
+            assert_eq!(app.workspace_path, folder.path().to_string_lossy());
+            assert!(app.project_folder.open_request().is_none() && paths(&app).is_empty(), "Browse only fills the field");
+            let _ = app.update(Message::FolderChosen(id, Ok(Some("/answered/twice".into()))));
+            assert_eq!(app.workspace_path, folder.path().to_string_lossy());
+            app.workspace_path.clear();
+
+            // Cancelling or failing leaves nothing behind, and the next request opens.
+            let cancelled = open(&mut app, true);
+            assert_ne!(cancelled, id);
+            let _ = app.update(Message::FolderChosen(cancelled, Ok(None)));
+            let failed = open(&mut app, true);
+            let _ = app.update(Message::FolderChosen(failed, Err("The picker closed".into())));
+            assert_eq!(app.banner.take().map(|banner| (banner.text, banner.error)), Some(("The picker closed".into(), true)));
+            assert!(app.workspace_path.is_empty() && paths(&app).is_empty());
+
+            // The palette's request adds the folder as a project.
+            let adding = open(&mut app, true);
+            let _ = app.update(Message::FolderChosen(adding, chosen()));
+            assert_eq!(paths(&app), [folder.path().canonicalize().unwrap()]);
+            assert!(app.workspace_path.is_empty() && app.project_folder.open_request().is_none());
+
+            app.running = true;
+            let _ = app.browse_project_folder(true);
+            assert!(app.project_folder.open_request().is_none(), "no picker during a reply");
+        });
+    }
+
+    #[test]
+    fn a_folder_chosen_for_another_machine_or_profile_is_dropped() {
+        isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let folder = tempfile::tempdir().unwrap();
+            let chosen = || Ok(Some(folder.path().to_owned()));
+
+            // The machine changes while the picker is open.
+            let id = open(&mut app, true);
+            app.connections.config.mode = connections::Mode::Remote;
+            let _ = app.update(Message::FolderChosen(id, chosen()));
+            assert!(app.project_folder.open_request().is_none() && app.workspace_path.is_empty() && app.banner.is_none());
+            app.connections.config.mode = connections::Mode::Local;
+            assert!(paths(&app).is_empty());
+
+            // The profile changes while the picker is open.
+            let id = open(&mut app, true);
+            let library = app.library.take();
+            let _ = app.update(Message::FolderChosen(id, chosen()));
+            app.library = library;
+            assert!(app.project_folder.open_request().is_none() && app.workspace_path.is_empty());
+            assert!(paths(&app).is_empty());
+        });
+    }
+
+    #[test]
+    fn leaving_and_returning_to_a_machine_does_not_revive_its_picker() {
+        isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let folder = tempfile::tempdir().unwrap();
+            let chosen = || Ok(Some(folder.path().to_owned()));
+
+            // A, then B, then A again: the first request was retired while B was selected.
+            let first = open(&mut app, true);
+            app.connections.config.mode = connections::Mode::Remote;
+            let _ = app.update(Message::FocusCommands);
+            assert!(app.project_folder.open_request().is_none(), "the request ends when its machine is left");
+            app.connections.config.mode = connections::Mode::Local;
+            let _ = app.update(Message::FocusCommands);
+
+            // A new picker for A is the only one a reply can answer; the late first reply is dropped.
+            let second = open(&mut app, false);
+            assert_ne!(second, first);
+            let _ = app.update(Message::FolderChosen(first, chosen()));
+            assert!(app.workspace_path.is_empty() && paths(&app).is_empty(), "the late reply adds nothing");
+            assert_eq!(app.project_folder.open_request(), Some(second));
+            let _ = app.update(Message::FolderChosen(second, chosen()));
+            assert_eq!(app.workspace_path, folder.path().to_string_lossy());
+            assert!(paths(&app).is_empty(), "the second request only filled the field");
+
+            // The same holds for a profile that was left and selected again.
+            app.workspace_path.clear();
+            let first = open(&mut app, true);
+            let library = app.library.take();
+            let _ = app.update(Message::FocusCommands);
+            app.library = library;
+            let _ = app.update(Message::FolderChosen(first, chosen()));
+            assert!(app.workspace_path.is_empty() && paths(&app).is_empty());
+        });
+    }
+
+    #[test]
+    fn the_palette_refuses_a_remote_machine_without_leaving_the_chat() {
+        isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            app.workspace_path = "typed/by/hand".into();
+            let screen = app.screen;
+            app.connections.config.mode = connections::Mode::Remote;
+
+            let _ = app.palette_command(commands::Command::OpenFolder);
+
+            assert!(app.screen == screen, "the refusal leaves the current screen");
+            assert_eq!(app.workspace_path, "typed/by/hand");
+            assert!(app.project_folder.open_request().is_none());
+            assert_eq!(app.banner.take().map(|banner| (banner.text, banner.error)), Some((UNAVAILABLE.into(), true)));
+
+            app.connections.config.mode = connections::Mode::Local;
+            let _ = app.palette_command(commands::Command::OpenFolder);
+            assert!(app.screen == Screen::Workspaces && app.project_folder.open_request().is_some());
+        });
+    }
+
+    #[test]
+    fn a_remote_machine_is_told_local_folders_are_unavailable() {
+        isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let folder = tempfile::tempdir().unwrap();
+            for mode in [connections::Mode::Remote, connections::Mode::Cloud, connections::Mode::Ssh] {
+                app.connections.config.mode = mode;
+                for add in [false, true] {
+                    let _ = app.browse_project_folder(add);
+                    assert!(app.project_folder.open_request().is_none(), "no local picker for {mode:?}");
+                    assert_eq!(app.banner.take().map(|banner| (banner.text, banner.error)), Some((UNAVAILABLE.into(), true)));
+                }
+                // The same folder path typed by hand never reaches this computer's library.
+                app.workspace_path = folder.path().to_string_lossy().into_owned();
+                let _ = app.update(Message::AddWorkspace);
+                assert_eq!(app.banner.take().map(|banner| banner.text).as_deref(), Some(UNAVAILABLE));
+                assert_eq!(app.workspace_path, folder.path().to_string_lossy());
+                assert!(paths(&app).is_empty());
+            }
+            app.connections.config.mode = connections::Mode::Local;
+            let _ = app.update(Message::AddWorkspace);
+            assert_eq!(paths(&app), [folder.path().canonicalize().unwrap()]);
+            assert!(app.banner.is_none());
+        });
     }
 }
 
