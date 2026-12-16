@@ -1,5 +1,14 @@
 use super::*;
 
+/// Why one prune deletion stopped, and what it left behind.
+struct PruneFailure {
+    error: RpcError,
+    /// The chat was deleted before a later step failed.
+    committed: bool,
+    /// The chat was archived for deletion and the flag could not be put back.
+    left_archived: bool,
+}
+
 impl Shared {
     async fn model_catalog_options(&self, params: &Value, peer: &Peer) -> RpcResult {
         use futures_util::{StreamExt, stream};
@@ -198,12 +207,42 @@ impl Shared {
     }
 
     /// Delete one stored session through the catalog path `session.delete`
-    /// uses (archive first: the library deletes archived chats only).
-    async fn prune_delete(self: &Arc<Self>, id: &str, peer: &Peer) -> std::result::Result<(), RpcError> {
-        if self.library.session(id).is_ok_and(|summary| !summary.archived) {
-            self.catalog_edit("catalog.session.set", &json!({"session_id":id,"archived":true}), peer).await?;
+    /// uses (archive first: the library deletes archived chats only). A chat
+    /// this call archived gets its flag back when the deletion does not commit.
+    async fn prune_delete(self: &Arc<Self>, id: &str, peer: &Peer) -> std::result::Result<(), PruneFailure> {
+        let archive = self.library.session(id).is_ok_and(|summary| !summary.archived);
+        if archive {
+            self.catalog_edit("catalog.session.set", &json!({"session_id":id,"archived":true}), peer).await
+                .map_err(|error| PruneFailure { error, committed: false, left_archived: false })?;
         }
-        self.catalog_edit("catalog.session.delete", &json!({"session_id":id}), peer).await?;
+        let Err(error) = self.catalog_edit("catalog.session.delete", &json!({"session_id":id}), peer).await else {
+            return Ok(());
+        };
+        // A step after the catalog commit can fail. The chat is gone all the same.
+        let query = mercury_library::SessionQuery { archive: mercury_library::ArchiveFilter::All, ..Default::default() };
+        let committed = self.library.list_sessions(&query).is_ok_and(|stored| stored.iter().all(|summary| summary.id != id));
+        let left_archived = archive && !committed
+            && self.catalog_edit("catalog.session.set", &json!({"session_id":id,"archived":false}), peer).await.is_err();
+        Err(PruneFailure { error, committed, left_archived })
+    }
+
+    /// Delete the candidates in order and stop at the first failure. Earlier
+    /// deletions are permanent, so the error carries exactly what committed.
+    async fn prune_each(self: &Arc<Self>, candidates: &[String], peer: &Peer) -> std::result::Result<(), RpcError> {
+        for (index, id) in candidates.iter().enumerate() {
+            let Err(failure) = self.prune_delete(id, peer).await else { continue };
+            let deleted = &candidates[..index + usize::from(failure.committed)];
+            let mut error = failure.error;
+            error.message = format!("Session prune stopped at {id}: {}", error.message);
+            if !error.data.is_object() {
+                error.data = json!({});
+            }
+            error.data["prune"] = json!({
+                "deleted":deleted.len(),"deleted_ids":deleted,"failed_id":id,
+                "left_archived":failure.left_archived,"not_attempted":candidates.len() - index - 1,
+            });
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -306,9 +345,7 @@ impl Shared {
             (summaries.iter().filter(|summary| matches(summary) && !busy.contains(&summary.id)).map(|summary| summary.id.clone()).collect(), skipped, Vec::new())
         };
         if !dry_run {
-            for id in &candidates {
-                self.prune_delete(id, peer).await?;
-            }
+            self.prune_each(&candidates, peer).await?;
         }
         let deleted = candidates.len();
         let mode_result = if ids_mode {

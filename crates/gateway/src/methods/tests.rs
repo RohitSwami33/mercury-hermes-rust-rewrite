@@ -1207,6 +1207,65 @@ async fn session_prune_modes_never_delete_live_sessions() {
 }
 
 #[tokio::test]
+async fn a_prune_that_stops_partway_reports_what_it_deleted_and_restores_the_failed_chat() {
+    use fs2::FileExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+    let mut closed = Vec::new();
+    for title in ["First", "Second", "Third", "Archived"] {
+        let id = call("session.create", json!({"title":title})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+        call("session.close", json!({"session_id":id})).await.unwrap();
+        closed.push(id);
+    }
+    let [first, second, third, archived] = closed.try_into().unwrap();
+    call("catalog.session.set", json!({"session_id":archived,"archived":true})).await.unwrap();
+    // The library never deletes its active session, so a later chat holds that marker.
+    call("session.create", json!({"title":"Active"})).await.unwrap();
+    let hold = |id: &str| {
+        let lock = std::fs::File::open(shared.library.session_dir(id).unwrap().join("session.lock")).unwrap();
+        lock.try_lock_exclusive().unwrap();
+        lock
+    };
+    let is_archived = |id: &str| shared.library.session(id).unwrap().archived;
+
+    // The second deletion fails after its chat was archived for it.
+    let held = hold(&second);
+    let stopped = call("session.prune", json!({"ids":[first, second, third]})).await.unwrap_err().value();
+    assert_eq!(stopped["code"], -32603, "{stopped}");
+    assert_eq!(stopped["data"]["reason"], "internal_error");
+    assert_eq!(stopped["data"]["prune"], json!({
+        "deleted":1,"deleted_ids":[first],"failed_id":second,"left_archived":false,"not_attempted":1,
+    }));
+    let message = stopped["message"].as_str().unwrap();
+    assert!(message.starts_with(&format!("Session prune stopped at {second}: ")), "{message}");
+    assert!(shared.library.session(&first).is_err(), "the first deletion stays committed");
+    assert!(!is_archived(&second), "the failed chat is not left archived");
+    assert!(!is_archived(&third), "the chat after the failure is untouched");
+    drop(held);
+
+    // A chat that was already archived keeps its flag when its deletion fails.
+    let held = hold(&archived);
+    let stopped = call("session.prune", json!({"ids":[archived]})).await.unwrap_err().value();
+    assert_eq!(stopped["data"]["prune"], json!({
+        "deleted":0,"deleted_ids":[],"failed_id":archived,"left_archived":false,"not_attempted":0,
+    }));
+    assert!(is_archived(&archived));
+    drop(held);
+
+    // The retry rechecks every chat and finishes the rest.
+    let retried = call("session.prune", json!({"ids":[first, second, third, archived]})).await.unwrap();
+    assert_eq!(retried, json!({"deleted":3,"skipped_ids":[first]}));
+    for id in [&second, &third, &archived] {
+        assert!(shared.library.session(id).is_err());
+    }
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn session_prune_empty_and_never_active_sweeps() {
     let dir = tempfile::tempdir().unwrap();
     let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
