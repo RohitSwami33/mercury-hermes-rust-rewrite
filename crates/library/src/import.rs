@@ -26,6 +26,10 @@ pub fn upstream_archive_path(directory: &Path) -> PathBuf {
 
 mod apply;
 mod attachments;
+mod lineage;
+use lineage::{Lineage, Origin};
+#[cfg(test)]
+mod lineage_tests;
 mod preview;
 mod routines;
 mod settings;
@@ -155,14 +159,18 @@ impl UpstreamHistory {
     /// All physical session rows, newest first. Compression segments are combined
     /// when imported; archived/hidden rows remain labeled for the caller's picker.
     pub fn sessions(&self) -> Result<Vec<UpstreamSession>> {
-        // Keep the picker a metadata read. In particular, system prompts,
-        // model_config and other potentially large private payloads are only
-        // copied after the user explicitly selects a conversation to import.
+        self.session_metadata(None)
+    }
+
+    fn session_metadata(&self, mut origins: Option<&mut HashMap<String, Origin>>) -> Result<Vec<UpstreamSession>> {
+        // Only the lineage reader inspects model_config. Never copy it or
+        // system prompts into the picker or the profile preview.
         let fields: Vec<_> = [
             "id",
             "title",
             "model",
             "source",
+            "created_source",
             "cwd",
             "started_at",
             "ended_at",
@@ -176,15 +184,16 @@ impl UpstreamHistory {
         .into_iter()
         .filter(|field| self.session_columns.contains(*field))
         .collect();
+        let config = if origins.is_some() && self.session_columns.contains("model_config") {
+            ", model_config"
+        } else {
+            ""
+        };
         let mut statement = self.connection.prepare(&format!(
-            "SELECT {} FROM sessions ORDER BY started_at DESC, id DESC LIMIT ?1",
+            "SELECT {}{config} FROM sessions LIMIT ?1",
             fields.join(", ")
         ))?;
-        let names = statement
-            .column_names()
-            .into_iter()
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
+        let names: Vec<_> = fields.into_iter().map(str::to_owned).collect();
         let mut rows = statement.query([MAX_SESSIONS as i64 + 1])?;
         let mut sessions = Vec::new();
         let mut bytes = 0;
@@ -199,8 +208,15 @@ impl UpstreamHistory {
                 bytes <= MAX_TRANSCRIPT_BYTES,
                 "This history has more than 64 MiB of session metadata; use a smaller upstream backup"
             );
-            sessions.push(parse_session(raw)?);
+            let session = parse_session(raw)?;
+            if let Some(index) = &mut origins {
+                let model = if config.is_empty() { None } else { row.get_ref(names.len())?.as_str().ok() };
+                index.insert(session.id.clone(), Origin::read(&session, model));
+            }
+            sessions.push(session);
         }
+        // Sort the bounded metadata alone, never the potentially large model configuration.
+        sessions.sort_by(|a, b| b.started_at.total_cmp(&a.started_at).then_with(|| b.id.cmp(&a.id)));
         Ok(sessions)
     }
 
@@ -284,16 +300,13 @@ impl UpstreamHistory {
         let mut seen = HashSet::from([id.to_owned()]);
         loop {
             let child = chain.last().unwrap();
-            if explicit_fork(child) {
-                break;
-            }
             let Some(parent_id) = child.parent_session_id.as_deref() else {
                 break;
             };
             let Some(parent) = self.session(parent_id)? else {
                 break;
             };
-            if parent.end_reason.as_deref() != Some("compression") {
+            if !Origin::of(child).continues(Origin::of(&parent)) {
                 break;
             }
             ensure!(
@@ -306,7 +319,8 @@ impl UpstreamHistory {
         // Continue from the selected segment. Match upstream's preferred child:
         // compression-ended child, then open child, then newest closed child.
         while chain.last().unwrap().end_reason.as_deref() == Some("compression") {
-            let parent_id = &chain.last().unwrap().id;
+            let parent = chain.last().unwrap();
+            let origin = Origin::of(parent);
             let mut statement = self
                 .connection
                 .prepare("SELECT * FROM sessions WHERE parent_session_id = ?1")?;
@@ -315,7 +329,7 @@ impl UpstreamHistory {
                 .into_iter()
                 .map(str::to_owned)
                 .collect::<Vec<_>>();
-            let mut rows = statement.query([parent_id])?;
+            let mut rows = statement.query([&parent.id])?;
             let mut children = vec![];
             while let Some(row) = rows.next()? {
                 ensure!(
@@ -323,17 +337,11 @@ impl UpstreamHistory {
                     "This session has too many compression children to import safely"
                 );
                 let child = parse_session(row_map(row, &names)?)?;
-                if !explicit_fork(&child) {
+                if Origin::of(&child).continues(origin) {
                     children.push(child);
                 }
             }
-            children.sort_by(|a, b| {
-                child_rank(a)
-                    .cmp(&child_rank(b))
-                    .then_with(|| b.last_activity_at.total_cmp(&a.last_activity_at))
-                    .then_with(|| b.started_at.total_cmp(&a.started_at))
-                    .then_with(|| b.id.cmp(&a.id))
-            });
+            children.sort_by(lineage::preferred_child);
             let Some(child) = children.into_iter().next() else {
                 break;
             };
@@ -397,6 +405,7 @@ impl Library {
                 return Ok((ImportReport { session: self.summary(existing), imported_messages: 0, archive_path: upstream_archive_path(&directory), already_imported: true, warnings: vec!["This upstream conversation has already been imported. The existing native copy was retained.".to_owned()] }, copied));
             }
             let mut record = self.new_record(project_id, title, SessionSource::Upstream { database: source.database.clone(), session_id: id.to_owned(), imported_at: archive.imported_at.clone() });
+            lineage::preserve_recency(&mut record, &archive);
             if record.title == "New chat" && let Some(title) = title_from_history(&history) {
                 record.title = title;
             }
@@ -667,14 +676,6 @@ fn parse_message(raw: BTreeMap<String, Value>) -> Result<UpstreamMessage> {
         display_metadata: decode_display_metadata(raw.get("display_metadata").unwrap_or(&Value::Null)),
         raw,
     })
-}
-
-fn explicit_fork(session: &UpstreamSession) -> bool {
-    let config = decode_json_field(session.raw.get("model_config").unwrap_or(&Value::Null));
-    session.source == "tool"
-        || ["_branched_from", "_delegate_from", "_reset_from"]
-            .iter()
-            .any(|key| config.get(key).is_some_and(|value| !value.is_null()))
 }
 
 fn child_rank(session: &UpstreamSession) -> u8 {

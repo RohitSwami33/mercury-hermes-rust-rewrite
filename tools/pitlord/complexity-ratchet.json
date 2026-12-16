@@ -22,7 +22,7 @@
     "crates/desktop/src/connections/mod.rs#update": 157,
     "crates/desktop/src/connections/mod.rs#view": 61,
     "crates/desktop/src/files.rs#update": 36,
-    "crates/desktop/src/imports.rs#update": 28,
+    "crates/desktop/src/imports.rs#update": 27,
     "crates/desktop/src/lib.rs#dispatch_keyboard": 67,
     "crates/desktop/src/lib.rs#fmt": 176,
     "crates/desktop/src/lib.rs#palette_command": 27,
