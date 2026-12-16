@@ -384,34 +384,56 @@ impl Library {
             .rev()
             .find(|session| !session.title.is_empty())
             .map(|session| session.title.as_str());
-        let mut workspace_lock = None;
-        let report = self.with_catalog(true, |catalog| {
-            if let Some(id) = project_id { ensure_project(catalog, id)?; }
-            let upstream_ids: HashSet<_> = archive.sessions.iter().map(|session| session.id.as_str()).collect();
-            if let Some(existing) = catalog.sessions.iter_mut().find(|session| matches!(&session.source,
-                SessionSource::Upstream { database, session_id, .. } if database == &source.database && upstream_ids.contains(session_id.as_str()))) {
-                let directory = self.checked_directory(&existing.id)?;
-                if remap_existing && existing.project_id.as_deref() != project_id {
-                    let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
-                        .open(directory.join("session.lock"))?;
-                    lock.try_lock_exclusive().context("Close the imported chat before changing its workspace")?;
-                    workspace_lock = Some(lock);
-                    existing.project_id = project_id.map(str::to_owned);
+        let mut record = self.new_record(project_id, title, SessionSource::Upstream {
+            database: source.database.clone(), session_id: id.to_owned(), imported_at: archive.imported_at.clone(),
+        });
+        self.holding_catalog(|| {
+            let mut workspace_lock = None;
+            let previous = self.locked_catalog(true, |catalog| {
+                self.discard_interrupted_import(catalog)?;
+                if let Some(id) = project_id { ensure_project(catalog, id)?; }
+                let upstream_ids: HashSet<_> = archive.sessions.iter().map(|session| session.id.as_str()).collect();
+                if let Some(existing) = catalog.sessions.iter_mut().find(|session| matches!(&session.source,
+                    SessionSource::Upstream { database, session_id, .. } if database == &source.database && upstream_ids.contains(session_id.as_str()))) {
+                    let directory = self.checked_directory(&existing.id)?;
+                    if remap_existing && existing.project_id.as_deref() != project_id {
+                        let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
+                            .open(directory.join("session.lock"))?;
+                        lock.try_lock_exclusive().context("Close the imported chat before changing its workspace")?;
+                        workspace_lock = Some(lock);
+                        existing.project_id = project_id.map(str::to_owned);
+                    }
+                    let copied = match attachment_plan {
+                        Some(plan) => attachments::already_captured(&directory, plan)?,
+                        None => HashSet::new(),
+                    };
+                    let report = ImportReport {
+                        session: self.summary(existing),
+                        imported_messages: 0,
+                        archive_path: upstream_archive_path(&directory),
+                        already_imported: true,
+                        warnings: vec!["This upstream conversation has already been imported. The existing native copy was retained.".to_owned()],
+                    };
+                    return Ok(Some((report, copied)));
                 }
-                let copied = match attachment_plan {
-                    Some(plan) => attachments::already_captured(&directory, plan)?,
-                    None => HashSet::new(),
-                };
-                return Ok((ImportReport { session: self.summary(existing), imported_messages: 0, archive_path: upstream_archive_path(&directory), already_imported: true, warnings: vec!["This upstream conversation has already been imported. The existing native copy was retained.".to_owned()] }, copied));
+
+                // Reserve before mkdir. Keep the catalog lock until publication.
+                ensure!(!self.root.join("sessions").join(&record.id).try_exists()?, "Import directory already exists");
+                catalog.pending_import = Some(record.id.clone());
+                Ok(None)
+            })?;
+            if let Some(report) = previous {
+                return Ok(report);
             }
-            let mut record = self.new_record(project_id, title, SessionSource::Upstream { database: source.database.clone(), session_id: id.to_owned(), imported_at: archive.imported_at.clone() });
+
             lineage::preserve_recency(&mut record, &archive);
             if record.title == "New chat" && let Some(title) = title_from_history(&history) {
                 record.title = title;
             }
-            let directory = self.create_directory(&record.id)?;
-            let archive_path = directory.join(ARCHIVE);
-            let save = (|| -> Result<HashSet<String>> {
+            let mut created = false;
+            let result = self.locked_catalog(true, |catalog| {
+                let directory = self.create_directory_tracked(&record.id, &mut created)?;
+                let archive_path = directory.join(ARCHIVE);
                 let captured = match attachment_plan {
                     Some(plan) => {
                         let root = source.database.parent().context("upstream database has no profile folder")?;
@@ -421,31 +443,44 @@ impl Library {
                 };
                 atomic_json(&archive_path, &archive)?;
                 mercury_engine::create_conversation(&directory, &history)?;
-                Ok(captured)
-            })();
-            let captured = match save {
-                Ok(captured) => captured,
-                Err(error) => {
-                    // Only this freshly-created private directory and its generated files are removed.
-                    let _ = fs::remove_file(&archive_path);
-                    let _ = mercury_engine::delete_conversation(&directory);
-                    let attachment_dir = directory.join("attachments");
-                    if let Ok(files) = fs::read_dir(&attachment_dir) {
-                        for file in files.flatten() { let _ = fs::remove_file(file.path()); }
-                        let _ = fs::remove_dir(attachment_dir);
+                // Publication and cancellation of cleanup are one catalog transaction.
+                catalog.pending_import = None;
+                catalog.active_session = Some(record.id.clone());
+                catalog.selected_project = record.project_id.clone();
+                let report = ImportReport {
+                    session: self.summary(&record), imported_messages, archive_path, already_imported: false, warnings,
+                };
+                catalog.sessions.push(record);
+                Ok((report, captured))
+            });
+            if let Err(error) = &result {
+                self.locked_catalog(true, |catalog| {
+                    if created {
+                        self.discard_interrupted_import(catalog)?;
+                    } else {
+                        catalog.pending_import = None;
                     }
-                    let _ = fs::remove_dir(&directory);
-                    return Err(error).context("Could not save the imported conversation");
-                }
-            };
-            catalog.active_session = Some(record.id.clone());
-            catalog.selected_project = record.project_id.clone();
-            let report = ImportReport { session: self.summary(&record), imported_messages, archive_path, already_imported: false, warnings };
-            catalog.sessions.push(record);
-            Ok((report, captured))
-        });
-        drop(workspace_lock);
-        report
+                    Ok(())
+                }).with_context(|| format!("Could not clean up failed import: {error:#}"))?;
+            }
+            result
+        })
+    }
+
+    fn discard_interrupted_import(&self, catalog: &mut Catalog) -> Result<()> {
+        let Some(id) = catalog.pending_import.take() else { return Ok(()) };
+        ensure!(
+            safe_id(&id) && !catalog.sessions.iter().any(|chat| chat.id == id)
+                && !catalog.unavailable.iter().any(|(_, chat)| chat.id == id),
+            "Invalid unfinished import"
+        );
+        let directory = self.root.join("sessions").join(&id);
+        mercury_engine::delete_conversation(&directory)?;
+        if directory.try_exists()? {
+            fs::remove_dir_all(self.checked_directory(&id)?)
+                .context("Close files in the unfinished chat and retry the import")?;
+        }
+        Ok(())
     }
 }
 

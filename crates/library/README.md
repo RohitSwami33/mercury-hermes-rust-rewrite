@@ -231,9 +231,30 @@ map from the old folder to an existing local folder to
 or remapped project folder is imported without a project. Close an existing chat before remapping its workspace.
 
 Referenced supported files inside the source profile's `attachments/` folder
-are hashed during review and copied into the native transcript. Missing files
-are reported with recovery guidance. Reviewed files that cannot be linked to an
-imported turn remain in `pending`.
+are hashed during review and copied into the native transcript. Files missing
+at review time produce a warning. If a reviewed file disappears, changes or
+becomes unreadable during copying, Mercury stops before publishing that chat.
+Restore the reviewed file and retry, or review a new preview. Unlinked files
+remain in `pending`.
+
+### Resume an interrupted profile import
+
+Reopen the same Mercury profile and retry the unchanged snapshot **from the
+same source folder**. Mercury identifies a conversation by its source database
+path and session ID. Moving the snapshot can create a second copy.
+
+Mercury reserves a new chat before creating its directory. Publishing the
+chat clears the reservation in the same catalog transaction. A retry cleans
+up an unfinished copy, including its transcript rows. If another process has
+an unfinished file open, close it and retry. You can still use saved chats.
+
+The import commits one chat at a time. Projects and chats that already appeared
+in Mercury stay in place, including turns added after import. Retry completes
+the remaining work and reuses routines already staged. New routines stay paused
+until you review and activate them. Keep the original profile intact until you
+have verified the imported conversations, workspaces and attachments.
+
+### Review imported profile files and routines
 
 The persona (`SOUL.md`) and note files (`memories/`) are copied into the
 Mercury profile and listed in `copied`. A file Mercury already holds with
