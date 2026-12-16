@@ -145,6 +145,10 @@ impl Library {
     pub fn archive_for_deletion(&self, id: &str, eligible: &DeletionGuard) -> Result<DeletionArchive> {
         self.with_catalog(true, |catalog| {
             let active = catalog.active_session.as_deref() == Some(id);
+            // A row whose folder cannot be read is not a missing chat.
+            if catalog.unavailable.iter().any(|(_, record)| record.id == id) {
+                return Err(missing_session(catalog, id));
+            }
             let Some(record) = catalog.sessions.iter_mut().find(|record| record.id == id) else {
                 return Ok(DeletionArchive::Refused);
             };
@@ -160,7 +164,8 @@ impl Library {
     }
 
     /// `delete_archived_with_memory` behind a caller's check that runs inside
-    /// the catalog write removing the chat. An error means nothing was removed.
+    /// the catalog write removing the chat. `Committed` means that write
+    /// removed the row. An error means nothing was removed.
     pub fn delete_archived_guarded(&self, id: &str, protected: Option<serde_json::Value>, eligible: &DeletionGuard) -> Result<GuardedDeletion> {
         let directory=self.session_dir(id)?;
         let lock=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(directory.join("session.lock"))?;

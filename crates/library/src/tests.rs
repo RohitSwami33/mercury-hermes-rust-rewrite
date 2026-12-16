@@ -842,6 +842,14 @@ fn a_guarded_deletion_asks_inside_each_catalog_write() {
     assert!(matches!(library.delete_archived_guarded(&pinned.id, None, unpinned).unwrap(), GuardedDeletion::Refused));
     assert!(library.session(&pinned.id).unwrap().pinned && pinned.directory.exists());
 
+    // A chat whose folder cannot be read is an error, not a missing or a deleted chat.
+    let aside = temporary.path().join("aside");
+    fs::rename(&gone.directory, &aside).unwrap();
+    assert!(library.archive_for_deletion(&gone.id, unpinned).is_err());
+    assert!(library.delete_archived_guarded(&gone.id, None, unpinned).is_err());
+    fs::rename(&aside, &gone.directory).unwrap();
+    assert!(!library.session(&gone.id).unwrap().archived);
+
     library.set_archived(&gone.id, true).unwrap();
     assert!(matches!(library.archive_for_deletion(&gone.id, unpinned).unwrap(), DeletionArchive::Kept));
     assert!(matches!(library.delete_archived_guarded(&gone.id, None, unpinned).unwrap(), GuardedDeletion::Committed { cleanup: Ok(()) }));

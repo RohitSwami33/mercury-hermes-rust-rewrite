@@ -100,7 +100,7 @@
     "crates/gateway/src/auth.rs#authorize": 26,
     "crates/gateway/src/authority.rs#admit": 82,
     "crates/gateway/src/authority.rs#submit_chat": 31,
-    "crates/gateway/src/catalog.rs#catalog_edit": 44,
+    "crates/gateway/src/catalog.rs#catalog_edit": 42,
     "crates/gateway/src/catalog.rs#delete_bot": 27,
     "crates/gateway/src/client.rs#open": 31,
     "crates/gateway/src/governed_archive.rs#search_governed_archive": 26,

@@ -1391,6 +1391,56 @@ async fn a_prune_stops_when_the_catalog_cannot_be_read() {
 }
 
 #[tokio::test]
+async fn a_prune_never_counts_a_chat_whose_folder_went_missing_as_deleted() {
+    use super::dispatch::PruneMode;
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+    let mut closed = Vec::new();
+    for title in ["Vanishing", "Missing"] {
+        let id = call("session.create", json!({"title":title})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+        call("session.close", json!({"session_id":id})).await.unwrap();
+        closed.push(id);
+    }
+    let [vanishing, missing] = closed.try_into().unwrap();
+    call("session.create", json!({"title":"Active"})).await.unwrap();
+    let aside = dir.path().join("aside");
+
+    // The folder goes away between the archive write's check and the deletion.
+    let folder = shared.library.session_dir(&vanishing).unwrap();
+    let (from, to) = (folder.clone(), aside.clone());
+    let moved = std::sync::atomic::AtomicBool::new(false);
+    let eligible: Arc<mercury_library::DeletionGuard> = Arc::new(move |_| {
+        if !moved.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            std::fs::rename(&from, &to).unwrap();
+        }
+        true
+    });
+    let failure = shared.delete_if(&vanishing, eligible, &local).await.err().expect("an unreadable chat is not a deleted one");
+    assert!(!failure.committed, "{}", failure.error.message);
+    assert!(failure.left_archived, "the flag this call set could not be put back");
+    std::fs::rename(&aside, &folder).unwrap();
+    assert!(shared.library.session(&vanishing).unwrap().archived, "the row is still stored, as the report said");
+
+    // A chat whose folder was already gone stops the prune before anything is written.
+    let folder = shared.library.session_dir(&missing).unwrap();
+    std::fs::rename(&folder, &aside).unwrap();
+    let stopped = shared.prune_each(&[missing.clone(), vanishing.clone()], PruneMode::Named, &local).await.map(|_| ()).unwrap_err().value();
+    assert_eq!(stopped["data"]["prune"], json!({
+        "deleted":0,"deleted_ids":[],"skipped_ids":[],"failed_id":missing,"left_archived":false,"not_attempted":1,
+    }), "{stopped}");
+    std::fs::rename(&aside, &folder).unwrap();
+    assert!(!shared.library.session(&missing).unwrap().archived);
+
+    let retried = call("session.prune", json!({"ids":[vanishing, missing]})).await.unwrap();
+    assert_eq!(retried, json!({"deleted":2,"skipped_ids":[]}));
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn session_prune_empty_and_never_active_sweeps() {
     let dir = tempfile::tempdir().unwrap();
     let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };

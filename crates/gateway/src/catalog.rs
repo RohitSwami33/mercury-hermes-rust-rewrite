@@ -1,13 +1,14 @@
 //! Catalog controls for the private profile client. The native library owns the on-disk journal.
 use super::*;
+use memory_capture::ProtectedDeletion;
 use mercury_library::{DeletionArchive, DeletionGuard, GuardedDeletion};
 
-/// How far a session deletion got once its catalog write ran.
+/// How far a guarded session deletion got once its catalog write ran.
 pub(super) enum SessionDeletion {
     /// The caller's check refused the chat inside the catalog write.
     Refused,
-    /// The chat is gone. This holds `catalog.session.delete`'s answer, or the
-    /// step that failed after the commit.
+    /// The catalog write removed the chat. This holds `catalog.session.delete`'s
+    /// answer, or the step that failed after the commit.
     Committed(RpcResult),
 }
 
@@ -39,17 +40,16 @@ impl Shared {
         }
     }
 
-    /// The body of `catalog.session.delete`, for a caller holding the catalog
-    /// order. `eligible` runs inside the catalog write that removes the chat.
-    /// An error means the chat is still stored.
-    async fn delete_session(
+    /// What every session deletion does before its catalog write: the access
+    /// check, dropping the idle live entry, and the archive fence. Returns the
+    /// protected memory source the removal must carry.
+    async fn prepare_session_deletion(
         self: &Arc<Self>,
         id: &str,
-        eligible: Arc<DeletionGuard>,
+        summary: Option<&SessionSummary>,
         peer: &Peer,
-    ) -> std::result::Result<SessionDeletion, RpcError> {
-        let summary = self.library.session(id).ok();
-        let protected = summary.as_ref()
+    ) -> std::result::Result<Option<ProtectedDeletion>, RpcError> {
+        let protected = summary
             .map(|summary| self.plan_protected_deletion(summary, peer))
             .transpose()?.flatten();
         if !peer.local_native && peer.member.is_none() && protected.is_none() {
@@ -68,30 +68,64 @@ impl Shared {
             }
             sessions.remove(id);
         }
-        if summary.as_ref().is_some_and(|summary| summary.archived) {
+        if summary.is_some_and(|summary| summary.archived) {
             self.fence_python_source(id, python_memory::TerminalReason::Archive).await.map_err(RpcError::internal)?;
         }
+        Ok(protected)
+    }
+
+    /// `catalog.session.delete`. A chat the catalog cannot show is still
+    /// cleaned up, so a repeat of an interrupted deletion succeeds.
+    async fn delete_session(self: &Arc<Self>, id: &str, peer: &Peer) -> RpcResult {
+        let summary = self.library.session(id).ok();
+        let protected = self.prepare_session_deletion(id, summary.as_ref(), peer).await?;
+        let owner = self.clone();
+        let library = self.library.clone();
+        let member = peer.member;
+        let selected = id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            if let Some(summary) = summary {
+                let receipt = protected.as_ref().map(serde_json::to_value)
+                    .transpose().map_err(RpcError::internal)?;
+                owner.publish_deletion(member, &summary, protected.as_ref(), || {
+                    library.delete_archived_with_memory(&selected, receipt).map_err(RpcError::internal)
+                })
+            } else {
+                library.delete_archived_if_present(&selected).map_err(RpcError::internal)
+            }
+        }).await.map_err(RpcError::internal)??;
+        self.finish_session_deletion(id, Ok(())).await
+    }
+
+    /// The same deletion behind `eligible`, which runs inside the catalog
+    /// write that removes the chat. The chat must be readable here: a row the
+    /// catalog cannot show is an error, never a deletion. An error means the
+    /// chat is still stored.
+    async fn delete_session_if(
+        self: &Arc<Self>,
+        id: &str,
+        eligible: Arc<DeletionGuard>,
+        peer: &Peer,
+    ) -> std::result::Result<SessionDeletion, RpcError> {
+        let summary = self.library.session(id).map_err(RpcError::internal)?;
+        let protected = self.prepare_session_deletion(id, Some(&summary), peer).await?;
         let owner = self.clone();
         let library = self.library.clone();
         let member = peer.member;
         let selected = id.to_owned();
         let removal = tokio::task::spawn_blocking(move || {
-            if let Some(summary) = summary {
-                let receipt = protected.as_ref().map(serde_json::to_value)
-                    .transpose().map_err(RpcError::internal)?;
-                owner.publish_deletion(member, &summary, protected.as_ref(), || {
-                    library.delete_archived_guarded(&selected, receipt, &*eligible).map_err(RpcError::internal)
-                })
-            } else {
-                library.delete_archived_if_present(&selected).map_err(RpcError::internal)?;
-                Ok(GuardedDeletion::Committed { cleanup: Ok(()) })
-            }
+            let receipt = protected.as_ref().map(serde_json::to_value)
+                .transpose().map_err(RpcError::internal)?;
+            owner.publish_deletion(member, &summary, protected.as_ref(), || {
+                library.delete_archived_guarded(&selected, receipt, &*eligible).map_err(RpcError::internal)
+            })
         }).await.map_err(RpcError::internal)??;
-        let cleanup = match removal {
-            GuardedDeletion::Refused => return Ok(SessionDeletion::Refused),
-            GuardedDeletion::Committed { cleanup } => cleanup,
-        };
-        Ok(SessionDeletion::Committed(self.finish_session_deletion(id, cleanup).await))
+        match removal {
+            GuardedDeletion::Refused => Ok(SessionDeletion::Refused),
+            GuardedDeletion::Committed { cleanup } => {
+                Ok(SessionDeletion::Committed(self.finish_session_deletion(id, cleanup).await))
+            }
+        }
     }
 
     /// What follows the catalog commit of a deletion: file cleanup, the memory
@@ -147,7 +181,7 @@ impl Shared {
                 true
             }
         };
-        let outcome = self.delete_session(id, eligible, peer).await;
+        let outcome = self.delete_session_if(id, eligible, peer).await;
         drop(order);
         let error = match outcome {
             Ok(SessionDeletion::Committed(Ok(_))) => return Ok(true),
@@ -267,10 +301,7 @@ impl Shared {
                 self.publish_summary(&summary).await;
                 Ok(json!({"session":summary}))
             }
-            "catalog.session.delete" => match self.delete_session(&id, Arc::new(|_| true), peer).await? {
-                SessionDeletion::Committed(result) => result,
-                SessionDeletion::Refused => Err(RpcError::invalid("This conversation can no longer be deleted")),
-            },
+            "catalog.session.delete" => self.delete_session(&id, peer).await,
             "catalog.session.move" => {
                 let destination = match params.get("project_id") {
                     Some(Value::String(project)) if !project.is_empty() => Some(project.clone()),
