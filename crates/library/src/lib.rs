@@ -864,8 +864,14 @@ impl Library {
     }
 
     fn create_directory(&self, id: &str) -> Result<PathBuf> {
+        self.create_directory_tracked(id, &mut false)
+    }
+
+    fn create_directory_tracked(&self, id: &str, created: &mut bool) -> Result<PathBuf> {
         let directory = self.root.join("sessions").join(id);
         fs::create_dir(&directory).context("Could not create the conversation directory")?;
+        // The importer owns cleanup even if setting permissions or syncing fails.
+        *created = true;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

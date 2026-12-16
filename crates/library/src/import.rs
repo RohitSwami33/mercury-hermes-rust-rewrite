@@ -432,8 +432,7 @@ impl Library {
             }
             let mut created = false;
             let result = self.locked_catalog(true, |catalog| {
-                let directory = self.create_directory(&record.id)?;
-                created = true;
+                let directory = self.create_directory_tracked(&record.id, &mut created)?;
                 let archive_path = directory.join(ARCHIVE);
                 let captured = match attachment_plan {
                     Some(plan) => {

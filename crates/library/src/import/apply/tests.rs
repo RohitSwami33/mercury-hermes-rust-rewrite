@@ -398,6 +398,7 @@ fn interrupted_attachment_copy_never_publishes_an_incomplete_chat() {
         let error = result.expect_err("a reviewed file must survive the copy");
         assert!(format!("{error:#}").contains("diagram.png"));
         assert!(library.sessions(None).unwrap().is_empty());
+        assert_eq!(fs::read_dir(library.root().join("sessions")).unwrap().count(), 0);
     }
     fs::write(diagram, b"png bytes").unwrap();
     let report = library.import_upstream_profile(&fixture.root, &preview).unwrap();
