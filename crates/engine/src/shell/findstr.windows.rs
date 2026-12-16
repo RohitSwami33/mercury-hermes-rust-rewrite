@@ -21,7 +21,9 @@ use std::{
 use tempfile::{NamedTempFile, TempDir};
 use windows::{
     Win32::{
-        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, ERROR_PATH_NOT_FOUND, HANDLE},
+        Foundation::{
+            ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, ERROR_PATH_NOT_FOUND, HANDLE, WIN32_ERROR,
+        },
         Storage::FileSystem::{
             FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT,
             FILE_ATTRIBUTE_SYSTEM, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -309,26 +311,39 @@ fn enumerate(
     // SAFETY: query is terminated and lives through the call. entry is writable.
     let handle = match unsafe { FindFirstFileW(PCWSTR(query.as_ptr()), &mut entry) } {
         Ok(handle) => FindHandle(handle),
-        Err(error)
-            if [
-                ERROR_FILE_NOT_FOUND.to_hresult(),
-                ERROR_PATH_NOT_FOUND.to_hresult(),
-            ]
-            .contains(&error.code()) =>
-        {
-            return Ok(());
-        }
-        Err(_) => return Err(Error::Failed),
+        Err(error) => return search_end(error, &[ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND]),
     };
     loop {
         visit(&entry)?;
         // SAFETY: handle is live and entry remains writable.
-        match unsafe { FindNextFileW(handle.0, &mut entry) } {
-            Ok(()) => {}
-            Err(error) if error.code() == ERROR_NO_MORE_FILES.to_hresult() => {
-                return Ok(());
-            }
-            Err(_) => return Err(Error::Failed),
+        if let Err(error) = unsafe { FindNextFileW(handle.0, &mut entry) } {
+            return search_end(error, &[ERROR_NO_MORE_FILES]);
         }
+    }
+}
+
+fn search_end(error: windows::core::Error, expected: &[WIN32_ERROR]) -> Result<(), Error> {
+    match WIN32_ERROR::from_error(&error) {
+        Some(code) if expected.contains(&code) => Ok(()),
+        _ => Err(Error::Failed),
+    }
+}
+
+#[test]
+fn findstr_only_accepts_the_expected_end_of_search() {
+    use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+
+    let first: &[WIN32_ERROR] = &[ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND];
+    let next: &[WIN32_ERROR] = &[ERROR_NO_MORE_FILES];
+    assert_eq!(search_end(ERROR_FILE_NOT_FOUND.into(), first), Ok(()));
+    assert_eq!(search_end(ERROR_PATH_NOT_FOUND.into(), first), Ok(()));
+    assert_eq!(search_end(ERROR_NO_MORE_FILES.into(), next), Ok(()));
+    for (code, expected) in [
+        (ERROR_ACCESS_DENIED, first),
+        (ERROR_ACCESS_DENIED, next),
+        (ERROR_NO_MORE_FILES, first),
+        (ERROR_FILE_NOT_FOUND, next),
+    ] {
+        assert_eq!(search_end(code.into(), expected), Err(Error::Failed));
     }
 }
