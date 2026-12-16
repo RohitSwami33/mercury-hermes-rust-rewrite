@@ -452,7 +452,7 @@ async fn a_paused_draft_is_created_once_and_a_changed_resumed_or_deleted_one_con
     };
 
     let first = submit(&gateway, draft("report")).await.unwrap();
-    assert_eq!((&first["job"]["enabled"], &first["job"]["state"]), (&json!(false), &json!("paused")), "{first}");
+    assert_eq!((&first["job"]["enabled"], &first["job"]["state"]), (&json!(false), &json!("paused")));
     assert_eq!(submit(&gateway, draft("report")).await.unwrap()["job_id"], first["job_id"]);
     gateway.shutdown().await.unwrap();
 
@@ -461,7 +461,7 @@ async fn a_paused_draft_is_created_once_and_a_changed_resumed_or_deleted_one_con
     assert_eq!(submit(&gateway, draft("report")).await.unwrap()["job_id"], first["job_id"]);
     let manage = async |params: Value| gateway.shared.dispatch("cron.manage", &params, &local).await.unwrap();
     let listed = manage(json!({"action":"list"})).await;
-    assert_eq!(listed["jobs"].as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(listed["jobs"].as_array().unwrap().len(), 1);
     let status = gateway.shared.dispatch("cron.status", &json!({"job_id":first["job_id"]}), &local).await.unwrap();
     assert_eq!(status["runs"], json!([]), "a paused draft has no run before it is resumed");
 
