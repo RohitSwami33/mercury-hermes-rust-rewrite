@@ -205,6 +205,9 @@ struct Catalog {
     pinned_order: Vec<String>,
     #[serde(default)]
     pending_deletion: Vec<String>,
+    /// One catalog lock serializes imports. Retry cleanup without blocking profile startup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_import: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pending_memory_deletions: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -230,6 +233,7 @@ impl Default for Catalog {
             selected_project: None,
             active_session: None,
             discovered_repos: vec![],
+            pending_import: None,
             pinned_order: vec![], pending_deletion:vec![], pending_memory_deletions: vec![], memory_deletion_sources: BTreeMap::new(), activity_migrated: true,
             unavailable: vec![],
         }
@@ -860,8 +864,14 @@ impl Library {
     }
 
     fn create_directory(&self, id: &str) -> Result<PathBuf> {
+        self.create_directory_tracked(id, &mut false)
+    }
+
+    fn create_directory_tracked(&self, id: &str, created: &mut bool) -> Result<PathBuf> {
         let directory = self.root.join("sessions").join(id);
         fs::create_dir(&directory).context("Could not create the conversation directory")?;
+        // The importer owns cleanup even if setting permissions or syncing fails.
+        *created = true;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -925,16 +935,13 @@ impl Library {
     }
 
     fn with_catalog<T>(&self, save: bool, f: impl FnOnce(&mut Catalog) -> Result<T>) -> Result<T> {
+        self.holding_catalog(|| self.locked_catalog(save, f))
+    }
+
+    /// Caller holds `library.lock` through `holding_catalog`.
+    fn locked_catalog<T>(&self, save: bool, f: impl FnOnce(&mut Catalog) -> Result<T>) -> Result<T> {
         #[cfg(test)]
         catalog_snapshot::CATALOG_READS.set(catalog_snapshot::CATALOG_READS.get() + 1);
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(self.root.join("library.lock"))?;
-        lock.lock_exclusive()
-            .context("Could not lock the native conversation catalog")?;
         let mut db = db::open(&self.root)?;
         let saved = db::read_document(&mut db, CATALOG)?;
         // The catalog was this file before the database.

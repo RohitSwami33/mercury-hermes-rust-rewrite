@@ -44,13 +44,17 @@ pub(super) fn capture(
             let (attachment, size) = match captured.entry(relative) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    let reviewed_bytes = plan.get(entry.key()).and_then(|expected| {
-                        read(root, entry.key()).ok().filter(|data| crate::native_backup::sha256(data) == *expected)
-                    });
-                    let Some(data) = reviewed_bytes else {
+                    let Some(expected) = plan.get(entry.key()) else {
                         warnings.push(format!("Recover {file_name} from the source profile and attach it to a new turn."));
                         continue;
                     };
+                    let data = read(root, entry.key()).with_context(|| {
+                        format!("Could not copy reviewed attachment {file_name}. Restore it and retry the import")
+                    })?;
+                    ensure!(
+                        crate::native_backup::sha256(&data) == *expected,
+                        "Reviewed attachment {file_name} changed during import. Review the new preview before importing"
+                    );
                     if data.len() > remaining {
                         warnings.push(at_capacity());
                         continue;
