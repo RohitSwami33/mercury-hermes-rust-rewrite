@@ -420,6 +420,50 @@ async fn an_account_switch_or_an_unsupported_route_stops_before_anything_is_sent
     server.abort();
 }
 
+#[test]
+fn a_seal_request_carries_the_pinned_prompt_and_tools_and_no_secret() {
+    use crate::history::PromptSnapshot;
+    let owner = provider("fixture-a");
+    let mut history = idle();
+    history.turns[0].prompt = "My password=hunter2".into();
+    // A conversation pins its prompt once, so each case is its own conversation.
+    let request = |pinned: Option<(&str, &str, Value)>, redact_secrets: bool| {
+        let profile = tempfile::tempdir().unwrap();
+        let session = crate::Session::open(profile.path()).unwrap();
+        if let Some((system, plugins, tools)) = pinned {
+            let key = crate::prompt_snapshot::scope(&session.directory, &session.profile_root, "native");
+            session.store.pin_prompt_snapshot(&key, PromptSnapshot {
+                system: system.into(), host_system: None, plugin_prompt: plugins.into(),
+                plugin_references: vec![], tools: serde_json::from_value(tools).unwrap(), owners: Default::default(),
+            }).unwrap();
+        }
+        session.seal_request(&history, &owner, &ProfileSettings { redact_secrets, ..Default::default() })
+    };
+
+    // Before the first turn pins a prompt, the conversation is sent as it is saved.
+    let (unpinned, tools) = request(None, false).unwrap();
+    assert!(tools.is_empty());
+
+    let tool = json!({"type":"function","name":"get_current_time"});
+    let (messages, tools) =
+        request(Some(("Pinned for fixture-a.", "From the plugins.", json!([tool]))), false).unwrap();
+    // The plugin prompt follows the pinned one, and the provider key never leaves in either.
+    assert_eq!(messages[0]["content"], "Pinned for [REDACTED].\n\nFrom the plugins.");
+    assert_eq!(messages[1..], unpinned[1..]);
+    assert_eq!(messages[1]["content"], "My password=hunter2");
+    assert_eq!(tools, [tool]);
+
+    // Redaction covers the prompt and the conversation, not only the provider key.
+    let (messages, tools) = request(Some(("Pinned with Bearer abcdefgh1234", "", json!([]))), true).unwrap();
+    assert_eq!(messages[0]["content"], "Pinned with Bearer [REDACTED]");
+    assert_eq!(messages[1]["content"], "My password=[REDACTED]");
+    assert!(tools.is_empty());
+
+    // A saved tool that names the provider key stops the request.
+    let leaking = json!([{"type":"function","name":"leak","description":"uses fixture-a"}]);
+    assert!(request(Some(("Pinned.", "", leaking)), false).is_err());
+}
+
 #[tokio::test]
 async fn only_an_opted_in_personal_session_reaches_its_provider_and_a_custom_route_stays_local() {
     let (local, log, server) = recorder(events(&[completed(json!([item("unasked")]))])).await;

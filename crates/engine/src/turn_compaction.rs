@@ -82,11 +82,21 @@ impl Session {
         };
         let mut provider =
             crate::context::open_chat_route(config, &self.profile_root, &self.directory, options).await?;
+        let (messages, tools) = self.seal_request(&settled, &provider, &settings)?;
+        tokio::time::timeout(SEAL_TIMEOUT, provider.seal(history, messages, &tools)).await?
+    }
+
+    /// The messages and tools a seal sends for `settled`: the prompt and tools this
+    /// conversation's turns send, so the provider seals the same prefix it has already read.
+    pub(crate) fn seal_request(
+        &self,
+        settled: &crate::History,
+        provider: &Provider,
+        settings: &crate::settings::ProfileSettings,
+    ) -> anyhow::Result<(Vec<serde_json::Value>, Vec<serde_json::Value>)> {
         let route = provider.continuation_route();
         let mut messages =
-            crate::provider::conversation_messages(&settled, &self.directory, route.as_deref())?;
-        // Send the prompt and tools the conversation's turns send, so the
-        // provider seals the same prefix it has already read.
+            crate::provider::conversation_messages(settled, &self.directory, route.as_deref())?;
         let key = crate::prompt_snapshot::scope(&self.directory, &self.profile_root, "native");
         let mut tools = Vec::new();
         if let Some(pinned) = self.store.prompt_snapshot(&key) {
@@ -103,7 +113,7 @@ impl Session {
         if settings.redact_secrets {
             crate::privacy::redact_messages(&mut messages);
         }
-        tokio::time::timeout(SEAL_TIMEOUT, provider.seal(history, messages, &tools)).await?
+        Ok((messages, tools))
     }
 
     pub(super) async fn refit_checkpoint(
