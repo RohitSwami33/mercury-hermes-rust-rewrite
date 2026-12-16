@@ -215,6 +215,8 @@ pub(super) struct State {
     /// The in-flight catalog request only tests the endpoint form: its answer fills the list to
     /// choose from and saves nothing.
     catalog_draft: bool,
+    /// The provider in use while the endpoint form is open, put back if the form is left unsaved.
+    held: Option<ActiveProvider>,
     vault: Option<EndpointStore>,
     dir: Option<PathBuf>,
     saved: SavedOptions,
@@ -250,6 +252,7 @@ impl Default for State {
             catalog_pending: false,
             catalog_apply_route: None,
             catalog_draft: false,
+            held: None,
             vault: None,
             dir: None,
             saved: SavedOptions::default(),
@@ -509,6 +512,10 @@ impl State {
                 }
             }
         }
+        self.show_options();
+    }
+    /// Fills the option fields from the options in use.
+    fn show_options(&mut self) {
         self.temperature = self
             .options
             .temperature
@@ -579,6 +586,22 @@ impl State {
     }
 }
 
+/// The provider the chats use: what a message is sent with.
+pub(super) struct ActiveProvider {
+    config: Config,
+    selected_endpoint: Option<String>,
+    endpoint_name: String,
+    options: GenerationOptions,
+}
+
+/// What one message means for the endpoint form, noted before the message is applied.
+pub(super) struct EndpointDraft {
+    /// The provider in use, when the form was not open yet.
+    active: Option<ActiveProvider>,
+    /// The message chooses a saved endpoint to use, which is not a draft.
+    uses_saved: bool,
+}
+
 pub(super) fn image_endpoint(config: &Config) -> Option<String> {
     let scope = scope_for(&config.base_url, config.kind).ok()?;
     if portal::is_portal(&scope) && config.api_key.is_empty() {
@@ -610,6 +633,57 @@ impl Mercury {
     /// vault, the model in use and a remote gateway change when the user saves, and not before.
     pub(super) fn drafting_endpoint(&self) -> bool {
         self.screen == Screen::Provider && self.settings_view == settings::View::CustomEndpoints
+    }
+
+    fn active_provider(&self) -> ActiveProvider {
+        ActiveProvider {
+            config: self.config.clone(),
+            selected_endpoint: self.models.selected_endpoint.clone(),
+            endpoint_name: self.models.endpoint_name.clone(),
+            options: self.models.options.clone(),
+        }
+    }
+
+    pub(super) fn endpoint_draft(&self, message: &Message) -> EndpointDraft {
+        EndpointDraft {
+            active: (!self.drafting_endpoint()).then(|| self.active_provider()),
+            uses_saved: matches!(message, Message::Models(Action::UseEndpoint(_))),
+        }
+    }
+
+    /// Keeps the endpoint form a draft across one message. Opening the form holds the provider
+    /// that was in use, and leaving it puts that provider back, so a message sent afterwards
+    /// never goes to an address that was only typed or tested. Saving, or choosing a saved
+    /// endpoint to use, replaces what is held. Returns whether the message only moved the draft,
+    /// so the chat's settings are not applied again for it.
+    pub(super) fn settle_endpoint_draft(&mut self, draft: EndpointDraft) -> bool {
+        let drafting = self.drafting_endpoint();
+        let mut restored = false;
+        match (draft.active, drafting) {
+            (Some(active), true) => self.models.held = Some(active),
+            (None, false) => {
+                if let Some(active) = self.models.held.take() {
+                    restored = true;
+                    self.config = active.config;
+                    self.models.selected_endpoint = active.selected_endpoint;
+                    self.models.endpoint_name = active.endpoint_name;
+                    self.models.cliproxyapi_group = Default::default();
+                    self.models.invalidate();
+                    self.models.restore_catalog(&self.config);
+                    self.models.options = active.options;
+                    self.models.show_options();
+                }
+            }
+            _ => {}
+        }
+        restored || (drafting && !draft.uses_saved)
+    }
+
+    /// The form's provider was saved or chosen for use: it is what leaving the form keeps.
+    fn commit_endpoint_draft(&mut self) {
+        if self.models.held.is_some() {
+            self.models.held = Some(self.active_provider());
+        }
     }
 
     /// Takes the picked model. From the endpoint form it only fills the form in, like typing the
@@ -1029,6 +1103,7 @@ impl Mercury {
                         if let Err(error) = Preferences::save(&self.config, Some(&id)) {
                             self.models.error = Some(error);
                         }
+                        self.commit_endpoint_draft();
                         let discover = if self.models.catalog_scope.is_none() {
                             self.discover_saved_models()
                         } else {
@@ -1266,6 +1341,7 @@ impl Mercury {
             self.models.reload_endpoints();
         }
         Preferences::save(&self.config, self.models.selected_endpoint.as_deref())?;
+        self.commit_endpoint_draft();
         if close {
             self.screen = Screen::Chat;
             self.models.picker = false;
@@ -2467,39 +2543,68 @@ mod tests {
             let vault = EndpointStore::open(directory.path()).unwrap();
             app.models.vault = Some(vault.clone());
             let preferences = || std::fs::read(crate::Preferences::path().unwrap()).ok();
-
-            let _ = app.update(Message::Models(Action::Preset(Preset::Custom)));
-            let _ = app.update(Message::BaseUrl("http://127.0.0.1:1/v1".into()));
-            let _ = app.update(Message::ApiKey("fixture-key".into()));
+            // A working provider is in use before the form opens.
+            app.config = Config { kind: ProviderKind::Auto, base_url: "http://127.0.0.1:2/v1".into(), model: "active-before-form".into(), api_key: "active-key".into(), commandcode_env_zdr: None, cliproxyapi: None };
+            app.models.selected_endpoint = None;
+            app.models.endpoint_name = "Working".into();
+            app.models.options = GenerationOptions { max_output_tokens: Some(321), ..Default::default() };
+            // What the next local send takes: `submit` clones these two.
+            let in_use = |app: &crate::Mercury| (app.config.base_url.clone(), app.config.model.clone(), app.config.api_key.clone(), app.models.options.max_output_tokens);
+            let working = in_use(&app);
+            let models = vec![route_model("llama3", "chat-completions", &[]), route_model("qwen3", "chat-completions", &[])];
+            let test_and_choose = |app: &mut crate::Mercury| {
+                let _ = app.update(Message::Models(Action::Preset(Preset::Custom)));
+                let _ = app.update(Message::BaseUrl("http://127.0.0.1:1/v1".into()));
+                let _ = app.update(Message::ApiKey("fixture-key".into()));
+                let _ = app.update(Message::Models(Action::Refresh));
+                let request = app.catalog_request();
+                let endpoint = scope_for(&app.config.base_url, app.config.kind).unwrap();
+                let _ = app.update(Message::Models(Action::Loaded(request, Ok((endpoint, models.clone())))));
+                let _ = app.update(Message::Models(Action::Open));
+                let _ = app.update(Message::Models(Action::Select("qwen3".into(), None)));
+                assert_eq!(app.config.model, "qwen3", "the pick fills the form in");
+                assert!(!app.models.picker);
+            };
             let saved = preferences();
 
-            // Test connection lists the models, and Choose model picks one of them.
-            let _ = app.update(Message::Models(Action::Refresh));
-            let request = app.catalog_request();
-            let endpoint = scope_for(&app.config.base_url, app.config.kind).unwrap();
-            let models = vec![route_model("llama3", "chat-completions", &[]), route_model("qwen3", "chat-completions", &[])];
-            let _ = app.update(Message::Models(Action::Loaded(request, Ok((endpoint, models)))));
-            let _ = app.update(Message::Models(Action::Open));
-            let _ = app.update(Message::Models(Action::Select("qwen3".into(), None)));
-            assert_eq!(app.config.model, "qwen3", "the pick fills the form in");
-            assert!(!app.models.picker);
-
-            // Leaving now leaves no endpoint, no key and no saved model behind.
+            // Test connection lists the models, and Choose model picks one of them. Nothing is
+            // stored: no endpoint, no key, no model options and no saved model.
+            test_and_choose(&mut app);
             assert!(vault.list().unwrap().is_empty());
             assert_eq!(app.models.selected_endpoint, None);
             assert!(app.models.saved.entries.is_empty());
             assert_eq!(preferences(), saved);
 
-            // Save stores the endpoint and applies it, once.
+            // Leaving without saving puts the working provider back, so the next message is not
+            // sent to an address that was only tested.
+            let _ = app.update(Message::Navigate(Screen::Chat));
+            assert_eq!(in_use(&app), working);
+            assert_eq!((app.models.selected_endpoint.as_deref(), app.models.endpoint_name.as_str()), (None, "Working"));
+            assert_eq!(app.models.listed_models(&app.config), None, "the tested list belongs to the other address");
+            assert!(vault.list().unwrap().is_empty());
+            assert_eq!(preferences(), saved);
+
+            // Another settings page is leaving too.
+            test_and_choose(&mut app);
+            let _ = app.update(Message::SettingsView(settings::View::ApiKeys));
+            assert_eq!(in_use(&app), working);
+
+            // Save stores the endpoint, once, and it stays in use after leaving.
+            test_and_choose(&mut app);
             let _ = app.update(Message::Models(Action::SaveEndpoint));
             assert!(app.models.error.is_none(), "{:?}", app.models.error);
             let stored = vault.list().unwrap();
             assert_eq!(stored.len(), 1);
             assert_eq!(vault.config(&stored[0].id).unwrap().model, "qwen3");
             assert_ne!(preferences(), saved);
+            // Typing over the saved form and leaving returns to what was saved.
+            let _ = app.update(Message::Model("typed-after-save".into()));
+            let _ = app.update(Message::Navigate(Screen::Chat));
+            assert_eq!((app.config.base_url.as_str(), app.config.model.as_str(), app.config.api_key.as_str()), ("http://127.0.0.1:1/v1", "qwen3", "fixture-key"));
+            assert_eq!(app.models.selected_endpoint.as_deref(), Some(stored[0].id.as_str()));
 
             // The picker anywhere else still makes its pick the model in use at once.
-            app.screen = Screen::Chat;
+            app.models.catalog = models.clone();
             let _ = app.update(Message::Models(Action::Open));
             let _ = app.update(Message::Models(Action::Select("llama3".into(), None)));
             assert_eq!(vault.config(&stored[0].id).unwrap().model, "llama3");

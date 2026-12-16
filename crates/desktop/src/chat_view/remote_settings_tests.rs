@@ -306,11 +306,25 @@ fn a_model_picked_in_the_endpoint_form_reaches_the_chat_only_when_saved() {
             let _ = app.update(Message::Models(models::Action::Select(id.into(), None)));
         };
 
-        app.screen = Screen::Provider;
-        app.settings_view = settings::View::CustomEndpoints;
+        // Opening the form, typing in it, picking and leaving never apply settings to the chat.
+        let working = app.config.model.clone();
+        let _ = app.update(Message::Models(models::Action::Preset(models::Preset::Custom)));
+        let _ = app.update(Message::BaseUrl("http://127.0.0.1:1/v1".into()));
+        app.models.catalog = ["first", "second", "third"].into_iter()
+            .map(|id| mercury_engine::models::Model { id: id.into(), ..Default::default() }).collect();
         pick(&mut app, "first");
         assert_eq!(app.config.model, "first");
         assert_eq!(app.chat.settings_revision, 0, "a pick in the form is a draft");
+        let _ = app.update(Message::Navigate(Screen::Chat));
+        assert_eq!(app.config.model, working, "leaving puts the model in use back");
+        assert_eq!(app.chat.settings_revision, 0, "and the chat was never told otherwise");
+
+        app.models.catalog = ["first", "second", "third"].into_iter()
+            .map(|id| mercury_engine::models::Model { id: id.into(), ..Default::default() }).collect();
+        app.screen = Screen::Provider;
+        app.settings_view = settings::View::CustomEndpoints;
+        pick(&mut app, "first");
+        assert_eq!(app.chat.settings_revision, 0);
         let _ = app.update(Message::Models(models::Action::SaveEndpoint));
         assert_eq!(app.chat.settings_revision, 1, "saving applies it");
 
