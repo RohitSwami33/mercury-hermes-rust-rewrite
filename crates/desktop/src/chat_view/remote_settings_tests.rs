@@ -289,6 +289,43 @@ fn remote_chat_settings_describe_and_change_the_remote_session() {
 }
 
 #[test]
+fn a_model_picked_in_the_endpoint_form_reaches_the_chat_only_when_saved() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let root = app.library.as_ref().unwrap().root().to_owned();
+        app.config.kind = mercury_engine::ProviderKind::Auto;
+        app.config.base_url = "http://127.0.0.1:1/v1".into();
+        app.config.api_key.clear();
+        app.connections.config.mode = connections::Mode::Local;
+        app.chat.connection = Some(remote::Connection::new(root, remote::Route::Local, app.config.clone()));
+        app.chat.sid = Some("local-chat".into());
+        app.models.catalog = ["first", "second", "third"].into_iter()
+            .map(|id| mercury_engine::models::Model { id: id.into(), ..Default::default() }).collect();
+        let pick = |app: &mut Mercury, id: &str| {
+            let _ = app.update(Message::Models(models::Action::Open));
+            let _ = app.update(Message::Models(models::Action::Select(id.into(), None)));
+        };
+
+        app.screen = Screen::Provider;
+        app.settings_view = settings::View::CustomEndpoints;
+        pick(&mut app, "first");
+        assert_eq!(app.config.model, "first");
+        assert_eq!(app.chat.settings_revision, 0, "a pick in the form is a draft");
+        let _ = app.update(Message::Models(models::Action::SaveEndpoint));
+        assert_eq!(app.chat.settings_revision, 1, "saving applies it");
+
+        // The same pick on another settings page, or from the chat, applies at once.
+        app.settings_view = settings::View::Models;
+        pick(&mut app, "second");
+        assert_eq!(app.chat.settings_revision, 2);
+        app.screen = Screen::Chat;
+        app.settings_view = settings::View::CustomEndpoints;
+        pick(&mut app, "third");
+        assert_eq!(app.chat.settings_revision, 3);
+    });
+}
+
+#[test]
 fn a_local_settings_draft_leaves_the_session_alone_until_settings_are_saved() {
     crate::interaction_tests::isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();

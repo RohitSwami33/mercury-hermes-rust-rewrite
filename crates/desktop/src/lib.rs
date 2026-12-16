@@ -1286,7 +1286,8 @@ impl Mercury {
         }
         let before = (self.config.kind, self.config.base_url.clone(), self.config.model.clone(), self.config.api_key.clone(), self.config.cliproxyapi.clone(), serde_json::json!(self.models.options));
         let draft_edit = matches!(&message, Message::BaseUrl(_) | Message::Model(_) | Message::ApiKey(_)
-            | Message::Models(models::Action::CliproxyApi(_)));
+            | Message::Models(models::Action::CliproxyApi(_)))
+            || (self.drafting_endpoint() && matches!(&message, Message::Models(models::Action::Select(..))));
         let commit = matches!(&message, Message::SaveProvider | Message::Models(models::Action::SaveEndpoint | models::Action::ApplyProvider(_)));
         let remote_form = match &message {
             Message::Models(models::Action::SaveOptions) => Some(false),

@@ -212,6 +212,9 @@ pub(super) struct State {
     catalog_pending: bool,
     /// Gateway selected when an explicit discovery started.
     catalog_apply_route: Option<remote::Route>,
+    /// The in-flight catalog request only tests the endpoint form: its answer fills the list to
+    /// choose from and saves nothing.
+    catalog_draft: bool,
     vault: Option<EndpointStore>,
     dir: Option<PathBuf>,
     saved: SavedOptions,
@@ -246,6 +249,7 @@ impl Default for State {
             catalog_retry_at: None,
             catalog_pending: false,
             catalog_apply_route: None,
+            catalog_draft: false,
             vault: None,
             dir: None,
             saved: SavedOptions::default(),
@@ -457,6 +461,7 @@ impl State {
         self.catalog_retry_at = None;
         self.catalog_pending = false;
         self.catalog_apply_route = None;
+        self.catalog_draft = false;
         self.error = None;
     }
     pub fn load_options(&mut self, config: &Config) {
@@ -593,6 +598,58 @@ impl Mercury {
         self.load_model_catalog(true)
     }
 
+    /// Lists the models of an endpoint the user just saved or chose to use, and applies the route
+    /// its catalog recommends. Any other request made from the endpoint form is only a test.
+    fn discover_saved_models(&mut self) -> Task<Message> {
+        let listing = self.discover_models();
+        self.models.catalog_draft = false;
+        listing
+    }
+
+    /// The Custom Endpoints form is open. What is typed, tested or picked there is a draft: the
+    /// vault, the model in use and a remote gateway change when the user saves, and not before.
+    pub(super) fn drafting_endpoint(&self) -> bool {
+        self.screen == Screen::Provider && self.settings_view == settings::View::CustomEndpoints
+    }
+
+    /// Takes the picked model. From the endpoint form it only fills the form in, like typing the
+    /// model ID. Anywhere else it becomes the model in use, here and on a remote gateway.
+    fn select_model(&mut self, id: String, group: Option<String>) -> Task<Message> {
+        let listed = self.models.catalog.iter().any(|model| model.id == id
+            && group.as_ref().map_or(!model.group_only, |group| model.provider_groups.contains(group)));
+        if !listed && !(self.is_portal() && id == portal::AUTO_MODEL && group.is_none()) {
+            return Task::none();
+        }
+        // Enter on the row that is already chosen keeps the options the catalog gives
+        // it and changes nothing this picker has to persist or push.
+        let unchanged = id == self.config.model
+            && group.as_deref() == self.models.options.provider_group.as_deref();
+        self.config.model = id;
+        self.models.load_options(&self.config);
+        self.models.options.provider_group = group;
+        let restore = self.close_model_picker();
+        if unchanged || self.drafting_endpoint() {
+            return restore;
+        }
+        let result = self.persist_provider(false).and_then(|()| {
+            if matches!(self.config.kind, ProviderKind::CliProxyApi) || self.config.kind.uses_catalog_route() {
+                self.models.save_options(&self.config)?;
+            }
+            Ok(())
+        });
+        let push = if let Err(error) = result {
+            self.models.error = Some(error);
+            Task::none()
+        } else if self.running {
+            self.hold_provider_push();
+            Task::none()
+        } else {
+            self.note(tr("Model selected"));
+            self.push_provider_to_remote()
+        };
+        Task::batch([restore, push])
+    }
+
     fn load_model_catalog(&mut self, refresh: bool) -> Task<Message> {
         let key = match scope_for(&self.config.base_url, self.config.kind) {
             Ok(value) => value,
@@ -604,6 +661,7 @@ impl Mercury {
         self.models.generation = self.models.generation.wrapping_add(1);
         self.models.loading = true;
         self.models.catalog_apply_route = if refresh { self.catalog_gateway() } else { None };
+        self.models.catalog_draft = self.drafting_endpoint();
         self.models.error = None;
         let request = CatalogRequest {
             generation: self.models.generation,
@@ -821,8 +879,10 @@ impl Mercury {
                 let remote = matches!(self.connections.config.mode, connections::Mode::Remote | connections::Mode::Ssh);
                 // A passive refresh reads the desktop's provider. It cannot establish ownership
                 // of the remote route, especially after a different client changed the gateway.
-                let apply_route = !remote || (!coalesced && gateway.is_some()
-                    && gateway == self.catalog_gateway());
+                // Nor can a test of the endpoint form: that route is not saved yet.
+                let draft = std::mem::take(&mut self.models.catalog_draft);
+                let apply_route = !draft && (!remote || (!coalesced && gateway.is_some()
+                    && gateway == self.catalog_gateway()));
                 let mut next = Task::none();
                 match result {
                     Ok((endpoint, catalog)) => {
@@ -889,40 +949,7 @@ impl Mercury {
                 }
                 return next;
             }
-            Action::Select(id, group) => {
-                let listed = self.models.catalog.iter().any(|model| model.id == id
-                    && group.as_ref().map_or(!model.group_only, |group| model.provider_groups.contains(group)));
-                if listed || (self.is_portal() && id == portal::AUTO_MODEL && group.is_none()) {
-                    // Enter on the row that is already chosen keeps the options the catalog gives
-                    // it and changes nothing this picker has to persist or push.
-                    let unchanged = id == self.config.model
-                        && group.as_deref() == self.models.options.provider_group.as_deref();
-                    self.config.model = id;
-                    self.models.load_options(&self.config);
-                    self.models.options.provider_group = group;
-                    let restore = self.close_model_picker();
-                    if unchanged {
-                        return restore;
-                    }
-                    let result = self.persist_provider(false).and_then(|()| {
-                        if matches!(self.config.kind, ProviderKind::CliProxyApi) || self.config.kind.uses_catalog_route() {
-                            self.models.save_options(&self.config)?;
-                        }
-                        Ok(())
-                    });
-                    let push = if let Err(error) = result {
-                        self.models.error = Some(error);
-                        Task::none()
-                    } else if self.running {
-                        self.hold_provider_push();
-                        Task::none()
-                    } else {
-                        self.note(tr("Model selected"));
-                        self.push_provider_to_remote()
-                    };
-                    return Task::batch([restore, push]);
-                }
-            }
+            Action::Select(id, group) => return self.select_model(id, group),
             Action::CliproxyApi(action) if !self.running && self.config.kind == ProviderKind::CliProxyApi => {
                 cliproxyapi::update(self, action);
             }
@@ -1003,7 +1030,7 @@ impl Mercury {
                             self.models.error = Some(error);
                         }
                         let discover = if self.models.catalog_scope.is_none() {
-                            self.discover_models()
+                            self.discover_saved_models()
                         } else {
                             Task::none()
                         };
@@ -1049,7 +1076,7 @@ impl Mercury {
                         let refresh = self.refresh_perception_runtime();
                         let push = self.push_provider_to_remote();
                         if !close {
-                            return Task::batch([self.discover_models(), refresh, push]);
+                            return Task::batch([self.discover_saved_models(), refresh, push]);
                         }
                         return Task::batch([refresh, push]);
                     }
@@ -2429,6 +2456,113 @@ mod tests {
             // Typing another address is another endpoint that has not answered yet.
             app.config.base_url = "http://localhost:9999/v1".into();
             assert_eq!(app.models.listed_models(&app.config), None);
+        });
+    }
+
+    #[test]
+    fn testing_and_choosing_in_the_endpoint_form_save_nothing_until_save() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Mercury::new();
+            let directory = tempfile::tempdir().unwrap();
+            let vault = EndpointStore::open(directory.path()).unwrap();
+            app.models.vault = Some(vault.clone());
+            let preferences = || std::fs::read(crate::Preferences::path().unwrap()).ok();
+
+            let _ = app.update(Message::Models(Action::Preset(Preset::Custom)));
+            let _ = app.update(Message::BaseUrl("http://127.0.0.1:1/v1".into()));
+            let _ = app.update(Message::ApiKey("fixture-key".into()));
+            let saved = preferences();
+
+            // Test connection lists the models, and Choose model picks one of them.
+            let _ = app.update(Message::Models(Action::Refresh));
+            let request = app.catalog_request();
+            let endpoint = scope_for(&app.config.base_url, app.config.kind).unwrap();
+            let models = vec![route_model("llama3", "chat-completions", &[]), route_model("qwen3", "chat-completions", &[])];
+            let _ = app.update(Message::Models(Action::Loaded(request, Ok((endpoint, models)))));
+            let _ = app.update(Message::Models(Action::Open));
+            let _ = app.update(Message::Models(Action::Select("qwen3".into(), None)));
+            assert_eq!(app.config.model, "qwen3", "the pick fills the form in");
+            assert!(!app.models.picker);
+
+            // Leaving now leaves no endpoint, no key and no saved model behind.
+            assert!(vault.list().unwrap().is_empty());
+            assert_eq!(app.models.selected_endpoint, None);
+            assert!(app.models.saved.entries.is_empty());
+            assert_eq!(preferences(), saved);
+
+            // Save stores the endpoint and applies it, once.
+            let _ = app.update(Message::Models(Action::SaveEndpoint));
+            assert!(app.models.error.is_none(), "{:?}", app.models.error);
+            let stored = vault.list().unwrap();
+            assert_eq!(stored.len(), 1);
+            assert_eq!(vault.config(&stored[0].id).unwrap().model, "qwen3");
+            assert_ne!(preferences(), saved);
+
+            // The picker anywhere else still makes its pick the model in use at once.
+            app.screen = Screen::Chat;
+            let _ = app.update(Message::Models(Action::Open));
+            let _ = app.update(Message::Models(Action::Select("llama3".into(), None)));
+            assert_eq!(vault.config(&stored[0].id).unwrap().model, "llama3");
+            assert_eq!(vault.list().unwrap().len(), 1);
+        });
+    }
+
+    #[test]
+    fn testing_a_saved_endpoint_in_the_form_leaves_its_route_and_the_gateway_alone_until_save() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = crate::Mercury::new();
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            let origin = "http://127.0.0.1:1";
+            crate::connections::save_test_token(&root, origin, "fixture-token").unwrap();
+            app.connections.config.mode = crate::connections::Mode::Remote;
+            app.connections.config.url = origin.into();
+            app.refresh_gateway_route();
+            app.config = go_config("kimi-k3");
+            app.config.kind = ProviderKind::CommandCode;
+            app.config.base_url = mercury_engine::COMMANDCODE.into();
+            let directory = tempfile::tempdir().unwrap();
+            let vault = EndpointStore::open(directory.path()).unwrap();
+            let saved = vault.save(None, "Command Code", &app.config).unwrap();
+            app.models.vault = Some(vault.clone());
+            app.models.endpoints = vault.list().unwrap();
+            app.models.selected_endpoint = Some(saved.id.clone());
+            app.models.endpoint_name = "Command Code".into();
+            app.screen = Screen::Provider;
+            app.settings_view = settings::View::CustomEndpoints;
+            let route = |vault: &EndpointStore| vault.list().unwrap().into_iter().find(|profile| profile.id == saved.id).map(|profile| saved_native_route(&profile)).unwrap();
+            let before = route(&vault);
+            let source = app.config.base_url.clone();
+            let recommended = vec![route_model("kimi-k3", "responses", &[]), route_model("kimi-k4", "responses", &[])];
+
+            // Test connection: the list arrives, and nothing is saved here or sent to the gateway.
+            let _ = app.models_update(Action::Refresh);
+            let request = app.catalog_request();
+            let task = app.models_update(Action::Loaded(request, Ok((source.clone(), recommended.clone()))));
+            assert!(iced_runtime::task::into_stream(task).is_none(), "a test sends the gateway nothing");
+            assert_eq!(app.models.listed_models(&app.config), Some(2));
+            assert_eq!(app.models.options.api_protocol, None);
+            assert!(app.models.saved.entries.is_empty());
+            assert_eq!(route(&vault), before);
+
+            // Choose model: still nothing.
+            let _ = app.models_update(Action::Open);
+            let task = app.models_update(Action::Select("kimi-k4".into(), None));
+            assert_eq!(app.config.model, "kimi-k4");
+            assert_eq!(vault.config(&saved.id).unwrap().model, "kimi-k3");
+            assert!(app.models.saved.entries.is_empty());
+            drop(task);
+
+            // Save stores the pick with the route its catalog entry recommends and sends the
+            // gateway that provider. The list it then asks for saves the model's options.
+            let task = app.models_update(Action::SaveEndpoint);
+            assert!(app.models.error.is_none(), "{:?}", app.models.error);
+            assert!(iced_runtime::task::into_stream(task).is_some(), "saving reaches the gateway");
+            assert_eq!(vault.config(&saved.id).unwrap().model, "kimi-k4");
+            assert_eq!(route(&vault).protocol.as_deref(), Some("responses"));
+            let request = app.catalog_request();
+            let _ = app.models_update(Action::Loaded(request, Ok((source, recommended))));
+            assert_eq!(app.models.options.api_protocol.as_deref(), Some("responses"));
+            assert_eq!(app.models.saved.entries.len(), 1);
         });
     }
 
