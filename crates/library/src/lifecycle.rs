@@ -422,7 +422,8 @@ impl Library {
         self.holding_catalog(|| {
             ensure!(db::document_revision(&self.root, CATALOG)? == revision,
                 "The project catalog changed. Refresh before moving this chat.");
-            ensure!(fs::canonicalize(cwd)? == cwd, "The workspace changed while moving this chat");
+            let current = fs::canonicalize(cwd).context("The workspace must be an existing folder")?;
+            ensure!(current == cwd, "The workspace changed while moving this chat");
             let mut undo = None;
             let result = self.locked_catalog(true, |catalog| {
                 let moved = self.assign_workspace(catalog, id, cwd.to_owned(), expected_project_id)?;
@@ -855,8 +856,15 @@ mod tests {
         assert!(library.move_session_workspace_at(&chat.id, &dir, None, revision, never).is_err());
         let revision = library.catalog_revision();
         assert!(library.move_session_workspace_at(&chat.id, &dir, Some("other"), revision, never).is_err());
-        let noncanonical = dir.join("..").join("dest");
-        assert!(library.move_session_workspace_at(&chat.id, &noncanonical, None, revision, never).is_err());
+        // A canonical Windows path has a verbatim prefix that normalizes ".." during join.
+        let noncanonical = root.path().join("dest").join("..").join("dest");
+        assert_ne!(noncanonical, dir);
+        assert_eq!(noncanonical.canonicalize().unwrap(), dir);
+        let error = library.move_session_workspace_at(&chat.id, &noncanonical, None, revision, never).unwrap_err();
+        assert!(error.to_string().contains("changed while moving"));
+        let missing = dir.join("missing");
+        let error = library.move_session_workspace_at(&chat.id, &missing, None, revision, never).unwrap_err();
+        assert!(error.to_string().contains("existing folder"));
         let fail = || -> Result<fn() -> Result<()>> { bail!("settings failure") };
         let error = library.move_session_workspace_at(&chat.id, &dir, None, revision, fail).unwrap_err();
         assert!(error.to_string().contains("settings failure"));

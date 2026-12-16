@@ -226,7 +226,9 @@ impl LiveSession {
     ) -> std::result::Result<(), RpcError> {
         let mut engine = self.engine.lock().await;
         let mut members = self.member_engines.lock().await;
-        let opened = tools::Context::new(cwd).map_err(RpcError::internal)?;
+        let opened = tools::Context::new(cwd)
+            .context("The workspace must be an existing folder that Mercury can open")
+            .map_err(RpcError::internal)?;
         if opened.workspace_root() != cwd {
             return Err(RpcError::invalid("The workspace changed. Choose it again."));
         }
