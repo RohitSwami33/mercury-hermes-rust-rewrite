@@ -102,6 +102,15 @@ fn help(language: Language) -> String {
     ].concat()
 }
 
+fn listener_tls(tls_cert: Option<PathBuf>, tls_key: Option<PathBuf>) -> Result<Option<TlsConfig>> {
+    let tls = match (tls_cert, tls_key) {
+        (Some(cert), Some(key)) => Some(TlsConfig { cert, key }),
+        (None, None) => None,
+        _ => bail!("--tls-cert and --tls-key must be used together"),
+    };
+    Ok(tls)
+}
+
 pub async fn serve(
     args: impl IntoIterator<Item = String>,
     configure_stock_plugins: impl FnOnce(&mut GatewayConfig),
@@ -208,11 +217,7 @@ pub async fn serve(
         host.is_loopback() || allow_remote,
         "Only loopback gateway listeners are supported unless --allow-remote is present"
     );
-    let tls = match (tls_cert, tls_key) {
-        (Some(cert), Some(key)) => Some(TlsConfig { cert, key }),
-        (None, None) => None,
-        _ => bail!("--tls-cert and --tls-key must be used together"),
-    };
+    let tls = listener_tls(tls_cert, tls_key)?;
     ensure!(
         host.is_loopback() || tls.is_some(),
         "Remote mode requires --tls-cert and --tls-key"

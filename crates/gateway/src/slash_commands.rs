@@ -202,6 +202,10 @@ fn private_command() -> RpcError {
     )
 }
 
+fn command_allowed(peer: &Peer, definition: &Definition) -> bool {
+    peer.canonical || matches!(definition.action, Action::Status)
+}
+
 fn command_reader(peer: &Peer) -> Result<(), RpcError> {
     if peer.canonical || peer.stock_profile_reader() {
         Ok(())
@@ -323,17 +327,15 @@ impl Shared {
             None => None,
         };
         let chat = selected.is_none() || attached.is_some();
-        let local = peer.local_native
-            && (selected.is_none()
-                || attached
-                    .as_deref()
-                    .is_some_and(|session| local_chat(session).is_ok()));
+        let local = peer.local_native && selected.is_none_or(|_| {
+            attached.as_deref().is_some_and(|session| local_chat(session).is_ok())
+        });
         let cpa = local && self.command_enabled(Gate::Cpa);
         let ego = local && self.command_enabled(Gate::Ego);
         let checkpoints = chat && self.command_enabled(Gate::Checkpoints);
 
         for definition in DEFINITIONS {
-            if !peer.canonical && !matches!(definition.action, Action::Status) {
+            if !command_allowed(peer, definition) {
                 continue;
             }
             let available = match definition.gate {
@@ -571,7 +573,7 @@ impl Shared {
         params: &Value,
         peer: &Peer,
     ) -> RpcResult {
-        if !peer.canonical && !matches!(definition.action, Action::Status) {
+        if !command_allowed(peer, definition) {
             return Err(private_command());
         }
         if definition.access == Access::Private && !peer.local_native {

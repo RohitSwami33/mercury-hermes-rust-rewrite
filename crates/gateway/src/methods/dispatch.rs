@@ -328,12 +328,7 @@ impl Shared {
         })
     }
 
-    pub(crate) async fn profile_method(self: &Arc<Self>, method: &str, params: &Value, peer: &Peer) -> RpcResult {
-        let unknown = || RpcError::new(-32601, "method_not_found", format!("Method not implemented by the Rust gateway: {method}"));
-        // Clients on any connection read -32601 as a missing method, so the name is checked before access.
-        if !METHODS.contains(&method) {
-            return Err(unknown());
-        }
+    fn legacy_profile_read(method: &str, params: &Value, peer: &Peer) -> bool {
         // Stock Desktop probes readiness on its legacy connection before opening a chat.
         let startup_read = matches!(method, "onboarding.state" | "setup.runtime_check" | "setup.status");
         // Token-authenticated stock clients open the agent and its saved
@@ -346,9 +341,10 @@ impl Shared {
                 | "plugins.list" | "mcp.servers.list" | "cron.status")
                 || (matches!(method, "plugins.manage" | "cron.manage")
                     && (params["action"].is_null() || params["action"] == "list")));
-        if !peer.canonical && !startup_read && !stock_read {
-            return Err(RpcError::unsupported("A native session is required"));
-        }
+        startup_read || stock_read
+    }
+
+    fn check_profile_control(method: &str, params: &Value, peer: &Peer) -> Result<(), RpcError> {
         // Writes need the private local client, like `cron.manage` changes. Upstream
         // `cron.status` and the observatory form of `cron.recover` only read admitted
         // work, so they stay open to any canonical peer; the boot scan settles runs.
@@ -372,6 +368,19 @@ impl Shared {
         {
             return Err(RpcError::new(4403, "permission_denied", "This needs the private profile client"));
         }
+        Ok(())
+    }
+
+    pub(crate) async fn profile_method(self: &Arc<Self>, method: &str, params: &Value, peer: &Peer) -> RpcResult {
+        let unknown = || RpcError::new(-32601, "method_not_found", format!("Method not implemented by the Rust gateway: {method}"));
+        // Clients on any connection read -32601 as a missing method, so the name is checked before access.
+        if !METHODS.contains(&method) {
+            return Err(unknown());
+        }
+        if !peer.canonical && !Self::legacy_profile_read(method, params, peer) {
+            return Err(RpcError::unsupported("A native session is required"));
+        }
+        Self::check_profile_control(method, params, peer)?;
         let library = self.library.clone();
         match method {
             "session.search" => {

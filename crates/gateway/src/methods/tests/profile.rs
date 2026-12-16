@@ -1537,7 +1537,9 @@ async fn projects_create_blank_primary_path_falls_back_to_first_folder() {
 async fn mobile_token_can_read_project_tree_but_cannot_change_profile_state() {
     let dir = tempfile::tempdir().unwrap();
     let gateway = Gateway::start(GatewayConfig::new(dir.path(), Config::from_env())).await.unwrap();
-    let mobile = Peer { canonical: false, provider_admin: true, ..peer(false) };
+    let mut principal = crate::permissions::Principal::full(gateway.shared.profile_id.clone(), "owner".into());
+    principal.stock_profile_ticket = true;
+    let mobile = Peer { canonical: false, provider_admin: true, principal: Some(principal), ..peer(false) };
     let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &mobile).await;
     let session = gateway.shared.library.create_session(None, Some("Mobile fixture")).unwrap();
     assert_eq!(call("session.most_recent", json!({})).await.unwrap()["session_id"], session.id);

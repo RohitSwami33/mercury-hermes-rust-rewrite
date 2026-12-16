@@ -38,8 +38,6 @@ pub use tls::TlsConfig;
 mod auth;
 mod http_runs;
 mod rest;
-mod mobile;
-mod openai;
 mod run_projection;
 mod teams;
 mod roster_sessions;
@@ -751,7 +749,7 @@ async fn serve_listener(listener: TcpListener, router: Router, stop: Cancellatio
 }
 
 fn profile_router(shared: Arc<Shared>, openai_server: bool) -> Router {
-    let router = if openai_server { openai::routes() } else { Router::new() };
+    let router = if openai_server { rest::openai::routes() } else { Router::new() };
     router
             .route("/health", get(health))
             .route("/", get(auth::landing))
@@ -772,7 +770,7 @@ fn profile_router(shared: Arc<Shared>, openai_server: bool) -> Router {
             .route("/auth/mercury/handoff/approve", post(auth::mercury::handoff_approve).layer(axum::extract::DefaultBodyLimit::max(1024)))
             .route("/auth/mercury/handoff/redeem", post(auth::mercury::handoff_redeem).layer(axum::extract::DefaultBodyLimit::max(1024)))
             .route("/auth/logout", post(auth::logout))
-            .merge(mobile::routes())
+            .merge(rest::mobile::routes())
             .route("/api/profiles", get(rest::profiles))
             .route("/api/profiles/active", get(rest::active))
             .route("/api/profiles/sessions", get(rest::profile_sessions))
@@ -945,6 +943,7 @@ struct Peer {
 impl Peer {
     fn stock_profile_reader(&self) -> bool {
         !self.canonical && self.provider_admin && !self.scoped() && self.member.is_none()
+            && self.principal.as_ref().is_some_and(|p| p.stock_profile_ticket)
     }
 
     fn grant(&self) -> Option<&SessionGrant> {
@@ -5003,6 +5002,9 @@ async fn serve_socket(shared: Arc<Shared>, socket: WebSocket, canonical: bool, t
     let (mut sink, mut source) = socket.split();
     let (tx, mut rx) = mpsc::channel::<SocketReply>(256);
     let stop = shared.shutdown.child_token();
+    let mut principal = ticket.and_then(auth::Ticket::principal)
+        .unwrap_or_else(|| Principal::full(shared.profile_id.clone(), "legacy".into()));
+    principal.stock_profile_ticket = ticket.is_some();
     let peer = Peer {
         id: new_id(),
         events: Arc::default(),
@@ -5012,7 +5014,7 @@ async fn serve_socket(shared: Arc<Shared>, socket: WebSocket, canonical: bool, t
         provider_admin: ticket.is_none_or(auth::Ticket::provider_admin),
         verified_identity: ticket.and_then(auth::Ticket::verified_identity).cloned(),
         member: ticket.and_then(auth::Ticket::member),
-        principal: Some(ticket.and_then(auth::Ticket::principal).unwrap_or_else(|| Principal::full(shared.profile_id.clone(), "legacy".into()))),
+        principal: Some(principal),
         allow_unattached: false,
     };
     let mut ready = json!({"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{
