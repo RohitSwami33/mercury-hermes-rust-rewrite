@@ -32,7 +32,7 @@
     "crates/desktop/src/messaging.rs#update": 94,
     "crates/desktop/src/messaging.rs#view": 30,
     "crates/desktop/src/models.rs#model_rows": 41,
-    "crates/desktop/src/models.rs#models_update": 138,
+    "crates/desktop/src/models.rs#models_update": 135,
     "crates/desktop/src/pets.rs#update": 55,
     "crates/desktop/src/pets.rs#view": 27,
     "crates/desktop/src/portal_shell.rs#portal_sidebar": 53,

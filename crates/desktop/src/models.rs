@@ -73,7 +73,12 @@ pub(super) enum Preset {
     Anthropic,
     OpenCodeGo,
     CommandCode,
-    Local,
+    /// An endpoint the user describes from scratch: no name and no address to delete first.
+    Custom,
+    Ollama,
+    LmStudio,
+    LlamaCpp,
+    Vllm,
     CliProxyApi,
 }
 impl Preset {
@@ -85,8 +90,21 @@ impl Preset {
             Self::Anthropic => "Anthropic",
             Self::OpenCodeGo => "OpenCode Go",
             Self::CommandCode => "Command Code",
-            Self::Local => "Local / custom endpoint",
+            Self::Custom => "",
+            Self::Ollama => "Ollama",
+            Self::LmStudio => "LM Studio",
+            Self::LlamaCpp => "llama.cpp",
+            Self::Vllm => "vLLM",
             Self::CliProxyApi => "CLIProxyAPI",
+        }
+    }
+    /// The settings page a preset is set up on. Servers the user runs or names belong to Custom
+    /// Endpoints, and a vendor that only needs a key belongs to API keys.
+    fn page(self) -> settings::View {
+        match self {
+            Self::Nous => settings::View::Accounts,
+            Self::Custom | Self::Ollama | Self::LmStudio | Self::LlamaCpp | Self::Vllm | Self::CliProxyApi => settings::View::CustomEndpoints,
+            Self::OpenRouter | Self::OpenAi | Self::Anthropic | Self::OpenCodeGo | Self::CommandCode => settings::View::ApiKeys,
         }
     }
     fn base(self) -> &'static str {
@@ -97,7 +115,12 @@ impl Preset {
             Self::Anthropic => mercury_engine::ANTHROPIC,
             Self::OpenCodeGo => OPENCODE_GO,
             Self::CommandCode => mercury_engine::COMMANDCODE,
-            Self::Local => "http://localhost:11434/v1",
+            Self::Custom => "",
+            // Each local server's documented default address for its OpenAI-compatible API.
+            Self::Ollama => "http://localhost:11434/v1",
+            Self::LmStudio => "http://localhost:1234/v1",
+            Self::LlamaCpp => "http://localhost:8080/v1",
+            Self::Vllm => "http://localhost:8000/v1",
             Self::CliProxyApi => CLIPROXYAPI,
         }
     }
@@ -415,6 +438,13 @@ impl State {
             // revalidate it once when the picker next opens.
             self.catalog_at = None;
         }
+    }
+
+    /// How many models this endpoint listed when it last answered, for the form that tests it.
+    /// `None` until the address in the form has answered.
+    pub(super) fn listed_models(&self, config: &Config) -> Option<usize> {
+        let scope = scope_for(&config.base_url, config.kind).ok()?;
+        (self.catalog_at.is_some() && self.catalog_scope.as_ref() == Some(&scope)).then_some(self.catalog.len())
     }
 
     pub fn invalidate(&mut self) {
@@ -898,11 +928,7 @@ impl Mercury {
             }
             Action::Fallback(action) if !self.running => fallbacks::update(self, action),
             Action::Preset(preset) if !self.running => {
-                self.settings_view = match preset {
-                    Preset::Nous => settings::View::Accounts,
-                    Preset::Local | Preset::CliProxyApi => settings::View::CustomEndpoints,
-                    _ => settings::View::ApiKeys,
-                };
+                self.settings_view = preset.page();
                 self.screen = Screen::Provider;
                 self.config = Config {
                     kind: match preset {
@@ -1664,17 +1690,19 @@ pub(super) fn endpoint_rows(app: &Mercury) -> Element<'_, Message> {
                     .width(Fill)
                     .style(button::text),
                     text(
+                        // What is known about the row without asking the server: whether it is
+                        // the endpoint in use, and whether a key is stored for it.
                         if app.models.selected_endpoint.as_deref() == Some(&endpoint.id) {
-                            tr("Selected")
+                            tr("In use")
                         } else if endpoint.has_key {
-                            tr("Connected")
+                            tr("Key saved")
                         } else {
-                            tr("Local")
+                            tr("No key")
                         }
                     )
                     .size(11)
                     .color(p.muted),
-                    button(text(tr("Disconnect")).size(11))
+                    button(text(tr("Remove")).size(11))
                         .on_press_maybe((!app.running).then_some(Message::Models(
                             Action::RemoveEndpoint(endpoint.id.clone())
                         )))
@@ -1854,7 +1882,11 @@ mod tests {
         assert_eq!((Preset::Anthropic.name(), Preset::Anthropic.base()), ("Anthropic", mercury_engine::ANTHROPIC));
         assert_eq!((Preset::OpenCodeGo.name(), Preset::OpenCodeGo.base()), ("OpenCode Go", OPENCODE_GO));
         assert_eq!((Preset::CommandCode.name(), Preset::CommandCode.base()), ("Command Code", mercury_engine::COMMANDCODE));
-        assert_eq!((Preset::Local.name(), Preset::Local.base()), ("Local / custom endpoint", "http://localhost:11434/v1"));
+        assert_eq!((Preset::Custom.name(), Preset::Custom.base()), ("", ""), "a new endpoint starts empty");
+        assert_eq!((Preset::Ollama.name(), Preset::Ollama.base()), ("Ollama", "http://localhost:11434/v1"));
+        assert_eq!((Preset::LmStudio.name(), Preset::LmStudio.base()), ("LM Studio", "http://localhost:1234/v1"));
+        assert_eq!((Preset::LlamaCpp.name(), Preset::LlamaCpp.base()), ("llama.cpp", "http://localhost:8080/v1"));
+        assert_eq!((Preset::Vllm.name(), Preset::Vllm.base()), ("vLLM", "http://localhost:8000/v1"));
         assert_eq!((Preset::CliProxyApi.name(), Preset::CliProxyApi.base()), ("CLIProxyAPI", CLIPROXYAPI));
     }
 
@@ -2340,12 +2372,63 @@ mod tests {
                 (Preset::CliProxyApi, ProviderKind::CliProxyApi),
                 (Preset::OpenCodeGo, ProviderKind::OpenCodeGo),
                 (Preset::CommandCode, ProviderKind::CommandCode),
-                (Preset::Local, ProviderKind::Auto),
+                (Preset::Custom, ProviderKind::Auto),
+                (Preset::Ollama, ProviderKind::Auto),
+                (Preset::Vllm, ProviderKind::Auto),
             ] {
                 let (mut app, _) = crate::Mercury::new();
                 let _ = app.update(Message::Models(Action::Preset(preset)));
                 assert_eq!(app.config.kind, kind, "{preset:?}");
             }
+        });
+    }
+
+    #[test]
+    fn a_new_custom_endpoint_starts_empty_whatever_was_in_use() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Mercury::new();
+            // Another vendor's endpoint is in use, with its name, address, model and key.
+            let _ = app.update(Message::Models(Action::Preset(Preset::CommandCode)));
+            app.config.api_key = "vendor-key".into();
+            app.config.model = "vendor-model".into();
+            app.models.selected_endpoint = Some("saved".into());
+
+            let _ = app.update(Message::Models(Action::Preset(Preset::Custom)));
+            assert_eq!(app.settings_view, settings::View::CustomEndpoints);
+            assert_eq!(app.config.kind, ProviderKind::Auto);
+            assert_eq!((app.config.base_url.as_str(), app.config.model.as_str(), app.config.api_key.as_str()), ("", "", ""));
+            assert_eq!(app.models.endpoint_name, "");
+            assert_eq!(app.models.selected_endpoint, None, "saving it adds an endpoint instead of replacing one");
+            assert_eq!(app.models.listed_models(&app.config), None, "an empty address has not answered");
+            // Saving it as it stands is refused in the form, not later in a chat.
+            let _ = app.update(Message::Models(Action::SaveEndpoint));
+            assert!(app.models.error.is_some());
+            assert!(app.models.endpoints.is_empty());
+
+            // A named server fills in its documented address and nothing else.
+            let _ = app.update(Message::Models(Action::Preset(Preset::LmStudio)));
+            assert_eq!((app.models.endpoint_name.as_str(), app.config.base_url.as_str()), ("LM Studio", "http://localhost:1234/v1"));
+            assert_eq!((app.config.model.as_str(), app.config.api_key.as_str()), ("", ""));
+        });
+    }
+
+    #[test]
+    fn a_tested_address_reports_its_models_only_for_the_address_in_the_form() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Mercury::new();
+            let _ = app.update(Message::Models(Action::Preset(Preset::Ollama)));
+            assert_eq!(app.models.listed_models(&app.config), None);
+            let _ = app.update(Message::Models(Action::Refresh));
+            assert!(app.models.loading);
+            let request = app.catalog_request();
+            let endpoint = scope_for(&app.config.base_url, app.config.kind).unwrap();
+            let models = vec![route_model("llama3", "chat-completions", &[]), route_model("qwen3", "chat-completions", &[])];
+            let _ = app.update(Message::Models(Action::Loaded(request, Ok((endpoint, models)))));
+            assert!(!app.models.loading);
+            assert_eq!(app.models.listed_models(&app.config), Some(2));
+            // Typing another address is another endpoint that has not answered yet.
+            app.config.base_url = "http://localhost:9999/v1".into();
+            assert_eq!(app.models.listed_models(&app.config), None);
         });
     }
 

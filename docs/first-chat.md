@@ -14,6 +14,8 @@ The interface language does not select a model region or change where your messa
 
 1. Download the package for your platform from [Mercury downloads](../README.md#downloads), or follow [Build from source](../README.md#build-from-source). Open Mercury. On the welcome screen choose **Make it yours** to continue.
 2. Use the settings gear to open **Providers**. Choose **Accounts** to connect a supported account, **API keys** to save a key for a provider, or **Custom Endpoints** to supply an endpoint URL, model, and its key. Save changes before sending a chat.
+
+   On **Custom Endpoints**, start from **Empty form** or from a local server's preset (Ollama, LM Studio, llama.cpp or vLLM), which fills in that server's default address. Enter the base URL, which usually ends in `/v1`, and the key. A server on this computer or your local network may need no key; a hosted endpoint does. **Test connection** asks the endpoint for its models and reports how many it lists or why it failed, **Choose model** picks one of them, and **Save** stores the endpoint. A saved row shows **In use**, **Key saved** or **No key**, and **Remove** deletes it.
 3. Choose **New session** in the sidebar, select the connected model from the model picker, and send a simple prompt such as **Say hello in one sentence**. A successful send shows your message followed by a streamed reply.
 4. Open the chat again from the sidebar. A stock gateway can return the unfinished reply alongside its saved transcript. While a turn is running, the chat shows its saved tool rounds and continues the live reply after the latest correction.
 
