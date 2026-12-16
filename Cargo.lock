@@ -5616,7 +5616,7 @@ dependencies = [
  "url",
  "uuid",
  "vt100",
- "windows 0.62.2",
+ "windows 0.101.0",
  "windows-sys 0.61.2",
  "wry",
  "zbus 5.19.0",
@@ -5698,7 +5698,7 @@ dependencies = [
  "tokio-util",
  "unicode-normalization",
  "winapi-util",
- "windows 0.62.2",
+ "windows 0.101.0",
 ]
 
 [[package]]
