@@ -64,6 +64,7 @@ mod status_report;
 mod summary_preparation;
 pub use status_report::capture_report_environment;
 mod socket_events;
+mod socket_dispatch;
 mod turn_control;
 mod client_hello;
 mod worker_executions;
@@ -5663,7 +5664,7 @@ async fn serve_socket(shared: Arc<Shared>, socket: WebSocket, canonical: bool, t
     });
     // Keep dispatch ordered while the reader continues polling WebSocket
     // control frames. The bounded queue applies backpressure during bursts.
-    let (requests, mut queued) = mpsc::channel(8);
+    let (requests, queued) = mpsc::channel(8);
     let read = async {
         loop {
             let incoming = tokio::select! {
@@ -5705,21 +5706,20 @@ async fn serve_socket(shared: Arc<Shared>, socket: WebSocket, canonical: bool, t
         }
         stop.cancel();
     };
-    let dispatch = async {
-        loop {
-            let request = tokio::select! {
-                biased;
-                _ = stop.cancelled() => break,
-                request = queued.recv() => request,
-            };
-            let Some(request) = request else { break };
-            if let Some(reply) = socket_reply(&shared, &peer, request).await
-                && tx.send(reply).await.is_err()
-            {
-                break;
+    let dispatch = socket_dispatch::dispatch_requests(
+        queued,
+        tx.clone(),
+        stop.clone(),
+        |id| peer.events.is_live(id),
+        {
+            let shared = shared.clone();
+            let peer = peer.clone();
+            move |request| {
+                let (shared, peer) = (shared.clone(), peer.clone());
+                async move { socket_reply(&shared, &peer, request).await }
             }
-        }
-    };
+        },
+    );
     tokio::join!(read, dispatch);
     stop.cancel();
     for (sid, session) in shared.sessions.lock().await.iter() {
