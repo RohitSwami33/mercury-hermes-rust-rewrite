@@ -22,6 +22,16 @@ Run the app using [the platform instructions](../README.md#build-from-source). T
 
 ## Upgrade an existing installation
 
+Mercury offers a direct download when the release page, version tag, platform
+asset and published SHA-256 agree. The desktop checks the file again when you
+choose **Quit and install** or **Show in folder**. If the file is missing,
+changed, or replaced by a link, download the update again. Mercury leaves
+existing files in place when this check fails. Finish any active response
+and resolve pending approvals before starting the installer.
+
+The checksum identifies the uploaded bytes. Verify the platform signature
+and installer publisher separately before installing.
+
 Before installing the new build, back up the profile, close all desktop windows and stop shared gateway hosts. On first launch with the default data directory, Mercury drains the native gateway and migrates the old profile. Keep the same operating system account so the app can find the existing credential store. The stock installation under `~/.hermes` stays separate.
 
 | Platform | Previous data directory | Mercury data directory |

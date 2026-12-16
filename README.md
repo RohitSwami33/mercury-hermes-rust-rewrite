@@ -48,7 +48,7 @@ Download [Mercury v0.4.0](https://github.com/itsflownium/mercury-hermes-rust-rew
 
 On macOS, open `Mercury-macOS.dmg` and drag `Mercury.app` to Applications. You can keep the official `Hermes.app` alongside it. The legacy ZIP preserves the old bundle name for scripts. Avoid extracting that archive over the official app.
 
-In **Settings › About**, you can check for releases, including scheduled prereleases. Automatic checks run at startup and every six hours when enabled. Mercury downloads a package on request, verifies its SHA-256 checksum and opens the Windows installer, macOS disk image or Linux download folder when asked. You finish installation. Read the [upgrade and recovery steps](docs/local-runtime.md#upgrade-an-existing-installation) before switching versions.
+In **Settings › About**, you can check for releases, including scheduled prereleases. Automatic checks run at startup and every six hours when enabled. Mercury downloads a package on request and checks its SHA-256 checksum at download and again before opening the Windows installer, macOS disk image or Linux download folder. You finish installation. Read the [upgrade and recovery steps](docs/local-runtime.md#upgrade-an-existing-installation) before switching versions.
 
 Mercury is an independent Rust desktop and agent engine for [Hermes Agent](https://github.com/NousResearch/hermes-agent). The [Iced](https://iced.rs) desktop runs the profile gateway. A separate bundled host embeds CPython for [Python plugins](#python-plugins).
 
