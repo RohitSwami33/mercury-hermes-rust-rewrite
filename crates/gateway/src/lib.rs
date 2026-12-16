@@ -3655,10 +3655,7 @@ impl Shared {
         Ok(receipt)
     }
 
-    /// `session.cwd.set`: re-root an idle session's file tools at a new
-    /// directory. The live engine (and cached member variants) move first,
-    /// then the persisted settings, so tools never run from a directory the
-    /// saved session does not name. Refresh the `session.info` view after.
+    /// Move an idle session's working directory while preserving project membership.
     async fn set_session_cwd(&self, params: &Value, peer: &Peer) -> RpcResult {
         let raw = required_string(params, "cwd")?;
         let raw = raw.trim();
@@ -3695,59 +3692,10 @@ impl Shared {
                 ));
             }
         }
-        let previous = lock(&session.settings).cwd.clone();
-        {
-            // Lock order matches run_turn: engine, then member engines, then
-            // view. A turn admitted in the gap is refused here, before tools
-            // move, instead of running from the old root.
-            let mut engine = session.engine.lock().await;
-            {
-                let view = lock(&session.view);
-                if view.running {
-                    return Err(RpcError::fenced(
-                        "session_busy",
-                        "Change the working directory after the turn finishes",
-                        &view,
-                    ));
-                }
-            }
-            engine.set_workspace_root(&target).map_err(RpcError::internal)?;
-            let mut members = session.member_engines.lock().await;
-            for variant in members.values_mut() {
-                variant.set_workspace_root(&target).map_err(RpcError::internal)?;
-            }
-        }
-        // The lock order is shared with info(): summary, settings, config, view.
-        let save_result = {
-            let _summary = lock(&session.summary);
-            let mut settings = lock(&session.settings);
-            let _config = lock(&session.config);
-            let mut view = lock(&session.view);
-            let mut saved = settings.clone();
-            saved.cwd = Some(target.clone());
-            saved.cwd_explicit = true;
-            saved.metadata_revision += 1;
-            if let Some(policy) = &mut saved.shell_policy {
-                policy.cwd = target.clone();
-            }
-            let result = saved.save(&session.dir);
-            if result.is_ok() {
-                *settings = saved;
-                view.revision += 1;
-            }
-            result
-        };
-        if let Err(error) = save_result {
-            if let Some(previous) = previous {
-                let mut engine = session.engine.lock().await;
-                let _ = engine.set_workspace_root(&previous);
-                let mut members = session.member_engines.lock().await;
-                for variant in members.values_mut() {
-                    let _ = variant.set_workspace_root(&previous);
-                }
-            }
-            return Err(RpcError::internal(error));
-        }
+        session.change_workspace(&target, true, |_, saved| {
+            saved.save(&session.dir)?;
+            Ok(None)
+        }).await?;
         let info = self.info(&session);
         self.emit(&session, "session.info", info.clone());
         Ok(info)

@@ -60,6 +60,7 @@ pub(super) struct View {
     pub(super) connection: Option<Arc<remote::Connection>>,
     approval: approval_mode::State,
     listing_revision: u64,
+    recovery: Option<listing::recovery::Repair>,
     sid: Option<String>,
     pub detach: Option<CancellationToken>,
     pub ready: bool,
@@ -637,6 +638,8 @@ impl Mercury {
         let detach = CancellationToken::new();
         self.chat.detach = Some(detach.clone());
         self.chat.sid = Some(sid.clone());
+        self.chat.recovery = None;
+        self.chat.tasks.push(self.inspect_workspace().map(listing::workspace));
         self.chat.tasks.push(conn.watch(sid, self.run_id, detach, self.stream_mode.subscribe()));
         self.list_gateway_chats();
     }

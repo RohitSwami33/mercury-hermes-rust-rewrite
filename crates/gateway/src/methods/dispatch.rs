@@ -702,14 +702,7 @@ impl Shared {
                     Ok(json!({"ok":ok,"applied":applied}))
                 }).await
             }
-            "projects.list" => {
-                let (mut projects, mut active) = blocking(move || Ok((library.projects()?, library.selected_project()?))).await?;
-                if let Some(actor) = peer.member {
-                    projects.retain(|project| self.member_views_project(&actor, &project.id));
-                    active = active.filter(|project| projects.iter().any(|shown| shown.id == project.id));
-                }
-                Ok(json!({"projects":projects.iter().map(project).collect::<Vec<_>>(),"active_id":active.map(|p| p.id)}))
-            }
+            "projects.list" => self.projects_list(params, peer).await,
             "projects.get" => {
                 let id = required_string(params, "id")?.to_owned();
                 let found = blocking(move || library.projects()).await?.into_iter().find(|p| p.id == id);

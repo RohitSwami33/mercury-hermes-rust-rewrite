@@ -806,9 +806,50 @@ impl Mercury {
         container(content).padding(4).width(width).style(move |_| panel(p.card, 6.0, Some(p.border))).into()
     }
 
+    pub(super) fn workspace_repair_bar(&self) -> Option<Element<'_, Message>> {
+        use super::chat_view::listing::{recovery::Event, workspace};
+        let state = self.workspace_repair()?;
+        let epoch = state.epoch();
+        let p = palette(self.dark);
+        let remote = self.chat.is_remote();
+        let enabled = self.can_repair(epoch);
+        let title = if remote {
+            tr("Chat folder missing on the selected gateway")
+        } else {
+            tr("Chat folder missing on this computer")
+        };
+        let mut body = column![
+            text(title).size(14).font(medium()),
+            text(&state.missing).size(12).color(p.muted),
+        ].spacing(6);
+        if !state.choices.is_empty() {
+            let mut choices = column![].spacing(2);
+            for (name, path) in &state.choices {
+                choices = choices.push(button(text(format!("{name}  ·  {path}")).size(12))
+                    .style(quiet_button).width(Fill)
+                    .on_press_maybe(enabled.then(|| workspace(Event::Path(epoch, path.clone())))));
+            }
+            body = body.push(container(scrollable(choices)).max_height(96));
+        }
+        let mut path = text_input(tr("Destination folder on the chat’s machine"), &state.path)
+            .size(13).padding(8).style(field_input);
+        if enabled { path = path.on_input(move |value| workspace(Event::Path(epoch, value))); }
+        let mut actions = row![path].spacing(6).align_y(Alignment::Center);
+        if !remote {
+            actions = actions.push(button(text(tr("Browse…")).size(12)).style(outline_button)
+                .on_press_maybe(enabled.then(|| workspace(Event::Browse(epoch)))));
+        }
+        let apply = button(text(tr("Move chat")).size(12)).style(primary_button)
+            .on_press_maybe((enabled && !state.path.trim().is_empty()).then(|| workspace(Event::Move(epoch))));
+        let content = body.push(actions.push(apply));
+        Some(container(content).padding(12).width(Fill)
+            .style(move |_| panel(p.card, 8.0, Some(p.border))).into())
+    }
+
     fn chat(&self) -> Element<'_, Message> {
         let mut content = column![].height(Fill);
         if let Some(banner) = &self.banner { content = content.push(self.banner_view(banner)); }
+        content = content.extend(self.workspace_repair_bar());
         let portal = self.artwork.is_some();
         // The redesign's new chat is the composer alone, centred on the artwork.
         let fresh = self.history.turns.is_empty() && !self.running;

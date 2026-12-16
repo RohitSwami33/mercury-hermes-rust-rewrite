@@ -128,6 +128,8 @@ The gateway uses `Library::branch_session_keyed(source_id, title, count, request
 
 `Library::move_session(id, project)` moves a stored conversation into another project, or out of every project with `None`. Only the catalog's project reference changes: the conversation directory, transcript, attachments, title, creation and activity times and branch lineage stay as they were, so a moved chat keeps its own files and its place in the sidebar. `workspace_for_session(id)` answers the destination project's folder afterwards, so a closed chat runs in that workspace and reads its project instruction files when it is opened again. A bot chat belongs to its roster and is refused, as is a destination the catalog does not have.
 
+For a workspace repair, the gateway holds the chat writer and calls `Library::move_session_workspace_at` with the canonical destination and the observed catalog revision. The library checks both under the catalog lock before saving settings. A settings error discards the proposed project change, including any new project. If the catalog write fails, the caller's undo operation restores the previous settings before releasing the lock. Neither callback may call back into the catalog.
+
 ## Roster transcripts
 
 Creating a named profile reports an occupied name when another profile owns the destination. A storage failure such as denied write access includes the operating system error.

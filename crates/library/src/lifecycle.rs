@@ -387,62 +387,93 @@ impl Library {
     }
 
     /// Like [`Self::move_session_workspace`], but the destination folder must
-    /// still belong to `expected_project_id` when the catalog write happens.
-    /// Member authorization resolves that project before an await; checking
-    /// again under the catalog lock closes the window where the project was
-    /// deleted and recreated (new id) in between and would otherwise inherit
-    /// the old scope's authorization.
+    /// still belong to the project authorized before the move.
     pub fn move_session_workspace_checked(
         &self,
         id: &str,
         cwd: &Path,
         expected_project_id: &str,
     ) -> Result<SessionSummary> {
-        self.move_session_workspace_inner(id, cwd, Some(Some(expected_project_id.to_owned())))
+        self.move_session_workspace_inner(id, cwd, Some(expected_project_id))
     }
 
     fn move_session_workspace_inner(
         &self,
         id: &str,
         cwd: &Path,
-        expected_project_id: Option<Option<String>>,
+        expected_project_id: Option<&str>,
     ) -> Result<SessionSummary> {
         let cwd = fs::canonicalize(cwd).context("The workspace must be an existing folder")?;
-        ensure!(cwd.is_dir(), "The workspace must be an existing folder");
-        self.with_catalog(true, |catalog| {
-            find_session(catalog, id)?;
-            let existing = catalog
-                .projects
-                .iter()
-                .find(|project| project.folder_list().iter().any(|folder| folder.path == cwd))
-                .map(|project| project.id.clone());
-            if let Some(expected) = &expected_project_id {
-                ensure!(
-                    existing.as_deref() == expected.as_deref(),
-                    "The destination project changed; retry the move"
-                );
+        self.with_catalog(true, |catalog| self.assign_workspace(catalog, id, cwd, expected_project_id))
+    }
+
+    /// Commit an already resolved workspace and the caller's settings under one
+    /// catalog lock. The caller holds the conversation writer. `save` must only
+    /// touch that chat's settings and return an undo operation for a database
+    /// failure. Neither callback may re-enter the catalog.
+    pub fn move_session_workspace_at<Undo: FnOnce() -> Result<()>>(
+        &self,
+        id: &str,
+        cwd: &Path,
+        expected_project_id: Option<&str>,
+        revision: Option<i64>,
+        save: impl FnOnce() -> Result<Undo>,
+    ) -> Result<SessionSummary> {
+        self.holding_catalog(|| {
+            ensure!(db::document_revision(&self.root, CATALOG)? == revision,
+                "The project catalog changed. Refresh before moving this chat.");
+            ensure!(fs::canonicalize(cwd)? == cwd, "The workspace changed while moving this chat");
+            let mut undo = None;
+            let result = self.locked_catalog(true, |catalog| {
+                let moved = self.assign_workspace(catalog, id, cwd.to_owned(), expected_project_id)?;
+                undo = Some(save()?);
+                Ok(moved)
+            });
+            if let (Err(error), Some(restore)) = (&result, undo) {
+                restore().with_context(|| format!("Could not restore settings after a catalog failure: {error:#}"))?;
             }
-            let project_id = match existing {
-                Some(project_id) => project_id,
-                None => {
-                    let name = cwd.file_name().unwrap_or(cwd.as_os_str()).to_string_lossy().into_owned();
-                    let project = Project {
-                        id: new_id("project"),
-                        name,
-                        path: cwd.clone(),
-                        archived: false,
-                        folders: vec![ProjectFolder {
-                            path: cwd.clone(), label: None, is_primary: true, added_at: Some(now()),
-                        }],
-                    };
-                    catalog.projects.push(project.clone());
-                    project.id
-                }
-            };
-            let record = find_session_mut(catalog, id)?;
-            record.project_id = Some(project_id);
-            Ok(self.summary(record))
+            result
         })
+    }
+
+    fn assign_workspace(
+        &self,
+        catalog: &mut Catalog,
+        id: &str,
+        cwd: PathBuf,
+        expected_project_id: Option<&str>,
+    ) -> Result<SessionSummary> {
+        ensure!(cwd.is_dir(), "The workspace must be an existing folder");
+        find_session(catalog, id)?;
+        let existing = catalog
+            .projects
+            .iter()
+            .find(|project| project.folder_list().iter().any(|folder| folder.path == cwd))
+            .map(|project| project.id.clone());
+        if let Some(expected) = expected_project_id {
+            ensure!(existing.as_deref() == Some(expected), "The destination project changed. Retry the move.");
+        }
+        let project_id = match existing {
+            Some(project_id) => project_id,
+            None => {
+                let name = cwd.file_name().unwrap_or(cwd.as_os_str()).to_string_lossy().into_owned();
+                let project = Project {
+                    id: new_id("project"),
+                    name,
+                    path: cwd.clone(),
+                    archived: false,
+                    folders: vec![ProjectFolder {
+                        path: cwd, label: None, is_primary: true, added_at: Some(now()),
+                    }],
+                };
+                let id = project.id.clone();
+                catalog.projects.push(project);
+                id
+            }
+        };
+        let record = find_session_mut(catalog, id)?;
+        record.project_id = Some(project_id);
+        Ok(self.summary(record))
     }
 
     /// Rebuild the derived index for every currently visible catalog session.
@@ -809,6 +840,59 @@ mod tests {
         assert_eq!(reopened.workspace_for_session(&chat.id).unwrap(), Some(fs::canonicalize(&folder).unwrap()));
         assert!(library.move_session_workspace("unknown", &folder).is_err());
         assert!(library.move_session_workspace(&chat.id, &temp.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn checked_workspace_writes_fence_stale_changes_and_undo_a_failed_database_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::open(root.path()).unwrap();
+        let chat = library.create_session(None, None).unwrap();
+        let dir = root.path().canonicalize().unwrap().join("dest");
+        fs::create_dir(&dir).unwrap();
+        let revision = library.catalog_revision();
+        let project = library.create_project(&dir, Some("Active"), false).unwrap();
+        let never = || -> Result<fn() -> Result<()>> { panic!("settings must not be touched") };
+        assert!(library.move_session_workspace_at(&chat.id, &dir, None, revision, never).is_err());
+        let revision = library.catalog_revision();
+        assert!(library.move_session_workspace_at(&chat.id, &dir, Some("other"), revision, never).is_err());
+        let noncanonical = dir.join("..").join("dest");
+        assert!(library.move_session_workspace_at(&chat.id, &noncanonical, None, revision, never).is_err());
+        let fail = || -> Result<fn() -> Result<()>> { bail!("settings failure") };
+        let error = library.move_session_workspace_at(&chat.id, &dir, None, revision, fail).unwrap_err();
+        assert!(error.to_string().contains("settings failure"));
+        assert_eq!(library.catalog_revision(), revision);
+        let state = std::cell::Cell::new("old");
+        db::open(library.root()).unwrap().execute_batch(
+            "CREATE TRIGGER refuse_move BEFORE UPDATE ON documents WHEN new.name='catalog'
+             BEGIN SELECT RAISE(ABORT, 'test failure'); END;"
+        ).unwrap();
+        let error = library.move_session_workspace_at(&chat.id, &dir, Some(&project.id), revision, || {
+            state.set("new");
+            Ok(|| {
+                assert_eq!(state.replace("restored"), "new");
+                Ok(())
+            })
+        }).unwrap_err();
+        assert!(format!("{error:#}").contains("test failure"));
+        assert_eq!(state.get(), "restored");
+        assert_eq!(library.session(&chat.id).unwrap().project_id, None);
+    }
+
+    #[test]
+    fn guarded_workspace_write_returns_the_committed_project() {
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::open(root.path()).unwrap();
+        let chat = library.create_session(None, None).unwrap();
+        let path = root.path().canonicalize().unwrap().join("new");
+        fs::create_dir(&path).unwrap();
+        let saved = std::cell::Cell::new(false);
+        let moved = library.move_session_workspace_at(&chat.id, &path, None, library.catalog_revision(), || {
+            saved.set(true);
+            Ok(|| panic!("a committed move must keep its settings"))
+        }).unwrap();
+        assert!(saved.get());
+        assert_eq!(moved.project_id, library.session(&chat.id).unwrap().project_id);
+        assert_eq!(library.workspace_for_session(&chat.id).unwrap().unwrap(), path);
     }
 
     #[test]

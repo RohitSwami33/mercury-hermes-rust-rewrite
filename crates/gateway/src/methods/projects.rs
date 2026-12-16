@@ -275,6 +275,52 @@ fn discovered_rows(
 }
 
 impl Shared {
+    pub(super) async fn projects_list(&self, params: &Value, peer: &Peer) -> RpcResult {
+        let library = self.library.clone();
+        let (revision, mut projects, mut active) = blocking(move || {
+            Ok((library.catalog_revision(), library.projects()?, library.selected_project()?))
+        }).await?;
+        if let Some(actor) = peer.member {
+            projects.retain(|project| self.member_views_project(&actor, &project.id));
+            active = active.filter(|project| projects.iter().any(|shown| shown.id == project.id));
+        }
+        let mut result = json!({
+            "catalog_revision": revision,
+            "projects": projects.iter().map(project).collect::<Vec<_>>(),
+            "active_id": active.map(|p| p.id),
+        });
+        if let Some(id) = optional_string(params, "workspace_session_id")? {
+            result["workspace"] = self.chat_workspace_status(id, peer, &projects).await?;
+        }
+        Ok(result)
+    }
+
+    /// Resolve on the chat's host even if the workspace prevents resume.
+    /// Check the source scope before reading its saved directory.
+    async fn chat_workspace_status(&self, id: &str, peer: &Peer, projects: &[Project]) -> RpcResult {
+        if !peer.local_native && peer.member.is_none() {
+            return Err(crate::teams::denied());
+        }
+        let summary = self.library.session(id).map_err(|_| crate::teams::denied())?;
+        if let Some(actor) = &peer.member {
+            self.authorize_member_session(actor, &summary, &["view_session", "set_session_cwd"])?;
+        }
+        let root = projects.iter().find(|p| Some(&p.id) == summary.project_id.as_ref())
+            .map(Project::primary_path);
+        blocking(move || {
+            let settings = Settings::read(&summary.directory)?;
+            if summary.bot.is_some() || settings.source == "scheduled" {
+                return Ok(Value::Null);
+            }
+            let cwd = if settings.cwd_explicit { settings.cwd } else { root.clone().or(settings.cwd) };
+            let missing = cwd.as_ref().is_some_and(|path| !path.is_dir());
+            Ok(json!({
+                "session_id": summary.id, "project_id": summary.project_id,
+                "root": root, "cwd": cwd, "missing": missing,
+            }))
+        }).await
+    }
+
     pub(super) async fn projects_tree(&self, params: &Value, peer: &Peer) -> RpcResult {
         let preview_limit = params["preview_limit"]
             .as_u64()
