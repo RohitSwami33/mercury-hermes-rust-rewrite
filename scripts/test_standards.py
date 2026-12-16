@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the contributor-facing Cargo boundary rules with real manifests."""
+"""Exercise Cargo, naming and Rust source boundaries on small repositories."""
 import json
 import os
 from pathlib import Path
@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from check_crate_boundaries import check, read_metadata
-from check_semantic_architecture import ROOT, check_naming
+from check_semantic_architecture import ROOT, build_snapshot, check_naming
 
 
 class GlibBackport(unittest.TestCase):
@@ -86,6 +86,67 @@ class Naming(unittest.TestCase):
             source.write_text(literal + "_SUFFIX")
             with self.assertRaisesRegex(ValueError, "expected"):
                 check_repo()
+
+
+class RustLayers(unittest.TestCase):
+    policies = ROOT / "tools/pitlord"
+
+    def test_layer_paths_follow_module_splits(self):
+        for area in json.loads((self.policies / "layers.json").read_text())["areas"]:
+            paths = {ROOT / path for path in area["paths"]}
+            for module in {path.with_suffix("") for path in paths}:
+                sources = {path for path in (module, module.with_suffix(".rs")) if path.exists()}
+                self.assertTrue(sources, f"Stale module in {area['id']}: {module}")
+                self.assertFalse(sources - paths, f"Missing paths in {area['id']}: {sources - paths}")
+
+    def graph(self, repo, regression):
+        modules = {
+            "gateway": {"methods": "", "messaging": "", "auth": "crate::methods::dispatch();",
+                        "bundled": "", "host": "crate::bundled::register();",
+                        "session_loop": "crate::methods::dispatch();", "worker_executions": "crate::messaging::deliver();",
+                        "session_export": "crate::auth::admit();"},
+            "engine": {"plugins": "", "tools": "", "provider": "crate::plugins::load();",
+                       "checkpoint": "crate::tools::execute();"},
+            "desktop": {"ui": "", "remote": "", "session_catalog": "crate::ui::draw();",
+                        "credential_files": "crate::remote::connect();"},
+        }
+        targets = {"methods": "dispatch", "messaging": "deliver", "auth": "admit", "bundled": "register", "plugins": "load",
+                   "tools": "execute", "ui": "draw", "remote": "connect"}
+        repo.mkdir()
+        (repo / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/*"]\nresolver = "2"\n')
+        for crate, files in modules.items():
+            src = repo / "crates" / crate / "src"
+            src.mkdir(parents=True)
+            (src.parent / "Cargo.toml").write_text(f'[package]\nname = "{crate}"\nversion = "0.1.0"\nedition = "2024"\n')
+            (src / "lib.rs").write_text("".join(f"pub mod {name};\n" for name in files))
+            for name, call in files.items():
+                body = call if regression or name == "auth" else ""
+                (src / f"{name}.rs").write_text(f"pub fn {targets.get(name, name)}() {{ {body} }}\n")
+        return build_snapshot(repo, "lexicon", "arcana", Path(os.environ["LEXICON_ADAPTERS"]), time.monotonic() + 60)
+
+    @unittest.skipUnless(os.environ.get("LEXICON_ADAPTERS"), "needs pinned Rust graph tools")
+    def test_new_edges_fail_and_removal_passes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            before = self.graph(root / "before", False)
+            after = self.graph(root / "after", True)
+            common = ["--repo", str(root / "after"), "--arcana", shutil.which("arcana"), "--format", "json"]
+            diff = ["pitlord", "diff", *common, "--policy", str(self.policies / "layers.json")]
+            added = subprocess.run([*diff, "--before-snapshot", before, "--after-snapshot", after],
+                                   capture_output=True, timeout=60)
+            self.assertEqual(added.returncode, 1, added.stderr)
+            report = json.loads(added.stdout)
+            self.assertEqual(report["summary"]["persistent"], 1)
+            rules = json.loads((self.policies / "layers.json").read_text())["rules"]
+            self.assertEqual({item["rule_id"] for item in report["introduced"]}, {rule["id"] for rule in rules})
+            removed = subprocess.run([*diff, "--before-snapshot", after, "--after-snapshot", before],
+                                     capture_output=True, check=True, timeout=60)
+            self.assertEqual(json.loads(removed.stdout)["summary"]["resolved"], len(rules))
+            hard = subprocess.run(["pitlord", "check", *common, "--snapshot", after,
+                                   "--policy", self.policies / "semantic.json"], capture_output=True, timeout=60)
+            self.assertEqual(hard.returncode, 1, hard.stderr)
+            self.assertEqual({d["rule_id"] for d in json.loads(hard.stdout)["diagnostics"]},
+                             {"gateway-core-stays-below-assembly", "session-export-uses-captured-data"})
 
 
 class CrateBoundaries(unittest.TestCase):
@@ -165,6 +226,23 @@ class CrateBoundaries(unittest.TestCase):
         findings = self.findings()
         self.assertIn("Concrete provider reaches an integration or assembly: mercury-cliproxyapi-plugin -> mercury-gateway", findings)
         self.assertIn("Concrete provider reaches an integration or assembly: mercury-cliproxyapi-plugin -> mercury-slack-plugin", findings)
+
+    def test_provider_helpers_cannot_pull_in_another_provider(self):
+        self.package("providers/first", "first", 'protocol = { path = "protocol" }')
+        self.package("providers/first/protocol", "protocol")
+        self.package("providers/second", "second")
+        self.members_written()
+        self.assertEqual(self.findings(), [])
+        self.append("providers/first/protocol", 'peer = { package = "second", path = "../../second", optional = true }')
+        self.assertEqual(self.findings(), [
+            "Concrete provider reaches an integration or assembly: first -> protocol -> second",
+            "Concrete provider reaches an integration or assembly: protocol -> second",
+        ])
+
+    def test_native_speech_stays_independent_of_hosts(self):
+        self.package("native-speech", "mercury-native-speech", 'mercury-gateway = { path = "../gateway" }')
+        self.members_written()
+        self.assertIn("Foundation reaches an integration: mercury-native-speech -> mercury-gateway", self.findings())
 
     def test_skips_test_only_direction_and_checks_python_aliases(self):
         self.append("library", '\n[dev-dependencies]\ntelegram = { package = "mercury-telegram", path = "../telegram" }')

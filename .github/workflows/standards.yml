@@ -78,11 +78,12 @@ jobs:
     name: ${{ github.event_name == 'pull_request' && github.event.label.name != 'run-ci' && 'Idle - ' || '' }}Rust source boundaries
     if: *ci
     runs-on: ubuntu-24.04
-    timeout-minutes: 18
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
           path: mercury
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
@@ -121,6 +122,26 @@ jobs:
         run: |
           PITLORD=pitlord python -B scripts/test_standards.py Naming
           python -B scripts/check_semantic_architecture.py --naming-only
-      - name: Enforce the current Rust graph
+      - name: Enforce Rust boundaries and reject new layer violations
         working-directory: mercury
-        run: python -B scripts/check_semantic_architecture.py --adapters "$GITHUB_WORKSPACE/tool-sources/lexicon-arcana/lexicon/adapters"
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before || 'HEAD^' }}
+        run: |
+          export LEXICON_ADAPTERS="$GITHUB_WORKSPACE/tool-sources/lexicon-arcana/lexicon/adapters"
+          python -B scripts/test_standards.py RustLayers
+          base="$RUNNER_TEMP/mercury-base"
+          mkdir "$base"
+          git archive "$BASE" | tar -x -C "$base"
+          python -B scripts/check_semantic_architecture.py --adapters "$LEXICON_ADAPTERS" --base-repo "$base"
+      - name: Report architecture advisories
+        working-directory: mercury
+        run: |
+          report="$RUNNER_TEMP/architecture.json"
+          pitlord scan --repo . --arcana "$(command -v arcana)" --analyzers architecture --format json > "$report"
+          jq -r '"## Architecture advisories", (.findings | group_by(.detector)[] | "- \(.[0].detector) — \(length)")' "$report" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: architecture-advisories
+          path: ${{ runner.temp }}/architecture.json
+          if-no-files-found: error

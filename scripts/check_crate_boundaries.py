@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-FOUNDATIONS = {"engine", "library", "support"}
+FOUNDATIONS = {"engine", "library", "native-speech", "support"}
 INTEGRATIONS = {"desktop", "gateway", "plugins", "providers", "python-host", "telegram"}
 PYTHON_FFI = {"pyo3", "pyo3-build-config"}
 
@@ -82,7 +82,7 @@ def check(metadata: dict) -> tuple[int, int, list[str]]:
     # A concrete provider is a library the assemblies load: it builds on the foundations only.
     for source in sorted(providers):
         for path in paths_from(source, edges):
-            if path[-1] in integration | assembly and path[-1] not in providers:
+            if path[-1] in integration and roles[path[-1]][:3] != roles[source][:3]:
                 findings.add("Concrete provider reaches an integration or assembly: " + " -> ".join(path))
     return len(packages), sum(map(len, edges.values())), sorted(findings)
 

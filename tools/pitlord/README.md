@@ -50,7 +50,27 @@ python -B scripts/check_semantic_architecture.py --adapters "$LEXICON_ADAPTERS"
 
 In PowerShell use `$env:LEXICON_ADAPTERS` in that invocation. Pass `--lexicon`, `--arcana`, and `--pitlord` to use explicit executable paths.
 
-The wrapper validates policy, initializes or refreshes Rust facts, checks the current synchronized snapshot and graph evidence, and runs Pitlord. The tool stage bound is 120 seconds with a 300-second overall bound, and Pitlord graph requests have a 90-second deadline. Failures are reported by stage. Fix a missing executable, policy error, incomplete graph or timeout before relying on the result. State stays in ignored `.lexicon/` and `.arcana/` directories. The policy runs without a baseline.
+The wrapper validates policy, refreshes Rust facts, checks the synchronized snapshot and graph evidence, and runs Pitlord. The full check also keeps concrete adapters and host assembly out of gateway core and [session export](../../crates/gateway/src/session_export.rs) independent of runtime code. These rules always apply to the entire current graph. State stays in ignored `.lexicon/` and `.arcana/` directories. Each tool has 240 seconds, with 210 seconds for Pitlord graph requests. The overall bound is 420 seconds for one tree or 600 for a comparison.
+
+## Layer regressions
+
+Standards builds a second Rust graph from the PR base, the previous main revision on push, or the first parent on a manual run. `pitlord diff` applies the same [module rules](layers.json) to both graphs. Each new forbidden import or resolved call fails the comparison, even if another disappears. Removing an edge passes. Once the removal lands, adding it back fails. There is no checked-in list of allowed violations.
+
+- Gateway authorization, session lifecycle, workers and messaging stay below server transport and RPC dispatch. Authorization and workers also stay independent of messaging.
+- Engine provider protocols, context preparation and persistence keep execution of tools, plugins and inference outside those modules.
+- Desktop state, local configuration and gateway communication stay independent of presentation. Local configuration stays independent of gateway communication.
+
+Use a separate clean checkout or archive at the intended base revision to run the same comparison locally. Omitting `--base-repo` runs only the full-tree checks.
+
+```sh
+python -B scripts/check_semantic_architecture.py --adapters "$LEXICON_ADAPTERS" --base-repo ../mercury-base
+python -B scripts/test_standards.py RustLayers
+pitlord scan --repo . --analyzers architecture
+```
+
+The workflow publishes the scan as `architecture-advisories`. Use its cycle, coupling, bypass and change-impact evidence to choose the next split. Findings are advisory. Inspect the named calls before changing code because tests and re-exports can appear in the graph.
+
+The [workspace rules](semantic.json) own every Rust file under `crates/`. The layer rules cover selected module paths within those owners. Keep both the Rust file and its submodule directory in the matching area when splitting code. Add a failing example to [the Rust fixture](../../scripts/test_standards.py) for each new direction. Promote a clean boundary to the full check when it must hold everywhere.
 
 When moving authentication test fixtures, move their registered wire literals to the new test path and recount them there.
 Named MCP fixture exceptions cover the legacy environment aliases and the sealed token marker accepted by older profiles.
