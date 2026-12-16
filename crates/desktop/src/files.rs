@@ -27,7 +27,8 @@ use std::{
     time::Duration,
 };
 
-const PREVIEW_BYTES: usize = 512 * 1024;
+const AUTO_PREVIEW_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PREVIEW_BYTES: usize = 16 * 1024 * 1024;
 const IMAGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_IMAGE_PIXELS: u64 = 16_777_216;
 const MAX_DIRECTORY_SCAN: usize = 8192;
@@ -82,7 +83,6 @@ pub struct Preview {
     name: String,
     body: PreviewBody,
     size: u64,
-    truncated: bool,
 }
 #[derive(Debug, Clone)]
 enum PreviewBody {
@@ -735,30 +735,19 @@ impl Files {
             )
         } else if let Some(preview) = &self.preview {
             match &preview.body {
-                PreviewBody::Text(body) => {
-                    let mut source = column![].spacing(0);
-                    if preview.truncated {
-                        source = source.push(
-                            container(text(tr("Showing first 512 KB.")).size(11).style(muted_text))
-                                .padding([6, 12]),
-                        );
-                    }
-                    source = source.push(
-                        scrollable(
-                            text(body)
-                                .size(12)
-                                .font(Font::MONOSPACE)
-                                .wrapping(text_widget::Wrapping::None),
-                        )
-                        .direction(scrollable::Direction::Both {
-                            horizontal: Default::default(),
-                            vertical: Default::default(),
-                        })
-                        .height(Fill)
-                        .width(Fill),
-                    );
-                    source.height(Fill).into()
-                }
+                PreviewBody::Text(body) => scrollable(
+                    text(body)
+                        .size(12)
+                        .font(Font::MONOSPACE)
+                        .wrapping(text_widget::Wrapping::None),
+                )
+                .direction(scrollable::Direction::Both {
+                    horizontal: Default::default(),
+                    vertical: Default::default(),
+                })
+                .height(Fill)
+                .width(Fill)
+                .into(),
                 PreviewBody::Image {
                     handle,
                     width,
@@ -791,7 +780,9 @@ impl Files {
                     column![
                         text(tr("This file is large")).size(15),
                         text(crate::tr_format!(
-                            "{} is {} bytes. Mercury will only show the first 512 KB.", "{} 的大小为 {} 字节，Mercury 仅显示前 512 KB。", "{} 的大小為 {} 位元組，Mercury 僅顯示前 512 KB。",
+                            "{} is {} bytes (over 8 MiB). Previewing the full file may be slow.",
+                            "{} 的大小为 {} 字节（超过 8 MiB），预览完整文件可能较慢。",
+                            "{} 的大小為 {} 位元組（超過 8 MiB），預覽完整檔案可能較慢。",
                             preview.name, preview.size
                         ))
                         .size(12),
@@ -807,9 +798,11 @@ impl Files {
                 .center_y(Fill)
                 .height(Fill)
                 .into(),
-                PreviewBody::Unavailable(reason) => {
-                    empty_state(tr("PREVIEW UNAVAILABLE"), reason.clone(), None)
-                }
+                PreviewBody::Unavailable(reason) => empty_state(
+                    tr("PREVIEW UNAVAILABLE"),
+                    reason.clone(),
+                    Some(Action::OpenFile(path.clone())),
+                ),
             }
         } else {
             empty_state("", tr("Loading preview").into(), None)
@@ -1080,7 +1073,6 @@ fn preview(workspace: &Workspace, relative: &Path, allow_large: bool) -> io::Res
         name,
         body: PreviewBody::Binary,
         size: metadata.len(),
-        truncated: false,
     };
     if image_format.is_some() {
         if metadata.len() > IMAGE_BYTES as u64 {
@@ -1119,27 +1111,60 @@ fn preview(workspace: &Workspace, relative: &Path, allow_large: bool) -> io::Res
         };
         return Ok(result);
     }
-    if metadata.len() > PREVIEW_BYTES as u64 && !allow_large {
-        result.body = PreviewBody::Large;
-        return Ok(result);
-    }
-    file.take((PREVIEW_BYTES + 1).saturating_sub(bytes.len()) as u64)
-        .read_to_end(&mut bytes)?;
-    result.truncated = bytes.len() > PREVIEW_BYTES;
-    bytes.truncate(PREVIEW_BYTES);
-    if !bytes.contains(&0) {
-        result.body = match String::from_utf8(bytes) {
-            Ok(text) => PreviewBody::Text(text),
-            Err(error) if result.truncated && error.utf8_error().error_len().is_none() => {
-                let valid = error.utf8_error().valid_up_to();
-                PreviewBody::Text(
-                    String::from_utf8_lossy(&error.into_bytes()[..valid]).into_owned(),
-                )
-            }
-            Err(_) => PreviewBody::Binary,
-        };
-    }
+    result.body = read_text_preview(
+        file,
+        bytes,
+        &result.name,
+        metadata.len(),
+        allow_large,
+        AUTO_PREVIEW_BYTES,
+        MAX_PREVIEW_BYTES,
+    )?;
     Ok(result)
+}
+
+fn exceeds_text_limit_message(name: &str, size: u64) -> String {
+    crate::tr_format!(
+        "{} is {} bytes, which exceeds the 16 MiB preview limit. Open it in your system editor or terminal to inspect the full file.",
+        "{} 的大小为 {} 字节，超过 16 MiB 预览上限。请在系统编辑器或终端中打开以查看完整文件。",
+        "{} 的大小為 {} 位元組，超過 16 MiB 預覽上限。請在系統編輯器或終端機中開啟以檢視完整檔案。",
+        name, size
+    )
+}
+
+fn read_text_preview(
+    reader: impl Read,
+    mut bytes: Vec<u8>,
+    name: &str,
+    size: u64,
+    allow_large: bool,
+    auto_limit: usize,
+    hard_limit: usize,
+) -> io::Result<PreviewBody> {
+    if size > hard_limit as u64 {
+        return Ok(PreviewBody::Unavailable(exceeds_text_limit_message(name, size)));
+    }
+    if size > auto_limit as u64 && !allow_large {
+        return Ok(PreviewBody::Large);
+    }
+    let limit = if allow_large { hard_limit } else { auto_limit };
+    reader
+        .take((limit + 1).saturating_sub(bytes.len()) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Ok(if allow_large {
+            PreviewBody::Unavailable(exceeds_text_limit_message(name, bytes.len() as u64))
+        } else {
+            PreviewBody::Large
+        });
+    }
+    if bytes.contains(&0) {
+        return Ok(PreviewBody::Binary);
+    }
+    Ok(match String::from_utf8(bytes) {
+        Ok(text) => PreviewBody::Text(text),
+        Err(_) => PreviewBody::Binary,
+    })
 }
 
 #[cfg(test)]
@@ -1312,28 +1337,102 @@ mod tests {
         let tree = Tree::new();
         tree.write("text.txt", "native β preview".as_bytes());
         tree.write("binary.bin", &[0, 1, 2]);
-        tree.write("large.txt", &vec![b'x'; PREVIEW_BYTES + 50]);
+        tree.write("invalid.txt", &[0xff, 0xfe, b'a']);
+
+        // 1. Over 512 KiB with a multibyte character crossing the old 512 KiB boundary and a unique final line.
+        let mut mid = vec![b'a'; 512 * 1024 - 1];
+        mid.extend_from_slice("€".as_bytes());
+        mid.extend_from_slice(b"\nEND-512K-LINE\n");
+        tree.write("mid.txt", &mid);
+
+        const EIGHT_MIB: usize = 8_388_608;
+        const SIXTEEN_MIB: usize = 16_777_216;
+
+        // 2. Exact 8 MiB automatic threshold (8,388,608 bytes) opens automatically with its final line.
+        let tail_8m = b"\nEND-8M-EXACT\n";
+        let mut exact_8m = vec![b'b'; EIGHT_MIB - tail_8m.len()];
+        exact_8m.extend_from_slice(tail_8m);
+        tree.write("exact-8m.txt", &exact_8m);
+
+        // 3. One byte over 8 MiB (8,388,609 bytes) requires consent, then shows the complete file.
+        let tail_large = b"\nEND-LARGE-LINE\n";
+        let mut large_buf = vec![b'x'; EIGHT_MIB + 1 - tail_large.len()];
+        large_buf.extend_from_slice(tail_large);
+        tree.write("large.txt", &large_buf);
+
+        // 4. Exact 16 MiB hard limit (16,777,216 bytes) shows the complete file with consent; 16,777,217 bytes returns Unavailable.
+        let tail_16m = b"\nEND-16M-EXACT\n";
+        let mut exact_16m = vec![b'y'; SIXTEEN_MIB - tail_16m.len()];
+        exact_16m.extend_from_slice(tail_16m);
+        tree.write("exact-16m.txt", &exact_16m);
+
+        let too_large = vec![b'z'; SIXTEEN_MIB + 1];
+        tree.write("huge.txt", &too_large);
+
         let workspace = tree.workspace();
         assert!(
             matches!(preview(&workspace, Path::new("text.txt"), false).unwrap().body, PreviewBody::Text(ref text) if text == "native β preview")
         );
         assert!(matches!(
-            preview(&workspace, Path::new("binary.bin"), false)
-                .unwrap()
-                .body,
+            preview(&workspace, Path::new("binary.bin"), false).unwrap().body,
             PreviewBody::Binary
         ));
+        assert!(matches!(
+            preview(&workspace, Path::new("invalid.txt"), false).unwrap().body,
+            PreviewBody::Binary
+        ));
+        assert!(matches!(
+            preview(&workspace, Path::new("mid.txt"), false).unwrap().body,
+            PreviewBody::Text(ref text) if text.contains('€') && text.ends_with("END-512K-LINE\n")
+        ));
+        assert!(matches!(
+            preview(&workspace, Path::new("exact-8m.txt"), false).unwrap().body,
+            PreviewBody::Text(ref text) if text.len() == EIGHT_MIB && text.ends_with("END-8M-EXACT\n")
+        ));
+
         let mut files = Files::new();
         let pending = preview(&workspace, Path::new("large.txt"), false).unwrap();
         assert!(matches!(pending.body, PreviewBody::Large));
         files.preview_path = Some("large.txt".into());
         files.preview = Some(Arc::new(pending));
         let labels = crate::interaction_tests::element_texts(files.preview_view().unwrap().map(crate::Message::Files));
-        assert!(labels.contains(&format!("large.txt is {} bytes. Mercury will only show the first 512 KB.", PREVIEW_BYTES + 50)));
+        assert!(labels.contains(&format!("large.txt is {} bytes (over 8 MiB). Previewing the full file may be slow.", EIGHT_MIB + 1)));
         assert!(labels.iter().any(|label| label == "Preview anyway"));
         let large = preview(&workspace, Path::new("large.txt"), true).unwrap();
-        assert!(large.truncated);
-        assert!(matches!(large.body, PreviewBody::Text(ref text) if text.len() == PREVIEW_BYTES));
+        assert!(matches!(
+            large.body,
+            PreviewBody::Text(ref text) if text.len() == EIGHT_MIB + 1 && text.ends_with("END-LARGE-LINE\n")
+        ));
+
+        let full_16m = preview(&workspace, Path::new("exact-16m.txt"), true).unwrap();
+        assert!(matches!(
+            full_16m.body,
+            PreviewBody::Text(ref text) if text.len() == SIXTEEN_MIB && text.ends_with("END-16M-EXACT\n")
+        ));
+
+        let huge = preview(&workspace, Path::new("huge.txt"), true).unwrap();
+        assert!(matches!(
+            huge.body,
+            PreviewBody::Unavailable(ref reason) if reason.contains("16 MiB") && reason.contains("system editor")
+        ));
+
+        // 5. Files growing past the automatic or hard limit during read are caught cleanly, while exact hard limit succeeds.
+        assert!(matches!(
+            read_text_preview(Cursor::new(b"12345"), Vec::new(), "grow.txt", 4, false, 4, 8).unwrap(),
+            PreviewBody::Large
+        ));
+        assert!(matches!(
+            read_text_preview(Cursor::new(b"123456789"), Vec::new(), "grow.txt", 8, true, 4, 8).unwrap(),
+            PreviewBody::Unavailable(ref reason) if reason.contains("16 MiB")
+        ));
+        assert!(matches!(
+            read_text_preview(Cursor::new(b"12345678"), Vec::new(), "exact.txt", 8, true, 4, 8).unwrap(),
+            PreviewBody::Text(ref text) if text == "12345678"
+        ));
+
+        // 6. Paths outside the workspace are rejected.
+        assert!(preview(&workspace, Path::new("../outside.txt"), false).is_err());
+
         let png = image::RgbaImage::from_pixel(2, 3, image::Rgba([30, 60, 90, 255]));
         png.save(tree.path.join("image.png")).unwrap();
         assert!(matches!(
