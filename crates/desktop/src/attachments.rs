@@ -566,9 +566,15 @@ mod tests {
             app.advance_draft_epoch();
             assert!(!app.draft_files.picking(&chat.id, epoch));
             let _ = app.attachment_action(Action::Choose);
-            let stale = app.attachment_action(Action::Selected(chat.id.clone(), epoch, draft, Ok(Some(path.clone()))));
-            assert!(iced_runtime::task::into_stream(stale).is_none());
-            assert!(app.draft_files.picking(&chat.id, epoch), "the new picker stays open");
+            for (owner, run, generation) in [
+                (chat.id.clone(), epoch, draft),
+                (chat.id.clone(), epoch.wrapping_add(1), app.draft_epoch),
+                ("another-chat".into(), epoch, app.draft_epoch),
+            ] {
+                let stale = app.attachment_action(Action::Selected(owner, run, generation, Ok(Some(path.clone()))));
+                assert!(iced_runtime::task::into_stream(stale).is_none());
+                assert!(app.draft_files.picking(&chat.id, epoch), "the new picker stays open");
+            }
             let file = Attachment::capture(&chat.directory, &path).unwrap();
             let _ = app.attachment_action(Action::Captured(chat.id.clone(), epoch, draft, Ok(file)));
             assert_eq!(app.draft_files.pending, 0, "the old capture cannot count against the new draft");
