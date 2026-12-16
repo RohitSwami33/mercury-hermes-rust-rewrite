@@ -118,6 +118,36 @@ async fn session_control_reads_idle_and_drives_the_live_loop_state() {
 }
 
 #[tokio::test]
+async fn goal_control_words_win_over_trailing_text_and_refuse_bad_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    let local = peer(true);
+    let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &local).await;
+    let sid = call("session.create", json!({"title":"Chat"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+    call("session.resume", json!({"session_id":sid})).await.unwrap();
+
+    // `status please` reports the goal and says what it ignored; it does not
+    // set an objective.
+    let status = call("slash.exec", json!({"session_id":sid,"command":"/goal status please"})).await.unwrap();
+    let output = status["result"]["output"].as_str().unwrap();
+    assert!(output.contains("No loop or goal is set"), "{output}");
+    assert!(output.contains("ignored 'please'"), "{output}");
+
+    // A signed count is a count: out-of-range ones are refused, never read
+    // as a bare resume or as goal text.
+    for invalid in ["/goal continue 0", "/goal continue -1", "/goal resume +5000"] {
+        let refused = call("slash.exec", json!({"session_id":sid,"command":invalid})).await.unwrap_err();
+        assert_eq!(refused.code, -32602, "{invalid}");
+    }
+
+    // A bare continuation needs a goal to act on.
+    let missing = call("slash.exec", json!({"session_id":sid,"command":"/goal continue"})).await.unwrap_err();
+    assert_eq!(missing.data["reason"], "goal_inactive");
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn subagent_tail_pages_the_persisted_child_transcript() {
     use mercury_engine::subagents::Progress;
 
