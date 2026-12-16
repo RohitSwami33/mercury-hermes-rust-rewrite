@@ -413,7 +413,7 @@ fn imported_lineage_retains_original_timestamp_and_cwd_then_adds_native_continua
         .unwrap();
     assert_eq!(
         policy::requested(&continuation.value, &continuation.base_dir, None).unwrap(),
-        std::fs::canonicalize(native_cwd).unwrap().join("./new.md")
+        policy::unprefixed(std::fs::canonicalize(native_cwd).unwrap()).join("./new.md")
     );
 }
 

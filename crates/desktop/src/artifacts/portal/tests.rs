@@ -260,7 +260,7 @@ fn a_sensitive_file_is_neither_opened_decoded_nor_downloaded_but_an_ordinary_one
         _ => panic!("a sensitive file must not be opened"),
     }
     match update(&mut library, Msg::OpenItem(allowed.id.clone())).1 {
-        Some(Effect::OpenFile(path)) => assert_eq!(path, ordinary.canonicalize().unwrap()),
+        Some(Effect::OpenFile(path)) => assert_eq!(path.canonicalize().unwrap(), ordinary.canonicalize().unwrap()),
         _ => panic!("an ordinary file opens"),
     }
     assert_eq!(image_bytes(&item(Kind::Image, secret.to_str().unwrap())).unwrap_err(), blocked);

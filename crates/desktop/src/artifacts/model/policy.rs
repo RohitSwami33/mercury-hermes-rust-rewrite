@@ -157,6 +157,15 @@ pub(super) fn plain(text: &str) -> Cow<'_, str> {
     }
 }
 
+/// A resolved path without the `\\?\` prefix (see [`plain`]). The app's chat folders arrive
+/// resolved, and only the model's own text should be able to make a path a device path.
+pub(super) fn unprefixed(path: PathBuf) -> PathBuf {
+    match path.to_str() {
+        Some(text) => PathBuf::from(plain(text).as_ref()),
+        None => path,
+    }
+}
+
 fn drive(text: &str) -> bool {
     let bytes = text.as_bytes();
     bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'/' | b'\\')
@@ -227,7 +236,7 @@ pub(super) fn requested(value: &str, base_dir: &Path, home: Option<&Path>) -> Re
     } else if !cfg!(windows) && drive(value) {
         return Err(tr("This artifact belongs to a Windows filesystem").to_owned());
     } else {
-        base_dir.join(value)
+        unprefixed(base_dir.to_owned()).join(value)
     };
     syntax(&path.to_string_lossy()).map_err(|reason| tr(reason).to_owned())?;
     Ok(path)
@@ -254,11 +263,7 @@ pub(super) fn check(value: &str, base_dir: &Path, homes: &Homes) -> Result<PathB
     let path = requested(value, base_dir, homes.users.first().map(PathBuf::as_path))?;
     let refused = homes.refused().map_err(unchecked)?;
     refuse(&lexical(&path), &refused)?;
-    let real = fs::canonicalize(&path).map_err(|_| tr("The file does not exist. It may have been deleted or moved, or it lives on another machine.").to_owned())?;
-    let real = match real.to_str() {
-        Some(text) => PathBuf::from(plain(text).as_ref()),
-        None => real,
-    };
+    let real = unprefixed(fs::canonicalize(&path).map_err(|_| tr("The file does not exist. It may have been deleted or moved, or it lives on another machine.").to_owned())?);
     syntax(&real.to_string_lossy()).map_err(|reason| tr(reason).to_owned())?;
     let metadata = fs::metadata(&real).map_err(|error| error.to_string())?;
     if metadata.is_dir() {

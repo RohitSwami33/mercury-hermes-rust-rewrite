@@ -11,7 +11,8 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        // Resolved, and plain on Windows, as `check` returns a path.
+        let root = unprefixed(dir.path().canonicalize().unwrap());
         for folder in ["home", "stock", "native/sessions/chat/workspace"] {
             fs::create_dir_all(root.join(folder)).unwrap();
         }
@@ -206,6 +207,16 @@ fn a_resolved_windows_path_loses_its_prefix_but_a_share_stays_a_share() {
     assert!(syntax(&plain(r"\\?\UNC\server\share\x")).is_err());
     assert!(syntax(&plain(r"\\?\C:\Users\me\x.png")).is_ok());
     assert_eq!(key(Path::new(r"\\?\C:\Users\Me\.SSH\")), "c:/users/me/.ssh");
+}
+
+#[test]
+fn a_relative_file_under_a_resolved_windows_chat_folder_is_not_a_device_path() {
+    let resolved = Path::new(r"\\?\C:\Users\me\work");
+    assert_eq!(requested("./out/report.md", resolved, None).unwrap(), Path::new(r"C:\Users\me\work").join("./out/report.md"));
+    // The model's own text still cannot name a device or a share, and a chat folder on a share stays one.
+    assert_eq!(requested(r"\\?\C:\Users\me\secret.txt", resolved, None).unwrap_err(), "Windows device paths are not allowed.");
+    assert_eq!(requested(r"\\server\share\x", resolved, None).unwrap_err(), "Network paths are not allowed.");
+    assert_eq!(requested("./x", Path::new(r"\\?\UNC\server\share\work"), None).unwrap_err(), "Network paths are not allowed.");
 }
 
 #[cfg(not(windows))]
