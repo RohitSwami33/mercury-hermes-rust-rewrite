@@ -27,9 +27,12 @@ fn a_draft_typed_while_a_remote_chat_connects_survives_its_first_snapshot() {
         std::fs::create_dir_all(&chat.directory).unwrap();
         std::fs::write(chat.directory.join("draft.txt"), "saved draft").unwrap();
         app.composer = text_editor::Content::with_text("typed while connecting");
+        let (epoch, draft) = (app.run_id, app.draft_epoch);
         let _ = app.gateway_update(snapshot());
         assert_eq!(app.composer.text().trim(), "typed while connecting");
         assert_eq!(std::fs::read_to_string(chat.directory.join("draft.txt")).unwrap(), "typed while connecting");
+        let _ = app.update_inner(Message::PasteIntoComposer(epoch, draft, Some("!".into())));
+        assert!(app.composer.text().contains('!'), "the typed draft still owns its clipboard read");
         app.composer = text_editor::Content::with_text("a later edit");
         let _ = app.gateway_update(snapshot());
         assert_eq!(app.composer.text().trim(), "a later edit", "later snapshots leave the editor alone");
@@ -335,6 +338,25 @@ fn a_clipboard_read_started_before_the_saved_draft_loads_lands_nowhere() {
         assert!(iced_runtime::task::into_stream(out).is_none(), "the old image starts no capture");
         assert!(!path.exists(), "and its copy is removed");
         assert_eq!(app.draft_files.pending, 0);
+    });
+}
+
+#[test]
+fn refreshing_the_same_remote_chat_releases_old_attachment_work() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let chat = offline_remote_chat(&mut app);
+        let _ = app.gateway_update(snapshot());
+        app.composer = text_editor::Content::with_text("keep this text");
+        let (epoch, draft) = (app.run_id, app.draft_epoch);
+        let _ = app.attachment_action(attachments::Action::Drop(chat.directory.join("old.txt")));
+        assert_eq!(app.draft_files.pending, 1);
+        let _ = app.refresh_gateway_chat();
+        assert_ne!(app.run_id, epoch);
+        assert_eq!(app.draft_files.pending, 0);
+        assert_eq!(app.composer.text(), "keep this text");
+        let _ = app.update_inner(Message::PasteIntoComposer(epoch, draft, Some("late".into())));
+        assert_eq!(app.composer.text(), "keep this text");
     });
 }
 

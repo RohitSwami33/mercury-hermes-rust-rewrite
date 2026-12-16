@@ -906,7 +906,12 @@ impl Mercury {
     }
     /// Ends the composer draft. A clipboard read or capture started for it checks this before it
     /// lands, so a delayed result cannot join the next draft of the same chat.
-    fn advance_draft_epoch(&mut self) { self.draft_epoch = self.draft_epoch.wrapping_add(1); }
+    fn advance_draft_epoch(&mut self) {
+        self.draft_epoch = self.draft_epoch.wrapping_add(1);
+        // Discarded callbacks cannot release their slots in the next draft.
+        self.draft_files.pending = 0;
+        self.draft_files.picking = None;
+    }
     fn rebuild_markdown(&mut self) {
         self.rendered = self.history.turns.iter().map(|turn| turn.entries.iter().map(|entry| match entry {
             Entry::Assistant { text, .. } => Some(markdown::Content::parse(text)), _ => None,

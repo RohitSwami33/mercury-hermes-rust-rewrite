@@ -13,7 +13,7 @@ use tempfile::NamedTempFile;
 #[derive(Clone)]
 pub(super) enum Action {
     Choose,
-    Selected(String, u64, Result<Option<PathBuf>, String>),
+    Selected(String, u64, u64, Result<Option<PathBuf>, String>),
     Drop(PathBuf),
     /// A clipboard image: `Drop` plus removing the temporary copy the paste wrote.
     Pasted(PathBuf),
@@ -140,6 +140,7 @@ impl super::Mercury {
                 // One picker at a time: a second would replace the marker that holds archiving.
                 if self.draft_files.picking(&id, epoch) { return Task::none(); }
                 self.draft_files.picking = Some((id.clone(), epoch));
+                let draft = self.draft_epoch;
                 return Task::perform(
                     async {
                         tokio::task::spawn_blocking(choose)
@@ -147,11 +148,11 @@ impl super::Mercury {
                             .map_err(|e| e.to_string())
                             .and_then(|r| r)
                     },
-                    move |result| Message::Attachment(Action::Selected(id.clone(), epoch, result)),
+                    move |result| Message::Attachment(Action::Selected(id.clone(), epoch, draft, result)),
                 );
             }
-            Action::Selected(owner, original_epoch, result) => {
-                if owner != id || original_epoch != epoch {
+            Action::Selected(owner, original_epoch, original_draft, result) => {
+                if owner != id || original_epoch != epoch || original_draft != self.draft_epoch {
                     return Task::none();
                 }
                 self.draft_files.picking = None;
@@ -395,7 +396,7 @@ mod tests {
             assert_eq!(app.current.as_ref().unwrap().id, chat.id);
             assert!(!app.library.as_ref().unwrap().session(&chat.id).unwrap().archived);
 
-            let capture = app.attachment_action(Action::Selected(chat.id.clone(), epoch, Ok(Some(path.clone()))));
+            let capture = app.attachment_action(Action::Selected(chat.id.clone(), epoch, app.draft_epoch, Ok(Some(path.clone()))));
             assert!(iced_runtime::task::into_stream(capture).is_some(), "the first choice is captured without picking again");
             let file = Attachment::capture(&chat.directory, &path).unwrap();
             let _ = app.attachment_action(Action::Captured(chat.id.clone(), epoch, app.draft_epoch, Ok(file.clone())));
@@ -420,7 +421,7 @@ mod tests {
             let archive = app.update_inner(Message::ArchiveSession(chat.id.clone(), true));
             assert!(iced_runtime::task::into_stream(archive).is_none(), "the open picker still holds archiving");
 
-            let capture = app.attachment_action(Action::Selected(chat.id.clone(), epoch, Ok(Some(path.clone()))));
+            let capture = app.attachment_action(Action::Selected(chat.id.clone(), epoch, app.draft_epoch, Ok(Some(path.clone()))));
             assert!(iced_runtime::task::into_stream(capture).is_some(), "the one picker's choice is captured");
             let file = Attachment::capture(&chat.directory, &path).unwrap();
             let _ = app.attachment_action(Action::Captured(chat.id.clone(), epoch, app.draft_epoch, Ok(file.clone())));
@@ -435,7 +436,7 @@ mod tests {
             let chat = open_chat(&mut app, "Picker cancelled");
             let epoch = app.run_id;
             let _ = app.attachment_action(Action::Choose);
-            let _ = app.attachment_action(Action::Selected(chat.id.clone(), epoch, Ok(None)));
+            let _ = app.attachment_action(Action::Selected(chat.id.clone(), epoch, app.draft_epoch, Ok(None)));
             let archive = app.update_inner(Message::ArchiveSession(chat.id.clone(), true));
             assert!(iced_runtime::task::into_stream(archive).is_some());
         });
@@ -452,7 +453,7 @@ mod tests {
             fs::write(&path, "The picker finished after Archive").unwrap();
             let archive = app.update_inner(Message::ArchiveSession(chat.id.clone(), true));
             assert!(iced_runtime::task::into_stream(archive).is_some());
-            for action in [Action::Choose, Action::Drop(path.clone()), Action::Selected(chat.id.clone(), epoch, Ok(Some(path.clone())))] {
+            for action in [Action::Choose, Action::Drop(path.clone()), Action::Selected(chat.id.clone(), epoch, app.draft_epoch, Ok(Some(path.clone())))] {
                 let capture = app.attachment_action(action);
                 assert!(iced_runtime::task::into_stream(capture).is_none());
                 assert_eq!(app.draft_files.pending, 0);
@@ -560,9 +561,14 @@ mod tests {
             assert!(iced_runtime::task::into_stream(capture).is_some());
             assert_eq!(app.draft_files.pending, 1);
 
-            // The draft is replaced while the capture runs: its count goes with it.
-            app.draft_files = DraftFiles::default();
+            let _ = app.attachment_action(Action::Choose);
+            assert!(app.draft_files.picking(&chat.id, epoch));
             app.advance_draft_epoch();
+            assert!(!app.draft_files.picking(&chat.id, epoch));
+            let _ = app.attachment_action(Action::Choose);
+            let stale = app.attachment_action(Action::Selected(chat.id.clone(), epoch, draft, Ok(Some(path.clone()))));
+            assert!(iced_runtime::task::into_stream(stale).is_none());
+            assert!(app.draft_files.picking(&chat.id, epoch), "the new picker stays open");
             let file = Attachment::capture(&chat.directory, &path).unwrap();
             let _ = app.attachment_action(Action::Captured(chat.id.clone(), epoch, draft, Ok(file)));
             assert_eq!(app.draft_files.pending, 0, "the old capture cannot count against the new draft");

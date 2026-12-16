@@ -553,6 +553,33 @@ fn ordinary_composer_commands_still_send_and_clear_their_own_attachments() {
 }
 
 #[test]
+fn a_capture_started_during_submission_releases_its_count_when_the_send_lands() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let chat = draft_chat(&mut app, false);
+        app.composer = text_editor::Content::with_text("send this");
+        let (epoch, draft) = (app.run_id, app.draft_epoch);
+        let _ = app.update(Message::Send);
+        let id = app.chat.pending.as_ref().unwrap().id.clone();
+        let source = tempfile::tempdir().unwrap();
+        let path = source.path().join("paste.png");
+        std::fs::write(&path, b"png").unwrap();
+        let task = app.update_inner(Message::PastedImage(epoch, draft, false, Ok(Some(path))));
+        assert!(iced_runtime::task::into_stream(task).is_some());
+        assert_eq!(app.draft_files.pending, 1);
+        let _ = app.gateway_update(remote::Update::Submitted(id, Ok(json!({}))));
+        assert_eq!(app.draft_files.pending, 0, "the sent draft cannot block future sends");
+
+        // The next draft can have its own capture by the time the old callback arrives.
+        let _ = app.attachment_action(attachments::Action::Drop(source.path().join("new.txt")));
+        let _ = app.attachment_action(attachments::Action::Captured(
+            chat.id, epoch, draft, Err("stale capture".into()),
+        ));
+        assert_eq!(app.draft_files.pending, 1, "keep the new draft's capture");
+    });
+}
+
+#[test]
 fn a_clipboard_read_from_an_ended_draft_lands_nowhere() {
     crate::interaction_tests::isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();

@@ -308,6 +308,8 @@ impl Mercury {
             detach.cancel();
         }
         self.run_id = self.run_id.wrapping_add(1);
+        // Old-run picker and capture callbacks will now be discarded.
+        self.advance_draft_epoch();
         self.chat.mark_unready();
         self.chat.held.applying = false;
         let detach = CancellationToken::new();
@@ -1201,18 +1203,17 @@ impl Mercury {
                 }
                 let mut keep_typed = false;
                 if !self.chat.draft_loaded && matches!(self.chat.connection.as_ref().map(|c| &c.route), Some(remote::Route::Remote { .. })) {
-                    // The saved draft replaces what the composer held, so a clipboard read
-                    // started for the old one must not land in it.
-                    self.advance_draft_epoch();
                     // Text typed while the chat was connecting is newer than the saved draft, and
                     // autosave skipped it, so it stays and is saved now.
                     let typed = !self.composer.text().trim().is_empty();
                     if let Some(current) = &self.current && !typed {
                         let draft = std::fs::read_to_string(current.directory.join("draft.txt")).unwrap_or_default();
                         self.composer = text_editor::Content::with_text(&draft);
+                        self.advance_draft_epoch();
                     }
                     if let Some(current) = &self.current {
-                        self.draft_files = attachments::DraftFiles::load(&current.directory).unwrap_or_default();
+                        // Keep in-flight work if we kept the user's new text.
+                        self.draft_files.files = attachments::DraftFiles::load(&current.directory).unwrap_or_default().files;
                     }
                     self.chat.draft_loaded = true;
                     keep_typed = typed;
