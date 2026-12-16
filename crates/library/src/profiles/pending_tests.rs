@@ -130,6 +130,21 @@ fn live_profiles_can_apply_queued_changes() {
 }
 
 #[test]
+fn a_nested_soul_edit_locks_both_registries_until_the_write_finishes() {
+    let (_temp, registry, parent) = window();
+    parent.create_bot("Worker", "", "", "").unwrap();
+    let locks = parent.lock_soul("worker").unwrap();
+    for root in [registry.root(), parent.root()] {
+        let file = fs::OpenOptions::new().read(true).write(true).open(root.join("profiles.lock")).unwrap();
+        let busy = fs2::FileExt::try_lock_exclusive(&file).unwrap_err();
+        assert_eq!(busy.raw_os_error(), fs2::lock_contended_error().raw_os_error());
+    }
+    drop(locks);
+    parent.set_profile_soul("worker", "saved", None).unwrap();
+    assert_eq!(parent.bot_soul("worker").unwrap(), "saved");
+}
+
+#[test]
 fn a_registry_change_cannot_interleave_with_a_local_edit() {
     let (_temp, registry, profile) = window();
     let lock = fs::OpenOptions::new()

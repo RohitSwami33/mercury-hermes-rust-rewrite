@@ -207,8 +207,6 @@ impl Library {
     /// Open a bot home for a session. Older bots can predate profile IDs.
     /// The ID binds writes to a home. Only a matching ownership marker permits deletion.
     pub fn bot_session_profile(&self, name: &str) -> Result<PathBuf> {
-        use mercury_engine::profile_home::{ProfileTarget, is_named_home};
-        let _parent = is_named_home(self.root()).then(|| self.lock_for_write()).transpose()?;
         let _profiles = self.lock_profiles()?;
         let _bots = self.lock_roster()?;
         let roster = self.read_roster()?;
@@ -319,6 +317,7 @@ impl Library {
     }
 
     pub fn update_bot(&self, name: &str, display_name: &str, description: &str, emoji: &str) -> Result<Bot> {
+        let _profiles = self.lock_profiles()?;
         let _lock = self.lock_roster()?;
         let mut roster = self.read_roster()?;
         ensure!(!roster.profile_deletions.contains_key(name), "Retry deleting this bot before changing it");
@@ -336,7 +335,9 @@ impl Library {
     pub fn set_bot_soul(&self, name: &str, text: &str) -> Result<()> {
         let _profiles_lock = self.lock_profiles()?;
         let _roster_lock = self.lock_roster()?;
-        let (profile, _) = self.checked_bot_profile(&self.read_roster()?, name)?
+        let roster = self.read_roster()?;
+        ensure!(!roster.profile_deletions.contains_key(name), "Retry deleting this bot before changing it");
+        let (profile, _) = self.checked_bot_profile(&roster, name)?
             .context("The bot profile is unavailable")?;
         let mut file = NamedTempFile::new_in(&profile)?; file.write_all(text.as_bytes())?; file.persist(profile.join("SOUL.md"))?;
         Ok(())
@@ -547,17 +548,75 @@ mod tests {
         }
         registry.rename_profile("team", "office").unwrap();
         assert!(runtime.lock_for_write().is_err());
+        assert!(Library::open(&home).is_err());
         assert!(!path.exists());
         registry.create_profile("team").unwrap();
         assert!(runtime.lock_for_write().is_err());
+        assert!(Library::open(&home).is_err());
         assert!(worker.lock_for_write().is_err());
+        assert!(worker.set_profile_soul("default", "late", worker.identity()).is_err());
         assert!(!path.join("profiles.lock").exists());
         assert!(!home.exists());
         let replacement = Library::open(path).unwrap();
         replacement.create_bot("Worker", "", "", "").unwrap();
+        assert!(team.update_bot("worker", "Stale", "", "").is_err());
+        assert!(team.set_bot_soul("worker", "late").is_err());
+        assert!(team.set_profile_soul("worker", "late", None).is_err());
+        assert!(worker.profile_soul_snapshot("default").is_err());
+        assert_eq!(replacement.bots().unwrap()[0].display_name, "Worker");
+        assert_ne!(replacement.bot_soul("worker").unwrap(), "late");
         assert!(runtime.lock_for_write().is_err());
         assert!(worker.lock_for_write().is_err());
         assert!(!home.join("plugin-data").exists());
+    }
+
+    #[test]
+    fn restoring_the_parent_archive_invalidates_old_bot_writers() {
+        use mercury_engine::profile_home::{IDENTITY_FILE, ProfileTarget};
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Library::open(dir.path()).unwrap();
+        let team = Library::open(registry.create_profile("team").unwrap().path).unwrap();
+        team.create_bot("Worker", "", "", "").unwrap();
+        let home = team.bot_session_profile("worker").unwrap();
+        let worker = Library::open(&home).unwrap();
+        let runtime = mercury_engine::plugins::PluginRuntime::new(home.clone(), None);
+        let profiles = team.root().join("profiles");
+        fs::create_dir(profiles.join("legacy")).unwrap();
+        fs::write(profiles.join("notes"), "keep").unwrap();
+        let archive = dir.path().join("team.tar.gz");
+        registry.export_profile("team", &archive).unwrap();
+        registry.rename_profile("team", "office").unwrap();
+        registry.import_profile(&archive).unwrap();
+        assert!(runtime.lock_for_write().is_err());
+        assert!(worker.lock_for_write().is_err());
+        let restored = Library::open(team.root()).unwrap();
+        assert!(!profiles.join("legacy").join(IDENTITY_FILE).exists());
+        assert_eq!(fs::read_to_string(profiles.join("notes")).unwrap(), "keep");
+        let fresh = Library::open(restored.bot_session_profile("worker").unwrap()).unwrap();
+        assert_ne!(worker.identity(), fresh.identity());
+        fresh.lock_for_write().unwrap();
+        fresh.set_profile_soul("default", "restored", fresh.identity()).unwrap();
+        assert_eq!(restored.bot_soul("worker").unwrap(), "restored");
+    }
+
+    #[test]
+    fn interrupted_bot_deletion_refuses_writers_before_the_directory_moves() {
+        use mercury_engine::profile_home::ProfileTarget;
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let bot = library.create_bot("Worker", "", "", "").unwrap();
+        let home = library.bot_session_profile(&bot.name).unwrap();
+        let worker = Library::open(&home).unwrap();
+        let runtime = mercury_engine::plugins::PluginRuntime::new(home, None);
+        let mut roster = library.read_roster().unwrap();
+        roster.profile_deletions.insert(bot.name.clone(), roster.profile_owners[&bot.name].clone());
+        atomic_json(&library.roster_path(), &roster).unwrap();
+        assert!(runtime.lock_for_write().is_err());
+        assert!(worker.lock_for_write().is_err());
+        assert!(Library::open(worker.root()).is_err());
+        assert!(library.set_profile_soul("worker", "late", worker.identity()).is_err());
+        assert!(library.set_bot_soul("worker", "late").is_err());
+        library.delete_bot("worker").unwrap();
     }
 
     #[test]

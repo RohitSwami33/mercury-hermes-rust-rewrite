@@ -109,6 +109,47 @@ pub fn lock_registry(registry: &Path) -> Result<std::fs::File> {
 /// The registry keeps a record outside a home until deletion finishes.
 pub const DELETE_RECORD_PREFIX: &str = "profile-delete-";
 
+/// Bot deletion is recorded in the roster before its home moves out of the registry.
+pub fn check_bot_deletion(registry: &Path, name: &str) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    struct Roster {
+        #[serde(default)]
+        profile_deletions: std::collections::BTreeMap<String, String>,
+    }
+    let bytes = match std::fs::read(registry.join("bots.json")) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let roster: Roster = serde_json::from_slice(&bytes).context("Could not read the bot roster")?;
+    ensure!(!roster.profile_deletions.contains_key(name), "Retry deleting this bot before opening it");
+    Ok(())
+}
+
+/// Lock ancestors from the outside in. An open has no prior ID, but still
+/// requires an existing home. Writers must supply the ID they opened.
+pub fn lock_named_registries(root: &Path, expected: Option<&str>) -> Result<Vec<std::fs::File>> {
+    let homes: Vec<_> = root.ancestors().step_by(2).take_while(|home| is_named_home(home)).collect();
+    let mut locks = Vec::with_capacity(homes.len());
+    for home in homes.into_iter().rev() {
+        let registry = home.parent().and_then(Path::parent).context("Missing profile registry")?;
+        // Check before creating even a lock file inside a replacement parent.
+        if !locks.is_empty() {
+            ensure_live(root, expected)?;
+        }
+        locks.push(lock_registry(registry)?);
+        let name = home.file_name().and_then(|n| n.to_str()).context("Missing profile name")?;
+        let marker = registry.join(format!("{DELETE_RECORD_PREFIX}{name}"));
+        ensure!(
+            matches!(std::fs::symlink_metadata(marker), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+            "Profile deletion is pending"
+        );
+        check_bot_deletion(registry, name)?;
+    }
+    ensure_live(root, expected)?;
+    Ok(locks)
+}
+
 /// A queued edit must keep the handle that was opened, even across a network
 /// request. Each local write borrows the handle and takes a fresh registry lock.
 pub trait ProfileTarget {
@@ -127,24 +168,7 @@ impl<'a> ProfileWrite<'a> {
     /// inward, so moving any parent waits until the local write has finished.
     pub fn named(root: &'a Path, identity: Option<&'a str>) -> Result<Self> {
         ensure!(is_named_home(root) && identity.is_some(), "Reopen the named profile before saving");
-        let homes: Vec<_> = root.ancestors().step_by(2).take_while(|home| is_named_home(home)).collect();
-        let mut locks = Vec::with_capacity(homes.len());
-        for home in homes.into_iter().rev() {
-            let registry = home.parent().and_then(Path::parent).context("Missing profile registry")?;
-            // The parent is now stable. Don't even create a lock file inside a
-            // replacement if the bot disappeared or its name was reused.
-            if !locks.is_empty() {
-                ensure_live(root, identity)?;
-            }
-            locks.push(lock_registry(registry)?);
-            let name = home.file_name().and_then(|n| n.to_str()).context("Missing profile name")?;
-            let marker = registry.join(format!("{DELETE_RECORD_PREFIX}{name}"));
-            ensure!(
-                matches!(std::fs::symlink_metadata(marker), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
-                "Profile deletion is pending"
-            );
-        }
-        ensure_live(root, identity)?;
+        let locks = lock_named_registries(root, identity)?;
         Ok(Self { root, identity, _registries: locks })
     }
 
@@ -243,6 +267,35 @@ mod tests {
         let home = temp.path().join("profiles/work");
         assert!(ensure_identity(&home).is_err() && !home.exists(), "minting never creates a profile");
         assert!(write_identity(&home).is_err() && !home.exists());
+    }
+
+    #[test]
+    fn a_stale_bot_writer_leaves_no_lock_in_the_replacement_registry() {
+        let store = tempfile::tempdir().unwrap();
+        let parent = store.path().join("profiles/team");
+        let bot = parent.join("profiles/worker");
+        std::fs::create_dir_all(&bot).unwrap();
+        let old = write_identity(&bot).unwrap();
+        let current = write_identity(&bot).unwrap();
+        assert!(ProfileWrite::named(&bot, Some(&old)).is_err());
+        assert!(!parent.join("profiles.lock").exists());
+        ProfileWrite::named(&bot, Some(&current)).unwrap();
+    }
+
+    #[test]
+    fn bot_writes_require_a_readable_roster_without_a_pending_deletion() {
+        let store = tempfile::tempdir().unwrap();
+        let home = store.path().join("profiles/worker");
+        std::fs::create_dir_all(&home).unwrap();
+        let id = write_identity(&home).unwrap();
+        let roster = store.path().join("bots.json");
+        std::fs::write(&roster, br#"{"profile_deletions":{"other":"owner"}}"#).unwrap();
+        ProfileWrite::named(&home, Some(&id)).unwrap();
+        std::fs::write(&roster, br#"{"profile_deletions":{"worker":"owner"}}"#).unwrap();
+        assert!(ProfileWrite::named(&home, Some(&id)).is_err());
+        std::fs::remove_file(&roster).unwrap();
+        std::fs::create_dir(&roster).unwrap();
+        assert!(ProfileWrite::named(&home, Some(&id)).is_err());
     }
 
     #[test]
