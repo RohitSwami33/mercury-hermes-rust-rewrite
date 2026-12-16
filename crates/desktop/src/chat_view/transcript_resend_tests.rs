@@ -370,7 +370,7 @@ fn reply_pause_events_follow_the_gateway_and_drop_with_the_chat() {
         let view_key = remote::Route::remote(&root, origin, "").unwrap().view_key().unwrap();
         let summary = remote::remote_summary(&root, &view_key, &json!({"id":"remote-a"})).unwrap();
         app.open_gateway_chat(summary.clone());
-        app.chat.pending = Some(PendingSubmission { id: "held".into(), params: json!({}), from_composer: true });
+        app.chat.pending = Some(PendingSubmission { id: "held".into(), params: json!({}), origin: Origin::Composer });
         app.chat.pause.completed(true, Some(1));
         let _ = app.gateway_update(remote::Update::Offline("restarting".into()));
         assert!(app.chat.pending.is_some(), "a held message survives the gateway restart");
@@ -430,8 +430,149 @@ fn a_late_completion_cannot_settle_the_next_turn() {
     });
 }
 
+/// A ready remote chat with a scratch session directory, enough to dispatch a resend without a
+/// live gateway: the tests below only read what the submission would carry.
+fn resend_chat(app: &mut Mercury) -> SessionSummary {
+    let library = app.library.as_ref().unwrap().clone();
+    let root = library.root().to_owned();
+    app.config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), ..Default::default() };
+    let origin = "http://127.0.0.1:1";
+    app.connections.config.mode = connections::Mode::Remote;
+    app.connections.config.url = origin.into();
+    connections::save_test_token(&root, origin, "fixture-token").unwrap();
+    let route = remote::Route::selected(&root, &app.connections).unwrap();
+    let key = route.view_key().unwrap();
+    let summary = remote::remote_summary(&root, &key, &json!({"id":"resend-chat"})).unwrap();
+    std::fs::create_dir_all(&summary.directory).unwrap();
+    app.chat = View::default();
+    app.chat.connection = Some(remote::Connection::new(root, route, app.config.clone()));
+    app.chat.sid = Some(summary.id.clone());
+    app.chat.ready = true;
+    app.chat.draft_loaded = true;
+    app.current = Some(summary.clone());
+    summary
+}
+
+fn saved_turn(prompt: &str, attachments: Vec<mercury_engine::Attachment>) -> mercury_engine::Turn {
+    mercury_engine::Turn { message_times: vec![],
+        prompt: prompt.into(), context: String::new(), model: "fixture".into(),
+        attachments, entries: vec![], status: mercury_engine::Status::Complete,
+    }
+}
+
 #[test]
-fn resends_the_original_prompt_and_preserves_the_composer() {
+fn a_blank_turn_is_not_resent() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        resend_chat(&mut app);
+        app.history.turns.push(saved_turn("   ", vec![]));
+        let _task = app.update(Message::Resend(app.run_id, 0));
+                let banner = app.banner.as_ref().expect("the empty turn is explained");
+        assert_eq!(banner.text, "This turn has nothing to resend.");
+        assert!(!banner.error);
+    });
+}
+
+#[test]
+fn a_file_only_turn_still_resends_its_attachment() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let summary = resend_chat(&mut app);
+        let image = mercury_engine::Attachment::capture_bytes(
+            &summary.directory, "image.png".into(), b"\x89PNG\r\n\x1a\nfixture").unwrap();
+        app.history.turns.push(saved_turn("", vec![image.clone()]));
+        let _task = app.update(Message::Resend(app.run_id, 0));
+        let pending = app.chat.pending.as_ref().expect("a turn with only an attachment is still resendable");
+        assert_eq!(pending.params["text"], "");
+        assert_eq!(pending.params["attachments"], json!([image]));
+        assert_eq!(pending.origin, Origin::Transcript);
+    });
+}
+
+#[test]
+fn a_resend_refuses_a_missing_original_instead_of_dropping_it() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let summary = resend_chat(&mut app);
+        let image = mercury_engine::Attachment::capture_bytes(
+            &summary.directory, "image.png".into(), b"\x89PNG\r\n\x1a\nfixture").unwrap();
+        std::fs::remove_file(image.blob_path(&summary.directory)).unwrap();
+        app.history.turns.push(saved_turn("what is this", vec![image]));
+        let draft = mercury_engine::Attachment::capture_bytes(
+            &summary.directory, "notes.txt".into(), b"keep me").unwrap();
+        app.composer = text_editor::Content::with_text("Keep this draft");
+        app.draft_files.replace(&summary.directory, vec![draft.clone()]).unwrap();
+        let _task = app.update(Message::Resend(app.run_id, 0));
+                let banner = app.banner.as_ref().expect("the refusal is shown");
+        assert!(banner.text.contains("Cannot resend image.png"), "{}", banner.text);
+        assert_eq!(app.composer.text(), "Keep this draft");
+        assert_eq!(app.draft_files.files, vec![draft]);
+    });
+}
+
+#[test]
+fn a_resend_needs_a_chat_to_resolve_attached_originals() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let summary = resend_chat(&mut app);
+        let image = mercury_engine::Attachment::capture_bytes(
+            &summary.directory, "image.png".into(), b"\x89PNG\r\n\x1a\nfixture").unwrap();
+        app.history.turns.push(saved_turn("what is this", vec![image]));
+        app.current = None;
+        let _task = app.update(Message::Resend(app.run_id, 0));
+        assert!(app.chat.pending.is_none());
+        assert!(app.banner.as_ref().is_some_and(|banner| banner.text.contains("Open the chat")), "{:?}", app.banner.as_ref().map(|banner| &banner.text));
+
+        // A turn with no attachments never needs the session directory to name its originals.
+        app.banner = None;
+        app.history.turns.push(saved_turn("plain question", vec![]));
+        let _task = app.update(Message::Resend(app.run_id, 1));
+        assert!(app.banner.is_none(), "{:?}", app.banner.as_ref().map(|banner| &banner.text));
+    });
+}
+
+#[test]
+fn a_resend_reply_after_a_gateway_switch_cannot_settle_the_new_chat() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        resend_chat(&mut app);
+        app.history.turns.push(saved_turn("old question", vec![]));
+        let epoch = app.run_id;
+        let _task = app.update(Message::Resend(epoch, 0));
+        let id = app.chat.pending.as_ref().unwrap().id.clone();
+        // Opening another chat or gateway replaces the view and starts a new epoch while the
+        // resend's uploads are still in flight.
+        app.chat = View::default();
+        app.run_id = app.run_id.wrapping_add(1);
+        app.chat.pending = Some(PendingSubmission { id: id.clone(), params: json!({}), origin: Origin::Composer });
+        app.composer = text_editor::Content::with_text("new draft");
+        let _ = app.update(Message::Gateway(epoch, remote::Update::Submitted(id.clone(), Ok(json!({})))));
+        assert_eq!(app.chat.pending.as_ref().map(|pending| pending.id.as_str()), Some(id.as_str()),
+            "the old gateway's reply does not settle the new chat's submission");
+        assert_eq!(app.composer.text(), "new draft");
+        assert!(!app.chat.submitting);
+    });
+}
+
+#[test]
+fn a_retry_of_the_same_resend_reuses_its_submission_id() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let summary = resend_chat(&mut app);
+        app.history.turns.push(saved_turn("ask again", vec![]));
+        app.chat.pending = Some(PendingSubmission {
+            id: "first-attempt".into(),
+            params: json!({"session_id":summary.id,"text":"ask again"}),
+            origin: Origin::Transcript,
+        });
+        let _task = app.update(Message::Resend(app.run_id, 0));
+        assert_eq!(app.chat.pending.as_ref().unwrap().id, "first-attempt",
+            "a retry keeps the id its first attempt got, so the gateway deduplicates it");
+    });
+}
+
+#[test]
+fn resends_the_original_turn_with_its_attachments_and_preserves_the_composer() {
     crate::interaction_tests::isolated_ui_test(|| {
         tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
             let (mut app, _boot) = Mercury::new();
@@ -448,21 +589,28 @@ fn resends_the_original_prompt_and_preserves_the_composer() {
             app.current = app.library.as_ref().unwrap().list_sessions(&SessionQuery::default()).unwrap()
                 .into_iter().find(|session| session.id == id);
             assert!(app.current.is_some());
+            let directory = app.current.as_ref().unwrap().directory.clone();
             app.config = config;
             app.chat.connection = Some(connection.clone());
             app.chat.sid = Some(id.clone());
             app.chat.ready = true;
 
             let prompt = "Repeat the prompt from the transcript";
-            app.history.turns.push(mercury_engine::Turn { message_times: vec![],
-                attachments: Vec::new(), prompt: prompt.into(), context: String::new(),
-                model: "fixture".into(), entries: Vec::new(), status: mercury_engine::Status::Complete,
-            });
-            app.composer = text_editor::Content::with_text(prompt);
+            let original = mercury_engine::Attachment::capture_bytes(
+                &directory, "original.png".into(), b"\x89PNG\r\n\x1a\noriginal").unwrap();
+            app.history.turns.push(saved_turn(prompt, vec![original.clone()]));
+            let draft = "A different draft";
+            let draft_file = mercury_engine::Attachment::capture_bytes(
+                &directory, "draft.txt".into(), b"draft attachment").unwrap();
+            app.composer = text_editor::Content::with_text(draft);
+            app.draft_files.replace(&directory, vec![draft_file.clone()]).unwrap();
+            app.save_draft().unwrap();
+
             let task = app.update(Message::Resend(app.run_id, 0));
             let pending = app.chat.pending.as_ref().expect("the transcript action submits a prompt");
             assert_eq!(pending.params["text"], prompt);
-            assert!(!pending.from_composer);
+            assert_eq!(pending.params["attachments"], json!([original.clone()]));
+            assert_eq!(pending.origin, Origin::Transcript);
             let mut admission = None;
             let mut stream = iced_runtime::task::into_stream(task).unwrap();
             tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -478,10 +626,55 @@ fn resends_the_original_prompt_and_preserves_the_composer() {
             }).await.expect("transcript resend did not complete");
             assert!(!app.chat.submitting);
             assert!(app.chat.pending.is_none());
-            assert_eq!(app.composer.text().trim(), prompt);
+            assert_eq!(app.composer.text(), draft, "the draft text is not consumed");
+            assert_eq!(app.draft_files.files, vec![draft_file.clone()], "the draft attachment is not consumed");
+            assert_eq!(attachments::DraftFiles::load(&directory).unwrap().files, vec![draft_file.clone()]);
             let admission = admission.expect("the gateway acknowledges the prompt with an admission ID");
             let receipt = connection.request("prompt.receipt", json!({"session_id":id,"admission_id":admission})).await.unwrap();
             assert_eq!(receipt["admission_id"], admission);
+            // The worker claims the admission asynchronously, so the saved turn appears shortly
+            // after prompt.submit returns.
+            let mut sent = Value::Null;
+            for _ in 0..50 {
+                let history = connection.request("session.history", json!({"session_id":id})).await.unwrap();
+                if let Some(row) = history["messages"].as_array().unwrap().iter().find(|row| row["role"] == "user") {
+                    sent = row.clone();
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            assert!(!sent.is_null(), "the resent turn is saved");
+            assert_eq!(sent["attachments"], json!([original]), "the gateway gets the turn's own original");
+            assert_eq!(sent["text"].as_str().unwrap().matches(prompt).count(), 1,
+                "the prompt arrives once: {}", sent["text"]);
+
+            // An original that disappears after the click fails while staging, and the draft is
+            // still not the thing that pays for it.
+            let lost = mercury_engine::Attachment::capture_bytes(
+                &directory, "lost.png".into(), b"\x89PNG\r\n\x1a\nlost").unwrap();
+            app.history.turns.push(saved_turn("explain the lost image", vec![lost.clone()]));
+            let task = app.update(Message::Resend(app.run_id, 1));
+            assert!(app.chat.pending.is_some(), "the turn was resendable when it was clicked");
+            std::fs::remove_file(lost.blob_path(&directory)).unwrap();
+            let mut failure = None;
+            let mut stream = iced_runtime::task::into_stream(task).unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while let Some(action) = stream.next().await {
+                    if let iced_runtime::Action::Output(message) = action {
+                        if let Message::Gateway(_, remote::Update::Submitted(_, result)) = &message {
+                            failure = result.clone().err();
+                        }
+                        let _ = app.update(message);
+                    }
+                }
+            }).await.expect("the failed resend completes");
+            let failure = failure.expect("the gateway never gets a prompt it cannot stage");
+            assert!(failure.contains("Could not stage lost.png"), "{failure}");
+            assert_eq!(app.composer.text(), draft);
+            assert_eq!(app.draft_files.files, vec![draft_file.clone()]);
+            let history = connection.request("session.history", json!({"session_id":id})).await.unwrap();
+            assert_eq!(history["messages"].as_array().unwrap().iter().filter(|row| row["role"] == "user").count(), 1,
+                "the unstaged resend adds no turn");
             connection.close();
             gateway.shutdown().await.unwrap();
         });
