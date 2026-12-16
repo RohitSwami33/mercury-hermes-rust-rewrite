@@ -23,7 +23,7 @@ _HOME = None
 _PROFILE = None
 _OVERRIDE = ContextVar("hermes_home_override", default=None)
 _WORKSPACE = ContextVar("hermes_session_cwd", default="")
-_SESSION = ContextVar("hermes_session_context", default={})
+_SESSION = ContextVar("mercury_session_context", default={})
 _MAX_PROFILE_FILE = 1024 * 1024
 _MAX_PLUGIN_STATE = 10 * 1024 * 1024
 _HISTORY_ROWS = 128
@@ -169,7 +169,7 @@ def session_scope(context):
 
 def get_session_env(name, default=""):
     # The gateway binds identity per callback, even if the process inherited
-    # Hermes session variables from the shell that launched it.
+    # session variables from the shell that launched it.
     value = _SESSION.get().get(name)
     return value if isinstance(value, str) else default
 
