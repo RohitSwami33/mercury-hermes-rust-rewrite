@@ -118,6 +118,8 @@ pub struct ProfileSettings {
     pub skill_tools: bool,
     pub memory_tool: bool,
     pub mcp_tools: bool,
+    /// Whether an attached audio clip is sent to the model as audio.
+    pub audio_input: AudioInput,
     /// Enables the linked Warlock plugin for this profile when present.
     pub warlock: Option<WarlockSettings>,
     /// Tool-call scheduling by canonical MCP endpoint URL in this profile.
@@ -193,7 +195,7 @@ pub struct McpToolFilter {
 
 impl McpToolFilter {
     pub fn allows(&self, tool: &str) -> bool {
-        let matches = |patterns: &[String]| patterns.iter().any(|pattern| crate::tools::glob_matches(pattern, tool));
+        let matches = |patterns: &[String]| patterns.iter().any(|pattern| glob_matches(pattern, tool));
         match &self.include {
             Some(include) => matches(include),
             None => !matches(&self.exclude),
@@ -211,6 +213,33 @@ impl McpToolFilter {
     }
 }
 
+/// Whether `text` matches a pattern where `*` stands for any run of characters and `?` for one.
+pub(crate) fn glob_matches(pattern: &str, text: &str) -> bool {
+    let pattern: Vec<_> = pattern.chars().collect();
+    let text: Vec<_> = text.chars().collect();
+    let (mut p, mut t, mut star, mut retry) = (0, 0, None, 0);
+    while t < text.len() {
+        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == text[t]) {
+            p += 1;
+            t += 1;
+        } else if p < pattern.len() && pattern[p] == '*' {
+            star = Some(p);
+            p += 1;
+            retry = t;
+        } else if let Some(previous_star) = star {
+            retry += 1;
+            t = retry;
+            p = previous_star + 1;
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == '*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct McpCallbackSettings {
@@ -223,9 +252,22 @@ impl Default for McpCallbackSettings {
     }
 }
 
+/// How an attached audio clip reaches the model. `auto` sends it to a model whose catalog entry
+/// lists audio input, `native` sends it to any model on a protocol that carries audio, and `text`
+/// never sends it: the model is told a clip was left out.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AudioInput {
+    #[default]
+    Auto,
+    Native,
+    Text,
+}
+
 impl Default for ProfileSettings {
     fn default()->Self {Self {fallback_providers: None, credential_pool: None, delegation_fallback_providers: None, provider_routing: None, memory_provider: MemoryProvider::Auto, memory_provider_revision: 0, external_memory_connector: false, memory_embedding: None, memory_phy_perception_enabled: false, memory_ego_enabled: false, memory_persistent_agent: false, memory_shared_phylactery: None, memory_shared_project_rels: BTreeMap::new(), memory_context_enabled: true, checkpoints_enabled:false,checkpoint_max_snapshots:20,redact_secrets:true,clock_tools:true,terminal_tools:true,file_tools:true,skill_tools:true,memory_tool:true,mcp_tools:true, personality:"default".into(), timezone:String::new(), default_directory:None,
         mcp_server_settings: BTreeMap::new(),
+        audio_input: AudioInput::Auto,
         subscription_compaction: false,
         warlock: None,
         memory_enabled:true,user_profile_enabled:true,memory_char_limit:crate::memory::DEFAULT_MEMORY_CHAR_LIMIT,

@@ -45,6 +45,9 @@ pub struct Model {
     pub supports_vision: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_pdf: Option<bool>,
+    /// Whether the catalog lists audio among the model's inputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_audio: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_structured_output: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -206,6 +209,8 @@ pub struct ModelMetadata {
     pub max_output_tokens: Option<u64>,
     pub supports_vision: Option<bool>,
     pub supports_pdf: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_audio: Option<bool>,
     pub supports_structured_output: Option<bool>,
     pub supports_tools: Option<bool>,
     pub supports_reasoning: Option<bool>,
@@ -220,6 +225,7 @@ impl From<&Model> for ModelMetadata {
             max_output_tokens: model.max_output_tokens,
             supports_vision: model.supports_vision,
             supports_pdf: model.supports_pdf,
+            supports_audio: model.supports_audio,
             supports_structured_output: model.supports_structured_output,
             supports_tools: model.supports_tools,
             supports_reasoning: model.supports_reasoning.or_else(|| {
@@ -238,6 +244,7 @@ impl ModelMetadata {
         self.max_output_tokens = preferred.max_output_tokens.or(self.max_output_tokens);
         self.supports_vision = preferred.supports_vision.or(self.supports_vision);
         self.supports_pdf = preferred.supports_pdf.or(self.supports_pdf);
+        self.supports_audio = preferred.supports_audio.or(self.supports_audio);
         self.supports_structured_output =
             preferred.supports_structured_output.or(self.supports_structured_output);
         self.supports_tools = preferred.supports_tools.or(self.supports_tools);
@@ -263,6 +270,7 @@ impl ModelMetadata {
         model.max_output_tokens = self.max_output_tokens;
         model.supports_vision = self.supports_vision;
         model.supports_pdf = self.supports_pdf;
+        model.supports_audio = self.supports_audio;
         model.supports_structured_output = self.supports_structured_output;
         model.supports_tools = self.supports_tools;
         model.supports_reasoning = self.supports_reasoning.or_else(|| {
@@ -404,6 +412,10 @@ pub struct GenerationOptions {
     #[serde(skip)]
     #[doc(hidden)]
     pub openrouter_provider: Option<serde_json::Value>,
+    /// The profile's choice for attached audio clips. Runtime data only, read per turn.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub audio_input: crate::settings::AudioInput,
     /// The lifetime this chat's cache marks ask for. Runtime data only, chosen per turn.
     #[serde(skip)]
     #[doc(hidden)]
@@ -412,6 +424,7 @@ pub struct GenerationOptions {
 impl Default for GenerationOptions {
     fn default() -> Self {
         Self {
+            audio_input: Default::default(),
             temperature: None,
             max_output_tokens: None,
             reasoning_effort: None,
@@ -578,20 +591,21 @@ fn cached_go_limit_is_fresh(at: std::time::Instant, now: std::time::Instant) -> 
     now.saturating_duration_since(at) < GO_LIMIT_TTL
 }
 
-/// The catalog's `limit.output` for a Go model. The lookup is cached briefly so the
-/// per-turn output clamp does not add a catalog request to every message.
-pub(crate) async fn opencode_go_output_limit(config: &Config) -> Option<u64> {
-    static LIMITS: std::sync::LazyLock<
-        std::sync::Mutex<std::collections::HashMap<(String, String), (std::time::Instant, Option<u64>)>>,
-    > = std::sync::LazyLock::new(Default::default);
+type CatalogFacts<T> = std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(String, String), (std::time::Instant, Option<T>)>>,
+>;
+
+/// One fact about the configured model from its provider's catalog. The lookup is cached
+/// briefly so a per-turn check does not add a catalog request to every message.
+async fn catalog_fact<T: Copy>(facts: &CatalogFacts<T>, config: &Config, read: impl Fn(Model) -> Option<T>) -> Option<T> {
     let key = (config.base_url.clone(), config.model.clone());
-    if let Ok(limits) = LIMITS.lock()
-        && let Some((at, limit)) = limits.get(&key)
+    if let Ok(facts) = facts.lock()
+        && let Some((at, fact)) = facts.get(&key)
         && cached_go_limit_is_fresh(*at, std::time::Instant::now())
     {
-        return *limit;
+        return *fact;
     }
-    let limit = tokio::time::timeout(
+    let fact = tokio::time::timeout(
         std::time::Duration::from_secs(2),
         discover(config.clone()),
     )
@@ -599,11 +613,24 @@ pub(crate) async fn opencode_go_output_limit(config: &Config) -> Option<u64> {
     .ok()
     .and_then(Result::ok)
     .and_then(|models| models.into_iter().find(|model| model.id == config.model))
-    .and_then(|model| model.max_output_tokens);
-    if let Ok(mut limits) = LIMITS.lock() {
-        limits.insert(key, (std::time::Instant::now(), limit));
+    .and_then(read);
+    if let Ok(mut facts) = facts.lock() {
+        facts.insert(key, (std::time::Instant::now(), fact));
     }
-    limit
+    fact
+}
+
+/// The catalog's `limit.output` for a Go model.
+pub(crate) async fn opencode_go_output_limit(config: &Config) -> Option<u64> {
+    static LIMITS: CatalogFacts<u64> = std::sync::LazyLock::new(Default::default);
+    catalog_fact(&LIMITS, config, |model| model.max_output_tokens).await
+}
+
+/// Whether the provider's catalog lists audio among the configured model's inputs. `None` when
+/// the catalog does not say.
+pub(crate) async fn accepts_audio(config: &Config) -> Option<bool> {
+    static AUDIO: CatalogFacts<bool> = std::sync::LazyLock::new(Default::default);
+    catalog_fact(&AUDIO, config, |model| model.supports_audio).await
 }
 
 /// List available models, observing the CLIProxyAPI catalog TTL unless refreshed explicitly.
@@ -841,6 +868,9 @@ fn catalog_entries(
         let supports_pdf = modalities_known.then(|| {
             inputs.iter().any(|kind| matches!(*kind, "pdf" | "application/pdf"))
         });
+        let supports_audio = modalities_known.then(|| {
+            inputs.iter().any(|kind| matches!(*kind, "audio") || kind.starts_with("audio/"))
+        });
         let supports_tools = capabilities
             .and_then(|capabilities| capabilities.pointer("/tools/supported"))
             .and_then(Value::as_bool);
@@ -944,6 +974,7 @@ fn catalog_entries(
             go,
             supports_vision,
             supports_pdf,
+            supports_audio,
             supports_structured_output,
             supports_tools,
             supports_reasoning,

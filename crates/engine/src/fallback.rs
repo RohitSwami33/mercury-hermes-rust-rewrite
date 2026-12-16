@@ -86,6 +86,7 @@ pub struct RouteClassification {
     pub tools: Option<bool>,
     pub reasoning: Option<bool>,
     pub images: Option<bool>,
+    pub audio: Option<bool>,
     pub structured_output: Option<bool>,
     pub context_window: Option<u64>,
 }
@@ -95,19 +96,25 @@ pub struct RouteClassification {
 pub struct RequiredCapabilities {
     pub tools: bool,
     pub images: bool,
+    /// The request carries an attached audio clip.
+    pub audio: bool,
     pub reasoning: bool,
     pub structured_output: bool,
 }
 
 impl RequiredCapabilities {
     /// Rejects a cataloged model only when it explicitly advertises `Some(false)` for a
-    /// required capability; uncataloged (`None`) capabilities remain eligible.
+    /// required capability; uncataloged (`None`) capabilities remain eligible. Audio is the
+    /// exception: a clip only moves to a fallback whose catalog entry lists audio input.
     pub fn check_model(&self, model: &Model) -> Result<(), &'static str> {
         if self.tools && model.supports_tools == Some(false) {
             return Err("model does not advertise tool calling");
         }
         if self.images && model.supports_vision == Some(false) {
             return Err("model does not advertise image input");
+        }
+        if self.audio && model.supports_audio != Some(true) {
+            return Err("model does not advertise audio input");
         }
         if self.reasoning && model.supports_reasoning == Some(false) {
             return Err("model does not advertise reasoning");
@@ -117,6 +124,11 @@ impl RequiredCapabilities {
         }
         Ok(())
     }
+}
+
+/// Whether the request carries a clip this profile sends as audio, so a fallback has to accept it.
+pub(crate) fn sends_audio(provider: &Provider, messages: &[serde_json::Value]) -> bool {
+    provider.options().audio_input != crate::settings::AudioInput::Text && messages.iter().any(crate::attachment::has_audio)
 }
 
 pub(crate) fn classify_route(provider: &Provider) -> RouteClassification {
@@ -148,6 +160,7 @@ pub(crate) fn classify_route(provider: &Provider) -> RouteClassification {
         tools: model.as_ref().and_then(|m| m.supports_tools),
         reasoning: model.as_ref().and_then(|m| m.supports_reasoning),
         images: model.as_ref().and_then(|m| m.supports_vision),
+        audio: model.as_ref().and_then(|m| m.supports_audio),
         structured_output: model.as_ref().and_then(|m| m.supports_structured_output),
         context_window: model.as_ref().and_then(|m| m.context_length),
     }
@@ -510,6 +523,10 @@ impl Chain {
         self.required.images = images;
     }
 
+    pub(crate) fn set_audio(&mut self, audio: bool) {
+        self.required.audio = audio;
+    }
+
     pub(crate) fn has_next(&self) -> bool {
         self.remaining.len() != 0
     }
@@ -841,7 +858,7 @@ mod route_selection_tests {
         assert!(RequiredCapabilities { reasoning: true, ..Default::default() }.check_model(&text_only).is_err());
         assert!(RequiredCapabilities { structured_output: true, ..Default::default() }.check_model(&text_only).is_err());
         let uncataloged = Model { id: "custom".into(), ..Default::default() };
-        assert!(RequiredCapabilities { tools: true, images: true, reasoning: true, structured_output: true }.check_model(&uncataloged).is_ok());
+        assert!(RequiredCapabilities { tools: true, images: true, audio: false, reasoning: true, structured_output: true }.check_model(&uncataloged).is_ok());
 
         let mut chain = Chain::new(Config::default(), GenerationOptions::default(), Vec::new());
         assert!(chain.required.check_model(&text_only).is_ok());
@@ -853,6 +870,14 @@ mod route_selection_tests {
         assert_eq!(chain.required.check_model(&text_only), Err("model does not advertise image input"));
         chain.set_images(false);
         assert!(chain.required.check_model(&text_only).is_ok());
+        // A clip moves only to a model whose catalog entry lists audio: unknown is not enough.
+        chain.set_audio(true);
+        assert_eq!(chain.required.check_model(&uncataloged), Err("model does not advertise audio input"));
+        assert_eq!(chain.required.check_model(&text_only), Err("model does not advertise audio input"));
+        let hears = Model { id: "hears".into(), supports_audio: Some(true), ..Default::default() };
+        assert!(chain.required.check_model(&hears).is_ok());
+        chain.set_audio(false);
+        assert!(chain.required.check_model(&uncataloged).is_ok());
 
         // Candidate policy checks free_only (fail-closed for unknown pricing), saved ZDR under
         // data_collection=deny, upstream OpenRouter `only` vs local allowlists, and ignore.

@@ -3583,3 +3583,93 @@ async fn openrouter_length_preserves_usage_only_for_a_cache_refresh() {
     assert!(failed.calls.is_empty());
     assert!(failed.maintenance_error.unwrap().to_string().contains("content filter"));
 }
+
+/// One recorded request per protocol, for a message that carries a one-second WAV.
+async fn clip_request(protocol: &str, audio_input: crate::settings::AudioInput, model: &str) -> (Value, String) {
+    use base64::Engine as _;
+    let bodies = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let record = |reply: &'static str| {
+        let seen = bodies.clone();
+        post(move |Json(body): Json<Value>| {
+            seen.lock().unwrap().push(body);
+            async move { sse(reply) }
+        })
+    };
+    let catalog = axum::routing::get(|| async {
+        Json(json!({"data":[
+            {"id":"hears","architecture":{"input_modalities":["text","audio"]}},
+            {"id":"reads","architecture":{"input_modalities":["text","image"]}},
+        ]}))
+    });
+    let app = Router::new()
+        .route("/v1/chat/completions", record(OPENAI_TEXT))
+        .route("/provider/v1/responses", record(RESPONSES_TEXT))
+        .route("/v1/messages", record(ANTHROPIC_TEXT))
+        .route("/v1/models", catalog);
+    let (base, server) = serve(app).await;
+    // A plain endpoint is Chat Completions unless its path names Anthropic Messages. Responses
+    // is a native route of the providers that publish one.
+    let (mut config, api_protocol) = match protocol {
+        "responses" => (
+            Config { kind: ProviderKind::CommandCode, api_key: "fixture-key".into(), ..config(format!("{base}/provider/v1")) },
+            Some("responses".to_owned()),
+        ),
+        "messages" => (config(format!("{base}/v1/messages")), None),
+        _ => (config(format!("{base}/v1")), None),
+    };
+    config.model = model.into();
+    let options = crate::models::GenerationOptions { api_protocol, audio_input, ..Default::default() };
+    let session = tempfile::tempdir().unwrap();
+    let wav = crate::attachment::audio::fixtures::wav(1, 8000);
+    let clip = crate::Attachment::capture_bytes(session.path(), "note.wav".into(), &wav).unwrap();
+    let content = crate::Attachment::user_content(session.path(), "Listen to this", &[clip]).unwrap();
+    Provider::new_with_options(config, options).unwrap()
+        .stream(vec![json!({"role":"user","content":content})], |_| Ok(()))
+        .await
+        .unwrap();
+    server.abort();
+    let body = bodies.lock().unwrap().pop().expect("one request");
+    (body, base64::engine::general_purpose::STANDARD.encode(wav))
+}
+
+#[tokio::test]
+async fn an_attached_clip_is_sent_once_in_each_protocols_audio_part() {
+    use crate::settings::AudioInput::{Auto, Native};
+    // Chat Completions takes the clip as `input_audio`, on a model whose catalog entry lists audio.
+    for mode in [Auto, Native] {
+        let (body, clip) = clip_request("chat-completions", mode, "hears").await;
+        let parts = body["messages"].as_array().unwrap().last().unwrap()["content"].as_array().unwrap();
+        assert_eq!(parts[0], json!({"type":"text","text":"Listen to this"}));
+        assert_eq!(parts[1], json!({"type":"input_audio","input_audio":{"data":clip,"format":"wav"}}));
+        assert_eq!((parts.len(), body.to_string().matches(&clip).count()), (2, 1), "one copy of the clip");
+    }
+    // Responses takes the same clip as an `input_audio` part with an `audio_url`.
+    let (body, clip) = clip_request("responses", Native, "hears").await;
+    let parts = body["input"].as_array().unwrap().last().unwrap()["content"].as_array().unwrap();
+    assert_eq!(parts[0], json!({"type":"input_text","text":"Listen to this"}));
+    assert_eq!(parts[1], json!({"type":"input_audio","audio_url":format!("data:audio/wav;base64,{clip}")}));
+    assert_eq!((parts.len(), body.to_string().matches(&clip).count()), (2, 1), "one copy of the clip");
+    // `native` sends it without asking the catalog.
+    let (body, clip) = clip_request("chat-completions", Native, "unlisted").await;
+    assert_eq!(body.to_string().matches(&clip).count(), 1);
+}
+
+#[tokio::test]
+async fn a_clip_a_route_cannot_take_is_named_as_left_out_and_never_dropped() {
+    use crate::settings::AudioInput::{Auto, Native, Text};
+    let note = |reason: &str| format!("[audio omitted: {reason}]");
+    for (protocol, mode, model, reason) in [
+        ("chat-completions", Text, "hears", "audio input is set to text for this profile"),
+        ("responses", Text, "hears", "audio input is set to text for this profile"),
+        ("chat-completions", Auto, "reads", "this model is not known to accept audio"),
+        ("chat-completions", Auto, "unlisted", "this model is not known to accept audio"),
+        ("messages", Native, "hears", "this model's API does not accept audio"),
+        ("messages", Auto, "hears", "this model's API does not accept audio"),
+    ] {
+        let (body, clip) = clip_request(protocol, mode, model).await;
+        let sent = body.to_string();
+        assert!(!sent.contains(&clip), "{protocol} {mode:?} {model}: the clip stays here");
+        assert_eq!(sent.matches(&note(reason)).count(), 1, "{protocol} {mode:?} {model}: {sent}");
+        assert!(sent.contains("Listen to this"));
+    }
+}

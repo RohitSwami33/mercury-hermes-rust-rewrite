@@ -31,6 +31,7 @@ const MAX_STREAM_BYTES: usize = 16 * 1_048_576;
 const TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(100);
 const MAX_RETRY_WAIT: Duration = Duration::from_millis(300);
 
+mod audio;
 mod checkpoints;
 pub(crate) use checkpoints::RefitRequired;
 mod inference;
@@ -1995,6 +1996,11 @@ impl Provider {
             let keys = protected.iter().map(String::as_str).collect::<Vec<_>>();
             crate::privacy::redact_known_credentials(&mut messages, &keys);
         }
+        if messages.iter().any(crate::attachment::has_audio)
+            && let Some(reason) = self.audio_refusal().await
+        {
+            crate::attachment::omit_audio(&mut messages, reason);
+        }
         let mut body = self.stream_body(&messages, tools)?;
         self.apply_generation_options(&mut body)?;
         let keep_items = self.protocol == Protocol::Responses;
@@ -2826,6 +2832,11 @@ fn responses_body_aliased(
                     Value::Array(parts) => parts.iter().filter_map(|part| match part["type"].as_str() {
                         Some("text") => Some(json!({"type":"input_text","text":part["text"]})),
                         Some("image_url") => Some(json!({"type":"input_image","image_url":part["image_url"]["url"]})),
+                        Some("input_audio") => {
+                            let media = if part["input_audio"]["format"] == "wav" { "audio/wav" } else { "audio/mpeg" };
+                            let data = part["input_audio"]["data"].as_str().unwrap_or_default();
+                            Some(json!({"type":"input_audio","audio_url":format!("data:{media};base64,{data}")}))
+                        }
                         _ => None,
                     }).collect(),
                     _ => vec![],

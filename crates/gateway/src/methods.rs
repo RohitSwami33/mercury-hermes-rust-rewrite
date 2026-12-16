@@ -64,6 +64,8 @@ pub(super) const METHODS: &[&str] = &[
     "mcp.servers.set_api_key",
     "mcp.servers.status",
     "mcp.servers.test",
+    "media.attach",
+    "media.attach_bytes",
     "model.options",
     "onboarding.state",
     "plugins.catalog.lookup",
@@ -153,6 +155,8 @@ pub(super) const METHODS: &[&str] = &[
 
 /// Methods reserved for the private profile client.
 const PRIVATE: &[&str] = &[
+    // Reads a file on this host.
+    "media.attach",
     "mcp.servers.add",
     "mcp.servers.oauth.callback",
     "mcp.servers.oauth.cancel",

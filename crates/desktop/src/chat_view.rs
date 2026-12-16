@@ -890,12 +890,12 @@ impl Mercury {
                     for file in files {
                         let bytes = file.data(&directory).map_err(|e| crate::tr_format!("Could not stage {}: {e}", "无法暂存 {}：{e}", "無法暫存 {}：{e}", file.name))?;
                         if canonical {
-                            // A canonical gateway stages an uploaded image server-side and takes the
-                            // handout path on the admission; it reads no other file kind from a client.
-                            if canonical_refuses_attachment(&file.media_type) {
-                                return Err(crate::tr_format!("This gateway accepts image attachments only (png, jpeg, gif, webp). Remove {}.", "此网关仅接受图片附件（png、jpeg、gif、webp）。请移除 {}。", "此閘道僅接受圖片附件（png、jpeg、gif、webp）。請移除 {}。", file.name));
-                            }
-                            let upload = conn.request("image.attach_bytes", json!({"session_id":params["session_id"],
+                            // A canonical gateway stages an uploaded image or clip server-side and takes
+                            // the handout path on the admission; it reads no other file kind from a client.
+                            let Some(method) = canonical_upload(&file.media_type) else {
+                                return Err(crate::tr_format!("This gateway accepts image (png, jpeg, gif, webp) and audio (wav, mp3) attachments only. Remove {}.", "此网关仅接受图片（png、jpeg、gif、webp）和音频（wav、mp3）附件。请移除 {}。", "此閘道僅接受圖片（png、jpeg、gif、webp）和音訊（wav、mp3）附件。請移除 {}。", file.name));
+                            };
+                            let upload = conn.request(method, json!({"session_id":params["session_id"],
                                 "content_base64":STANDARD.encode(bytes), "filename":file.name})).await?;
                             let path = staged_image_path(&upload)?;
                             staged.push(json!({"path":path, "mime":upload["mime"].as_str().unwrap_or(&file.media_type)}));
@@ -1597,9 +1597,15 @@ fn staged_image_path(upload: &Value) -> Result<&str, String> {
         .ok_or_else(|| tr("The gateway returned no staged image path").to_owned())
 }
 
-/// A canonical gateway stages images only: any other file kind is named in the refusal instead of
-/// being uploaded and dropped.
-fn canonical_refuses_attachment(media_type: &str) -> bool { !media_type.starts_with("image/") }
+/// The method a canonical gateway stages this kind of file with. It stages images and audio clips:
+/// any other file kind is named in the refusal instead of being uploaded and dropped.
+fn canonical_upload(media_type: &str) -> Option<&'static str> {
+    match media_type.split_once('/')?.0 {
+        "image" => Some("image.attach_bytes"),
+        "audio" => Some("media.attach_bytes"),
+        _ => None,
+    }
+}
 
 /// A polling gateway stages an attachment with `file.attach` and keeps the reference in the prompt:
 /// its contract declares no `attachments` array for the rewrite to forward. The gateway's own
@@ -1636,12 +1642,15 @@ mod open_and_attach_tests {
     }
 
     #[test]
-    fn a_canonical_gateway_takes_images_and_names_any_other_file() {
+    fn a_canonical_gateway_takes_images_and_clips_and_names_any_other_file() {
         for image in ["image/png", "image/jpeg", "image/gif", "image/webp"] {
-            assert!(!canonical_refuses_attachment(image), "{image} is an image");
+            assert_eq!(canonical_upload(image), Some("image.attach_bytes"), "{image} is an image");
         }
-        for other in ["text/plain", "application/pdf", "image", ""] {
-            assert!(canonical_refuses_attachment(other), "{other} is not one this gateway stages");
+        for clip in ["audio/wav", "audio/mpeg"] {
+            assert_eq!(canonical_upload(clip), Some("media.attach_bytes"), "{clip} is a clip");
+        }
+        for other in ["text/plain", "application/pdf", "image", "audio", ""] {
+            assert_eq!(canonical_upload(other), None, "{other} is not one this gateway stages");
         }
     }
 

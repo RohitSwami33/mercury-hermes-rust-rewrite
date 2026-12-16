@@ -6,6 +6,7 @@ mod connectors;
 mod external_routine;
 mod groups;
 mod images;
+mod media;
 mod model;
 mod plugins_catalog;
 mod plugins_manage;
@@ -1014,7 +1015,7 @@ async fn every_advertised_method_answers_in_its_published_shape() {
         "subagent.interrupt", "subagent.list", "subagent.roster", "subagent.steer", "subagent.tail",
         "inbox.read", "skill.rollback", "connectors.tools", "plugins.catalog.lookup", "terminal.resize", "i18n.catalog",
         "request.answer", "command.dispatch",
-        "image.attach", "image.attach_bytes", "image.detach",
+        "image.attach", "image.attach_bytes", "image.detach", "media.attach", "media.attach_bytes",
         // Covered with real arguments and a local HTTP fixture in `mcp`.
         "mcp.servers.add", "mcp.servers.remove", "mcp.servers.set_api_key", "mcp.servers.test",
         "mcp.servers.oauth.start", "mcp.servers.oauth.callback",

@@ -169,7 +169,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "approval.pending" | "approval.received" => on(Session, &["view_approvals"]),
         "approval.respond" => on(Session, &["respond_to_approval"]),
         "file.attach" => on(Session, &["attach_files"]),
-        "image.attach_bytes" | "image.detach" => on(Session, &["attach_files"]),
+        "image.attach_bytes" | "image.detach" | "media.attach_bytes" => on(Session, &["attach_files"]),
         "complete.path" => on(Workspace, &["browse_workspace_paths"]),
         "shell.exec" => on(Workspace, &["run_shell"]),
         "process.list" => on(Session, &["list_processes"]),
@@ -243,11 +243,12 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         | "bot_relay.reply"
         | "bot_relay.roster.sync"
         | "bot_relay.settle"
-        // `image.attach` names a file on the gateway host: local-native
-        // only (the handler refuses non-local-native peers again); the
-        // bytes and detach variants above stage through the session
-        // like `file.attach`.
+        // `image.attach` and `media.attach` name a file on the gateway
+        // host: local-native only (the handler refuses non-local-native
+        // peers again); the bytes and detach variants above stage
+        // through the session like `file.attach`.
         | "image.attach"
+        | "media.attach"
         | "worker.adopt"
         | "worker.persist"
         | "worker.register" => on(UnscopedProfile, &[]),
@@ -566,7 +567,7 @@ mod tests {
         assert_eq!(policy_write.actions, &["configure_connector_policy"]);
 
         // Only local owners may read image paths on the host.
-        for method in ["image.attach_bytes", "image.detach"] {
+        for method in ["image.attach_bytes", "image.detach", "media.attach_bytes"] {
             let classified = classify(method, &json!({"session_id": "s"})).unwrap();
             assert_eq!(classified.target, Target::Session, "{method}");
             assert_eq!(classified.actions, &["attach_files"], "{method}");

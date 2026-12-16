@@ -1230,9 +1230,9 @@ impl Shared {
             "subagent.interrupt" => self.subagent_interrupt(params, peer).await,
             "subagent.steer" => self.subagent_steer(params, peer).await,
             "subagent.tail" => self.subagent_tail(params, peer).await,
-            "image.attach" => self.native_image_attach(params, peer).await,
-            "image.attach_bytes" => self.native_image_attach_bytes(params, peer).await,
-            "image.detach" => self.native_image_detach(params, peer).await,
+            "image.attach" | "image.attach_bytes" | "image.detach" | "media.attach" | "media.attach_bytes" => {
+                self.staging_method(method, params, peer).await
+            }
             "rollback.list" | "rollback.diff" | "rollback.restore" | "rollback.session_diff" => {
                 self.workspace_recovery(method, params, peer).await
             }
