@@ -777,6 +777,11 @@ impl LoopState {
     /// `/goal continue [N]`: start a fresh round of N turns (default: the
     /// goal's own budget). The goal keeps its identity, criteria and evidence;
     /// the round advance makes any judgment still in flight stale.
+    ///
+    /// When the goal is already running with budget remaining, a bare
+    /// continuation is a no-op. An explicit N still updates the run_limit
+    /// so the operator can extend the budget mid-round without invalidating
+    /// the current round's judgments.
     fn continue_goal(&mut self, turns: Option<u64>, now_ms: i64) -> Result<(), RpcError> {
         if self.goal.is_none() {
             return Err(RpcError::new(
@@ -784,6 +789,16 @@ impl LoopState {
                 "goal_inactive",
                 "Set a goal with /goal first",
             ));
+        }
+        let running = self.status == LoopStatus::Running && !self.budget_spent();
+        if running && turns.is_none() {
+            return Ok(());
+        }
+        if running {
+            // Extend the budget without advancing the round.
+            self.spec.run_limit = Some(turns.unwrap());
+            self.updated_ms = now_ms;
+            return Ok(());
         }
         self.resume_goal(now_ms)?;
         if let Some(turns) = turns {
@@ -1588,6 +1603,30 @@ mod tests {
         );
         state.runs = state.spec.run_limit.unwrap();
         assert!(reply(&state).contains("Use /goal continue for 20 more turns"));
+    }
+
+    #[test]
+    fn a_continue_on_a_running_goal_is_a_no_op_while_an_explicit_N_extends_the_budget() {
+        let mut state = LoopState::new(LoopSpec::goal("Ship".into()), 0);
+        let id = state.id.clone();
+        let round = state.goal.as_ref().unwrap().round;
+        let window = state.window_start;
+        // Bare continuation on a running goal does nothing.
+        state.continue_goal(None, 0).unwrap();
+        assert_eq!(state.goal.as_ref().unwrap().round, round, "round unchanged");
+        assert_eq!(state.window_start, window, "window_start unchanged");
+        assert_eq!(state.id, id);
+        assert_eq!(state.status, LoopStatus::Running);
+        // Explicit N extends the budget without advancing the round.
+        state.continue_goal(Some(50), 0).unwrap();
+        assert_eq!(state.spec.run_limit, Some(50));
+        assert_eq!(state.goal.as_ref().unwrap().round, round, "round still unchanged");
+        // Exhaust the budget, then continue advances the round.
+        state.runs = 50;
+        assert!(state.budget_spent());
+        state.continue_goal(Some(5), 1_000).unwrap();
+        assert_eq!(state.goal.as_ref().unwrap().round, round + 1, "round advanced after exhaustion");
+        assert_eq!(state.window_start, state.runs, "window_start reset");
     }
 
     #[test]

@@ -796,8 +796,9 @@ fn ignored_note(rest: &str) -> String {
 
 /// `/goal`. Control words run only when they are the whole argument; `--`
 /// sets an objective that starts with one. A non-destructive control verb
-/// with trailing words still wins, so `resume last goal` resumes instead of
-/// replacing the goal, and `continue 5` grants five more turns.
+/// with trailing words still wins (so `status please` reports status), but
+/// `continue` and `resume` accept only an optional signed-integer turn count;
+/// any other trailing text is rejected. `continue 5` grants five more turns.
 pub(super) fn parse_goal_command(args: &str) -> Result<GoalInvocation, String> {
     use super::session_loop::{LoopCommand, LoopSpec};
 
