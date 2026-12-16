@@ -8,7 +8,9 @@ use std::{fmt::Write as _, path::{Path, PathBuf}, process::Command, sync::LazyLo
 const MAX_REFS: usize = 16;
 const MAX_FILE_BYTES: u64 = 400 * 1024;
 const MAX_URL_BYTES: usize = 400 * 1024;
-const SENSITIVE: &[&str] = &[".ssh", ".bashrc", ".zshrc", ".profile", ".bash_profile", ".zprofile", ".netrc", ".pgpass", ".npmrc", ".pypirc", ".mercury/.env", ".mercury/auth.json", ".hermes/.env", ".hermes/auth.json", ".aws", ".gnupg", ".config/gh"];
+/// Credential locations under the user's home that a reference never reads. The desktop refuses the
+/// same locations for artifacts.
+pub const SENSITIVE: &[&str] = &[".ssh", ".bashrc", ".zshrc", ".profile", ".bash_profile", ".zprofile", ".netrc", ".pgpass", ".npmrc", ".pypirc", ".mercury/.env", ".mercury/auth.json", ".hermes/.env", ".hermes/auth.json", ".aws", ".gnupg", ".config/gh"];
 
 static PATTERN: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
     r#"(?:^|[^\w/])@(?:(?P<simple>diff|staged)\b|(?P<kind>file|folder|git|url):(?P<value>(?:`[^`\n]+`|"[^"\n]+"|'[^'\n]+')(?::\d+(?:-\d+)?)?|\S+))"#).unwrap());
