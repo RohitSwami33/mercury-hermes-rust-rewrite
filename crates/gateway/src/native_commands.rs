@@ -823,17 +823,25 @@ pub(super) fn parse_goal_command(args: &str) -> Result<GoalInvocation, String> {
         .split_once(char::is_whitespace)
         .map_or((args, ""), |(verb, rest)| (verb, rest.trim()));
     let resume = verb.eq_ignore_ascii_case("resume") || verb.eq_ignore_ascii_case("continue");
-    if resume && turn_count(rest) {
-        let turns = rest.parse::<i64>().unwrap_or(i64::MAX);
-        let max = i64::try_from(GOAL_MAX_CONTINUE_TURNS).unwrap_or(i64::MAX);
-        if !(1..=max).contains(&turns) {
-            return Err(format!(
-                "/goal continue: N must be 1-{GOAL_MAX_CONTINUE_TURNS} turns"
-            ));
+    if resume {
+        if rest.is_empty() {
+            return Ok(GoalInvocation::command(LoopCommand::Continue(None)));
         }
-        return Ok(GoalInvocation::command(LoopCommand::Continue(Some(
-            turns as u64,
-        ))));
+        if turn_count(rest) {
+            let turns = rest.parse::<i64>().unwrap_or(i64::MAX);
+            let max = i64::try_from(GOAL_MAX_CONTINUE_TURNS).unwrap_or(i64::MAX);
+            if !(1..=max).contains(&turns) {
+                return Err(format!(
+                    "/goal continue: N must be 1-{GOAL_MAX_CONTINUE_TURNS} turns"
+                ));
+            }
+            return Ok(GoalInvocation::command(LoopCommand::Continue(Some(
+                turns as u64,
+            ))));
+        }
+        return Err(format!(
+            "/goal continue: '{rest}' is not a valid turn count - use a number 1-{GOAL_MAX_CONTINUE_TURNS}"
+        ));
     }
     // Exact control words already returned, so a verb reaching here has
     // trailing words. Destructive verbs stay out: guessing wrong would end a
@@ -1550,12 +1558,18 @@ mod tests {
             parse_goal_command("resume 5").unwrap(),
             goal(LoopCommand::Continue(Some(5)))
         );
-        for invalid in ["continue 0", "continue -1", "resume +5000", "continue 1001"] {
+        for invalid in [
+            "continue 0",
+            "continue -1",
+            "resume +5000",
+            "continue 1001",
+            "continue 1.5",
+            "resume 5x",
+            "resume 5 extra",
+            "continue the work",
+        ] {
             assert!(parse_goal_command(invalid).is_err(), "{invalid}");
         }
-        let ignored = parse_goal_command("continue the work").unwrap();
-        assert_eq!(ignored.command, LoopCommand::Continue(None));
-        assert!(ignored.note.unwrap().contains("ignored 'the work'"));
         assert_eq!(
             parse_goal_command("status please").unwrap().command,
             LoopCommand::Status
