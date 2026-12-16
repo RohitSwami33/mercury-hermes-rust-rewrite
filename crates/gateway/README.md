@@ -22,6 +22,8 @@ For a standalone gateway, a preferred saved profile endpoint takes precedence ov
 
 Use the JSON-RPC methods `provider.get` and `provider.set` to read or replace the active provider. The API key is write-only. The provider store uses private file permissions. On a host without a usable OS credential store, treat the profile directory as a secret.
 
+On a shared gateway, each mount reads provider modules from its own profile directory. A saved active endpoint takes precedence, including a saved disconnect. The reported source is `profile` for a saved endpoint or a profile-selected module and `environment` for the process fallback. A pending key change fails with `provider_changed` if the source changes while it waits, even when the provider values match. Read the current provider again before retrying.
+
 The CLI creates a random, private `gateway.token` in the selected data directory. On Unix it requires mode `0600` for an existing token file. `--token-file PATH` selects another file; `MERCURY_GATEWAY_SERVER_TOKEN` supplies a token without writing it. An explicit token file takes precedence over the server environment setting. Tokens must contain 32–512 printable ASCII characters without spaces. The secret is never printed by the server.
 
 ### Docker deployment

@@ -435,12 +435,14 @@ async fn serve_host(
     ensure!(!homes.is_empty(), "Supply at least one --profile home");
     let gateway = GatewayHost::bind((host, port).into()).await?;
     mercury_engine::environment::validate_provider()?;
-    let mut plugins = GatewayConfig::new(&homes[0], Config::from_env());
+    // This template carries plugin registrations only. No default profile
+    // should supply a credential to a mounted profile.
+    let mut plugins = GatewayConfig::new(&homes[0], Config::default());
     configure_stock_plugins(&mut plugins);
     let mut profiles = Vec::new();
     let mut served = 0;
     for home in homes {
-        let mut config = GatewayConfig::new(&home, Config::from_env());
+        let mut config = GatewayConfig::for_profile(&home);
         config.hosted_rooms = hosted_rooms;
         install_host_plugins(&mut config, &plugins);
         profiles.push(match gateway.start_profile(config).await {
