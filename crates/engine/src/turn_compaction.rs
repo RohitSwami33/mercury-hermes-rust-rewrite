@@ -17,12 +17,9 @@ impl TurnCompaction {
         budget: usize,
     ) -> Self {
         let eligible = session.settings.subscription_compaction
-            && input == SessionInput::Native
-            && !session.child
-            && !session.scheduled
+            && session.is_personal(input)
             && !controls.unattended
-            && !controls.volatile_history
-            && session.bot_chat.is_none();
+            && !controls.volatile_history;
         provider.configure_compaction(eligible, budget);
         if provider.can_replay_checkpoint(&session.history) {
             Self::Replay
@@ -53,7 +50,61 @@ impl TurnCompaction {
     }
 }
 
+/// A request that only seals the conversation should not outlast a turn's patience.
+const SEAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
 impl Session {
+    /// Only the user's own interactive conversation may use the subscription.
+    fn is_personal(&self, input: SessionInput) -> bool {
+        input == SessionInput::Native && !self.child && !self.scheduled && self.bot_chat.is_none()
+    }
+
+    /// Honor an explicit compression request with a subscription checkpoint
+    /// when this idle conversation is allowed one. `history` is the copy the
+    /// caller commits. It keeps every readable turn and changes only when a
+    /// new checkpoint was attached. Anything but `Ok(true)` means the caller
+    /// should summarize locally: the route is not eligible, or the provider
+    /// did not seal.
+    pub async fn seal_history(
+        &self,
+        history: &mut crate::History,
+        config: crate::Config,
+        options: crate::models::GenerationOptions,
+    ) -> anyhow::Result<bool> {
+        let settings = crate::settings::ProfileSettings::load(&self.profile_root)?;
+        if !settings.subscription_compaction || !self.is_personal(self.input) {
+            return Ok(false);
+        }
+        let mut provider =
+            crate::context::open_chat_route(config, &self.profile_root, &self.directory, options).await?;
+        let route = provider.continuation_route();
+        let mut messages =
+            crate::provider::conversation_messages(history, &self.directory, route.as_deref())?;
+        // Send the prompt and tools the conversation's turns send, so the
+        // provider seals the same prefix it has already read.
+        let key = crate::prompt_snapshot::scope(&self.directory, &self.profile_root, "native");
+        let mut tools = Vec::new();
+        if let Some(pinned) = self.store.prompt_snapshot(&key) {
+            let mut system = pinned.system;
+            if !pinned.plugin_prompt.is_empty() {
+                system.push_str("\n\n");
+                system.push_str(&pinned.plugin_prompt);
+            }
+            crate::redact_system(&mut system, settings.redact_secrets, provider.config());
+            messages[0]["content"] = serde_json::Value::String(system);
+            tools = pinned.tools;
+        }
+        let credentials = provider.failed_credentials();
+        anyhow::ensure!(
+            tools.iter().all(|spec| crate::prompt_snapshot::safe_tool_definition(spec, &credentials)),
+            "The active provider credential conflicts with a saved tool definition"
+        );
+        if settings.redact_secrets {
+            crate::privacy::redact_messages(&mut messages);
+        }
+        tokio::time::timeout(SEAL_TIMEOUT, provider.seal(history, messages, &tools)).await?
+    }
+
     pub(super) async fn refit_checkpoint(
         &mut self,
         reason: crate::provider::RefitRequired,

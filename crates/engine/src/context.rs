@@ -229,10 +229,19 @@ pub async fn compress_history_with_options(
 /// Allow the owning gateway to supply its optional summary policy for manual compression.
 pub async fn compress_history_with_plugin(
     history: &mut History, config: Config, profile: &Path, session: &Path,
-    mut options: crate::models::GenerationOptions, plugin: Option<crate::prompt_cache::OptimizationPlugin>,
+    options: crate::models::GenerationOptions, plugin: Option<crate::prompt_cache::OptimizationPlugin>,
 ) -> Result<bool> {
     let settings = crate::settings::ProfileSettings::load(profile)?;
     let Some(latest) = history.turns.len().checked_sub(1) else { return Ok(false) };
+    let provider = open_chat_route(config, profile, session, options).await?;
+    let budget = turn_tokens(&history.turns[latest]).max(1_000);
+    compress(history, latest, &provider, budget, settings.redact_secrets, session, plugin).await
+}
+
+/// The chat's own provider for maintenance that runs outside a turn.
+pub(crate) async fn open_chat_route(
+    config: Config, profile: &Path, session: &Path, mut options: models::GenerationOptions,
+) -> Result<Provider> {
     if options.api_protocol.is_none() {
         let saved = saved_native_options(&config, Some(profile));
         options.fill_native_route(&saved.native_route());
@@ -240,10 +249,7 @@ pub async fn compress_history_with_plugin(
     if options.session_id.is_empty() {
         options.session_id = crate::opencode_conversation_session(profile, session);
     }
-    let route = utility_route(config, options);
-    let provider = open_utility_route(route).await?;
-    let budget = turn_tokens(&history.turns[latest]).max(1_000);
-    compress(history, latest, &provider, budget, settings.redact_secrets, session, plugin).await
+    open_utility_route(utility_route(config, options)).await
 }
 
 /// The provider, group and session a utility call inherits from the chat.
