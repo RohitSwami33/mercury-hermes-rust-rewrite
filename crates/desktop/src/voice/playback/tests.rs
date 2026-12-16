@@ -396,3 +396,107 @@ fn disabling_a_spoken_reply_ends_the_conversation_before_a_late_poll() {
         assert!(app.voice.conversation && app.voice.recording);
     });
 }
+
+#[test]
+fn a_voice_conversation_starts_only_when_a_speech_output_exists() {
+    isolated_ui_test(|| {
+        let (mut app, fake) = fixture();
+        app.voice.voices.clear();
+        app.voice.microphone = recorder::SILENT_MICROPHONE;
+        app.voice.dictation_check = || None;
+        let reason = app.voice.speech_unavailable().expect("no installed voice is a reason");
+        app.voice.conversation = true;
+        let _ = app.voice_update(Action::Conversation(true));
+        assert!(!app.voice.conversation, "a conversation that cannot speak has no next step");
+        assert!(!app.voice.recording, "the microphone is not opened for a conversation that cannot speak");
+        assert_eq!(app.voice.error.as_deref(), Some(reason));
+
+        app.voice.voices.push(Voice { id: "test".into(), name: "Test".into(), locale: String::new() });
+        app.voice.error = None;
+        let _ = app.voice_update(Action::Conversation(true));
+        assert!(app.voice.conversation && app.voice.recording, "an installed output starts the conversation");
+        assert!(app.voice.error.is_none());
+        assert!(fake.0.borrow().messages.is_empty());
+        let _ = app.voice_update(Action::CancelRecord);
+    });
+}
+
+#[test]
+fn a_spoken_conversation_speaks_and_resumes_once_with_automatic_reading_off() {
+    isolated_ui_test(|| {
+        let (mut app, fake) = fixture();
+        app.voice.preferences.auto_read = false;
+        app.voice.conversation = true;
+        app.voice.microphone = recorder::SILENT_MICROPHONE;
+        app.voice.dictation_check = || None;
+        let _ = app.read_finished_reply();
+        assert_eq!(fake.0.borrow().messages, ["Completed reply"], "a conversation speaks even when automatic reading is off");
+        let epoch = app.voice.speech_epoch;
+        fake.0.borrow_mut().playing = true;
+        let _ = app.voice_update(Action::PollSpeech(epoch));
+        assert!(app.voice.speaking.is_some() && !app.voice.recording);
+        fake.0.borrow_mut().playing = false;
+        let _ = app.voice_update(Action::PollSpeech(epoch));
+        assert!(app.voice.recording, "a finished reply reopens the microphone once");
+        let polls = fake.0.borrow().polls;
+        let _ = app.voice_update(Action::PollSpeech(epoch));
+        assert_eq!(fake.0.borrow().polls, polls, "the same poll cannot listen twice");
+        let _ = app.voice_update(Action::CancelRecord);
+    });
+}
+
+#[test]
+fn a_stale_playback_poll_cannot_listen_after_the_conversation_stops() {
+    isolated_ui_test(|| {
+        let (mut app, fake) = fixture();
+        app.voice.conversation = true;
+        app.voice.microphone = recorder::SILENT_MICROPHONE;
+        app.voice.dictation_check = || None;
+        let _ = app.read_finished_reply();
+        let epoch = app.voice.speech_epoch;
+        assert!(app.voice.speaking.is_some());
+        let _ = app.voice_update(Action::Conversation(false));
+        assert!(!app.voice.conversation && app.voice.speaking.is_none());
+        let polls = fake.0.borrow().polls;
+        fake.0.borrow_mut().playing = false;
+        let _ = app.voice_update(Action::PollSpeech(epoch));
+        assert!(!app.voice.recording, "a poll from the stopped utterance must not listen again");
+        assert_eq!(fake.0.borrow().polls, polls);
+    });
+}
+
+#[test]
+fn a_missing_speech_output_never_falls_back_to_another_voice() {
+    isolated_ui_test(|| {
+        let (mut app, fake) = fixture();
+        app.voice.voices.clear();
+        app.voice.conversation = true;
+        let _ = app.read_reply("reply".into(), "answer".into());
+        assert!(!app.voice.conversation, "a reply that cannot be spoken ends the conversation");
+        assert!(app.voice.speaking.is_none());
+        assert!(fake.0.borrow().messages.is_empty(), "no other speech path is tried");
+        assert!(app.voice.error.is_some());
+    });
+}
+
+#[test]
+fn a_conversation_that_lost_its_speech_output_ends_with_a_reason() {
+    isolated_ui_test(|| {
+        let (mut app, fake) = fixture();
+        app.voice.conversation = true;
+        app.voice.voices.clear();
+        let reason = app.voice.speech_unavailable().unwrap();
+        let _ = app.read_finished_reply();
+        assert!(!app.voice.conversation);
+        assert_eq!(app.voice.error.as_deref(), Some(reason));
+        assert!(fake.0.borrow().messages.is_empty());
+
+        app.voice.error = None;
+        app.voice.end_unspoken_conversation();
+        assert!(app.voice.error.is_none(), "an idle voice state is untouched");
+        app.voice.voices.push(Voice { id: "test".into(), name: "Test".into(), locale: String::new() });
+        app.voice.conversation = true;
+        app.voice.end_unspoken_conversation();
+        assert!(app.voice.conversation && app.voice.error.is_none(), "a conversation that can speak stays on");
+    });
+}
