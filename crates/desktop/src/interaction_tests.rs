@@ -1543,9 +1543,9 @@ async fn composer_context_menu_actions() {
     assert!(window.app.composer.text().is_empty(), "cut removes the selection");
 
     let epoch = window.app.run_id;
-    window.dispatch(Message::PasteIntoComposer(epoch.wrapping_sub(1), Some("old chat".into())));
+    window.dispatch(Message::PasteIntoComposer(epoch.wrapping_sub(1), window.app.draft_epoch, Some("old chat".into())));
     assert!(window.app.composer.text().is_empty(), "a stale clipboard result leaves the new chat alone");
-    window.dispatch(Message::PasteIntoComposer(epoch, Some("current chat".into())));
+    window.dispatch(Message::PasteIntoComposer(epoch, window.app.draft_epoch, Some("current chat".into())));
     assert_eq!(window.app.composer.text().trim_end(), "current chat");
 
     let _ = root;
