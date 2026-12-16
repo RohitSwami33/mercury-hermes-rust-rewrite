@@ -656,9 +656,10 @@ mod tests {
         let canceller = {
             let discard = discard.clone();
             std::thread::spawn(move || {
-                transcribing.recv().unwrap();
-                discard.cancel();
-                cancelled.send(()).unwrap();
+                if transcribing.recv().is_ok() {
+                    discard.cancel();
+                    cancelled.send(()).unwrap();
+                }
             })
         };
         let mut transcriptions = 0;
@@ -669,6 +670,8 @@ mod tests {
             proceed.recv().unwrap();
             Ok("words".into())
         });
+        // A take that never reached the transcriber releases the canceller instead of hanging.
+        drop(started);
         canceller.join().unwrap();
         assert_eq!(transcriptions, 1);
         let mut signals = Vec::new();
