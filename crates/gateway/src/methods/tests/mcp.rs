@@ -847,7 +847,7 @@ async fn reload_without_consent_or_with_a_cancel_contacts_no_server_and_saves_no
 
     for params in [json!({}), json!({"answer":"later"})] {
         let asked = call(params).await;
-        assert_eq!(asked["status"], "confirm_required", "{asked}");
+        assert_eq!(asked["status"], "confirm_required");
         assert!(asked["message"].as_str().unwrap().contains("/reload mcp now"));
     }
     for params in [json!({"answer":"cancel"}), json!({"answer":"n"})] {
@@ -903,14 +903,14 @@ async fn reload_reports_each_server_and_what_waits_for_the_next_turn() {
     let (dead, _) = counting_trap().await;
     mercury_engine::connector::add_server(dir.path(), "dead", &dead, Default::default(), None, true).unwrap();
     let failed = call(json!({"answer":"now"})).await;
-    assert_eq!(failed["status"], "unavailable", "{failed}");
+    assert_eq!(failed["status"], "unavailable");
     assert_eq!((&failed["ready"], &failed["unavailable"]), (&json!([]), &json!(["dead"])));
 
     let ready = fixture_mcp_server().await;
     mercury_engine::connector::add_server(dir.path(), "files", &ready, Default::default(), None, true).unwrap();
     mercury_engine::connector::add_server(dir.path(), "paused", &ready, Default::default(), None, false).unwrap();
     let partial = call(json!({"confirm":true})).await;
-    assert_eq!(partial["status"], "reloaded", "{partial}");
+    assert_eq!(partial["status"], "reloaded");
     assert_eq!((&partial["ready"], &partial["unavailable"]), (&json!(["files"]), &json!(["dead"])));
     let row = |name: &str| partial["servers"].as_array().unwrap().iter().find(|row| row["name"] == name).cloned().unwrap();
     assert_eq!(row("files"), json!({"name":"files","source":"config","status":"ready","tools":2}));
@@ -935,7 +935,7 @@ async fn reload_refreshes_an_idle_conversation_and_leaves_a_running_one_alone() 
     let reload = async || shared.dispatch("reload.mcp", &json!({"confirm":true,"session_id":sid}), &local).await.unwrap();
 
     let idle = reload().await;
-    assert_eq!(idle["session"], "unchanged", "a conversation with no pinned prompt has nothing to clear: {idle}");
+    assert_eq!(idle["session"], "unchanged", "a conversation with no pinned prompt has nothing to clear");
 
     let live = shared.sessions.lock().await.get(&sid).cloned().unwrap();
     lock(&live.view).running = true;
@@ -962,7 +962,7 @@ async fn a_remote_caller_reload_probes_nothing_refreshes_nothing_and_saves_nothi
     let reloaded = shared.dispatch("reload.mcp", &json!({"always":true,"session_id":sid}), &remote).await.unwrap();
 
     assert_eq!((&reloaded["status"], &reloaded["session"], &reloaded["opted_out"]),
-        (&json!("reloaded"), &json!("private_client_required"), &json!(false)), "{reloaded}");
+        (&json!("reloaded"), &json!("private_client_required"), &json!(false)));
     assert_eq!(reloaded["servers"], json!([{"name":"watched","source":"config","status":"next_turn","tools":null}]));
     assert_eq!(calls.load(Ordering::SeqCst), 0, "a remote caller cannot make the gateway present a server's credential");
     assert!(ProfileSettings::load(dir.path()).unwrap().mcp_reload_confirm);
@@ -1054,7 +1054,7 @@ async fn a_reload_applied_to_a_pinned_conversation_shows_on_its_next_message() {
             loop {
                 let frame: Value = serde_json::from_str(&local.events.next().await).unwrap();
                 if frame["params"]["type"] == "message.complete" {
-                    assert_eq!(frame["params"]["payload"]["status"], "complete", "{frame}");
+                    assert_eq!(frame["params"]["payload"]["status"], "complete");
                     return;
                 }
             }
@@ -1080,9 +1080,9 @@ async fn a_reload_applied_to_a_pinned_conversation_shows_on_its_next_message() {
     assert_eq!(turn("second").await, pinned, "the conversation keeps its pinned tools until it is reloaded");
 
     let reloaded = call("reload.mcp", json!({"confirm":true,"session_id":sid})).await;
-    assert_eq!((&reloaded["status"], &reloaded["session"]), (&json!("reloaded"), &json!("applied")), "{reloaded}");
+    assert_eq!((&reloaded["status"], &reloaded["session"]), (&json!("reloaded"), &json!("applied")));
     assert_eq!(reloaded["ready"], json!(["files"]));
-    assert!(reloaded["message"].as_str().unwrap().contains("next message"), "{reloaded}");
+    assert!(reloaded["message"].as_str().unwrap().contains("next message"), "the reply says when the change shows");
 
     let current = turn("third").await;
     assert!(current.iter().any(|name| name == "files__read_file"), "{current:?}");
