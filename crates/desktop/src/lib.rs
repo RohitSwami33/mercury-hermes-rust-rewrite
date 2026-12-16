@@ -776,7 +776,7 @@ impl Mercury {
         let system_theme=if self.appearance.preferences.mode==appearance::Mode::System && appearance::kde_session() {iced::time::every(std::time::Duration::from_secs(5)).map(|_|Message::SystemThemePoll)}else{Subscription::none()};
         let preview=if self.screen==Screen::Artifacts && self.artifacts.html_preview().is_some() {iced::time::every(std::time::Duration::from_millis(500)).map(|_|Message::WebviewTick)}else{Subscription::none()};
         // Keep an idle goal's age current, so its dismissal appears while the window sits open.
-        let goal=if self.chat.goal.has_goal() {iced::time::every(std::time::Duration::from_secs(60)).map(|_|Message::Goal(chat_view::approval_mode::goal::Action::Tick))}else{Subscription::none()};
+        let goal=if self.chat.goal.wants_read(self.chat.session_id(), self.run_id) {iced::time::every(std::time::Duration::from_secs(60)).map(|_|Message::Goal(chat_view::approval_mode::goal::Action::Tick))}else{Subscription::none()};
         // The main window's id, for the native preview webview (window::latest can run before it opens).
         let window=iced::window::open_events().map(|id|Message::WindowId(Some(id)));
         let window = if window_frame::INTEGRATED { Subscription::batch([window, window_frame::subscription()]) } else { window };

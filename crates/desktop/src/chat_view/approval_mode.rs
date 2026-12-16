@@ -300,13 +300,15 @@ pub(crate) mod goal {
     use crate::i18n::tr_format;
     use crate::remote;
     use mercury_engine::CancellationToken;
-    use serde_json::{Value, json};
+    use serde_json::Value;
     use std::sync::Arc;
 
     /// A goal untouched this long while the session sits idle has died off: nothing will move it.
     pub(crate) const STALE_AFTER_MS: u64 = 6 * 60 * 60 * 1000;
     /// A read older than this is no evidence for a one-click destructive action.
     pub(crate) const FRESH_FOR_MS: u64 = 60_000;
+    /// A transient read failure is retried this many times before the row stays stale.
+    const MAX_RETRIES: u8 = 3;
     const HOUR_MS: u64 = 60 * 60 * 1000;
 
     pub(crate) fn now_ms() -> u64 {
@@ -384,11 +386,6 @@ pub(crate) mod goal {
                 .get("parked")
                 .is_some_and(|parked| !parked.is_null()),
         })
-    }
-
-    /// A shown goal whose evidence has aged out is re-read; a fresh one needs nothing.
-    pub(crate) fn should_reread(shown: bool, fresh: bool) -> bool {
-        shown && !fresh
     }
 
     fn millis(seconds: f64) -> u64 {
@@ -494,6 +491,10 @@ pub(crate) mod goal {
         pub(crate) reading: Option<Arc<Request>>,
         pub(crate) error: Option<String>,
         pub(crate) pending: Option<Arc<Request>>,
+        /// The session the latest read was started for, and its window generation.
+        pub(crate) target: Option<(String, u64)>,
+        /// Failed reads are retried on the age tick, this many at most.
+        retries: u8,
     }
 
     impl State {
@@ -539,10 +540,35 @@ pub(crate) mod goal {
                 .is_some_and(|snapshot| dismissable(snapshot, busy, now_ms))
         }
 
-        pub(crate) fn has_goal(&self) -> bool {
+        fn has_goal(&self) -> bool {
             self.read
                 .as_ref()
                 .is_some_and(|read| read.snapshot.goal.is_some())
+        }
+
+        /// Whether the age timer should run for this chat: a shown goal can go stale, and a failed
+        /// read is retried while attempts remain. Another session's state, a dismissal in flight or
+        /// a read already running holds nothing.
+        pub(crate) fn wants_read(&self, sid: Option<&str>, epoch: u64) -> bool {
+            let Some((target, target_epoch)) = self.target.as_ref() else {
+                return false;
+            };
+            if Some(target.as_str()) != sid
+                || *target_epoch != epoch
+                || self.pending.is_some()
+                || self.reading.is_some()
+            {
+                return false;
+            }
+            match &self.error {
+                Some(_) => self.retries < MAX_RETRIES,
+                None => self.has_goal(),
+            }
+        }
+
+        /// Whether a tick should read again: the evidence aged out, or a retry is due.
+        pub(crate) fn should_read(&self, sid: Option<&str>, epoch: u64, now_ms: u64) -> bool {
+            self.wants_read(sid, epoch) && self.fresh(sid, epoch, now_ms).is_none()
         }
 
         pub(crate) fn learn(&mut self, value: &Value, sid: &str, epoch: u64, now_ms: u64) {
@@ -550,6 +576,7 @@ pub(crate) mod goal {
                 Some(snapshot) => {
                     self.read = Some(Read { snapshot, sid: sid.to_owned(), epoch, at_ms: now_ms });
                     self.error = None;
+                    self.retries = 0;
                 }
                 None => self.failed(tr_format!("The gateway returned an unreadable goal snapshot.", "网关返回了无法解析的目标状态。", "閘道傳回了無法解析的目標狀態。")),
             }
@@ -557,8 +584,9 @@ pub(crate) mod goal {
 
         pub(crate) fn failed(&mut self, error: String) {
             // A failed read is never evidence: the dismiss affordance goes with it.
-            self.read = None;
+            // The last snapshot stays only so the row does not vanish; `fresh` still refuses it.
             self.error = Some(error);
+            self.retries = self.retries.saturating_add(1);
         }
     }
 
@@ -571,6 +599,7 @@ pub(crate) mod goal {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use serde_json::json;
         use crate::interaction_tests::{element_texts, in_isolated_profile};
 
         const HOUR: u64 = 3_600_000;
@@ -685,15 +714,70 @@ pub(crate) mod goal {
         }
 
         #[test]
-        fn a_shown_goal_is_reread_only_when_its_evidence_aged_out() {
-            for (shown, fresh, reread) in [
-                (true, false, true),
-                (true, true, false),
-                (false, false, false),
-                (false, true, false),
-            ] {
-                assert_eq!(should_reread(shown, fresh), reread, "shown={shown} fresh={fresh}");
+        fn retries_are_bounded_and_belong_to_one_chat() {
+            let mut state = State::default();
+            state.target = Some(("chat-a".into(), 1));
+            for attempt in 1..=3 {
+                state.failed(format!("attempt {attempt}"));
+                assert_eq!(state.wants_read(Some("chat-a"), 1), attempt < 3, "attempt {attempt}");
+                assert_eq!(state.should_read(Some("chat-a"), 1, 0), attempt < 3, "a retry is due while attempts remain");
             }
+            // Another session, or another window generation, never keeps this timer.
+            assert!(!state.wants_read(Some("chat-b"), 1));
+            assert!(!state.wants_read(Some("chat-a"), 2));
+            assert!(!state.wants_read(None, 1));
+            // A successful read settles the failure and resets the budget.
+            state.learn(&control("paused", 1.0, "rev"), "chat-a", 1, 0);
+            assert!(state.error.is_none());
+            assert!(state.wants_read(Some("chat-a"), 1));
+            state.failed("again".into());
+            assert!(state.wants_read(Some("chat-a"), 1), "the budget restarted");
+        }
+
+        #[tokio::test]
+        async fn a_failed_read_is_retried_without_reopening_the_chat() {
+            if !in_isolated_profile() {
+                return;
+            }
+            let (mut app, connection) = crate::chat_view::goal_test_app();
+            app.chat.connection = Some(connection.clone());
+            app.chat.sid = Some("chat-a".into());
+            app.chat.ready = true;
+            let epoch = app.run_id;
+            let now = 10 * HOUR;
+            let request = |sid: &str| Arc::new(Request {
+                connection: connection.clone(),
+                epoch,
+                sid: sid.into(),
+                revision: String::new(),
+                cancel: CancellationToken::new(),
+            });
+
+            // An initial read that fails keeps a bounded retry alive instead of dropping the timer.
+            let read = request("chat-a");
+            app.chat.goal.target = Some(("chat-a".into(), epoch));
+            app.chat.goal.reading = Some(read.clone());
+            let _ = app.finish_goal(Reply { request: read, op: Op::Read, result: Err("transient".into()) });
+            assert_eq!(app.chat.goal.error.as_deref(), Some("transient"));
+            assert!(app.chat.goal.wants_read(Some("chat-a"), epoch), "a failed read keeps the age timer");
+            assert!(app.chat.goal.should_read(Some("chat-a"), epoch, now), "the next tick retries");
+            assert!(!app.chat.goal.can_dismiss(Some("chat-a"), epoch, now, false), "a failed read is never evidence");
+
+            // The retry answers, and the chat was not reopened.
+            let retry = request("chat-a");
+            app.chat.goal.reading = Some(retry.clone());
+            let _ = app.finish_goal(Reply { request: retry, op: Op::Read, result: Ok(control("paused", 1.0, "rev-1")) });
+            assert!(app.chat.goal.error.is_none());
+            assert!(app.chat.goal.can_dismiss(Some("chat-a"), epoch, now, false));
+
+            // A read in flight holds the timer, and switching chats drops the old one.
+            let stale = request("chat-a");
+            app.chat.goal.reading = Some(stale.clone());
+            assert!(!app.chat.goal.wants_read(Some("chat-a"), epoch));
+            app.chat.sid = Some("chat-b".into());
+            assert!(!app.chat.goal.wants_read(Some("chat-b"), epoch));
+            let _ = app.finish_goal(Reply { request: stale, op: Op::Read, result: Ok(control("paused", 1.0, "rev-2")) });
+            assert!(!app.chat.goal.can_dismiss(Some("chat-b"), epoch, now, false), "the old chat's reply cannot enable the new one");
         }
 
         #[test]
@@ -802,7 +886,7 @@ pub(crate) mod goal {
             app.chat.goal.reading = Some(live.clone());
             let _ = app.finish_goal(Reply { request: live, op: Op::Read, result: Err("gateway said no".into()) });
             assert_eq!(app.chat.goal.error.as_deref(), Some("gateway said no"));
-            assert!(app.chat.goal.current(Some("chat-a"), epoch).is_none());
+            assert!(!app.chat.goal.can_dismiss(Some("chat-a"), epoch, now_ms(), false), "a failed read is never evidence");
 
             // A clear applies only to the pending request.
             let clear = make("rev-1", epoch, "chat-a");
@@ -810,7 +894,7 @@ pub(crate) mod goal {
             let impostor = make("rev-1", epoch, "chat-a");
             let _ = app.finish_goal(Reply { request: impostor, op: Op::Clear, result: Ok(control("paused", 1.0, "rev-2")) });
             assert!(app.chat.goal.pending.is_some(), "another request does not settle the pending one");
-            assert!(app.chat.goal.current(Some("chat-a"), epoch).is_none());
+            assert_eq!(app.chat.goal.current(Some("chat-a"), epoch).unwrap().revision, "rev-1", "the impostor's answer landed");
 
             // The matching clear applies the owner's answer.
             let _ = app.finish_goal(Reply { request: clear, op: Op::Clear, result: Ok(control("active", 2.0, "rev-3")) });

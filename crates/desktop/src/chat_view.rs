@@ -1755,7 +1755,7 @@ mod kept_row_tests {
     }
 }
 
-use approval_mode::goal::{Action, Op, Reply, Request, now_ms, should_reread};
+use approval_mode::goal::{Action, Op, Reply, Request, now_ms};
 
 /// The app plus a pooled connection for the goal fixtures: they must not name the app type
 /// themselves, or the architecture scan counts this module as another dependent of the root hub.
@@ -1804,6 +1804,7 @@ impl Mercury {
             revision: String::new(),
             cancel: CancellationToken::new(),
         });
+        self.chat.goal.target = Some((request.sid.clone(), request.epoch));
         self.chat.goal.reading = Some(request.clone());
         Task::perform(
             async move {
@@ -1942,17 +1943,11 @@ impl Mercury {
         match action {
             Action::Tick => {
                 let now = now_ms();
-                let shown = self
+                if self
                     .chat
                     .goal
-                    .current(self.chat.sid.as_deref(), self.run_id)
-                    .is_some_and(|snapshot| snapshot.goal.is_some());
-                let fresh = self
-                    .chat
-                    .goal
-                    .fresh(self.chat.sid.as_deref(), self.run_id, now)
-                    .is_some();
-                if should_reread(shown, fresh) {
+                    .should_read(self.chat.session_id(), self.run_id, now)
+                {
                     return self.refresh_goal();
                 }
                 Task::none()
