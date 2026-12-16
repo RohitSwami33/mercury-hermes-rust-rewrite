@@ -762,8 +762,9 @@ impl OpenAiStream {
         }
         let chunk: Chunk =
             serde_json::from_str(data).map_err(|_| anyhow!("Invalid provider stream event"))?;
-        if let Some(error) = chunk.error {
-            return Err(provider_error(&error));
+        if chunk.error.is_some() {
+            let event: Value = serde_json::from_str(data).map_err(|_| anyhow!("Invalid provider stream event"))?;
+            return Err(provider_error(&event));
         }
         if let Some(usage) = chunk.usage.as_ref().and_then(crate::usage::Usage::chat) {
             self.usage = Some(usage);
@@ -879,7 +880,7 @@ impl AnthropicStream {
             .as_str()
             .ok_or_else(|| anyhow!("Missing Anthropic event type"))?;
         match kind {
-            "error" => return Err(provider_error(&value["error"])),
+            "error" => return Err(provider_error(&value)),
             "ping" => {}
             "message_start" => {
                 ensure!(!self.started, "Anthropic started the same message twice");
@@ -1195,18 +1196,23 @@ pub(crate) fn is_overflow(error: &anyhow::Error) -> Option<bool> {
     error.downcast_ref::<ProviderFailure>().map(|failure| failure.kind == FailureKind::Overflow && !failure.committed)
 }
 
-fn provider_error(value: &Value) -> anyhow::Error {
-    let message = value
-        .get("message")
-        .and_then(Value::as_str)
-        .or_else(|| value["detail"].as_str())
-        .or_else(|| value.as_str())
-        .unwrap_or("Unknown provider error");
-    let status = ["status", "status_code", "code"].into_iter()
-        .find_map(|field| value[field].as_u64().or_else(|| value[field].as_str()?.parse().ok()))
+/// An error a provider sent inside its stream. `event` is the whole event: the error is its
+/// `error` member when it has one, and the event itself otherwise. Fields beside `error` still
+/// count, because some proxies put the only usable code there.
+fn provider_error(event: &Value) -> anyhow::Error {
+    let error = event.get("error").filter(|error| !error.is_null()).unwrap_or(event);
+    let parts = [error, event];
+    let named = parts.iter().find_map(|part| {
+        part.get("message").and_then(Value::as_str).or_else(|| part["detail"].as_str()).or_else(|| part.as_str())
+    });
+    let message = named.unwrap_or("Unknown provider error");
+    let status = parts.iter()
+        .flat_map(|part| ["status", "status_code", "code"].map(|field| &part[field]))
+        .find_map(|field| field.as_u64().or_else(|| field.as_str()?.parse().ok()))
         .and_then(|code| reqwest::StatusCode::from_u16(u16::try_from(code).ok()?).ok());
-    let kind = classify_failure(status, value, message, true);
-    let mut failure = ProviderFailure::new(kind, format!("Provider stream error — {message}"));
+    let kind = classify_failure(status, event, message, true);
+    let detail = upstream_detail(Some(event), named).unwrap_or_else(|| message.to_owned());
+    let mut failure = ProviderFailure::new(kind, format!("Provider stream error — {detail}"));
     failure.status = status;
     failure.into()
 }
@@ -1225,6 +1231,8 @@ fn classify_failure(status: Option<reqwest::StatusCode>, value: &Value, message:
     if status == Some(402) || has_code(&[
         "insufficient_quota", "usage_limit_reached", "quota_exceeded", "billing_hard_limit_reached",
         "payment_required", "insufficient_credits", "upgrade_required",
+        // An account out of credit is reported with 403 and a generic `api_error` type by some proxies.
+        "insufficient_balance", "insufficient_funds", "insufficient_user_quota",
     ]) {
         return Quota;
     }
@@ -2723,7 +2731,7 @@ impl Provider {
                 }
                 if event.event == "error" && self.protocol == Protocol::OpenAi {
                     let error: Value = serde_json::from_str(&event.data).unwrap_or(Value::Null);
-                    return Err(provider_error(error.get("error").unwrap_or(&error)));
+                    return Err(provider_error(&error));
                 }
                 let done = match self.protocol {
                     Protocol::OpenAi => openai.accept(&event.data, emit),
@@ -3010,8 +3018,7 @@ impl ResponsesStream {
                 return Ok(true);
             }
             "response.failed" | "error" | "response.error" => {
-                let error = event.pointer("/response/error").or(event.get("error")).unwrap_or(&event);
-                return Err(provider_error(error));
+                return Err(provider_error(event.pointer("/response/error").unwrap_or(&event)));
             }
             "response.incomplete" => bail!("The provider stopped this response early ({})", event.pointer("/response/incomplete_details/reason").and_then(Value::as_str).unwrap_or("incomplete")),
             _ => {}
@@ -3097,8 +3104,8 @@ pub(crate) async fn http_error(mut response: Response, authenticated: bool, kind
         failure.set_retry_after(retry_after);
         failure.into()
     };
-    if let Some(reason) = reason {
-        return failure(format!("Provider HTTP {status} — {reason}"));
+    if let Some(detail) = upstream_detail(value.as_ref(), reason) {
+        return failure(format!("Provider HTTP {status} — {detail}"));
     }
     let hint = match status.as_u16() {
         401 => "Authentication rejected; sign in again or check this endpoint's API key",
@@ -3117,6 +3124,30 @@ pub(crate) async fn http_error(mut response: Response, authenticated: bool, kind
         "non-JSON error"
     };
     failure(format!("Provider HTTP {status} — {hint} ({format}; content type: {content_type})"))
+}
+
+/// What the provider said went wrong: its message, led by its error code when the message does
+/// not already name it. The code is often the only actionable part (`insufficient_balance`).
+fn upstream_detail(value: Option<&Value>, reason: Option<&str>) -> Option<String> {
+    // The nested code wins when it is usable; a null, empty, numeric or malformed one falls back
+    // to the top-level code instead of hiding it.
+    let usable = |code: &&str| {
+        (1..=64).contains(&code.len())
+            && code.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+            && code.bytes().any(|byte| byte.is_ascii_alphabetic())
+    };
+    let code = value.and_then(|value| {
+        [value.pointer("/error/code"), value.get("code")].into_iter()
+            .find_map(|candidate| candidate.and_then(Value::as_str).filter(usable))
+    });
+    match (code, reason) {
+        (Some(code), Some(reason)) if !reason.to_ascii_lowercase().contains(&code.to_ascii_lowercase()) => {
+            Some(format!("{code}: {reason}"))
+        }
+        (_, Some(reason)) => Some(reason.to_owned()),
+        (Some(code), None) => Some(code.to_owned()),
+        (None, None) => None,
+    }
 }
 
 /// Command Code error codes that need more than a generic class: `upgrade_required` is quota

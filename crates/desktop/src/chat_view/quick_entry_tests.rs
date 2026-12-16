@@ -79,7 +79,7 @@ fn acknowledge(app: &mut Mercury, prompt: &str) {
         .expect("the capture submits a separate prompt");
     assert_eq!(pending.params["text"], prompt);
     assert!(pending.params.get("attachments").is_none());
-    assert!(!pending.from_composer);
+    assert_eq!(pending.origin, Origin::QuickEntry);
     let id = pending.id.clone();
     let _ = app.gateway_update(remote::Update::Submitted(id, Ok(json!({}))));
     assert!(app.chat.pending.is_none());
@@ -115,8 +115,8 @@ fn slash_prompts_keep_their_command_semantics_outside_the_composer() {
                 "Side question — answer it without changing the current task:\n\nwhere",
             ),
             (
-                "/goal finish",
-                "Standing goal for this session — keep working on it across turns until it is achieved:\n\nfinish",
+                "/review",
+                "Independently review the work just discussed (code, docs or PR). Report concrete issues, most severe first.",
             ),
         ] {
             let summary = draft_chat(&mut app, false);
@@ -124,6 +124,14 @@ fn slash_prompts_keep_their_command_semantics_outside_the_composer() {
             assert_eq!(app.chat.pending.as_ref().unwrap().params["text"], expected);
             assert_draft(&app, &summary);
         }
+        // A goal command belongs to the owner parser, not to the model.
+        let summary = draft_chat(&mut app, false);
+        let task = crate::slash::run_with_origin(&mut app, "/goal finish", false).unwrap();
+        assert!(app.banner.is_none(), "the goal command runs natively");
+        assert!(app.chat.pending.is_none(), "a goal command submits no model prompt");
+        assert!(app.chat.pending_plugin.is_none(), "a ready chat dispatches at once");
+        drop(task);
+        assert_draft(&app, &summary);
         for (running, line, sends_literal) in [
             (true, "/queue /skills", true),
             (false, "/queue /skills", false),
@@ -164,7 +172,7 @@ fn composer_waits_for_pending_files_and_releases_a_held_prompt_with_its_attachme
         app.config = config;
         let _ = crate::starter::release(&mut app);
         let pending = app.chat.pending.as_ref().unwrap();
-        assert!(pending.from_composer);
+        assert_eq!(pending.origin, Origin::Composer);
         assert_eq!(pending.params["text"], "Held question");
         assert_eq!(pending.params["attachments"], json!(app.draft_files.files));
     });
@@ -229,7 +237,7 @@ fn a_failed_composer_send_is_not_offered_in_quick_entry() {
         app.composer = text_editor::Content::with_text("Sent from the composer");
         let _ = app.update(Message::Send);
         let pending = app.chat.pending.as_ref().expect("the composer submits its prompt");
-        assert!(pending.from_composer);
+        assert_eq!(pending.origin, Origin::Composer);
         let id = pending.id.clone();
         let _ = app.gateway_update(remote::Update::Submitted(id, Err("fixture failure".into())));
         // Only a Quick Entry capture is kept for retry; the composer still holds its own text.
@@ -536,7 +544,7 @@ fn ordinary_composer_commands_still_send_and_clear_their_own_attachments() {
         app.composer = text_editor::Content::with_text("/plan check the build");
         let _ = app.update(Message::Send);
         let pending = app.chat.pending.as_ref().unwrap();
-        assert!(pending.from_composer);
+        assert_eq!(pending.origin, Origin::Composer);
         assert_eq!(pending.params["attachments"], json!(app.draft_files.files));
         let id = pending.id.clone();
         let _ = app.gateway_update(remote::Update::Submitted(id, Ok(json!({}))));
@@ -588,7 +596,7 @@ fn a_clipboard_read_from_an_ended_draft_lands_nowhere() {
         let read = app.draft_epoch;
         let _ = app.update(Message::Send);
         let pending = app.chat.pending.as_ref().expect("the composer submits");
-        assert!(pending.from_composer);
+        assert_eq!(pending.origin, Origin::Composer);
         let id = pending.id.clone();
         let _ = app.gateway_update(remote::Update::Submitted(id, Ok(json!({}))));
         assert!(app.composer.text().is_empty());

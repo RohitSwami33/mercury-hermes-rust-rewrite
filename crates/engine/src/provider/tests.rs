@@ -621,34 +621,38 @@ async fn openai_stream_assembles_parallel_tool_deltas_over_real_http() {
 
 #[tokio::test]
 async fn native_anthropic_stream_assembles_tools_and_sends_native_headers() {
-    let (captured_tx, mut captured_rx) = mpsc::channel(1);
+    // Every request is kept and none waits on the test, so a stream that is read as ending early
+    // or never ending shows up as a failed call or a second request instead of a stalled handler.
+    let requests = Arc::new(std::sync::Mutex::new(Vec::<(HeaderMap, Value)>::new()));
+    let seen = requests.clone();
     let router = Router::new().route(
         "/v1/messages",
-        post(
-            move |headers: HeaderMap, Json(body): Json<Value>| async move {
-                captured_tx.send((headers, body)).await.unwrap();
-                sse(ANTHROPIC_TOOLS)
-            },
-        ),
+        post(move |headers: HeaderMap, Json(body): Json<Value>| {
+            seen.lock().unwrap().push((headers, body));
+            async { sse(ANTHROPIC_TOOLS) }
+        }),
     );
     let (base, server) = serve(router).await;
     let mut config = config(format!("{base}/v1/messages"));
     config.api_key = "unit-test-key".into();
     let provider = Provider::new(config).unwrap();
     let mut text = String::new();
-    let calls = provider
-        .stream(user_messages(), |delta| {
-            text.push_str(delta);
-            Ok(())
-        })
+    let stream = provider.stream(user_messages(), |delta| {
+        text.push_str(delta);
+        Ok(())
+    });
+    let calls = tokio::time::timeout(Duration::from_secs(20), stream)
         .await
+        .expect("the stream settles without waiting on a retry")
         .unwrap();
     assert_eq!(text, "I'll read the note.");
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0].id, "toolu_read");
     assert_eq!(calls[0].arguments, "{\"path\":\"notes/hello.txt\"}");
     assert_eq!(calls[1].arguments, "{}");
-    let (headers, body) = captured_rx.recv().await.unwrap();
+    let mut requests = std::mem::take(&mut *requests.lock().unwrap());
+    assert_eq!(requests.len(), 1, "a complete stream is not requested again");
+    let (headers, body) = requests.remove(0);
     assert_eq!(headers["x-api-key"], "unit-test-key");
     assert_eq!(headers["anthropic-version"], "2023-06-01");
     assert!(!headers.contains_key("authorization"));
@@ -1422,6 +1426,136 @@ async fn transient_retry_is_bounded_and_never_reopens_a_stream_after_model_outpu
         assert_eq!(attempts.load(Ordering::SeqCst), if output.is_empty() { 2 } else { 1 });
         server.abort();
     }
+}
+
+#[test]
+fn an_upstream_error_code_leads_the_message_unless_the_message_names_it() {
+    let detail = |body: Value| {
+        let reason = body.pointer("/error/message").and_then(Value::as_str).map(str::to_owned);
+        upstream_detail(Some(&body), reason.as_deref())
+    };
+    assert_eq!(
+        detail(json!({"error":{"code":"insufficient_balance","message":"Insufficient account balance","type":"api_error"}})).as_deref(),
+        Some("insufficient_balance: Insufficient account balance")
+    );
+    assert_eq!(detail(json!({"code":"model_api_key_required","error":{"message":"No key"}})).as_deref(), Some("model_api_key_required: No key"));
+    assert_eq!(detail(json!({"error":{"code":"Invalid_Api_Key","message":"invalid_api_key for this route"}})).as_deref(), Some("invalid_api_key for this route"));
+    assert_eq!(detail(json!({"error":{"code":"insufficient_balance"}})).as_deref(), Some("insufficient_balance"));
+    assert_eq!(detail(json!({"error":{"message":"Denied"}})).as_deref(), Some("Denied"));
+    // A status number, free text or an oversized value is not an error code.
+    for code in [json!(403), json!("403"), json!("out of credit"), json!(""), json!("a".repeat(65))] {
+        assert_eq!(detail(json!({"error":{"code":code,"message":"Denied"}})).as_deref(), Some("Denied"), "{code}");
+        assert_eq!(detail(json!({"error":{"code":code}})), None, "{code}");
+    }
+    assert_eq!(detail(json!({"error":{"code":"a".repeat(64)}})), Some("a".repeat(64)));
+    assert_eq!(upstream_detail(None, None), None);
+    // An unusable nested code does not hide a usable top-level one, and a usable nested code wins.
+    for nested in [Value::Null, json!(""), json!(403), json!("403"), json!("out of credit"), json!(["x"])] {
+        let body = json!({"code":"insufficient_balance","error":{"code":nested,"type":"api_error","message":"Insufficient account balance"}});
+        assert_eq!(detail(body).as_deref(), Some("insufficient_balance: Insufficient account balance"), "{nested}");
+    }
+    assert_eq!(detail(json!({"code":"outer_code","error":{"code":"inner_code","message":"Denied"}})).as_deref(), Some("inner_code: Denied"));
+}
+
+/// An error that arrives inside a stream is formatted by its own path. It shows the code the
+/// same way, and an exhausted balance there is a quota failure too.
+#[test]
+fn a_stream_error_shows_the_upstream_code() {
+    let shown = |error: Value| provider_error(&error);
+    let balance = shown(json!({"code":"insufficient_balance","type":"api_error","message":"Insufficient account balance"}));
+    assert_eq!(balance.to_string(), "Provider stream error — insufficient_balance: Insufficient account balance");
+    assert_eq!(balance.downcast_ref::<ProviderFailure>().unwrap().kind, FailureKind::Quota);
+    assert_eq!(shown(json!({"code":"insufficient_balance"})).to_string(), "Provider stream error — insufficient_balance");
+    assert_eq!(shown(json!({"code":429,"message":"Slow down"})).to_string(), "Provider stream error — Slow down");
+    assert_eq!(shown(json!({"message":"rate_limit_exceeded: slow down","code":"rate_limit_exceeded"})).to_string(),
+        "Provider stream error — rate_limit_exceeded: slow down");
+    assert_eq!(shown(json!({})).to_string(), "Provider stream error — Unknown provider error");
+    assert_eq!(shown(json!("plain text")).to_string(), "Provider stream error — plain text");
+}
+
+#[tokio::test]
+async fn a_decoded_stream_error_keeps_the_code_beside_its_error_object() {
+    let failure = |error: &anyhow::Error| error.downcast_ref::<ProviderFailure>().unwrap().kind;
+    let decoded = |event: Value| OpenAiStream::default().accept(&event.to_string(), &mut |_| Ok(())).unwrap_err();
+    let outer = json!({"code":"insufficient_balance","error":{"code":null,"type":"api_error","message":"Insufficient account balance"}});
+    let balance = decoded(outer.clone());
+    assert_eq!(balance.to_string(), "Provider stream error — insufficient_balance: Insufficient account balance");
+    assert_eq!(failure(&balance), FailureKind::Quota, "an empty account is not retried as a transient fault");
+    // A malformed nested code falls back the same way, and a usable one still wins.
+    let malformed = decoded(json!({"code":"insufficient_balance","error":{"code":"not a code","message":"Insufficient account balance"}}));
+    assert_eq!(malformed.to_string(), "Provider stream error — insufficient_balance: Insufficient account balance");
+    assert_eq!(failure(&malformed), FailureKind::Quota);
+    let nested = decoded(json!({"code":"outer_code","error":{"code":"insufficient_quota","message":"You exceeded your quota"}}));
+    assert_eq!(nested.to_string(), "Provider stream error — insufficient_quota: You exceeded your quota");
+    assert_eq!(failure(&nested), FailureKind::Quota);
+    let anthropic = AnthropicStream::default()
+        .accept(&json!({"type":"error","code":"insufficient_balance","error":{"type":"api_error","message":"Insufficient account balance"}}).to_string(), &mut |_| Ok(()))
+        .unwrap_err();
+    assert_eq!(anthropic.to_string(), "Provider stream error — insufficient_balance: Insufficient account balance");
+    assert_eq!(failure(&anthropic), FailureKind::Quota);
+
+    // Responses reports a failure nested in the response or as a top-level error event. Either
+    // one ends the stream at that event with its code shown.
+    let responses = |event: Value| {
+        let mut stream = ResponsesStream::default();
+        let error = stream.accept(&event.to_string(), &mut |_| Ok(())).unwrap_err();
+        assert!(!stream.done);
+        error
+    };
+    let quota = json!({"code":"insufficient_quota","message":"You exceeded your current quota"});
+    for event in [
+        json!({"type":"response.failed","response":{"status":"failed","error":quota}}),
+        json!({"type":"error","error":quota}),
+        json!({"type":"response.error","error":quota}),
+        json!({"type":"error","code":"insufficient_quota","message":"You exceeded your current quota"}),
+    ] {
+        let error = responses(event.clone());
+        assert_eq!(error.to_string(), "Provider stream error — insufficient_quota: You exceeded your current quota", "{event}");
+        assert_eq!(failure(&error), FailureKind::Quota, "{event}");
+    }
+    let overloaded = responses(json!({"type":"response.failed","response":{"error":{"code":"server_error","message":"The server had an error"}}}));
+    assert_eq!(overloaded.to_string(), "Provider stream error — server_error: The server had an error");
+    assert_ne!(failure(&overloaded), FailureKind::Quota);
+
+    // The explicit SSE error event takes the same path, and the configured key stays out of it.
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let observed = attempts.clone();
+    let (base, server) = serve(Router::new().route("/v1/chat/completions", post(move || {
+        observed.fetch_add(1, Ordering::SeqCst);
+        async { sse("event: error\ndata: {\"code\":\"insufficient_balance\",\"error\":{\"code\":null,\"message\":\"Insufficient account balance for unit-test-secret\"}}\n\n") }
+    }))).await;
+    let mut settings = config(format!("{base}/v1"));
+    settings.api_key = "unit-test-secret".into();
+    let error = Provider::new(settings).unwrap().stream(user_messages(), |_| Ok(())).await.unwrap_err();
+    assert_eq!(error.to_string(), "Provider stream error — insufficient_balance: Insufficient account balance for [redacted]");
+    assert_eq!(failure(&error), FailureKind::Quota);
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn an_exhausted_balance_is_a_quota_failure_that_shows_the_upstream_code() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let observed = attempts.clone();
+    let (base, server) = serve(Router::new().route("/v1/chat/completions", post(move || {
+        observed.fetch_add(1, Ordering::SeqCst);
+        async {
+            (StatusCode::FORBIDDEN, axum::Json(json!({"error":{"code":"insufficient_balance","message":"Insufficient account balance","type":"api_error"}})))
+        }
+    }))).await;
+    let error = Provider::new(config(format!("{base}/v1"))).unwrap().stream(user_messages(), |_| Ok(())).await.unwrap_err();
+    assert_eq!(error.to_string(), "Provider HTTP 403 Forbidden — insufficient_balance: Insufficient account balance");
+    assert_eq!(error.downcast_ref::<ProviderFailure>().unwrap().kind, FailureKind::Quota);
+    assert_eq!(attempts.load(Ordering::SeqCst), 1, "an empty account is not retried as a transient fault");
+    server.abort();
+    for code in ["insufficient_balance", "insufficient_funds", "insufficient_user_quota"] {
+        let body = json!({"error":{"code":code,"type":"api_error"}});
+        assert_eq!(classify_failure(Some(StatusCode::FORBIDDEN), &body, "", true), FailureKind::Quota, "{code}");
+    }
+    assert_eq!(
+        classify_failure(Some(StatusCode::FORBIDDEN), &json!({"error":{"type":"api_error"}}), "", true),
+        FailureKind::Transient
+    );
 }
 
 #[tokio::test]
