@@ -132,6 +132,23 @@ impl History {
         self.summary.as_ref().filter(|summary| summary.through <= self.turns.len())
     }
 
+    /// How many leading turns end at a finished reply: through the newest turn past the summary
+    /// whose last entry is a reply with no tool call outstanding. Later turns are a tail the
+    /// model has not answered (tool results without a reply, or a message alone). `None` when
+    /// no turn past the summary is settled.
+    pub(crate) fn settled_turns(&self) -> Option<usize> {
+        let start = self.active_summary().map_or(0, |summary| summary.through);
+        let settled = |turn: &Turn| matches!(turn.entries.last(), Some(Entry::Assistant { calls, .. }) if calls.is_empty());
+        self.turns[start..].iter().rposition(settled).map(|last| start + last + 1)
+    }
+
+    /// The conversation through its newest finished reply, without the unanswered tail.
+    pub(crate) fn settled_prefix(&self) -> Option<Self> {
+        let mut prefix = self.clone();
+        prefix.turns.truncate(self.settled_turns()?);
+        Some(prefix)
+    }
+
     /// Keep the first `turns` turns and discard private reasoning when history changes.
     /// A summary of removed turns goes with them so it cannot apply when the chat grows again.
     pub fn rewind(&mut self, turns: usize) {

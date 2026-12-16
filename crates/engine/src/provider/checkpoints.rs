@@ -145,7 +145,9 @@ impl Provider {
     /// Seal the conversation on the signed-in subscription because the user
     /// asked. The request ends in one trigger and is never sent without it,
     /// so a changed account or route fails here and cannot start a paid reply
-    /// somewhere else. `history` changes only when a new checkpoint arrives.
+    /// somewhere else. `messages` are the conversation's settled turns, where
+    /// the checkpoint is attached. `history` changes only when a new
+    /// checkpoint arrives.
     pub(crate) async fn seal(
         &mut self,
         history: &mut History,
@@ -280,8 +282,10 @@ fn shortened(input: &[Value]) -> Option<Vec<Value>> {
     Some(wire)
 }
 
-/// Attach a manually requested checkpoint to the newest reply the next
-/// request replays. A repeated or missing checkpoint leaves `history` alone.
+/// Attach a manually requested checkpoint to the reply it was sealed through: the last entry
+/// of the settled turns, which is where the seal request ended. Turns after it were not in that
+/// request and are replayed after the checkpoint. A repeated or missing checkpoint, or a
+/// conversation with no settled turn, leaves `history` alone.
 fn accept(history: &mut History, reply: Option<ProviderContinuation>) -> bool {
     let Some(reply) = reply else { return false };
     let Some(item) = reply.parts.into_iter().find_map(|part| match part {
@@ -296,15 +300,10 @@ fn accept(history: &mut History, reply: Option<ProviderContinuation>) -> bool {
             if saved.parts.iter().any(|part| matches!(part, ResponsePart::Checkpoint { item: old }
                 if old["encrypted_content"] == item["encrypted_content"])))
     });
-    let start = history
-        .active_summary()
-        .map_or(0, |summary| summary.through);
-    let carrier = history.turns[start..]
-        .iter_mut()
-        .rev()
-        .flat_map(|turn| turn.entries.iter_mut().rev())
-        .find(|entry| matches!(entry, Entry::Assistant { .. }));
-    let (false, Some(Entry::Assistant { text, calls, continuation })) = (known, carrier) else {
+    let carrier = history
+        .settled_turns()
+        .and_then(|through| history.turns[through - 1].entries.last_mut());
+    let (false, Some(Entry::Assistant { text, continuation, .. })) = (known, carrier) else {
         return false;
     };
     let mut parts = match continuation.take() {
@@ -323,11 +322,6 @@ fn accept(history: &mut History, reply: Option<ProviderContinuation>) -> bool {
         .sum();
     if !whole && shown < text.len() {
         parts.push(ResponsePart::Message { bytes: text.len() - shown, phase: None });
-    }
-    for call in calls.iter() {
-        if !parts.iter().any(|part| matches!(part, ResponsePart::Call { id } if *id == call.id)) {
-            parts.push(ResponsePart::Call { id: call.id.clone() });
-        }
     }
     parts.push(ResponsePart::Checkpoint { item });
     *continuation = Some(ProviderContinuation { route: reply.route, reasoning_content: String::new(), parts });

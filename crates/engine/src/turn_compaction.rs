@@ -63,8 +63,8 @@ impl Session {
     /// when this idle conversation is allowed one. `history` is the copy the
     /// caller commits. It keeps every readable turn and changes only when a
     /// new checkpoint was attached. Anything but `Ok(true)` means the caller
-    /// should summarize locally: the route is not eligible, or the provider
-    /// did not seal.
+    /// should summarize locally: the route is not eligible, no turn has a
+    /// finished reply yet, or the provider did not seal.
     pub async fn seal_history(
         &self,
         history: &mut crate::History,
@@ -75,11 +75,16 @@ impl Session {
         if !settings.subscription_compaction || !self.is_personal(self.input) {
             return Ok(false);
         }
+        // Seal through the newest finished reply. An unanswered tail stays out of the request,
+        // so the checkpoint cannot cover what the next request replays after it.
+        let Some(settled) = history.settled_prefix() else {
+            return Ok(false);
+        };
         let mut provider =
             crate::context::open_chat_route(config, &self.profile_root, &self.directory, options).await?;
         let route = provider.continuation_route();
         let mut messages =
-            crate::provider::conversation_messages(history, &self.directory, route.as_deref())?;
+            crate::provider::conversation_messages(&settled, &self.directory, route.as_deref())?;
         // Send the prompt and tools the conversation's turns send, so the
         // provider seals the same prefix it has already read.
         let key = crate::prompt_snapshot::scope(&self.directory, &self.profile_root, "native");

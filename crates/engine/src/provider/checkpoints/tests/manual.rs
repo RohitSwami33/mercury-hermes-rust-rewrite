@@ -128,26 +128,104 @@ async fn an_idle_session_sends_one_terminal_trigger_and_resumes_from_the_new_che
     server.abort();
 }
 
+/// An idle conversation can end in work the model never answered. The seal request stops at the
+/// newest finished reply, the checkpoint is attached there, and the next request after a restart
+/// replays the unanswered tail once, after the checkpoint.
+#[tokio::test]
+async fn an_unanswered_tail_stays_out_of_the_seal_request_and_is_replayed_once_after_the_checkpoint() {
+    let user_only = json!({"prompt":"Unanswered question","model":"m","status":{"state":"interrupted"},"entries":[]});
+    let tool_result = json!({"prompt":"Run the tail job","model":"m","status":{"state":"interrupted"},"entries":[
+        Entry::Assistant{text:String::new(),calls:vec![ToolCall{id:"tail".into(),name:"get_current_time".into(),arguments:"{}".into()}],continuation:None},
+        Entry::Tool{id:"tail".into(),name:"get_current_time".into(),approved:true,result:"tail result".into(),content:None}]});
+    for (tail, markers) in [(user_only, vec!["Unanswered question"]), (tool_result, vec!["Run the tail job", "tail result"])] {
+        let reply = events(&[
+            json!({"type":"response.output_item.done","output_index":0,"item":item("manual-seal")}),
+            completed(json!([item("manual-seal")])),
+        ]);
+        let (local, log, server) = recorder(reply).await;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("sessions/fixture");
+        let owner = sealing("fixture-a");
+        let scope = owner.continuation_route().unwrap();
+        let mut history = idle();
+        history.turns.push(serde_json::from_value(tail).unwrap());
+        let readable = history.clone();
+
+        // What `seal_history` sends: the settled turns, then the trigger.
+        let settled = history.settled_prefix().unwrap();
+        assert_eq!(settled.turns, readable.turns[..1]);
+        let messages = provider::conversation_messages(&settled, &path, Some(&scope)).unwrap();
+        let mut body = owner.stream_body(&messages, &[]).unwrap();
+        let attempt = prepare(&owner, &mut body).unwrap();
+        let mut output = read(&owner, &local, &attempt.wire).await.unwrap();
+        let sealed = responses_reasoning::capture(&scope, std::mem::take(&mut output.response_items));
+        assert!(accept(&mut history, sealed));
+        {
+            let requests = log.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            let sent = requests[0].to_string();
+            assert!(sent.contains("First question") && sent.contains("It was noon."));
+            for marker in &markers {
+                assert!(!sent.contains(marker), "the seal request carried the tail: {marker}");
+            }
+            assert_eq!(requests[0]["input"].as_array().unwrap().last(), Some(&trigger()));
+        }
+
+        // The checkpoint sits on the finished reply. The tail is untouched.
+        let Some(Entry::Assistant { continuation: Some(saved), .. }) = history.turns[0].entries.last() else { panic!("reply") };
+        assert!(saved.parts.contains(&ResponsePart::Checkpoint { item: item("manual-seal") }));
+        assert_eq!(history.turns[1], readable.turns[1]);
+
+        let (store, _) = Store::open(&path).unwrap();
+        store.save(&history).unwrap();
+        drop(store);
+        let mut reopened = crate::read_history(&path).unwrap();
+        assert_eq!(reopened, history);
+        reopened.turns.push(serde_json::from_value(json!({
+            "prompt":"Next question","model":"m","status":{"state":"running"},"entries":[]
+        })).unwrap());
+        let same = provider("fixture-a");
+        assert!(same.can_replay_checkpoint(&reopened));
+        let messages = provider::conversation_messages(&reopened, &path, Some(&scope)).unwrap();
+        let mut next = same.stream_body(&messages, &[]).unwrap();
+        let replay = prepare(&same, &mut next).unwrap();
+        assert!(replay.replayed);
+        let input = replay.wire["input"].as_array().unwrap();
+        assert_eq!(input[0], item("manual-seal"));
+        let wire = replay.wire["input"].to_string();
+        assert!(!wire.contains("First question"), "the checkpoint stands in for the sealed turns");
+        for marker in markers.iter().chain([&"Next question"]) {
+            assert_eq!(wire.matches(marker).count(), 1, "{marker} is replayed once: {wire}");
+        }
+        server.abort();
+    }
+}
+
 #[test]
-fn a_checkpoint_between_a_call_and_its_result_replays_the_pair_once() {
+fn a_conversation_seals_through_its_newest_finished_reply_or_not_at_all() {
+    let turn = |entries: Value| serde_json::from_value::<crate::history::Turn>(json!({
+        "prompt":"Question","model":"m","status":{"state":"complete"},"entries":entries
+    })).unwrap();
+    let reply = json!([Entry::Assistant{text:"Answer.".into(),calls:Vec::new(),continuation:None}]);
+    let calling = json!([Entry::Assistant{text:String::new(),calls:vec![ToolCall{id:"c".into(),name:"t".into(),arguments:"{}".into()}],continuation:None}]);
+    let mut history = idle();
+    assert_eq!(history.settled_turns(), Some(1));
+    history.turns.push(turn(json!([])));
+    history.turns.push(turn(calling.clone()));
+    assert_eq!(history.settled_turns(), Some(1), "a message alone and a call without its reply are a tail");
+    history.turns.push(turn(reply));
+    assert_eq!(history.settled_turns(), Some(4), "a later finished reply settles the turns before it");
+    assert_eq!(history.settled_prefix().unwrap(), history);
+
+    // Nothing is sealed when no turn has a finished reply.
+    let mut unanswered = idle();
+    unanswered.turns = vec![turn(json!([])), turn(calling)];
+    assert_eq!((unanswered.settled_turns(), unanswered.settled_prefix()), (None, None));
     let owner = provider("fixture-a");
     let scope = owner.continuation_route().unwrap();
-    let mut history = idle();
-    history.turns[0].entries.pop();
-    assert!(accept(&mut history, responses_reasoning::capture(&scope, vec![item("manual-seal")])));
-    history.turns.push(serde_json::from_value(json!({
-        "prompt":"Next question","model":"m","status":{"state":"running"},"entries":[]
-    })).unwrap());
-    let root = tempfile::tempdir().unwrap();
-    let messages = provider::conversation_messages(&history, root.path(), Some(&scope)).unwrap();
-    let mut body = owner.stream_body(&messages, &[]).unwrap();
-    let wire = prepare(&owner, &mut body).unwrap().wire;
-    let input = wire["input"].as_array().unwrap();
-    assert_eq!(input[0], item("manual-seal"));
-    assert_eq!((&input[1]["type"], &input[1]["call_id"]), (&json!("function_call"), &json!("time")));
-    assert_eq!(input[2], json!({"type":"function_call_output","call_id":"time","output":"noon"}));
-    assert_eq!(input[3]["content"][0]["text"], "Next question");
-    assert_eq!(input.len(), 4);
+    let before = unanswered.clone();
+    assert!(!accept(&mut unanswered, responses_reasoning::capture(&scope, vec![item("manual-seal")])));
+    assert_eq!(unanswered, before);
 }
 
 #[test]
