@@ -594,6 +594,18 @@ pub(super) struct ActiveProvider {
     options: GenerationOptions,
 }
 
+impl ActiveProvider {
+    /// The saved endpoint was removed. A provider that used it keeps its address and model and
+    /// loses the key and the selection, so it cannot bring the removed credential back.
+    fn forget_endpoint(&mut self, id: &str) {
+        if self.selected_endpoint.as_deref() == Some(id) {
+            self.config.api_key.clear();
+            self.config.cliproxyapi = None;
+            self.selected_endpoint = None;
+        }
+    }
+}
+
 /// What one message means for the endpoint form, noted before the message is applied.
 pub(super) struct EndpointDraft {
     /// The provider in use, when the form was not open yet.
@@ -683,6 +695,21 @@ impl Mercury {
     fn commit_endpoint_draft(&mut self) {
         if self.models.held.is_some() {
             self.models.held = Some(self.active_provider());
+        }
+    }
+
+    /// Stops using a removed endpoint, in the provider in use and in the one held for leaving
+    /// the form, so neither can send with its key again.
+    fn forget_endpoint(&mut self, id: &str) {
+        if self.models.selected_endpoint.as_deref() == Some(id) {
+            self.config.api_key.clear();
+            self.config.cliproxyapi = None;
+            self.models.cliproxyapi_group = Default::default();
+            self.models.selected_endpoint = None;
+            self.models.invalidate();
+        }
+        if let Some(held) = &mut self.models.held {
+            held.forget_endpoint(id);
         }
     }
 
@@ -1129,13 +1156,7 @@ impl Mercury {
                     .and_then(|vault| vault.remove(&id).map_err(|e| e.to_string()));
                 match result {
                     Ok(()) => {
-                        if self.models.selected_endpoint.as_deref() == Some(&id) {
-                            self.config.api_key.clear();
-                            self.config.cliproxyapi = None;
-                            self.models.cliproxyapi_group = Default::default();
-                            self.models.selected_endpoint = None;
-                            self.models.invalidate();
-                        }
+                        self.forget_endpoint(&id);
                         self.models.reload_endpoints();
                         self.note(tr("Endpoint disconnected"));
                         return self.refresh_perception_runtime();
@@ -2609,6 +2630,60 @@ mod tests {
             let _ = app.update(Message::Models(Action::Select("llama3".into(), None)));
             assert_eq!(vault.config(&stored[0].id).unwrap().model, "llama3");
             assert_eq!(vault.list().unwrap().len(), 1);
+        });
+    }
+
+    #[test]
+    fn a_removed_endpoint_does_not_come_back_when_the_form_is_left() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Mercury::new();
+            let directory = tempfile::tempdir().unwrap();
+            let vault = EndpointStore::open(directory.path()).unwrap();
+            app.models.vault = Some(vault.clone());
+            let fill_and_save = |app: &mut crate::Mercury| {
+                let _ = app.update(Message::Models(Action::Preset(Preset::Custom)));
+                let _ = app.update(Message::BaseUrl("http://127.0.0.1:1/v1".into()));
+                let _ = app.update(Message::ApiKey("removed-key".into()));
+                let _ = app.update(Message::Model("qwen3".into()));
+                let _ = app.update(Message::Models(Action::SaveEndpoint));
+                assert!(app.models.error.is_none(), "{:?}", app.models.error);
+                app.models.selected_endpoint.clone().expect("saving selects the endpoint")
+            };
+            let disconnected = |app: &crate::Mercury| {
+                assert!(vault.list().unwrap().is_empty());
+                assert_eq!(app.models.selected_endpoint, None);
+                assert_eq!(app.config.api_key, "", "the removed key is not what the next message is sent with");
+                assert!(app.config.cliproxyapi.is_none());
+            };
+
+            // Save an endpoint, remove it from the same form, then leave.
+            let id = fill_and_save(&mut app);
+            let _ = app.update(Message::Models(Action::RemoveEndpoint(id)));
+            disconnected(&app);
+            let _ = app.update(Message::Navigate(Screen::Chat));
+            disconnected(&app);
+
+            // The endpoint in use is removed while a different, unsaved draft is in the form.
+            let id = fill_and_save(&mut app);
+            let _ = app.update(Message::Navigate(Screen::Chat));
+            let _ = app.update(Message::Models(Action::Preset(Preset::Custom)));
+            let _ = app.update(Message::BaseUrl("http://127.0.0.1:3/v1".into()));
+            let _ = app.update(Message::ApiKey("draft-key".into()));
+            let _ = app.update(Message::Models(Action::RemoveEndpoint(id)));
+            assert!(vault.list().unwrap().is_empty());
+            assert_eq!(app.config.api_key, "draft-key", "the draft in the form is another endpoint");
+            let _ = app.update(Message::Navigate(Screen::Chat));
+            disconnected(&app);
+            assert_eq!((app.config.base_url.as_str(), app.config.model.as_str()), ("http://127.0.0.1:1/v1", "qwen3"), "the address and model stay, as when it is removed while in use");
+
+            // Removing some other endpoint leaves the held provider and its key alone.
+            let id = fill_and_save(&mut app);
+            let other = vault.save(None, "Other", &Config { base_url: "http://127.0.0.1:4/v1".into(), ..app.config.clone() }).unwrap();
+            let _ = app.update(Message::Navigate(Screen::Chat));
+            let _ = app.update(Message::Models(Action::Preset(Preset::Custom)));
+            let _ = app.update(Message::Models(Action::RemoveEndpoint(other.id)));
+            let _ = app.update(Message::Navigate(Screen::Chat));
+            assert_eq!((app.models.selected_endpoint.as_deref(), app.config.api_key.as_str()), (Some(id.as_str()), "removed-key"));
         });
     }
 
