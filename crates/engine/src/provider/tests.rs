@@ -1470,6 +1470,43 @@ fn a_stream_error_shows_the_upstream_code() {
 }
 
 #[tokio::test]
+async fn a_decoded_stream_error_keeps_the_code_beside_its_error_object() {
+    let failure = |error: &anyhow::Error| error.downcast_ref::<ProviderFailure>().unwrap().kind;
+    let decoded = |event: Value| OpenAiStream::default().accept(&event.to_string(), &mut |_| Ok(())).unwrap_err();
+    let outer = json!({"code":"insufficient_balance","error":{"code":null,"type":"api_error","message":"Insufficient account balance"}});
+    let balance = decoded(outer.clone());
+    assert_eq!(balance.to_string(), "Provider stream error — insufficient_balance: Insufficient account balance");
+    assert_eq!(failure(&balance), FailureKind::Quota, "an empty account is not retried as a transient fault");
+    // A malformed nested code falls back the same way, and a usable one still wins.
+    let malformed = decoded(json!({"code":"insufficient_balance","error":{"code":"not a code","message":"Insufficient account balance"}}));
+    assert_eq!(malformed.to_string(), "Provider stream error — insufficient_balance: Insufficient account balance");
+    assert_eq!(failure(&malformed), FailureKind::Quota);
+    let nested = decoded(json!({"code":"outer_code","error":{"code":"insufficient_quota","message":"You exceeded your quota"}}));
+    assert_eq!(nested.to_string(), "Provider stream error — insufficient_quota: You exceeded your quota");
+    assert_eq!(failure(&nested), FailureKind::Quota);
+    let anthropic = AnthropicStream::default()
+        .accept(&json!({"type":"error","code":"insufficient_balance","error":{"type":"api_error","message":"Insufficient account balance"}}).to_string(), &mut |_| Ok(()))
+        .unwrap_err();
+    assert_eq!(anthropic.to_string(), "Provider stream error — insufficient_balance: Insufficient account balance");
+    assert_eq!(failure(&anthropic), FailureKind::Quota);
+
+    // The explicit SSE error event takes the same path, and the configured key stays out of it.
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let observed = attempts.clone();
+    let (base, server) = serve(Router::new().route("/v1/chat/completions", post(move || {
+        observed.fetch_add(1, Ordering::SeqCst);
+        async { sse("event: error\ndata: {\"code\":\"insufficient_balance\",\"error\":{\"code\":null,\"message\":\"Insufficient account balance for unit-test-secret\"}}\n\n") }
+    }))).await;
+    let mut settings = config(format!("{base}/v1"));
+    settings.api_key = "unit-test-secret".into();
+    let error = Provider::new(settings).unwrap().stream(user_messages(), |_| Ok(())).await.unwrap_err();
+    assert_eq!(error.to_string(), "Provider stream error — insufficient_balance: Insufficient account balance for [redacted]");
+    assert_eq!(failure(&error), FailureKind::Quota);
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
 async fn an_exhausted_balance_is_a_quota_failure_that_shows_the_upstream_code() {
     let attempts = Arc::new(AtomicUsize::new(0));
     let observed = attempts.clone();
