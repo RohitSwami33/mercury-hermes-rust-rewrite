@@ -442,6 +442,8 @@ Invoke `slash.exec {"command":"/help"}` for text help. Add a command name to des
 
 `/cron list` is available to native callers. Adding a routine with `/cron add <schedule> -- <prompt>` and changing routines require the private profile connection, as do changes to `/approvals`. Checkpoint commands require the profile’s checkpoint setting. Restoring checkpoints and compressing history require an idle chat. `/cpa` and `/identity` require their profile features and a private connection with an active local chat. Existing plugin commands use that same attachment policy.
 
+Python plugin commands use the same chat identity as that chat's tool callbacks. A plugin can request a one-time approval for its own tool through the gateway's normal approval prompt. Unattended turns decline these requests.
+
 An agent routine can return `[SILENT]` as its final reply to skip delivery. The run completes and keeps its conversation history.
 
 ### Session loops

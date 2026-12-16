@@ -242,6 +242,10 @@ Mercury runs compatible Python plugins (`plugin.yaml` and `__init__.py` with `re
 
 The [Python host reference](crates/python-host/README.md) documents process startup, protocol versioning, framing, cancellation, and verification.
 
+With the catalogue's **Plan mode** plugin enabled, new chats start with Plan Mode off. Use `/planmode on` in the chat you want to plan in, `/planmode status` to check its state, and `/planmode approve` or `/planmode off` to leave it. While it is on, write the plan under that chat's workspace `.hermes/plans/` directory.
+
+**Google Workspace via gwscli** uses a standalone `gwscli` install. If the app cannot find it, set `gwscli_path` to the executable's absolute path in the plugin settings. Use `/gwscli` to check the accounts the plugin sees. Mercury asks for a one-time confirmation for the writes and reads the plugin marks for approval.
+
 ### Catalog plugin provenance
 
 Mercury records each catalog plugin's HTTPS repository, pinned commit, package subdirectory, and checkout fingerprint. For Python plugins it also records the requirements and the selected wheel installation's fingerprint. The profile owns the admission policy at `plugins/policy.json`. A profile without this file has no dependency approvals or revocations.

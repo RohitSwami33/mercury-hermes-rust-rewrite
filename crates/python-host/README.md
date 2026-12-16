@@ -89,6 +89,10 @@ When a Python plugin starts, Mercury publishes its contribution inventory after 
 
 Use `register_system_prompt_section(id, content)` to add text at the next native chat's prompt boundary. A callable receives the session ID, source, and workspace in a read-only mapping. Use `register_context_reference(provider)` with a custom `prefix` and `expand(target)` to resolve a user-written `@prefix:value` in a chat that admitted the registration. Mercury saves the expanded text on that turn.
 
+Local plugin commands, tools, and tool hooks share the owning chat's session key, ID, and workspace. `gateway.session_context.get_session_env` reads that callback's identity without inheriting another chat's process environment. Use `ctx.state.get(key, default)` and `ctx.state.set(key, value)` for JSON state stored under the profile's `plugin-data/<id>/state.json`. Use the session key to keep settings such as Plan Mode scoped to one chat across host restarts.
+
+A pre-tool hook sees the registered name of its own tool and can return `{"action":"approve","message":"..."}` to require a one-time Mercury confirmation for that invocation, including under the Off approval mode. Mercury supplies the same `task_id` to the hook and the approved handler. A denial or timeout skips the handler. Post-tool hooks receive `status` as `ok` or `error` for tool results.
+
 ## Related docs
 
 - [Python plugin process decision](../../docs/decisions/0003-python-plugin-host-process.md)

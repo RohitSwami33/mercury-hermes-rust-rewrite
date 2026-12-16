@@ -183,6 +183,16 @@ pub struct PluginRuntime {
     closed: AtomicBool,
 }
 
+/// Session identity used by local plugin commands and the tool callbacks they control.
+pub fn local_session_key(profile_name: &str, session_id: &str) -> String {
+    let profile = match profile_name {
+        "default" => "main",
+        "main" => "main~",
+        other => other,
+    };
+    format!("agent:{profile}:local:dm:{session_id}")
+}
+
 #[derive(Default)]
 struct ActivationRegistry {
     active: BTreeMap<String, Arc<Activation>>,
@@ -458,6 +468,13 @@ impl PluginRuntime {
             }
             status
         }).buffered(4).collect().await
+    }
+
+    pub(crate) fn callback_context(&self, id: &str, workspace: &Path, platform: &str) -> Arc<Value> {
+        Arc::new(serde_json::json!({
+            "session_id": id, "session_key": local_session_key(&self.name, id),
+            "cwd": workspace, "platform": platform,
+        }))
     }
 
     pub(crate) async fn tool_connections(&self) -> (Vec<Mcp>, Vec<String>) {

@@ -23,12 +23,15 @@ _HOME = None
 _PROFILE = None
 _OVERRIDE = ContextVar("hermes_home_override", default=None)
 _WORKSPACE = ContextVar("hermes_session_cwd", default="")
+_SESSION = ContextVar("hermes_session_context", default={})
 _MAX_PROFILE_FILE = 1024 * 1024
+_MAX_PLUGIN_STATE = 10 * 1024 * 1024
 _HISTORY_ROWS = 128
 _HISTORY_BYTES = 128 * 1024
 _APPLICATION_ID = 0x48525048
 _SCHEMA_VERSION = 1
 _KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+_STATE_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
 _PROVIDED = set()
 
 
@@ -148,13 +151,27 @@ def resolve_context_cwd(*, include_session_override=True):
 
 @contextmanager
 def session_scope(context):
-    token = set_session_cwd(
+    cwd_token = set_session_cwd(
         context.get("cwd") or context.get("agent_workspace") or context.get("workspace")
     )
+    session_token = _SESSION.set({
+        "HERMES_SESSION_ID": context.get("session_id"),
+        "HERMES_SESSION_KEY": context.get("session_key"),
+        "HERMES_SESSION_PLATFORM": context.get("platform"),
+        "TERMINAL_CWD": _WORKSPACE.get(),
+    })
     try:
         yield
     finally:
-        _WORKSPACE.reset(token)
+        _SESSION.reset(session_token)
+        _WORKSPACE.reset(cwd_token)
+
+
+def get_session_env(name, default=""):
+    # The gateway binds identity per callback, even if the process inherited
+    # Hermes session variables from the shell that launched it.
+    value = _SESSION.get().get(name)
+    return value if isinstance(value, str) else default
 
 
 def ctx_bound(fn):
@@ -262,6 +279,47 @@ def atomic_json_write(path, value, *, mode=0o600, fsync_dir=False):
                 os.fsync(directory)
     finally:
         Path(temp).unlink(missing_ok=True)
+
+
+class PluginState:
+    """Profile-local JSON state shared by a plugin's activations."""
+
+    def __init__(self, plugin_id):
+        self._plugin_id = plugin_id
+        self._locks = threading.local()
+
+    @contextmanager
+    def _locked_state(self, key):
+        if not isinstance(key, str) or not _STATE_KEY.fullmatch(key) or ".." in key:
+            raise ValueError("Invalid plugin state key")
+        path = plugin_data_dir(self._plugin_id) / "state.json"
+        with _file_lock(path.with_name(".state.json.lock"), self._locks, 5,
+                        "Could not lock plugin state"):
+            try:
+                flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+                with os.fdopen(os.open(_profile_path(path), flags), "rb") as stream:
+                    if not S_ISREG(os.fstat(stream.fileno()).st_mode):
+                        raise ValueError("Plugin state must be a regular file")
+                    payload = stream.read(_MAX_PLUGIN_STATE + 1)
+                if len(payload) > _MAX_PLUGIN_STATE:
+                    raise ValueError("Plugin state exceeds its quota")
+                state = json.loads(payload)
+            except FileNotFoundError:
+                state = {}
+            if not isinstance(state, dict):
+                raise ValueError("Plugin state must be a JSON object")
+            yield path, state
+
+    def get(self, key, default=None):
+        with self._locked_state(key) as (_, state):
+            return state.get(key, default)
+
+    def set(self, key, value):
+        with self._locked_state(key) as (path, state):
+            state[key] = value
+            if len(json.dumps(state, ensure_ascii=False, allow_nan=False).encode("utf-8")) > _MAX_PLUGIN_STATE:
+                raise ValueError("Plugin state exceeds its quota")
+            atomic_json_write(path, state, fsync_dir=True)
 
 
 @contextmanager
@@ -572,6 +630,9 @@ def install(home):
             resolve_agent_cwd=lambda: resolve_context_cwd() or get_hermes_home())
     _module("hermes_cli", __path__=[])
     _module("hermes_cli.auth", _file_lock=_file_lock)
+    _module("gateway", __path__=[])
+    _module("gateway.session_context", get_session_env=get_session_env,
+            session_context_engaged=lambda: True)
     _module("plugins", __path__=[])
     _module("plugins.plugin_storage", plugin_data_dir=plugin_data_dir, plugin_db=plugin_db)
     _module("utils", atomic_json_write=atomic_json_write)
