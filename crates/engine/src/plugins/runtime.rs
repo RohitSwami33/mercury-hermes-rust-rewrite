@@ -747,6 +747,7 @@ impl Activation {
             Stdio { command: python.to_string_lossy().into_owned(), args, env, cwd: plugin },
             &prefix(&self.id), self.admission.clone(),
         ).await.context("Installed upstream agent tool bridge failed")?;
+        ensure!(!runtime.closed.load(Ordering::Acquire), "Plugin runtime is closed");
         ensure!(self.active.load(Ordering::Acquire), "Plugin activation has ended");
         Ok(bridge)
     }
