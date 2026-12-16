@@ -183,8 +183,8 @@ mod tests {
         assert_eq!(value("path").is_some(), cfg!(windows));
         assert_eq!(value("PLUGIN_ROOT"), Some("/plugin"));
         assert_eq!(value("LANG"), Some("en_US.UTF-8"), "the plugin's own value is applied last");
-        for secret in ["MERCURY_API_KEY", legacy("MERCURY_API_KEY").unwrap(), "GITHUB_TOKEN", "MY_XDG_SECRET", "MERCURY_CLIPROXYAPI_SETTINGS"] {
-            assert_eq!(value(secret), None, "{secret}");
+        for name in ["MERCURY_API_KEY", legacy("MERCURY_API_KEY").unwrap(), "GITHUB_TOKEN", "MY_XDG_SECRET", "MERCURY_CLIPROXYAPI_SETTINGS"] {
+            assert!(value(name).is_none(), "{name}");
         }
     }
 
