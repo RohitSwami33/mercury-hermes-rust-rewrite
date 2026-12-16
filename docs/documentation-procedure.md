@@ -26,14 +26,14 @@ python -B .standards/docs_policy/check.py --repo . --changed-from origin/main
 
 The change-impact check compares Git commits. Use the actual PR base, with history available, to check a committed change. The index, link and coverage rules are configured in [docs-standard.json](../docs-standard.json). Run relevant code tests through [development](development.md).
 
-Use the `ddocs` build pinned in the [Standards workflow](../.github/workflows/standards.yml) to check section links and orphan pages. On a fresh checkout, run the first command once to initialize private link state in `docs/.ddocs/`. Run the second after changing links or navigation.
+Use `scribe` from the [Warlock bundle](../scripts/fetch-warlock.sh) pinned by Standards. Run the check from the checkout root after changing links or navigation. It uses [archivist.toml](../archivist.toml) and stores its cache under `.warlock/archivist/`.
 
 ```sh
-ddocs fix --config demon-docs.toml --root docs --links
-ddocs check --config demon-docs.toml --root docs --links
+scribe check --repo .
+scribe sync --repo . --dry-run
 ```
 
-CI checks the docs tree after link-state initialization and fails if any authored files changed.
+The second command previews optional index and link repairs. Review the preview before applying changes. CI only runs the check. It rejects broken targets, invalid section links, `DOC_ORPHAN` warnings and changes to authored files under `docs/`.
 
 ## Related docs
 

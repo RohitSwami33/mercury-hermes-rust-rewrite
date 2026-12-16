@@ -1,5 +1,7 @@
 target/
 dist/
+.warlock/
+# Keep existing local caches out of commits after upgrading.
 .lexicon/
 .arcana/
 /docs/.ddocs/

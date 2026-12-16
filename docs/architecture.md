@@ -64,6 +64,10 @@ The [language resolver](../crates/engine/src/language.rs) supplies locale defaul
 - The Python host owns the direct PyO3 dependencies. It runs separately for embedded CPython plugins. The desktop and gateway use the existing process boundary.
 - Source ownership follows responsibility. The desktop and bundled gateway entry points assemble the runtime. Profile ownership and shared messaging live in gateway core, and platform implementations stay in their adapter crates. A focused split can live beside its owner or under the existing adapter or shared support area.
 
+Split a responsibility inside its owning crate first. The gateway resolves a session and captures its transcript. [Session export](../crates/gateway/src/session_export.rs) receives that data and renders or redacts it without calling back into the runtime. Both save and export use the same document builder. A new crate makes sense when a component needs independent consumers or a separate build boundary.
+
+The [layer checks](../tools/pitlord/README.md#layer-regressions) protect selected modules inside gateway, engine and desktop. Keep server transport and dispatch above gateway services, execution above engine protocols and persistence, and desktop views above state and gateway communication. Update the module paths and tests when moving a boundary. During review, check whether an optional feature belongs in a plugin and whether disabling it leaves native chat usable. The graph cannot decide this from file size or imports.
+
 The optional Warlock feature links the repository operations through engine support. The engine provides the selected checkout and profile approval. Opt-in MCP runs through a gateway-owned stdio process that receives that same checkout and uses the same approval dialog. The gateway exposes the command and capability inventory. [Use Warlock](warlock.md)
 
 ## Related docs

@@ -36,6 +36,13 @@ async fn model(
             }]}),
             "tool_calls",
         ),
+        Some("move-doc") if last["role"] == "user" => (
+            json!({"tool_calls":[{
+                "index":0,"id":"warlock-move","type":"function",
+                "function":{"name":"warlock_archivist_mv","arguments":r#"{"from":"docs/a.md","to":"docs/b.md"}"#}
+            }]}),
+            "tool_calls",
+        ),
         Some("graph") if last["role"] == "user" => (
             json!({"tool_calls":[{
                 "index":0,"id":"warlock-graph","type":"function",
@@ -248,7 +255,7 @@ async fn exercise_warlock(executable: Option<std::path::PathBuf>) {
     while let Ok(event) = approvals.try_recv() {
         assert!(!matches!(event, Event::Approval { .. }));
     }
-    assert!(!repo.join(".lexicon").exists());
+    assert!(!repo.join(".warlock/lexicon").exists());
     let turn = session.history().turns.last().unwrap();
     assert!(
         turn.entries.iter().any(|entry| matches!(
@@ -259,12 +266,14 @@ async fn exercise_warlock(executable: Option<std::path::PathBuf>) {
     );
     profile(true);
 
-    for approve in [false, true] {
+    fs::create_dir(repo.join("docs")).unwrap();
+    fs::write(repo.join("docs/a.md"), "# Original\n").unwrap();
+    for (prompt, approve) in [("move-doc", false), ("index", false), ("index", true)] {
         let (events, receiver) = async_channel::unbounded();
         let cfg = config.clone();
         let task = tokio::spawn(async move {
             session
-                .turn(cfg, "index".into(), events, CancellationToken::new())
+                .turn(cfg, prompt.into(), events, CancellationToken::new())
                 .await
                 .unwrap();
             session
@@ -273,10 +282,15 @@ async fn exercise_warlock(executable: Option<std::path::PathBuf>) {
         while let Ok(event) = receiver.recv().await {
             if let Event::Approval { call, answer } = event {
                 approvals += 1;
-                assert_eq!(call.name, "warlock_lexicon_init");
                 let review: Value = serde_json::from_str(&call.arguments).unwrap();
-                assert_eq!(review["arguments"]["languages"], json!(["python"]));
-                assert!(!repo.join(".lexicon").exists());
+                if prompt == "move-doc" {
+                    assert_eq!(call.name, "warlock_archivist_mv");
+                    assert_eq!(review["arguments"]["to"], "docs/b.md");
+                } else {
+                    assert_eq!(call.name, "warlock_lexicon_init");
+                    assert_eq!(review["arguments"]["languages"], json!(["python"]));
+                }
+                assert!(!repo.join(".warlock/lexicon").exists());
                 answer.send(approve).await.unwrap();
             }
         }
@@ -299,14 +313,19 @@ async fn exercise_warlock(executable: Option<std::path::PathBuf>) {
             .unwrap();
         if approve {
             assert_eq!(result["state"]["graph_matches_lexicon"], true, "{result}");
-            assert!(repo.join(".lexicon/CURRENT").is_file());
-            assert!(repo.join(".arcana/CURRENT").is_file());
+            assert!(repo.join(".warlock/lexicon/CURRENT").is_file());
+            assert!(repo.join(".warlock/arcana/CURRENT").is_file());
         } else {
             assert_eq!(result["error"]["code"], "approval_required");
-            assert!(!repo.join(".lexicon").exists());
+            assert!(!repo.join(".warlock/lexicon").exists());
+            assert_eq!(
+                fs::read_to_string(repo.join("docs/a.md")).unwrap(),
+                "# Original\n"
+            );
+            assert!(!repo.join("docs/b.md").exists());
         }
     }
-    for (prompt, expected) in [("skills:managed", 0), ("skills", 5), ("skills:WARLOCK", 5)] {
+    for (prompt, expected) in [("skills:managed", 0), ("skills", 6), ("skills:WARLOCK", 6)] {
         let (events, _receiver) = async_channel::unbounded();
         session
             .turn(
@@ -347,8 +366,8 @@ async fn exercise_warlock(executable: Option<std::path::PathBuf>) {
     assert!(page["content"].as_str().unwrap().contains("Arcana"));
 
     if executable.is_some() {
-        let lexicon = repo.join(".lexicon/CURRENT");
-        let arcana = repo.join(".arcana/CURRENT");
+        let lexicon = repo.join(".warlock/lexicon/CURRENT");
+        let arcana = repo.join(".warlock/arcana/CURRENT");
         let before = fs::read_to_string(&lexicon).unwrap();
         let (events, receiver) = async_channel::unbounded();
         let cfg = config.clone();
@@ -430,8 +449,15 @@ async fn exercise_warlock(executable: Option<std::path::PathBuf>) {
 
     for request in &requests.lock().unwrap()[disabled_requests..] {
         let names = tools(request);
-        assert_eq!(names.len(), 58);
-        assert_eq!(names.iter().collect::<BTreeSet<_>>().len(), 58);
+        assert_eq!(names.len(), 67);
+        assert_eq!(
+            names
+                .iter()
+                .filter(|name| name.starts_with("warlock_archivist_"))
+                .count(),
+            9
+        );
+        assert_eq!(names.iter().collect::<BTreeSet<_>>().len(), 67);
     }
 
     let lease = (std::time::SystemTime::now() + std::time::Duration::from_secs(60))

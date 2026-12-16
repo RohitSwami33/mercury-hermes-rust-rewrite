@@ -241,7 +241,7 @@ jobs:
             cargo test --locked --profile mutants -p mercury-native-speech --lib
       - name: Verify the Warlock MCP test server
         shell: bash
-        run: bash scripts/fetch-warlock-test-server.sh "$RUNNER_TEMP/warlock-test" >> "$GITHUB_ENV"
+        run: bash scripts/fetch-warlock.sh "$RUNNER_TEMP/warlock-test" >> "$GITHUB_ENV"
       # Every failing test is reported, not only the first crate's.
       - run: cargo test --locked --workspace --features mercury-cliproxyapi-launcher/gateway --no-fail-fast
         shell: bash
@@ -548,7 +548,7 @@ jobs:
           echo "MERCURY_TEST_WHISPER_MODEL=$RUNNER_TEMP/whisper-base-q8" >> "$GITHUB_ENV"
       - name: Verify the Warlock MCP test server
         shell: bash
-        run: bash scripts/fetch-warlock-test-server.sh "$RUNNER_TEMP/warlock-test" >> "$GITHUB_ENV"
+        run: bash scripts/fetch-warlock.sh "$RUNNER_TEMP/warlock-test" >> "$GITHUB_ENV"
       - name: Break each changed line and require a test to notice
         shell: bash
         env:

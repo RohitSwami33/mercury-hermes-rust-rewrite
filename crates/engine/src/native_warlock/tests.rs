@@ -85,7 +85,7 @@ async fn native_turn_reuses_only_the_current_interactive_checkout() {
     let bound = cache.as_ref().unwrap().clone();
     assert!(turn.allowed(&fixture.settings()));
     assert!(profile_grants(&fixture.profile, &turn.settings));
-    assert_eq!(turn.tool_specs().count(), 58);
+    assert_eq!(turn.tool_specs().count(), 67);
     assert!(Arc::ptr_eq(
         &bound,
         fixture.open(&mut cache).await.binding.as_ref().unwrap()
@@ -255,7 +255,7 @@ fn skill_catalog_and_pages_are_bound_to_the_requested_skill() {
     let profile = tempfile::tempdir().unwrap();
     let mut result = json!({"skills":[{"name":"local"}]});
     add_skills(profile.path(), &json!({}), &mut result);
-    assert_eq!(result["skills"].as_array().unwrap().len(), 6);
+    assert_eq!(result["skills"].as_array().unwrap().len(), 7);
     assert_eq!(result["skills"][0]["name"], "local");
     let skill = plugin::skills()
         .iter()
@@ -377,7 +377,7 @@ async fn native_write_rechecks_profile_before_running() {
     .await
     .unwrap();
     assert_eq!(result.unwrap(), (false, crate::unavailable_tool()));
-    assert!(!fixture.root.join(".lexicon").exists());
+    assert!(!fixture.root.join(".warlock/lexicon").exists());
 }
 
 #[tokio::test]
@@ -435,15 +435,15 @@ async fn stdio_binding_exposes_full_catalog_and_uses_its_status() {
     .unwrap();
     let mut cache = None;
     let sidecar = fixture.open(&mut cache).await;
-    assert_eq!(sidecar.tool_specs().count(), 58);
+    assert_eq!(sidecar.tool_specs().count(), 67);
     let (ok, status) = fixture.call(&sidecar, "warlock_status", "{}").await;
     assert!(ok, "{status}");
-    assert_eq!(status["versions"]["lexicon"], "0.4.0");
+    assert_eq!(status["versions"]["lexicon"], "0.5.3");
     let (ok, help) = fixture
         .call(&sidecar, "warlock_help", r#"{"topic":"tools"}"#)
         .await;
     assert!(ok, "{help}");
-    assert_eq!(help["tools"].as_array().unwrap().len(), 58);
+    assert_eq!(help["tools"].as_array().unwrap().len(), 67);
 
     let original = cache.as_ref().unwrap().clone();
     let reused = fixture.open(&mut cache).await;

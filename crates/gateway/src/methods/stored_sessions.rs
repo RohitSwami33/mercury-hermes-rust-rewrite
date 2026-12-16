@@ -99,7 +99,7 @@ impl Shared {
             let view = lock(&session.view);
             transcript(&sid, &view.history, Some(&view.authority))
         };
-        let document = session_export_document(&sid, &info, messages);
+        let document = session_export::document(&sid, &info, messages);
         let stamp = chrono::Utc::now().format("%Y%m%d_%H%M%S").to_string();
         let dir = self.library.root().join("sessions").join("saved");
         let write = blocking(move || publish_export(&dir, &stamp, &document)).await?;
