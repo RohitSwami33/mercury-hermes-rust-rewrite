@@ -70,3 +70,14 @@ async fn state(gateway: &RunningGateway, predicate: impl Fn(&Value) -> bool) -> 
         ),
     }
 }
+
+#[test]
+fn both_adapters_declare_the_prompt_limit_their_delivery_keeps() {
+    let cloud = json!({"app_id":"10001","waba_id":"20002","phone_id":"30003"});
+    let linked = json!({"account":"15550000000@s.whatsapp.net"});
+    for (adapter, settings) in [(crate::CLOUD_ADAPTER, cloud), (crate::LINKED_ADAPTER, linked)] {
+        let factory = (adapter.configure)(std::path::Path::new(""), settings).unwrap().factory;
+        let declared = factory.descriptor().capabilities.prompt_text;
+        assert_eq!((declared.limit, declared.escaped), (940, false), "{}", adapter.platform);
+    }
+}

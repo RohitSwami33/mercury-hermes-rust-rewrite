@@ -476,4 +476,12 @@ mod tests {
         assert_eq!(super::super::chunks(&text), [text.clone()]);
         assert_eq!(super::super::chunks(&format!("{text}&")).len(), 2);
     }
+
+    #[test]
+    fn the_adapter_declares_the_prompt_limit_its_delivery_keeps() {
+        let settings = json!({"app_id":"A1","team_id":"T1","bot_id":"B1"});
+        let adapter = crate::settings::configure(std::path::Path::new(""), settings).unwrap().factory;
+        let declared = adapter.descriptor().capabilities.prompt_text;
+        assert_eq!((declared.limit, declared.escaped), (2_800, true));
+    }
 }

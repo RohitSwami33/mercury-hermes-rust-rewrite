@@ -987,6 +987,13 @@ mod tests {
     }
 
     #[test]
+    fn the_adapter_declares_the_prompt_limit_its_delivery_keeps() {
+        let adapter = crate::settings::configure(std::path::Path::new(""), json!({"bot_id":42})).unwrap().factory;
+        let declared = adapter.descriptor().capabilities.prompt_text;
+        assert_eq!((declared.limit, declared.escaped), (4_000, false));
+    }
+
+    #[test]
     fn a_code_block_split_across_pieces_stays_code_in_each() {
         let text = format!("```python\n{}pattern = \"*src*\"\nprint(pattern)\n```\nDone *now*.", "# comment\n".repeat(399));
         let pieces = split(&text);
