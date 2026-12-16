@@ -1578,9 +1578,7 @@ impl Mercury {
             }
             Message::Resend(epoch, turn) if epoch == self.run_id => {
                 self.message_menu = None;
-                let prompt = self.history.turns.get(turn).map(|t| t.prompt.clone()).unwrap_or_default();
-                if prompt.trim().is_empty() { return Task::none(); }
-                return self.submit_gateway_prompt(prompt, false);
+                return self.resend_turn(turn);
             }
             Message::MessageMenu(..) | Message::Resend(..) => {}
             Message::ComposerMenu => {

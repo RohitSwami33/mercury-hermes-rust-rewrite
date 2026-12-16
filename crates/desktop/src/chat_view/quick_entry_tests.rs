@@ -79,7 +79,7 @@ fn acknowledge(app: &mut Mercury, prompt: &str) {
         .expect("the capture submits a separate prompt");
     assert_eq!(pending.params["text"], prompt);
     assert!(pending.params.get("attachments").is_none());
-    assert!(!pending.from_composer);
+    assert_eq!(pending.origin, Origin::QuickEntry);
     let id = pending.id.clone();
     let _ = app.gateway_update(remote::Update::Submitted(id, Ok(json!({}))));
     assert!(app.chat.pending.is_none());
@@ -164,7 +164,7 @@ fn composer_waits_for_pending_files_and_releases_a_held_prompt_with_its_attachme
         app.config = config;
         let _ = crate::starter::release(&mut app);
         let pending = app.chat.pending.as_ref().unwrap();
-        assert!(pending.from_composer);
+        assert_eq!(pending.origin, Origin::Composer);
         assert_eq!(pending.params["text"], "Held question");
         assert_eq!(pending.params["attachments"], json!(app.draft_files.files));
     });
@@ -229,7 +229,7 @@ fn a_failed_composer_send_is_not_offered_in_quick_entry() {
         app.composer = text_editor::Content::with_text("Sent from the composer");
         let _ = app.update(Message::Send);
         let pending = app.chat.pending.as_ref().expect("the composer submits its prompt");
-        assert!(pending.from_composer);
+        assert_eq!(pending.origin, Origin::Composer);
         let id = pending.id.clone();
         let _ = app.gateway_update(remote::Update::Submitted(id, Err("fixture failure".into())));
         // Only a Quick Entry capture is kept for retry; the composer still holds its own text.
@@ -536,7 +536,7 @@ fn ordinary_composer_commands_still_send_and_clear_their_own_attachments() {
         app.composer = text_editor::Content::with_text("/plan check the build");
         let _ = app.update(Message::Send);
         let pending = app.chat.pending.as_ref().unwrap();
-        assert!(pending.from_composer);
+        assert_eq!(pending.origin, Origin::Composer);
         assert_eq!(pending.params["attachments"], json!(app.draft_files.files));
         let id = pending.id.clone();
         let _ = app.gateway_update(remote::Update::Submitted(id, Ok(json!({}))));
@@ -588,7 +588,7 @@ fn a_clipboard_read_from_an_ended_draft_lands_nowhere() {
         let read = app.draft_epoch;
         let _ = app.update(Message::Send);
         let pending = app.chat.pending.as_ref().expect("the composer submits");
-        assert!(pending.from_composer);
+        assert_eq!(pending.origin, Origin::Composer);
         let id = pending.id.clone();
         let _ = app.gateway_update(remote::Update::Submitted(id, Ok(json!({}))));
         assert!(app.composer.text().is_empty());
