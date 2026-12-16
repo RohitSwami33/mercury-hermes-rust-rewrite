@@ -819,8 +819,12 @@ fn reload_consent_is_read_once_from_the_call() {
         (json!({"answer":"approve once"}), Some(Once)),
         (json!({"answer":"remember"}), Some(Always)),
         (json!({"answer":"deny"}), Some(Cancel)),
-        (json!({"confirm":true,"answer":"cancel"}), Some(Once)),
-        (json!({"always":true,"answer":"cancel"}), Some(Always)),
+        (json!({"confirm":true,"answer":"cancel"}), Some(Cancel)),
+        (json!({"always":true,"answer":"deny"}), Some(Cancel)),
+        (json!({"always":true,"confirm":true,"answer":"n"}), Some(Cancel)),
+        (json!({"confirm":true,"answer":"always"}), Some(Always)),
+        (json!({"always":true,"answer":"now"}), Some(Always)),
+        (json!({"confirm":true,"answer":"later"}), Some(Once)),
         (json!({"confirm":"yes"}), None),
         (json!({"session_id":"s1","profile":"default","rev":"7"}), None),
     ] {
@@ -849,6 +853,22 @@ async fn reload_without_consent_or_with_a_cancel_contacts_no_server_and_saves_no
     for params in [json!({"answer":"cancel"}), json!({"answer":"n"})] {
         assert_eq!(call(params).await["status"], "cancelled");
     }
+    // A typed refusal beats a consent flag sent with it: no probe, no opt-out, no cleared prompt.
+    let sid = shared.dispatch("session.create", &json!({"title":"Chat"}), &local).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+    shared.dispatch("session.resume", &json!({"session_id":sid}), &local).await.unwrap();
+    for flags in [json!({"always":true}), json!({"confirm":true}), json!({"always":true,"confirm":true})] {
+        for answer in ["cancel", "deny", "no"] {
+            let mut params = flags.clone();
+            params["answer"] = json!(answer);
+            params["session_id"] = json!(sid);
+            let refused = call(params.clone()).await;
+            assert_eq!(refused, json!({"status":"cancelled","message":"MCP reload cancelled. MCP tools are unchanged."}), "{params}");
+        }
+    }
+    assert!(ProfileSettings::load(dir.path()).unwrap().mcp_reload_confirm, "a refusal writes no preference");
+    assert_eq!(call(json!({})).await["status"], "confirm_required", "and the next reload still asks");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
     // A typed cancel is a cancel even with the prompt switched off.
     ProfileSettings::update(dir.path(), json!({"mcp_reload_confirm":false}).as_object().unwrap()).unwrap();
     assert_eq!(call(json!({"answer":"cancel"})).await["status"], "cancelled");
@@ -967,4 +987,111 @@ async fn an_always_consent_reports_the_opt_out_only_once_it_is_saved() {
     assert!(!shared.save_reload_opt_out(dir.path().to_owned(), &local).await);
     fs::remove_file(dir.path().join("agent-settings.json")).unwrap();
     assert!(ProfileSettings::load(dir.path()).unwrap().mcp_reload_confirm);
+}
+
+/// A chat-completions endpoint that records each request and answers one line.
+async fn recording_model() -> (String, Arc<StdMutex<Vec<Value>>>) {
+    let requests = Arc::<StdMutex<Vec<Value>>>::default();
+    let seen = requests.clone();
+    let route = post(move |Json(request): Json<Value>| {
+        lock(&seen).push(request);
+        async {
+            let chunk = json!({"choices":[{"index":0,"delta":{"content":"Done."},"finish_reason":"stop"}]});
+            ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, Router::new().route("/v1/chat/completions", route)).await.unwrap() });
+    (base, requests)
+}
+
+/// An MCP server whose tools and capabilities change when `changed` is set:
+/// `write_file` goes away and prompts replace resources.
+async fn changing_mcp_server(changed: Arc<std::sync::atomic::AtomicBool>) -> String {
+    let route = post(move |Json(msg): Json<Value>| {
+        let changed = changed.load(std::sync::atomic::Ordering::SeqCst);
+        async move {
+            let reply = |result: Value| Json(json!({"jsonrpc":"2.0","id":msg["id"],"result":result})).into_response();
+            let tool = |name: &str| json!({"name":name,"description":name,"inputSchema":{"type":"object"}});
+            match msg["method"].as_str().unwrap_or_default() {
+                "initialize" if changed => reply(json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{},"prompts":{}}})),
+                "initialize" => reply(json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{},"resources":{}}})),
+                "tools/list" if changed => reply(json!({"tools":[tool("read_file"), tool("search")]})),
+                "tools/list" => reply(json!({"tools":[tool("read_file"), tool("write_file"), tool("search")]})),
+                _ => axum::http::StatusCode::ACCEPTED.into_response(),
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, Router::new().route("/mcp", route)).await.unwrap() });
+    url
+}
+
+#[tokio::test]
+async fn a_reload_applied_to_a_pinned_conversation_shows_on_its_next_message() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let (base_url, requests) = recording_model().await;
+    let changed = Arc::new(AtomicBool::new(false));
+    let url = changing_mcp_server(changed.clone()).await;
+    let config = Config { base_url, model: "fixture".into(), api_key: String::new(), ..Default::default() };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    let shared = &gateway.shared;
+    let local = peer(true);
+    let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await.unwrap();
+    call("mcp.servers.add", json!({"name":"files","config":{"url":url}})).await;
+    let sid = call("session.create", json!({"title":"Chat"})).await["session_id"].as_str().unwrap().to_owned();
+    call("session.resume", json!({"session_id":sid})).await;
+    if let Some(generation) = local.events.paused_generation(&sid) {
+        local.events.unpause(&sid, generation);
+    }
+    // One turn, and the MCP tool names its model request carried.
+    let turn = async |text: &str| -> Vec<String> {
+        call("prompt.submit", json!({"session_id":sid,"text":text})).await;
+        tokio::time::timeout(std::time::Duration::from_secs(25), async {
+            loop {
+                let frame: Value = serde_json::from_str(&local.events.next().await).unwrap();
+                if frame["params"]["type"] == "message.complete" {
+                    assert_eq!(frame["params"]["payload"]["status"], "complete", "{frame}");
+                    return;
+                }
+            }
+        }).await.expect("the turn did not complete");
+        let sent = lock(&requests).last().unwrap().clone();
+        let mut names: Vec<String> = sent["tools"].as_array().unwrap().iter()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .filter(|name| name.starts_with("files__"))
+            .map(str::to_owned)
+            .collect();
+        names.sort();
+        names
+    };
+
+    let pinned = turn("first").await;
+    assert_eq!(pinned, ["files__list_resources", "files__read_file", "files__read_resource", "files__search", "files__write_file"]);
+
+    // The server drops a tool and swaps resources for prompts, and the profile stops allowing `search`.
+    changed.store(true, Ordering::SeqCst);
+    let policy = mercury_engine::settings::McpToolFilter { include: None, exclude: vec!["search".into()] };
+    let stored = mercury_engine::connector::servers(dir.path()).unwrap().remove(0).url;
+    ProfileSettings::set_mcp_server_tools(dir.path(), &stored, policy).unwrap();
+    assert_eq!(turn("second").await, pinned, "the conversation keeps its pinned tools until it is reloaded");
+
+    let reloaded = call("reload.mcp", json!({"confirm":true,"session_id":sid})).await;
+    assert_eq!((&reloaded["status"], &reloaded["session"]), (&json!("reloaded"), &json!("applied")), "{reloaded}");
+    assert_eq!(reloaded["ready"], json!(["files"]));
+    assert!(reloaded["message"].as_str().unwrap().contains("next message"), "{reloaded}");
+
+    let current = turn("third").await;
+    assert!(current.iter().any(|name| name == "files__read_file"), "{current:?}");
+    assert!(current.iter().any(|name| name == "files__list_prompts"), "the new capability is offered: {current:?}");
+    for gone in ["files__write_file", "files__list_resources", "files__read_resource", "files__search"] {
+        assert!(!current.iter().any(|name| name == gone), "{gone} is removed, withdrawn or no longer allowed: {current:?}");
+    }
+    // The third message pinned a new snapshot, so the same reload has something to clear again.
+    assert_eq!(call("reload.mcp", json!({"answer":"now","session_id":sid})).await["session"], "applied");
+    assert_eq!(call("reload.mcp", json!({"answer":"now","session_id":sid})).await["session"], "unchanged");
+    gateway.shutdown().await.unwrap();
 }

@@ -417,26 +417,29 @@ const RELOAD_PARAMS: [&str; 6] = ["session_id", "profile", "answer", "confirm", 
 const RELOAD_CONFIRM: &str = "Reloading MCP servers refreshes this conversation's tools, so the next message re-sends its full prompt. Reply `/reload mcp now` to proceed, or `/reload mcp always` to proceed and stop asking.";
 const RELOAD_PROBE: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// Read the consent once, where the call enters: the `always` and `confirm`
-/// flags, else the word typed after `/reload mcp`. The words are upstream's
+/// Read the consent once, where the call enters: the word typed after
+/// `/reload mcp` and the `always` and `confirm` flags. A typed refusal wins
+/// over a flag sent with it. The words are upstream's
 /// (`approval.inputs.confirm_*`), plus `now`, that command's own "once".
 pub(super) fn reload_choice(params: &Value) -> Result<Option<ReloadChoice>, RpcError> {
     let fields = params.as_object().ok_or_else(|| RpcError::invalid("params must be an object"))?;
     if let Some(unknown) = fields.keys().find(|key| !RELOAD_PARAMS.contains(&key.as_str())) {
         return Err(RpcError::invalid(format!("reload.mcp does not take '{unknown}'")));
     }
-    if fields.get("always") == Some(&Value::Bool(true)) {
-        return Ok(Some(ReloadChoice::Always));
-    }
-    if fields.get("confirm") == Some(&Value::Bool(true)) {
-        return Ok(Some(ReloadChoice::Once));
-    }
     let answer = fields.get("answer").and_then(Value::as_str).unwrap_or_default().trim().to_lowercase();
-    Ok(match answer.as_str() {
+    let typed = match answer.as_str() {
         "now" | "approve" | "approve once" | "once" | "yes" | "y" | "ok" | "confirm" => Some(ReloadChoice::Once),
         "always" | "always approve" | "remember" => Some(ReloadChoice::Always),
         "cancel" | "nevermind" | "no" | "n" | "deny" => Some(ReloadChoice::Cancel),
         _ => None,
+    };
+    let flag = |name: &str| fields.get(name) == Some(&Value::Bool(true));
+    // A typed refusal wins over any flag sent with it. Otherwise the widest consent given counts.
+    Ok(match typed {
+        Some(ReloadChoice::Cancel) => typed,
+        _ if flag("always") || typed == Some(ReloadChoice::Always) => Some(ReloadChoice::Always),
+        _ if flag("confirm") => Some(ReloadChoice::Once),
+        _ => typed,
     })
 }
 
