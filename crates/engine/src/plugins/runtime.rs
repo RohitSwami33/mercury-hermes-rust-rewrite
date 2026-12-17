@@ -192,20 +192,11 @@ impl crate::profile_home::ProfileTarget for PluginRuntime {
 }
 
 fn lock_runtime_profile<'a>(root: &'a Path, identity: Option<&'a str>) -> Result<crate::profile_home::ProfileWrite<'a>> {
-    use crate::profile_home::{self, DELETE_RECORD_PREFIX, ProfileTarget, ProfileWrite};
+    use crate::profile_home::{self, ProfileTarget, ProfileWrite};
     if !profile_home::is_named_home(root) {
         return root.lock_for_write();
     }
-    let registry = root.parent().and_then(Path::parent).context("Missing profile registry")?;
-    let lock = profile_home::lock_registry(registry)?;
-    let name = root.file_name().and_then(|n| n.to_str()).context("Missing profile name")?;
-    // A broken link or an unreadable marker is still a pending deletion.
-    let marker = registry.join(format!("{DELETE_RECORD_PREFIX}{name}"));
-    ensure!(
-        matches!(fs::symlink_metadata(marker), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
-        "Profile deletion is pending"
-    );
-    ProfileWrite::locked(root, identity, lock)
+    ProfileWrite::named(root, identity)
 }
 
 /// Session identity used by local plugin commands and the tool callbacks they control.
@@ -818,6 +809,34 @@ mod tests {
             test_start_gate: None,
             test_unload_gate: None,
         })
+    }
+
+    #[tokio::test]
+    async fn nested_bot_preparation_holds_the_ancestor_rename_lock_until_data_is_ready() {
+        use crate::profile_home::ensure_identity;
+        let store = tempdir().unwrap();
+        let parent = store.path().join("profiles/team");
+        let root = parent.join("profiles/worker");
+        let checkout = root.join("plugins/kit");
+        fs::create_dir_all(&checkout).unwrap();
+        ensure_identity(&parent).unwrap();
+        ensure_identity(&root).unwrap();
+        fs::write(checkout.join("plugin.json"), r#"{"name":"kit"}"#).unwrap();
+        let plugin = super::super::stamp_fixture(&root, Installed { name: "kit".into(), enabled: true, ..Default::default() });
+        super::super::save(&root, std::slice::from_ref(&plugin)).unwrap();
+        let mut slot = activation("kit");
+        Arc::get_mut(&mut slot).unwrap().admission = PluginAdmission::new(&root, &plugin);
+        let runtime = PluginRuntime::new(root.clone(), None);
+        let path = store.path().join("profiles.lock");
+        fs::write(&path, b"").unwrap();
+        let rename = fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        slot.lock_packages(&runtime, move |data| {
+            let busy = fs2::FileExt::try_lock_exclusive(&rename).unwrap_err();
+            assert_eq!(busy.raw_os_error(), fs2::lock_contended_error().raw_os_error());
+            Ok(fs::create_dir_all(data)?)
+        }).await.unwrap();
+        assert!(root.join("plugin-data/kit").is_dir());
+        crate::profile_home::lock_registry(store.path()).unwrap();
     }
 
     #[tokio::test]
