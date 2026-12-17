@@ -146,7 +146,7 @@
     "crates/gateway/src/owner/cli/chat.rs#parse": 34,
     "crates/gateway/src/owner/cli/skills.rs#run": 38,
     "crates/gateway/src/owner/cli/telegram.rs#run": 28,
-    "crates/gateway/src/owner/mod.rs#control_reply": 40,
+    "crates/gateway/src/owner/mod.rs#control_reply": 38,
     "crates/gateway/src/peer_routes.rs#transfer_route": 28,
     "crates/gateway/src/python_memory.rs#python_memory_providers": 28,
     "crates/gateway/src/roster_sessions.rs#roster_method": 30,
