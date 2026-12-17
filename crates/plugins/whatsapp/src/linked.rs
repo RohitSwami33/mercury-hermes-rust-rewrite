@@ -476,16 +476,23 @@ impl AdapterFactory for Factory {
                 *pending = None;
                 return Ok(self.adapter(device, auth_file, None));
             }
-            let revoked = revoked_file(&auth_file);
-            if revoked.exists() {
-                return Err(ConnectionFailure::Credentials);
+            // The revocation belongs to this enrollment lease. Never start
+            // the bridge with its sealed state, including after an owner restart.
+            match std::fs::symlink_metadata(revoked_file(&auth_file)) {
+                Ok(_) => {
+                    *lock(&self.status) = json!({"bridge":"revoked"});
+                    return Err(ConnectionFailure::Credentials);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    *lock(&self.status) = json!({"bridge":"revocation_check_failed"});
+                    return Err(ConnectionFailure::Retryable);
+                }
             }
-            let encrypted =
-                std::fs::read_to_string(&auth_file).map_err(|_| ConnectionFailure::Credentials)?;
-            let authentication = mercury_engine::secret::unseal(&encrypted)
-                .map_err(|_| ConnectionFailure::Credentials)?;
-            let auth: Value = serde_json::from_str(&authentication)
-                .map_err(|_| ConnectionFailure::Credentials)?;
+            let auth = load_auth(&auth_file).map_err(|_| {
+                *lock(&self.status) = json!({"bridge":"session_unreadable"});
+                ConnectionFailure::Credentials
+            })?;
             let bridge = self.launch()?;
             bridge.start(Some(auth), &self.settings.account, self.settings.burst_ms, self.web_build())?;
             lock(&self.status)["bridge"] = json!("reconnecting");
@@ -509,6 +516,13 @@ impl AdapterFactory for Factory {
             Ok(self.adapter(device, auth_file, Some(bridge)))
         })
     }
+}
+
+fn load_auth(path: &Path) -> Result<Value> {
+    let encrypted = std::fs::read_to_string(path)?;
+    let auth: Value = serde_json::from_str(&mercury_engine::secret::unseal(&encrypted)?)?;
+    ensure!(auth.is_object(), "Invalid linked-device session");
+    Ok(auth)
 }
 
 fn save_auth(root: &Path, path: &Path, auth: &Value) -> Result<()> {
