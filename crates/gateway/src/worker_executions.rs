@@ -29,6 +29,10 @@ const RETIRE_ON_FINISH: &[&str] = &["session.lifecycle", "session.tail_role"];
 /// Upstream's receipt payload bound.
 const RECEIPT_PAYLOAD_MAX_BYTES: usize = 4 * 1024 * 1024;
 
+/// JSON-RPC's internal error. Unlike a contract refusal it does not prove the
+/// effect committed nothing, so its sequence stays fenced.
+const INTERNAL_ERROR: i64 = -32603;
+
 fn refusal(reason: &str, message: &str) -> RpcError {
     let code = match reason {
         "invalid_params" => -32602,
@@ -406,6 +410,11 @@ struct ReceiptRow {
     result: Value,
     #[serde(default)]
     retired: bool,
+    /// Set on an intent whose effect has not been published yet. The row
+    /// fences its sequence (a conflicting payload is refused) but is not a
+    /// replayable receipt: only the same payload may settle it.
+    #[serde(default)]
+    pending: bool,
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -416,6 +425,98 @@ struct RegistryFile {
     executions: Vec<ExecutionRow>,
     #[serde(default)]
     receipts: Vec<ReceiptRow>,
+}
+
+/// What a receipt already stored at the requested sequence means for the
+/// request retrying it.
+enum ReceiptRetry {
+    /// No receipt yet: the sequence is fresh.
+    Fresh,
+    /// The effect's outcome was never published: only this payload may retry.
+    Pending,
+    /// The settled result, returned without running the effect again.
+    Settled(Value),
+}
+
+/// Decide how an already-stored receipt answers this request. The caller
+/// holds the registry lock; a pending row still needs the execution and
+/// process fences before its effect may replay.
+fn receipt_retry(existing: Option<&ReceiptRow>, digest: &str) -> Result<ReceiptRetry, RpcError> {
+    let Some(old) = existing else {
+        return Ok(ReceiptRetry::Fresh);
+    };
+    if !same_secret(&old.payload_digest, digest) {
+        return Err(refusal(
+            "admission_conflict",
+            "Sequence was already settled with another payload",
+        ));
+    }
+    if old.retired {
+        return Err(refusal(
+            "stale_generation",
+            "Receipt retired when the execution finished",
+        ));
+    }
+    // A settled receipt replays even after the execution finishes; only an
+    // unpublished intent needs the fences.
+    Ok(if old.pending {
+        ReceiptRetry::Pending
+    } else {
+        ReceiptRetry::Settled(old.result.clone())
+    })
+}
+
+/// Record a successful effect: settle its receipt, advance the execution and,
+/// for a finish, retire reads and terminate the children. The caller holds the
+/// registry lock.
+fn settle_receipt(
+    file: &mut RegistryFile,
+    execution_id: &str,
+    session_id: &str,
+    sequence: u64,
+    operation: &str,
+    result: &Value,
+) {
+    if let Some(receipt) = file.receipts.iter_mut().find(|receipt| {
+        receipt.execution_id == execution_id && receipt.sequence == sequence
+    }) {
+        receipt.result = result.clone();
+        receipt.pending = false;
+    }
+    let finishing = operation == "execution.finish";
+    if let Some(row) = file
+        .executions
+        .iter_mut()
+        .find(|row| row.execution_id == execution_id)
+    {
+        row.last_sequence = sequence;
+        row.status = if finishing { "terminal" } else { "running" }.to_owned();
+    }
+    if !finishing {
+        return;
+    }
+    retire_read_receipts(file, execution_id);
+    let prefix = format!("{execution_id}/child:");
+    let descendants: Vec<String> = file
+        .executions
+        .iter()
+        .filter(|row| {
+            row.execution_id.starts_with(&prefix)
+                && row.session_id == session_id
+                && row.status != "terminal"
+        })
+        .map(|row| row.execution_id.clone())
+        .collect();
+    for descendant in descendants {
+        if let Some(row) = file
+            .executions
+            .iter_mut()
+            .find(|row| row.execution_id == descendant)
+        {
+            row.status = "terminal".to_owned();
+        }
+        retire_read_receipts(file, &descendant);
+    }
 }
 
 impl ExecutionRow {
@@ -844,33 +945,45 @@ impl Registry {
             if owner_epoch != epoch {
                 return Err(refusal("stale_epoch", "Worker epoch is stale"));
             }
-            if let Some(old) = file.receipts.iter().find(|receipt| {
+            let existing = file.receipts.iter().find(|receipt| {
                 receipt.execution_id == execution_id && receipt.sequence == sequence
-            }) {
-                if !same_secret(&old.payload_digest, &digest) {
-                    return Err(refusal(
-                        "admission_conflict",
-                        "Sequence was already settled with another payload",
-                    ));
-                }
-                if old.retired {
-                    return Err(refusal(
-                        "stale_generation",
-                        "Receipt retired when the execution finished",
-                    ));
-                }
-                return Ok(old.result.clone());
-            }
+            });
+            let replaying = match receipt_retry(existing, &digest)? {
+                ReceiptRetry::Settled(result) => return Ok(result),
+                ReceiptRetry::Pending => true,
+                ReceiptRetry::Fresh => false,
+            };
+            // Every attempt that can run an effect rechecks, under the lock,
+            // that the execution is still open and its process still live. A
+            // worker can exit while the request waits for the lock, and a
+            // pending retry must never revive a finished execution.
             if !matches!(status.as_str(), "registered" | "running") {
                 return Err(refusal("stale_generation", "Worker execution is finished"));
             }
-            if last_sequence.checked_add(1) != Some(sequence) {
+            if !replaying && last_sequence.checked_add(1) != Some(sequence) {
                 return Err(invalid("Sequence is not the next in the receipt stream"));
             }
             // The process proved live in the handler may have died during
             // the await before this lock; a dead worker settles nothing.
             if pid > 0 && prove_live(pid, birth).is_err() {
                 return Err(refusal("worker_not_live", "Worker process is not live"));
+            }
+            if !replaying {
+                // Publish the intent before the effect. If the effect's own
+                // write lands and this registry's final save does not, the
+                // durable pending row still fences the sequence: a
+                // conflicting payload is refused instead of silently
+                // reusing it, and the same payload settles it on retry.
+                file.receipts.push(ReceiptRow {
+                    execution_id: execution_id.to_owned(),
+                    sequence,
+                    operation: operation.clone(),
+                    payload_digest: digest,
+                    result: Value::Null,
+                    retired: false,
+                    pending: true,
+                });
+                self.save(file)?;
             }
             let context = EffectContext {
                 executions: file
@@ -891,48 +1004,25 @@ impl Registry {
                     })
                     .collect(),
             };
-            let result = effect(&context, &operation, &payload)?;
-            file.receipts.push(ReceiptRow {
-                execution_id: execution_id.to_owned(),
-                sequence,
-                operation: operation.clone(),
-                payload_digest: digest,
-                result: result.clone(),
-                retired: false,
-            });
-            let finishing = operation == "execution.finish";
-            if let Some(row) = file
-                .executions
-                .iter_mut()
-                .find(|row| row.execution_id == execution_id)
-            {
-                row.last_sequence = sequence;
-                row.status = if finishing { "terminal" } else { "running" }.to_owned();
-            }
-            if finishing {
-                retire_read_receipts(file, execution_id);
-                let prefix = format!("{execution_id}/child:");
-                let descendants: Vec<String> = file
-                    .executions
-                    .iter()
-                    .filter(|row| {
-                        row.execution_id.starts_with(&prefix)
-                            && row.session_id == session_id
-                            && row.status != "terminal"
-                    })
-                    .map(|row| row.execution_id.clone())
-                    .collect();
-                for descendant in descendants {
-                    if let Some(row) = file
-                        .executions
-                        .iter_mut()
-                        .find(|row| row.execution_id == descendant)
-                    {
-                        row.status = "terminal".to_owned();
+            let result = match effect(&context, &operation, &payload) {
+                Ok(result) => result,
+                Err(error) => {
+                    // A contract refusal on a first attempt committed nothing,
+                    // so drop its intent. An internal error may have landed
+                    // part of the effect, and a replayed intent is kept either
+                    // way: only the same payload may retry that sequence.
+                    if !replaying && error.code != INTERNAL_ERROR {
+                        file.receipts.retain(|receipt| {
+                            !(receipt.execution_id == execution_id
+                                && receipt.sequence == sequence
+                                && receipt.pending)
+                        });
+                        let _ = self.save(file);
                     }
-                    retire_read_receipts(file, &descendant);
+                    return Err(error);
                 }
-            }
+            };
+            settle_receipt(file, execution_id, session_id, sequence, &operation, &result);
             Ok(result)
         })
     }
