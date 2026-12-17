@@ -562,6 +562,7 @@ impl Session {
             let routing = self.settings.provider_routing.clone().unwrap_or_default();
             let mut options = options;
             options.openrouter_provider = routing.openrouter_provider_json(&original.model);
+            options.audio_input = self.settings.audio_input;
             let skipped = self.history.summary.as_ref().map_or(0, |s| s.through).min(self.history.turns.len());
             let history_has_images = self.history.turns[skipped..].iter().any(|turn| {
                 turn.attachments.iter().any(|a| a.media_type.starts_with("image/"))
@@ -579,6 +580,7 @@ impl Session {
             let required = fallback::RequiredCapabilities {
                 tools,
                 images: history_has_images,
+                audio: self.sends_clip(skipped..self.history.turns.len()),
                 reasoning: options.requires_reasoning(),
                 structured_output: false,
             };
@@ -633,6 +635,7 @@ impl Session {
             hosted_effects::check()?;
             self.history.turns[index].model = provider.config().model.clone();
             tried.insert(provider.route_identity());
+            self.require_clip_route(index, &provider).await?;
             let route = active_provider_route(&provider);
             // Keep the model-turn state out of the nested route and lease futures.
             let model_turn = Box::pin(self.run_model(
@@ -714,6 +717,23 @@ impl Session {
             self.publish(events, defer_commit)?;
         }
         context::shorten_tool_results(messages, tools, budget);
+        Ok(())
+    }
+
+    /// Whether any of these turns carries a clip this profile sends as audio.
+    fn sends_clip(&self, turns: std::ops::Range<usize>) -> bool {
+        self.settings.audio_input != settings::AudioInput::Text
+            && self.history.turns[turns].iter().any(|turn| turn.attachments.iter().any(Attachment::is_audio))
+    }
+
+    /// A clip attached to this message is never left out unannounced. Unless the profile chose
+    /// text, the turn stops before any request when its route cannot take the clip.
+    async fn require_clip_route(&self, index: usize, provider: &Provider) -> Result<()> {
+        if self.sends_clip(index..index + 1)
+            && let Some(reason) = provider.audio_refusal().await
+        {
+            anyhow::bail!("The attached audio was not sent: {reason}. Remove the clip or choose a model that accepts audio.");
+        }
         Ok(())
     }
 
@@ -1208,6 +1228,7 @@ impl Session {
                     Err(error) if !streamed && provider::can_fallback(&error) => {
                         fallbacks.set_tools(!advertised.is_empty());
                         fallbacks.set_images(messages_have_images(&messages));
+                        fallbacks.set_audio(fallback::sends_audio(&provider, &messages));
                         tried.insert(provider.route_identity());
                         let protected = provider.failed_credentials();
                         let mut exhausted = error;

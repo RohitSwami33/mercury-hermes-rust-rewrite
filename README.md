@@ -88,7 +88,7 @@ In an eligible native Reliquary chat, ask the assistant to remember something an
 - **Chat:**
   - streamed Markdown, tool approvals;
   - `@file`, `@folder`, `@diff` and `@url` references;
-  - attachments, a prompt queue, branches, group chats and subagents;
+  - attachments (text, images, and WAV or MP3 clips for models that accept audio), a prompt queue, branches, group chats and subagents;
   - chats in their own windows, with the chat list kept in sync across windows.
 - **Long chats:** older messages are summarized when a chat outgrows the model. The saved chat stays whole.
 - **Accounts and models:**
