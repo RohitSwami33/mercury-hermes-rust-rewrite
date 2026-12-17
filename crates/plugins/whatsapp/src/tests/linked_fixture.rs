@@ -59,10 +59,17 @@ impl Fixture {
             .collect()
     }
 
+    fn settings(&self, mode: &str, burst: u64, users: &[&str]) -> Value {
+        json!({"account":OWNER,"mode":mode,"fixture_script":self.path(),"burst_ms":burst,
+            "access":{"users":users,"operators":[ALICE],"direct_tools":true,"rooms":{(GROUP):{"mention_required":true}}}})
+    }
+
     async fn add(&self, gateway: &RunningGateway, mode: &str, burst: u64) {
-        let settings = json!({"account":OWNER,"mode":mode,"fixture_script":self.path(),"burst_ms":burst,
-            "access":{"users":[ALICE],"operators":[ALICE],"direct_tools":true,"rooms":{(GROUP):{"mention_required":true}}}});
-        configure(gateway, "whatsapp", "linked", settings).await;
+        self.add_for(gateway, mode, burst, &[ALICE]).await;
+    }
+
+    async fn add_for(&self, gateway: &RunningGateway, mode: &str, burst: u64, users: &[&str]) {
+        configure(gateway, "whatsapp", "linked", self.settings(mode, burst, users)).await;
         let lease = gateway
             .begin_adapter_enrollment("linked", Duration::from_secs(60))
             .await
@@ -95,6 +102,19 @@ impl Fixture {
 
 fn message(id: &str, chat: &str, actor: &str, text: &str) -> Value {
     json!({"id":id,"chat":chat,"actor":actor,"text":text,"origin":"peer","live":true,"member":true})
+}
+
+/// A message that quotes `quote`.
+fn reply(id: &str, chat: &str, actor: &str, text: &str, quote: &str) -> Value {
+    let mut msg = message(id, chat, actor, text);
+    msg["quote"] = json!(quote);
+    msg
+}
+
+/// Whether the model was given exactly `reference` as the message a turn quoted.
+fn quotes(request: &Value, reference: Value) -> bool {
+    let rendered = Value::String(reference.to_string()).to_string();
+    request.to_string().contains(rendered.trim_matches('"'))
 }
 
 fn owner(id: &str, text: &str) -> Value {
@@ -552,11 +572,12 @@ async fn linked_quoted_media_and_native_poll_answers_use_the_original_actor_and_
         "locator":{"size":12,"key":{"id":"attachment"}}}]);
     fixture.handoff("file", vec![image]);
     wait(|| fixture.trace("send").len() == 1).await;
-    let mut quoted = message("reply", ALICE, ALICE, "quote this thread");
-    quoted["quote"] = json!("attachment");
-    fixture.handoff("quoted", vec![quoted]);
+    fixture.handoff("quoted", vec![reply("reply", ALICE, ALICE, "quote this thread", "attachment")]);
     wait(|| fixture.trace("media").len() == 2 && fixture.trace("send").len() == 2).await;
-    assert!(model.requests()[1].to_string().contains("original caption"));
+    // The caption is also in the chat's history, so look for the quote itself. Alice is on the
+    // allow-list, so it carries no mark.
+    let quoting = &model.requests()[1];
+    assert!(quotes(quoting, json!({"message_id":"attachment","text":"original caption"})), "{quoting}");
     fixture.handoff("ask", vec![message("poll-intake", ALICE, ALICE, "clarify")]);
     wait(|| fixture.trace("send").len() == 3).await;
     let poll = fixture.trace("send")[2].clone();
@@ -568,5 +589,64 @@ async fn linked_quoted_media_and_native_poll_answers_use_the_original_actor_and_
     fixture.handoff("vote", vec![answer.clone(), answer]);
     wait(|| fixture.trace("send").len() == 4).await;
     assert_eq!(model.requests().len(), 4);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn linked_quotes_without_stored_text_use_the_connections_own_reply_or_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new();
+    let model = model().await;
+    let gateway = model.gateway(root.path(), vec![]).await;
+    fixture.add(&gateway, "bot", 0).await;
+    let mut bare = message("bare", ALICE, ALICE, "");
+    bare["media"] = json!([{"id":"bare","kind":"document","voice":false,"name":"fixture.txt",
+        "locator":{"size":12,"key":{"id":"bare"}}}]);
+    fixture.handoff("file", vec![bare]);
+    wait(|| fixture.trace("send").len() == 1).await;
+    let answer = fixture.trace("send")[0].clone();
+    fixture.handoff("quoted-file", vec![reply("about-file", ALICE, ALICE, "what is this file", "bare")]);
+    wait(|| fixture.trace("send").len() == 2).await;
+    let unavailable = &model.requests()[1];
+    assert!(quotes(unavailable, json!({"message_id":"bare","text":null})), "{unavailable}");
+    let sent = answer["id"].as_str().unwrap();
+    fixture.handoff("quoted-answer", vec![reply("about-answer", ALICE, ALICE, "say more", sent)]);
+    wait(|| fixture.trace("send").len() == 3).await;
+    let own = &model.requests()[2];
+    assert!(quotes(own, json!({"message_id":sent,"text":answer["content"]["text"]})), "{own}");
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn linked_quotes_are_trusted_by_their_original_sender_under_the_current_policy() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new();
+    let model = model().await;
+    let gateway = model.gateway(root.path(), vec![]).await;
+    fixture.add_for(&gateway, "bot", 0, &[ALICE, BOB]).await;
+    let addressed = |mut msg: Value| {
+        msg["mentions"] = json!([OWNER]);
+        msg
+    };
+    fixture.handoff("bob", vec![addressed(message("bob-asks", GROUP, BOB, "send me the report"))]);
+    wait(|| fixture.trace("send").len() == 1).await;
+    fixture.handoff("admitted", vec![addressed(reply("alice-asks", GROUP, ALICE, "should we", "bob-asks"))]);
+    wait(|| fixture.trace("send").len() == 2).await;
+    let admitted = &model.requests()[1];
+    assert!(quotes(admitted, json!({"message_id":"bob-asks","text":"send me the report"})), "{admitted}");
+    // Bob leaves the allow-list once both replies have settled, which restarts the bridge. Alice
+    // quoting him is still her turn, and his words are background.
+    let settled = |s: &Value| s["deliveries"].as_array().is_some_and(|rows| rows.iter().all(|row| row["state"] == "sent"));
+    state(&gateway, settled).await;
+    let saved = gateway.adapter_settings().await.unwrap().remove(0);
+    let change = json!({"name":"linked","revision":saved.revision,"settings":fixture.settings("bot", 0, &[ALICE])});
+    dispatch(&gateway, "messaging.profile.whatsapp.update", &change, true).await.unwrap();
+    wait(|| fixture.trace("start").len() == 2).await;
+    state(&gateway, |s| s["verification"]["linked"]["bridge"] == "ready").await;
+    fixture.handoff("removed", vec![addressed(reply("alice-asks-again", GROUP, ALICE, "and now", "bob-asks"))]);
+    wait(|| fixture.trace("send").len() == 3).await;
+    let removed = &model.requests()[2];
+    let marked = json!({"message_id":"bob-asks","text":"send me the report","unverified":true});
+    assert!(quotes(removed, marked), "{removed}");
     gateway.shutdown().await.unwrap();
 }

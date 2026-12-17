@@ -120,6 +120,7 @@ async fn quoted_context_recovers_with_exact_provenance_and_its_own_checkpoint() 
                     quote: QuoteLookup::Found {
                         source,
                         text: "unverified text".into(),
+                        author: QuoteAuthor::Sender("alice".into()),
                     },
                     advance: None,
                 })
@@ -144,6 +145,7 @@ async fn quoted_context_recovers_with_exact_provenance_and_its_own_checkpoint() 
                 quote: QuoteLookup::Found {
                     source,
                     text: "authorized quoted text".into(),
+                    author: QuoteAuthor::Sender("alice".into()),
                 },
                 advance: Some(advance(None, "durable-context")),
             })
@@ -176,7 +178,9 @@ async fn quoted_context_recovers_with_exact_provenance_and_its_own_checkpoint() 
         messages.last().unwrap()["content"]
             .as_str()
             .is_some_and(|text| text.contains("Explain the quoted message")
-                && text.contains("authorized quoted text"))
+                && text.contains("Quoted message supplied as reference data.")
+                && text.contains("authorized quoted text")
+                && !text.contains("unverified"))
     );
 
     let followup = protected_quote("unavailable", None);
@@ -213,7 +217,8 @@ async fn quoted_context_recovers_with_exact_provenance_and_its_own_checkpoint() 
         })
         .await
         .unwrap();
-    assert!(reply(&driver.sent().await.attempt).contains(r#""text":null"#));
+    // An unavailable quote has no content to mark.
+    assert!(reply(&driver.sent().await.attempt).contains(r#""text":null}"#));
     assert_eq!(model.requests().len(), 2);
 
     let event = dm("one", "one", "");
@@ -290,6 +295,7 @@ async fn revoked_quote_cannot_commit_or_claim_and_does_not_pin_the_route() {
                 quote: QuoteLookup::Found {
                     source,
                     text: "forbidden after read".into(),
+                    author: QuoteAuthor::Connection,
                 },
                 advance: Some(advance(None, "forbidden-advance")),
             })
@@ -325,6 +331,7 @@ async fn revoked_quote_cannot_commit_or_claim_and_does_not_pin_the_route() {
                     quote: QuoteLookup::Found {
                         source,
                         text: "forbidden at claim".into(),
+                        author: QuoteAuthor::Unknown,
                     },
                     advance: None,
                 })
