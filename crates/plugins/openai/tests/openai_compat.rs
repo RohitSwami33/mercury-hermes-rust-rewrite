@@ -243,6 +243,7 @@ async fn chat_completions_runs_one_unattended_turn_with_usage() {
         .bearer_auth(gateway.token())
         .json(&json!({
             "model": MODEL,
+            "response_format": {"type":"text"},
             "messages": [
                 {"role": "system", "content": "system-sentinel"},
                 {"role": "user", "content": "first question"},
@@ -327,6 +328,11 @@ async fn chat_completions_rejects_bad_requests_without_calling_the_provider() {
     assert_eq!(body["error"]["code"], "invalid_json");
 
     let cases: Vec<(Value, reqwest::StatusCode, &str)> = vec![
+        (
+            json!({"response_format":{"type":"json_schema"},"messages":[{"role":"user","content":"hi"}]}),
+            reqwest::StatusCode::BAD_REQUEST,
+            "response_format",
+        ),
         (
             json!({"messages": []}),
             reqwest::StatusCode::BAD_REQUEST,
@@ -902,5 +908,53 @@ async fn native_api_label_cannot_establish_inbound_ownership() {
     }
     assert_eq!(provider.requests.load(Ordering::Relaxed), 0);
     socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn discovery_reports_adapter_capabilities_for_namespaced_models() {
+    let home = TempDir::new().unwrap();
+    let provider = Provider::start().await;
+    let mut config = GatewayConfig::new(home.path(), provider.config());
+    config.provider.model = "vendor/model".into();
+    config.inbound_adapter = Some(mercury_openai_plugin::adapter());
+    let gateway = Gateway::start(config).await.unwrap();
+    let client = http();
+    for suffix in ["", "/vendor/model", "/vendor%2Fmodel"] {
+        let body: Value = client
+            .get(format!("{}/v1/models{suffix}", gateway.http_url()))
+            .bearer_auth(gateway.token())
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let model = if suffix.is_empty() {
+            &body["data"][0]
+        } else {
+            &body
+        };
+        assert_eq!(model["id"], "vendor/model");
+        assert_eq!(
+            model["mercury_capabilities"],
+            json!({
+                "chat_completions":true, "responses":false, "streaming":false,
+                "client_tools":false, "response_formats":["text"]
+            })
+        );
+    }
+    let missing = client
+        .get(format!(
+            "{}/v1/models/vendor/model/extra",
+            gateway.http_url()
+        ))
+        .bearer_auth(gateway.token())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
     gateway.shutdown().await.unwrap();
 }

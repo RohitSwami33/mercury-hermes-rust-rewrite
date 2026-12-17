@@ -384,6 +384,18 @@ pub(super) fn parse_messages(messages: &Value) -> Result<Parsed, ApiError> {
 pub(super) fn validate_completion_options(
     body: &serde_json::Map<String, Value>,
 ) -> Result<(), ApiError> {
+    if let Some(format) = body.get("response_format")
+        && !format.is_null()
+        && format.get("type").and_then(Value::as_str) != Some("text")
+    {
+        return Err(ApiError::coded(
+            StatusCode::BAD_REQUEST,
+            "Only text response_format is supported",
+            "invalid_request_error",
+            "unsupported_parameter",
+            Some("response_format"),
+        ));
+    }
     let streaming = match body.get("stream") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(stream)) => *stream,

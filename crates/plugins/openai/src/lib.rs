@@ -45,7 +45,7 @@ const SESSION_HEADER: &str = "x-hermes-session-id";
 pub(crate) fn routes() -> Router<Service> {
     Router::new()
         .route("/v1/models", get(models))
-        .route("/v1/models/{model_id}", get(model_retrieve))
+        .route("/v1/models/{*model_id}", get(model_retrieve))
         .route("/v1/chat/completions", post(chat_completions))
 }
 /// An OpenAI-shaped error envelope: `{"error":{message,type,param,code}}`.
@@ -110,6 +110,13 @@ fn model_object(model: &str) -> Value {
         "permission": [],
         "root": model,
         "parent": null,
+        "mercury_capabilities": {
+            "chat_completions": true,
+            "responses": false,
+            "streaming": false,
+            "client_tools": false,
+            "response_formats": ["text"],
+        },
     })
 }
 
