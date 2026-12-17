@@ -2889,6 +2889,7 @@ impl Shared {
                 None
             };
             let project = project.or_else(|| default_project.as_ref().map(|project| project.id.as_str()));
+            prepared.cwd_explicit = self.pins_project_folder(peer, project, prepared.cwd.as_deref()).await?;
             let selected_memory = if peer.member.is_none() {
                 Some(self.refresh_memory().await.map_err(RpcError::internal)?)
             } else {
@@ -2907,8 +2908,10 @@ impl Shared {
                         prepared.memory_binding = memory.binding(summary)?;
                     }
                     if let Some(backend) = local_backend {
-                        let cwd = project_workspace.map(Path::to_owned)
-                            .or_else(|| prepared.cwd.clone())
+                        let cwd = prepared.cwd.as_deref().filter(|_| prepared.cwd_explicit)
+                            .or(project_workspace)
+                            .or(prepared.cwd.as_deref())
+                            .map(Path::to_owned)
                             .unwrap_or_else(|| summary.directory.join("workspace"));
                         prepared.shell_policy = Some(shell_exec::Policy { cwd, backend });
                     }
