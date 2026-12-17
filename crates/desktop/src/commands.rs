@@ -10,7 +10,7 @@ use crate::i18n::tr;
 use crate::appearance::text;
 use crate::ui;
 use iced::{
-    Alignment, Border, Color, Element, Fill, Font, Length, Padding, Shadow, Task, Vector, keyboard,
+    Alignment, Border, Color, Element, Fill, Length, Padding, Shadow, Task, Vector, keyboard,
     widget::{
         self, Space, button, column, container, mouse_area, row, scrollable, stack, text_input,
     },
@@ -571,9 +571,9 @@ impl Commands {
                         text(tr(item.group.label()).to_uppercase())
                             .size(10)
                             .color(p.accent)
-                            .font(Font {
+                            .font(iced::Font {
                                 weight: iced::font::Weight::Semibold,
-                                ..Font::DEFAULT
+                                ..crate::appearance::font()
                             }),
                     )
                     .padding(Padding {
