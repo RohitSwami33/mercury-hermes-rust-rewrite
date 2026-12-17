@@ -301,6 +301,11 @@ pub(crate) async fn fetch_public(url: &str) -> Result<String, String> {
 
 async fn expand_url(r: &Reference) -> Result<String, String> {
     let (raw, html) = get_public(&r.value).await?;
+    page(r, raw, html)
+}
+
+/// A fetched page as its reference block, cut to the size limit.
+fn page(r: &Reference, raw: String, html: bool) -> Result<String, String> {
     let mut text = if html { html_text(&raw) } else { raw };
     if text.trim().is_empty() { return Err("no content extracted".into()); }
     if text.len() > MAX_URL_BYTES { let mut cut = MAX_URL_BYTES; while !text.is_char_boundary(cut) { cut -= 1; } text.truncate(cut); text.push_str("\n… (truncated)"); }
@@ -505,5 +510,21 @@ mod tests {
         assert_eq!(expand("plain text", dir.path(), dir.path()).await, "");
         assert!(html_text("<html><head><title>x</title></head><body><script>bad()</script><p>Hi&amp;bye</p></body></html>").contains("Hi&bye"));
         assert!(expand_url(&Reference { raw: "@url:http://127.0.0.1/".into(), kind: "url".into(), value: "http://127.0.0.1/".into() }).await.unwrap_err().contains("private"));
+    }
+
+    #[test]
+    fn a_fetched_page_is_read_as_text_and_cut_at_the_size_limit() {
+        let reference = Reference { raw: "@url:https://example.com/".into(), kind: "url".into(), value: "https://example.com/".into() };
+        let page = |raw: &str, html| page(&reference, raw.to_owned(), html);
+        assert_eq!(page("plain <b>text</b>", false).unwrap(), "🌐 @url:https://example.com/ (5 tokens)\nplain <b>text</b>");
+        assert_eq!(page("<p>plain <b>text</b></p>", true).unwrap(), "🌐 @url:https://example.com/ (3 tokens)\nplain text");
+        assert_eq!(page(" \n", false).unwrap_err(), "no content extracted");
+        let limit = 400 * 1024;
+        let whole = "x".repeat(limit);
+        assert!(page(&whole, false).unwrap().ends_with(&format!("tokens)\n{whole}")), "a page at the limit is kept whole");
+        // The limit falls inside the two-byte character, so the cut moves back to its start.
+        let kept = "x".repeat(limit - 1);
+        let cut = page(&format!("{kept}é tail"), false).unwrap();
+        assert!(cut.ends_with(&format!("tokens)\n{kept}\n… (truncated)")), "{}", &cut[cut.len() - 40..]);
     }
 }
