@@ -365,10 +365,10 @@ pub(crate) async fn request_credential(id: &'static str) -> Result<crate::provid
     use crate::provider::RequestCredential;
     if id == "qwen-oauth" { return Ok(RequestCredential::borrowed(qwen_token().await?)); }
     let store = Store::live()?;
-    let (key, grant) = credential_from(&store, id, |id, state| async move { refresh(&id, state).await }).await?;
-    Ok(match grant {
-        Some(grant) => RequestCredential::managed(key, grant.clone(), move |failed| Box::pin(async move {
-            recover_credential(&store, id, &grant, &failed, |id, state| async move { refresh(&id, state).await }).await
+    let (key, version) = credential_from(&store, id, |id, state| async move { refresh(&id, state).await }).await?;
+    Ok(match version {
+        Some(version) => RequestCredential::managed(key, version.grant.clone(), move |failed| Box::pin(async move {
+            recover_credential(&store, id, &version, &failed, |id, state| async move { refresh(&id, state).await }).await
         })),
         None => RequestCredential::borrowed(key),
     })
@@ -387,7 +387,29 @@ fn grant(state: &Value) -> String {
     )
 }
 
-async fn credential_from<F, Fut>(store: &Store, id: &str, refresh: F) -> Result<(String, Option<String>)>
+// The sign-in owns the quota cooldown. A single renewal belongs to one
+// version of that sign-in, even if the provider reissues the same bearer.
+struct GrantVersion {
+    grant: String,
+    generation: [u8; 32],
+}
+
+impl GrantVersion {
+    fn read(state: &Value) -> Self {
+        Self {
+            grant: grant(state),
+            // Older writers can rotate just the refresh token or expiry.
+            // Keep a fingerprint, never another copy of the refresh token.
+            generation: crate::provider::digest(&[
+                state["refresh_generation"].as_str().unwrap_or_default(),
+                state["refresh_token"].as_str().unwrap_or_default(),
+                &state["expires_at"].to_string(),
+            ]),
+        }
+    }
+}
+
+async fn credential_from<F, Fut>(store: &Store, id: &str, refresh: F) -> Result<(String, Option<GrantVersion>)>
 where
     F: FnOnce(String, Value) -> Fut,
     Fut: std::future::Future<Output = Result<Value>>,
@@ -400,46 +422,50 @@ where
         let key = current(&cli).with_context(|| format!("The upstream CLI sign-in for {} has expired. Run the upstream CLI once to renew it, or sign in here in Settings › Accounts", name(id)))?;
         return Ok((key, None));
     };
-    if let Some(token) = current(&state) { return Ok((token, Some(grant(&state)))); }
+    if let Some(token) = current(&state) { return Ok((token, Some(GrantVersion::read(&state)))); }
     let _refreshing = store.refreshing().await?;
     // Another request may have renewed the session, or it was signed out, while this one waited.
     let state = store.read()?.get(id).cloned().with_context(|| format!("Sign in to {} in Settings › Accounts", name(id)))?;
-    let grant = grant(&state);
-    if let Some(token) = current(&state) { return Ok((token, Some(grant))); }
-    let token = replace_token(store, id, &state, &grant, refresh(id.to_owned(), state.clone()).await?)?;
-    Ok((token, Some(grant)))
+    if let Some(token) = current(&state) { return Ok((token, Some(GrantVersion::read(&state)))); }
+    let renewed = refresh(id.to_owned(), state.clone()).await?;
+    let (token, version) = replace_token(store, id, &state, renewed)?;
+    Ok((token, Some(version)))
 }
 
-async fn recover_credential<F, Fut>(store: &Store, id: &str, expected_grant: &str, failed: &str, refresh: F) -> Result<Option<String>>
+async fn recover_credential<F, Fut>(store: &Store, id: &str, expected: &GrantVersion, failed: &str, refresh: F) -> Result<Option<String>>
 where
     F: FnOnce(String, Value) -> Fut,
     Fut: std::future::Future<Output = Result<Value>>,
 {
     let _refreshing = store.refreshing().await?;
-    let Some(state) = store.read()?.remove(id).filter(|state| grant(state) == expected_grant) else {
+    let Some(state) = store.read()?.remove(id) else { return Ok(None) };
+    let latest = GrantVersion::read(&state);
+    if latest.grant != expected.grant {
         return Ok(None);
-    };
-    if state["access_token"].as_str() != Some(failed) {
-        return Ok(current(&state));
+    }
+    if latest.generation != expected.generation || state["access_token"].as_str() != Some(failed) {
+        return Ok(current(&state).filter(|token| token != failed));
     }
     if state["refresh_token"].as_str().is_none_or(str::is_empty) {
         return Ok(None);
     }
     let renewed = refresh(id.to_owned(), state.clone()).await?;
-    let token = replace_token(store, id, &state, expected_grant, renewed)?;
+    let (token, _) = replace_token(store, id, &state, renewed)?;
     Ok((token != failed).then_some(token))
 }
 
-fn replace_token(store: &Store, id: &str, state: &Value, grant: &str, mut renewed: Value) -> Result<String> {
+fn replace_token(store: &Store, id: &str, state: &Value, mut renewed: Value) -> Result<(String, GrantVersion)> {
     let token = renewed["access_token"].as_str().filter(|t| !t.is_empty()).map(str::to_owned).context("Missing access token")?;
-    renewed["grant"] = json!(grant);
+    renewed["grant"] = json!(grant(state));
+    renewed["refresh_generation"] = json!(crate::provider::new_grant_identity());
+    let version = GrantVersion::read(&renewed);
     store.edit(|saved| {
         ensure!(saved.get(id) == Some(state),
             "{} was signed out while its session was being renewed", name(id));
         saved.insert(id.into(), renewed);
         Ok(())
     })?;
-    Ok(token)
+    Ok((token, version))
 }
 
 async fn refresh(id: &str, state: Value) -> Result<Value> {
@@ -629,7 +655,7 @@ pub(super) mod tests {
             Ok(())
         }).unwrap();
         let before = store.read().unwrap();
-        let grant = grant(&before[id]);
+        let grant = GrantVersion::read(&before[id]);
         let calls = Arc::new(AtomicUsize::new(0));
         let refresh = |calls: Arc<AtomicUsize>| move |_: String, state: Value| async move {
             assert_eq!(state["refresh_token"], "r-1");
@@ -644,7 +670,101 @@ pub(super) mod tests {
         assert_eq!(first.unwrap().as_deref(), Some("new"));
         assert_eq!(second.unwrap().as_deref(), Some("new"));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(store.read().unwrap()[id]["grant"], grant);
+        assert_eq!(store.read().unwrap()[id]["grant"], grant.grant);
+    }
+
+    #[tokio::test]
+    async fn same_bearer_renewal_is_exchanged_once_across_waiters_and_reopen() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let first = temp_store(dir.path());
+        let second = temp_store(dir.path());
+        let id = "managed-fixture";
+        let bearer = "same-fixture";
+        let never = |_: String, _: Value| async { panic!("unexpected credential exchange") };
+        first.save(id, json!({"access_token":bearer,"refresh_token":"first","expires_at":now() + 600})).unwrap();
+        let (a, before) = credential_from(&first, id, never).await.unwrap();
+        let (b, waiting) = credential_from(&second, id, never).await.unwrap();
+        let (before, waiting) = (before.unwrap(), waiting.unwrap());
+        let calls = AtomicUsize::new(0);
+        let expiry = now() + 3600;
+        let renew = |_: String, state: Value| {
+            let calls = &calls;
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                assert!(state["refresh_token"] == "first");
+                tokio::task::yield_now().await;
+                Ok(json!({"access_token":bearer,"refresh_token":"second","expires_at":expiry}))
+            }
+        };
+        let (one, two) = tokio::join!(
+            recover_credential(&first, id, &before, &a, renew),
+            recover_credential(&second, id, &waiting, &b, renew),
+        );
+        assert!(one.unwrap().is_none() && two.unwrap().is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let reopened = temp_store(dir.path());
+        let saved = &reopened.read().unwrap()[id];
+        assert!(saved["access_token"] == bearer && saved["refresh_token"] == "second");
+        assert_eq!(saved["expires_at"], expiry);
+        assert!(recover_credential(&reopened, id, &waiting, bearer, never).await.unwrap().is_none());
+        let (_, current) = credential_from(&reopened, id, never).await.unwrap();
+        let current = current.unwrap();
+        assert!(current.grant == before.grant);
+        assert!(current.generation != before.generation);
+    }
+
+    #[tokio::test]
+    async fn expiry_returns_the_committed_generation_and_a_later_rejection_can_renew_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = temp_store(dir.path());
+        let id = "managed-fixture";
+        store.save(id, json!({"access_token":"expired","refresh_token":"first","expires_at":0})).unwrap();
+        let (key, version) = credential_from(&store, id, |_, _| async { Ok(renewed()) }).await.unwrap();
+        let version = version.unwrap();
+        let saved = store.read().unwrap();
+        assert!(saved[id]["refresh_generation"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(version.generation == GrantVersion::read(&saved[id]).generation);
+        let replacement = recover_credential(&store, id, &version, &key, |_, state| async move {
+            assert!(state["refresh_token"] == "r-2");
+            Ok(json!({"access_token":"replacement","refresh_token":"third","expires_at":now() + 3600}))
+        }).await.unwrap();
+        assert!(replacement.as_deref() == Some("replacement"));
+        let latest = store.read().unwrap();
+        assert!(version.grant == grant(&latest[id]));
+        assert!(version.generation != GrantVersion::read(&latest[id]).generation);
+    }
+
+    #[tokio::test]
+    async fn recovery_recognizes_older_writers_and_identical_renewals() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = temp_store(dir.path());
+        let id = "managed-fixture";
+        let never = |_: String, _: Value| async { panic!("unexpected credential exchange") };
+        for (field, value) in [
+            ("access_token", json!("other")),
+            ("refresh_token", json!("rotated")),
+            ("expires_at", json!(now() + 7200)),
+        ] {
+            store.save(id, json!({"access_token":"old","refresh_token":"first","expires_at":now() + 3600})).unwrap();
+            let (key, version) = credential_from(&store, id, never).await.unwrap();
+            store.edit(|saved| {
+                saved.get_mut(id).unwrap()[field] = value;
+                Ok(())
+            }).unwrap();
+            let peer = recover_credential(&store, id, &version.unwrap(), &key, never).await.unwrap();
+            if field == "access_token" {
+                assert!(peer.as_deref() == Some("other"));
+            } else {
+                assert!(peer.is_none());
+            }
+        }
+
+        let (key, version) = credential_from(&store, id, never).await.unwrap();
+        let version = version.unwrap();
+        let same = recover_credential(&store, id, &version, &key, |_, state| async move { Ok(state) }).await.unwrap();
+        assert!(same.is_none());
+        assert!(recover_credential(&store, id, &version, &key, never).await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -654,7 +774,7 @@ pub(super) mod tests {
         let id = "openai-codex";
         let original = json!({"access_token":"old","refresh_token":"r-1","expires_at":now() + 3600});
         store.save(id, original.clone()).unwrap();
-        let expected = grant(&store.read().unwrap()[id]);
+        let expected = GrantVersion::read(&store.read().unwrap()[id]);
         // Replacing the sign-in invalidates the recovery even if its token strings happen to match.
         store.save(id, original).unwrap();
         let unexpected = |_: String, _: Value| async { panic!("refreshed a different sign-in") };
@@ -663,7 +783,7 @@ pub(super) mod tests {
         cli_sign_in(dir.path(), now() + 3600);
         let (key, grant) = credential_from(&store, id, unexpected).await.unwrap();
         assert_eq!(key, "cli-token");
-        assert_eq!(grant, None);
+        assert!(grant.is_none());
         assert_eq!(recover_credential(&store, id, &expected, "cli-token", unexpected).await.unwrap(), None);
     }
 

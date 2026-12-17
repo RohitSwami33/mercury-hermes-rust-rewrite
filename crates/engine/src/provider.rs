@@ -1317,7 +1317,7 @@ fn transient(message: &'static str) -> anyhow::Error {
     ProviderFailure::new(FailureKind::Transient, message).into()
 }
 
-fn digest(fields: &[&str]) -> [u8; 32] {
+pub(crate) fn digest(fields: &[&str]) -> [u8; 32] {
     let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
     for field in fields {
         digest.update(&(field.len() as u64).to_le_bytes());
