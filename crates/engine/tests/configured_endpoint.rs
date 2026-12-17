@@ -33,6 +33,11 @@ fn a_configured_endpoint_accepts_model_selection_and_rejects_instance_edits() {
         .unwrap();
     let document = providers.join("endpoints.json");
     let stored_before = fs::read(&document).unwrap();
+    assert!(mercury_engine::models::configured_cliproxyapi(std::path::Path::new("")).is_empty());
+    let (id, selected, group) = store.model_route(&endpoint.id).unwrap();
+    assert_eq!(id, endpoint.id);
+    assert!(group.is_none());
+    assert!(selected.api_key == "imported-key");
     let mut selection = store.config(&endpoint.id).unwrap();
     selection.model = "another-model".into();
     let saved = store
