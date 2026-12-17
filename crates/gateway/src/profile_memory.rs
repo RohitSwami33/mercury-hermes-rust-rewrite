@@ -295,6 +295,19 @@ impl Shared {
         .map_err(RpcError::internal)
     }
 
+    pub(super) async fn manage_notes(&self, params: &Value) -> RpcResult {
+        if self.requires_governed_memory().map_err(RpcError::internal)? {
+            return Err(RpcError::unsupported("Use the governed memory manager for this profile"));
+        }
+        let native = self.selected_memory().await.native();
+        let request = params.clone();
+        let library = self.library.clone();
+        tokio::task::spawn_blocking(move || library.manage_notes(native, &request))
+            .await
+            .map_err(RpcError::internal)?
+            .map_err(|error| RpcError::invalid(error.to_string()))
+    }
+
     pub(super) async fn selected_memory(&self) -> Selected {
         if !stock_plugins::has_memory_plugin() || self.requires_governed_memory().unwrap_or(true) {
             return Selected::default();

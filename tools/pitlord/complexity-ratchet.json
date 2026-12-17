@@ -144,7 +144,7 @@
     "crates/gateway/src/owner/cli/admin.rs#request": 32,
     "crates/gateway/src/owner/cli/chat.rs#follow": 47,
     "crates/gateway/src/owner/cli/chat.rs#parse": 34,
-    "crates/gateway/src/owner/cli/skills.rs#run": 38,
+    "crates/gateway/src/owner/cli/skills.rs#run": 36,
     "crates/gateway/src/owner/cli/telegram.rs#run": 28,
     "crates/gateway/src/owner/mod.rs#control_reply": 40,
     "crates/gateway/src/peer_routes.rs#transfer_route": 28,

@@ -401,6 +401,15 @@ impl Library {
         mercury_engine::profile_home::ensure_live(&path, expected)?;
         write_soul(&path, text)
     }
+    /// List or change this profile's Markdown notes through its native manager.
+    /// Keep the home live across the settings check and the note-file lock.
+    pub fn manage_notes(&self, native_active: bool, request: &serde_json::Value) -> Result<serde_json::Value> {
+        let _lock = self.lock_profile_mutations()?;
+        Library::refuse_incomplete_deletion(self.root())?;
+        mercury_engine::profile_home::ensure_live(self.root(), self.identity())?;
+        mercury_engine::memory::review::manage(self.root(), native_active, request)
+    }
+
     /// Save plugin settings in this library's profile. The profile mutation lock covers the check and
     /// the write, and the home has to still be the profile this library opened.
     pub fn set_plugin_config(&self, name: &str, values: &serde_json::Map<String, serde_json::Value>) -> Result<()> {

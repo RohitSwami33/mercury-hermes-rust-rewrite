@@ -225,6 +225,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         | "skill.curator.restore"
         | "skill.curator.resume"
         | "skill.curator.status"
+        | "memory.notes"
         | "skill.learning.graph"
         | "skill.protect"
         | "skill.review.approve"
