@@ -28,6 +28,7 @@ const FIELDS:&[Field]=&[
     field(View::Memory,"user_char_limit","User profile character limit","Maximum combined length of user profile entries.",Kind::Count),
     field(View::Safety,"redact_secrets","Redact secrets","Mask detected credentials in text sent to the model.",Kind::Check),
     field(View::Safety,"approval_timeout","Approval timeout","Seconds to wait for a response before declining a tool request.",Kind::Count),
+    field(View::Safety,"mcp_reload_confirm","Confirm MCP reloads","Ask before an MCP reload, which makes a conversation re-send its full prompt.",Kind::Check),
     field(View::Safety,"checkpoints_enabled","Filesystem checkpoints","Create rollback snapshots before approved native file writes.",Kind::Check),
     field(View::Safety,"checkpoint_max_snapshots","Checkpoint retention","Maximum retained file snapshots (1–100).",Kind::Count),
     field(View::Advanced,"clock_tools","System clock","Allow Mercury to request the local time tool.",Kind::Check),
