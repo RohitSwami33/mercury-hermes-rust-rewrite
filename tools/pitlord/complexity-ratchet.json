@@ -66,7 +66,7 @@
     "crates/desktop/src/ui.rs#statusbar_popup": 38,
     "crates/desktop/src/ui.rs#transcript": 54,
     "crates/desktop/src/ui.rs#view": 76,
-    "crates/desktop/src/updates.rs#update": 36,
+    "crates/desktop/src/updates.rs#update": 32,
     "crates/desktop/src/vault.rs#update": 53,
     "crates/desktop/src/voice.rs#voice_update_rest": 94,
     "crates/desktop/src/webhooks.rs#update": 40,
