@@ -629,6 +629,7 @@ impl Gateway {
             address,
             listen: bound,
             mount,
+            host: std::sync::OnceLock::new(),
             tls: tls_enabled,
             epoch: new_id(),
             instance_id: new_id(),
@@ -864,6 +865,8 @@ struct Shared {
     /// projection clients dial when that bind is a wildcard.
     listen: SocketAddr,
     mount: String,
+    /// The shared listener's other profiles, when this one is mounted on a host.
+    host: std::sync::OnceLock<host::Directory>,
     tls: bool,
     epoch: String,
     instance_id: String,
