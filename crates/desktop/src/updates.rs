@@ -321,7 +321,7 @@ fn finish_install(
         return Task::none();
     }
     match open(&path) {
-        Ok(true) => iced::exit(),
+        Ok(true) => { app.finish_recovery(); iced::exit() }
         Ok(false) => Task::none(),
         Err(error) => {
             state.note = Some(crate::tr_format!("Could not open {}: {error}", "无法打开 {}：{error}", "無法開啟 {}：{error}", path.display()));
@@ -552,6 +552,26 @@ mod tests {
         assert_ne!(replacement.ino(), checked.initial.ino());
         assert!(checked.still_selected(&old));
         assert!(!checked.still_selected(&path));
+    }
+
+    #[test]
+    fn an_installer_handoff_is_a_deliberate_exit() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = Mercury::new();
+            let folder = tempfile::tempdir().unwrap();
+            let (selected, path) = downloaded(folder.path(), b"candidate");
+            let verified = std::sync::Arc::new(VerifiedInstaller::read(&path, &selected, MAX_DOWNLOAD).unwrap());
+            app.updates.update = Some(selected.clone());
+            app.updates.saved = Some(path.clone());
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            crate::HANDOFF_PRIMARY.store(true, std::sync::atomic::Ordering::Relaxed);
+            crate::recovery::begin(&root);
+            let _ = finish_install(&mut app, selected, path, Some(verified), |_| Ok(true));
+            assert_eq!(crate::recovery::begin(&root), None, "the installer handoff clears the running record");
+            crate::recovery::noticed(&root);
+            crate::recovery::finished(&root);
+            crate::HANDOFF_PRIMARY.store(false, std::sync::atomic::Ordering::Relaxed);
+        });
     }
 
     #[test]
