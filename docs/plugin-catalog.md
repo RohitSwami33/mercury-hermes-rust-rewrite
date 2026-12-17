@@ -43,38 +43,39 @@ copy is reported, never removed.
 
 ## The reconciled slate
 
-The snapshot is reconciled entry by entry against upstream `hermes-agent` at the audited checkpoint
-`56b897886c`. From the previous snapshot (2,899 rows, published 2026-12-06T01:35:58Z) to this one
-(3,063 rows, published 2026-12-12T15:31:50Z):
+The snapshot follows the catalog Hermes Agent published on 2026-12-16T16:11:06Z, which is past the
+audited upstream checkpoint `5bf79414f6`. From the previous snapshot (3,063 rows, published
+2026-12-12T15:31:50Z, reconciled against `56b897886c`) to this one (3,170 rows):
 
 | Class | Entries | What it is |
 | --- | ---: | --- |
-| Added | 165 | 150 canonical IDs published since the previous snapshot, plus 15 IDs that use underscores — `hermes_otel`, `cjk_sanitizer`, `plugin_foundry`, … — which an older reader dropped and this one offers again. |
-| Revised | 200 | 195 pin moves, 2 pin moves that also narrowed or widened `platforms`, 1 pin move that also renamed the repository (`acedatacloud`), 1 that also renamed repository and folder (`chime-scheduler`), 1 that also moved the folder (`opendockit`). |
-| Withdrawn | 1 | `hermes-kame-provider`, whose manifest upstream deleted on 2026-12-07 without adding it to `removed.yaml`. |
+| Added | 117 | Canonical IDs published since the previous snapshot, among them `agentread`, `icarus-flight` and `warlock`. |
+| Revised | 109 | 106 pin moves, among them `openshell` 0.1.2, `claude-subscription-directsdk`, `hermes-mobile-app-connector`, `langfuse`, `proof-finder` and `tripo` at its final pin, and 3 entries that moved repository (`eos`, `hireko`, `tmewai`). No entry changed `platforms`. |
+| Delisted | 10 | `antigravity-subscription-directsdk`, `cortive`, `elm`, `hermes-experientiallabs`, `hot-hermes`, `huddo`, `oc-free-provider`, `prompt-optimizer`, `solverforge-workbench` and `strunk`, whose manifests upstream deleted without adding them to `removed.yaml`. |
 
-Of the 165 added entries, 99 contribute no code (a package of skills and MCP configuration), 21
-tools, 25 tools and hooks, 3 tools, hooks and middleware, 15 hooks, and 2 hooks and middleware. 162
-are community, 3 official, and 32 declare a required environment variable. 136 run on every system;
-the rest are restricted to one or two of Linux, macOS and Windows. Every added and revised pin, 365
-in all, names a commit that exists in its repository.
+Of the 117 added entries, 68 contribute no code (a package of skills and MCP configuration), 14
+tools, 13 tools and hooks, 19 hooks, 2 hooks and middleware, and 1 tools and middleware. All are
+community tier and 23 declare a required environment variable. 90 run on every system; the rest are
+restricted to one or more of Linux, macOS and Windows. Every added and revised pin, 226 in all, names
+a commit that exists in its repository.
 
-The catch-up range that produced the issue, `dbe8d791fa..56b897886c`, changes 905 paths under
-upstream's `plugin-catalog/`: 507 added manifests, 395 revised, 3 deleted. The added figure overstates
-what is new, because the audited base predates the previous snapshot — 357 of those 507 manifests key
-a plugin the snapshot already carried at the same pin, and only 150 introduce an ID it did not have.
-Two added files also carry a slug that is not their ID (`hermes-hostd.yaml` for `hostd-client`,
-`hermes-loop-brake.yaml` for `loop-brake`), which is why the reconciliation matches on the `name`
-field rather than the file name.
+Four entries were reviewed against the package at their pin:
+
+| Entry | Decision |
+| --- | --- |
+| `openshell` 0.1.2 (`4deb6313c8`) | The pin moves. The package still declares Linux and Windows, and an installation at 0.1.1 follows it through its recorded source. |
+| `agentread` 0.2.1 (`c9ef18ae3d`) | Offered. It registers one `pre_tool_call` hook, which the [SDK contract](../crates/engine/assets/plugin-sdk-contract.json) supports, and installs the `agentread` Python package into the plugin's own environment. |
+| `icarus-flight` 1.0.0 (`5be87828a2`) | Listed like every other `desktop` entry and refused at install. Its `desktop/plugin.js` registers only `composer.top`, `composer.middleware` and `palette`, so the installer answers "Icarus requires unsupported desktop areas" and writes nothing. |
+| `warlock` 0.1.0 (`c1de446556`) | Offered once, as a package. It starts a separately installed Warlock v0.4.0 MCP server, and its tools arrive as `mcp_warlock_*`. The [linked Warlock](warlock.md) of an opted-in build is a build feature and not a catalog entry, and keeps its `warlock_*` tool names. |
 
 ## Intentional differences from the upstream checkpoint
 
 | Difference | Why it is deliberate |
 | --- | --- |
-| `google` is pinned to `b39209a8d9` (1.1.0), one commit past the checkpoint's `006253fa6f` (1.0.2) | Upstream re-pinned it in `7cb8b8e328` after the audited commit. The snapshot follows the published catalog, so offline and live agree and the first refresh has nothing to move. |
+| The snapshot adds 117 entries where the audit of `5bf79414f6` counted 107 | It follows the published catalog, which kept moving after the audited commit, so offline and live agree and the first refresh has nothing to move. |
 | `tier`, `requires_hermes`, `image`, `screenshots`, `version` and the capability lists are not rows | Mercury installs from a pin and shows what the card needs. The publisher omits default `tier`/`category` values from the payload, so those columns stay empty for newer entries rather than being invented. |
 | A manifest's file name is not a plugin ID | The published catalog keys entries by `name`; two files say otherwise. Matching on the file name would silently drop both plugins. |
-| `hermes-kame-provider` disappears without a withdrawal notice | Upstream removed the manifest instead of listing it in `removed.yaml`. Mercury can only report what the catalog marks, so the entry stops being offered and an installed copy keeps running at its pin. |
+| The ten delisted entries, like `hermes-kame-provider` before them, disappear without a withdrawal notice | Upstream removed the manifests instead of listing them in `removed.yaml`. Mercury can only report what the catalog marks, so the entries stop being offered and an installed copy keeps running at its pin with its data. |
 | A catalog entry that moves repository or folder is not migrated automatically | An update only ever re-pins inside the source a person reviewed. `pending` skips a row whose repository or folder differs, matching the installer's refusal, so the user reviews the new source and reinstalls. |
 | The snapshot keeps other systems' plugins | It serves a fresh profile on Linux, macOS and Windows; the platform filter is applied when rows are read (`Row::runs_here`), not when the asset is written. |
 
@@ -90,7 +91,7 @@ MERCURY_CATALOG_JSON="$PWD/plugin-catalog.json" MERCURY_CATALOG_ASSET="$PWD/crat
 ```
 
 Two runs over one download produce byte-identical output. The current asset is
-`sha256 58ab291e36f3d3aad0afc8cb39636642711e63c074921e53d0a9fb2ef30b3053` (1,506,176 bytes).
+`sha256 df362e0916d98e71bac06f86bfe1f8981ab079b79f5a9d87964bdd52d6d1f699` (1,563,538 bytes).
 
 To reconcile a new checkpoint, download the published catalog, diff its `name`/`repo`/`sha`/`subdir`/
 `platforms` against the asset, and check each added or moved pin names a real commit. Then regenerate,
@@ -112,7 +113,10 @@ checkpoint in the table above.
 the official, added, withdrawn and cross-platform entries; canonical IDs that differ from their
 manifest file name; an install from the snapshot with no fetched catalog; a moved pin that updates a
 switched-off installation and keeps it off; the withdrawn entry that is no longer offered while its
-install is left alone; a row that moved repository or folder and is therefore not updated; a refresh
+install is left alone; the ten delisted entries and an installed copy of one; the OpenShell update
+from 0.1.1 and a pin from another source that is kept; the Icarus Flight refusal; the hook class
+AgentRead needs and the Warlock package's tool prefix; a row that moved repository or folder and is
+therefore not updated; a refresh
 that moves no pin and rewrites no record; and the platform selection the refreshed declarations
 produce on this system.
 

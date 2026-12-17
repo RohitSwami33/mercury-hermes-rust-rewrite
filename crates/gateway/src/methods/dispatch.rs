@@ -1319,7 +1319,7 @@ impl Shared {
                 *previous = current;
                 Ok(json!({"updated":updated}))
             }
-            "reload.mcp" => Ok(json!({"status":"reloaded","message":"MCP servers are connected for each turn"})),
+            "reload.mcp" => self.reload_mcp(library.root().to_owned(), params, peer).await,
             "spawn_tree.save" => {
                 // Contract SpawnTreeSaveParams: a nonempty subagents list plus
                 // optional session metadata, persisted exactly as upstream writes it.
@@ -1591,7 +1591,7 @@ impl Shared {
         }
     }
 
-    async fn refresh_session_context(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
+    pub(super) async fn refresh_session_context(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
         let session = self.attached(params, peer).await?;
         let mut engine = session.engine.try_lock().map_err(|_| RpcError::new(4001, "session_busy", "Wait for the current response"))?;
         let _catalog_order = self.catalog_edits.lock().await;

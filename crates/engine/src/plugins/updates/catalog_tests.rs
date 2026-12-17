@@ -1,4 +1,5 @@
-//! What the bundled snapshot carries after the reconciliation with upstream `56b897886c`, and what
+//! What the bundled snapshot carries after the reconciliation with the catalog published on
+//! 2026-12-16 (past upstream `5bf79414f6`), and what
 //! an offline profile does with it: an entry that arrived with the checkpoint installs from the
 //! snapshot, a moved pin updates through its reviewed provenance and stays switched off, an entry
 //! upstream withdrew is no longer offered, a catalog that moves a plugin's repository or folder
@@ -6,6 +7,14 @@
 //! nothing. The package trees are plain directories, so no clone and no catalog endpoint is reached.
 use super::*;
 use crate::plugins::{CatalogEntry, Installed, PluginProvenance, PluginSource, index, install_checkout};
+
+/// The OpenShell 0.1.2 pin this slate moved to.
+const OPENSHELL_COMMIT: &str = "4deb6313c86bdffb53c8e4334a0a21ffb311713d";
+/// Manifests upstream deleted in `542e159234..5bf79414f6` without listing them in `removed.yaml`.
+const DELISTED: [&str; 10] = [
+    "antigravity-subscription-directsdk", "cortive", "elm", "hermes-experientiallabs", "hot-hermes",
+    "huddo", "oc-free-provider", "prompt-optimizer", "solverforge-workbench", "strunk",
+];
 
 fn sha(c: char) -> String { std::iter::repeat_n(c, 40).collect() }
 
@@ -39,23 +48,25 @@ fn live(entries: serde_json::Value, removed: serde_json::Value) -> Vec<u8> {
     serde_json::json!({"generated_at": "2026-12-12T00:00:00Z", "entries": entries, "removed": removed}).to_string().into_bytes()
 }
 
-/// The slate this snapshot was taken from (published 2026-12-12T15:31:50Z, reconciled entry by
-/// entry against upstream `56b897886c`): 3,063 entries, 165 of them absent from the 2,899-row
-/// snapshot it replaces, 200 with a moved pin, repository, folder or platform, and one —
-/// `hermes-kame-provider` — withdrawn upstream on 2026-12-07. A regeneration filtered to the
-/// refreshing host, or taken from a stale download, fails here before it can ship a fallback
+/// The slate this snapshot was taken from (published 2026-12-16T16:11:06Z, past upstream
+/// `5bf79414f6`): 3,170 entries, 117 of them absent from the 3,063-row snapshot it replaces, 109
+/// with a moved pin, repository or folder, and ten delisted upstream. A regeneration filtered to
+/// the refreshing host, or taken from a stale download, fails here before it can ship a fallback
 /// catalog that hides plugins or offers old pins.
 #[test]
 fn the_bundled_catalog_is_the_reconciled_slate() {
     let rows = bundled();
-    assert_eq!(rows.len(), 3063, "the bundled catalog is stale; reconcile it with the published catalog");
+    assert_eq!(rows.len(), 3170, "the bundled catalog is stale; reconcile it with the published catalog");
     assert!(rows.iter().all(|row| valid_name(&row.name) && row.entry.sha.len() == 40 && row.entry.repo.starts_with("https://")),
         "every row the reader keeps can be installed offline");
     const OFFICIAL: &str = "https://github.com/NousResearch/hermes-official-plugins";
     // The official plugins are pinned one commit at a time: memory-wiki, homeassistant and camofox
-    // share a2cd37a6, bubblewrap moved to e4bebe24 and is Linux-only, and spotify keeps the
-    // f814c83d pin the previous snapshot carried.
+    // share a2cd37a6, bubblewrap stays at e4bebe24 and is Linux-only, spotify keeps f814c83d, and
+    // the connector, the subscription provider and langfuse moved with this slate.
     for (name, subdir, pin) in [
+        ("hermes-mobile-app-connector", "hermes-mobile-app-connector", "b9edfe2e231aa896917703dc7c968cf51a7ac322"),
+        ("claude-subscription-directsdk", "claude-subscription-directsdk", "6e95f2cbbd02617fecf21ffdd85e635cf18b7887"),
+        ("langfuse", "langfuse", "a42a3b2208a9ea3ab20e9a48b9878ed18a51f9d2"),
         ("hermes-memory-wiki", "memory-wiki", "a2cd37a61a887b9f82125be046bb7e096e349610"),
         ("homeassistant", "homeassistant", "a2cd37a61a887b9f82125be046bb7e096e349610"),
         ("camofox", "camofox", "a2cd37a61a887b9f82125be046bb7e096e349610"),
@@ -76,6 +87,25 @@ fn the_bundled_catalog_is_the_reconciled_slate() {
         assert!(rows.iter().any(|row| row.name == name), "{name} only runs on a system other than this one");
     }
     assert!(rows.iter().all(|row| row.name != "hermes-kame-provider"), "upstream withdrew this entry, so the snapshot must not offer it");
+    // The revisions and arrivals reviewed one by one for this slate.
+    for (name, repo, subdir, pin) in [
+        ("proof-finder", "https://github.com/NousResearch/proof-finder", "", "9af4e538baa56ed38b1f233ebc0c1c6be8415817"),
+        ("tripo", "https://github.com/Tripo-Developer/tripo-hermes-plugin", "", "cd4bcd7f0cfaacc5b0e03662a26a9e19740b7286"),
+        ("openshell", "https://github.com/NousResearch/hermes-nvidia", "openshell", OPENSHELL_COMMIT),
+        ("agentread", "https://github.com/heyytars/agentread", "integrations/hermes", "c9ef18ae3d42f38b06c4155ca2bce236f9e2fd3f"),
+        ("icarus-flight", "https://github.com/NousResearch/hermes-labs-plugins", "icarus-flight", "5be87828a29338f8f15e9f5a372d47819a97d335"),
+        ("warlock", "https://github.com/Lokee86/warlock-toolchain", "integrations/hermes", "c1de4465568a487fc64b8bf0ee8bab2002972f5a"),
+    ] {
+        let row = rows.iter().find(|row| row.name == name).unwrap_or_else(|| panic!("{name} is not in the bundled catalog"));
+        assert_eq!((row.entry.repo.as_str(), row.entry.subdir.as_str(), row.entry.sha.as_str()), (repo, subdir, pin), "{name} source");
+    }
+    let mut names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), rows.len(), "no plugin, Warlock included, is listed twice");
+    for name in DELISTED {
+        assert!(rows.iter().all(|row| row.name != name), "upstream delisted {name}, so the snapshot must not offer it");
+    }
 }
 
 /// Slug-shaped manifest filenames are not plugin IDs: upstream ships `hermes-hostd.yaml` for
@@ -109,7 +139,7 @@ fn an_entry_that_arrived_with_the_checkpoint_installs_from_the_snapshot() {
     assert!(!cache(home.path()).exists() && status(home.path()).checked_at.is_none(), "a fresh profile has no fetched catalog");
     let row = catalog(home.path()).into_iter().find(|row| row.name == "hermes-mobile-app-connector").expect("the official connector arrived with this slate");
     assert!(row.runs_here(), "an unrestricted entry is offered on {}", host_platform());
-    assert_eq!(row.entry.sha, "49283ed8d9b2e96918cc732e631fa49234dfacbb");
+    assert_eq!(row.entry.sha, "b9edfe2e231aa896917703dc7c968cf51a7ac322");
 
     let installed = install_checkout(home.path(), &row.entry, &package(home.path(), "1.0.0"), None, |_, _| unreachable!()).unwrap();
     assert_eq!(installed.sha, row.entry.sha, "the record keeps the catalog pin");
@@ -166,7 +196,99 @@ fn the_entry_upstream_withdrew_is_no_longer_offered_and_its_install_is_left_alon
     assert!(after[0].enabled && after[0].provenance.is_some(), "and is reported, not removed");
 }
 
-/// Two entries changed where they live at this checkpoint: `acedatacloud` moved repository and
+/// The ten entries upstream delisted on 2026-12-16 left the same way: their manifests were deleted
+/// and none is in `removed.yaml`. A fresh offline profile is not offered a stale install of any of
+/// them, and a copy someone already installed keeps its pin, its switch and its data.
+#[test]
+fn the_ten_delisted_entries_are_not_offered_and_an_install_is_left_alone() {
+    let home = tempfile::tempdir().unwrap();
+    // The source the 3,063-row snapshot published for `strunk`.
+    let gone = PluginSource {
+        repository: "https://github.com/firstcrack-studio/strunk-plugin".into(),
+        commit: "c33f6a3a780e7a05a0f0676c8abf3eaf78230005".into(), subdir: "plugin".into(),
+    };
+    let records = [record("strunk", &gone, false)];
+    write_installed(home.path(), &records);
+    let data = home.path().join("plugin-data/strunk/notes.txt");
+    fs::create_dir_all(data.parent().unwrap()).unwrap();
+    fs::write(&data, "kept").unwrap();
+    let offered = catalog(home.path());
+    for name in DELISTED {
+        assert!(offered.iter().all(|row| row.name != name), "{name} was delisted and is not offered offline");
+    }
+
+    let outcomes = update_all(home.path(), &bundled(), |_, entry, _| panic!("{} must not be updated: the catalog delisted it", entry.name)).unwrap();
+    assert!(outcomes.is_empty(), "a delisted entry is neither an update nor a failure");
+    assert_eq!(installed(home.path()).unwrap(), records, "the installed copy keeps its pin and stays switched off");
+    assert_eq!(fs::read_to_string(&data).unwrap(), "kept", "and its data is untouched");
+}
+
+/// OpenShell 0.1.1 (`6048b28e`) follows the snapshot to 0.1.2 through its recorded source. A copy
+/// someone pinned from their own fork is theirs: the catalog names another repository, so it is
+/// left at the commit they chose. The entry still runs on Linux and Windows only.
+#[test]
+fn openshell_updates_from_its_reviewed_source_and_a_pin_from_elsewhere_is_kept() {
+    let row = bundled().into_iter().find(|row| row.name == "openshell").expect("openshell is bundled");
+    assert_eq!(row.platforms, ["windows", "linux"]);
+    assert_eq!(row.runs_here(), host_platform() != "macos");
+    let previous = "6048b28ec3a824eccb4a9110ce2fd109a31d45e4";
+
+    let home = tempfile::tempdir().unwrap();
+    let reviewed = PluginSource::from_catalog(&CatalogEntry { sha: previous.into(), ..row.entry.clone() }).unwrap();
+    write_installed(home.path(), &[record("openshell", &reviewed, true)]);
+    let tree = package(home.path(), "0.1.2");
+    let outcomes = update_all(home.path(), &bundled(), |root, entry, previous_source| {
+        install_checkout(root, entry, &tree, Some(previous_source), |_, _| unreachable!())
+    }).unwrap();
+    assert_eq!(outcomes, [Outcome::Updated { name: "openshell".into(), from: previous.into(), to: OPENSHELL_COMMIT.into() }]);
+
+    let home = tempfile::tempdir().unwrap();
+    let fork = PluginSource { repository: "https://github.com/someone/hermes-nvidia".into(), commit: sha('7'), subdir: "openshell".into() };
+    let records = [record("openshell", &fork, true)];
+    write_installed(home.path(), &records);
+    let outcomes = update_all(home.path(), &bundled(), |_, entry, _| panic!("{} was pinned by its user and must not be moved", entry.name)).unwrap();
+    assert!(outcomes.is_empty(), "a pin from another source is not an automatic update");
+    assert_eq!(installed(home.path()).unwrap(), records);
+}
+
+/// Icarus Flight draws into stock Desktop's composer and palette and has no page. Mercury lists it
+/// like every other desktop entry and refuses the install with what it needs, so nothing lands in
+/// the profile. The tree carries the registrations its `desktop/plugin.js` makes at the pin.
+#[test]
+fn icarus_flight_is_refused_with_the_desktop_areas_mercury_cannot_show() {
+    let home = tempfile::tempdir().unwrap();
+    let row = catalog(home.path()).into_iter().find(|row| row.name == "icarus-flight").expect("icarus-flight is listed");
+    let tree = home.path().join("icarus-flight");
+    fs::create_dir_all(tree.join("desktop")).unwrap();
+    fs::write(tree.join("plugin.yaml"), "name: icarus-flight\nlabel: Icarus\nversion: \"1.0.0\"\nprovides_tools: []\nprovides_hooks: []\n").unwrap();
+    fs::write(tree.join("desktop/plugin.js"), "import { COMPOSER_AREAS, PALETTE_AREA } from '@hermes/plugin-sdk'\n\
+        ctx.register({ area: COMPOSER_AREAS.top }); ctx.register({ area: COMPOSER_AREAS.middleware }); ctx.register({ area: PALETTE_AREA })\n").unwrap();
+
+    let refusal = install_checkout(home.path(), &row.entry, &tree, None, |_, _| unreachable!()).unwrap_err().to_string();
+
+    assert_eq!(refusal, "Icarus requires unsupported desktop areas (composer.middleware, composer.top, palette). Nothing was installed");
+    assert!(installed(home.path()).unwrap().is_empty(), "a refused install leaves no record");
+}
+
+/// AgentRead contributes one `pre_tool_call` hook and no tools, which the published contract takes,
+/// so it is offered on every system. The Warlock entry is a separate package from the Warlock that
+/// an opted-in build links: its server's tools arrive under the plugin prefix, so they never take
+/// or shadow the linked `warlock_*` names.
+#[test]
+fn agentread_and_the_warlock_package_are_offered_without_touching_linked_warlock() {
+    let hooks = crate::plugins::contract::table()["classes"].as_array().unwrap().iter()
+        .find(|class| class["class"] == "hook").cloned().expect("the contract has a hook class");
+    assert_eq!(hooks["status"], "supported");
+    assert!(hooks["note"].as_str().unwrap().contains("pre_tool_call"));
+    let rows = bundled();
+    for name in ["agentread", "warlock"] {
+        let row = rows.iter().find(|row| row.name == name).unwrap_or_else(|| panic!("{name} is bundled"));
+        assert!(row.runs_here(), "{name} is offered on {}", host_platform());
+    }
+    assert_eq!(crate::plugins::prefix("warlock"), "mcp_warlock", "the package's tools are named mcp_warlock_*");
+}
+
+/// Two entries changed where they live at the previous checkpoint: `acedatacloud` moved repository and
 /// `opendockit` moved folder. An installation is only ever re-pinned inside the source a human
 /// reviewed, so neither is handed an automatic update; the row points at the new place instead.
 #[test]

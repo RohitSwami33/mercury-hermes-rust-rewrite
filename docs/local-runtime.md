@@ -54,6 +54,32 @@ profile before switching back and verify the archive in a separate data
 directory. Retain the original export and the updated copy. Reopening the
 source does not merge the two histories.
 
+#### Verify the gateway before cutting over
+
+Use a disposable copy of the release on the target machine. Compare the
+gateway executable with the published build you intend to run. From this
+checkout, point the recovery test at that executable using an absolute path.
+
+```sh
+MERCURY_TEST_GATEWAY_CANDIDATE=/absolute/path/to/mercury-gateway \
+  cargo test --locked -p mercury-gateway --test native_recovery \
+  packaged_gateway_resumes_an_imported_chat -- --ignored --exact --nocapture
+```
+
+The test creates a temporary stock chat with an image, remaps its missing
+workspace, and uses a local model fixture. One client submits a tool request
+and a second approves it. The test stops the owner, starts the same executable
+again, and checks the receipt and the single file append. Save the printed
+OS, CPU and executable digest with the result. Record the installer digest,
+signature checks and the service manager's restart result separately.
+
+After [reviewing a paused routine](../crates/gateway/README.md#activate-an-imported-routine),
+keep its run ID and delivery intent ID. Retry a lost trigger response with
+the same request ID. Check the original intent in `messaging.status`. If the
+destination cannot deduplicate a send and its outcome is uncertain, confirm
+delivery at the destination before resolving it. A new trigger could duplicate
+the original action.
+
 ## Review imported messaging settings
 
 When using the [whole-profile importer](../crates/library/README.md#review-messaging-connections), check the platform entries in the returned `pending` list. Confirm the source account, channel and allowlist against the original profile. Keep that profile until you have reviewed every destination. A paused routine with an old channel target needs a new destination before you resume it.
