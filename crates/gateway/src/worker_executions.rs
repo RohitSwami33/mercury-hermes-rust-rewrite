@@ -427,6 +427,45 @@ struct RegistryFile {
     receipts: Vec<ReceiptRow>,
 }
 
+/// What a receipt already stored at the requested sequence means for the
+/// request retrying it.
+enum ReceiptRetry {
+    /// No receipt yet: the sequence is fresh.
+    Fresh,
+    /// The effect's outcome was never published: only this payload may retry.
+    Pending,
+    /// The settled result, returned without running the effect again.
+    Settled(Value),
+}
+
+/// Decide how an already-stored receipt answers this request. The caller
+/// holds the registry lock; a pending row still needs the execution and
+/// process fences before its effect may replay.
+fn receipt_retry(existing: Option<&ReceiptRow>, digest: &str) -> Result<ReceiptRetry, RpcError> {
+    let Some(old) = existing else {
+        return Ok(ReceiptRetry::Fresh);
+    };
+    if !same_secret(&old.payload_digest, digest) {
+        return Err(refusal(
+            "admission_conflict",
+            "Sequence was already settled with another payload",
+        ));
+    }
+    if old.retired {
+        return Err(refusal(
+            "stale_generation",
+            "Receipt retired when the execution finished",
+        ));
+    }
+    // A settled receipt replays even after the execution finishes; only an
+    // unpublished intent needs the fences.
+    Ok(if old.pending {
+        ReceiptRetry::Pending
+    } else {
+        ReceiptRetry::Settled(old.result.clone())
+    })
+}
+
 impl ExecutionRow {
     /// The public `WorkerExecution` record: every stored field but the digest.
     fn public(&self) -> Value {
@@ -853,32 +892,13 @@ impl Registry {
             if owner_epoch != epoch {
                 return Err(refusal("stale_epoch", "Worker epoch is stale"));
             }
-            let existing = file.receipts.iter().position(|receipt| {
+            let existing = file.receipts.iter().find(|receipt| {
                 receipt.execution_id == execution_id && receipt.sequence == sequence
             });
-            let replaying = match existing {
-                Some(index) => {
-                    let old = &file.receipts[index];
-                    if !same_secret(&old.payload_digest, &digest) {
-                        return Err(refusal(
-                            "admission_conflict",
-                            "Sequence was already settled with another payload",
-                        ));
-                    }
-                    if old.retired {
-                        return Err(refusal(
-                            "stale_generation",
-                            "Receipt retired when the execution finished",
-                        ));
-                    }
-                    // A settled receipt replays even after the execution
-                    // finishes; only an unpublished intent needs the fences.
-                    if !old.pending {
-                        return Ok(old.result.clone());
-                    }
-                    true
-                }
-                None => false,
+            let replaying = match receipt_retry(existing, &digest)? {
+                ReceiptRetry::Settled(result) => return Ok(result),
+                ReceiptRetry::Pending => true,
+                ReceiptRetry::Fresh => false,
             };
             // Every attempt that can run an effect rechecks, under the lock,
             // that the execution is still open and its process still live. A
