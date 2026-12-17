@@ -163,6 +163,159 @@ async fn linked_private_pairing_self_chat_echo_suppression_and_restart() {
 }
 
 #[tokio::test]
+async fn a_revoked_link_stays_visible_without_restarting_the_bridge_until_relinked() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new();
+    let model = model().await;
+    let gateway = model.gateway(root.path(), vec![]).await;
+    fixture.add(&gateway, "personal", 0).await;
+    let earlier = owner("original-link", "first reply");
+    fixture.handoff("before-revocation", vec![earlier.clone()]);
+    wait(|| fixture.trace("send").len() == 1).await;
+    state(&gateway, |s| s["deliveries"][0]["state"] == "sent").await;
+    fixture.push("closed", json!({"revoked":true}));
+    let snapshot = state(&gateway, |s| s["connections"][0]["health"] == "credentials").await;
+    assert_eq!(snapshot["verification"]["linked"]["bridge"], "revoked");
+    gateway.shutdown().await.unwrap();
+    let launches = fixture.trace("start");
+
+    let reopened = model.gateway(root.path(), vec![]).await;
+    let snapshot = state(&reopened, |s| {
+        s["connections"][0]["health"] == "credentials"
+    })
+    .await;
+    assert_eq!(snapshot["verification"]["linked"]["bridge"], "revoked");
+    assert_eq!(fixture.trace("start"), launches);
+    assert!(!snapshot.to_string().contains("test-fixture"));
+
+    let lease = reopened
+        .begin_adapter_enrollment("linked", Duration::from_secs(60))
+        .await
+        .unwrap();
+    let pairing = reopened.messaging_status().await.unwrap();
+    assert_eq!(pairing["verification"]["linked"]["bridge"], "pairing");
+    assert!(!pairing.to_string().contains("test-fixture"));
+    assert!(!pairing.to_string().contains(&lease.id));
+    fixture.push("pair", json!({}));
+    reopened
+        .complete_adapter_enrollment(
+            "linked",
+            &lease.id,
+            EnrollmentCredential::new(lease.id.clone()).unwrap(),
+        )
+        .await
+        .unwrap();
+    state(&reopened, |s| {
+        s["verification"]["linked"]["bridge"] == "ready"
+    })
+    .await;
+    fixture.handoff(
+        "new-link",
+        vec![earlier, owner("after-link", "linked again")],
+    );
+    wait(|| fixture.trace("send").len() == 2).await;
+    assert_eq!(
+        fixture.trace("send")[1]["content"]["text"],
+        "answer linked again"
+    );
+    let after = state(&reopened, |s| s["deliveries"][1]["state"] == "sent").await;
+    assert_eq!(after["input"].as_array().unwrap().len(), 2);
+    assert!(after["input"][0]["session"].is_string());
+    assert_eq!(after["input"][0]["session"], after["input"][1]["session"]);
+    reopened.shutdown().await.unwrap();
+
+    let resumed = model.gateway(root.path(), vec![]).await;
+    state(&resumed, |s| {
+        s["verification"]["linked"]["bridge"] == "ready"
+    })
+    .await;
+    assert_eq!(fixture.trace("start").last().unwrap()["resumed"], true);
+    assert_eq!(model.requests().len(), 2);
+    assert_eq!(fixture.trace("send").len(), 2);
+    resumed.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn damaged_session_does_not_launch_the_bridge_or_revoke_the_device() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new();
+    let model = model().await;
+    let gateway = model.gateway(root.path(), vec![]).await;
+    fixture.add(&gateway, "personal", 0).await;
+    gateway.shutdown().await.unwrap();
+    let launches = fixture.trace("start");
+    let path = std::fs::read_dir(root.path().join("messaging/whatsapp"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "sealed"))
+        .unwrap();
+    let saved = std::fs::read(&path).unwrap();
+    let invalid = mercury_engine::secret::seal(root.path(), "null").unwrap();
+    for data in ["invalid-sensitive-fixture", &invalid] {
+        std::fs::write(&path, data).unwrap();
+        let damaged = model.gateway(root.path(), vec![]).await;
+        let snapshot = state(&damaged, |s| s["connections"][0]["health"] == "credentials").await;
+        assert_eq!(
+            snapshot["verification"]["linked"]["bridge"],
+            "session_unreadable"
+        );
+        assert!(!snapshot.to_string().contains("invalid-sensitive-fixture"));
+        assert!(
+            !snapshot
+                .to_string()
+                .contains(path.file_name().unwrap().to_str().unwrap())
+        );
+        assert_eq!(fixture.trace("start"), launches);
+        assert!(!path.with_extension("revoked").exists());
+        assert_eq!(std::fs::read(&path).unwrap(), data.as_bytes());
+        damaged.shutdown().await.unwrap();
+    }
+    std::fs::write(&path, saved).unwrap();
+    let restored = model.gateway(root.path(), vec![]).await;
+    state(&restored, |s| {
+        s["verification"]["linked"]["bridge"] == "ready"
+    })
+    .await;
+    assert_eq!(fixture.trace("start").last().unwrap()["resumed"], true);
+    restored.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_inaccessible_revocation_record_keeps_the_bridge_stopped() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new();
+    let model = model().await;
+    let gateway = model.gateway(root.path(), vec![]).await;
+    fixture.add(&gateway, "personal", 0).await;
+    gateway.shutdown().await.unwrap();
+    let launches = fixture.trace("start");
+
+    let directory = root.path().join("messaging/whatsapp");
+    let backup = directory.with_extension("backup");
+    std::fs::rename(&directory, &backup).unwrap();
+    // ENOTDIR is distinct from a missing marker even when tests run as root.
+    std::fs::write(&directory, b"blocked").unwrap();
+    let blocked = model.gateway(root.path(), vec![]).await;
+    state(&blocked, |s| {
+        s["verification"]["linked"]["bridge"] == "revocation_check_failed"
+    })
+    .await;
+    assert_eq!(fixture.trace("start"), launches);
+    blocked.shutdown().await.unwrap();
+
+    std::fs::remove_file(&directory).unwrap();
+    std::fs::rename(&backup, &directory).unwrap();
+    let restored = model.gateway(root.path(), vec![]).await;
+    state(&restored, |s| {
+        s["verification"]["linked"]["bridge"] == "ready"
+    })
+    .await;
+    assert_eq!(fixture.trace("start").last().unwrap()["resumed"], true);
+    restored.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn linked_bot_requires_group_addressing_and_scopes_verified_aliases_and_bursts() {
     let root = tempfile::tempdir().unwrap();
     let fixture = Fixture::new();
