@@ -172,7 +172,7 @@ fn validated_client_redirect(uri: &str) -> std::result::Result<String, FlowError
 }
 
 /// Browser sign-in for one server. Blocks until the callback arrives (5 min) or fails.
-pub async fn sign_in(data: &Path, server: &str, url: &str, open: impl Fn(&str)) -> Result<()> {
+pub async fn sign_in(profile: &(impl crate::profile_home::ProfileTarget + ?Sized), data: &Path, server: &str, url: &str, open: impl Fn(&str)) -> Result<()> {
     let client = client()?;
     let server_url = https(url)?;
     // One aggregate deadline bounds discovery and registration. The
@@ -206,8 +206,8 @@ pub async fn sign_in(data: &Path, server: &str, url: &str, open: impl Fn(&str)) 
     let tokens: Value = json_capped(client.post(token_endpoint.as_str()).timeout(remaining(exchange_deadline)?).form(&form).send().await?.error_for_status().context("Token exchange failed")?).await?;
     let access = tokens["access_token"].as_str().context("No access token")?;
     let path = token_path(data, server);
-    std::fs::create_dir_all(data)?;
-    let _authorization = lock_authorization(&path).await?;
+    let _authorization = lock_authorization(profile, &path).await?;
+    let _write = profile.lock_for_write()?;
     save(&path, &json!({"access_token":access,"refresh_token":tokens["refresh_token"],"expires_at":expires_at(&tokens)?,
         "authorization_id":random(24),"client_id":client_id,"token_endpoint":token_endpoint.as_str(),"resource":server_url.as_str()}))
 }
@@ -1099,22 +1099,32 @@ pub(crate) fn current_authorization(data: &Path, server: &str) -> Result<Option<
     authorization_from_state(&state).map(Some)
 }
 
-async fn lock_authorization(path: &Path) -> Result<std::fs::File> {
-    let lock_path = path.with_extension("lock");
+async fn lock_authorization(profile: &(impl crate::profile_home::ProfileTarget + ?Sized), path: &Path) -> Result<std::fs::File> {
+    // Opening the lease may create files. Waiting for a concurrent refresh can
+    // take a network round trip, so release the registry before waiting.
+    let file = {
+        let write = profile.lock_for_write()?;
+        ensure!(path.starts_with(write.root), "Plugin data belongs to another profile");
+        std::fs::create_dir_all(path.parent().context("Missing plugin data directory")?)?;
+        std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path.with_extension("lock"))?
+    };
     tokio::task::spawn_blocking(move || -> Result<std::fs::File> {
-        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock_path)?;
         fs2::FileExt::lock_exclusive(&file)?;
         Ok(file)
     }).await?
 }
 
 /// A usable grant for this server, refreshed when close to expiry; None when unavailable.
-pub(crate) async fn authorization(data: &Path, server: &str) -> Result<Option<Authorization>> {
+pub(crate) async fn authorization(profile: &(impl crate::profile_home::ProfileTarget + ?Sized), data: &Path, server: &str) -> Result<Option<Authorization>> {
     let path = token_path(data, server);
     if !path.exists() { return Ok(None); }
     // The token is atomically replaced. Serialize sign-in and refresh updates to the same grant.
-    let _refresh = lock_authorization(&path).await?;
-    let Ok(text) = std::fs::read_to_string(&path) else { return Ok(None) };
+    let _refresh = lock_authorization(profile, &path).await?;
+    let text = {
+        let _write = profile.lock_for_write()?;
+        let Ok(text) = std::fs::read_to_string(&path) else { return Ok(None) };
+        text
+    };
     let mut state: Value = serde_json::from_str(&crate::secret::unseal(text.trim())?)?;
     if state["expires_at"].as_i64().unwrap_or(0) > now() + 60 { return authorization_from_state(&state).map(Some); }
     let Some(refresh) = state["refresh_token"].as_str().map(str::to_owned) else { return Ok(None) };
@@ -1135,6 +1145,7 @@ pub(crate) async fn authorization(data: &Path, server: &str) -> Result<Option<Au
     state["access_token"] = tokens["access_token"].clone();
     if tokens["refresh_token"].is_string() { state["refresh_token"] = tokens["refresh_token"].clone(); }
     state["expires_at"] = json!(expires_at(&tokens)?);
+    let _write = profile.lock_for_write()?;
     if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
         return Ok(None);
     }

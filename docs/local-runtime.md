@@ -40,6 +40,14 @@ Mercury saves a custom SSH executable path in `connection.json` as `ssh.agent_pa
 
 For native backups, open the backup screen, choose the JSON file and review the preview before restoring. New files end in `.mercury-native.json` and use `mercury.native.profile-backup` version 1. Existing `.hermes-native.json` files with the old format ID still open. For a profile archive, use the profile importer with either `.mercury-profile.tar.gz` or `.hermes-profile.tar.gz`. Keep the original export until you have checked the restored profile.
 
+### Retry a native backup
+
+After an interrupted import, select the original destination profile and inspect the same backup again in **Settings → Backup**. Choose **Import copies**. If the previous import finished, Mercury shows its original count and recovery folder. If it stopped while copying chats, Mercury removes the unfinished copies and retries. A second window waits for the first restore to finish. [How Mercury identifies a retry](../crates/library/README.md#retry-a-native-backup).
+
+Keep the recovery folder and original export. A failed preview leaves the earlier recovery files intact. Repeating the same import does not restore chats you deleted afterward. If you switched profiles, inspect the backup again in the intended profile before importing.
+
+If the destination folder moves or is replaced during an inspection or import, the desktop discards the delayed reply. Inspect again in the current profile to get a fresh preview. The profile name and folder path alone cannot identify a restore destination.
+
 ### Recover a whole-profile import
 
 Keep the original profile and its reviewed snapshot intact. Pause work on the
@@ -54,6 +62,32 @@ profile before switching back and verify the archive in a separate data
 directory. Retain the original export and the updated copy. Reopening the
 source does not merge the two histories.
 
+#### Verify the gateway before cutting over
+
+Use a disposable copy of the release on the target machine. Compare the
+gateway executable with the published build you intend to run. From this
+checkout, point the recovery test at that executable using an absolute path.
+
+```sh
+MERCURY_TEST_GATEWAY_CANDIDATE=/absolute/path/to/mercury-gateway \
+  cargo test --locked -p mercury-gateway --test native_recovery \
+  packaged_gateway_resumes_an_imported_chat -- --ignored --exact --nocapture
+```
+
+The test creates a temporary stock chat with an image, remaps its missing
+workspace, and uses a local model fixture. One client submits a tool request
+and a second approves it. The test stops the owner, starts the same executable
+again, and checks the receipt and the single file append. Save the printed
+OS, CPU and executable digest with the result. Record the installer digest,
+signature checks and the service manager's restart result separately.
+
+After [reviewing a paused routine](../crates/gateway/README.md#activate-an-imported-routine),
+keep its run ID and delivery intent ID. Retry a lost trigger response with
+the same request ID. Check the original intent in `messaging.status`. If the
+destination cannot deduplicate a send and its outcome is uncertain, confirm
+delivery at the destination before resolving it. A new trigger could duplicate
+the original action.
+
 ## Review imported messaging settings
 
 When using the [whole-profile importer](../crates/library/README.md#review-messaging-connections), check the platform entries in the returned `pending` list. Confirm the source account, channel and allowlist against the original profile. Keep that profile until you have reviewed every destination. A paused routine with an old channel target needs a new destination before you resume it.
@@ -66,6 +100,10 @@ Desktop keeps earlier local settings intact. [Messaging notices](first-chat.md#c
 ## Choose an SSH profile
 
 In **Settings → Gateways → SSH**, leave **Remote profile** blank to use the remote machine's default selection. Enter a profile ID to launch that profile with the stock CLI's profile flag. An explicit **default** selects its default home. Both save actions check the name. The launch trims spaces and converts ASCII letters to lowercase. Use 1–64 ASCII letters, digits, hyphens or underscores, starting with a letter or digit. The CLI reserves **hermes**, **test**, **tmp**, **root** and **sudo**.
+
+If you switch machines while SSH or browser sign-in is starting, Mercury discards the old result. A sign-in also stops if another window has replaced that gateway's credentials. Reopen Gateways and try again on the selected machine.
+
+Disconnecting SSH closes the local forward. Mercury stops the remote process only when its command still identifies the same store and launch. If the remote system cannot report the command, the process can remain running. A separately started gateway stays independent.
 
 ## Run independent MCP calls on one HTTP session
 
@@ -132,6 +170,14 @@ Use the actual installation path if you installed elsewhere. Without `--data-dir
 ### Restore terminal commands on Windows
 
 Mercury uses Git for Windows Bash. If a gateway outlives the desktop and lacks the Program Files environment variables, it also checks absolute Git installation `cmd` and `bin` entries on `PATH`, then the standard Git folders on the system drive. A custom installation on `PATH` needs both `cmd\git.exe` and `bin\bash.exe`. Restart the gateway after changing its environment.
+
+## Wait for a background command
+
+Use `process_manage` with `action: "wait"` and the process ID returned by the same conversation. A timeout leaves the command running. Wait again for the latest status. A process that already exited reports its exit code immediately. Use `log` to read earlier output.
+
+A Rust application embedding the engine can call [`ProcessControls::subscribe_to_completions`](../crates/engine/src/processes/controls.rs) once per conversation. Choose a queue capacity of 1–64 events. A timed-out wait includes `completion_reserved: true` only if the engine reserved a slot for this process. Repeated waits share that slot. The event includes the process ID, an optional exit code and whether the engine lost track of the result. Read output from the original conversation.
+
+Without a reservation, keep polling. Dropping a receiver discards its pending events. After a restart, check the saved process result. External notifications, heartbeats and launch-time notification requests remain unsupported.
 
 ## Recover a chat without resending
 

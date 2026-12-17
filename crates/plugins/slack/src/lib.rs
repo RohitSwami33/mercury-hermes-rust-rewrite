@@ -80,6 +80,7 @@ impl AdapterFactory for Factory {
                     durable_presentation: true,
                     ..EffectCapabilities::default()
                 },
+                prompt_text: delivery::PROMPT_TEXT,
                 ..Capabilities::TEXT
             },
         }

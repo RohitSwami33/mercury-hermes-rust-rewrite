@@ -373,7 +373,7 @@ async fn chat_rejects_invalid_expected_route_generation_arguments() -> Result<()
 async fn chat_submits_once_with_the_generation_from_a_peer_handback() -> Result<()> {
     let root = tempdir()?;
     let home = Library::open(root.path())?.create_profile(PROFILE)?.path;
-    ProfileSettings::update(&home, json!({"memory_provider":"off"}).as_object().unwrap())?;
+    ProfileSettings::update(&Library::open(&home)?, json!({"memory_provider":"off"}).as_object().unwrap())?;
     let (base_url, requests) = start_model().await?;
     let token_file = home.join("gateway.token");
     let (gateway, origin) = start_owner(&home, &base_url, &token_file).await?;
@@ -462,7 +462,7 @@ async fn chat_returns_failure_for_live_turn_but_replays_its_terminal_event_succe
     let root = tempdir()?;
     let home = Library::open(root.path())?.create_profile(PROFILE)?.path;
     ProfileSettings::update(
-        &home,
+        &Library::open(&home)?,
         json!({"memory_provider":"off"}).as_object().unwrap(),
     )?;
     let (base_url, requests) = start_model().await?;
@@ -522,7 +522,7 @@ async fn chat_recovers_pending_approval_and_replays_one_durable_turn() -> Result
     let root = tempdir()?;
     let home = Library::open(root.path())?.create_profile(PROFILE)?.path;
     ProfileSettings::update(
-        &home,
+        &Library::open(&home)?,
         json!({"approval_mode":"manual","clock_tools":true,"memory_provider":"off"})
             .as_object()
             .unwrap(),
@@ -678,8 +678,8 @@ fn assert_compact(snapshot: &Value) {
 async fn chat_prints_one_group_round_in_order_before_queued_work() -> Result<()> {
     let root = tempdir()?;
     let home = Library::open(root.path())?.create_profile(PROFILE)?.path;
-    ProfileSettings::update(&home, json!({"memory_provider":"off"}).as_object().unwrap())?;
     let library = Library::open(&home)?;
+    ProfileSettings::update(&library, json!({"memory_provider":"off"}).as_object().unwrap())?;
     let ada = library.create_bot("Ada", "", "Identify a risk.", "")?;
     let grace = library.create_bot("Grace", "", "Address the earlier review.", "")?;
     let group = library.create_group("Review", &[ada.name, grace.name])?;
@@ -755,8 +755,8 @@ async fn chat_prints_one_group_round_in_order_before_queued_work() -> Result<()>
 async fn chat_returns_live_group_member_failure_before_queued_work() -> Result<()> {
     let root = tempdir()?;
     let home = Library::open(root.path())?.create_profile(PROFILE)?.path;
-    ProfileSettings::update(&home, json!({"memory_provider":"off"}).as_object().unwrap())?;
     let library = Library::open(&home)?;
+    ProfileSettings::update(&library, json!({"memory_provider":"off"}).as_object().unwrap())?;
     let ada = library.create_bot("Ada", "", "Identify a risk.", "")?;
     let grace = library.create_bot("Grace", "", "Address the earlier review.", "")?;
     let group = library.create_group("Review", &[ada.name, grace.name])?;
@@ -819,8 +819,8 @@ struct GroupOwner {
 impl GroupOwner {
     async fn start(root: &Path) -> Result<Self> {
         let home = Library::open(root)?.create_profile(PROFILE)?.path;
-        ProfileSettings::update(&home, json!({"memory_provider":"off"}).as_object().unwrap())?;
         let library = Library::open(&home)?;
+        ProfileSettings::update(&library, json!({"memory_provider":"off"}).as_object().unwrap())?;
         let ada = library.create_bot("Ada", "", "Identify a risk.", "")?;
         let grace = library.create_bot("Grace", "", "Review the plan.", "")?;
         let group = library.create_group("Review", &[ada.name, grace.name])?;

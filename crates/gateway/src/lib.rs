@@ -268,6 +268,12 @@ pub struct GatewayConfig {
 }
 
 impl GatewayConfig {
+    /// Resolve provider modules for this mount, even when another profile
+    /// happens to be the process default.
+    pub fn for_profile(home: &Path) -> Self {
+        Self::new(home, Config::from_profile_env(Some(home)))
+    }
+
     pub fn new(library_root: impl Into<PathBuf>, provider: Config) -> Self {
         Self {
             bind: ([127, 0, 0, 1], 0).into(),
@@ -1626,7 +1632,7 @@ impl Shared {
         };
         let actual_workspace = workspace.clone().unwrap_or_else(|| dir.join("workspace"));
         let profile = match summary.bot.as_deref() {
-            Some(name) if !name.starts_with("group:") => self.library.bot_profile(name).map_err(RpcError::internal)?,
+            Some(name) if !name.starts_with("group:") => self.library.bot_session_profile(name).map_err(RpcError::internal)?,
             _ => self.library.root().to_owned(),
         };
         let engine = if settings.channel_route.is_some() {
@@ -2883,6 +2889,7 @@ impl Shared {
                 None
             };
             let project = project.or_else(|| default_project.as_ref().map(|project| project.id.as_str()));
+            prepared.cwd_explicit = self.pins_project_folder(peer, project, prepared.cwd.as_deref()).await?;
             let selected_memory = if peer.member.is_none() {
                 Some(self.refresh_memory().await.map_err(RpcError::internal)?)
             } else {
@@ -2901,8 +2908,10 @@ impl Shared {
                         prepared.memory_binding = memory.binding(summary)?;
                     }
                     if let Some(backend) = local_backend {
-                        let cwd = project_workspace.map(Path::to_owned)
-                            .or_else(|| prepared.cwd.clone())
+                        let cwd = prepared.cwd.as_deref().filter(|_| prepared.cwd_explicit)
+                            .or(project_workspace)
+                            .or(prepared.cwd.as_deref())
+                            .map(Path::to_owned)
                             .unwrap_or_else(|| summary.directory.join("workspace"));
                         prepared.shell_policy = Some(shell_exec::Policy { cwd, backend });
                     }
@@ -3941,7 +3950,7 @@ impl Shared {
             if let Some(member) = &admission.group {
                 ensure!(self.library.bots()?.iter().any(|bot| bot.name == member.name), "Group member no longer exists");
                 if !members.contains_key(&member.name) {
-                    let profile = self.library.bot_profile(&member.name)?;
+                    let profile = self.library.bot_session_profile(&member.name)?;
                     let variant = engine.profile_variant(&profile, &id)?;
                     if let Some(controls) = variant.process_controls() { lock(&session.member_controls).insert(member.name.clone(), controls); }
                     members.insert(member.name.clone(), variant);

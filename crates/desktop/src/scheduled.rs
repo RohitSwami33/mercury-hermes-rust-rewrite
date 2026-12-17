@@ -38,6 +38,7 @@ pub enum Action {
     Edit(String),
     EditorClose,
     Save,
+    SavePaused,
     Name(String),
     Script(String),
     NoAgent(bool),
@@ -168,6 +169,9 @@ impl fmt::Display for Choice {
 }
 struct Editor {
     id: Option<String>,
+    /// Names this new routine for Save paused. It is made on the first attempt and kept for
+    /// every retry, so a save whose result was lost never creates a second routine.
+    draft_key: Option<String>,
     draft: Draft,
     prompt: text_editor::Content,
     frequency: Frequency,
@@ -253,6 +257,50 @@ impl Scheduled {
                 .unwrap_or_else(|error| Err(error.to_string()))
             },
             move |result| Action::Opened(scope, result),
+        )
+    }
+    /// Save the open editor. `paused` creates a new routine that waits for an explicit resume,
+    /// under the editor's draft key. A key held for more than a day can no longer save once, so
+    /// the editor says so and the next save starts a new draft. The store and scope are captured
+    /// here, so a profile switch during the save changes only the original profile and cannot
+    /// close the new editor.
+    fn save(&mut self, paused: bool) -> Task<Action> {
+        let (Some(store), Some(editor)) = (self.store.clone(), self.editor.as_mut()) else {
+            return Task::none();
+        };
+        let mut draft = editor.draft.clone();
+        draft.prompt = editor.prompt.text();
+        draft.model = (!editor.model.trim().is_empty()).then(|| editor.model.trim().to_owned());
+        if draft.model.is_none() {
+            draft.provider = None;
+        }
+        let id = editor.id.clone();
+        if paused && id.is_none() && editor.draft_key.take_if(|key| cron::draft_key_expired(key, Utc::now())).is_some() {
+            self.error = Some(cron::DraftExpired.to_string());
+            return Task::none();
+        }
+        let draft_key = (paused && id.is_none())
+            .then(|| editor.draft_key.get_or_insert_with(|| uuid::Uuid::now_v7().to_string()).clone());
+        draft.paused |= draft_key.is_some();
+        let profile = self.profile.clone();
+        let scope = self.scope;
+        self.busy = true;
+        self.error = None;
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    super::routines::check_setup(profile.as_deref(), &draft.required_skills)?;
+                    match (id, draft_key) {
+                        (Some(id), _) => store.update(&id, draft, Utc::now()),
+                        (None, Some(key)) => store.create_paused_draft(&key, draft, Utc::now()),
+                        (None, None) => store.create(draft, Utc::now()),
+                    }
+                    .map_err(|error| format!("{error:#}"))
+                })
+                .await
+                .unwrap_or_else(|error| Err(error.to_string()))
+            },
+            move |result| Action::Saved(scope, result),
         )
     }
     /// Keep an unresolved manual request stable across retries and app restarts.
@@ -425,6 +473,7 @@ impl Scheduled {
                 }
                 self.editor = Some(Editor {
                     id: None,
+                    draft_key: None,
                     prompt: text_editor::Content::new(),
                     frequency: Frequency::Daily,
                     model: String::new(),
@@ -437,6 +486,7 @@ impl Scheduled {
                     let draft = job.draft();
                     self.editor = Some(Editor {
                         id: Some(id),
+                        draft_key: None,
                         prompt: text_editor::Content::with_text(&draft.prompt),
                         frequency: Frequency::for_expression(&draft.schedule),
                         model: draft.model.clone().unwrap_or_default(),
@@ -510,39 +560,8 @@ impl Scheduled {
                     };
                 }
             }
-            Action::Save if !self.busy => {
-                let (Some(store), Some(editor)) = (self.store.clone(), self.editor.as_ref()) else {
-                    return Task::none();
-                };
-                let mut draft = editor.draft.clone();
-                draft.prompt = editor.prompt.text();
-                draft.model =
-                    (!editor.model.trim().is_empty()).then(|| editor.model.trim().to_owned());
-                if draft.model.is_none() {
-                    draft.provider = None;
-                }
-                let id = editor.id.clone();
-                let profile = self.profile.clone();
-                let scope = self.scope;
-                self.busy = true;
-                self.error = None;
-                return Task::perform(
-                    async move {
-                        tokio::task::spawn_blocking(move || {
-                            super::routines::check_setup(profile.as_deref(), &draft.required_skills)?;
-                            if let Some(id) = id {
-                                store.update(&id, draft, Utc::now())
-                            } else {
-                                store.create(draft, Utc::now())
-                            }
-                            .map_err(|error| format!("{error:#}"))
-                        })
-                        .await
-                        .unwrap_or_else(|error| Err(error.to_string()))
-                    },
-                    move |result| Action::Saved(scope, result),
-                );
-            }
+            Action::Save if !self.busy => return self.save(false),
+            Action::SavePaused if !self.busy => return self.save(true),
             Action::Saved(scope, result) if scope == self.scope => {
                 self.busy = false;
                 match result {
@@ -1177,6 +1196,12 @@ impl Scheduled {
                     button(text(tr("Cancel")).size(12))
                         .on_press_maybe((!self.busy).then_some(Action::EditorClose))
                         .style(quiet),
+                    // A new routine can be saved without scheduling it: it waits for Resume.
+                    editor.id.is_none().then(|| {
+                        button(text(tr("Save paused")).size(12))
+                            .on_press_maybe((!self.busy).then_some(Action::SavePaused))
+                            .style(quiet)
+                    }),
                     button(
                         text(if self.busy {
                             "Saving..."
@@ -1334,6 +1359,14 @@ mod trigger_tests {
         }
     }
 
+    async fn apply_task(scheduled: &mut Scheduled, start: impl FnOnce(&mut Scheduled) -> Task<Action>) {
+        let task = start(scheduled);
+        let mut actions = iced_runtime::task::into_stream(task).unwrap();
+        while let Some(action) = actions.next().await {
+            if let iced_runtime::Action::Output(action) = action { let _ = scheduled.update(action, config()); }
+        }
+    }
+
     async fn refresh(scheduled: &mut Scheduled) {
         apply(scheduled, Action::Refresh).await;
     }
@@ -1457,6 +1490,116 @@ mod trigger_tests {
         let jobs = store.jobs().unwrap();
         let scratch = jobs.iter().find(|j| j.prompt == unrelated).unwrap();
         assert!(scratch.draft().required_skills.is_empty());
+    }
+
+    #[tokio::test]
+    async fn save_paused_creates_one_waiting_routine_and_keeps_a_failed_draft() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open_gateway(directory.path()).unwrap();
+        let mut scheduled = Scheduled::new();
+        scheduled.profile = Some(directory.path().to_owned());
+        scheduled.store = Some(Store::open_view(directory.path()).unwrap());
+        let _ = scheduled.update(Action::Scratch, config());
+
+        // A save that fails keeps the editor, its text and its draft key.
+        apply(&mut scheduled, Action::SavePaused).await;
+        assert!(scheduled.error.is_some(), "an empty prompt is refused");
+        let key = scheduled.editor.as_ref().unwrap().draft_key.clone().expect("the first attempt names the draft");
+        assert!(store.jobs().unwrap().is_empty());
+        scheduled.editor.as_mut().unwrap().prompt = text_editor::Content::with_text("Summarize the inbox");
+        scheduled.editor.as_mut().unwrap().draft.schedule = "* * * * *".into();
+
+        // The reply to the first save is lost: the editor is still open when the user saves again.
+        let lost = scheduled.update(Action::SavePaused, config());
+        let mut replies = iced_runtime::task::into_stream(lost).unwrap();
+        let Some(iced_runtime::Action::Output(Action::Saved(_, Ok(first)))) = replies.next().await else {
+            panic!("the first save commits");
+        };
+        scheduled.busy = false;
+        assert_eq!(scheduled.editor.as_ref().unwrap().draft_key.as_deref(), Some(key.as_str()));
+        apply(&mut scheduled, Action::SavePaused).await;
+        assert!(scheduled.error.is_none(), "{:?}", scheduled.error);
+        assert!(scheduled.editor.is_none());
+        assert_eq!(scheduled.selected.as_deref(), Some(first.id.as_str()));
+
+        let jobs = store.jobs().unwrap();
+        assert_eq!(jobs.len(), 1, "the retry returned the routine the first attempt saved");
+        assert_eq!((jobs[0].enabled, jobs[0].state.as_str(), jobs[0].next_run_at.as_deref()), (false, "paused", None));
+        assert!(store.claim_due(Utc::now() + chrono::Duration::minutes(5)).unwrap().is_empty(), "it waits for Resume");
+
+        // Create still schedules, and an existing routine has no paused save.
+        let _ = scheduled.update(Action::Scratch, config());
+        scheduled.editor.as_mut().unwrap().prompt = text_editor::Content::with_text("Check the build");
+        scheduled.editor.as_mut().unwrap().model = " routine-model ".into();
+        apply(&mut scheduled, Action::Save).await;
+        let created = store.jobs().unwrap().into_iter().find(|job| job.prompt == "Check the build").unwrap();
+        assert!(created.enabled && created.next_run_at.is_some());
+        assert_eq!(created.model.as_deref(), Some("routine-model"), "a typed model is saved trimmed");
+        assert_eq!(jobs[0].model, None, "an empty model field saves none");
+        scheduled.jobs = store.jobs().unwrap();
+        let _ = scheduled.update(Action::Edit(created.id.clone()), config());
+        apply(&mut scheduled, Action::SavePaused).await;
+        let edited = store.jobs().unwrap().into_iter().find(|job| job.id == created.id).unwrap();
+        assert!(edited.enabled, "saving an existing routine keeps it scheduled");
+        assert_eq!(store.jobs().unwrap().len(), 2);
+
+        // A draft held for more than a day says so once, and the next save starts a new one.
+        let _ = scheduled.update(Action::Scratch, config());
+        let editor = scheduled.editor.as_mut().unwrap();
+        editor.prompt = text_editor::Content::with_text("Read the news");
+        let made = (Utc::now() - chrono::Duration::hours(25)).timestamp_millis();
+        editor.draft_key = Some(format!("{:08x}-{:04x}-7a52-8a0e-9c1d3f2a6b7c", made >> 16, made & 0xffff));
+        let _ = scheduled.update(Action::SavePaused, config());
+        assert!(scheduled.error.as_deref().is_some_and(|error| error.contains("waited too long")), "{:?}", scheduled.error);
+        assert!(scheduled.editor.as_ref().unwrap().draft_key.is_none());
+        assert_eq!(store.jobs().unwrap().len(), 2);
+        apply(&mut scheduled, Action::SavePaused).await;
+        assert!(scheduled.error.is_none(), "{:?}", scheduled.error);
+        assert_eq!(store.jobs().unwrap().iter().filter(|job| job.prompt == "Read the news" && !job.enabled).count(), 1);
+
+        // The missed-run choice is part of the draft that is saved.
+        let _ = scheduled.update(Action::Scratch, config());
+        let choice = |scheduled: &Scheduled| scheduled.editor.as_ref().unwrap().draft.catch_up;
+        for (picked, saved) in [(CatchUp::Run, Some(true)), (CatchUp::Skip, Some(false)), (CatchUp::Default, None), (CatchUp::Skip, Some(false))] {
+            let _ = scheduled.update(Action::CatchUp(picked), config());
+            assert_eq!(choice(&scheduled), saved);
+        }
+
+        // While another change is in flight, neither save starts a second one.
+        let _ = scheduled.update(Action::Scratch, config());
+        scheduled.editor.as_mut().unwrap().prompt = text_editor::Content::with_text("Sent twice");
+        scheduled.busy = true;
+        for save in [Action::Save, Action::SavePaused] {
+            let ignored = scheduled.update(save, config());
+            assert!(iced_runtime::task::into_stream(ignored).is_none(), "a busy screen starts no save");
+        }
+        assert!(scheduled.editor.as_ref().unwrap().draft_key.is_none());
+        assert!(store.jobs().unwrap().iter().all(|job| job.prompt != "Sent twice"));
+    }
+
+    #[tokio::test]
+    async fn a_profile_switch_during_a_paused_save_changes_only_the_first_profile() {
+        let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut scheduled = Scheduled::new();
+        scheduled.profile = Some(first.path().to_owned());
+        scheduled.store = Some(Store::open_view(first.path()).unwrap());
+        let _ = scheduled.update(Action::Scratch, config());
+        scheduled.editor.as_mut().unwrap().prompt = text_editor::Content::with_text("Summarize the inbox");
+        let saving = scheduled.update(Action::SavePaused, config());
+
+        // The user switches profile and starts another routine before the save answers.
+        apply_task(&mut scheduled, |scheduled| scheduled.reset(Some(second.path().to_owned()), None)).await;
+        let _ = scheduled.update(Action::Scratch, config());
+        scheduled.editor.as_mut().unwrap().prompt = text_editor::Content::with_text("Second profile draft");
+
+        let mut replies = iced_runtime::task::into_stream(saving).unwrap();
+        while let Some(reply) = replies.next().await {
+            if let iced_runtime::Action::Output(action) = reply { let _ = scheduled.update(action, config()); }
+        }
+        assert_eq!(scheduled.editor.as_ref().unwrap().prompt.text(), "Second profile draft", "the late reply leaves the new editor open");
+        assert!(scheduled.selected.is_none() && !scheduled.busy);
+        assert_eq!(Store::open_gateway(first.path()).unwrap().jobs().unwrap().len(), 1);
+        assert!(Store::open_gateway(second.path()).unwrap().jobs().unwrap().is_empty());
     }
 
     #[tokio::test]

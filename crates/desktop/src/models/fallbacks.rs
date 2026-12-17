@@ -161,7 +161,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) {
     };
     let mut changes = serde_json::Map::new();
     changes.insert(field.into(), serde_json::json!(new));
-    match mercury_engine::settings::ProfileSettings::update(library.root(), &changes) {
+    match mercury_engine::settings::ProfileSettings::update(library, &changes) {
         Ok(saved) => app.profile_settings.saved = saved,
         Err(error) => draft.error = Some(error.to_string()),
     }
@@ -293,4 +293,24 @@ pub(crate) fn view(app: &Mercury) -> Element<'_, Message> {
             ),
     )
     .into()
+}
+
+#[cfg(test)]
+#[test]
+fn delegation_fallback_edits_are_bound_to_the_opened_profile() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        let registry = app.library.as_ref().unwrap().registry().unwrap();
+        let home = registry.create_profile("work").unwrap().path;
+        app.library = Some(mercury_library::Library::open(&home).unwrap());
+        update(&mut app, Action::Scope(Scope::Delegation));
+        update(&mut app, Action::Inherit(false));
+        let settings = mercury_engine::settings::ProfileSettings::load(&home).unwrap();
+        assert_eq!(settings.delegation_fallback_providers, Some(Vec::new()));
+        registry.delete_profile("work").unwrap();
+        registry.create_profile("work").unwrap();
+        update(&mut app, Action::Inherit(true));
+        assert!(app.models.fallback.error.as_deref().unwrap().contains("created again"));
+        assert!(!home.join("agent-settings.json").exists());
+    });
 }

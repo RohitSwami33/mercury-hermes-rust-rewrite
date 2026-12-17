@@ -59,7 +59,7 @@ pub use context::{
 pub mod settings;
 mod privacy;
 mod processes;
-pub use processes::ProcessControls;
+pub use processes::{ProcessCompletion, ProcessControls};
 pub mod tools;
 pub mod shell;
 pub mod cron;
@@ -1031,15 +1031,7 @@ impl Session {
         #[cfg(feature = "warlock")]
         let snapshot = native_warlock::refresh_catalog(snapshot, &live, &provider.failed_credentials());
         let snapshot = refresh_pinned_terminal(snapshot, &live);
-        let with_plugin_prompt = |base: &str| {
-            let mut system = base.to_owned();
-            if !snapshot.plugin_prompt.is_empty() {
-                system.push_str("\n\n");
-                system.push_str(&snapshot.plugin_prompt);
-            }
-            system
-        };
-        let system = with_plugin_prompt(&snapshot.system);
+        let system = snapshot.with_plugin_prompt(&snapshot.system);
         let advertised = &snapshot.tools;
         let mut pending = Vec::new();
         let mut attachment_reads = Vec::new();
@@ -1097,7 +1089,7 @@ impl Session {
                             system.ends_with(&format!("\n\n[Approved profile Identity]\n{identity}"))
                         })
                     }) {
-                        request[0]["content"] = Value::String(with_plugin_prompt(host));
+                        request[0]["content"] = Value::String(snapshot.with_plugin_prompt(host));
                     }
                 }
                 if let Value::String(system) = &mut request[0]["content"] {

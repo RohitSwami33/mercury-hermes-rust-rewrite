@@ -1,7 +1,7 @@
 //! Read and stop background jobs without waiting for the turn holding the model session.
 use super::{Exit, Job, Log, MAX_JOBS};
 use crate::herdr::{Core, Terminal};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -9,7 +9,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
@@ -25,6 +25,7 @@ struct Running {
     turn: usize,
     persist_on_release: bool,
     started: std::time::Instant,
+    completion: Option<mpsc::WeakSender<ProcessCompletion>>,
 }
 
 impl Running {
@@ -46,12 +47,15 @@ impl Running {
 #[derive(Clone, Default)]
 pub struct ProcessControls {
     entries: Arc<Mutex<VecDeque<Running>>>,
+    completions: Arc<Mutex<Option<mpsc::Sender<ProcessCompletion>>>>,
     pub(super) owner: Option<(Core, String)>,
 }
 
 impl ProcessControls {
     pub(super) fn register(&self, job: &Job, cwd: &Path, command: &str) {
         let mut entries = self.entries.lock().expect("process controls");
+        // A retried PTY launch can register the same job again.
+        let completion = entries.iter().find(|p| p.id == job.id).and_then(|p| p.completion.clone());
         entries.retain(|p| p.id != job.id);
         if entries.len() >= MAX_JOBS
             && let Some(i) = entries.iter().position(|p| p.done.borrow().is_some())
@@ -70,6 +74,7 @@ impl ProcessControls {
             turn: job.turn,
             persist_on_release: job.persist_on_release,
             started: std::time::Instant::now(),
+            completion,
         });
     }
 
@@ -182,6 +187,84 @@ impl ProcessControls {
             }
         }
         Ok(killed)
+    }
+}
+
+/// Status only. Output and the original command stay in the owning session.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ProcessCompletion {
+    pub process_id: String,
+    pub exit_code: Option<i32>,
+    pub failed_to_observe: bool,
+}
+
+impl ProcessControls {
+    /// Install one bounded, in-process receiver for this conversation. A
+    /// dropped receiver may be replaced. Its pending events cannot migrate.
+    pub fn subscribe_to_completions(
+        &self,
+        capacity: usize,
+    ) -> Result<mpsc::Receiver<ProcessCompletion>> {
+        ensure!(
+            (1..=MAX_JOBS).contains(&capacity),
+            "Invalid process completion capacity"
+        );
+        let mut active = self.completions.lock().expect("process completions");
+        ensure!(
+            active.as_ref().is_none_or(mpsc::Sender::is_closed),
+            "This conversation already has a completion receiver"
+        );
+        let (tx, rx) = mpsc::channel(capacity);
+        *active = Some(tx);
+        Ok(rx)
+    }
+
+    // Reserve before promising a notification. Waiting on the retained watch
+    // value also sees an exit published between the timeout and subscription.
+    pub(super) fn reserve_completion(&self, job: &Job) -> bool {
+        let Some(sender) = self
+            .completions
+            .lock()
+            .expect("process completions")
+            .clone()
+        else {
+            return false;
+        };
+        let mut entries = self.entries.lock().expect("process controls");
+        let Some(entry) = entries.iter_mut().find(|entry| entry.id == job.id) else {
+            return false;
+        };
+        if sender.is_closed() {
+            return false;
+        }
+        if let Some(previous) = entry
+            .completion
+            .as_ref()
+            .and_then(mpsc::WeakSender::upgrade)
+            && previous.same_channel(&sender)
+        {
+            return true;
+        }
+        let Ok(permit) = sender.clone().try_reserve_owned() else {
+            return false;
+        };
+        entry.completion = Some(sender.downgrade());
+        let mut done = job.done.clone();
+        let process_id = job.id.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = sender.closed() => {}
+                result = done.wait_for(Option::is_some) => {
+                    let observed = result.ok().and_then(|exit| exit.clone());
+                    permit.send(ProcessCompletion {
+                        process_id,
+                        exit_code: observed.as_ref().and_then(|exit| exit.code),
+                        failed_to_observe: observed.is_none_or(|exit| exit.error.is_some()),
+                    });
+                }
+            }
+        });
+        true
     }
 }
 

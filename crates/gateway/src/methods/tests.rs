@@ -17,6 +17,7 @@ mod stored_sessions;
 mod terminal;
 mod worker_race;
 mod workspace_move;
+mod worktrees;
 
 fn peer(local_native: bool) -> Peer {
     Peer { id: new_id(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native, provider_admin: local_native, verified_identity: None, member: None, principal: None, allow_unattached: false }
@@ -303,7 +304,7 @@ async fn session_control_drives_the_goal_lifecycle_and_it_survives_a_restart() {
     spec.interval_ms = Some(3_600_000);
     let started = gateway
         .shared
-        .control_session_loop(session.clone(), LoopCommand::Start(spec), None)
+        .control_session_loop(session.clone(), LoopCommand::Start(spec), None, None)
         .await
         .unwrap();
     assert!(started["output"].as_str().unwrap().starts_with("Goal running"), "{}", started["output"]);
@@ -394,6 +395,98 @@ async fn session_control_drives_the_goal_lifecycle_and_it_survives_a_restart() {
 }
 
 #[tokio::test]
+async fn a_goal_dismissal_rechecks_the_snapshot_it_was_offered_on() {
+    use crate::session_loop::{LoopCommand, LoopSpec};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    let local = peer(true);
+    let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &local).await;
+    let sid = call("session.create", json!({"title":"Goal dismiss"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+    call("session.resume", json!({"session_id":sid})).await.unwrap();
+    let start = async |objective: &str| {
+        let session = gateway.shared.session(&sid).await.unwrap();
+        let mut spec = LoopSpec::goal(objective.into());
+        spec.later = true;
+        spec.interval_ms = Some(3_600_000);
+        gateway.shared.control_session_loop(session, LoopCommand::Start(spec), None, None).await.unwrap();
+    };
+    start("Ship the fixture").await;
+
+    let offered = call("session.control.read", json!({"session_id":sid})).await.unwrap()["control"].clone();
+    let revision = offered["revision"].as_str().unwrap().to_owned();
+    assert!(!revision.is_empty());
+
+    // A revision that is not a non-empty string never reaches the state.
+    for bad in [json!(7), json!(""), json!("   ")] {
+        let refused = call("session.control", json!({"session_id":sid,"action":"goal.clear","args":{"revision":bad}})).await.unwrap_err();
+        assert_eq!(refused.code, 4004, "{bad}");
+    }
+
+    // A snapshot that no longer describes this goal cannot clear it.
+    let stale = call("session.control", json!({"session_id":sid,"action":"goal.clear","args":{"revision":"not-the-goal"}})).await.unwrap_err();
+    assert_eq!(stale.code, 4001);
+    assert_eq!(stale.data["reason"], "stale_goal");
+    assert_eq!(call("session.control.read", json!({"session_id":sid})).await.unwrap()["control"]["goal"]["title"], "Ship the fixture");
+
+    // The goal clears on the revision it was offered on.
+    let cleared = call("session.control", json!({"session_id":sid,"action":"goal.clear","args":{"revision":revision}})).await.unwrap();
+    assert_eq!(cleared["control"]["goal"], Value::Null);
+    assert_eq!(cleared["control"]["loop"], Value::Null);
+
+    // A replacement goal keeps its own revision: the old one clears nothing.
+    start("Ship the replacement").await;
+    let replacement = call("session.control.read", json!({"session_id":sid})).await.unwrap()["control"].clone();
+    assert_ne!(replacement["revision"], offered["revision"]);
+    let late = call("session.control", json!({"session_id":sid,"action":"goal.clear","args":{"revision":revision}})).await.unwrap_err();
+    assert_eq!(late.data["reason"], "stale_goal");
+    assert_eq!(call("session.control.read", json!({"session_id":sid})).await.unwrap()["control"]["goal"]["title"], "Ship the replacement");
+    // A plain clear (no revision) still works for the slash command path.
+    let plain = call("session.control", json!({"session_id":sid,"action":"goal.clear"})).await.unwrap();
+    assert_eq!(plain["control"]["goal"], Value::Null);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_continued_goal_cannot_be_dismissed_on_its_old_snapshot() {
+    use crate::session_loop::{LoopCommand, LoopSpec};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    let local = peer(true);
+    let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &local).await;
+    let sid = call("session.create", json!({"title":"Goal continue"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+    call("session.resume", json!({"session_id":sid})).await.unwrap();
+    let session = gateway.shared.session(&sid).await.unwrap();
+    let mut spec = LoopSpec::goal("Ship the fixture".into());
+    spec.later = true;
+    spec.interval_ms = Some(3_600_000);
+    gateway.shared.control_session_loop(session, LoopCommand::Start(spec), None, None).await.unwrap();
+    call("session.control", json!({"session_id":sid,"action":"goal.pause"})).await.unwrap();
+
+    // The desktop offered dismissal on the paused goal.
+    let offered = call("session.control.read", json!({"session_id":sid})).await.unwrap()["control"].clone();
+    let revision = offered["revision"].as_str().unwrap().to_owned();
+    assert_eq!(offered["goal"]["status"], "paused");
+
+    // The owner continues it instead: a fresh round keeps the goal and its evidence.
+    let session = gateway.shared.session(&sid).await.unwrap();
+    gateway.shared.control_session_loop(session, LoopCommand::Continue(None), None, None).await.unwrap();
+    let continued = call("session.control.read", json!({"session_id":sid})).await.unwrap()["control"].clone();
+    assert_ne!(continued["revision"], offered["revision"], "continuing changes the snapshot");
+    assert_eq!(continued["goal"]["status"], "active");
+
+    // The old snapshot's dismissal is refused and the continued goal stays.
+    let late = call("session.control", json!({"session_id":sid,"action":"goal.clear","args":{"revision":revision}})).await.unwrap_err();
+    assert_eq!(late.code, 4001);
+    assert_eq!(late.data["reason"], "stale_goal");
+    assert_eq!(call("session.control.read", json!({"session_id":sid})).await.unwrap()["control"]["goal"]["title"], "Ship the fixture");
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn cron_manage_keeps_the_limit_and_zone_it_is_given_and_never_guesses_a_name() {
     let dir = tempfile::tempdir().unwrap();
     let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
@@ -430,6 +523,67 @@ async fn cron_manage_refuses_a_new_run_after_the_owner_starts_draining() {
     let error = gateway.shared.dispatch("cron.manage", &json!({"action":"run","name":job.id}), &peer(true)).await.unwrap_err();
     assert!(error.message.contains("shutting down"));
     assert!(gateway.shared.scheduler.runs(&job.id).unwrap().is_empty());
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_paused_draft_is_created_once_and_a_changed_resumed_or_deleted_one_conflicts() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config.clone())).await.unwrap();
+    let local = peer(true);
+    // A draft key is a UUIDv7: the time it was made, then random bits.
+    let made_at = |time: chrono::DateTime<chrono::Utc>| {
+        let made = time.timestamp_millis();
+        format!("{:08x}-{:04x}-7a52-8a0e-9c1d3f2a6b7c", made >> 16, made & 0xffff)
+    };
+    let key = &made_at(chrono::Utc::now());
+    let draft = |prompt: &str| json!({"name":"brief","prompt":prompt,"schedule":"* * * * *","paused":true,"draft_id":key});
+    let submit = async |gateway: &RunningGateway, params: Value| gateway.shared.dispatch("cron.submit", &params, &local).await;
+    let conflict = |error: RpcError| {
+        assert_eq!((error.code, error.data["reason"].as_str()), (4090, Some("draft_conflict")), "{}", error.message);
+    };
+
+    let first = submit(&gateway, draft("report")).await.unwrap();
+    assert_eq!((&first["job"]["enabled"], &first["job"]["state"]), (&json!(false), &json!("paused")));
+    assert_eq!(submit(&gateway, draft("report")).await.unwrap()["job_id"], first["job_id"]);
+    gateway.shutdown().await.unwrap();
+
+    // A retry after a restart still answers with the first job, and it never ran in between.
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    assert_eq!(submit(&gateway, draft("report")).await.unwrap()["job_id"], first["job_id"]);
+    let manage = async |params: Value| gateway.shared.dispatch("cron.manage", &params, &local).await.unwrap();
+    let listed = manage(json!({"action":"list"})).await;
+    assert_eq!(listed["jobs"].as_array().unwrap().len(), 1);
+    let status = gateway.shared.dispatch("cron.status", &json!({"job_id":first["job_id"]}), &local).await.unwrap();
+    assert_eq!(status["runs"], json!([]), "a paused draft has no run before it is resumed");
+
+    conflict(submit(&gateway, draft("another report")).await.unwrap_err());
+    manage(json!({"action":"resume","name":first["job_id"]})).await;
+    conflict(submit(&gateway, draft("report")).await.unwrap_err());
+    manage(json!({"action":"remove","name":first["job_id"]})).await;
+    conflict(submit(&gateway, draft("report")).await.unwrap_err());
+    assert_eq!(manage(json!({"action":"list"})).await["jobs"], json!([]), "a late retry does not bring a deleted routine back");
+
+    // A key made more than a day ago creates nothing: whether its routine was deleted is unknown.
+    let stale = made_at(chrono::Utc::now() - chrono::Duration::hours(25));
+    let error = submit(&gateway, json!({"prompt":"report","paused":true,"draft_id":stale})).await.unwrap_err();
+    assert_eq!((error.code, error.data["reason"].as_str()), (4100, Some("draft_expired")), "{}", error.message);
+    assert_eq!(manage(json!({"action":"list"})).await["jobs"], json!([]));
+
+    // The key is a lowercase UUIDv7 and only saves a paused routine. Plain creation is unchanged.
+    for params in [
+        json!({"prompt":"report","paused":true,"draft_id":"draft-1"}),
+        json!({"prompt":"report","paused":true,"draft_id":key.to_uppercase()}),
+        json!({"prompt":"report","paused":true,"draft_id":"5d2c8e4a-1f3b-4c6d-8e9f-0a1b2c3d4e5f"}),
+        json!({"prompt":"report","draft_id":made_at(chrono::Utc::now())}),
+        json!({"prompt":"report","paused":true,"draft_id":7}),
+    ] {
+        assert_eq!(submit(&gateway, params.clone()).await.unwrap_err().code, -32602, "{params}");
+    }
+    let (one, two) = (submit(&gateway, json!({"prompt":"report"})).await.unwrap(), submit(&gateway, json!({"prompt":"report"})).await.unwrap());
+    assert_ne!(one["job_id"], two["job_id"]);
+    assert_eq!(one["job"]["enabled"], true);
     gateway.shutdown().await.unwrap();
 }
 
