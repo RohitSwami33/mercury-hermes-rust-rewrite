@@ -13,7 +13,7 @@ Mercury’s desktop can copy individual chats from a Hermes history database. It
 ## Try it alongside Hermes
 
 1. [Download the latest stable Mercury release](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/latest). On macOS, use the DMG to install `Mercury.app` beside `Hermes.app`; the legacy ZIP uses the old app name.
-2. Finish any active Hermes turn. In Mercury’s local desktop, open **Import sessions** from the sidebar. Choose `state.db` from the Hermes profile you want to copy, then select **Read history**.
+2. Finish any active Hermes turn. In Mercury’s local desktop, open **Import sessions** from the sidebar. Choose the original `state.db` from the Hermes profile you want to copy, then select **Read history**. The default is usually `~/.hermes/state.db` on macOS and Linux or `%LOCALAPPDATA%/hermes/state.db` on Windows. Named and custom profiles have their own [Hermes home](https://github.com/NousResearch/hermes-agent/blob/main/website/docs/developer-guide/session-storage.md).
 3. If you want the copy attached to a Mercury project, select that project before importing. Find the conversation, select **Import**, and check any warnings. Then select **Open imported chat**.
 4. [Connect a provider](first-chat.md#connect-a-provider-and-send-a-message) before sending a new message. Check the copied conversation and the selected workspace first.
 
