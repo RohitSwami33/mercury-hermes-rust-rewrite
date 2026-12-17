@@ -9,6 +9,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 const MAX_TOOLS: usize = 128;
 
+#[cfg(test)]
+mod client_tests;
 mod http;
 mod utilities;
 pub(crate) use utilities::is_tool_method;
@@ -42,6 +44,7 @@ pub(crate) fn acknowledges_effect(message: &Value) -> bool {
 }
 
 enum Transport {
+    Client(ClientMcp),
     Http(Http),
     Stdio { child: tokio::process::Child, stdin: tokio::process::ChildStdin, lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>> },
     Plugin { worker: Worker, context: Option<Arc<Value>> },
@@ -93,6 +96,51 @@ impl crate::settings::McpToolFilter {
             Some(include) => matches(include),
             None => !matches(&self.exclude),
         }
+    }
+}
+
+type Reply = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send>>;
+type Exchange = dyn Fn(String, Value) -> Reply + Send + Sync;
+
+/// A client keeps its own transports and lends tools to one native turn.
+#[derive(Clone)]
+pub struct ClientMcp {
+    pub name: String,
+    pub fingerprint: String,
+    pub active: Arc<dyn Fn() -> bool + Send + Sync>,
+    pub send: Arc<Exchange>,
+}
+
+impl ClientMcp {
+    async fn exchange(&self, method: &str, params: Value) -> Result<Value> {
+        ensure!(
+            matches!(method, "tools/list" | "tools/call"),
+            "Only client tools are available"
+        );
+        ensure!((self.active)(), "Client tool grant ended");
+        let reply = (self.send)(method.to_owned(), params).await?;
+        ensure!((self.active)(), "Client tool grant ended");
+        Ok(reply)
+    }
+
+    pub(crate) async fn connect(&self, profile: &Path) -> Result<Mcp> {
+        let mut server = Mcp {
+            transport: Transport::Client(self.clone()),
+            admission: None,
+            version: VERSION.into(),
+            next_id: 0,
+            tools: Default::default(),
+            prefix: format!("client_{}", self.name),
+            hooks: Vec::new(),
+            authority: None,
+            filter: Default::default(),
+            capabilities: json!({"tools":{}}),
+        };
+        server.list_server_tools().await?;
+        let active = self.active.clone();
+        let home = profile.to_owned();
+        let owner = format!("client-mcp:{}:{}", self.name, self.fingerprint);
+        Ok(server.bound(profile, owner, move |path, _| path == home && active()))
     }
 }
 
@@ -302,6 +350,9 @@ impl Mcp {
     }
 
     async fn exchange(&mut self, method: &str, params: Value) -> Result<Value> {
+        if let Transport::Client(client) = &self.transport {
+            return client.exchange(method, params).await;
+        }
         if let Err(error) = self.verify_admission().await {
             if let Transport::Stdio { child, .. } = &mut self.transport {
                 let _ = child.kill().await;

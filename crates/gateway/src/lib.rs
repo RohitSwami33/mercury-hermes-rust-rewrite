@@ -938,6 +938,33 @@ struct Peer {
     provider_admin: bool,
 }
 
+use socket_events::client_mcp::ClientTurn;
+
+fn client_mcp_enabled(peer: &Peer) -> bool {
+    peer.canonical && peer.local_native && peer.member.is_none() && !peer.scoped()
+}
+
+fn client_scope(
+    peer: Option<&Peer>,
+    params: &Value,
+    submission: Option<&str>,
+) -> Result<Option<ClientTurn>, RpcError> {
+    let Some(config) = params.get("client_mcp") else {
+        return Ok(None);
+    };
+    let peer = peer
+        .filter(|p| client_mcp_enabled(p))
+        .ok_or_else(|| RpcError::invalid("Client tools need a private local owner"))?;
+    let session = required_string(params, "session_id")?;
+    let submission =
+        submission.ok_or_else(|| RpcError::invalid("Client tools need a submission_id"))?;
+    if params["queued"] == true {
+        return Err(RpcError::invalid("Client tools cannot be queued"));
+    }
+    socket_events::client_mcp::bind(&peer.events, &peer.stop, session, submission, config)
+        .map(Some).map_err(RpcError::invalid)
+}
+
 impl Peer {
     fn grant(&self) -> Option<&SessionGrant> {
         self.principal.as_ref().and_then(|principal| principal.grant.as_deref())
@@ -1970,6 +1997,11 @@ impl Shared {
         self.auth.teams.installed() || !teams::METHODS.contains(&method)
     }
 
+    async fn submit(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
+        let scope = client_scope(Some(peer), params, params["submission_id"].as_str())?;
+        self.submit_chat(params, Some(peer), peer.verified_identity.clone(), scope).await
+    }
+
     async fn dispatch(self: &Arc<Self>, method: &str, params: &Value, peer: &Peer) -> RpcResult {
         let denied = || RpcError::new(4403, "permission_denied", "Permission denied");
         let bound_profile = peer.principal.as_ref()
@@ -2046,6 +2078,7 @@ impl Shared {
                     "methods":methods,"limitations":["one running turn per session","event replay is bounded to the current process"]}))
             }
             "gateway.capabilities" => Ok(json!({"per_session_exclusive_submit":true,
+                "client_mcp":client_mcp_enabled(peer),
                 "hosted_room_execution":self.can_execute_hosted_rooms(peer).await})),
             "client.capabilities" => Ok(
                 json!({"server_requests":[],"declines_not_shown":false,"canonical_clarify_batch":false}),
@@ -3805,6 +3838,7 @@ impl Shared {
     ) -> bool {
         let governed = self.governed_memory_selected().unwrap_or(true);
         let restricted = admission.member_turn.is_some() || governed;
+        let _client_watch = admission.client_turn.as_ref().map(|scope| scope.watch(cancel.clone()));
         let summary = lock(&session.summary).clone();
         let id = summary.id.clone();
         if self.publish_member_turn(admission.member_turn.as_ref(), || ()).is_err() {
@@ -3878,6 +3912,7 @@ impl Shared {
             });
         }
         let controls = mercury_engine::TurnControls {
+            client_mcp: admission.client_turn.as_ref().map(|s| s.tools.clone()).unwrap_or_default(),
             restricted,
             unattended: admission.unattended,
             corrections: lock(&session.view).corrections.as_ref().map(|(_, receiver)| receiver.clone()),
@@ -4392,10 +4427,10 @@ impl Shared {
                                 }
                             }
                             Entry::Tool {
-                                id, name, result, ..
+                                id, name, result, approved, ..
                             } => {
                                 if stream.results.insert(id.clone()) {
-                                    self.emit(session,"tool.complete",json!({"tool_id":id,"name":name,"result":serde_json::from_str::<Value>(result).unwrap_or_else(|_|json!(result)),"result_text":result}));
+                                    self.emit(session,"tool.complete",json!({"tool_id":id,"name":name,"approved":approved,"result":serde_json::from_str::<Value>(result).unwrap_or_else(|_|json!(result)),"result_text":result}));
                                 }
                             }
                         }
@@ -4435,7 +4470,7 @@ impl Shared {
                             route_generation: Some(view.authority.route.generation),
                         });
                     let payload = json!({"kind":"approval","prompt_id":id,"request_id":id,"execution_generation":view.generation,
-                        "choices":["once","deny"],"allow_session":false,"allow_permanent":false,"tool_name":call.name,
+                        "choices":["once","deny"],"allow_session":false,"allow_permanent":false,"tool_name":call.name,"tool_id":call.id,
                         "command":command,"description":"Approve this Rust tool call once?","timeout_s":300});
                     view.approvals.insert(
                         id.clone(),
@@ -5271,7 +5306,7 @@ async fn socket_reply(
         ),
         Ok(frame) => {
             let id = frame.get("id").cloned().unwrap_or(Value::Null);
-            if frame.get("id").is_none() && frame.get("method").is_none() {
+            if peer.events.consume_client_reply(&frame) {
                 return None;
             }
             if frame["jsonrpc"] != "2.0"
@@ -5345,67 +5380,7 @@ async fn socket_reply(
 mod socket_tests;
 
 #[cfg(test)]
-mod scoped_projection_tests {
-    use super::*;
-
-    #[test]
-    fn identity_event_is_opaque_for_scoped_readers_at_the_same_sequence() {
-        let identity = json!({"type":"approval.request", "seq":17, "session_id":"s",
-            "replay_epoch":"epoch", "payload":{"tool_name":"ego_identity", "identity_draft":{"text":"private"}}});
-        let projected = project_event(&identity, true);
-        assert_eq!(projected["type"], "event.redacted");
-        assert!(projected["payload"].is_null());
-        assert_eq!(projected["seq"], 17);
-        assert_eq!(projected["replay_epoch"], "epoch");
-        assert_eq!(project_event(&identity, false), identity);
-        let marker_only = json!({"type":"approval.request", "seq":18, "payload":{"identity_draft":"private"}});
-        assert_eq!(project_event(&marker_only, true)["type"], "event.redacted");
-        let ordinary = json!({"type":"approval.request", "seq":19, "payload":{"tool_name":"terminal"}});
-        assert_eq!(project_event(&ordinary, true), ordinary);
-    }
-
-    #[test]
-    fn message_count_matches_transcript_row_count() {
-        let empty = History::default();
-        assert_eq!(message_count(&empty), 0);
-        assert_eq!(message_count(&empty), transcript("sid", &empty, None).len());
-
-        let mut single_prompt = History::default();
-        single_prompt.turns.push(mercury_engine::Turn {
-            prompt: "hello".into(),
-            attachments: Vec::new(),
-            context: String::new(),
-            model: "test".into(),
-            entries: Vec::new(),
-            status: mercury_engine::Status::Complete,
-            message_times: Vec::new(),
-        });
-        assert_eq!(message_count(&single_prompt), 1);
-        assert_eq!(message_count(&single_prompt), transcript("sid", &single_prompt, None).len());
-
-        let mut multi = single_prompt.clone();
-        multi.turns.push(mercury_engine::Turn {
-            prompt: "next".into(),
-            attachments: Vec::new(),
-            context: String::new(),
-            model: "test".into(),
-            entries: vec![
-                Entry::Assistant { text: "reply".into(), calls: Vec::new(), continuation: None },
-                Entry::Tool {
-                    id: "call-1".into(),
-                    name: "echo".into(),
-                    result: "ok".into(),
-                    approved: true,
-                    content: None,
-                },
-            ],
-            status: mercury_engine::Status::Complete,
-            message_times: Vec::new(),
-        });
-        assert_eq!(message_count(&multi), 4);
-        assert_eq!(message_count(&multi), transcript("sid", &multi, None).len());
-    }
-}
+mod scoped_projection_tests;
 
 #[cfg(test)]
 fn install_python_fixture(root: &Path, mut record: mercury_engine::plugins::Installed) {
