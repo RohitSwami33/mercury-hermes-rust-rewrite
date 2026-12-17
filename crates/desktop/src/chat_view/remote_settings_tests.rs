@@ -16,7 +16,7 @@ fn offline_remote_chat(app: &mut Mercury) -> SessionSummary {
 }
 
 fn snapshot() -> remote::Update {
-    remote::Update::Snapshot(json!({"messages":[],"info":{"model":"remote-model"},"running":false}))
+    remote::Update::snapshot(json!({"messages":[],"info":{"model":"remote-model"},"running":false}))
 }
 
 #[test]
@@ -147,7 +147,7 @@ fn remote_chat_settings_describe_and_change_the_remote_session() {
                 "expected_generation": initial["execution_generation"],
                 "payload": {"model":"remote-model","generation_options":{"temperature":0.25,"fast":true}},
             })).await.unwrap();
-            let _ = app.gateway_update(remote::Update::Snapshot(resume().await.unwrap()));
+            let _ = app.gateway_update(remote::Update::snapshot(resume().await.unwrap()));
             assert_eq!(app.chat.remote_model.as_deref(), Some("remote-model"));
             assert_eq!(app.composer_config().model, "remote-model", "the composer names the model the gateway runs");
             assert_eq!(app.composer_config().base_url, app.config.base_url);
