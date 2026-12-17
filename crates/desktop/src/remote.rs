@@ -1132,6 +1132,28 @@ fn admit_hidden_prompt(history: &mut History, row: &Value, model: &str) {
     }
 }
 
+/// A stored user row opens a turn, continues the saved prompt's turn, or - when it is a hidden
+/// prompt - admits a background turn. Extracted so history() stays within the complexity ceiling.
+fn admit_user_row(history: &mut History, row: &Value, text: &str, hidden: bool, saved_prompt: Option<usize>, index: usize, model: &str) {
+    if hidden {
+        admit_hidden_prompt(history, row, model);
+        return;
+    }
+    if saved_prompt.is_some_and(|prompt| index > prompt) {
+        if let Some(turn) = history.turns.last_mut() { turn.entries.push(Entry::User { text: text.into() }); }
+        return;
+    }
+    history.turns.push(Turn {
+        message_times: vec![],
+        context: String::new(),
+        attachments: vec![],
+        prompt: text.into(),
+        model: row["model"].as_str().unwrap_or(model).into(),
+        entries: vec![],
+        status: Status::Complete,
+    });
+}
+
 /// A live hidden heartbeat is its own background turn. The snapshot can trail it: when its prompt
 /// row is not stored yet it needs a promptless target, so the running flag and the next delta land
 /// on it instead of the prior visible answer; when the row IS stored, the streamed prefix is
@@ -1168,22 +1190,7 @@ pub(super) fn history(snapshot: &Value) -> Result<History, String> {
             .unwrap_or_default()
             .to_owned();
         match row["role"].as_str() {
-            Some("user") if !hidden && saved_prompt.is_some_and(|prompt| index > prompt) => {
-                if let Some(turn) = history.turns.last_mut() { turn.entries.push(Entry::User { text }); }
-            }
-            Some("user") if !hidden => history.turns.push(Turn {
-                message_times: vec![],
-                context: String::new(),
-                attachments: vec![],
-                prompt: text,
-                model: row["model"].as_str().unwrap_or(model).into(),
-                entries: vec![],
-                status: Status::Complete,
-            }),
-            // A hidden prompt (a heartbeat, a muted notice's wake, a goal control) draws no row, so
-            // it keeps its own turn. A recovery nudge and a prompt continuing a stopped reply open
-            // nothing and go on with the turn they are in.
-            Some("user") if hidden => admit_hidden_prompt(&mut history, row, model),
+            Some("user") => admit_user_row(&mut history, row, &text, hidden, saved_prompt, index, model),
             Some("assistant") => {
                 if let Some(turn) = history.turns.last_mut() {
                     let metadata = &row["display_metadata"];
