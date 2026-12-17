@@ -1160,7 +1160,8 @@ fn admit_user_row(history: &mut History, row: &Value, text: &str, hidden: bool, 
 /// instead of opening a second turn. A fresh heartbeat matches the turn its saved row opened by its
 /// submission ID when present - a second heartbeat does not reuse the first one's completed turn -
 /// and when its row is not stored yet it gets a promptless target so the running flag and the next
-/// delta land on it instead of the prior visible answer.
+/// delta land on it instead of the prior visible answer. Without a submission ID a promptless turn
+/// is the target only while it has no answer, so a new heartbeat does not fold into an answered one.
 fn admit_hidden_heartbeat(history: &mut History, snapshot: &Value, model: &str, open_hidden: Option<&str>) {
     let Some(live) = (snapshot["running"] == true).then_some(&snapshot["inflight"])
         .filter(|live| live["display_kind"] == "hidden")
@@ -1176,7 +1177,8 @@ fn admit_hidden_heartbeat(history: &mut History, snapshot: &Value, model: &str, 
     let live_id = inflight::submission(live);
     let matched = match live_id.as_deref() {
         Some(id) => open_hidden == Some(id) && history.turns.last().is_some_and(|turn| turn.prompt.is_empty()),
-        None => history.turns.last().is_some_and(|turn| turn.prompt.is_empty()),
+        None => history.turns.last().is_some_and(|turn| turn.prompt.is_empty()
+            && !turn.entries.iter().any(|entry| matches!(entry, Entry::Assistant { text, .. } if !text.trim().is_empty()))),
     };
     inflight::restore(history, live, "", matched, model);
 }

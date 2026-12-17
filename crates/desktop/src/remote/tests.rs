@@ -222,6 +222,37 @@ fn a_live_hidden_heartbeat_without_its_saved_row_gets_a_promptless_target() {
 }
 
 #[test]
+fn a_second_live_heartbeat_without_ids_does_not_reuse_the_first_completed_turn() {
+    let snap = json!({"running": true, "messages": [
+        {"role": "user", "text": "compare the two options"},
+        {"role": "assistant", "text": "ORIGINAL ANSWER"},
+        {"role": "user", "text": "[Heartbeat] Check the queue.", "display_kind": "hidden"},
+        {"role": "assistant", "text": "HEARTBEAT RESULT"}
+    ], "inflight": {"user": "[Heartbeat] Recheck the queue.", "display_kind": "hidden", "assistant": "Che"}});
+    let history = history(&snap).unwrap();
+    assert_eq!(history.turns.len(), 3, "the second heartbeat gets its own turn instead of reusing the first");
+    assert_eq!(history.turns[1].status, Status::Complete, "the first heartbeat stays complete");
+    assert!(history.turns[1].entries.iter().any(|entry| matches!(entry, Entry::Assistant { text, .. } if text == "HEARTBEAT RESULT")), "the first heartbeat keeps its answer");
+    assert_eq!(history.turns[2].prompt, "", "the second heartbeat's live target is promptless");
+    assert!(history.turns[2].entries.iter().any(|entry| matches!(entry, Entry::Assistant { text, .. } if text == "Che")), "the second heartbeat's prefix is reconciled");
+    assert_eq!(history.turns[2].status, Status::Running);
+}
+
+#[test]
+fn a_live_heartbeat_without_ids_still_matches_an_unanswered_saved_row() {
+    let heartbeat = "[Heartbeat] Check the queue.";
+    let snap = json!({"running": true, "messages": [
+        {"role": "user", "text": "compare the two options"},
+        {"role": "assistant", "text": "ORIGINAL ANSWER"},
+        {"role": "user", "text": heartbeat, "display_kind": "hidden"}
+    ], "inflight": {"user": heartbeat, "display_kind": "hidden", "assistant": "Che"}});
+    let history = history(&snap).unwrap();
+    assert_eq!(history.turns.len(), 2, "the unfinished saved heartbeat row is still the live target");
+    assert!(history.turns[1].entries.iter().any(|entry| matches!(entry, Entry::Assistant { text, .. } if text == "Che")), "the streamed prefix reconciles into it");
+    assert_eq!(history.turns[1].prompt, "", "the hidden prompt stays private");
+}
+
+#[test]
 fn a_stored_session_without_a_title_reads_as_the_composer_placeholder() {
     let root = tempfile::tempdir().unwrap();
     let title = |row: Value| remote_summary(root.path(), "view", &row).unwrap().title;
