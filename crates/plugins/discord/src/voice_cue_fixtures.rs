@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 struct VoiceFixtureAdapter {
     discord: DiscordAdapter,
     connected: async_channel::Sender<Ingress>,
+    feedback_gate: Arc<Semaphore>,
 }
 
 struct Factory {
@@ -65,7 +66,18 @@ impl Adapter for VoiceFixtureAdapter {
         ingress: Ingress,
         event: &InboundEvent,
     ) -> Option<FirstToolFeedback> {
-        self.discord.first_tool_feedback(ingress, event)
+        let feedback = self.discord.first_tool_feedback(ingress, event)?;
+        let gate = self.feedback_gate.clone();
+        Some(Arc::new(move |turn| {
+            let feedback = feedback.clone();
+            let gate = gate.clone();
+            tokio::spawn(async move {
+                // Start the bounded cue once the test has seen the approval prompt.
+                // Return the permit so a duplicate callback would still be observable.
+                let _permit = gate.acquire().await.unwrap();
+                feedback(turn);
+            });
+        }))
     }
 
     fn prepare(&self, intent: &DeliveryIntent) -> Result<Vec<DeliveryPart>, PreparationFailure> {
@@ -130,7 +142,7 @@ async fn voice_call(
     model: &Model,
     enabled: bool,
     audio: Arc<Speech>,
-) -> (RunningGateway, Wire, Ingress, FixtureCall) {
+) -> (RunningGateway, Wire, Ingress, FixtureCall, Arc<Semaphore>) {
     let settings: DiscordSettings = serde_json::from_value(json!({
         "grants":{"users":["7"]},"operators":["7"],
         "voice_enabled":true,
@@ -161,6 +173,7 @@ async fn voice_call(
     let voice = Arc::new(VoiceFixtureAdapter {
         discord: DiscordAdapter::new(settings.clone(), client, verified),
         connected,
+        feedback_gate: Arc::new(Semaphore::new(0)),
     });
     let gateway = model
         .gateway_with_audio(
@@ -216,7 +229,7 @@ async fn voice_call(
     })
     .await
     .expect("local voice driver fixture");
-    (gateway, wire, ingress, call)
+    (gateway, wire, ingress, call, voice.feedback_gate.clone())
 }
 
 fn command(sequence: u64, name: &str, action: Option<&str>) -> Value {
@@ -261,7 +274,7 @@ async fn tool_prompt(
 fn run_voice_fixture(test: impl Future<Output = ()>) {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
-        .thread_stack_size(4 * 1024 * 1024)
+        .thread_stack_size(8 * 1024 * 1024)
         .enable_all()
         .build()
         .unwrap()
@@ -283,11 +296,12 @@ async fn check_live_voice_ack() {
         heard: AtomicU64::new(0),
         fail: false,
     });
-    let (gateway, wire, ingress, call) =
+    let (gateway, wire, ingress, call, feedback_gate) =
         voice_call(&mut fixture, root.path(), &model, true, audio.clone()).await;
 
     call.utterance(7, 1).await;
     tool_prompt(&mut fixture, &gateway, &model, "21").await;
+    feedback_gate.add_permits(1);
     assert_eq!(
         timeout(LIMIT, spoken.recv()).await.unwrap().unwrap(),
         "Checking now."
@@ -358,10 +372,11 @@ async fn check_unavailable_voice_cues() {
             heard: AtomicU64::new(0),
             fail: enabled,
         });
-        let (gateway, _wire, _ingress, call) =
+        let (gateway, _wire, _ingress, call, feedback_gate) =
             voice_call(&mut fixture, root.path(), &model, enabled, audio).await;
         call.utterance(7, 1).await;
         tool_prompt(&mut fixture, &gateway, &model, "21").await;
+        feedback_gate.add_permits(1);
         if enabled {
             assert_eq!(
                 timeout(LIMIT, spoken.recv()).await.unwrap().unwrap(),
