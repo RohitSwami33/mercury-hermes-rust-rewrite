@@ -2493,7 +2493,7 @@ mod tests {
     fn only_a_listed_model_or_the_portals_auto_can_be_picked() {
         crate::interaction_tests::isolated_ui_test(|| {
             let (mut app, _) = crate::Mercury::new();
-            let mut pick = |app: &mut crate::Mercury, id: &str, group: Option<&str>| {
+            let pick = |app: &mut crate::Mercury, id: &str, group: Option<&str>| {
                 let _ = app.update(Message::Models(Action::Select(id.into(), group.map(str::to_owned))));
                 app.config.model.clone()
             };
@@ -2528,6 +2528,22 @@ mod tests {
                 let _ = app.update(Message::Models(Action::Preset(preset)));
                 assert_eq!(app.config.kind, kind, "{preset:?}");
             }
+        });
+    }
+
+    #[test]
+    fn a_preset_changes_nothing_while_a_turn_is_running() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Mercury::new();
+            app.config = Config { kind: ProviderKind::Auto, base_url: "https://example.test/v1".into(), model: "other".into(), api_key: "fixture-key".into(), commandcode_env_zdr: None, cliproxyapi: None };
+            let (config, screen, view) = (app.config.clone(), app.screen, app.settings_view);
+            app.running = true;
+            let _ = app.update(Message::Models(Action::Preset(Preset::Ollama)));
+            assert!(app.config == config);
+            assert!(app.screen == screen && app.settings_view == view);
+            app.running = false;
+            let _ = app.update(Message::Models(Action::Preset(Preset::Ollama)));
+            assert!(app.config != config);
         });
     }
 
