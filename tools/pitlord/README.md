@@ -94,3 +94,5 @@ The [workspace rules](semantic.json) own every Rust file under `crates/`. The la
 
 When moving authentication test fixtures, move their registered wire literals to the new test path and recount them there.
 Named MCP fixture exceptions cover the legacy environment aliases and the sealed token marker accepted by older profiles.
+
+The optional Chat Completions plugin and its HTTP tests preserve the published session continuation header. Keep its wire literals scoped to those paths when updating the naming policy.
