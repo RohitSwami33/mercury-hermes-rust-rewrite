@@ -84,6 +84,18 @@ fn server_reply(message: &Value) -> Option<Value> {
     }
 }
 
+impl crate::settings::McpToolFilter {
+    /// Whether the profile lets this server offer `tool`. Matching names is tool work, so it
+    /// lives here and not with the saved filter.
+    pub fn allows(&self, tool: &str) -> bool {
+        let matches = |patterns: &[String]| patterns.iter().any(|pattern| crate::tools::glob_matches(pattern, tool));
+        match &self.include {
+            Some(include) => matches(include),
+            None => !matches(&self.exclude),
+        }
+    }
+}
+
 impl Mcp {
     #[cfg(test)]
     pub(crate) async fn connect(url:&str,token:Option<String>)->Result<Self>{ Self::connect_http(url, token, vec![], "mcp").await }
